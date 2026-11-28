@@ -111,7 +111,10 @@ class ModelServing:
         Raises:
             hopsworks.client.exceptions.RestAPIError: If unable to retrieve deployment from model serving.
         """
-        return self._serving_api._get_by_id(id)
+        deployment_instance = self._serving_api._get_by_id(id)
+        if deployment_instance is not None and deployment_instance.knative_mode:
+            util._warn_knative_deployment_loaded(deployment_instance.name)
+        return deployment_instance
 
     @public
     @usage._method_logger
@@ -145,6 +148,8 @@ class ModelServing:
             util._check_missing_mandatory_tags(
                 deployment_instance.missing_mandatory_tags
             )
+            if deployment_instance.knative_mode:
+                util._warn_knative_deployment_loaded(deployment_instance.name)
         return deployment_instance
 
     @public
@@ -187,7 +192,11 @@ class ModelServing:
         if status is not None:
             self._validate_deployment_status(status)
 
-        return self._serving_api._get_all(model_name, status)
+        deployments = self._serving_api._get_all(model_name, status)
+        for deployment_instance in deployments:
+            if deployment_instance.knative_mode:
+                util._warn_knative_deployment_loaded(deployment_instance.name)
+        return deployments
 
     def _validate_deployment_status(self, status):
         statuses = list(util._get_members(PREDICTOR_STATE, prefix="STATUS"))
@@ -298,6 +307,7 @@ class ModelServing:
         default_predictor: bool | None = None,
         knative_mode: bool | None = None,
         triton_image_tag: str | None = None,
+        loading_strategy: str | None = None,
     ) -> Predictor:
         """Create a Predictor metadata object.
 
@@ -365,7 +375,11 @@ class ModelServing:
             passed_features: Feature view features whose values clients send with each request; see [`Model.deploy`][hsml.model.Model.deploy].
             default_predictor: Whether the library's default predictor serves the model; see [`Model.deploy`][hsml.model.Model.deploy].
             knative_mode: Whether to deploy in KServe Knative mode.
-                `None` (default) lets the backend decide: a new deployment runs in Standard mode, Knative is the opt-in; on an update, `None` keeps the deployment's current mode.
+                Knative mode is deprecated since 5.3 and removed in 5.4; a 5.3 cluster refuses it unless an administrator allows it, and passing `True` warns.
+                `None` (default) lets the backend decide: a new deployment runs in Standard mode; on an update, `None` keeps the deployment's current mode.
+                Convert an existing Knative deployment while it is stopped with `deployment.knative_mode = False; deployment.save()`.
+                Stop a running one first with `deployment.stop()` and start it again with `deployment.start()`, so it restarts once; a stopped one stays stopped.
+                Knative-only scaling settings are dropped and Standard defaults fill the gaps.
                 Standard mode autoscales between `min_instances` and `max_instances` (default: CPU at 80% up to the cluster maximum, under KEDA wherever it is installed and KServe's HPA otherwise), and runs a fixed replica count without autoscaler when `min_instances == max_instances` (the default for LLM deployments).
                 A predictor without a transformer scales to zero when idle with `min_instances=0`; the SDK sends a minimum of 1 unless you set it (the UI defaults a new deployment to 0 where KEDA is installed); see [`PredictorScalingConfig`][hsml.scaling_config.PredictorScalingConfig].
             triton_image_tag: Triton Inference Server image tag for Triton deployments.
@@ -374,12 +388,17 @@ class ModelServing:
                 On an update, `None` means "unchanged": the deployment keeps its current tag, so moving it to the cluster default takes naming that tag explicitly.
                 A deployment also keeps its tag after an admin stops advertising it.
                 Ignored for non-Triton model servers.
+            loading_strategy: How the model server reads the model files.
+                See [`Predictor.loading_strategy`][hsml.predictor.Predictor.loading_strategy] for supported values, requirements, and defaults.
 
         Returns:
             The predictor metadata object.
         """
         if name is None:
             name = model._get_default_serving_name()
+
+        if knative_mode:
+            util._warn_knative_mode_deprecated()
 
         return Predictor.for_model(
             model,
@@ -405,6 +424,7 @@ class ModelServing:
             default_predictor=default_predictor,
             knative_mode=knative_mode,
             triton_image_tag=triton_image_tag,
+            loading_strategy=loading_strategy,
         )
 
     @public
@@ -448,7 +468,7 @@ class ModelServing:
             environment: The inference environment to use.
             env_vars: Environment variables to set on the predictor.
             tags: Tags to attach to the deployment when it is created.
-            knative_mode: Whether to deploy in KServe Knative mode; see [`ModelServing.create_predictor`][hsml.model_serving.ModelServing.create_predictor].
+            knative_mode: Whether to deploy in KServe Knative mode, which is deprecated since 5.3 and removed in 5.4; see [`ModelServing.create_predictor`][hsml.model_serving.ModelServing.create_predictor].
 
         Example:
             ```python
@@ -461,6 +481,9 @@ class ModelServing:
         Returns:
             The predictor metadata object.
         """
+        if knative_mode:
+            util._warn_knative_mode_deprecated()
+
         return Predictor.for_feature_view(
             feature_view,
             name=name,
@@ -616,7 +639,11 @@ class ModelServing:
             git_auto_redeploy: Roll the endpoint to the branch HEAD whenever a new commit is pushed.
                 Only valid together with `git_url`.
             knative_mode: Whether to deploy in KServe Knative mode.
-                `None` (default) lets the backend decide: a new deployment runs in Standard mode, Knative is the opt-in; on an update, `None` keeps the deployment's current mode.
+                Knative mode is deprecated since 5.3 and removed in 5.4; a 5.3 cluster refuses it unless an administrator allows it, and passing `True` warns.
+                `None` (default) lets the backend decide: a new deployment runs in Standard mode; on an update, `None` keeps the deployment's current mode.
+                Convert an existing Knative deployment while it is stopped with `deployment.knative_mode = False; deployment.save()`.
+                Stop a running one first with `deployment.stop()` and start it again with `deployment.start()`, so it restarts once; a stopped one stays stopped.
+                Knative-only scaling settings are dropped and Standard defaults fill the gaps.
                 Standard mode autoscales between `min_instances` and `max_instances` (default: CPU at 80% up to the cluster maximum, under KEDA wherever it is installed and KServe's HPA otherwise), and runs a fixed replica count without autoscaler when `min_instances == max_instances` (the default for LLM deployments).
                 A predictor without a transformer scales to zero when idle with `min_instances=0`; the SDK sends a minimum of 1 unless you set it (the UI defaults a new deployment to 0 where KEDA is installed); see [`PredictorScalingConfig`][hsml.scaling_config.PredictorScalingConfig].
             memory: Memory given to an agent that configures none itself; see
@@ -625,6 +652,9 @@ class ModelServing:
         Returns:
             The predictor metadata object.
         """
+        if knative_mode:
+            util._warn_knative_mode_deprecated()
+
         git_url = _trim_to_none(git_url)
         git_provider = _normalize_git_provider(git_provider)
         git_branch = _trim_to_none(git_branch)
@@ -731,7 +761,11 @@ class ModelServing:
                 Only valid together with `git_url`.
                 The running agent keeps serving until the new version is ready.
             knative_mode: Whether to deploy in KServe Knative mode.
-                `None` (default) lets the backend decide: a new deployment runs in Standard mode, Knative is the opt-in; on an update, `None` keeps the deployment's current mode.
+                Knative mode is deprecated since 5.3 and removed in 5.4; a 5.3 cluster refuses it unless an administrator allows it, and passing `True` warns.
+                `None` (default) lets the backend decide: a new deployment runs in Standard mode; on an update, `None` keeps the deployment's current mode.
+                Convert an existing Knative deployment while it is stopped with `deployment.knative_mode = False; deployment.save()`.
+                Stop a running one first with `deployment.stop()` and start it again with `deployment.start()`, so it restarts once; a stopped one stays stopped.
+                Knative-only scaling settings are dropped and Standard defaults fill the gaps.
                 Standard mode autoscales between `min_instances` and `max_instances` (default: CPU at 80% up to the cluster maximum, under KEDA wherever it is installed and KServe's HPA otherwise), and runs a fixed replica count without autoscaler when `min_instances == max_instances` (the default for LLM deployments).
                 A predictor without a transformer scales to zero when idle with `min_instances=0`; the SDK sends a minimum of 1 unless you set it (the UI defaults a new deployment to 0 where KEDA is installed); see [`PredictorScalingConfig`][hsml.scaling_config.PredictorScalingConfig].
             memory:
@@ -755,6 +789,9 @@ class ModelServing:
             ValueError: If `entry` is neither a `.py` file nor a directory with `pyproject.toml`, or if `name`/`environment` contain characters outside `[A-Za-z0-9_-]`.
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
         """
+        if knative_mode:
+            util._warn_knative_mode_deprecated()
+
         entry = _trim_to_none(entry)
         if entry is None:
             raise ValueError("entry must not be empty")
@@ -1015,6 +1052,34 @@ class ModelServing:
             self._resolve_project_namespace()
         )
         return f"{istio_client._base_url}/{'/'.join(path_parts)}"
+
+    @public
+    def get_anthropic_url(self) -> str | None:
+        """Get the Anthropic-compatible base URL of the LLM gateway.
+
+        This is the value for `ANTHROPIC_BASE_URL`, used by Claude Code and the Anthropic SDK.
+        The URL is the OpenAI-compatible URL of the LLM gateway followed by `/anthropic`.
+        Requests are routed to a deployment by the `model` field of the request body, which is the deployment name.
+        The same availability notes as [`ModelServing.get_openai_url`][hsml.model_serving.ModelServing.get_openai_url] apply.
+
+        Returns:
+            The Anthropic-compatible base URL, or `None` if the Istio client is not available.
+
+        Raises:
+            hopsworks.client.exceptions.ModelServingException: If the Kubernetes namespace of the project is unknown.
+
+        Example: Point Claude Code at the LLM gateway
+            ```python
+            ms = project.get_model_serving()
+            url = ms.get_anthropic_url()
+            # url = "https://host:port/v1/namespace/v1/anthropic"
+            # Then set: ANTHROPIC_BASE_URL=url
+            ```
+        """
+        openai_url = self.get_openai_url()
+        if openai_url is None:
+            return None
+        return f"{openai_url}/anthropic"
 
     @public
     def get_llm_gateway(self) -> dict[str, Any]:

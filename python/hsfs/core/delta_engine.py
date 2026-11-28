@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import json
 import logging
 import os
+import re
 import warnings
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
@@ -132,6 +134,7 @@ class DeltaEngine:
     DELTA_DOT_PREFIX = "delta."
     DELTA_GLUE_CATALOG_IMPL = "org.apache.spark.sql.delta.catalog.DeltaCatalog"
     APPEND = "append"
+    REPLACE = "replace"
     RETENTION_CHECK_CONF = "spark.databricks.delta.retentionDurationCheck.enabled"
     OPTIMIZE_THREADS_CONF = "spark.databricks.delta.optimize.maxThreads"
     OPTIMIZE_FILE_SIZE_CONF = "spark.databricks.delta.optimize.maxFileSize"
@@ -302,18 +305,18 @@ class DeltaEngine:
             delta_fg_alias.left_feature_group_end_timestamp is not None
             and delta_fg_alias.left_feature_group_start_timestamp is None
         ):
-            # snapshot query with end time; resolve the version against the Delta
-            # log's in-commit timestamps instead of passing timestampAsOf.
-            # Delta resolves timestamp bounds against commit-file modification
-            # times, while the backend-recorded commit_time carries the log's
-            # in-commit commitInfo timestamp, which is tens to hundreds of
-            # milliseconds earlier: enough for timestampAsOf to silently resolve
-            # to the previous version (or to be rejected outright when it
-            # predates the first commit, which happens when compute_statistics
-            # runs right after a fresh insert).
+            # Snapshot query with end time: the version is resolved from the Delta log instead of passing timestampAsOf.
+            # The clocks involved: _delta_version_at.
             end_ts = delta_fg_alias.left_feature_group_end_timestamp
-            commits = self._get_delta_commits(location) if location else None
-            if commits:
+            version = self._delta_version_at(location, end_ts) if location else None
+            commits = None
+            if version is None and location:
+                commits = self._get_delta_commits(location)
+            if version is not None:
+                delta_options = {
+                    self.DELTA_QUERY_TIME_TRAVEL_AS_OF_VERSION: version,
+                }
+            elif commits:
                 # Highest version committed at or before end_ts.
                 # commitInfo timestamps are not guaranteed monotonic in version
                 # (concurrent writers / commit retries), so stop at the first
@@ -366,6 +369,97 @@ class DeltaEngine:
 
         return delta_options
 
+    _DELTA_COMMIT_FILE = re.compile(r"^(\d{20})\.json$")
+    # A commit file lists one action per line and its commitInfo is normally the first one.
+    # A file whose commitInfo is not within this many lines is treated as having none.
+    _DELTA_COMMIT_INFO_MAX_LINES = 10000
+    # commit files read from the newest before the full scan takes over
+    _DELTA_LOG_TAIL_MAX_VERSIONS = 256
+    # The most two writers' clocks are taken to disagree by.
+    # Below the newest commit at or before the bound, the search for the commit recorded at the bound goes on this far.
+    _DELTA_CLOCK_SKEW_MS = 5 * 60 * 1000
+
+    def _delta_version_at(self, location: str, end_ts: int) -> int | None:
+        """The Delta version recorded at `end_ts`, or else the newest one committed before it, read from the log tail.
+
+        The backend records a commit's time from its writer.
+        delta-rs records the commitInfo timestamp, and Spark the commit file's modification time that `DeltaTable.history()` reports.
+        The modification time is tens to hundreds of milliseconds later than the commitInfo timestamp.
+        Delta resolves timestampAsOf against the modification times, so a commitInfo time resolves to the previous version, or is rejected before the first commit.
+        A version whose commitInfo timestamp or commit file time equals `end_ts` is returned, so either recorded time of a version resolves to that version.
+        Statistics runs resolve the latest commit, so the answer is almost always in the newest commit file.
+        The log directory is listed once and the commit files are read one at a time from the newest, at most `_DELTA_LOG_TAIL_MAX_VERSIONS` of them.
+        Reading every commit file with a Spark job, as `_get_delta_commits` does, grows with the age of the table.
+        On a log whose commitInfo timestamps are not monotonic (writers with skewed clocks), a newer version can be stamped before an older one.
+        The walk therefore goes on past the newest version stamped before `end_ts`, down to versions stamped `_DELTA_CLOCK_SKEW_MS` before it, looking for the one recorded at `end_ts`.
+        Without one, that newest version is returned.
+        For a bound that is not a recorded commit time, that version can include an older commit stamped after the bound, where the full scan stops at the first version past it; this needs commits from different clocks closer together than the clocks disagree, and is accepted.
+        When `end_ts` predates every commit the earliest version is returned, as the full scan does.
+        Returns None when the log cannot be read this way, and the caller falls back to the full scan.
+        That includes Spark Connect sessions, a bound further back than the versions read, and a commit file without a commitInfo timestamp.
+        """
+        jvm = getattr(self._spark_session, "_jvm", None)
+        jsc = getattr(self._spark_session, "_jsc", None)
+        if jvm is None or jsc is None:
+            return None
+        try:
+            log_path = jvm.org.apache.hadoop.fs.Path(
+                location.rstrip("/") + "/_delta_log"
+            )
+            fs = log_path.getFileSystem(jsc.hadoopConfiguration())
+            # the listing carries each commit file's modification time
+            file_times = {
+                int(match.group(1)): int(status.getModificationTime())
+                for status in fs.listStatus(log_path)
+                if (match := self._DELTA_COMMIT_FILE.match(status.getPath().getName()))
+            }
+            versions = sorted(file_times, reverse=True)
+            if not versions:
+                return None
+            before = None
+            for version in versions[: self._DELTA_LOG_TAIL_MAX_VERSIONS]:
+                commit_ts = self._delta_commit_timestamp(jvm, fs, log_path, version)
+                if commit_ts is None:
+                    return None
+                if end_ts in (commit_ts, file_times[version]):
+                    return version
+                if before is None and commit_ts < end_ts:
+                    before = version
+                if commit_ts < end_ts - self._DELTA_CLOCK_SKEW_MS:
+                    return before
+            if before is not None:
+                return before
+            if len(versions) > self._DELTA_LOG_TAIL_MAX_VERSIONS:
+                return None
+            return versions[-1]
+        except Exception as e:
+            _logger.debug("Could not read the Delta log tail at %s: %s", location, e)
+            return None
+
+    def _delta_commit_timestamp(self, jvm, fs, log_path, version: int) -> int | None:
+        """The commitInfo timestamp of one commit file, or None when it has none."""
+        path = jvm.org.apache.hadoop.fs.Path(log_path, f"{version:020d}.json")
+        reader = jvm.java.io.BufferedReader(
+            jvm.java.io.InputStreamReader(fs.open(path), "UTF-8")
+        )
+        try:
+            for _ in range(self._DELTA_COMMIT_INFO_MAX_LINES):
+                line = reader.readLine()
+                if line is None:
+                    return None
+                if '"commitInfo"' not in line:
+                    continue
+                timestamp = json.loads(line).get("commitInfo", {}).get("timestamp")
+                return int(timestamp) if timestamp is not None else None
+            return None
+        finally:
+            reader.close()
+
+    def _delta_commit_file_time(self, jvm, fs, log_path, version: int) -> int:
+        """The modification time of one commit file, the clock `DeltaTable.history()` reports."""
+        path = jvm.org.apache.hadoop.fs.Path(log_path, f"{version:020d}.json")
+        return int(fs.getFileStatus(path).getModificationTime())
+
     def _get_delta_commits(self, location: str):
         """Get all commits from the Delta log.
 
@@ -373,7 +467,7 @@ class DeltaEngine:
         ascending, or None if the log cannot be read or is empty.
 
         The timestamps are the log's in-commit ``commitInfo.timestamp`` values,
-        the same clock the backend-recorded commit times are derived from.
+        the clock `_delta_version_at` resolves recorded commit times against.
         ``DeltaTable.history()`` is deliberately NOT used here: its timestamp
         column carries the commit-file modification time, which lags the
         in-commit timestamp (tens to hundreds of milliseconds on HopsFS), so
@@ -429,7 +523,9 @@ class DeltaEngine:
                 # its history() is already on the in-commit clock
                 from deltalake import DeltaTable as DeltaRsTable
 
-                history = DeltaRsTable(location, storage_options={}).history()
+                history = DeltaRsTable(
+                    location, storage_options=self._get_delta_rs_storage_options()
+                ).history()
                 commits = [
                     (
                         int(commit["version"]),
@@ -453,6 +549,42 @@ class DeltaEngine:
         """
         commits = self._get_delta_commits(location)
         return commits[0] if commits else None
+
+    def _delta_rs_table(self):
+        """The table opened with delta-rs, or None when no commit has created it."""
+        from deltalake import DeltaTable as DeltaRsTable
+        from deltalake.exceptions import TableNotFoundError
+
+        try:
+            return DeltaRsTable(
+                self._get_delta_rs_location(),
+                storage_options=self._get_delta_rs_storage_options() or None,
+            )
+        except TableNotFoundError:
+            return None
+
+    def _has_data(self) -> bool:
+        """Whether the table's current version holds a data file; a table created empty holds none."""
+        table = self._delta_rs_table()
+        return table is not None and bool(table.file_uris())
+
+    def _transaction_commit(self, app_id: str, version: int, search: int) -> int | None:
+        """The Delta version of the commit carrying the application transaction `(app_id, version)`, or None when the head does not carry it.
+
+        The log is read from the head back, at most `search` versions: the commit is the first version at which the transaction's version is `version`, which holds when each write uses a transaction version of its own.
+        """
+        table = self._delta_rs_table()
+        if table is None or table.transaction_version(app_id) != version:
+            return None
+        at = table.version()
+        for _ in range(search):
+            if at == 0:
+                return 0
+            table.load_as_version(at - 1)
+            if table.transaction_version(app_id) != version:
+                return at
+            at -= 1
+        return None
 
     def _delete_record(self, delete_df):
         partition_transforms._require_writable(self._feature_group)
@@ -663,6 +795,12 @@ class DeltaEngine:
         location = self._feature_group.prepare_spark_location()
         if write_options is None:
             write_options = {}
+        if write_options.get(self.REPLACE):
+            # Spark would pass the key on as a writer option and upsert instead.
+            raise FeatureStoreException(
+                "write_options['replace'] is supported on the Python engine only, "
+                "which writes Delta feature groups with delta-rs."
+            )
 
         if not _is_delta_table_at(self._spark_session, location):
             cluster_columns = self._cluster_columns()
@@ -833,6 +971,19 @@ class DeltaEngine:
                 opts["AWS_SESSION_TOKEN"] = connector.session_token
             if connector.region:
                 opts["AWS_REGION"] = connector.region
+            if connector.endpoint:
+                parts = urlparse(connector.endpoint)
+                if connector.path_style_access:
+                    opts["AWS_ENDPOINT_URL"] = connector.endpoint
+                    opts["AWS_VIRTUAL_HOSTED_STYLE_REQUEST"] = "false"
+                else:
+                    # object_store uses a virtual-hosted endpoint as given, so it has to name the bucket.
+                    opts["AWS_ENDPOINT_URL"] = (
+                        f"{parts.scheme}://{connector.bucket}.{parts.netloc}"
+                    )
+                    opts["AWS_VIRTUAL_HOSTED_STYLE_REQUEST"] = "true"
+                if parts.scheme == "http":
+                    opts["AWS_ALLOW_HTTP"] = "true"
             return opts
         if connector.type == sc.StorageConnector.ADLS:
             opts = {}
@@ -923,6 +1074,45 @@ class DeltaEngine:
             ]
         )
 
+    def _replace_predicate(self, replace: Any) -> str | None:
+        """The delta-rs overwrite predicate of a replace write, `None` to replace every row.
+
+        `write_options["replace"]` is `True` to replace every row of the table, or a date or datetime to replace the rows whose event time is at or after it, a naive datetime being UTC.
+        Either way the write is one Delta commit that keeps the feature group, its id and its history; a row in the data whose event time is before the bound fails the write.
+        The predicate is built from the typed bound, as `_as_ingest_date` does for OPTIMIZE: a string is refused rather than put into it.
+        A replace on an online-enabled feature group is refused, since it would leave the removed rows online.
+        """
+        if self._feature_group.online_enabled:
+            raise FeatureStoreException(
+                "write_options['replace'] rewrites the offline table only; feature group "
+                f"{self._feature_group.name} v{self._feature_group.version} is online "
+                "enabled, so the rows it removes would stay online."
+            )
+        if replace is True:
+            return None
+        if not isinstance(replace, datetime.date):
+            raise FeatureStoreException(
+                "write_options['replace'] must be True or a date or datetime, "
+                f"got {replace!r}."
+            )
+        event_time = self._feature_group.event_time
+        if not event_time:
+            raise FeatureStoreException(
+                f"Feature group {self._feature_group.name} v{self._feature_group.version} "
+                "has no event time to replace from; replace every row with "
+                "write_options['replace'] = True."
+            )
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", event_time):
+            raise FeatureStoreException(
+                f"Event time column {event_time!r} cannot be used in a replace predicate."
+            )
+        if not isinstance(replace, datetime.datetime):
+            replace = datetime.datetime.combine(replace, datetime.time())
+        elif replace.tzinfo is not None:
+            replace = replace.astimezone(datetime.timezone.utc)
+        # delta-rs casts the literal to the column's type: date, timestamp or timestamp_ntz.
+        return f"\"{event_time}\" >= '{replace.strftime('%Y-%m-%dT%H:%M:%S.%f')}'"
+
     def _write_delta_rs_dataset(
         self,
         dataset: pa.Table | pl.DataFrame | pd.DataFrame,
@@ -963,6 +1153,8 @@ class DeltaEngine:
             and str(write_options.get("mode", "")).lower() == self.APPEND
         )
         commit_properties = self._commit_properties(write_options)
+        replace = (write_options or {}).get(self.REPLACE)
+        replace_predicate = self._replace_predicate(replace) if replace else None
 
         try:
             fg_source_table = DeltaRsTable(location, storage_options=storage_options)
@@ -1001,6 +1193,19 @@ class DeltaEngine:
                             self.DELTA_ENABLE_CHANGE_DATA_FEED
                         )
                     }
+                )
+            if replace:
+                # Not a delete and an append: between those two commits a reader would see the rows gone.
+                deltars_write(
+                    location,
+                    dataset,
+                    mode="overwrite",
+                    predicate=replace_predicate,
+                    storage_options=storage_options or None,
+                    commit_properties=commit_properties,
+                )
+                return self._get_last_commit_metadata(
+                    self._spark_session, location, storage_options=storage_options
                 )
             if append_requested:
                 deltars_write(
@@ -1720,6 +1925,7 @@ class DeltaEngine:
         """
         data_ops = ["MERGE", "WRITE"]
         _logger.debug(f"Retrieving last commit metadata for Delta table at {base_path}")
+        table_size = None
 
         # --- Get commit history ---
         if spark_context is not None:
@@ -1791,6 +1997,9 @@ class DeltaEngine:
                 fg_source_table = DeltaTable.forPath(spark_context, base_path)
                 history = fg_source_table.history()
                 history_records = [r.asDict() for r in history.collect()]
+                table_size = DeltaEngine._table_size(
+                    lambda: fg_source_table.detail().select("sizeInBytes").first()[0]
+                )
             _logger.debug(f"history_records for {base_path}: {history_records}")
         else:
             try:
@@ -1806,6 +2015,13 @@ class DeltaEngine:
             )
             history_records = fg_source_table.history()
             _logger.debug(f"history_records for {base_path}: {history_records}")
+            table_size = DeltaEngine._table_size(
+                lambda: sum(
+                    fg_source_table.get_add_actions(flatten=True)
+                    .column("size_bytes")
+                    .to_pylist()
+                )
+            )
 
         if not history_records:
             return None
@@ -1826,10 +2042,25 @@ class DeltaEngine:
             f"Last commit: {last_commit['version']} at {last_commit['timestamp']}"
         )
 
-        return DeltaEngine._get_delta_feature_group_commit(last_commit, oldest_commit)
+        return DeltaEngine._get_delta_feature_group_commit(
+            last_commit, oldest_commit, table_size
+        )
 
     @staticmethod
-    def _get_delta_feature_group_commit(last_commit, oldest_commit):
+    def _table_size(read_size) -> int | None:
+        """Bytes of the table's live data files, which the backend sizes the statistics job from.
+
+        None when the size cannot be read: the commit is registered without one, as before.
+        """
+        try:
+            size = read_size()
+            return int(size) if size is not None else None
+        except Exception as e:
+            _logger.debug("Could not read the Delta table size: %s", e)
+            return None
+
+    @staticmethod
+    def _get_delta_feature_group_commit(last_commit, oldest_commit, table_size=None):
         _logger.debug(f"Extract info about the latest commit {last_commit}")
         operation = last_commit["operation"]
         commit_timestamp = util._convert_event_time_to_timestamp(
@@ -1884,4 +2115,5 @@ class DeltaEngine:
             rows_updated=rows_updated,
             rows_deleted=rows_deleted,
             last_active_commit_time=oldest_commit_timestamp,
+            table_size=table_size,
         )

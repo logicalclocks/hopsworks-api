@@ -31,7 +31,7 @@ hops agent logs my_agent         # startup and request errors land here
 
 ## Write the entry script
 
-Build the agent with the framework of your choice and wrap it in `AgentApp` from `hopsworks_agents.protocol`. `AgentApp` is a FastAPI app that speaks **AG-UI**, the open agent–user interaction protocol, plus Hopsworks' extensions: the chat panel detects it from its manifest, `/v1/run` (AG-UI runs) and `/v1/chat` (one JSON reply) are served, health and readiness probes exist, CORS is on, and when tracing is enabled on the deployment the library wires OpenTelemetry itself. The script runs as a program in the pod, so serve the app on port 8080 in its main block.
+Build the agent with the framework of your choice and wrap it in `AgentApp` from `hopsworks_agents.protocol`. `AgentApp` is a FastAPI app that speaks **AG-UI**, the open agent–user interaction protocol, plus Hopsworks' extensions: the chat panel detects it from its manifest, `/v1/run` (AG-UI runs) and `/v1/chat` (one JSON reply) are served, health and readiness probes exist, CORS is on, and when tracing is enabled on the deployment the library wires OpenTelemetry itself. The same app is also an A2A 1.0 agent (the Agent Card at `/.well-known/agent-card.json`, JSON-RPC at `/a2a`, REST under `/a2a/rest`), so another agent or any A2A client can call it with the same credential; `a2a=False` switches that off. The script runs as a program in the pod, so serve the app on port 8080 in its main block.
 
 ```python
 # my_agent.py
@@ -243,6 +243,13 @@ Check with `hops agent info my_agent` (the **Framework** and **Chat contract** r
 `deploy_agent` here is model serving's call (`project.get_model_serving().deploy_agent(...)` takes the same arguments) returning an `Agent`. `agent.deployment` is the `hsml` deployment for resources, scaling and describe.
 
 An agent scales like a model deployment: pass `scaling_configuration=PredictorScalingConfig(...)` to `deploy_agent` (instances, the metric and its target; `min_instances=0` rests at zero when idle and wakes on the first request, the SDK's default minimum being 1). The choices and their rules are in [hops-autoscaling](../../scaling/hops-autoscaling/SKILL.md).
+
+### Let the deployed agent use Hopsworks skills
+
+- `AgentApp` selects all packaged playbooks by default, whatever the framework. Pick `platform_skills="none"`, `"all"`, or a list of folder names from the installed package. Omit `hops-trino-sql` if the agent already has a SQL tool. The environment equivalent is `HOPSWORKS_AGENT_SKILLS=all|none|name1,name2`; code takes precedence. Keep `skills=` on `AgentApp` for the A2A Agent Card.
+- Set `skills = agent_app.platform_skills`. For Claude, pass `ClaudeAgentOptions(**skills.claude_options(), allowed_tools=["Bash(hops *)"])`. Use Claude Agent SDK 0.1.62 or later and open a fresh client per handler invocation. Selected packaged skills are staged without tool grants. Project-owned skills and any tool grants they declare remain active for every platform selection. Scope Bash to the commands the agent should run with its deployment credential.
+- For LangGraph, LlamaIndex, OpenAI Agents or custom handlers, the same selection applies but these frameworks have no skill loader. Add `skills.catalogue()` to the system prompt, register `skills.read_skill(name, path="SKILL.md")` as a tool for reading the playbook and relative references, and supply tools for the CLI operations that agent should perform.
+- A serving pod supplies `REST_ENDPOINT`, the project identity and a credential mount (`SECRETS_DIR=/keys`). The internal SDK client tries `token.jwt` then `api.key`; deployments mount their own `api.key`. Check access with `hops job list` inside the agent container.
 
 ### Git-backed agents
 

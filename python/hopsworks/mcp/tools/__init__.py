@@ -21,4 +21,5 @@ from .feature_group import FeatureGroupTools as FeatureGroupTools
 from .jobs import JobTools as JobTools
 from .ontology import OntologyTools as OntologyTools
 from .project import ProjectTools as ProjectTools
+from .semantic_layer import SemanticLayerTools as SemanticLayerTools
 from .terminal import TerminalTools as TerminalTools

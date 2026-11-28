@@ -76,7 +76,7 @@ python = [
     "confluent-kafka<=2.15.1",
     "fastavro>=1.4.11,<=1.12.1",
     "tqdm",
-    "hops-deltalake==1.4.0-post121; sys_platform == 'linux' or (sys_platform == 'darwin' and platform_machine == 'arm64')",
+    "hops-deltalake==1.4.0-post122; sys_platform == 'linux' or (sys_platform == 'darwin' and platform_machine == 'arm64')",
     "pyiceberg>=0.11.0,<0.13.0",
     "httpx<=0.28.1",
 ]
@@ -98,6 +98,10 @@ dev-no-opt = [
     "pytest==7.4.4",
     "pytest-mock==3.12.0",
     "pytest-cov>=4.0",
+    # the A2A task stores are tested on SQLite through SQLAlchemy's async engine.
+    # <0.22: in 0.22 a second close of a connection never returns, which hangs
+    # the A2A tests (https://github.com/omnilib/aiosqlite/issues/403)
+    "aiosqlite>=0.20,<0.22",
     "ruff==0.15.6",
     "docsig==0.79.0",
     "pyspark==4.1.1",
@@ -112,6 +116,10 @@ dev-pandas1 = [
     "pytest==7.4.4",
     "pytest-mock==3.12.0",
     "pytest-cov>=4.0",
+    # the A2A task stores are tested on SQLite through SQLAlchemy's async engine.
+    # <0.22: in 0.22 a second close of a connection never returns, which hangs
+    # the A2A tests (https://github.com/omnilib/aiosqlite/issues/403)
+    "aiosqlite>=0.20,<0.22",
     "ruff==0.15.6",
     "docsig==0.79.0",
     "pyspark==4.1.1",
@@ -167,6 +175,16 @@ agents = [
     # Pinned to a minor version so an upstream change to the protocol fails our
     # tests rather than a deployed agent.
     "ag-ui-protocol>=1.0.0,<1.1",
+    # A2A (Agent2Agent) 1.0: the card, the JSON-RPC and REST bindings, the task
+    # store and push delivery are the reference implementation's. Pinned to the
+    # minor version, as AG-UI is: the adapter builds on 1.3 internals (the V2
+    # request handler, the request-context builder, the compat card), which a
+    # minor release may move.
+    "a2a-sdk[fastapi,signing,encryption]>=1.3.0,<1.4",
+    # The async half of SQLAlchemy, which the A2A task stores on the project's
+    # online database run on. SQLAlchemy 2 itself comes with agents-memory, and
+    # the driver is the aiomysql build hopsworks already depends on.
+    "greenlet>=3.0",
     "opentelemetry-sdk>=1.0.0",
     "opentelemetry-exporter-otlp-proto-http>=1.0.0",
 ]

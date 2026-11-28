@@ -10,6 +10,7 @@ class TAGS:
     ENVIRONMENT = "environment"
     JOB = "job"
     ONTOLOGY = "ontology"
+    SEMANTIC_LAYER = "semantic_layer"
     SYSTEM = "system"
     TERMINAL = "terminal"
 

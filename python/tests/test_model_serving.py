@@ -126,6 +126,30 @@ class TestTracingForwarding:
         # Assert
         assert mock_for_model.call_args.kwargs["triton_image_tag"] == "26.09-py3"
 
+    def test_create_predictor_forwards_loading_strategy(self, ms, mocker):
+        # Arrange
+        model = mocker.Mock()
+        model._get_default_serving_name.return_value = "my_model"
+        mock_for_model = mocker.patch("hsml.model_serving.Predictor.for_model")
+
+        # Act
+        ms.create_predictor(model, loading_strategy="RUNAI_STREAMER")
+
+        # Assert
+        assert mock_for_model.call_args.kwargs["loading_strategy"] == "RUNAI_STREAMER"
+
+    def test_create_predictor_sends_no_loading_strategy_by_default(self, ms, mocker):
+        # Arrange
+        model = mocker.Mock()
+        model._get_default_serving_name.return_value = "my_model"
+        mock_for_model = mocker.patch("hsml.model_serving.Predictor.for_model")
+
+        # Act
+        ms.create_predictor(model)
+
+        # Assert
+        assert mock_for_model.call_args.kwargs["loading_strategy"] is None
+
     def test_create_endpoint_forwards_knative_mode(self, ms, mocker):
         # Arrange
         mock_for_server = mocker.patch("hsml.model_serving.Predictor.for_server")
@@ -951,6 +975,17 @@ class TestOpenAI:
 
         with pytest.raises(ModelServingException, match="namespace"):
             ms.get_openai_url()
+
+    def test_get_anthropic_url_appends_anthropic_to_the_openai_url(self, istio):
+        ms = model_serving.ModelServing("proj", 1, project_namespace="ns")
+
+        assert ms.get_anthropic_url() == "https://istio.example.com/v1/ns/v1/anthropic"
+
+    def test_get_anthropic_url_is_none_without_istio(self, mocker):
+        mocker.patch("hopsworks_common.client.istio._get_instance", return_value=None)
+        ms = model_serving.ModelServing("proj", 1, project_namespace="ns")
+
+        assert ms.get_anthropic_url() is None
 
     def test_project_namespace_property(self, ms):
         assert ms.project_namespace is None

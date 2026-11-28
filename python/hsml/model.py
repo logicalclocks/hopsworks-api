@@ -392,6 +392,7 @@ class Model:
         knative_mode: bool | None = None,
         tracing: DeploymentTracingConfig | dict | None = None,
         triton_image_tag: str | None = None,
+        loading_strategy: str | None = None,
     ) -> deployment.Deployment:
         """Deploy the model.
 
@@ -474,6 +475,10 @@ class Model:
             feature_logging: Feature logging configuration for the predictor and its feature-log sidecar; see [`DeploymentLoggingConfig`][hsml.deployment_logging_config.DeploymentLoggingConfig].
                 Fields left unset keep the platform defaults.
             knative_mode: Whether to deploy in KServe Knative mode.
+                Knative mode is deprecated since 5.3 and removed in 5.4; a 5.3 cluster refuses it unless an administrator allows it, and passing `True` warns.
+                Convert an existing Knative deployment while it is stopped with `deployment.knative_mode = False; deployment.save()`.
+                Stop a running one first with `deployment.stop()` and start it again with `deployment.start()`, so it restarts once; a stopped one stays stopped.
+                Knative-only scaling settings are dropped and Standard defaults fill the gaps.
                 `None` (default) lets the backend decide: a new deployment runs in Standard mode, which KEDA scales (with scale-to-zero when idle) wherever KEDA is installed; on an update, `None` keeps the deployment's current mode.
                 Standard mode keeps at least one instance while active and autoscales between `min_instances` and `max_instances` (default: CPU at 80% up to the cluster maximum; the vLLM engine metrics are available under KEDA).
                 A predictor without a transformer may also scale on `concurrency` or `rps` (measured by the KEDA HTTP add-on, not for vLLM) and scales to zero when idle with `min_instances=0`; the SDK sends a minimum of 1 unless you set it (the UI defaults a new deployment to 0 where KEDA is installed), and with a transformer, or without KEDA, the minimum is 1.
@@ -487,6 +492,8 @@ class Model:
                 On an update, `None` means "unchanged": the deployment keeps its current tag, so moving it to the cluster default takes naming that tag explicitly.
                 A deployment also keeps its tag after an admin stops advertising it.
                 Ignored for non-Triton model servers.
+            loading_strategy: How the model server reads the model files.
+                See [`Predictor.loading_strategy`][hsml.predictor.Predictor.loading_strategy] for supported values, requirements, and defaults.
 
         Returns:
             The deployment metadata object of a new or existing deployment.
@@ -500,6 +507,9 @@ class Model:
 
         if name is None:
             name = self._get_default_serving_name()
+
+        if knative_mode:
+            util._warn_knative_mode_deprecated()
 
         predictor = Predictor.for_model(
             self,
@@ -526,6 +536,7 @@ class Model:
             knative_mode=knative_mode,
             tracing=tracing,
             triton_image_tag=triton_image_tag,
+            loading_strategy=loading_strategy,
         )
 
         return predictor.deploy()

@@ -16,7 +16,7 @@
 import os
 import sys
 import types
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest import mock
 
@@ -2024,6 +2024,14 @@ class TestDeltaEngine:
         spark.sql.assert_called_once()
         assert "VACUUM '/loc' RETAIN 24 HOURS" in spark.sql.call_args[0][0]
 
+    def test_table_size_unreadable_leaves_it_unset(self):
+        # a commit is registered without a size rather than failing the write
+        def unreadable():
+            raise RuntimeError("no detail")
+
+        assert DeltaEngine._table_size(unreadable) is None
+        assert DeltaEngine._table_size(lambda: 1734) == 1734
+
     def test_get_last_commit_metadata_importerror_spark(self, monkeypatch, mocker):
         # Arrange — classic (non-Connect) Spark session that can't import
         # delta-spark; the engine should raise a clear ImportError.
@@ -2085,6 +2093,10 @@ class TestDeltaEngine:
 
         # Patch DeltaTable
         mocker.patch("delta.tables.DeltaTable.forPath", return_value=mock_delta_table)
+        # the size of the table's live files, read from the table detail
+        mock_delta_table.detail.return_value.select.return_value.first.return_value = [
+            4096
+        ]
 
         # Act
         result = DeltaEngine._get_last_commit_metadata(
@@ -2095,7 +2107,7 @@ class TestDeltaEngine:
         assert result == "result"
         mocker_get_delta_feature_group_commit.assert_called_once()
         mocker_get_delta_feature_group_commit.assert_called_once_with(
-            mock_history_data[1], mock_history_data[0]
+            mock_history_data[1], mock_history_data[0], 4096
         )
 
     def test_get_last_commit_metadata_spark_connect(self, mocker):
@@ -2154,7 +2166,7 @@ class TestDeltaEngine:
         mock_spark.read.json.assert_called_once_with("s3://some/path/_delta_log/*.json")
         assert result == "result"
         mocker_get_delta_feature_group_commit.assert_called_once_with(
-            mock_history_data[1], mock_history_data[0]
+            mock_history_data[1], mock_history_data[0], None
         )
 
     def test_get_last_commit_metadata_deltars(self, mocker):
@@ -2175,6 +2187,11 @@ class TestDeltaEngine:
 
         mock_delta_rs_table = mocker.MagicMock()
         mock_delta_rs_table.history.return_value = mock_history_data
+        # the sizes of the table's live files, from its add actions
+        mock_delta_rs_table.get_add_actions.return_value.column.return_value.to_pylist.return_value = [
+            100,
+            200,
+        ]
         fake_deltalake.DeltaTable.return_value = mock_delta_rs_table
 
         mocker_get_delta_feature_group_commit = mocker.patch(
@@ -2189,7 +2206,7 @@ class TestDeltaEngine:
         assert result == "result"
         mocker_get_delta_feature_group_commit.assert_called_once()
         mocker_get_delta_feature_group_commit.assert_called_once_with(
-            mock_history_data[1], mock_history_data[0]
+            mock_history_data[1], mock_history_data[0], 300
         )
 
     def test_get_last_commit_metadata_empty_history(self, mocker):
@@ -2202,6 +2219,11 @@ class TestDeltaEngine:
 
         mock_delta_rs_table = mocker.MagicMock()
         mock_delta_rs_table.history.return_value = mock_history_data
+        # the sizes of the table's live files, from its add actions
+        mock_delta_rs_table.get_add_actions.return_value.column.return_value.to_pylist.return_value = [
+            100,
+            200,
+        ]
         fake_deltalake.DeltaTable.return_value = mock_delta_rs_table
 
         mocker_get_delta_feature_group_commit = mocker.patch(
@@ -2228,6 +2250,11 @@ class TestDeltaEngine:
 
         mock_delta_rs_table = mocker.MagicMock()
         mock_delta_rs_table.history.return_value = mock_history_data
+        # the sizes of the table's live files, from its add actions
+        mock_delta_rs_table.get_add_actions.return_value.column.return_value.to_pylist.return_value = [
+            100,
+            200,
+        ]
         fake_deltalake.DeltaTable.return_value = mock_delta_rs_table
 
         mocker_get_delta_feature_group_commit = mocker.patch(
@@ -2242,7 +2269,7 @@ class TestDeltaEngine:
         assert result == "result"
         mocker_get_delta_feature_group_commit.assert_called_once()
         mocker_get_delta_feature_group_commit.assert_called_once_with(
-            mock_history_data[0], mock_history_data[0]
+            mock_history_data[0], mock_history_data[0], 300
         )
 
     def test_get_last_commit_metadata_one_history_entry_optimize(self, mocker):
@@ -2261,6 +2288,11 @@ class TestDeltaEngine:
 
         mock_delta_rs_table = mocker.MagicMock()
         mock_delta_rs_table.history.return_value = mock_history_data
+        # the sizes of the table's live files, from its add actions
+        mock_delta_rs_table.get_add_actions.return_value.column.return_value.to_pylist.return_value = [
+            100,
+            200,
+        ]
         fake_deltalake.DeltaTable.return_value = mock_delta_rs_table
 
         mocker_get_delta_feature_group_commit = mocker.patch(
@@ -2985,3 +3017,562 @@ def test_commit_properties_become_a_delta_application_transaction(monkeypatch):
         ("fg/chunk/a", 1),
         ("fg/chunk/b", 1),
     ]
+
+
+class TestDeltaVersionAt:
+    """The log-tail version resolution reads the newest commit files first."""
+
+    @pytest.fixture(autouse=True)
+    def _client(self, mocker):
+        mocker.patch("hopsworks_common.client._get_instance")
+        # the constructor also configures delta-rs from the feature store's connector
+        mocker.patch.object(DeltaEngine, "_setup_delta_rs")
+
+    @staticmethod
+    def _engine_with_log(
+        mocker, commit_timestamps_by_version, extra_files=(), file_times_by_version=None
+    ):
+        # The JVM gateway is emulated with mocks: a log listing plus one reader per file.
+        # A commit file is written after its commitInfo timestamp, so its time defaults to a little later.
+        file_times = {
+            version: (timestamp or 0) + 7
+            for version, timestamp in commit_timestamps_by_version.items()
+        }
+        file_times.update(file_times_by_version or {})
+        files = [f"{version:020d}.json" for version in commit_timestamps_by_version]
+        files.extend(extra_files)
+        statuses = []
+        for name in files:
+            status = mocker.Mock()
+            status.getPath.return_value.getName.return_value = name
+            version = name.split(".")[0]
+            status.getModificationTime.return_value = (
+                file_times[int(version)] if name == f"{version}.json" else 0
+            )
+            statuses.append(status)
+        fs = mocker.Mock()
+        fs.listStatus.return_value = statuses
+        opened = []
+
+        def open_file(path):
+            opened.append(path.name)
+            return mocker.Mock()
+
+        fs.open.side_effect = open_file
+
+        def make_path(*args):
+            path = mocker.Mock()
+            path.name = args[-1] if len(args) > 1 else args[0]
+            path.getFileSystem.return_value = fs
+            return path
+
+        jvm = mocker.Mock()
+        jvm.org.apache.hadoop.fs.Path.side_effect = make_path
+
+        def make_reader(_stream_reader):
+            reader = mocker.Mock()
+            name = opened[-1]
+            version = int(name.split(".")[0])
+            timestamp = commit_timestamps_by_version[version]
+            lines = ['{"add": {"path": "part-0.parquet"}}']
+            if timestamp is not None:
+                lines.append(
+                    f'{{"commitInfo": {{"timestamp": {timestamp}, "operation": "WRITE"}}}}'
+                )
+            lines.append(None)
+            reader.readLine.side_effect = lines
+            return reader
+
+        jvm.java.io.BufferedReader.side_effect = make_reader
+        session = mocker.Mock()
+        session._jvm = jvm
+        session._jsc = mocker.Mock()
+        fg = mocker.Mock()
+        fg.name, fg.version = "fg", 1
+        # the constructor configures a real session; the mock is attached afterwards
+        engine = DeltaEngine(1, "fs", fg, None, None)
+        engine._spark_session = session
+        return engine, opened
+
+    def test_latest_commit_needs_one_file(self, mocker):
+        engine, opened = self._engine_with_log(mocker, {0: 1000, 1: 2000, 2: 3000})
+
+        assert engine._delta_version_at("hdfs:///fg", 3000) == 2
+        assert opened == ["00000000000000000002.json"]
+
+    def test_walks_back_until_a_commit_at_or_before_the_end_time(self, mocker):
+        engine, opened = self._engine_with_log(mocker, {0: 1000, 1: 2000, 2: 3000})
+
+        assert engine._delta_version_at("hdfs:///fg", 2500) == 1
+        # within the clock skew of the bound an older version may still be the one recorded at it
+        assert opened == [
+            "00000000000000000002.json",
+            "00000000000000000001.json",
+            "00000000000000000000.json",
+        ]
+
+    def test_the_walk_stops_a_clock_skew_below_the_bound(self, mocker):
+        hour = 3600 * 1000
+        engine, opened = self._engine_with_log(
+            mocker, {0: 1 * hour, 1: 2 * hour, 2: 3 * hour}
+        )
+
+        assert engine._delta_version_at("hdfs:///fg", 3 * hour - 1) == 1
+        assert opened == ["00000000000000000002.json", "00000000000000000001.json"]
+
+    def test_a_recorded_commit_time_below_a_newer_backdated_version_resolves_to_its_version(
+        self, mocker
+    ):
+        # version 3 was written by a writer with a clock behind version 2's, so it is stamped before it
+        engine, _ = self._engine_with_log(mocker, {0: 900, 1: 1000, 2: 1200, 3: 950})
+
+        assert engine._delta_version_at("hdfs:///fg", 1000) == 1
+
+    def test_a_commit_file_time_resolves_to_its_version(self, mocker):
+        # a Spark writer records the commit file's time, after the commitInfo timestamp
+        engine, opened = self._engine_with_log(
+            mocker, {0: 1000, 1: 2000, 2: 3000}, file_times_by_version={1: 2100}
+        )
+
+        assert engine._delta_version_at("hdfs:///fg", 2100) == 1
+        assert opened == ["00000000000000000002.json", "00000000000000000001.json"]
+
+    def test_a_skewed_older_commit_does_not_hide_the_version_that_recorded_the_bound(
+        self, mocker
+    ):
+        # version 1 was written by a writer with a clock ahead of version 2's writer
+        engine, _ = self._engine_with_log(mocker, {0: 1000, 1: 3500, 2: 3000, 3: 4000})
+
+        assert engine._delta_version_at("hdfs:///fg", 3000) == 2
+
+    def test_end_time_before_every_commit_pins_the_earliest_version(self, mocker):
+        engine, _ = self._engine_with_log(mocker, {3: 1000, 4: 2000})
+
+        assert engine._delta_version_at("hdfs:///fg", 10) == 3
+
+    def test_checkpoints_and_compacted_files_are_not_commits(self, mocker):
+        engine, opened = self._engine_with_log(
+            mocker,
+            {0: 1000, 1: 2000},
+            extra_files=[
+                "00000000000000000001.checkpoint.parquet",
+                "00000000000000000002.checkpoint.0000000000000000abcd.json",
+                "00000000000000000000.00000000000000000001.compacted.json",
+                "_last_checkpoint",
+            ],
+        )
+
+        assert engine._delta_version_at("hdfs:///fg", 5000) == 1
+        assert opened == ["00000000000000000001.json", "00000000000000000000.json"]
+
+    def test_a_commit_file_without_commit_info_leaves_the_version_to_the_full_scan(
+        self, mocker
+    ):
+        # commitInfo past the line limit reads as none; skipping it would pin the version before it
+        engine, _ = self._engine_with_log(mocker, {0: 1000, 1: None, 2: 3000})
+
+        assert engine._delta_version_at("hdfs:///fg", 2500) is None
+
+    def test_a_bound_further_back_than_the_tail_leaves_the_version_to_the_full_scan(
+        self, mocker
+    ):
+        engine, opened = self._engine_with_log(mocker, {v: 1000 + v for v in range(10)})
+        engine._DELTA_LOG_TAIL_MAX_VERSIONS = 3
+
+        assert engine._delta_version_at("hdfs:///fg", 1005) is None
+        assert len(opened) == 3
+        # within the tail the version is found
+        assert engine._delta_version_at("hdfs:///fg", 1007) == 7
+
+    def test_without_a_jvm_the_caller_falls_back(self, mocker):
+        fg = mocker.Mock()
+        fg.name, fg.version = "fg", 1
+        engine = DeltaEngine(1, "fs", fg, None, None)
+        engine._spark_session = mocker.Mock(spec=[])  # Spark Connect: no _jvm
+
+        assert engine._delta_version_at("hdfs:///fg", 1000) is None
+
+    def test_read_options_use_the_tail_before_the_full_scan(self, mocker):
+        fg = mocker.Mock()
+        fg.name, fg.version = "fg", 1
+        engine = DeltaEngine(1, "fs", fg, None, None)
+        mocker.patch.object(engine, "_delta_version_at", return_value=7)
+        full_scan = mocker.patch.object(engine, "_get_delta_commits")
+        alias = mocker.Mock()
+        alias.left_feature_group_start_timestamp = None
+        alias.left_feature_group_end_timestamp = 3000
+
+        options = engine._setup_delta_read_opts(alias, location="hdfs:///fg")
+
+        assert options == {engine.DELTA_QUERY_TIME_TRAVEL_AS_OF_VERSION: 7}
+        full_scan.assert_not_called()
+
+    def test_read_options_fall_back_to_the_full_scan(self, mocker):
+        fg = mocker.Mock()
+        fg.name, fg.version = "fg", 1
+        engine = DeltaEngine(1, "fs", fg, None, None)
+        mocker.patch.object(engine, "_delta_version_at", return_value=None)
+        mocker.patch.object(
+            engine, "_get_delta_commits", return_value=[(0, 1000), (1, 2000)]
+        )
+        alias = mocker.Mock()
+        alias.left_feature_group_start_timestamp = None
+        alias.left_feature_group_end_timestamp = 1500
+
+        options = engine._setup_delta_read_opts(alias, location="hdfs:///fg")
+
+        assert options == {engine.DELTA_QUERY_TIME_TRAVEL_AS_OF_VERSION: 0}
+
+
+class TestDeltaRsStorageOptionsS3:
+    @staticmethod
+    def _options(mocker, **connector_fields):
+        from hsfs import storage_connector
+
+        _patch_client(mocker, is_external=False)
+        _patch_apis(mocker)
+        fg = _make_fg("s3://landing/fg")
+        fg.storage_connector = storage_connector.S3Connector(
+            id=1,
+            name="s3",
+            featurestore_id=1,
+            bucket="landing",
+            access_key="ak",
+            secret_key="sk",
+            region="us-east-1",
+            **connector_fields,
+        )
+        engine = DeltaEngine(
+            feature_store_id=1,
+            feature_store_name="fs",
+            feature_group=fg,
+            spark_session=None,
+            spark_context=None,
+        )
+        return engine._get_delta_rs_storage_options()
+
+    def test_aws_data_source_gets_only_credentials_and_region(self, mocker):
+        assert self._options(mocker) == {
+            "AWS_ACCESS_KEY_ID": "ak",
+            "AWS_SECRET_ACCESS_KEY": "sk",
+            "AWS_REGION": "us-east-1",
+        }
+
+    def test_path_style_endpoint_is_used_as_given(self, mocker):
+        options = self._options(
+            mocker, endpoint="https://s3.example.com:9021", path_style_access=True
+        )
+
+        assert options["AWS_ENDPOINT_URL"] == "https://s3.example.com:9021"
+        assert options["AWS_VIRTUAL_HOSTED_STYLE_REQUEST"] == "false"
+        assert "AWS_ALLOW_HTTP" not in options
+
+    def test_virtual_hosted_endpoint_names_the_bucket(self, mocker):
+        options = self._options(mocker, endpoint="https://s3.example.com:9021")
+
+        assert options["AWS_ENDPOINT_URL"] == "https://landing.s3.example.com:9021"
+        assert options["AWS_VIRTUAL_HOSTED_STYLE_REQUEST"] == "true"
+
+    def test_http_endpoint_allows_http(self, mocker):
+        options = self._options(
+            mocker,
+            endpoint="http://minio.hopsworks.svc.cluster.local:9000",
+            path_style_access=True,
+        )
+
+        assert options["AWS_ALLOW_HTTP"] == "true"
+
+
+class TestReplaceWrite:
+    """`write_options["replace"]` on a local delta-rs table: one overwrite commit, with a predicate built from a typed bound."""
+
+    @pytest.fixture
+    def deltalake(self, monkeypatch):
+        # The fake goes first: other tests leave one in sys.modules, and importorskip
+        # would find it and not skip where there is no real deltalake.
+        monkeypatch.delitem(sys.modules, "deltalake", raising=False)
+        monkeypatch.delitem(sys.modules, "deltalake.exceptions", raising=False)
+        return pytest.importorskip("deltalake")
+
+    @pytest.fixture
+    def engine(self, mocker, tmp_path, deltalake):
+        _patch_client(mocker, is_external=False)
+        fg = _make_fg(str(tmp_path))
+        fg.primary_key = ["country"]
+        fg.event_time = "metric_time__day"
+        fg.partition_key = []
+        fg.online_enabled = False
+        engine = DeltaEngine(1, "fs", fg, None, None)
+        mocker.patch.object(
+            engine, "_get_delta_rs_location", return_value=str(tmp_path)
+        )
+        mocker.patch.object(engine, "_get_delta_rs_storage_options", return_value={})
+        mocker.patch.object(engine, "_cluster_columns", return_value=[])
+        return engine
+
+    @staticmethod
+    def _table(rows, time_type=None):
+        time_type = time_type or pa.timestamp("us")
+        return pa.table(
+            {
+                "country": pa.array([r[0] for r in rows], pa.string()),
+                "metric_time__day": pa.array([r[1] for r in rows], time_type),
+                "revenue": pa.array([r[2] for r in rows], pa.float64()),
+            }
+        )
+
+    @staticmethod
+    def _rows(location, deltalake):
+        table = deltalake.DeltaTable(location).to_pyarrow_table()
+        return sorted(
+            (r["country"], r["metric_time__day"], r["revenue"])
+            for r in table.to_pylist()
+        )
+
+    def _seed(self, engine, deltalake, time_type=None, day=None):
+        day = day or (lambda d: datetime(2026, 11, d))
+        deltalake.write_deltalake(
+            engine._get_delta_rs_location(),
+            self._table(
+                [("SE", day(1), 1.0), ("SE", day(2), 2.0), ("NO", day(3), 3.0)],
+                time_type,
+            ),
+        )
+
+    def test_true_replaces_every_row_in_one_commit(self, engine, deltalake):
+        self._seed(engine, deltalake)
+        location = engine._get_delta_rs_location()
+        before = deltalake.DeltaTable(location).version()
+
+        commit = engine._write_delta_rs_dataset(
+            self._table([("DK", datetime(2026, 11, 5), 5.0)]),
+            write_options={"replace": True},
+        )
+
+        assert self._rows(location, deltalake) == [("DK", datetime(2026, 11, 5), 5.0)]
+        assert deltalake.DeltaTable(location).version() == before + 1
+        assert commit.rows_inserted == 1
+
+    def test_an_empty_dataset_replaces_every_row_with_nothing(self, engine, deltalake):
+        self._seed(engine, deltalake)
+
+        engine._write_delta_rs_dataset(self._table([]), write_options={"replace": True})
+
+        assert self._rows(engine._get_delta_rs_location(), deltalake) == []
+
+    @pytest.mark.parametrize(
+        "bound",
+        [
+            datetime(2026, 11, 2),
+            date(2026, 11, 2),
+            datetime(2026, 11, 2, 1, 0, tzinfo=timezone(timedelta(hours=1))),
+        ],
+        ids=["naive_is_utc", "date", "aware_is_converted_to_utc"],
+    )
+    def test_a_bound_replaces_only_the_rows_at_or_after_it(
+        self, engine, deltalake, bound
+    ):
+        self._seed(engine, deltalake)
+
+        engine._write_delta_rs_dataset(
+            self._table([("NO", datetime(2026, 11, 3), 30.0)]),
+            write_options={"replace": bound},
+        )
+
+        # SE on the 2nd is gone although the new rows do not name it; the 1st is untouched.
+        assert self._rows(engine._get_delta_rs_location(), deltalake) == [
+            ("NO", datetime(2026, 11, 3), 30.0),
+            ("SE", datetime(2026, 11, 1), 1.0),
+        ]
+
+    def test_a_date_event_time_takes_the_same_bound(self, engine, deltalake):
+        self._seed(engine, deltalake, pa.date32(), day=lambda d: date(2026, 11, d))
+
+        engine._write_delta_rs_dataset(
+            self._table([], pa.date32()), write_options={"replace": date(2026, 11, 3)}
+        )
+
+        assert self._rows(engine._get_delta_rs_location(), deltalake) == [
+            ("SE", date(2026, 11, 1), 1.0),
+            ("SE", date(2026, 11, 2), 2.0),
+        ]
+
+    def test_a_row_before_the_bound_fails_the_write_and_changes_nothing(
+        self, engine, deltalake
+    ):
+        self._seed(engine, deltalake)
+        location = engine._get_delta_rs_location()
+        before = self._rows(location, deltalake)
+        from deltalake.exceptions import DeltaError
+
+        with pytest.raises(DeltaError, match="Invalid data"):
+            engine._write_delta_rs_dataset(
+                self._table([("SE", datetime(2026, 11, 1), 9.0)]),
+                write_options={"replace": datetime(2026, 11, 2)},
+            )
+
+        assert self._rows(location, deltalake) == before
+
+    def test_the_first_write_creates_the_table(self, engine, deltalake):
+        engine._write_delta_rs_dataset(
+            self._table([("SE", datetime(2026, 11, 1), 1.0)]),
+            write_options={"replace": datetime(2026, 11, 1)},
+        )
+
+        assert self._rows(engine._get_delta_rs_location(), deltalake) == [
+            ("SE", datetime(2026, 11, 1), 1.0)
+        ]
+
+    def test_save_records_the_feature_group_commit(self, engine, deltalake, mocker):
+        self._seed(engine, deltalake)
+        commit = mocker.patch("hsfs.core.feature_group_api.FeatureGroupApi._commit")
+
+        engine._save_delta_fg(
+            pd.DataFrame(
+                {
+                    "country": ["SE", "NO"],
+                    "metric_time__day": pd.to_datetime(["2026-11-04", "2026-11-04"]),
+                    "revenue": [4.0, 5.0],
+                }
+            ),
+            write_options={"replace": True},
+        )
+
+        fg, fg_commit = commit.call_args.args
+        assert fg is engine._feature_group
+        assert fg_commit.rows_inserted == 2
+
+    @pytest.mark.parametrize(
+        ("value", "message"),
+        [
+            ("2026-11-02' OR '1'='1", "must be True or a date or datetime"),
+            (1794050000, "must be True or a date or datetime"),
+        ],
+    )
+    def test_a_bound_that_is_not_a_date_is_refused(self, engine, value, message):
+        with pytest.raises(FeatureStoreException, match=message):
+            engine._replace_predicate(value)
+
+    def test_the_predicate_is_built_from_the_typed_bound(self, engine):
+        assert engine._replace_predicate(True) is None
+        assert engine._replace_predicate(datetime(2026, 11, 2, 3, 4, 5, 6)) == (
+            "\"metric_time__day\" >= '2026-11-02T03:04:05.000006'"
+        )
+
+    def test_a_bound_needs_an_event_time(self, engine):
+        engine._feature_group.event_time = None
+
+        with pytest.raises(FeatureStoreException, match="no event time"):
+            engine._replace_predicate(date(2026, 11, 2))
+
+    def test_an_event_time_name_outside_identifiers_is_refused(self, engine):
+        engine._feature_group.event_time = 'day" OR 1=1 --'
+
+        with pytest.raises(FeatureStoreException, match="cannot be used"):
+            engine._replace_predicate(date(2026, 11, 2))
+
+    def test_an_online_feature_group_is_refused(self, engine):
+        engine._feature_group.online_enabled = True
+
+        with pytest.raises(FeatureStoreException, match="online"):
+            engine._replace_predicate(True)
+
+    def test_spark_refuses_rather_than_upserting(self, mocker):
+        _patch_client(mocker, is_external=False)
+        spark = mocker.MagicMock()
+        engine = DeltaEngine(1, "fs", _make_fg("hopsfs://nn:8020/p"), spark, None)
+
+        with pytest.raises(FeatureStoreException, match="Python engine only"):
+            engine._write_delta_dataset(mocker.Mock(), {"replace": True})
+
+
+class _DeltaLog:
+    """A Delta log as delta-rs reads it: the version of each commit's `export` transaction, and the data files at the head."""
+
+    def __init__(self, transactions, files=("part-0.parquet",)):
+        self.transactions = transactions
+        self.files = list(files)
+        self.at = len(transactions) - 1
+        self.loaded = []
+
+    def __call__(self, location, storage_options=None):
+        return self
+
+    def version(self):
+        return self.at
+
+    def load_as_version(self, version):
+        self.loaded.append(version)
+        self.at = version
+
+    def transaction_version(self, app_id):
+        assert app_id == "export"
+        return self.transactions[self.at]
+
+    def file_uris(self):
+        return self.files
+
+
+class TestDeltaRsLog:
+    @pytest.fixture
+    def engine(self, mocker):
+        _patch_client(mocker, is_external=False)
+        _patch_apis(mocker, lb_domain="nn.example.com", username="user1")
+        engine = DeltaEngine(1, "fs", _make_fg("hopsfs://nn:8020/p"), None, None)
+        mocker.patch.object(engine, "_get_delta_rs_storage_options", return_value={})
+        return engine
+
+    @pytest.fixture
+    def log(self, mocker, monkeypatch):
+        def install(*args, **kwargs):
+            delta_log = _DeltaLog(*args, **kwargs)
+            _patch_deltalake_modules(mocker, monkeypatch, delta_log)
+            return delta_log
+
+        return install
+
+    def test_the_head_is_the_transactions_commit(self, engine, log):
+        delta_log = log([None, 76, 77])
+
+        assert engine._transaction_commit("export", 77, 100) == 2
+        assert delta_log.loaded == [1]
+
+    def test_a_later_commit_of_another_writer_is_skipped(self, engine, log):
+        log([None, 76, 77, 77, 77])
+
+        assert engine._transaction_commit("export", 77, 100) == 2
+
+    def test_the_first_commit_of_the_table(self, engine, log):
+        log([77])
+
+        assert engine._transaction_commit("export", 77, 100) == 0
+
+    def test_a_log_without_the_transaction(self, engine, log):
+        log([None, 76, 78])
+
+        assert engine._transaction_commit("export", 77, 100) is None
+
+    def test_the_search_is_bounded(self, engine, log):
+        log([77] * 10)
+
+        assert engine._transaction_commit("export", 77, 3) is None
+
+    def test_a_table_no_commit_created_has_no_data_and_no_transaction(
+        self, engine, mocker, monkeypatch
+    ):
+        table = mocker.Mock()
+        _, table_not_found_error = _patch_deltalake_modules(mocker, monkeypatch, table)
+        table.side_effect = table_not_found_error("none")
+
+        assert engine._has_data() is False
+        assert engine._transaction_commit("export", 77, 100) is None
+
+    def test_a_table_created_empty_has_no_data(self, engine, log):
+        log([None], files=())
+
+        assert engine._has_data() is False
+
+    def test_a_table_with_a_data_file_has_data(self, engine, log):
+        log([None, 77])
+
+        assert engine._has_data() is True

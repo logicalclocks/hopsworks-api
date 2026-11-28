@@ -45,6 +45,7 @@ from .tools import (
     JobTools,
     OntologyTools,
     ProjectTools,
+    SemanticLayerTools,
     TerminalTools,
 )
 
@@ -89,7 +90,8 @@ def build_mcp(
     Returns:
         The configured ``FastMCP`` instance.
     """
-    server = FastMCP(name="Hopsworks MCP", auth=auth)
+    # Registering a second tool under a taken name would silently replace the first.
+    server = FastMCP(name="Hopsworks MCP", auth=auth, on_duplicate_tools="error")
 
     AuthTools(server)
     ProjectTools(server)
@@ -100,6 +102,7 @@ def build_mcp(
     DatasetTools(server)
     FeatureGroupTools(server)
     OntologyTools(server)
+    SemanticLayerTools(server)
 
     if enable_shell_tools:
         TerminalTools(server)
