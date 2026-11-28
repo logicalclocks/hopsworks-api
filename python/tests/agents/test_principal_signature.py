@@ -1,23 +1,34 @@
 """The gateway's signature over the caller: a principal header alone is not proof."""
 
 import base64
-import hashlib
-import hmac
 import time
 
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from hopsworks_agents.protocol import scope
 
 
-#: The vector the authenticator's and the backend's tests use.
-MASTER = b"0123456789abcdef0123456789abcdef"
-DEPLOYMENT_KEY = "e9AV4-UqqYsmJmjUeMJJMudEM7tbNW9L7GpmP5cAt1E"
+#: The vector the authenticator's and the backend's tests pin: the seed stays in
+#: the Hopsworks namespace, the pods get only the public key.
+SEED = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+PUBLIC_KEY = "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg"
+SIGNATURE = "lIWMCtDpLgbUhET0tN0KIa2hxOMRHcebJoduau2fMIFYq11JRFEjOeprt91-97k541we4t8S83r3eJGC2rQEDw"
+AUDIENCE = "proj1/agent"
 
 
-def sign(principal, kind, at, key=DEPLOYMENT_KEY):
-    raw = base64.urlsafe_b64decode(key + "=" * (-len(key) % 4))
-    digest = hmac.new(raw, f"{principal}\n{kind}\n{at}".encode(), hashlib.sha256)
-    return base64.urlsafe_b64encode(digest.digest()).rstrip(b"=").decode()
+def b64(raw):
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+def unb64(text):
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def sign(principal, kind, at, audience=AUDIENCE, seed=SEED):
+    key = Ed25519PrivateKey.from_private_bytes(unb64(seed))
+    message = f"{scope.SIGNATURE_CONTEXT}\n{audience}\n{principal}\n{kind}\n{at}"
+    return b64(key.sign(message.encode()))
 
 
 def headers(principal="user:alice", kind="apikey", at=None, signature=None):
@@ -34,18 +45,23 @@ def headers(principal="user:alice", kind="apikey", at=None, signature=None):
 
 @pytest.fixture
 def keyed(monkeypatch):
-    monkeypatch.setenv(scope.PRINCIPAL_KEY_ENV, DEPLOYMENT_KEY)
+    monkeypatch.setenv(scope.PRINCIPAL_KEY_ENV, PUBLIC_KEY)
+    monkeypatch.setenv(scope.PRINCIPAL_AUDIENCE_ENV, AUDIENCE)
 
 
-def test_the_deployment_key_is_derived_as_the_authenticator_derives_it():
-    derived = hmac.new(MASTER, b"agent-principal:proj1/agent", hashlib.sha256)
-    assert base64.urlsafe_b64encode(derived.digest()).rstrip(b"=").decode() == (
-        DEPLOYMENT_KEY
+def test_the_shared_vector_is_what_the_authenticator_signs():
+    assert sign("user:alice", "apikey", 1700000000) == SIGNATURE
+    public = Ed25519PrivateKey.from_private_bytes(unb64(SEED)).public_key()
+    raw = public.public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw
     )
-    # and the authenticator's signature of the shared vector verifies
-    assert sign("user:alice", "apikey", 1700000000) == (
-        "J_-SOLEN21_GC1z-GF7dFkxjMx5eTHqsLhSMWRHPLLY"
-    )
+    assert b64(raw) == PUBLIC_KEY
+
+
+def test_the_shared_vector_verifies_with_the_public_key(keyed, monkeypatch):
+    monkeypatch.setattr(scope.time, "time", lambda: 1700000000)
+    vector = headers(at=1700000000, signature=SIGNATURE)
+    assert scope._header_principal(vector) == "user:alice"
 
 
 def test_a_signed_principal_is_the_caller(keyed):
@@ -63,20 +79,48 @@ def test_a_signed_principal_is_the_caller(keyed):
         lambda: {**headers(principal="user:bob"), scope.PRINCIPAL_HEADER: "user:alice"},
         # the auth kind changed after signing
         lambda: {**headers(), scope.AUTH_KIND_HEADER: "jwt"},
-        # signed with another deployment's key
+        # signed for another deployment: replayed from where it was valid
         lambda: headers(
-            signature=sign("user:alice", "apikey", int(time.time()), "A" * 43)
+            signature=sign(
+                "user:alice", "apikey", int(time.time()), audience="proj1/other"
+            )
+        ),
+        # signed with another key, as anyone holding only the public key must
+        lambda: headers(
+            signature=sign("user:alice", "apikey", int(time.time()), seed="B" * 43)
         ),
         # too old, or from the future
         lambda: headers(at=int(time.time()) - scope.SIGNATURE_MAX_AGE_S - 5),
         lambda: headers(at=int(time.time()) + scope.SIGNATURE_MAX_AGE_S + 5),
-        # garbage in the time
+        # garbage in the time or the signature
         lambda: {**headers(), scope.TIME_HEADER: "soon"},
+        lambda: {**headers(), scope.SIGNATURE_HEADER: "not base64!"},
     ],
-    ids=["unsigned", "replayed", "kind", "other_key", "old", "future", "garbage"],
+    ids=[
+        "unsigned",
+        "replayed",
+        "kind",
+        "other_deployment",
+        "other_key",
+        "old",
+        "future",
+        "garbage_time",
+        "garbage_signature",
+    ],
 )
 def test_an_unsigned_or_forged_principal_is_no_caller(keyed, forged):
     assert scope._header_principal(forged()) is None
+
+
+def test_without_the_audience_nothing_verifies(keyed, monkeypatch):
+    # the key alone cannot say which deployment a signature is for
+    monkeypatch.delenv(scope.PRINCIPAL_AUDIENCE_ENV)
+    assert scope._header_principal(headers()) is None
+
+
+def test_an_unreadable_key_verifies_nothing(keyed, monkeypatch):
+    monkeypatch.setenv(scope.PRINCIPAL_KEY_ENV, "%%%")
+    assert scope._header_principal(headers()) is None
 
 
 def test_on_a_deployment_a_forged_principal_is_refused(keyed, monkeypatch):

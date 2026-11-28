@@ -342,22 +342,29 @@ class TestPrivateOverGrpc:
         self, grpc_port, monkeypatch
     ):
         import base64
-        import hashlib
-        import hmac
         import time
 
-        key = "e9AV4-UqqYsmJmjUeMJJMudEM7tbNW9L7GpmP5cAt1E"
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+            Ed25519PrivateKey,
+        )
+
+        # the shared vector of test_principal_signature.py: the seed signs, the pod holds the public key
+        seed = base64.urlsafe_b64decode("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
         monkeypatch.setenv("DEPLOYMENT_ID", "42")
-        monkeypatch.setenv("HOPSWORKS_AGENT_PRINCIPAL_KEY", key)
+        monkeypatch.setenv(
+            "HOPSWORKS_AGENT_PRINCIPAL_KEY",
+            "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
+        )
+        monkeypatch.setenv("HOPSWORKS_AGENT_PRINCIPAL_AUDIENCE", "proj1/agent")
         app = self._app()
 
         def signed(principal):
             at = str(int(time.time()))
-            raw = base64.urlsafe_b64decode(key + "=")
+            message = (
+                f"hopsworks-agent-principal-v1\nproj1/agent\n{principal}\napikey\n{at}"
+            )
             sig = base64.urlsafe_b64encode(
-                hmac.new(
-                    raw, f"{principal}\napikey\n{at}".encode(), hashlib.sha256
-                ).digest()
+                Ed25519PrivateKey.from_private_bytes(seed).sign(message.encode())
             ).rstrip(b"=")
             return [
                 ("a2a-version", "1.0"),

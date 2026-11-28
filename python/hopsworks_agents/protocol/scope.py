@@ -15,14 +15,19 @@ the caller for an anonymous one, so a misconfigured gateway cannot merge every
 caller into one.
 
 The header alone is not proof: a workload that reaches the pod directly,
-around the gateway, can send one. So the authenticator also signs it, with
-a key of this deployment's that the platform gives only to its pods
-(``HOPSWORKS_AGENT_PRINCIPAL_KEY``): HMAC-SHA256 over the principal, the
-auth kind and the time, in ``x-hopsworks-principal-signature`` and
-``x-hopsworks-principal-time``. Where the platform gave the key, a principal
-without a valid signature from the last five minutes is no principal, and a
-private agent refuses the request. Without the key (an older platform, a
-local run) the header is taken as it comes.
+around the gateway, can send one. So the authenticator also signs it with
+an Ed25519 key whose private half never leaves the Hopsworks namespace; the
+platform gives the pods the public half (``HOPSWORKS_AGENT_PRINCIPAL_KEY``)
+and the deployment the signature must name
+(``HOPSWORKS_AGENT_PRINCIPAL_AUDIENCE``, ``<namespace>/<deployment>``). The
+signature covers that deployment, the principal, the auth kind and the
+time, in ``x-hopsworks-principal-signature`` and
+``x-hopsworks-principal-time``. A workload that reads the pod's spec learns
+only the public key, which verifies and cannot sign, and a signature made
+for another deployment does not verify here. Where the platform gave the
+key, a principal without a valid signature from the last five minutes is no
+principal, and a private agent refuses the request. Without the key (an
+older platform, a local run) the header is taken as it comes.
 
 The separation is made at the storage boundary, in one place: every
 conversation id and subject is namespaced by the caller on its way into the
@@ -34,8 +39,6 @@ The handler and the wire keep seeing the plain ids, so no agent code changes.
 from __future__ import annotations
 
 import base64
-import hashlib
-import hmac
 import os
 import time
 from contextvars import ContextVar
@@ -58,8 +61,12 @@ AUTH_KIND_HEADER = "x-hopsworks-auth-kind"
 #: The authenticator's signature over the principal headers, and when it made it.
 SIGNATURE_HEADER = "x-hopsworks-principal-signature"
 TIME_HEADER = "x-hopsworks-principal-time"
-#: This deployment's key for that signature, set by the platform.
+#: The public key that verifies that signature, set by the platform.
 PRINCIPAL_KEY_ENV = "HOPSWORKS_AGENT_PRINCIPAL_KEY"
+#: The deployment a signature must name, ``<namespace>/<deployment>``, set by the platform.
+PRINCIPAL_AUDIENCE_ENV = "HOPSWORKS_AGENT_PRINCIPAL_AUDIENCE"
+#: What the signed message starts with; the authenticator signs the same.
+SIGNATURE_CONTEXT = "hopsworks-agent-principal-v1"
 #: How old a signature may be, either way, in seconds.
 SIGNATURE_MAX_AGE_S = 300
 #: The caller of a local run, which has no gateway to say who it is.
@@ -85,31 +92,40 @@ def _on_platform() -> bool:
 
 
 def _principal_key() -> bytes | None:
-    """This deployment's key for the gateway's signature, or None where the platform gave none."""
+    """The public key for the gateway's signature, or None where the platform gave none."""
     raw = os.environ.get(PRINCIPAL_KEY_ENV) or ""
     if not raw:
         return None
     try:
         return base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
     except (ValueError, TypeError):
-        return None
+        # set but unreadable: a key that verifies nothing, never "no key"
+        return b""
 
 
 def _signed(headers: Any, principal: str, key: bytes) -> bool:
-    """Whether the gateway signed this principal with this deployment's key, recently."""
+    """Whether the gateway signed this principal for this deployment, recently."""
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    audience = os.environ.get(PRINCIPAL_AUDIENCE_ENV) or ""
     try:
         signature = str(headers.get(SIGNATURE_HEADER) or "")
         stamp = str(headers.get(TIME_HEADER) or "")
         kind = str(headers.get(AUTH_KIND_HEADER) or "")
         at = int(stamp)
-    except (AttributeError, ValueError):
+        raw = base64.urlsafe_b64decode(signature + "=" * (-len(signature) % 4))
+        public = Ed25519PublicKey.from_public_bytes(key)
+    except (AttributeError, ValueError, TypeError):
         return False
-    if not signature or abs(time.time() - at) > SIGNATURE_MAX_AGE_S:
+    if not audience or not raw or abs(time.time() - at) > SIGNATURE_MAX_AGE_S:
         return False
-    expected = base64.urlsafe_b64encode(
-        hmac.new(key, f"{principal}\n{kind}\n{stamp}".encode(), hashlib.sha256).digest()
-    ).rstrip(b"=")
-    return hmac.compare_digest(expected, signature.encode())
+    message = f"{SIGNATURE_CONTEXT}\n{audience}\n{principal}\n{kind}\n{stamp}"
+    try:
+        public.verify(raw, message.encode())
+    except InvalidSignature:
+        return False
+    return True
 
 
 def _header_principal(headers: Any) -> str | None:

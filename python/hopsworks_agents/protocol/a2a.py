@@ -1429,7 +1429,6 @@ class HopsworksAgentExecutor(AgentExecutor):
     async def _execute(
         self, context: RequestContext, event_queue: EventQueue, held: _Held
     ) -> None:
-
         app = self._app
         task_id = context.task_id or ""
         updater = TaskUpdater(event_queue, task_id, context.context_id or "")

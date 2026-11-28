@@ -1283,8 +1283,8 @@ class TestDeployAgentFrameworkAndChatConfig:
     def test_redeploy_keeps_the_stored_public_card(
         self, ms, mocker, stub_apis, tmp_path
     ):
-        # The backend stores the switch as sent, so omitting it on a redeploy
-        # must not turn a public card off.
+        # Omitted on a redeploy, the switch goes as null and the backend keeps
+        # the stored value, so a public card is not turned off.
         # Arrange
         script = tmp_path / "agent.py"
         script.write_text("print('hi')")
@@ -1296,7 +1296,7 @@ class TestDeployAgentFrameworkAndChatConfig:
         predictor = self._deploy(ms, mocker, script, existing=existing)
 
         # Assert
-        assert predictor._a2a_public_card is True
+        assert predictor._a2a_public_card is None
 
     def test_redeploy_can_turn_the_public_card_off(
         self, ms, mocker, stub_apis, tmp_path

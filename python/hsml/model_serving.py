@@ -933,9 +933,6 @@ class ModelServing:
             # already preserved by the backend.
             if framework is None:
                 predictor._agent_framework = existing.predictor.agent_framework
-            # And the public card switch, which the backend stores as sent.
-            if public_card is None:
-                predictor._a2a_public_card = existing.predictor.a2a_public_card
             existing.predictor = predictor
             existing.description = description
             existing.save()
