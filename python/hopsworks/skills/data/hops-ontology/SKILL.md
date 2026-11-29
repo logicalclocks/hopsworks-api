@@ -14,7 +14,7 @@ Each system of the `ontology` factory is one ontology, named by its slug:
 | Python app (API, UI, chat) | `<slug>`, a custom app in that environment |
 | App tables (catalog, ontology, chats) | `<app table_prefix><table>` in the project's online database |
 | Jobs | `<slug>-ingest`, `<slug>-compile` (both scheduled), `<slug>-embed`, `<slug>-reset`, `<slug>-import`, `<slug>-graph` |
-| Ontology graph (relate, read-only) | `relate.db` beside `ontology.yaml` in the system's directory |
+| Ontology graph (relate, read-only) | the newest `checkpoint-*` in `relate.db`, beside `ontology.yaml` in the system's directory |
 | Feature groups with vector indexes | `<slug_>_data_objects`, `<slug_>_semantic` (`<slug_>` is the slug with underscores) |
 | Models and vLLM deployments, shared by the project's ontology systems | `Nemotron_3_5_Embed_1B_BF16` as `nemotronembed`, `NVIDIA_Nemotron_3_5_Lightning_30B_A3B_FP8` as `nemotronllm` |
 
@@ -53,27 +53,30 @@ The CLI and the tools reach the app through the Hopsworks app proxy with a proxy
 ## Query the ontology graph
 
 The ontology is also a [relate](https://github.com/relatedb/relate) graph, queried with Cypher from any job, app, agent or terminal that can read the system's directory, without the app.
-`<slug>-graph` is its only writer: it rebuilds the graph from the app's tables and publishes one checkpoint, with an empty write-ahead log, at `/hopsfs/<SYSTEM_DIR>/relate.db`.
+`<slug>-graph` is its only writer: it rebuilds the graph from the app's tables and publishes it as one checkpoint, a store with an empty write-ahead log, in a new `checkpoint-<UTC time>-<id>` directory of `/hopsfs/<SYSTEM_DIR>/relate.db`, removing the one before.
 It runs after every compile, reset and import, after an ingest when compilation is off, and on `hops job run <slug>-graph`.
 The `relate` CLI and the `relate-db` package are in `python-feature-pipeline`, `python-app-pipeline`, `python-agent-pipeline` and the terminal images; the terminals also carry relate's own skill for its CLI and Cypher dialect.
 
 ```bash
-G=/hopsfs/<SYSTEM_DIR>/relate.db
+G=$(ls -d /hopsfs/<SYSTEM_DIR>/relate.db/checkpoint-* | tail -1)   # the newest checkpoint
 relate --read-only -d $G "MATCH (o:Ontology) RETURN o.published_at AS published_at"
 relate --read-only -d $G --json "MATCH (t:Table)-[:REPRESENTS]->(term:Term) RETURN t.name AS table, term.name AS term, term.synonyms AS synonyms"
 ```
 
 ```python
+import pathlib
+
 import relate
 
-db = relate.connect("/hopsfs/<SYSTEM_DIR>/relate.db", read_only=True)  # loads the graph into memory once
+checkpoint = max(pathlib.Path("/hopsfs/<SYSTEM_DIR>/relate.db").glob("checkpoint-*"))
+db = relate.connect(str(checkpoint), read_only=True)  # loads the graph into memory once
 for row in db.execute("MATCH (c:Column)-[:FOREIGN_KEY]->(k:Column)<-[:CONTAINS]-(t:Table) RETURN c.name AS column, t.name AS references"):
     print(row)
 db.close()
 ```
 
 - **Always `--read-only` / `read_only=True`.** A writable open would write a log next to the checkpoint on HopsFS and become a second writer; the graph job's next run replaces whatever it wrote.
-- **A read-only handle keeps the graph it loaded.** Open again to see a newer publish.
+- **A read-only handle keeps the graph it loaded.** To see a newer publish, find the newest checkpoint again and open it; never cache its path, since the next publish removes it.
 - The labels, properties and relationships, and more queries: [references/graph.md](references/graph.md).
 
 ## Roles

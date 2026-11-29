@@ -347,14 +347,15 @@ The compile run starts `<slug>-graph` when it ends; running it once more here wa
 
 ```bash
 hops job run $SLUG-graph --wait
-relate --read-only -d /hopsfs/$SYSTEM_DIR/relate.db "MATCH (o:Ontology) RETURN o.published_at AS published_at, o.graph_model AS graph_model"
-relate --read-only -d /hopsfs/$SYSTEM_DIR/relate.db "MATCH (t:Table)-[:REPRESENTS]->(term:Term) RETURN count(term) AS terms"
+G=$(ls -d /hopsfs/$SYSTEM_DIR/relate.db/checkpoint-* | tail -1)
+relate --read-only -d $G "MATCH (o:Ontology) RETURN o.published_at AS published_at, o.graph_model AS graph_model"
+relate --read-only -d $G "MATCH (t:Table)-[:REPRESENTS]->(term:Term) RETURN count(term) AS terms"
 ```
 
-- **Graph.** The run ends `SUCCEEDED`, the first query prints today's `published_at`, and the second the number of Terms.
+- **Graph.** The run ends `SUCCEEDED`, `relate.db` holds one `checkpoint-*` directory, the first query prints today's `published_at`, and the second the number of Terms.
 
 A condition that fails after one more compile and embed: set `compile` `unmet` with the numbers.
-Record `compile: {status: met, terms: <n>, semantic_rows: <n>, tables_without_term: [], graph: {path: <SYSTEM_DIR>/relate.db, published_at: <UTC>}}`.
+Record `compile: {status: met, terms: <n>, semantic_rows: <n>, tables_without_term: [], graph: {path: <SYSTEM_DIR>/relate.db, checkpoint: <checkpoint-...>, published_at: <UTC>}}`.
 
 ## verify
 

@@ -1,6 +1,8 @@
 # The ontology graph
 
-`<slug>-graph` rebuilds the graph from the app's tables and publishes it at `/hopsfs/<SYSTEM_DIR>/relate.db`, a relate directory store whose write-ahead log is empty.
+`<slug>-graph` rebuilds the graph from the app's tables and publishes it as a new `checkpoint-<UTC time>-<id>` directory in `/hopsfs/<SYSTEM_DIR>/relate.db`, a relate store whose write-ahead log is empty, and removes the previous checkpoint.
+The names sort by publish time, so the last one is the current graph.
+A checkpoint never reuses an earlier name: a HopsFS mount keeps the file sizes of a path it has read, so a store rewritten under the same path would read back corrupt in a long-lived pod.
 It keeps the labels and relationship types of NVIDIA Auto-Ontology, whose store these tables were ported from.
 Every node has the `id` of its row in the app's tables; a property whose value is null is absent.
 
@@ -8,7 +10,7 @@ Every node has the `id` of its row in the app's tables; a property whose value i
 
 | Label | What it is | Properties |
 | --- | --- | --- |
-| `Ontology` | One per graph: what was published, and when | `name` (the system slug), `published_at` (UTC, ISO 8601), `graph_model` (1) |
+| `Ontology` | One per graph: what was published, and when | `name` (the system slug), `checkpoint` (its directory name), `published_at` (UTC, ISO 8601), `graph_model` (1) |
 | `Database` | A source database | `name`, `dialect`, `description`, `description_certified`, `owner_id`, `connection` (JSON: the Hopsworks data source name and its schema and table filters, no credentials) |
 | `Schema` | A schema in a database | `name`, `description`, `description_certified` |
 | `Table` | A table or view | `name`, `description`, `description_certified`, `owner_id`, `pk` (list of column names), `table_type`, `is_junction_table` |
