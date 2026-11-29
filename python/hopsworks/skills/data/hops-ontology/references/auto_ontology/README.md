@@ -66,7 +66,7 @@ An example system never asks: a gap goes under `unavailable` and is named at the
    A missing or refused source stops the build: set `reqs` `unmet` with the reason, naming the source and, when it exists, its type and its credentials mode.
 3. **External modes.** For `llm_mode: external`, `LLM_URL` and `LLM_MODEL` must be account variables; for `embedding_mode: external`, `EMBEDDING_URL` and `EMBEDDING_MODEL`. Check them by name only, never by value:
    `python -c "import hopsworks; hopsworks.login(); print(sorted(v.name for v in hopsworks.get_env_vars_api().get_env_vars(include_value=False)))"`.
-   An external embedding model must return vectors of `requirements.embedding_dim` dimensions.
+   The runtime asks an external embedding model for `requirements.embedding_dim` dimensions through the `dimensions` field of the embeddings request, so the model must take that field (OpenAI's text-embedding-3 models do) or return that size anyway.
    With `embedding_mode: local`, `requirements.embedding_dim` must be `"2048"`: the local deployment returns 2048 dimensions and the runtime does not truncate them, so a 1024-dimension index would refuse every vector.
    Set `reqs` `unmet` with that reason otherwise.
 4. **ontology.yaml.** Write `ontology.yaml` in this directory from `$REF/ontology.yaml.template`, the only file written from the answers:
@@ -317,7 +317,11 @@ ingest: {status: met, tables: <n>, data_object_rows: <n>}
 hops job run $SLUG-compile --wait
 ```
 
-It sends many LLM calls; on one GPU, expect tens of minutes for a few dozen tables.
+It sends many LLM calls: on one GPU, expect tens of minutes for a few dozen tables; with an external model such as OpenAI's, about a minute for the example's six tables.
+When `mount_tables` is on, the semantic layer is on and the project has a Trino catalog created from the source (`project.get_trino_catalog_api().get_catalogs()` lists it with `createdFromDataSource`, or under the name `<project>__<source>`, status `SYNCED`), the job then publishes each database as the semantic project `<slug_>_<database>`, its tables bound to the feature groups they are mounted as.
+Its metrics are the aggregate SQL attributes and, for each table with a single-column key and a date or time column, a count of its rows; a MySQL source has no query history, so the counts can be all it has until someone writes an aggregate SQL attribute.
+The job log lists what the semantic project left out, and why.
+Without such a catalog the job says so and publishes nothing: tell the user, who can create the catalog from the data source; the build does not create catalogs.
 Then check the three exit conditions with the member's own database user, which reads the app's tables (`p` is the app's `table_prefix`):
 
 ```python
