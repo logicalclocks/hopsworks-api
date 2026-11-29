@@ -75,6 +75,7 @@ An example system never asks: a gap goes under `unavailable` and is named at the
    - `embedding.dimension` is `requirements.embedding_dim` as a number (2048 in local mode), and `embedding.request` stays `v1-prefix`;
    - `sources` has one entry per source, `schemas` split on commas (null when empty) and `table_regex` null when empty;
    - `pii_detection` is `requirements.pii_detection`;
+   - `entity_resolution_pii` is false: entity resolution leaves columns tagged as personal data alone unless an administrator sets it true later;
    - `mount_tables` and `describe_tables` come from `requirements.mount_tables` and the cluster.
      Run `hops datasource platform-intelligence`, which prints `enabled` or `disabled` and calls no model.
      `automatic` mounts and describes when it prints `enabled` and does neither otherwise; `yes` mounts either way and describes only when it prints `enabled`; `no` does neither.
@@ -247,7 +248,7 @@ Record `app: {status: met, name: <slug>, url: /hopsworks-api/pythonapp/<project>
 
 ## ingest
 
-Create the six jobs, each a PYTHON job in `$ENV` with 2 cores, 4096 MB and no GPU, whose default arguments name `ontology.yaml` by its project-relative path:
+Create the seven jobs, each a PYTHON job in `$ENV` with 2 cores, 4096 MB and no GPU, whose default arguments name `ontology.yaml` by its project-relative path:
 
 ```python
 import hopsworks
@@ -255,7 +256,7 @@ import hopsworks
 SLUG, SYSTEM_DIR, ENV = "<slug>", "<SYSTEM_DIR>", "<ENV>"
 project = hopsworks.login()
 api = project.get_job_api()
-for name, launcher in [("ingest", "ingest"), ("compile", "compile"), ("embed", "embed"), ("reset", "reset"), ("import", "import_model"), ("graph", "graph")]:
+for name, launcher in [("ingest", "ingest"), ("compile", "compile"), ("embed", "embed"), ("reset", "reset"), ("import", "import_model"), ("graph", "graph"), ("resolve", "resolve")]:
     job_name = f"{SLUG}-{name}"
     if api.get_job(job_name) is None:
         config = api.get_configuration("PYTHON")
@@ -303,9 +304,11 @@ features:
     - {name: reset,   job: {name: <slug>-reset}}
     - {name: import,  job: {name: <slug>-import}}
     - {name: graph,   job: {name: <slug>-graph}}
+    - {name: resolve, job: {name: <slug>-resolve}}
   writes:
     - {feature_group: <slug_>_data_objects, version: 1}
     - {feature_group: <slug_>_semantic, version: 1}
+    - {feature_group: "<slug_>_*_entity_alias", version: 1}
 ingest: {status: met, tables: <n>, data_object_rows: <n>}
 ```
 
@@ -321,6 +324,8 @@ It sends many LLM calls: on one GPU, expect tens of minutes for a few dozen tabl
 When `mount_tables` is on, the semantic layer is on and the project has a Trino catalog created from the source (`project.get_trino_catalog_api().get_catalogs()` lists it with `createdFromDataSource`, or under the name `<project>__<source>`, status `SYNCED`), the job then publishes each database as the semantic project `<slug_>_<database>`, its tables bound to the feature groups they are mounted as.
 Its metrics are the aggregate SQL attributes and, for each table with a single-column key and a date or time column, a count of its rows; a MySQL source has no query history, so the counts can be all it has until someone writes an aggregate SQL attribute.
 The job log lists what the semantic project left out, and why.
+Compile also proposes which columns name an entity of a term (a customer's or a supplier's name), and ends by running entity resolution on the columns a person has certified in the app: each such term gets a feature group `<slug_>_<term>_entity_alias`, version 1, with every spelling the sources use and the entity it names; `<slug>-resolve` runs it on its own.
+The pattern in `writes` is how `hops factory system delete --assets` finds those groups, which appear only once columns are certified.
 Without such a catalog the job says so and publishes nothing: tell the user, who can create the catalog from the data source; the build does not create catalogs.
 Then check the three exit conditions with the member's own database user, which reads the app's tables (`p` is the app's `table_prefix`):
 

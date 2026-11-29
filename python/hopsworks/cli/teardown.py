@@ -20,6 +20,7 @@ code already gone goes straight to the entry.
 from __future__ import annotations
 
 import contextlib
+import fnmatch
 import json
 import os
 import re
@@ -51,7 +52,8 @@ class Asset:
     `version` None means every version; with `owned_by`, only what the
     description names that system in (for a feature group without a version,
     every version whose description does). A job named `<slug>-*` means every
-    job with that prefix.
+    job with that prefix, and a feature group name with a `*` every group
+    whose name it matches, such as the ones a system creates while it runs.
     """
 
     kind: str
@@ -505,7 +507,14 @@ class Deleter:
 
     def _feature_group(self, asset: Asset) -> str:
         try:
-            if asset.version is None:
+            if "*" in asset.name:
+                groups = [
+                    g
+                    for g in self.fs.get_feature_groups() or []
+                    if fnmatch.fnmatchcase(g.name, asset.name)
+                    and asset.version in (None, g.version)
+                ]
+            elif asset.version is None:
                 groups = self.fs.get_feature_groups(asset.name) or []
             else:
                 groups = [self.fs.get_feature_group(asset.name, asset.version)]

@@ -397,6 +397,37 @@ def test_only_the_versions_the_system_made_are_deleted():
     assert deleted == [1]
 
 
+def test_a_feature_group_pattern_deletes_the_groups_it_matches():
+    from hopsworks.cli import teardown
+
+    deleted = []
+
+    def group(name, version):
+        return SimpleNamespace(
+            name=name,
+            version=version,
+            description=f"made by {name}",
+            delete=lambda: deleted.append((name, version)),
+        )
+
+    groups = [
+        group("sales_ontology_customer_entity_alias", 1),
+        group("sales_ontology_customer_entity_alias", 2),
+        group("sales_ontology_supplier_entity_alias", 1),
+        group("hr_ontology_customer_entity_alias", 1),
+        group("sales_ontology_semantic", 1),
+    ]
+    fs = SimpleNamespace(get_feature_groups=lambda name=None: groups)
+    deleter = teardown.Deleter(SimpleNamespace(get_feature_store=lambda: fs))
+    asset = teardown.Asset("feature group", "sales_ontology_*_entity_alias", 1)
+
+    assert deleter.delete(asset) == "deleted"
+    assert deleted == [
+        ("sales_ontology_customer_entity_alias", 1),
+        ("sales_ontology_supplier_entity_alias", 1),
+    ]
+
+
 def test_prefixed_jobs_leave_a_longer_slug_alone():
     from hopsworks.cli import teardown
 
@@ -581,10 +612,12 @@ def _ontology(slug: str) -> dict:
                 {"name": "embed", "job": {"name": f"{slug}-embed"}},
                 {"name": "reset", "job": {"name": f"{slug}-reset"}},
                 {"name": "import", "job": {"name": f"{slug}-import"}},
+                {"name": "resolve", "job": {"name": f"{slug}-resolve"}},
             ],
             "writes": [
                 {"feature_group": f"{pkg}_data_objects", "version": 1},
                 {"feature_group": f"{pkg}_semantic", "version": 1},
+                {"feature_group": f"{pkg}_*_entity_alias", "version": 1},
             ],
         },
         "embedding_model": {"name": embedder, "version": 1},
@@ -626,9 +659,12 @@ def test_the_inventory_takes_an_ontology_systems_shared_deployments():
         "job sales-ontology-embed",
         "job sales-ontology-reset",
         "job sales-ontology-import",
+        "job sales-ontology-resolve",
         "jobs sales-ontology-* (any not named above)",
         "model NVIDIA_Nemotron_3_5_Lightning_30B_A3B_FP8",
         "model Nemotron_3_5_Embed_1B_BF16",
+        "feature group sales_ontology_*_entity_alias v1",
+        "feature group sales_ontology_*_entity_alias (every other version sales-ontology made)",
         "feature group sales_ontology_semantic v1",
         "feature group sales_ontology_semantic (every other version sales-ontology made)",
         "feature group sales_ontology_data_objects v1",
