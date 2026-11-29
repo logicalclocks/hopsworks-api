@@ -32,3 +32,5 @@ jobs:
 semantic_compilation: true
 pii_detection: <requirements.pii_detection>
 distinct_value_probing: true
+mount_tables: <true or false, resolved from requirements.mount_tables in reqs>
+describe_tables: <true only when platform intelligence is enabled and mount_tables is true>

@@ -28,6 +28,7 @@ The form's answers are in `requirements`, each under its field id:
 | `requirements.embedding_dim` | the string `"2048"` or `"1024"` |
 | `requirements.ingest_cadence`, `requirements.compile_cadence` | `daily`, `weekly` or `on_demand` |
 | `requirements.pii_detection` | true or false |
+| `requirements.mount_tables` | `automatic`, `yes` or `no`; absent means `automatic` |
 | `requirements.example` | `wwi` for the sales example, else absent |
 | `requirements.description` | who asks questions, and about what |
 
@@ -71,9 +72,13 @@ An example system never asks: a gap goes under `unavailable` and is named at the
    - `embedding.mode` and `llm.mode` are the two modes; in external mode `embedding.model` and `llm.model` are null, and the runtime reads `EMBEDDING_MODEL` and `LLM_MODEL`;
    - `embedding.dimension` is `requirements.embedding_dim` as a number, and `embedding.request` stays `v1-prefix`;
    - `sources` has one entry per source, `schemas` split on commas (null when empty) and `table_regex` null when empty;
-   - `pii_detection` is `requirements.pii_detection`.
+   - `pii_detection` is `requirements.pii_detection`;
+   - `mount_tables` and `describe_tables` come from `requirements.mount_tables` and the cluster.
+     Run `hops datasource platform-intelligence`, which prints `enabled` or `disabled` and calls no model.
+     `automatic` mounts and describes when it prints `enabled` and does neither otherwise; `yes` mounts either way and describes only when it prints `enabled`; `no` does neither.
+     Before a build that will describe tables, tell the user once that a preview of the rows of every table in scope goes to the cluster's platform intelligence model.
 
-Record `reqs: {status: met, sources: [{name, type, credentials: SHARED}]}`.
+Record `reqs: {status: met, sources: [{name, type, credentials: SHARED}], mount_tables: <true|false>, describe_tables: <true|false>}`.
 
 ## env
 
