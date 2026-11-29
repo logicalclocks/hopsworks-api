@@ -72,6 +72,59 @@ def test_ask_prints_the_steps_the_answer_its_sql_and_its_rows(
     assert ["14"] in [line.split() for line in done.output.splitlines()]
 
 
+def test_ask_prints_where_the_answer_came_from(mock_project, monkeypatch):
+    sources = {
+        "ontology_generation": "checkpoint-20261129T094500Z-6f2c",
+        "statements": [
+            {
+                "role": "answer",
+                "database": "sales",
+                "connection": "sales_mysql",
+                "started_at": "2026-11-29T10:00:09Z",
+                "rows": 1,
+                "error": None,
+                "tables": [
+                    {
+                        "schema_name": "sales",
+                        "name": "orders",
+                        "read_at": "2026-11-29T10:00:09Z",
+                        "mount": "mounted",
+                        "feature_group": {"name": "sales_orders", "version": 1},
+                    },
+                    {
+                        "schema_name": None,
+                        "name": "notes",
+                        "read_at": "2026-11-29T10:00:09Z",
+                        "mount": "not_mounted",
+                        "feature_group": None,
+                    },
+                ],
+            }
+        ],
+        "semantic_query": None,
+        "analyses_used": [{"name": "Orders per month", "stage": "reference"}],
+        "models": {"reasoning_llm": "gpt-5.4-mini", "embedding": None},
+        "started_at": "2026-11-29T10:00:00Z",
+        "finished_at": "2026-11-29T10:00:14Z",
+    }
+    events = [{"type": "result", "answer": {"response": "14"}, "sources": sources}]
+    monkeypatch.setattr(ontology_api, "_ask", _asked(events)[0])
+
+    done = CliRunner().invoke(cli, ["ontology", "ask", "sales-ontology", "How many?"])
+
+    assert done.exit_code == 0, done.output
+    assert "Sources:" in done.output
+    assert "ontology generation: checkpoint-20261129T094500Z-6f2c" in done.output
+    assert "answer query on sales through sales_mysql" in done.output
+    assert (
+        "sales.orders: read live at 2026-11-29T10:00:09Z, feature group sales_orders v1"
+        in done.output
+    )
+    assert "notes: read live at 2026-11-29T10:00:09Z, not mounted" in done.output
+    assert "analysis Orders per month: reference" in done.output
+    assert "models: reasoning_llm gpt-5.4-mini" in done.output
+
+
 def test_ask_in_json_mode_prints_only_the_answer(mock_project, monkeypatch):
     rows = [{"n": i} for i in range(ontology_api.MAX_ROWS + 1)]
     events = [

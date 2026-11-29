@@ -109,7 +109,16 @@ class TestAnswer:
             "truncated": False,
             "reasoning": "Intent: a count",
             "chart": "a bar chart",
+            "sources": None,
         }
+
+    def test_keeps_the_sources_of_the_answer(self):
+        sources = {"ontology_generation": "checkpoint-1", "statements": []}
+        answer = ontology_api._answer(
+            [{"type": "result", "answer": {"response": "x"}, "sources": sources}]
+        )
+
+        assert answer["sources"] == sources
 
     def test_caps_the_rows_and_says_so(self):
         rows = [{"n": i} for i in range(ontology_api.MAX_ROWS + 5)]

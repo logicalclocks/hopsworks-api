@@ -50,6 +50,48 @@ def _print_answer(answer: dict[str, Any]) -> None:
         )
     if answer["truncated"]:
         click.echo(f"(the first {len(rows)} of {answer['row_count']} rows)")
+    if answer.get("sources"):
+        click.echo("\nSources:")
+        for line in _source_lines(answer["sources"]):
+            click.echo("  " + line)
+
+
+def _source_lines(sources: dict[str, Any]) -> list[str]:
+    """The answer's sources record in plain lines, the full statements left to --json."""
+    lines = [
+        f"ontology generation: {sources.get('ontology_generation') or 'none published'}"
+    ]
+    for statement in sources.get("statements") or []:
+        outcome = statement.get("error") or f"{statement.get('rows')} row(s)"
+        lines.append(
+            f"{statement.get('role', 'statement')} query on {statement.get('database')}"
+            f" through {statement.get('connection')} at {statement.get('started_at')}: {outcome}"
+        )
+        for table in statement.get("tables") or []:
+            name = ".".join(
+                p for p in (table.get("schema_name"), table.get("name")) if p
+            )
+            group = table.get("feature_group")
+            mounted = (
+                f"feature group {group['name']} v{group['version']}"
+                if group
+                else table.get("mount", "unknown").replace("_", " ")
+            )
+            lines.append(f"  {name}: read live at {table.get('read_at')}, {mounted}")
+    semantic = sources.get("semantic_query")
+    if semantic:
+        lines.append(
+            f"semantic project {semantic.get('project')}, saved query "
+            f"{semantic.get('saved_query')}, build {semantic.get('build')}"
+        )
+    for analysis in sources.get("analyses_used") or []:
+        lines.append(f"analysis {analysis.get('name')}: {analysis.get('stage')}")
+    models = sources.get("models") or {}
+    used = ", ".join(f"{k} {v}" for k, v in models.items() if v)
+    if used:
+        lines.append(f"models: {used}")
+    lines.append(f"from {sources.get('started_at')} to {sources.get('finished_at')}")
+    return lines
 
 
 @ontology_group.command("ask")
@@ -74,7 +116,7 @@ def ontology_ask(
     conversation_id: str | None,
     timeout: float,
 ) -> None:
-    """Ask the ontology system SLUG a QUESTION; print the answer, its SQL and its rows.
+    """Ask the ontology system SLUG a QUESTION; print the answer, its SQL, its rows and its sources.
 
     The agent's steps are printed as it takes them.
     At most 100 rows are shown, and the output says how many the query returned.

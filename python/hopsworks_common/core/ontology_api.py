@@ -225,7 +225,7 @@ def _answer(events: Iterable[dict[str, Any]]) -> dict[str, Any]:
     """Fold the events of one turn into its answer.
 
     Returns:
-        `answer`, `sql`, `rows` (at most `MAX_ROWS`), `row_count` (before the cut), `truncated`, `reasoning` (one line per step) and `chart` (the `charts` event's content, or None).
+        `answer`, `sql`, `rows` (at most `MAX_ROWS`), `row_count` (before the cut), `truncated`, `reasoning` (one line per step), `chart` (the `charts` event's content, or None) and `sources` (where the answer came from and when: the ontology generation, each statement that ran with the tables it read and the feature groups they are mounted as, the analyses and models used, or None from an app that does not record them).
 
     Raises:
         RuntimeError: The run reported an error, or ended without a result.
@@ -234,6 +234,7 @@ def _answer(events: Iterable[dict[str, Any]]) -> dict[str, Any]:
     sql = ""
     result: dict[str, Any] | None = None
     chart = None
+    sources = None
     for event in events:
         kind = event.get("type")
         if kind == "step":
@@ -242,6 +243,7 @@ def _answer(events: Iterable[dict[str, Any]]) -> dict[str, Any]:
             sql = str(event.get("sql") or "")
         elif kind == "result":
             result = event.get("answer") or {}
+            sources = event.get("sources")
         elif kind == "charts":
             chart = event.get("content")
         elif kind == "error":
@@ -262,6 +264,7 @@ def _answer(events: Iterable[dict[str, Any]]) -> dict[str, Any]:
         "truncated": len(rows) > MAX_ROWS,
         "reasoning": str(result.get("thoughts") or "\n".join(steps)),
         "chart": chart,
+        "sources": sources,
     }
 
 
