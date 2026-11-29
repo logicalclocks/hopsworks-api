@@ -266,6 +266,7 @@ def test_the_template_has_the_contracts_keys():
         "distinct_value_probing",
         "mount_tables",
         "describe_tables",
+        "entity_resolution_pii",
     ]
     assert list(template["jobs"]) == [
         "ingest",
@@ -274,6 +275,7 @@ def test_the_template_has_the_contracts_keys():
         "reset",
         "import",
         "graph",
+        "resolve",
     ]
 
 
