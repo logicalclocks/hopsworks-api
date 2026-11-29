@@ -104,6 +104,39 @@ def test_ask_prints_where_the_answer_came_from(mock_project, monkeypatch):
         "semantic_query": None,
         "analyses_used": [{"name": "Orders per month", "stage": "reference"}],
         "models": {"reasoning_llm": "gpt-5.4-mini", "embedding": None},
+        "entity_resolutions": [
+            {
+                "mention": "I.B.M.",
+                "term_id": "t1",
+                "term": "Customer",
+                "entity_id": "e1",
+                "canonical_name": "IBM",
+                "method": "normalised",
+                "score": 1.0,
+                "spellings": [
+                    {
+                        "database": "crm",
+                        "schema_name": "public",
+                        "table": "accounts",
+                        "column": "name",
+                        "values": ["IBM", "I.B.M."],
+                    }
+                ],
+                "omitted": 2,
+            },
+            {
+                "mention": "Ada",
+                "term_id": "t2",
+                "term": "Contact",
+                "entity_id": "e2",
+                "canonical_name": None,
+                "method": "embedding",
+                "score": 0.91,
+                "spellings": [],
+                "omitted": 0,
+            },
+        ],
+        "entity_resolution_skipped": "the embedder did not answer",
         "started_at": "2026-11-29T10:00:00Z",
         "finished_at": "2026-11-29T10:00:14Z",
     }
@@ -123,6 +156,11 @@ def test_ask_prints_where_the_answer_came_from(mock_project, monkeypatch):
     assert "notes: read live at 2026-11-29T10:00:09Z, not mounted" in done.output
     assert "analysis Orders per month: reference" in done.output
     assert "models: reasoning_llm gpt-5.4-mini" in done.output
+    assert '"I.B.M." -> Customer "IBM" (normalised)' in done.output
+    assert "  crm.public.accounts.name: 'IBM', 'I.B.M.'" in done.output
+    assert "  and 2 more spelling(s)" in done.output
+    assert '"Ada" -> Contact entity e2 (embedding)' in done.output
+    assert "entity resolution skipped: the embedder did not answer" in done.output
 
 
 def test_ask_in_json_mode_prints_only_the_answer(mock_project, monkeypatch):

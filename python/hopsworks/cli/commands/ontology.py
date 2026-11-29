@@ -86,6 +86,32 @@ def _source_lines(sources: dict[str, Any]) -> list[str]:
         )
     for analysis in sources.get("analyses_used") or []:
         lines.append(f"analysis {analysis.get('name')}: {analysis.get('stage')}")
+    for found in sources.get("entity_resolutions") or []:
+        # A canonical name is withheld when one of the entity's spellings is personal data.
+        name = found.get("canonical_name")
+        entity = f'"{name}"' if name else f"entity {found.get('entity_id')}"
+        lines.append(
+            f'"{found.get("mention")}" -> {found.get("term")} {entity} ({found.get("method")})'
+        )
+        for spelling in found.get("spellings") or []:
+            column = ".".join(
+                p
+                for p in (
+                    spelling.get("database"),
+                    spelling.get("schema_name"),
+                    spelling.get("table"),
+                    spelling.get("column"),
+                )
+                if p
+            )
+            values = ", ".join(repr(v) for v in spelling.get("values") or [])
+            lines.append(f"  {column}: {values}")
+        if found.get("omitted"):
+            lines.append(f"  and {found['omitted']} more spelling(s)")
+    if sources.get("entity_resolution_skipped"):
+        lines.append(
+            f"entity resolution skipped: {sources['entity_resolution_skipped']}"
+        )
     models = sources.get("models") or {}
     used = ", ".join(f"{k} {v}" for k, v in models.items() if v)
     if used:
