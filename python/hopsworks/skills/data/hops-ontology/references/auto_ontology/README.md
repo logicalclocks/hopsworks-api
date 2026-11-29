@@ -25,7 +25,7 @@ The form's answers are in `requirements`, each under its field id:
 | --- | --- |
 | `requirements.sources` | a list of `{name, schemas, table_regex}`; `schemas` is a comma-separated allowlist or empty |
 | `requirements.llm_mode`, `requirements.embedding_mode` | `local` or `external` |
-| `requirements.embedding_dim` | the string `"2048"` or `"1024"` |
+| `requirements.embedding_dim` | the string `"2048"` or `"1024"`; `"1024"` only with `embedding_mode: external` |
 | `requirements.ingest_cadence`, `requirements.compile_cadence` | `daily`, `weekly` or `on_demand` |
 | `requirements.pii_detection` | true or false |
 | `requirements.mount_tables` | `automatic`, `yes` or `no`; absent means `automatic` |
@@ -67,10 +67,12 @@ An example system never asks: a gap goes under `unavailable` and is named at the
 3. **External modes.** For `llm_mode: external`, `LLM_URL` and `LLM_MODEL` must be account variables; for `embedding_mode: external`, `EMBEDDING_URL` and `EMBEDDING_MODEL`. Check them by name only, never by value:
    `python -c "import hopsworks; hopsworks.login(); print(sorted(v.name for v in hopsworks.get_env_vars_api().get_env_vars(include_value=False)))"`.
    An external embedding model must return vectors of `requirements.embedding_dim` dimensions.
+   With `embedding_mode: local`, `requirements.embedding_dim` must be `"2048"`: the local deployment returns 2048 dimensions and the runtime does not truncate them, so a 1024-dimension index would refuse every vector.
+   Set `reqs` `unmet` with that reason otherwise.
 4. **ontology.yaml.** Write `ontology.yaml` in this directory from `$REF/ontology.yaml.template`, the only file written from the answers:
    - `name` and `app` are the slug; the feature groups are `<slug_>_data_objects` and `<slug_>_semantic`, version 1;
    - `embedding.mode` and `llm.mode` are the two modes; in external mode `embedding.model` and `llm.model` are null, and the runtime reads `EMBEDDING_MODEL` and `LLM_MODEL`;
-   - `embedding.dimension` is `requirements.embedding_dim` as a number, and `embedding.request` stays `v1-prefix`;
+   - `embedding.dimension` is `requirements.embedding_dim` as a number (2048 in local mode), and `embedding.request` stays `v1-prefix`;
    - `sources` has one entry per source, `schemas` split on commas (null when empty) and `table_regex` null when empty;
    - `pii_detection` is `requirements.pii_detection`;
    - `mount_tables` and `describe_tables` come from `requirements.mount_tables` and the cluster.

@@ -191,6 +191,21 @@ class TestReadiness:
         with pytest.raises(RestAPIError):
             ontology_api._probe("sales", "api/sources")
 
+    @pytest.mark.parametrize("status", [403, 404])
+    def test_probe_leaves_a_refused_token_to_its_own_error(
+        self, hopsworks_client, mocker, status
+    ):
+        mocker.patch(
+            "hopsworks_common.core.ontology_api._get",
+            side_effect=_error(
+                status,
+                url="https://h/hopsworks-api/api/project/119/apps/sales/proxy-token",
+            ),
+        )
+
+        with pytest.raises(RestAPIError):
+            ontology_api._probe("sales", "api/sources")
+
 
 class TestRefusal:
     def test_hopsworks_refusing_the_token_is_left_to_its_own_message(self):
@@ -236,7 +251,9 @@ class TestRequests:
         ontology_api._get("sales", "api/terms")
 
         hopsworks_client._send_request.assert_called_once_with(
-            "POST", ["project", 119, "apps", "sales", "proxy-token"]
+            "POST",
+            ["project", 119, "apps", "sales", "proxy-token"],
+            timeout=ontology_api._MINT_TIMEOUT_S,
         )
         args, kwargs = request.call_args_list[0]
         assert args == (
@@ -262,6 +279,33 @@ class TestRequests:
         ontology_api._get("sales", "api/terms")
 
         assert hopsworks_client._send_request.call_count == 2
+
+    def test_a_new_login_mints_its_own_token(self, hopsworks_client, mocker):
+        request = mocker.patch(
+            "hopsworks_common.core.ontology_api.requests.request",
+            return_value=_response(200, {}),
+        )
+        ontology_api._get("sales", "api/terms")
+        other = Mock()
+        other._project_id = hopsworks_client._project_id
+        other._project_name = hopsworks_client._project_name
+        other._base_url = hopsworks_client._base_url
+        other._verify = hopsworks_client._verify
+        other._send_request.return_value = {
+            "token": "another user's",
+            "expiresAt": int(time.time() * 1000) + 600_000,
+        }
+        mocker.patch(
+            "hopsworks_common.core.ontology_api.client._get_instance",
+            return_value=other,
+        )
+
+        ontology_api._get("sales", "api/terms")
+
+        other._send_request.assert_called_once()
+        assert request.call_args_list[1].kwargs["cookies"] == {
+            "proxy_session": "another user's"
+        }
 
     def test_a_refusal_raises_with_the_response(self, hopsworks_client, mocker):
         mocker.patch(

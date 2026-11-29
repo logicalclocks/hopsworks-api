@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+import weakref
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
@@ -46,12 +47,17 @@ _SSE_DONE = "[DONE]"
 _TOKEN_MARGIN_MS = 60_000
 # The app sends an SSE comment every 0.25 s while it works, so a silence this long is a dead connection.
 _READ_TIMEOUT_S = 120.0
+# Minting a proxy token is one database write on the backend.
+_MINT_TIMEOUT_S = 30.0
 
 _STATUS_PATH = "api/semantic-compilation/status"
 _SOURCES_PATH = "api/sources"
 _DATABASES_PATH = "api/datasources/dbs"
 
-_tokens: dict[tuple[Any, str], tuple[str, int]] = {}
+# Per client: a login creates a new client, so a token never outlives the user or the host it was minted for.
+_tokens: weakref.WeakKeyDictionary[Any, dict[tuple[Any, str], tuple[str, int]]] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 class _Unreadable:
@@ -70,14 +76,17 @@ def _proxy_token(app_name: str) -> str:
         hopsworks.client.exceptions.RestAPIError: The app does not exist, the caller is not a Data owner or Data scientist of the project, or the cluster has `hopsable_proxy_enabled` off.
     """
     _client = client._get_instance()
+    minted_for_client = _tokens.setdefault(_client, {})
     key = (_client._project_id, app_name)
-    cached = _tokens.get(key)
+    cached = minted_for_client.get(key)
     if cached and cached[1] - _TOKEN_MARGIN_MS > time.time() * 1000:
         return cached[0]
     minted = _client._send_request(
-        "POST", ["project", _client._project_id, "apps", app_name, "proxy-token"]
+        "POST",
+        ["project", _client._project_id, "apps", app_name, "proxy-token"],
+        timeout=_MINT_TIMEOUT_S,
     )
-    _tokens[key] = (minted["token"], int(minted.get("expiresAt") or 0))
+    minted_for_client[key] = (minted["token"], int(minted.get("expiresAt") or 0))
     return minted["token"]
 
 
@@ -264,7 +273,7 @@ def _step_line(event: dict[str, Any]) -> str:
 
 def _refusal(exc: RestAPIError, app_name: str) -> str | None:
     """What a refusal by the app or its proxy means for the caller, or None when Hopsworks refused to mint the proxy token, whose own error says why."""
-    if "/proxy-token" in str(getattr(exc, "url", "")):
+    if _minting(exc):
         return None
     status = getattr(exc.response, "status_code", None)
     detail = _detail(exc.response)
@@ -294,17 +303,22 @@ def _detail(response: Any) -> str:
     return str(body)
 
 
+def _minting(exc: RestAPIError) -> bool:
+    """Whether Hopsworks refused to mint the proxy token, before the app was asked anything."""
+    return "/proxy-token" in str(getattr(exc, "url", ""))
+
+
 def _probe(app_name: str, path: str) -> Any:
     """GET `path` for a readiness check: its JSON, `_UNVERIFIED` when refused (403) or not served (404), or None when unreadable.
 
     Raises:
-        hopsworks.client.exceptions.RestAPIError: The proxy refused the credentials (401), which every probe would hit alike.
+        hopsworks.client.exceptions.RestAPIError: The proxy refused the credentials (401), which every probe would hit alike, or Hopsworks refused to mint the proxy token, whose own error says why.
     """
     try:
         return _get(app_name, path)
     except RestAPIError as exc:
         status = getattr(exc.response, "status_code", None)
-        if status == RestAPIError.STATUS_CODE_UNAUTHORIZED:
+        if status == RestAPIError.STATUS_CODE_UNAUTHORIZED or _minting(exc):
             raise
         if status in (
             RestAPIError.STATUS_CODE_FORBIDDEN,

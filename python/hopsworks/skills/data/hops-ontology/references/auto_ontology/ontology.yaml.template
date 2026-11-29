@@ -12,7 +12,7 @@ embedding:
   mode: <requirements.embedding_mode>        # local | external
   deployment: nemotronembed
   model: nvidia/Nemotron-3.5-Embed-1B-BF16   # external: null, and the runtime reads EMBEDDING_MODEL
-  dimension: <int(requirements.embedding_dim)>
+  dimension: <int(requirements.embedding_dim)>  # local: 2048, the only size the local deployment returns
   request: v1-prefix
 llm:
   mode: <requirements.llm_mode>              # local | external
