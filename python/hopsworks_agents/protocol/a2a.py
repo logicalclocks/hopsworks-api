@@ -1403,7 +1403,7 @@ class HopsworksAgentExecutor(AgentExecutor):
         # the gateway on the request this execution serves.
         token = None
         if not self._app._memory_routes:
-            token = _principal.set(_principal_of(_headers(context)))
+            token = _principal.set(_caller(context))
         task_id = context.task_id or ""
         held: _Held | None = None
         beat: asyncio.Task | None = None
@@ -2296,6 +2296,25 @@ def _hopsworks_of(message: Message) -> dict[str, Any]:
     metadata = MessageToDict(message.metadata) if message.HasField("metadata") else {}
     hopsworks = metadata.get("hopsworks")
     return hopsworks if isinstance(hopsworks, dict) else {}
+
+
+def _caller(context: RequestContext) -> str:
+    """The caller a private agent's execution reads and writes its stores as.
+
+    A request names it in the gateway's headers, which carry the gateway's
+    signature. A run this process started itself, a lost task taken up again,
+    has no gateway behind it and nothing signed: its caller is the one in the
+    owner the task was filed under, which only this process puts in the state.
+
+    Raises:
+        PrincipalRequired: On a deployment, when a request does not say who it is from.
+    """
+    state = getattr(context.call_context, "state", None) or {}
+    recovered = isinstance(state, dict) and RETRY_STATE_KEY in state
+    owner = str(state.get(OWNER_STATE_KEY) or "") if recovered else ""
+    if _store.OWNER_SEPARATOR in owner:
+        return owner.split(_store.OWNER_SEPARATOR, 1)[1]
+    return _principal_of(_headers(context))
 
 
 def _headers(context: RequestContext) -> dict[str, str]:

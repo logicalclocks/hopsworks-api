@@ -25,8 +25,11 @@ time, in ``x-hopsworks-principal-signature`` and
 ``x-hopsworks-principal-time``. A workload that reads the pod's spec learns
 only the public key, which verifies and cannot sign, and a signature made
 for another deployment does not verify here. Where the platform gave the
-key, a principal without a valid signature from the last five minutes is no
-principal, and a private agent refuses the request. Without the key (an
+key, a principal without a valid recent signature is no principal, and a
+private agent refuses the request. Recent is five minutes, or as long as the
+platform says the gateway may hold a request while the deployment starts
+(``HOPSWORKS_AGENT_PRINCIPAL_MAX_AGE_S``); a time more than five minutes
+ahead of this pod's clock is refused either way. Without the key (an
 older platform, a local run) the header is taken as it comes.
 
 The separation is made at the storage boundary, in one place: every
@@ -67,8 +70,12 @@ PRINCIPAL_KEY_ENV = "HOPSWORKS_AGENT_PRINCIPAL_KEY"
 PRINCIPAL_AUDIENCE_ENV = "HOPSWORKS_AGENT_PRINCIPAL_AUDIENCE"
 #: What the signed message starts with; the authenticator signs the same.
 SIGNATURE_CONTEXT = "hopsworks-agent-principal-v1"
-#: How old a signature may be, either way, in seconds.
+#: How far a signature's time may be from this pod's clock, either way, in seconds.
 SIGNATURE_MAX_AGE_S = 300
+#: How old a signature may be, in seconds, when the platform says: longer than
+#: the clock allowance, since the gateway holds the request that wakes a
+#: deployment scaled to zero for as long as the deployment may take to start.
+SIGNATURE_MAX_AGE_ENV = "HOPSWORKS_AGENT_PRINCIPAL_MAX_AGE_S"
 #: The caller of a local run, which has no gateway to say who it is.
 ANONYMOUS = "anonymous"
 #: What separates the caller from the id it namespaces.
@@ -103,6 +110,16 @@ def _principal_key() -> bytes | None:
         return b""
 
 
+def _max_age() -> float:
+    """How old a signature may be: the platform's word, never less than the clock allowance."""
+    try:
+        return max(
+            float(os.environ.get(SIGNATURE_MAX_AGE_ENV) or 0), SIGNATURE_MAX_AGE_S
+        )
+    except ValueError:
+        return SIGNATURE_MAX_AGE_S
+
+
 def _signed(headers: Any, principal: str, key: bytes) -> bool:
     """Whether the gateway signed this principal for this deployment, recently."""
     from cryptography.exceptions import InvalidSignature
@@ -118,7 +135,8 @@ def _signed(headers: Any, principal: str, key: bytes) -> bool:
         public = Ed25519PublicKey.from_public_bytes(key)
     except (AttributeError, ValueError, TypeError):
         return False
-    if not audience or not raw or abs(time.time() - at) > SIGNATURE_MAX_AGE_S:
+    age = time.time() - at
+    if not audience or not raw or age > _max_age() or -age > SIGNATURE_MAX_AGE_S:
         return False
     message = f"{SIGNATURE_CONTEXT}\n{audience}\n{principal}\n{kind}\n{stamp}"
     try:

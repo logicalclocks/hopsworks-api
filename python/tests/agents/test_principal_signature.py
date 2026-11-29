@@ -112,6 +112,28 @@ def test_an_unsigned_or_forged_principal_is_no_caller(keyed, forged):
     assert scope._header_principal(forged()) is None
 
 
+def test_a_request_held_through_a_cold_start_is_still_its_callers(keyed, monkeypatch):
+    # the gateway signs when the request arrives and holds it while a
+    # deployment scaled to zero starts: the platform says for how long
+    held = headers(at=int(time.time()) - 700)
+    assert scope._header_principal(held) is None
+    monkeypatch.setenv(scope.SIGNATURE_MAX_AGE_ENV, "900")
+    assert scope._header_principal(held) == "user:alice"
+    # older than that, or ahead of the clock by more than the allowance: no
+    assert scope._header_principal(headers(at=int(time.time()) - 905)) is None
+    ahead = headers(at=int(time.time()) + scope.SIGNATURE_MAX_AGE_S + 5)
+    assert scope._header_principal(ahead) is None
+
+
+@pytest.mark.parametrize("value", ["soon", "-1", "10"])
+def test_a_max_age_that_is_no_number_or_too_short_is_the_default(
+    keyed, monkeypatch, value
+):
+    monkeypatch.setenv(scope.SIGNATURE_MAX_AGE_ENV, value)
+    assert scope._header_principal(headers(at=int(time.time()) - 200)) == "user:alice"
+    assert scope._header_principal(headers(at=int(time.time()) - 305)) is None
+
+
 def test_without_the_audience_nothing_verifies(keyed, monkeypatch):
     # the key alone cannot say which deployment a signature is for
     monkeypatch.delenv(scope.PRINCIPAL_AUDIENCE_ENV)
