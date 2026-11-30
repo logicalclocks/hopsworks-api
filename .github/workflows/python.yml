@@ -17,15 +17,15 @@ jobs:
     timeout-minutes: 45
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
 
       - name: Get all changed files
         id: get-changed-files
-        uses: tj-actions/changed-files@v47
+        uses: tj-actions/changed-files@9426d40962ed5378910ee2e21d5f8c6fcbf2dd96 # v47.0.6
         with:
           files_yaml: |
             src:
@@ -80,11 +80,11 @@ jobs:
         extra: ["dev", "dev-no-opt"]
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Copy README
         run: cp README.md python/
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         name: Setup Python
         with:
           python-version: "3.11"
@@ -112,9 +112,9 @@ jobs:
     timeout-minutes: 45
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         name: Setup Python
         with:
           python-version: "3.13"
@@ -145,7 +145,7 @@ jobs:
 
     steps:
       - name: Set up JDK 17
-        uses: actions/setup-java@v3
+        uses: actions/setup-java@v6
         with:
           java-version: "17"
           distribution: "temurin"
@@ -153,11 +153,11 @@ jobs:
       - name: Set Timezone
         run: sudo timedatectl set-timezone UTC && echo UTC | sudo tee /etc/timezone
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Copy README
         run: cp README.md python/
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         name: Setup Python
         with:
           python-version: ${{ matrix.python-version }}
@@ -181,7 +181,7 @@ jobs:
       # Spark JVM at launch (JAVA_GATEWAY_EXITED) and fails every Spark test in
       # the job. Cache the resolved ivy artifacts so warm runs never re-resolve.
       - name: Cache Spark ivy packages
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.ivy2.5.2 # Spark 4's Ivy home; spark-ivy-cache.yml saves this entry on main
           key: ivy-spark-avro-4.1.1
@@ -200,7 +200,7 @@ jobs:
 
     steps:
       - name: Set up JDK 17
-        uses: actions/setup-java@v3
+        uses: actions/setup-java@v6
         with:
           java-version: "17"
           distribution: "temurin"
@@ -208,11 +208,11 @@ jobs:
       - name: Set Timezone
         run: sudo timedatectl set-timezone UTC && echo UTC | sudo tee /etc/timezone
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Copy README
         run: cp README.md python/
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         name: Setup Python
         with:
           python-version: "3.11"
@@ -233,7 +233,7 @@ jobs:
       # Spark JVM at launch (JAVA_GATEWAY_EXITED) and fails every Spark test in
       # the job. Cache the resolved ivy artifacts so warm runs never re-resolve.
       - name: Cache Spark ivy packages
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.ivy2.5.2 # Spark 4's Ivy home; spark-ivy-cache.yml saves this entry on main
           key: ivy-spark-avro-4.1.1
@@ -252,7 +252,7 @@ jobs:
 
     steps:
       - name: Set up JDK 17
-        uses: actions/setup-java@v3
+        uses: actions/setup-java@v6
         with:
           java-version: "17"
           distribution: "temurin"
@@ -260,11 +260,11 @@ jobs:
       - name: Set Timezone
         run: sudo timedatectl set-timezone UTC && echo UTC | sudo tee /etc/timezone
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Copy README
         run: cp README.md python/
 
-      - uses: actions/setup-python@v4
+      - uses: actions/setup-python@v7
         name: Setup Python
         with:
           python-version: "3.11"
@@ -288,7 +288,7 @@ jobs:
       # Spark JVM at launch (JAVA_GATEWAY_EXITED) and fails every Spark test in
       # the job. Cache the resolved ivy artifacts so warm runs never re-resolve.
       - name: Cache Spark ivy packages
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.ivy2.5.2 # Spark 4's Ivy home; spark-ivy-cache.yml saves this entry on main
           key: ivy-spark-avro-4.1.1
@@ -307,7 +307,7 @@ jobs:
 
     steps:
       - name: Set up JDK 17
-        uses: actions/setup-java@v3
+        uses: actions/setup-java@v6
         with:
           java-version: "17"
           distribution: "temurin"
@@ -315,11 +315,11 @@ jobs:
       - name: Set Timezone
         run: sudo timedatectl set-timezone UTC && echo UTC | sudo tee /etc/timezone
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Copy README
         run: cp README.md python/
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         name: Setup Python
         with:
           python-version: "3.11"
@@ -343,7 +343,7 @@ jobs:
       # Spark JVM at launch (JAVA_GATEWAY_EXITED) and fails every Spark test in
       # the job. Cache the resolved ivy artifacts so warm runs never re-resolve.
       - name: Cache Spark ivy packages
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.ivy2.5.2 # Spark 4's Ivy home; spark-ivy-cache.yml saves this entry on main
           key: ivy-spark-avro-4.1.1
@@ -362,7 +362,7 @@ jobs:
 
     steps:
       - name: Set up JDK 17
-        uses: actions/setup-java@v3
+        uses: actions/setup-java@v6
         with:
           java-version: "17"
           distribution: "temurin"
@@ -370,11 +370,11 @@ jobs:
       - name: Set Timezone
         run: sudo timedatectl set-timezone Europe/Amsterdam && echo Europe/Amsterdam | sudo tee /etc/timezone
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Copy README
         run: cp README.md python/
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         name: Setup Python
         with:
           python-version: "3.11"
@@ -398,7 +398,7 @@ jobs:
       # Spark JVM at launch (JAVA_GATEWAY_EXITED) and fails every Spark test in
       # the job. Cache the resolved ivy artifacts so warm runs never re-resolve.
       - name: Cache Spark ivy packages
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.ivy2.5.2 # Spark 4's Ivy home; spark-ivy-cache.yml saves this entry on main
           key: ivy-spark-avro-4.1.1
@@ -416,11 +416,11 @@ jobs:
     timeout-minutes: 45
 
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v7
       - name: Copy README
         run: cp README.md python/
 
-      - uses: actions/setup-python@v4
+      - uses: actions/setup-python@v7
         name: Setup Python
         with:
           python-version: "3.11"
@@ -441,7 +441,7 @@ jobs:
       # Spark JVM at launch (JAVA_GATEWAY_EXITED) and fails every Spark test in
       # the job. Cache the resolved ivy artifacts so warm runs never re-resolve.
       - name: Cache Spark ivy packages
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.ivy2.5.2 # Spark 4's Ivy home; spark-ivy-cache.yml saves this entry on main
           key: ivy-spark-avro-4.1.1
@@ -465,11 +465,11 @@ jobs:
       - name: Set Timezone
         run: tzutil /s "UTC"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Copy README
         run: cp README.md python/
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         name: Setup Python
         with:
           python-version: "3.11"
@@ -492,7 +492,7 @@ jobs:
       # See the ubuntu jobs: cached ivy artifacts keep a Maven Central blip
       # from failing every Spark test in the job.
       - name: Cache Spark ivy packages
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.ivy2.5.2 # Spark 4's Ivy home; spark-ivy-cache.yml saves this entry on main
           key: ivy-spark-avro-4.1.1
@@ -515,11 +515,11 @@ jobs:
       - name: Set Timezone
         run: tzutil /s "W. Europe Standard Time"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Copy README
         run: cp README.md python/
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         name: Setup Python
         with:
           python-version: "3.11"
@@ -545,7 +545,7 @@ jobs:
       # See the ubuntu jobs: cached ivy artifacts keep a Maven Central blip
       # from failing every Spark test in the job.
       - name: Cache Spark ivy packages
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.ivy2.5.2 # Spark 4's Ivy home; spark-ivy-cache.yml saves this entry on main
           key: ivy-spark-avro-4.1.1
