@@ -419,10 +419,13 @@ class TestAnyReplicaServesATask:
 
             await wait_for(stopped)
             assert seen["flag"] is True
-            await asyncio.sleep(0.1)
+
+            async def released():
+                return not await lease_rows(first)
+
+            await wait_for(released)
             final = await a.get_task(GetTaskRequest(id=task.id))
             assert state_name(final) == "TASK_STATE_CANCELED"
-            assert await lease_rows(first) == []
 
         run(scenario())
 
@@ -1326,6 +1329,43 @@ class TestReviewRoundTwo:
             await asyncio.sleep(0.1)
             follower.cancel()
             assert [version for version, _ in seen] == [2, 3]
+
+        run(scenario())
+
+    def test_a_cancelled_poll_whose_session_fails_to_close_is_not_retried(
+        self, database
+    ):
+        from a2a.server.cluster.version import TaskVersion
+        from sqlalchemy.exc import OperationalError
+
+        app = replica()
+
+        # On SQLite, closing the session of a cancelled query can find its
+        # connection already terminated.
+        class SessionThatFailsToClose:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc_info):
+                raise OperationalError("ROLLBACK", None, Exception("no connection"))
+
+            async def execute(self, statement):
+                raise asyncio.CancelledError
+
+        async def scenario():
+            stream = app._a2a.stores.event_stream
+            await stream._ensure_initialized()
+            stream._poll_interval_s = 0.02
+            stream._session_maker = SessionThatFailsToClose
+
+            async def follow():
+                async for _ in stream.subscribe(
+                    "t-cancel", after=TaskVersion.MISSING, context=owner_context()
+                ):
+                    pass
+
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(follow(), timeout=5)
 
         run(scenario())
 

@@ -26,21 +26,21 @@ jobs:
     steps:
       - name: Restore the Ivy cache
         id: ivy
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.ivy2.5.2
           key: ivy-spark-avro-4.1.1
 
       - name: Set up JDK 17
         if: steps.ivy.outputs.cache-hit != 'true'
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6
         with:
           java-version: "17"
           distribution: "temurin"
 
       - name: Setup Python
         if: steps.ivy.outputs.cache-hit != 'true'
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -53,6 +53,7 @@ jobs:
         shell: bash
         env:
           PYSPARK_SUBMIT_ARGS: --packages org.apache.spark:spark-avro_2.13:4.1.1 pyspark-shell
+          DEFAULT_ARTIFACT_REPOSITORY: https://maven-central.storage-download.googleapis.com/maven2/ # see python.yml
         run: |
           pip install pyspark==4.1.1
           jar=~/.ivy2.5.2/jars/org.apache.spark_spark-avro_2.13-4.1.1.jar
