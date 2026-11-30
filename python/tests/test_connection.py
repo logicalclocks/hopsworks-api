@@ -14,6 +14,7 @@
 #   limitations under the License.
 #
 
+import threading
 from unittest.mock import MagicMock
 
 import pytest
@@ -157,6 +158,7 @@ class TestProvideProject:
         conn._engine = "python"
         conn._serving_defaults_loaded = False
         conn._serving_defaults_loading = False
+        conn._serving_defaults_lock = threading.RLock()
         conn._variable_api = MagicMock()
         conn._model_serving_api = MagicMock()
         # Bind the real methods so the decorator can read _connected from our mock.
@@ -315,3 +317,54 @@ class TestProvideProject:
         conn._load_serving_defaults()
         assert capsys.readouterr().out.count("SERVING") == 1
         set_kserve.assert_called_once_with(False)
+
+
+class TestServingDefaultsAcrossThreads:
+    def test_threads_wait_for_the_one_load(self):
+        # 64 threads calling an agent on a cold connection: all but the loading
+        # thread saw the in-progress flag, went on before the istio client
+        # existed, and failed with "no inference gateway" (398 of 399 on prod).
+        loading = threading.Event()
+        release = threading.Event()
+        loads = []
+
+        class Variables:
+            def _get_data_science_profile_enabled(self):
+                return True
+
+        class Serving:
+            def _load_default_configuration(self):
+                loads.append(threading.get_ident())
+                loading.set()
+                assert release.wait(10)
+
+        class Offline(Connection):
+            def _connect(self):
+                self._connected = True
+                self._project = "proj"
+                self._variable_api = Variables()
+                self._model_serving_api = Serving()
+
+        conn = Offline()
+        returned_after_load = []
+
+        def call():
+            conn._load_serving_defaults()
+            returned_after_load.append(release.is_set())
+
+        first = threading.Thread(target=call)
+        first.start()
+        assert loading.wait(5)
+        others = [threading.Thread(target=call) for _ in range(16)]
+        for t in others:
+            t.start()
+        # Give the others time to return early, as they did without the lock.
+        first.join(0.5)
+        release.set()
+        for t in [first, *others]:
+            t.join(10)
+            assert not t.is_alive()
+
+        assert returned_after_load == [True] * 17
+        assert len(loads) == 1
+        assert conn._serving_defaults_loaded is True
