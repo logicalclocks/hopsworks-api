@@ -1042,7 +1042,7 @@ class TestSuperset:
     DASHBOARD = {
         "dashboardId": 12,
         "title": "Sales overview",
-        "url": "https://h/hopsworks-api/superset/dashboard/12/?projectId=119",
+        "url": "https://h/hopsworks-api/superset/superset/dashboard/12/?projectId=119",
     }
 
     def test_create_dashboard_posts_the_request_and_returns_id_title_and_url(
@@ -1613,6 +1613,20 @@ class TestQueryHistory:
         assert http._send_request.call_args.kwargs["query_params"] == {"limit": 100}
         assert frame.empty
         assert "started_at" in frame.columns
+
+    def test_parses_timestamps_with_and_without_a_fraction(self, http, sales):
+        whole_second = {**HISTORY_JSON, "startedAt": "2026-11-25T13:14:00Z"}
+        http._send_request.reset_mock()
+        http._send_request.side_effect = [
+            {"items": [HISTORY_JSON, whole_second], "nextCursor": None}
+        ]
+
+        frame = sales.query_history()
+
+        assert [str(t) for t in frame["started_at"]] == [
+            "2026-11-08 10:00:00.123000+00:00",
+            "2026-11-25 13:14:00+00:00",
+        ]
 
 
 class TestExports:
