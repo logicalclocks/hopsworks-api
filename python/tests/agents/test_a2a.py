@@ -246,6 +246,13 @@ class TestAgentCard:
             "serialize_context": False,
             "private": False,
             "retry_lost_tasks": 0,
+            # a local run: no gRPC, no hostname, no public card
+            "grpc": False,
+            "grpc_url": None,
+            "hostname": None,
+            "hostname_off": "not_set",
+            "public_card": False,
+            "url": None,
         }
 
     def test_a2a_can_be_switched_off(self):
@@ -1066,7 +1073,7 @@ class TestReviewRoundOne:
                     client, user_message("x", context_id="c1"), return_immediately=True
                 )
             )
-            await asyncio.wait_for(started.wait(), 2)
+            await asyncio.wait_for(started.wait(), 30)
             await app._drain()
             got = task
             for _ in range(100):

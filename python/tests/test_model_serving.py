@@ -1258,6 +1258,66 @@ class TestDeployAgentFrameworkAndChatConfig:
         assert predictor._chat_config is None
         existing.save.assert_called_once()
 
+    def test_public_card_is_sent(self, ms, mocker, stub_apis, tmp_path):
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text("print('hi')")
+
+        # Act
+        predictor = self._deploy(ms, mocker, script, public_card=True)
+
+        # Assert
+        assert predictor._a2a_public_card is True
+
+    def test_a_new_agent_without_public_card_says_nothing(
+        self, ms, mocker, stub_apis, tmp_path
+    ):
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text("print('hi')")
+
+        # Act
+        predictor = self._deploy(ms, mocker, script)
+
+        # Assert
+        assert predictor._a2a_public_card is None
+
+    def test_redeploy_keeps_the_stored_public_card(
+        self, ms, mocker, stub_apis, tmp_path
+    ):
+        # Omitted on a redeploy, the switch goes as null and the backend keeps
+        # the stored value, so a public card is not turned off.
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text("print('hi')")
+        existing = mocker.MagicMock()
+        existing.predictor.memory = None
+        existing.predictor.a2a_public_card = True
+
+        # Act
+        predictor = self._deploy(ms, mocker, script, existing=existing)
+
+        # Assert
+        assert predictor._a2a_public_card is None
+
+    def test_redeploy_can_turn_the_public_card_off(
+        self, ms, mocker, stub_apis, tmp_path
+    ):
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text("print('hi')")
+        existing = mocker.MagicMock()
+        existing.predictor.memory = None
+        existing.predictor.a2a_public_card = True
+
+        # Act
+        predictor = self._deploy(
+            ms, mocker, script, existing=existing, public_card=False
+        )
+
+        # Assert
+        assert predictor._a2a_public_card is False
+
     def test_redeploy_of_an_agent_without_a_framework_records_custom(
         self, ms, mocker, stub_apis, tmp_path
     ):

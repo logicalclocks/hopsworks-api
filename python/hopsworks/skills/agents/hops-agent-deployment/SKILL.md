@@ -156,10 +156,10 @@ agents.deploy_agent(
 
 **Read the model out of the agent before you pick the numbers.** It is not always where you expect:
 
-- the model is usually a constant or an environment variable near the top of the entry script — `MODEL = os.environ.get("AGENT_MODEL", "claude-sonnet-4-5")`;
+- the model is usually a constant or an environment variable near the top of the entry script — `MODEL = os.environ.get("AGENT_MODEL", "claude-sonnet-5-5")`;
 - a framework default counts: an `Agent(...)` built with no `model=` runs the SDK's own default, which is a different price from the one in the README;
 - an agent with several models — a cheap router and an expensive writer, or a judge of its own — bills at whichever one runs, so price the one that does the volume and say so in a comment;
-- a provider-prefixed name (`anthropic/claude-sonnet-4-5`) is LiteLLM routing to that provider, and the price is that provider's.
+- a provider-prefixed name (`anthropic/claude-sonnet-5-5`) is LiteLLM routing to that provider, and the price is that provider's.
 
 **Then check against a real trace, because the source can be wrong.** The spans say which model actually answered, and a framework default beats anything the README claims:
 
@@ -239,6 +239,12 @@ A new agent that builds an `AgentApp` gets the `"hopsworks"` contract.
 On a redeploy that omits them, the framework is the code's literal when it has one and the stored value otherwise, and the chat contract is kept.
 So a framework changed in the UI is replaced on the next bare redeploy when the code names a different one: change it in the code, or pass `framework=`.
 Check with `hops agent info my_agent` (the **Framework** and **Chat contract** rows) or `agent.deployment.predictor.agent_framework` / `.chat_config`.
+
+### A2A discovery: hostname, public card, gRPC
+
+Where the administrator set up agent hostnames, an agent is reached at `https://<deployment>-<serving id>.<domain>` and its card at `/.well-known/agent-card.json` there; the manifest's `a2a.hostname` names it, or `a2a.hostname_off` says why there is none.
+`deploy_agent(..., public_card=True)` (CLI `--public-card`) lets anyone read that card without a credential, when the cluster allows public cards; every other request still needs the API key, and a redeploy that omits it keeps the setting.
+A Standard-mode agent on such a cluster also serves A2A over gRPC at `<host>:443`, listed on the card; nothing to do in the agent code.
 
 `deploy_agent` here is model serving's call (`project.get_model_serving().deploy_agent(...)` takes the same arguments) returning an `Agent`. `agent.deployment` is the `hsml` deployment for resources, scaling and describe.
 
