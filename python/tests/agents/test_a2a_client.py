@@ -859,6 +859,63 @@ class TestAsATool:
 
         run(scenario())
 
+    def test_a_question_reaches_the_person_when_the_framework_swallows_the_pause(self):
+        """A model drives the tool: its framework turns an exception into a message, and it words the call anew on the replay."""
+
+        async def scenario():
+            inner = inner_app()
+            agent = remote(inner)
+            tool = agent.as_tool()
+            told = []
+            runs = []
+
+            async def chat(request, ctx):
+                runs.append(1)
+                # the model's words differ between the two runs of the turn
+                said = await tool(f"ask me, wording {len(runs)}")
+                told.append(said)
+                if len(runs) == 1:
+                    # a model that calls again anyway, while the question is open
+                    told.append(await tool("ask me once more"))
+                return f"the model said: {said}"
+
+            outer = outer_app(chat)
+            paused = await answer_of(outer, "go", context_id="c1")
+            # the handler returned normally, and the turn paused all the same
+            assert state_name(paused) == "TASK_STATE_INPUT_REQUIRED"
+            assert text_of(paused.status.message) == "Which colour?"
+            assert "needs an answer from the person" in told[0]
+            assert "Which colour?" in told[0]
+            # the second call of the paused run asked nothing
+            assert told[1] == told[0]
+            assert inner.seen == ["ask me, wording 1"]
+            done = await answer_of(outer, "green", context_id="c1", task_id=paused.id)
+            assert state_name(done) == "TASK_STATE_COMPLETED"
+            # the reworded call followed the task the first run opened
+            assert told[2] == "inner got green"
+            assert inner.seen[:1] == ["ask me, wording 1"]
+            assert "ask me, wording 2" not in inner.seen
+
+        run(scenario())
+
+    def test_a_stream_handler_pauses_after_its_text_when_a_tool_left_a_question(self):
+        async def scenario():
+            agent = remote(inner_app())
+            tool = agent.as_tool()
+            outer = AgentApp(name="Outer agent", description="streams")
+
+            @outer.stream
+            async def stream(request, ctx):
+                yield "Let me check. "
+                yield await tool("ask me")
+
+            paused = await answer_of(outer, "go", context_id="c1")
+            assert state_name(paused) == "TASK_STATE_INPUT_REQUIRED"
+            done = await answer_of(outer, "red", context_id="c1", task_id=paused.id)
+            assert reply_text(done) == "Let me check. inner got red"
+
+        run(scenario())
+
     def test_the_default_name_is_made_from_the_target(self):
         assert remote_agent("pricing-assistant").as_tool().__name__ == (
             "ask_pricing_assistant"

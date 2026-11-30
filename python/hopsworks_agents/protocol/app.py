@@ -928,9 +928,22 @@ class AgentApp(FastAPI):
 
     def _invoke_stream(self, ctx: HandlerContext) -> AsyncIterator[str | ChatResponse]:
         assert self._stream_handler is not None
-        if _wants_context(self._stream_handler):
-            return self._stream_handler(ctx.request, ctx)
-        return self._stream_handler(ctx.request)
+        stream = (
+            self._stream_handler(ctx.request, ctx)
+            if _wants_context(self._stream_handler)
+            else self._stream_handler(ctx.request)
+        )
+        return self._then_pause(stream, ctx)
+
+    @staticmethod
+    async def _then_pause(
+        stream: AsyncIterator[str | ChatResponse], ctx: HandlerContext
+    ) -> AsyncIterator[str | ChatResponse]:
+        """The handler's stream, ending in a pause when a tool of the turn left a question for a person."""
+        async for item in stream:
+            yield item
+        if ctx._deferred_interrupts:
+            raise Interrupted(list(ctx._deferred_interrupts))
 
     async def _run_chat(self, ctx: HandlerContext) -> ChatResponse:
         from .autoevents import current_context
@@ -960,6 +973,10 @@ class AgentApp(FastAPI):
                     # a sync function that returned a coroutine: it has not
                     # started, so awaiting it here runs it on the loop
                     result = await result
+                if ctx._deferred_interrupts:
+                    # a tool of the turn has a question for a person, asked
+                    # where raising would not have reached this handler
+                    raise Interrupted(list(ctx._deferred_interrupts))
                 return self._finalize(result, ctx)
             # collect the stream into a single response
             chunks: list[str] = []

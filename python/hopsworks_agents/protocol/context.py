@@ -114,6 +114,11 @@ class HandlerContext:
         self._delegations_made: dict[str, int] = {}
         # whether this turn looked at what earlier turns left recorded
         self._delegations_checked = False
+        # Questions a tool of this turn has for a person, asked where raising
+        # would not reach the handler (a framework that turns a tool's
+        # exception into a message for the model): the turn pauses with them
+        # once the handler returns.
+        self._deferred_interrupts: list[dict[str, Any]] = []
         # the turn's root OTel span, set by the route when tracing is active.
         # None when untraced, so every read must tolerate it.
         self._span: Any = None

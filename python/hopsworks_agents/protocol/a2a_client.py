@@ -927,9 +927,13 @@ class RemoteAgent:
         task = await self.ask_task(
             message, context_id=context_id, key=key, timeout=timeout
         )
-        if isinstance(task, Message):
-            return _text_of_parts(task.parts)
-        return _task_text(task)
+        return self._said(task)
+
+    @staticmethod
+    def _said(answer: Task | Message) -> str:
+        if isinstance(answer, Message):
+            return _text_of_parts(answer.parts)
+        return _task_text(answer)
 
     @public
     async def ask_task(
@@ -954,6 +958,20 @@ class RemoteAgent:
         Raises:
             hopsworks_agents.protocol.a2a_client.RemoteAgentError: As for [`ask`][hopsworks_agents.protocol.a2a_client.RemoteAgent.ask].
         """
+        return await self._ask(
+            message, context_id=context_id, key=key, timeout=timeout, same_message=True
+        )
+
+    async def _ask(
+        self,
+        message: str | Message,
+        *,
+        context_id: str | None,
+        key: str | None,
+        timeout: float | None,
+        same_message: bool,
+    ) -> Task | Message:
+        """Ask, recorded under the turn; ``same_message`` is whether a recorded task is followed only when the message is the one it was opened with."""
         await self._connect()
         ctx = _current_context()
         deadline = time.monotonic() + self._budget(ctx, timeout)
@@ -967,7 +985,7 @@ class RemoteAgent:
         record: _delegations._Delegation | None = None
         task: Task | None = None
         if ctx is not None:
-            record, task = await self._recorded(ctx, outbound, key)
+            record, task = await self._recorded(ctx, outbound, key, same_message)
         if task is None:
             opened = await self._open(outbound, record)
             if isinstance(opened, Message):
@@ -1000,7 +1018,11 @@ class RemoteAgent:
         return f"{serving}{OWNER_SEPARATOR}{principal}" if principal else serving
 
     async def _recorded(
-        self, ctx: HandlerContext, outbound: Message, key: str | None
+        self,
+        ctx: HandlerContext,
+        outbound: Message,
+        key: str | None,
+        same_message: bool = True,
     ) -> tuple[_delegations._Delegation, Task | None]:
         """The record this call files under, and the remote task it opened on an earlier run of the turn, when there is one."""
         records, _ = self._stores(ctx)
@@ -1031,7 +1053,7 @@ class RemoteAgent:
         found = await records._get(owner, outer, call)
         if found is None:
             return fresh, None
-        if found.asked != asked or found.remote_url != self._url:
+        if (same_message and found.asked != asked) or found.remote_url != self._url:
             # the replay asks something else under this key: the task of the
             # earlier question is nobody's any more
             with contextlib.suppress(Exception):
@@ -1409,7 +1431,9 @@ class RemoteAgent:
     ) -> Any:
         """The remote agent as a tool a model can call, in a framework's tool type.
 
-        The tool takes one argument, the request in words, and returns the remote agent's answer; it is [`ask`][hopsworks_agents.protocol.a2a_client.RemoteAgent.ask], so the remote task is recorded and a question the remote agent asks pauses the calling turn.
+        The tool takes one argument, the request in words, and returns the remote agent's answer.
+        It is [`ask`][hopsworks_agents.protocol.a2a_client.RemoteAgent.ask] made for a model: the remote task is recorded, and a turn that runs again follows it by the call's place in the turn, whatever words the model chose this time.
+        A question the remote agent asks pauses the calling turn once the handler returns; the model is told the person is being asked, and on the run that resumes the turn its call returns the remote agent's answer.
         When the remote agent fails, the tool returns a sentence saying so, for the model to act on, rather than raising.
 
         Example:
@@ -1448,10 +1472,31 @@ class RemoteAgent:
         agent = self
 
         async def ask(request: str) -> str:
+            ctx = _current_context()
+            waiting = _waiting_on(ctx, agent)
+            if waiting:
+                return waiting
             try:
-                return await agent.ask(request)
+                # A model drives the call, and words it anew when the turn runs
+                # again: the call is the same one by its place in the turn.
+                answer = await agent._ask(
+                    request, context_id=None, key=None, timeout=None, same_message=False
+                )
             except RemoteAgentError as err:
                 return f"The agent {agent._target} gave no answer: {err.message}"
+            except Interrupted as pause:
+                if ctx is None:
+                    raise
+                # Raised from inside a tool, the pause would be the tool's
+                # failure to most frameworks, and a sentence to the model. The
+                # questions are left with the turn instead, which pauses with
+                # them once the handler returns.
+                known = {q["id"] for q in ctx._deferred_interrupts}
+                ctx._deferred_interrupts.extend(
+                    q for q in pause.interrupts if q["id"] not in known
+                )
+                return _waiting_on(ctx, agent)
+            return agent._said(answer)
 
         ask.__name__ = tool_name
         ask.__qualname__ = tool_name
@@ -1521,6 +1566,25 @@ class RemoteAgent:
             await self._http.aclose()
             self._http = None
             self._card = None
+
+
+def _waiting_on(ctx: HandlerContext | None, agent: RemoteAgent) -> str:
+    """What a tool tells the model while the turn has a question of this agent's open; empty when it has none."""
+    if ctx is None:
+        return ""
+    name = agent._card.name if agent._card is not None else agent._target
+    asked = [
+        str(q.get("message") or q.get("id"))
+        for q in ctx._deferred_interrupts
+        if (q.get("metadata") or {}).get("remote_agent") == name
+    ]
+    if not asked:
+        return ""
+    return (
+        f"The agent {agent._target} needs an answer from the person before it can "
+        f"go on: {' '.join(asked)} The person is being asked now. Do not call this "
+        "tool again and do not answer for them; end your reply here."
+    )
 
 
 def _webhook_refused(err: RemoteAgentError) -> bool:

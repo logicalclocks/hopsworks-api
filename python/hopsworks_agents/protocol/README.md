@@ -539,6 +539,10 @@ The binding is the first of JSON-RPC and HTTP+JSON the remote card lists, or the
 - **Waited for by reading.** A remote agent that streams is followed over its stream. Otherwise the task is read again after 5 seconds, then 10, up to every 60, until it ends or `A2AConfig(delegation_timeout=...)` (an hour) passes; the call then raises `delegation_timeout` and the remote task is left running, for a later run to find. When both agents can, the remote one is also told to post to this agent's `POST /a2a/notifications`, with a token per task and, on a deployment, a key that opens only that route. A notification only cuts the wait short: the task is read for the truth, so a duplicate, a late or a lost notification changes nothing.
 - **One trace.** Every call carries the turn's `traceparent` and evaluation baggage, so the remote turn is a child span of the calling one; the turn's subject is told to an agent that declares the Hopsworks extension.
 
+The tool is `ask` made for a model.
+A model words its call anew each time the turn runs, so the tool follows the recorded task by the call's place in the turn rather than by its words.
+Most frameworks turn an exception raised in a tool into a message for the model, so the tool does not raise the pause: it tells the model the person is being asked, and the turn pauses with the remote agent's question once the handler returns.
+
 A remote task that ends failed, cancelled or rejected raises `RemoteAgentError` (`remote_task_failed`, `remote_task_canceled`, `remote_task_rejected`) with the remote agent's message; the tool returns a sentence saying so instead, for the model to act on.
 A card signed by the cluster is verified against its JWKS; `trusted_issuers=[...]` adds issuers, and `require_signed=True` refuses an agent whose card no trusted issuer signed.
 An interface the card names on another host than the one called is held to the rule for any URL an agent is handed, so a card cannot send the caller's requests into the cluster.
