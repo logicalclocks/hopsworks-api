@@ -106,6 +106,14 @@ class HandlerContext:
         self._claimed = False
         # the turn asked a person and is waiting: the record is fresh, not held
         self._paused = False
+        # The app's A2A side, for a call to another agent made from this turn
+        # (remote_agent): where its records are kept and its notifications land.
+        self._a2a: Any = None
+        # how many calls this turn made to each remote agent, which names a
+        # call the same way on every run of the turn
+        self._delegations_made: dict[str, int] = {}
+        # whether this turn looked at what earlier turns left recorded
+        self._delegations_checked = False
         # the turn's root OTel span, set by the route when tracing is active.
         # None when untraced, so every read must tolerate it.
         self._span: Any = None

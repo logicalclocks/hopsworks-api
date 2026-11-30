@@ -647,6 +647,7 @@ class AgentApp(FastAPI):
             trial_subjects=self._trial_subjects,
         )
         ctx.protocol = protocol
+        ctx._a2a = self._a2a
         return ctx
 
     async def _attach_evaluation(
@@ -1203,6 +1204,9 @@ class AgentApp(FastAPI):
         answer again. Best effort: a record that cannot be deleted stays
         claimed, which refuses a second resume until the lease runs out.
         """
+        if answered and (ctx._delegations_made or ctx._claimed):
+            # the turn is over: what it asked of other agents is not followed again
+            await self._forget_delegations(ctx)
         if not answered and not (ctx._claimed and not ctx._paused):
             return
         store = self._pending_store()
@@ -1216,6 +1220,24 @@ class AgentApp(FastAPI):
 
             logging.getLogger(__name__).exception(
                 "could not settle what conversation %s waited on", ctx.conversation_id
+            )
+
+    async def _forget_delegations(self, ctx: HandlerContext) -> None:
+        """Drop the records of the tasks a finished turn opened on other agents. Best effort: a record left behind expires."""
+        try:
+            from .a2a_client import RemoteAgent  # noqa: PLC0415
+
+            records, _ = RemoteAgent._stores(ctx)
+            await records._clear(
+                RemoteAgent._owner(ctx), ctx._pending_key or ctx.conversation_id
+            )
+        except Exception:  # noqa: BLE001
+            import logging  # noqa: PLC0415
+
+            logging.getLogger(__name__).debug(
+                "could not drop the delegation records of conversation %s",
+                ctx.conversation_id,
+                exc_info=True,
             )
 
     def _register_routes(self) -> None:

@@ -34,6 +34,7 @@ from typing import TYPE_CHECKING, Any
 
 
 if TYPE_CHECKING:  # pragma: no cover - for type checkers only
+    from .a2a_client import RemoteAgent, RemoteAgentError, RemoteEvent, remote_agent
     from .app import AgentApp
     from .context import HandlerContext
     from .embeddings import load_sentence_transformer, register_sentence_transformer
@@ -85,6 +86,10 @@ if TYPE_CHECKING:  # pragma: no cover - for type checkers only
 # name -> the submodule that defines it
 _EXPORTS: dict[str, str] = {
     "AgentApp": "app",
+    "RemoteAgent": "a2a_client",
+    "RemoteAgentError": "a2a_client",
+    "RemoteEvent": "a2a_client",
+    "remote_agent": "a2a_client",
     "HandlerContext": "context",
     "ChatMemory": "memory",
     "InMemoryAgentMemory": "memory",

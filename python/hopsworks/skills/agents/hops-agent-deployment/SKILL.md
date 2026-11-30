@@ -250,6 +250,23 @@ A Standard-mode agent on such a cluster also serves A2A over gRPC at `<host>:443
 
 An agent scales like a model deployment: pass `scaling_configuration=PredictorScalingConfig(...)` to `deploy_agent` (instances, the metric and its target; `min_instances=0` rests at zero when idle and wakes on the first request, the SDK's default minimum being 1). The choices and their rules are in [hops-autoscaling](../../scaling/hops-autoscaling/SKILL.md).
 
+### Calling another agent
+
+An agent calls another agent of the project by its deployment name, or any A2A agent by URL, and can hand it to the model as a tool:
+
+```python
+from hopsworks_agents.protocol import remote_agent
+
+pricing = remote_agent("pricing-assistant")  # or "https://host/..." with headers={...}
+
+quote = await pricing.ask("Price 3 units of SKU-42")  # inside a handler
+tools = [pricing.as_tool("langgraph", description="Quote a price. Give items and quantities.")]
+```
+
+Use `ask` (or the tool) in a handler: the remote task is recorded, so a turn replayed after `ctx.interrupt` follows the task it opened instead of asking again, and a question the remote agent asks pauses this agent's turn with the same question.
+A failed remote task raises `RemoteAgentError`; the tool returns a sentence instead.
+`A2AConfig(delegation_timeout=...)` bounds how long a call waits (an hour by default).
+
 ### Let the deployed agent use Hopsworks skills
 
 - `AgentApp` selects all packaged playbooks by default, whatever the framework. Pick `platform_skills="none"`, `"all"`, or a list of folder names from the installed package. Omit `hops-trino-sql` if the agent already has a SQL tool. The environment equivalent is `HOPSWORKS_AGENT_SKILLS=all|none|name1,name2`; code takes precedence. Keep `skills=` on `AgentApp` for the A2A Agent Card.

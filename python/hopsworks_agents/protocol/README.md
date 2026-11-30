@@ -9,6 +9,7 @@ Server helpers that make any Python agent chat-ready in the Hopsworks UI with a 
 | `POST /v1/chat` | The same turn as one JSON reply, for callers that do not stream |
 | `GET /health` | Liveness probe |
 | `GET /.well-known/agent-card.json`, `POST /a2a`, `/a2a/rest/...` | The A2A face of the same agent (see below) |
+| `POST /a2a/notifications` | Where an agent this one called posts that a task changed (see "Calling another agent") |
 
 What Hopsworks adds to AG-UI rides under a `hopsworks` key in AG-UI's own extension points: the subject, context and metadata in `forwardedProps.hopsworks`; the trace id in `RUN_STARTED.metadata.hopsworks`; the trace id, subject and citations in `RUN_FINISHED.result.hopsworks`, and there too, as `text`, a stream handler's final text when it rewrites the draft it streamed (a final text that only adds to the draft streams the rest instead); the would-be HTTP status and retryability in `RUN_ERROR.metadata.hopsworks`; and image, file or audio parts of the reply as `CUSTOM` events named `hopsworks.media`. A client that knows nothing of it ignores it.
 
@@ -494,6 +495,53 @@ client = ClientFactory(
 ```
 
 The manifest's `a2a` lists `grpc`, `grpc_url`, `hostname`, `url` (the agent's own URL on its hostname, scheme included), `public_card` and, without a hostname, `hostname_off`, and the extended card carries the same.
+
+### Calling another agent
+
+An agent calls another one with `remote_agent`: a deployment of the same project by name, or any A2A agent by URL.
+
+```python
+from hopsworks_agents.protocol import AgentApp, remote_agent
+
+agent_app = AgentApp(name="concierge")
+pricing = remote_agent("pricing-assistant")
+partner = remote_agent(
+    "https://agents.partner.example.com/quotes",
+    headers={"Authorization": f"Bearer {partner_token}"},
+)
+
+
+@agent_app.chat
+async def chat(request, ctx):
+    quote = await pricing.ask(f"Price this order: {request.text}")
+    return f"Here is the quote: {quote}"
+```
+
+A name is looked up in the project's agent directory and called with the deployment's own key (`SERVING_API_KEY`), so it works only on a deployment.
+A URL is called with the `headers` given and nothing else: the deployment's key is never sent to an address the author wrote.
+Nothing is contacted until the first call, so `remote_agent(...)` can be made at import time.
+The binding is the first of JSON-RPC and HTTP+JSON the remote card lists, or the ones named in `bindings=` (`"GRPC"` included, with `grpcio`).
+
+| Call | What it does |
+|---|---|
+| `await agent.ask(text)` | Ask and return the answer's text, once the remote task completed |
+| `await agent.run(text)` | The same, returning the completed A2A `Task` with its artifacts |
+| `agent.stream(text)` | An async iterator of the task's events (`task`, `status`, `delta`, `artifact`, `message`) |
+| `await agent.send(message, return_immediately=...)` | One `SendMessage`, as the protocol answers it; nothing recorded, nothing waited for |
+| `get_task`, `list_tasks`, `cancel`, `subscribe` | The rest of the A2A client surface |
+| `agent.as_tool("langgraph")` | `ask` as a tool for a model, for `langgraph`, `llamaindex`, `openai_agents`, `claude_agents` or `plain` |
+| `await agent.card()`, `extended_card()`, `signature()` | The remote card, and whether its signature verifies against the issuers trusted |
+
+`ask`, `run` and the tool are what a handler should use, because a handler can run more than once for one turn (`ctx.interrupt` replays it; a lost task of an idempotent agent is run again):
+
+- **Asked once.** The remote task a call opens is recorded under the turn and the call before the handler sees it. A later run of the same turn finds the record and follows that task, so the remote agent is not asked, and does not act, a second time. A call is named by its place among the turn's calls to that agent, or by `key=`; it is followed again only when the replay sends the same message, and a call that changed opens a new task (the earlier one is cancelled). The records are in the project's online database when the agent's tasks are (`agent_a2a_delegations`), and in the process otherwise; the manifest's `a2a.delegations` says which. They go when the turn completes.
+- **Its questions are yours.** When the remote task pauses on a question (`INPUT_REQUIRED`, `AUTH_REQUIRED`), the calling turn pauses with that question through `ctx.interrupt`, so the person answers in whichever client they use. The run that resumes passes the answer on and returns the remote agent's final answer. Outside a turn there is nobody to ask, and the call raises `RemoteAgentError` with code `remote_input_required` and the task. The answer to a request for credentials is a reference, never the credentials; a project secret's name (`{"secret": ...}`) is passed on only to an agent found by name in the project.
+- **Waited for by reading.** A remote agent that streams is followed over its stream. Otherwise the task is read again after 5 seconds, then 10, up to every 60, until it ends or `A2AConfig(delegation_timeout=...)` (an hour) passes; the call then raises `delegation_timeout` and the remote task is left running, for a later run to find. When both agents can, the remote one is also told to post to this agent's `POST /a2a/notifications`, with a token per task and, on a deployment, a key that opens only that route. A notification only cuts the wait short: the task is read for the truth, so a duplicate, a late or a lost notification changes nothing.
+- **One trace.** Every call carries the turn's `traceparent` and evaluation baggage, so the remote turn is a child span of the calling one; the turn's subject is told to an agent that declares the Hopsworks extension.
+
+A remote task that ends failed, cancelled or rejected raises `RemoteAgentError` (`remote_task_failed`, `remote_task_canceled`, `remote_task_rejected`) with the remote agent's message; the tool returns a sentence saying so instead, for the model to act on.
+A card signed by the cluster is verified against its JWKS; `trusted_issuers=[...]` adds issuers, and `require_signed=True` refuses an agent whose card no trusted issuer signed.
+An interface the card names on another host than the one called is held to the rule for any URL an agent is handed, so a card cannot send the caller's requests into the cluster.
 
 ## Handler context (optional)
 

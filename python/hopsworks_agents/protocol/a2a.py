@@ -75,6 +75,7 @@ from fastapi.responses import JSONResponse, Response
 from google.protobuf.json_format import MessageToDict, ParseDict
 from starlette.routing import Mount
 
+from . import a2a_delegations as _delegations
 from . import a2a_store as _store
 from .a2a_artifacts import (
     ARTIFACTS_PATH,
@@ -125,6 +126,10 @@ A2A_PROTOCOL_VERSION = "1.0"
 RPC_PATH = "/a2a"
 #: Where the HTTP+JSON binding is served, under the app's base URL.
 REST_PREFIX = "/a2a/rest"
+#: Where the push notifications of the tasks this agent delegated arrive.
+NOTIFICATIONS_PATH = "/a2a/notifications"
+#: The header a push notification carries its task's token in.
+NOTIFICATION_TOKEN_HEADER = "x-a2a-notification-token"
 #: The Agent Card's path: A2A discovery expects it at the domain root.
 CARD_PATH = "/.well-known/agent-card.json"
 #: The Hopsworks extension: what ``metadata.hopsworks`` carries, declared on the card.
@@ -231,6 +236,8 @@ class A2AConfig:
             Required for `retry_lost_tasks`; says nothing by itself.
         retry_lost_tasks: How many times a task whose replica was lost is run again, from the start, on a surviving replica, before it is reported as failed.
             Only with `idempotent=True`, and only with the database store; an agent that sets it should keep at least one replica running.
+        delegation_timeout: How many seconds a call to another agent (`remote_agent(...).ask`) waits for that agent's task to end before it gives up with `delegation_timeout`.
+            The remote task is not cancelled: a turn that is run again finds it and goes on waiting.
     """
 
     serialize_context: bool = False
@@ -239,8 +246,11 @@ class A2AConfig:
     task_store: str | None = None
     idempotent: bool = False
     retry_lost_tasks: int = 0
+    delegation_timeout: float = 3600.0
 
     def __post_init__(self) -> None:
+        if self.delegation_timeout <= 0:
+            raise ValueError("delegation_timeout must be positive")
         if self.task_store is not None and self.task_store not in TASK_STORES:
             raise ValueError(
                 f"task_store must be one of {sorted(TASK_STORES)}, "
@@ -476,6 +486,18 @@ class A2AServer:
             event_stream = None
         #: The store the SDK's handler saves through.
         self.handler_store = handler_store
+        # What this agent asked of other agents (remote_agent): recorded beside
+        # the tasks, so any replica that runs a turn again finds the remote
+        # task the turn opened; and who in this process waits on which.
+        self.delegations: Any = (
+            _delegations._StoredDelegations(
+                self.stores.engine,
+                create_table=not _store._platform_creates_tables(url or ""),
+            )
+            if self.stores is not None
+            else _delegations._ProcessDelegations()
+        )
+        self.wakeups = _delegations._Wakeups()
         # Push notifications: the configs live beside the tasks, and the
         # sender delivers from a queue so a slow receiver never holds a task's
         # own stream (see a2a_push).
@@ -557,6 +579,47 @@ class A2AServer:
                 headers["Content-Disposition"] = f'attachment; filename="{safe}"'
             return Response(content=data, media_type=media_type, headers=headers)
 
+        # Where an agent this one delegated to posts that a task changed. The
+        # notification is taken as that news and nothing more: its token says
+        # it is about a task this deployment opened, and whoever waits on the
+        # task reads the task itself. What the body says is not applied, since
+        # an event carries no version to order it by.
+        @app.post(NOTIFICATIONS_PATH)
+        async def a2a_notification(request: Request) -> Response:
+            token = request.headers.get(NOTIFICATION_TOKEN_HEADER) or ""
+            known = False
+            if token:
+                token_hash = _delegations._token_hash(token)
+                known = self.wakeups._wake(token_hash)
+                if not known:
+                    try:
+                        # a task another replica waits on: its next read finds the change
+                        known = await self.delegations._token_known(token_hash)
+                    except Exception:  # noqa: BLE001 -- the sender tries again
+                        _logger.debug(
+                            "could not look a notification's token up", exc_info=True
+                        )
+                        return JSONResponse(
+                            {
+                                "detail": {
+                                    "code": "unavailable",
+                                    "message": "Try again.",
+                                }
+                            },
+                            status_code=503,
+                        )
+            if not known:
+                return JSONResponse(
+                    {
+                        "detail": {
+                            "code": "unknown_notification",
+                            "message": "This agent waits on no such task.",
+                        }
+                    },
+                    status_code=401,
+                )
+            return Response(status_code=204)
+
         # The card is served by the app, not by the SDK's route: its interface
         # URLs are the request's when the platform set no public URL, and the
         # SDK's card modifier sees the card, never the request.
@@ -619,7 +682,12 @@ class A2AServer:
 
     def _endpoints(self) -> dict[str, str]:
         """What the Hopsworks manifest lists for A2A."""
-        return {"agent_card": CARD_PATH, "a2a": RPC_PATH, "a2a_rest": REST_PREFIX}
+        return {
+            "agent_card": CARD_PATH,
+            "a2a": RPC_PATH,
+            "a2a_rest": REST_PREFIX,
+            "a2a_notifications": NOTIFICATIONS_PATH,
+        }
 
     def _capabilities(self) -> dict[str, Any]:
         """What the manifest says about this agent's A2A face."""
@@ -656,6 +724,10 @@ class A2AServer:
             # whether each caller sees only its own tasks and conversations
             "private": self.ownership.private,
             "retry_lost_tasks": self.config.retry_lost_tasks,
+            # calls to other agents: whether what a turn asked of them is kept
+            # where every replica finds it, and how long a call waits
+            "delegations": "database" if self.delegations.durable else "memory",
+            "delegation_timeout": self.config.delegation_timeout,
         }
 
     async def _start(self) -> None:
@@ -676,6 +748,16 @@ class A2AServer:
                     "(Hopsworks 5.3 or later); until then, serve A2A from "
                     'memory with a2a=A2AConfig(task_store="memory")'
                 )
+            if not await self.delegations._exists():
+                # a platform older than the client side of A2A: calls to other
+                # agents still work, recorded on this replica only
+                _logger.warning(
+                    "the project's online database has no table for what this "
+                    "agent asks of other agents (Hopsworks 5.3 or later creates "
+                    "it when an agent deployment starts), so those records are "
+                    "kept in memory, per replica"
+                )
+                self.delegations = _delegations._ProcessDelegations()
             self._sweeper = asyncio.create_task(self._sweep())
         await self._sign()
 
@@ -829,6 +911,7 @@ class A2AServer:
                     next_sweep = loop.time() + SWEEP_SECONDS
                     await self._reap()
                     await self._clean_spills()
+                    await self.delegations._expire()
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 -- the next round tries again
