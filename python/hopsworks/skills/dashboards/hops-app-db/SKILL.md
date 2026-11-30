@@ -99,15 +99,12 @@ and the app's calls to public HTTPS APIs stop verifying.
 
 ### Hopsworks creates and alters the app's tables
 
-An app connects as its own user, which can `SELECT` anything in the project
-database but cannot create or alter a table. Hopsworks does that for it, so
-every app table is stored on disk in RonDB: `app.create_table(name, definition)`
-registers the table and runs `CREATE TABLE <name> (<definition>)` with
-`ENGINE=NDBCLUSTER TABLESPACE <ts> STORAGE DISK` appended, and
-`app.alter_table(name, alteration)` runs `ALTER TABLE <name> <alteration>`. The
-app's user is granted `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `DROP` and
-`REFERENCES` on its tables (not `CREATE`, `ALTER`, `INDEX`, `CREATE VIEW` or
-`TRIGGER`):
+An app connects as its own user, which can `SELECT` anything in the project database but cannot create or alter a table.
+Hopsworks does that for it, and sets the engine and the storage of every app table.
+`app.create_table(name, definition)` registers the table and runs `CREATE TABLE <name> (<definition>)` with `ENGINE=NDBCLUSTER TABLESPACE <ts> STORAGE DISK` appended, which stores the table on disk in RonDB.
+`app.create_table(name, definition, in_memory=True)` appends `ENGINE=NDBCLUSTER` alone, which keeps the table in RonDB memory.
+`app.alter_table(name, alteration)` runs `ALTER TABLE <name> <alteration>` and never changes where the table is stored.
+The app's user is granted `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `DROP` and `REFERENCES` on its tables (not `CREATE`, `ALTER`, `INDEX`, `CREATE VIEW` or `TRIGGER`):
 
 ```python
 import os, hopsworks
@@ -116,8 +113,22 @@ app = project.get_app_api().get_app(os.environ["HOPSWORKS_JOB_NAME"])
 NOTES = app.create_table(                    # -> "app_reviews__notes"; a no-op if it exists
     "notes", "id BIGINT AUTO_INCREMENT PRIMARY KEY, note TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP"
 )
+SETTINGS = app.create_table(                 # small and operational: kept in RonDB memory
+    "settings", "name VARCHAR(100) PRIMARY KEY, value TEXT", in_memory=True
+)
 app.alter_table("notes", "ADD COLUMN score DOUBLE")   # schema changes go through Hopsworks too
 ```
+
+Choose the storage per table when creating it:
+
+- **On disk, the default**, for a table that grows: chat history, logs, job results.
+  Only its primary-key and other indexed columns take RonDB memory.
+  It holds a whole extent of the RonDB tablespace (16 MiB in a default installation) for every partition that has a row, so a table of ten rows can take tens of MB of disk, and many small on-disk tables fill the tablespace (MySQL error 1114, `table is full`).
+- **In memory, `in_memory=True`**, for a small operational table: settings, a lease, schema versions, a lookup of a few thousand short rows.
+  It takes no tablespace, but every column is in RonDB memory, which all projects share with the online feature groups and which the project's RonDB quota bounds where an administrator set one.
+- A table keeps the storage it was created with.
+  `create_table` on a table that exists is a no-op whatever `in_memory` says, and there is no way to move a table: create a new one and copy the rows.
+  `app.get_table(name)["in_memory"]` says where a table is.
 
 - Table names are `<app.table_prefix><name>`, the prefix being
   `app_<app name, lowercased, other characters as _>__` (an app name longer than
@@ -128,7 +139,8 @@ app.alter_table("notes", "ADD COLUMN score DOUBLE")   # schema changes go throug
   table, say) or belongs to another app is refused.
 - The definition is what goes inside the parentheses of `CREATE TABLE`: columns,
   keys, indexes and foreign keys. One that sets `ENGINE`, `TABLESPACE` or
-  `STORAGE` is refused (error 130088); one the database refuses fails with its
+  `STORAGE` is refused (error 130088), for an in-memory table too: `in_memory`
+  is the only way to choose the storage. One the database refuses fails with its
   MySQL error (130089). Call `create_table` on every start; it is idempotent.
 - `CREATE TABLE` or `ALTER TABLE` run by the app itself fails with MySQL error
   1142 (`command denied`). `app.register_table(name)` reserves a name without
@@ -152,10 +164,12 @@ app.alter_table("notes", "ADD COLUMN score DOUBLE")   # schema changes go throug
 
 ### Table rules on RonDB
 
-- RonDB is MySQL Cluster: app tables are always `ENGINE=NDBCLUSTER`, with their
-  non-indexed columns on disk, because Hopsworks creates them. RonDB memory is
+- RonDB is MySQL Cluster: app tables are always `ENGINE=NDBCLUSTER`, because
+  Hopsworks creates them, with their non-indexed columns on disk unless the
+  table was created with `in_memory=True`. RonDB memory is
   shared with every online feature group; primary-key and other indexed columns
-  stay in memory in any case, so index only what the app looks rows up by. The
+  stay in memory in any case, so index only what the app looks rows up by, and
+  keep in memory only tables that stay small. The
   Apps page table viewer shows which columns are in memory.
 - Always define a `PRIMARY KEY` (NDB adds a hidden one otherwise, which makes
   updates and replication slower).
