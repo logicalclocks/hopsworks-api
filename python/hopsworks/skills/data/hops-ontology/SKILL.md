@@ -14,7 +14,7 @@ Each system of the `ontology` factory is one ontology, named by its slug:
 | Python app (API, UI, chat) | `<slug>`, a custom app in that environment |
 | App tables (catalog, ontology, chats) | `<app table_prefix><table>` in the project's online database |
 | Jobs | `<slug>-ingest`, `<slug>-compile` (both scheduled), `<slug>-embed`, `<slug>-reset`, `<slug>-import`, `<slug>-resolve` |
-| Entity aliases (online feature groups) | `<slug_>_<term>_entity_alias` v1: every spelling of a term's entities in the sources, and the entity it names; `<slug_>_<term>_entity_vectors` v1: their embeddings, personal data left out |
+| Entity aliases (online feature groups) | `<slug_>_<term>_<key>_entity_alias` v1: every spelling of a term's entities in the sources, and the entity it names; `<slug_>_<term>_<key>_entity_vectors` v1: their embeddings, personal data left out. `<key>` is 8 hex digits of the term's id, so a renamed term keeps its groups |
 | Ontology graph (relate) | the store: `checkpoint-<id>` directories in `relate/graph/` of the system's directory, which only the owner reads; the project's copy, which every member reads: `checkpoint-<generation>-<id>` directories in `/hopsfs/Resources/ontology/<slug>/graph/` |
 | Feature groups with vector indexes | `<slug_>_data_objects`, `<slug_>_semantic` (`<slug_>` is the slug with underscores) |
 | Models and vLLM deployments, shared by the project's ontology systems | `Nemotron_3_5_Embed_1B_BF16` as `nemotronembed`, `NVIDIA_Nemotron_3_5_Lightning_30B_A3B_FP8` as `nemotronllm` |

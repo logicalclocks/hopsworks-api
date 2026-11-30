@@ -366,7 +366,7 @@ def group_claimant(
 
     Another system claims it when its system.yaml names it, exactly or with a
     `*` pattern, or when its slug starts the name and extends `slug`:
-    `sales_eu_customer_entity_alias` is sales-eu's, not sales's, even where
+    `sales_eu_customer_1f3a9c2e_entity_alias` is sales-eu's, not sales's, even where
     sales-eu's system.yaml cannot be read. A pattern of a system whose slug
     `slug` extends claims nothing that carries `slug`, since sales's
     `sales_*_entity_alias` also matches sales-eu's groups.
