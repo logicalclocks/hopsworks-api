@@ -359,8 +359,11 @@ form:
       title: Models
       collapsed: true
       fields:
-        - {id: llm_mode, type: choice, label: LLM, default: local, options: [local, external]}
-        - {id: embedding_dim, type: choice, label: Dimension, default: "2048", options: ["2048", "1024"]}
+        - {id: llm_mode, type: choice, label: LLM, default: external, options: [external, local]}
+        - {id: llm_fast_mode, type: choice, label: Fast LLM, default: external, options: [external, local]}
+        - {id: embedding_mode, type: choice, label: Embedding model, default: external, options: [external, local]}
+        - {id: embedding_dim, type: choice, label: Dimension, default: "1024", options: ["1024", "2048"]}
+        - {id: llm_fast_model, type: account_env, env: LLM_FAST_MODEL, label: Fast LLM model}
         - {id: hf_token, type: account_env, env: HF_TOKEN, secret: true, label: Hugging Face token}
     - id: schedule
       title: Schedule

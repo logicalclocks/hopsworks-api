@@ -1,19 +1,24 @@
 # ontology.yaml of an ontology system (HWORKS-3744 contract, section 3).
 # The build writes it from the answers in system.yaml: replace every <...> and drop these comments.
+# Uncomment llm_fast only when the README says so.
 schema_version: 1
 name: <slug>
 app: <slug>
 feature_store: null
 embedding:
-  mode: <requirements.embedding_mode>        # local | external
+  mode: <requirements.embedding_mode>        # external | local
   deployment: nemotronembed
   model: nvidia/Nemotron-3.5-Embed-1B-BF16   # external: null, and the runtime reads EMBEDDING_MODEL
   dimension: <int(requirements.embedding_dim)>  # local: 2048, the only size the local deployment returns
   request: v1-prefix
-llm:
-  mode: <requirements.llm_mode>              # local | external
+llm:                                         # the strong role: SQL generation and compilation
+  mode: <requirements.llm_mode>              # external | local
   deployment: nemotronllm
   model: null                                # external: the runtime reads LLM_MODEL
+# llm_fast:                                  # the cheap role; only when requirements.llm_fast_mode is not llm_mode
+#   mode: <requirements.llm_fast_mode>       # without this block the cheap role takes llm's mode
+#   deployment: nemotronllm
+#   model: null                              # external: the runtime reads LLM_FAST_MODEL, else LLM_MODEL
 sources:                                     # one entry per requirements.sources item
   - name: <data source name>
     schemas: null                            # or a list from the comma-separated answer

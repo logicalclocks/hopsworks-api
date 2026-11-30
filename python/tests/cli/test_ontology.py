@@ -405,6 +405,18 @@ def test_the_template_has_the_contracts_keys():
     ]
 
 
+def test_the_templates_fast_llm_block_has_the_llm_blocks_shape():
+    # The build uncomments it only when the fast LLM's mode differs from the LLM's.
+    lines = (REF / "ontology.yaml.template").read_text().splitlines()
+    start = lines.index(next(line for line in lines if line.startswith("# llm_fast:")))
+    block = [lines[start][2:]]
+    block += [line[2:] for line in lines[start + 1 :] if line.startswith("#   ")]
+    llm_fast = yaml.safe_load("\n".join(block))["llm_fast"]
+    llm = yaml.safe_load((REF / "ontology.yaml.template").read_text())["llm"]
+
+    assert list(llm_fast) == list(llm) == ["mode", "deployment", "model"]
+
+
 @pytest.fixture
 def wwi():
     spec = importlib.util.spec_from_file_location(

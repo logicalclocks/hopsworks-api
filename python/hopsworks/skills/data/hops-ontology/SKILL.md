@@ -1,6 +1,6 @@
 ---
 name: hops-ontology
-description: Use when building an ontology system with the `ontology` factory or using one, an auto-generated business glossary and text-to-SQL chat over the project's SQL data sources (Auto-Ontology on Hopsworks). Auto-invoke on "ontology", "text-to-SQL", "ask my database", "business glossary", "hops ontology", "/hops-factory-ontology". Input data sources with SHARED credentials and a question; output a Python app, jobs, a relate graph store and a vectors store, and vLLM deployments, and answers with their SQL.
+description: Use when building an ontology system with the `ontology` factory or using one, an auto-generated business glossary and text-to-SQL chat over the project's SQL data sources (Auto-Ontology on Hopsworks). Auto-invoke on "ontology", "text-to-SQL", "ask my database", "business glossary", "hops ontology", "/hops-factory-ontology". Input data sources with SHARED credentials and a question; output a Python app, jobs, a relate graph store and a vectors store, vLLM deployments only for models set to local, and answers with their SQL.
 ---
 
 # Ontology systems
@@ -17,12 +17,17 @@ Each system of the `ontology` factory is one ontology, named by its slug:
 | Entity aliases (online feature groups) | `<slug_>_<term>_<key>_entity_alias` v1: every spelling of a term's entities in the sources, and the entity it names; `<slug_>_<term>_<key>_entity_vectors` v1: their embeddings, personal data left out. `<slug_>` is the slug with underscores, and `<key>` is 8 hex digits of the term's id, so a renamed term keeps its groups |
 | Ontology graph (relate) | the store: `checkpoint-<id>` directories in `relate/graph/` of the system's directory, which only the owner reads; the project's copy, which every member reads: `checkpoint-<generation>-v<version>-<id>` directories in `/hopsfs/Resources/ontology/<slug>/graph/` |
 | Ontology vectors (relate) | the vectors store: `checkpoint-<id>` directories in `relate/vectors/` of the system's directory, derived from the graph, which only the owner reads, since its text holds sample values; it is never copied to the project's copy |
-| Models and vLLM deployments, shared by the project's ontology systems | `Nemotron_3_5_Embed_1B_BF16` as `nemotronembed`, `NVIDIA_Nemotron_3_5_Lightning_30B_A3B_FP8` as `nemotronllm` |
+| Models and vLLM deployments, only for models set to local, shared by the project's ontology systems | `Nemotron_3_5_Embed_1B_BF16` as `nemotronembed`, `NVIDIA_Nemotron_3_5_Lightning_30B_A3B_FP8` as `nemotronllm` |
 
-In external mode the LLM or the embedding model is an OpenAI-compatible endpoint from the account variables (`LLM_URL`, `LLM_MODEL`, `LLM_API_KEY`, `EMBEDDING_URL`, `EMBEDDING_MODEL`, `EMBEDDING_API_KEY`) instead of a deployment.
+The system uses two LLM roles and an embedding model, each external (the default) or local.
+`llm` is the strong role, for SQL generation and compilation, and `llm_fast` the cheap one, for follow-up questions, charts and entity columns; [references/auto_ontology/README.md](references/auto_ontology/README.md) lists which step uses which.
+An external model is an OpenAI-compatible endpoint from the account variables: `LLM_URL`, `LLM_MODEL` and `LLM_API_KEY` for `llm`; `LLM_FAST_URL`, `LLM_FAST_MODEL` and `LLM_FAST_API_KEY` for `llm_fast`, each falling back to the `LLM_*` one when unset; `EMBEDDING_URL`, `EMBEDDING_MODEL` and `EMBEDDING_API_KEY` for the embedding model.
+`LLM_API_KEY` is sent only to `LLM_URL`, so a fast model on an endpoint of its own needs `LLM_FAST_API_KEY`.
+With OpenAI, `LLM_URL` and `EMBEDDING_URL` are `https://api.openai.com/v1`, `LLM_MODEL` is `gpt-5.4`, `LLM_FAST_MODEL` is `gpt-5.4-mini`, `EMBEDDING_MODEL` is `text-embedding-3-small` at 1,024 dimensions, `LLM_API_KEY` and `EMBEDDING_API_KEY` are the OpenAI key, and `LLM_FAST_URL` and `LLM_FAST_API_KEY` stay unset.
+A local model is a vLLM deployment in the project, for sites that keep their data in the cluster: one GPU, time-sliced, serves the LLM for both roles and the embedding model.
 
 ## Contract
-- **Input:** data sources of type MySQL, PostgreSQL, ClickHouse, Snowflake or Databricks with SHARED credentials; for local models, a GPU node with time-slicing.
+- **Input:** data sources of type MySQL, PostgreSQL, ClickHouse, Snowflake or Databricks with SHARED credentials; the account variables of each external model; for local models, a GPU node with time-slicing.
 - **Output:** a running app that answers questions with their SQL, and its catalog and ontology.
 - **Pre-condition:** a Data owner builds it (the example creates tables, and delete needs a Data owner); `hopsable_proxy_enabled` on the cluster for the CLI and MCP tools.
 

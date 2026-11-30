@@ -32,8 +32,8 @@ The form's answers are in `requirements`, each under its field id:
 | Key | Values |
 | --- | --- |
 | `requirements.sources` | a list of `{name, schemas, table_regex}`; `schemas` is a comma-separated allowlist or empty |
-| `requirements.llm_mode`, `requirements.embedding_mode` | `local` or `external` |
-| `requirements.embedding_dim` | the string `"2048"` or `"1024"`; `"1024"` only with `embedding_mode: external` |
+| `requirements.llm_mode`, `requirements.llm_fast_mode`, `requirements.embedding_mode` | `external` (the default) or `local`; an answer without `llm_fast_mode` takes `llm_mode` for it |
+| `requirements.embedding_dim` | the string `"1024"` (the default) or `"2048"`; `embedding_mode: local` always gets 2048 |
 | `requirements.ingest_cadence`, `requirements.compile_cadence` | `daily`, `weekly` or `on_demand` |
 | `requirements.pii_detection` | true or false |
 | `requirements.mount_tables` | `automatic`, `yes` or `no`; absent means `automatic` |
@@ -72,15 +72,27 @@ An example system never asks: a gap goes under `unavailable` and is named at the
 
    Supported are MySQL, PostgreSQL and ClickHouse SQL data sources, Snowflake, and Databricks (Unity Catalog).
    A missing or refused source stops the build: set `reqs` `unmet` with the reason, naming the source and, when it exists, its type and its credentials mode.
-3. **External modes.** For `llm_mode: external`, `LLM_URL` and `LLM_MODEL` must be account variables; for `embedding_mode: external`, `EMBEDDING_URL` and `EMBEDDING_MODEL`. Check them by name only, never by value:
+3. **External models.** Each model set to `external` needs its account variables; check them by name only, never by value:
    `python -c "import hopsworks; hopsworks.login(); print(sorted(v.name for v in hopsworks.get_env_vars_api().get_env_vars(include_value=False)))"`.
+
+   | Answer | Account variables it needs |
+   | --- | --- |
+   | `llm_mode: external` | `LLM_URL`, `LLM_MODEL`, `LLM_API_KEY` |
+   | `llm_fast_mode: external` | `LLM_FAST_URL` or `LLM_URL`; `LLM_FAST_MODEL` or `LLM_MODEL`; `LLM_FAST_API_KEY` when `LLM_FAST_URL` is set, else `LLM_API_KEY` |
+   | `embedding_mode: external` | `EMBEDDING_URL`, `EMBEDDING_MODEL`, and `EMBEDDING_API_KEY` when the endpoint needs a key |
+
+   The runtime builds no LLM client without a key, so an LLM endpoint that takes none still needs its key variable, set to any value.
+   `LLM_API_KEY` is sent only to `LLM_URL`: `LLM_FAST_URL` is for a fast model on another endpoint, and needs `LLM_FAST_API_KEY` with it.
+   With OpenAI's models: `LLM_URL` and `EMBEDDING_URL` are `https://api.openai.com/v1`, `LLM_MODEL` is `gpt-5.4`, `LLM_FAST_MODEL` is `gpt-5.4-mini`, `EMBEDDING_MODEL` is `text-embedding-3-small`, and `LLM_API_KEY` and `EMBEDDING_API_KEY` are the OpenAI key.
+   Without `LLM_FAST_MODEL` the fast role runs on `LLM_MODEL`.
    The runtime asks an external embedding model for `requirements.embedding_dim` dimensions through the `dimensions` field of the embeddings request, so the model must take that field (OpenAI's text-embedding-3 models do) or return that size anyway.
-   With `embedding_mode: local`, `requirements.embedding_dim` must be `"2048"`: the local deployment returns 2048 dimensions and the runtime does not truncate them, so a 1024-dimension vectors store would refuse every vector.
-   Set `reqs` `unmet` with that reason otherwise.
+   With `embedding_mode: local` the dimension is 2048 whatever the answer, since the local deployment returns 2048 dimensions and the runtime does not truncate them: when the answer was `"1024"`, say so in the phase's report.
+   A missing variable sets `reqs` `unmet`, naming the variables.
 4. **ontology.yaml.** Write `ontology.yaml` in this directory from `$REF/ontology.yaml.template`, the only file written from the answers:
    - `name` and `app` are the slug;
-   - `embedding.mode` and `llm.mode` are the two modes; in external mode `embedding.model` and `llm.model` are null, and the runtime reads `EMBEDDING_MODEL` and `LLM_MODEL`;
-   - `embedding.dimension` is `requirements.embedding_dim` as a number (2048 in local mode), and `embedding.request` stays `v1-prefix`;
+   - `embedding.mode` and `llm.mode` are `requirements.embedding_mode` and `requirements.llm_mode`; in external mode `embedding.model` and `llm.model` are null, and the runtime reads `EMBEDDING_MODEL` and `LLM_MODEL`;
+   - `llm_fast` stays commented out when `requirements.llm_fast_mode` is `requirements.llm_mode`: the cheap role then takes `llm`'s mode, and in external mode still reads each `LLM_FAST_*` variable before its `LLM_*` one; otherwise uncomment it, with `mode` the answer, `deployment: nemotronllm` and `model: null`;
+   - `embedding.dimension` is `requirements.embedding_dim` as a number, 2048 in local mode whatever the answer, and `embedding.request` stays `v1-prefix`;
    - `sources` has one entry per source, `schemas` split on commas (null when empty) and `table_regex` null when empty;
    - `pii_detection` is `requirements.pii_detection`;
    - `entity_resolution_pii` is false: entity resolution leaves columns tagged as personal data alone unless an administrator sets it true later;
@@ -126,13 +138,14 @@ Record `env: {status: met, name: <ENV>, auto_ontology_commit: <AO_COMMIT>}`.
 
 ## models
 
-With both modes external there is nothing to do: set the phase `skipped`.
+With `llm_mode`, `llm_fast_mode` and `embedding_mode` all `external`, the default, there is nothing to do: set the phase `skipped`.
 Otherwise each local model is imported and deployed once per project and shared by every ontology system in it: reuse what another system already made.
+One `nemotronllm` deployment serves every LLM role set to `local`.
 
 | Role | Hugging Face id | Revision | Registry name | Deployment | vLLM config |
 | --- | --- | --- | --- | --- | --- |
 | embed (`embedding_mode: local`) | `nvidia/Nemotron-3.5-Embed-1B-BF16` | `e24ca1e346bcc53572bd7bdc02b3e8ebf66c197c` | `Nemotron_3_5_Embed_1B_BF16` | `nemotronembed` | `vllm/embed.yaml` |
-| llm (`llm_mode: local`) | `RedHatAI/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-FP8` | `bff279eb543e15f7c0e3f922661e66a1b78ac2e0` | `NVIDIA_Nemotron_3_5_Lightning_30B_A3B_FP8` | `nemotronllm` | `vllm/llm.yaml` |
+| llm (`llm_mode` or `llm_fast_mode` local) | `RedHatAI/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-FP8` | `bff279eb543e15f7c0e3f922661e66a1b78ac2e0` | `NVIDIA_Nemotron_3_5_Lightning_30B_A3B_FP8` | `nemotronllm` | `vllm/llm.yaml` |
 
 The LLM checkpoint is about 32 GB, so its import takes a while: say so before it starts.
 The two deployments share one GPU through time-slicing (a cluster prerequisite: the NVIDIA device plugin with `replicas: 2`), each requesting `nvidia.com/gpu: 1` and running one replica; their `gpu-memory-utilization` caps (0.12 and 0.80) are what keep them apart.
@@ -149,7 +162,7 @@ from hsml.scaling_config import PredictorScalingConfig
 SLUG = "<slug>"
 REF = "/opt/hopsworks-api/python/hopsworks/skills/data/hops-ontology/references/auto_ontology"
 CONFIGS = "Resources/ontology-vllm"   # shared by the project's ontology systems, outlives each of them
-WANTED = [  # keep only the roles whose mode is local, embed first
+WANTED = [  # embed for embedding_mode: local, llm for llm_mode or llm_fast_mode local; embed first
     ("embed", "nvidia/Nemotron-3.5-Embed-1B-BF16", "e24ca1e346bcc53572bd7bdc02b3e8ebf66c197c",
      "Nemotron_3_5_Embed_1B_BF16", "nemotronembed", "embed.yaml", 2, 8192),
     ("llm", "RedHatAI/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-FP8", "bff279eb543e15f7c0e3f922661e66a1b78ac2e0",
@@ -189,7 +202,7 @@ for role, repo, revision, registry_name, name, config, cores, memory in WANTED:
 The description names the slug on purpose: `hops factory system delete --assets` keeps a shared deployment while any other system names it, and deletes it with the last one only when its description names that system.
 A deployment that does not reach Running: read `hops deployment logs <name>`; out of GPU memory means the other deployment holds more than its cap, and no GPU means time-slicing is missing on the node.
 
-Check that each answers one request, with the deployment name as the model:
+Check that each local deployment answers one request, with the deployment name as the model:
 
 ```python
 client = ms.get_deployment("nemotronllm").get_openai_client()
@@ -213,7 +226,7 @@ serving:
     - {deployment: nemotronembed, role: embed, model: Nemotron_3_5_Embed_1B_BF16, model_version: <v>, shared: true}
 ```
 
-With `llm_mode: external` leave out `model` and the `nemotronllm` entry; with `embedding_mode: external` leave out `embedding_model` and the `nemotronembed` entry.
+With `llm_mode` and `llm_fast_mode` both external leave out `model` and the `nemotronllm` entry; with `embedding_mode: external` leave out `embedding_model` and the `nemotronembed` entry.
 
 ## app
 
@@ -321,7 +334,7 @@ hops job run $SLUG-compile --wait
 ```
 
 When semantic compilation is on, the ingest run starts a compile run itself as it ends: check `hops job history $SLUG-compile` first, and when that run is there, wait for it to finish instead of starting another.
-It sends many LLM calls: on one GPU, expect tens of minutes for a few dozen tables; with an external model such as OpenAI's, about a minute for the example's six tables.
+It sends many LLM calls, nearly all of them to the strong role (`llm`): with OpenAI's gpt-5.4-mini for both roles, about a minute for the example's six tables; on one GPU, expect tens of minutes for a few dozen tables.
 When `mount_tables` is on, the semantic layer is on and the project has a Trino catalog created from the source (`project.get_trino_catalog_api().get_catalogs()` lists it with `createdFromDataSource`, or under the name `<project>__<source>`, status `SYNCED`), the job then publishes each database as the semantic project `<slug_>_<database>`, its tables bound to the feature groups they are mounted as.
 Its metrics are the aggregate SQL attributes and, for each table with a single-column key and a date or time column, a count of its rows; a MySQL source has no query history, so the counts can be all it has until someone writes an aggregate SQL attribute.
 The job log lists what the semantic project left out, and why.
@@ -378,3 +391,28 @@ verify:
 ```
 
 Tell the user where the app is (`hops app url <slug>`, and the system's App view in the Factory), that `hops ontology ask` and the MCP tools ask it from a terminal, and that Observers and Feature store restricted members get the catalog read-only and no chat, since chat runs SQL on the data sources.
+
+## Which LLM role each step uses
+
+`llm` is the strong role and `llm_fast` the cheap one.
+A call on `llm_fast` that fails after its retries is made again on `llm`, and a step whose `llm_fast` client cannot be built uses `llm`.
+
+| Step | Where | Role |
+| --- | --- | --- |
+| Detect the columns that hold personal data | ingest, with `pii_detection` | `llm` |
+| A table's term, with its description and synonyms | compile | `llm` |
+| Suggest foreign keys | compile | `llm` |
+| SQL attributes from a table's columns | compile | `llm` |
+| SQL attributes from the query history | compile | `llm` |
+| SQL attributes of bridge tables | compile | `llm` |
+| Joins between terms (semantic foreign keys) | compile | `llm` |
+| Column descriptions | compile | `llm` |
+| The columns that name a term's entities | compile | `llm_fast` |
+| Suggested questions of a semantic project | compile | `llm` |
+| Entity resolution: which spellings name one entity | compile, resolve | `llm` |
+| The chat's SQL agent | app | `llm`, or `llm_fast` when no `llm` client can be built |
+| Rewrite a follow-up question to stand alone | app | `llm_fast` |
+| Charts of an answer | app | `llm_fast` |
+| Predictions (KumoRFM), where configured | app | `llm_fast` |
+| Entity coverage of a question | app | `llm` |
+| Suggest a SQL attribute's description | app | `llm` |
