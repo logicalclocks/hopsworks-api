@@ -249,7 +249,7 @@ print(app.state, app.serving, app.table_prefix, app.table_count)
 ```
 
 Serving means `/health` answered the readiness probe; a `table_count` above zero means the app created its tables on start.
-Then check it through the app proxy: `hops ontology status <slug>` prints the facts and, before ingest and compile, exits 1 with those two as blockers, which is expected here; an HTTP error is not.
+Then check it through the app proxy: `hops ontology status <slug>` prints the facts and, before ingest and compile, exits 1 with blockers such as no data source configured and the ontology not compiled, which is expected here; an HTTP error is not.
 A failed start: `hops app logs <slug>`, fix, `hops app start <slug>`, at most five times.
 
 Record `app: {status: met, name: <slug>, url: /hopsworks-api/pythonapp/<project>/<slug>/, table_prefix: <prefix>}`: the phase's block is the app's.
@@ -321,6 +321,7 @@ hops job run $SLUG-compile --wait
 ```
 
 When semantic compilation is on, the ingest run starts a compile run itself as it ends: check `hops job history $SLUG-compile` first, and when that run is there, wait for it to finish instead of starting another.
+A job started while another of the system's jobs runs (a certification starts `<slug>-resolve`, for example) waits up to 15 minutes for it to end before it fails.
 It sends many LLM calls: on one GPU, expect tens of minutes for a few dozen tables; with an external model such as OpenAI's, about a minute for the example's six tables.
 When `mount_tables` is on, the semantic layer is on and the project has a Trino catalog created from the source (`project.get_trino_catalog_api().get_catalogs()` lists it with `createdFromDataSource`, or under the name `<project>__<source>`, status `SYNCED`), the job then publishes each database as the semantic project `<slug_>_<database>`, its tables bound to the feature groups they are mounted as.
 Its metrics are the aggregate SQL attributes and, for each table with a single-column key and a date or time column, a count of its rows; a MySQL source has no query history, so the counts can be all it has until someone writes an aggregate SQL attribute.
