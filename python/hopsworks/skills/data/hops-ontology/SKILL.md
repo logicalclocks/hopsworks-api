@@ -117,7 +117,7 @@ Only Data owners and Data scientists can mint the proxy token, so only they can 
 
 ## Delete
 
-`hops factory system delete <slug> --assets` deletes the app, the jobs, the feature groups, the system's directory with the graph store in it, and the project's copy of the graph in `Resources/ontology/<slug>`.
+`hops factory system delete <slug> --assets` deletes the app, the jobs, the feature groups, the semantic projects whose definitions are in the system's directory, the system's directory with the graph store in it, and the project's copy of the graph in `Resources/ontology/<slug>`.
 Of the entity resolution groups, it deletes only those whose description names the system and that no other system names, so a system whose slug extends this one's (`sales-eu` for `sales`) keeps its own.
 The shared models and deployments stay while another system names them, and go with the last one only when their description names it.
 

@@ -326,6 +326,7 @@ hops ontology checkpoint $SLUG          # note the generation: the run publishes
 hops job run $SLUG-compile --wait
 ```
 
+When semantic compilation is on, the ingest run starts a compile run itself as it ends: check `hops job history $SLUG-compile` first, and when that run is there, wait for it to finish instead of starting another.
 It sends many LLM calls: on one GPU, expect tens of minutes for a few dozen tables; with an external model such as OpenAI's, about a minute for the example's six tables.
 When `mount_tables` is on, the semantic layer is on and the project has a Trino catalog created from the source (`project.get_trino_catalog_api().get_catalogs()` lists it with `createdFromDataSource`, or under the name `<project>__<source>`, status `SYNCED`), the job then publishes each database as the semantic project `<slug_>_<database>`, its tables bound to the feature groups they are mounted as.
 Its metrics are the aggregate SQL attributes and, for each table with a single-column key and a date or time column, a count of its rows; a MySQL source has no query history, so the counts can be all it has until someone writes an aggregate SQL attribute.
@@ -343,6 +344,12 @@ G=$(hops ontology checkpoint $SLUG --json | python -c "import json, sys; print(j
 # Every eligible table has a Term; a table whose columns are all foreign keys legitimately gets none.
 relate --read-only -d $G --json "MATCH (t:Table) WHERE NOT (t)-[:REPRESENTS]->(:Term) AND EXISTS { MATCH (t)-[:CONTAINS]->(c:Column) WHERE NOT (c)-[:FOREIGN_KEY]->(:Column) } RETURN t.name AS table"
 relate --read-only -d $G "MATCH (:Table)-[:REPRESENTS]->(term:Term) RETURN count(DISTINCT term) AS terms"
+```
+
+An environment whose image has no `relate` CLI (`command -v relate` prints nothing) runs the same queries through the Python package:
+
+```bash
+python -c "import relate, sys; print(relate.connect(sys.argv[1], read_only=True).execute(sys.argv[2]).fetchall())" $G "MATCH (:Table)-[:REPRESENTS]->(term:Term) RETURN count(DISTINCT term) AS terms"
 ```
 
 What each feature group holds is in the app's own record of it, which the member's database user reads (`p` is the app's `table_prefix`):

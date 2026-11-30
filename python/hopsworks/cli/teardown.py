@@ -82,6 +82,7 @@ ORDER = [
     "job",
     "model",
     "feature view",
+    "semantic project",
     "feature group",
     "data source",
     "environment",
@@ -217,9 +218,20 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
     # Jobs follow the <slug>-<purpose> naming; some are named only in prose.
     add(Asset("job", f"{slug}-*"))
     add(Asset("directory", f"Resources/{slug}"))
-    # The project's copy of an ontology system's graph, which its jobs write.
     if (doc.get("factory") or {}).get("name") == "ontology":
+        # The project's copy of an ontology system's graph, which its jobs write.
         add(Asset("directory", f"Resources/ontology/{slug}"))
+        # The semantic projects its compile publishes, one per database,
+        # whose definitions are in the system's directory.
+        add(Asset("semantic project", f"{_stem(slug)}*", owned_by=slug))
+        # Its entity resolution groups, also of a system whose system.yaml
+        # was written before it recorded their patterns.
+        for pattern in (
+            f"{_stem(slug)}*_entity_alias",
+            f"{_stem(slug)}*_entity_vectors",
+        ):
+            if pattern not in written:
+                groups.insert(0, Asset("feature group", pattern, owned_by=slug))
 
     rank = {kind: i for i, kind in enumerate(ORDER)}
     rest = sorted(found, key=lambda a: rank[a.kind])
@@ -601,6 +613,19 @@ class Deleter:
                 f"{name} ({other} names it)" for name, other in sorted(theirs.items())
             )
         return outcome
+
+    def _semantic_project(self, asset: Asset) -> str:
+        """Delete the semantic projects the pattern matches whose definitions are in `asset.owned_by`'s directory."""
+        layer = self.project.get_semantic_layer_api()
+        marker = f"/{asset.owned_by}/semantic/"
+        mine = [
+            p
+            for p in layer.get_projects() or []
+            if fnmatch.fnmatchcase(p.name, asset.name) and marker in (p.root_path or "")
+        ]
+        for found in mine:
+            layer.delete_project(found.name)
+        return "deleted" if mine else "gone"
 
     def _data_source(self, asset: Asset) -> str:
         from hopsworks_common.core import rest

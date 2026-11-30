@@ -785,6 +785,7 @@ def test_the_inventory_takes_an_ontology_systems_shared_deployments():
         "jobs sales-ontology-* (any not named above)",
         "model NVIDIA_Nemotron_3_5_Lightning_30B_A3B_FP8",
         "model Nemotron_3_5_Embed_1B_BF16",
+        "semantic project sales_ontology_* (if sales-ontology made it)",
         "feature group sales_ontology_*_entity_vectors v1 (if sales-ontology made it)",
         "feature group sales_ontology_*_entity_vectors (every other version sales-ontology made)",
         "feature group sales_ontology_*_entity_alias v1 (if sales-ontology made it)",
@@ -801,6 +802,54 @@ def test_the_inventory_takes_an_ontology_systems_shared_deployments():
         "Resources/ontology/" in str(a)
         for a in teardown.inventory(SPEC, "churn-example")
     )
+
+
+def test_an_ontology_system_recorded_before_the_patterns_still_owns_its_entity_groups():
+    from hopsworks.cli import teardown
+
+    doc = _ontology("sales-ontology")
+    doc["features"]["writes"] = doc["features"]["writes"][:2]
+    groups = [
+        str(a)
+        for a in teardown.inventory(doc, "sales-ontology")
+        if a.kind == "feature group"
+    ]
+    assert groups[:2] == [
+        "feature group sales_ontology_*_entity_vectors (every other version sales-ontology made)",
+        "feature group sales_ontology_*_entity_alias (every other version sales-ontology made)",
+    ]
+
+
+def test_only_the_semantic_projects_defined_in_the_systems_directory_are_deleted():
+    from hopsworks.cli import teardown
+
+    def made(name, root):
+        return SimpleNamespace(name=name, root_path=root)
+
+    projects = [
+        made(
+            "sales_ontology_ontmount",
+            "/Projects/p/Users/u/sales-ontology/semantic/sales_ontology_ontmount",
+        ),
+        made(
+            "sales_ontology_eu_ontmount",
+            "/Projects/p/Users/u/sales-ontology-eu/semantic/sales_ontology_eu_ontmount",
+        ),
+        made("sales_ontology_by_hand", "/Projects/p/Resources/semantic/sales"),
+    ]
+    deleted = []
+    layer = SimpleNamespace(
+        get_projects=lambda: projects, delete_project=lambda name: deleted.append(name)
+    )
+    deleter = teardown.Deleter(SimpleNamespace(get_semantic_layer_api=lambda: layer))
+    asset = teardown.Asset(
+        "semantic project", "sales_ontology_*", owned_by="sales-ontology"
+    )
+
+    assert deleter.delete(asset) == "deleted"
+    assert deleted == ["sales_ontology_ontmount"]
+    projects[:] = []
+    assert deleter.delete(asset) == "gone"
 
 
 def test_deployments_another_ontology_system_names_are_kept():
