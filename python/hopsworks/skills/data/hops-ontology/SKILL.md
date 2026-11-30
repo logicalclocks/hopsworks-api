@@ -14,7 +14,7 @@ Each system of the `ontology` factory is one ontology, named by its slug:
 | Python app (API, UI, chat) | `<slug>`, a custom app in that environment |
 | App tables (catalog, ontology, chats) | `<app table_prefix><table>` in the project's online database |
 | Jobs | `<slug>-ingest`, `<slug>-compile` (both scheduled), `<slug>-embed`, `<slug>-reset`, `<slug>-import`, `<slug>-graph`, `<slug>-resolve` |
-| Entity aliases (online feature groups) | `<slug_>_<term>_entity_alias` v1: every spelling of a term's entities in the sources, and the entity it names |
+| Entity aliases (online feature groups) | `<slug_>_<term>_entity_alias` v1: every spelling of a term's entities in the sources, and the entity it names; `<slug_>_<term>_entity_vectors` v1: their embeddings, personal data left out |
 | Ontology graph (relate, read-only) | the newest `checkpoint-*` in `relate.db`, beside `ontology.yaml` in the system's directory |
 | Feature groups with vector indexes | `<slug_>_data_objects`, `<slug_>_semantic` (`<slug_>` is the slug with underscores) |
 | Models and vLLM deployments, shared by the project's ontology systems | `Nemotron_3_5_Embed_1B_BF16` as `nemotronembed`, `NVIDIA_Nemotron_3_5_Lightning_30B_A3B_FP8` as `nemotronllm` |
