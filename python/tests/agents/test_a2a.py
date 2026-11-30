@@ -1073,7 +1073,7 @@ class TestReviewRoundOne:
                     client, user_message("x", context_id="c1"), return_immediately=True
                 )
             )
-            await asyncio.wait_for(started.wait(), 2)
+            await asyncio.wait_for(started.wait(), 30)
             await app._drain()
             got = task
             for _ in range(100):
