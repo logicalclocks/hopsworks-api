@@ -274,6 +274,8 @@ One instance is always up, so a chat question never waits for a cold start, and 
 On 2 cores e5-base embeds about 5 texts per second and e5-small about 25: a first build of 36,000 objects takes 1.9 to 2.6 hours on one instance of e5-base, less as instances are added, and 24 to 44 minutes with e5-small; one question takes about 35 ms with e5-base.
 A chat question asked during a build goes before the build's next pass, so each of its embedding calls waits at most for the pass in progress, which is sized to take under a second with e5-base on 2 cores.
 Cloning the environment and downloading the model, 1.1 GB for e5-base, take several minutes: say so before it starts.
+With these models entity resolution joins two spellings by its rules or by the LLM's decision, and never on their embeddings' similarity alone: no threshold was measured for them, and e5-base scores two different customers of one chain 0.97.
+When the predictor script shipped with the skill differs from the deployed one, the block below saves the deployment, which replaces its instances one by one, about a minute each; the deployment is shared by the project's systems, so say so first.
 
 ```python
 import os
@@ -306,15 +308,23 @@ if model is None:
     model = mr.hf_download(REPO, hf_token=os.environ.get("HF_TOKEN") or None, revision=REVISION)
 if not datasets.exists(SCRIPTS):
     datasets.mkdir(SCRIPTS)
+script = f"/Projects/{project.name}/{SCRIPTS}/embedding_predictor.py"
+with open(f"{REF}/embedding_predictor.py", "rb") as shipped:
+    predictor = shipped.read()
+deployed = datasets.read_content(script) if datasets.exists(f"{SCRIPTS}/embedding_predictor.py") else None
 datasets.upload(f"{REF}/embedding_predictor.py", SCRIPTS, overwrite=True)
 deployment = ms.get_deployment(NAME)
+if deployment is not None and (deployed is None or deployed.content != predictor):
+    # A deployment reads its script when an instance starts: saving it replaces the instances one by one.
+    deployment.script_file = script
+    deployment.save(await_update=600)
 if deployment is None:
     deployment = PythonPredictor(
         name=NAME,
         model_name=model.name,
         model_path=model.model_path,
         model_version=model.version,
-        script_file=f"/Projects/{project.name}/{SCRIPTS}/embedding_predictor.py",
+        script_file=script,
         environment=ENV,
         description=f"The CPU embedding model of the project's ontology systems, created by {SLUG}",
         resources=PredictorResources(
