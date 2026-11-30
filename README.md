@@ -226,7 +226,7 @@
 | python/hopsworks\_common/core/keywords\_api.py                                   |       48 |        0 |    100% |           |
 | python/hopsworks\_common/core/library\_api.py                                    |       35 |        4 |     89% |     41-54 |
 | python/hopsworks\_common/core/ml\_system\_api.py                                 |       36 |        1 |     97% |        96 |
-| python/hopsworks\_common/core/opensearch.py                                      |      271 |       57 |     79% |62, 93-108, 171, 288-291, 295-301, 306-313, 377-379, 388, 465-500, 543-546, 551-563, 604 |
+| python/hopsworks\_common/core/opensearch.py                                      |      283 |       57 |     80% |63, 94-109, 172, 325-328, 332-338, 343-350, 414-416, 425, 502-537, 580-583, 588-600, 641 |
 | python/hopsworks\_common/core/opensearch\_api.py                                 |       54 |       15 |     72% |62-73, 86-87, 113-114, 135-140 |
 | python/hopsworks\_common/core/project\_api.py                                    |       67 |       31 |     54% |39-43, 54-64, 76-79, 90-94, 108-115, 192-198, 201-204 |
 | python/hopsworks\_common/core/project\_members\_api.py                           |       79 |        1 |     99% |       104 |
@@ -372,7 +372,7 @@
 | python/hsfs/core/monitoring\_window\_config.py                                   |      130 |       29 |     78% |49, 53-55, 63, 67, 70, 152-153, 168-169, 174, 177, 180, 186, 197, 203-214, 231, 236-240, 257, 280, 289 |
 | python/hsfs/core/monitoring\_window\_config\_engine.py                           |      252 |       41 |     84% |52, 79, 88, 133, 170, 234, 247-255, 268, 355-402, 746-757, 797-798, 921, 964, 982 |
 | python/hsfs/core/multi\_table\_ingestion.py                                      |      156 |        7 |     96% |72, 263-264, 273, 320, 336, 412 |
-| python/hsfs/core/online\_ingestion.py                                            |       94 |       13 |     86% |97, 102, 105-110, 115-116, 124, 132, 153, 184, 210, 212 |
+| python/hsfs/core/online\_ingestion.py                                            |      172 |       12 |     93% |120, 125, 128-133, 138-139, 147, 155, 176, 211, 346 |
 | python/hsfs/core/online\_ingestion\_api.py                                       |       14 |        7 |     50% |52-64, 93-104 |
 | python/hsfs/core/online\_ingestion\_failure.py                                   |       62 |        2 |     97% |  129, 132 |
 | python/hsfs/core/online\_ingestion\_result.py                                    |       40 |       13 |     68% |64-75, 83, 95, 101 |
@@ -549,7 +549,7 @@
 | python/hsml/utils/schema/tensor.py                                               |        8 |        0 |    100% |           |
 | python/hsml/utils/schema/tensor\_schema.py                                       |       34 |        0 |    100% |           |
 | python/hsml/version.py                                                           |        2 |        2 |      0% |     17-22 |
-| **TOTAL**                                                                        | **62993** | **13454** | **79%** |           |
+| **TOTAL**                                                                        | **63083** | **13453** | **79%** |           |
 
 
 ## Setup coverage badge
