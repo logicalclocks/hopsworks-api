@@ -120,11 +120,11 @@ _process_delegations = _delegations._ProcessDelegations()
 _process_wakeups = _delegations._Wakeups()
 
 
-@public("hopsworks_agents.protocol.RemoteAgentError")
+@public
 class RemoteAgentError(AgentError):
     """A call to another agent did not give an answer.
 
-    Raised by [`RemoteAgent`][hopsworks_agents.protocol.RemoteAgent] when the remote agent cannot be found or reached, refuses the request, or ends the task failed, cancelled or rejected.
+    Raised by [`RemoteAgent`][hopsworks_agents.protocol.a2a_client.RemoteAgent] when the remote agent cannot be found or reached, refuses the request, or ends the task failed, cancelled or rejected.
     `code` says which: `remote_agent_not_found`, `remote_agent_unreachable`, `remote_card_refused`, `remote_task_failed`, `remote_task_canceled`, `remote_task_rejected`, `remote_input_required` or `delegation_timeout`.
     A handler that lets it through ends its own turn with the same error.
     """
@@ -142,10 +142,10 @@ class RemoteAgentError(AgentError):
         self.task = task
 
 
-@public("hopsworks_agents.protocol.RemoteEvent")
+@public
 @dataclass(frozen=True)
 class RemoteEvent:
-    """One event of a remote task's stream, as [`RemoteAgent.stream`][hopsworks_agents.protocol.RemoteAgent.stream] yields it.
+    """One event of a remote task's stream, as [`RemoteAgent.stream`][hopsworks_agents.protocol.a2a_client.RemoteAgent.stream] yields it.
 
     `kind` is `task` (the task as it was created or last stored), `status` (its state changed), `delta` (more of its reply text), `artifact` (a chunk of another artifact) or `message` (a reply that is no task).
     """
@@ -289,11 +289,11 @@ def _epoch(instant: str) -> float:
 _callback_key = _CallbackKey()
 
 
-@public("hopsworks_agents.protocol.RemoteAgent")
+@public
 class RemoteAgent:
     """Another agent, called over A2A.
 
-    Made by [`remote_agent`][hopsworks_agents.protocol.remote_agent]; nothing is contacted until the first call.
+    Made by [`remote_agent`][hopsworks_agents.protocol.a2a_client.remote_agent]; nothing is contacted until the first call.
     Every method is a coroutine, to be awaited from a handler or a tool.
 
     Example:
@@ -601,7 +601,7 @@ class RemoteAgent:
             The card as the agent serves it to this caller.
 
         Raises:
-            hopsworks_agents.protocol.RemoteAgentError: The agent could not be found or reached, or its card was refused.
+            hopsworks_agents.protocol.a2a_client.RemoteAgentError: The agent could not be found or reached, or its card was refused.
         """
         await self._connect()
         return self._card
@@ -614,7 +614,7 @@ class RemoteAgent:
             The extended card, or the public one when the agent serves no other.
 
         Raises:
-            hopsworks_agents.protocol.RemoteAgentError: The agent could not be reached.
+            hopsworks_agents.protocol.a2a_client.RemoteAgentError: The agent could not be reached.
         """
         from a2a.types import GetExtendedAgentCardRequest  # noqa: PLC0415
 
@@ -686,8 +686,8 @@ class RemoteAgent:
     ) -> Task | Message:
         """Send one message and return what the agent answers with, as the protocol gives it.
 
-        Nothing is recorded, and nothing waits past the answer: a caller that passes `return_immediately` reads the task later with [`get_task`][hopsworks_agents.protocol.RemoteAgent.get_task].
-        Inside a handler prefer [`ask`][hopsworks_agents.protocol.RemoteAgent.ask], which survives the turn being run again.
+        Nothing is recorded, and nothing waits past the answer: a caller that passes `return_immediately` reads the task later with [`get_task`][hopsworks_agents.protocol.a2a_client.RemoteAgent.get_task].
+        Inside a handler prefer [`ask`][hopsworks_agents.protocol.a2a_client.RemoteAgent.ask], which survives the turn being run again.
 
         Parameters:
             message: The text to send, or an A2A `Message` built by the caller.
@@ -701,7 +701,7 @@ class RemoteAgent:
             The task, or the message when the agent replies without one.
 
         Raises:
-            hopsworks_agents.protocol.RemoteAgentError: The agent could not be reached or refused the request.
+            hopsworks_agents.protocol.a2a_client.RemoteAgentError: The agent could not be reached or refused the request.
         """
         await self._connect()
         request = self._request(
@@ -753,7 +753,7 @@ class RemoteAgent:
             The task as the remote agent stores it now.
 
         Raises:
-            hopsworks_agents.protocol.RemoteAgentError: The agent could not be reached, or has no such task for this caller.
+            hopsworks_agents.protocol.a2a_client.RemoteAgentError: The agent could not be reached, or has no such task for this caller.
         """
         await self._connect()
         request = GetTaskRequest(id=task_id)
@@ -785,7 +785,7 @@ class RemoteAgent:
             The A2A `ListTasksResponse`: `tasks`, `next_page_token` and `total_size`.
 
         Raises:
-            hopsworks_agents.protocol.RemoteAgentError: The agent could not be reached.
+            hopsworks_agents.protocol.a2a_client.RemoteAgentError: The agent could not be reached.
         """
         await self._connect()
         request = ListTasksRequest()
@@ -813,7 +813,7 @@ class RemoteAgent:
             The task after the cancel.
 
         Raises:
-            hopsworks_agents.protocol.RemoteAgentError: The agent could not be reached, or the task cannot be cancelled any more.
+            hopsworks_agents.protocol.a2a_client.RemoteAgentError: The agent could not be reached, or the task cannot be cancelled any more.
         """
         await self._connect()
         try:
@@ -834,7 +834,7 @@ class RemoteAgent:
         """Send one message and yield the task's events as the remote agent produces them.
 
         A remote agent that does not stream yields the one task it answers with.
-        The stream is not recorded: a turn that is run again streams again, on a new remote task, so a handler that may pause on `ctx.interrupt` after this call should use [`ask`][hopsworks_agents.protocol.RemoteAgent.ask].
+        The stream is not recorded: a turn that is run again streams again, on a new remote task, so a handler that may pause on `ctx.interrupt` after this call should use [`ask`][hopsworks_agents.protocol.a2a_client.RemoteAgent.ask].
 
         Parameters:
             message: The text to send, or an A2A `Message` built by the caller.
@@ -842,10 +842,10 @@ class RemoteAgent:
             task_id: The paused task this message answers.
 
         Yields:
-            The events, in order: see [`RemoteEvent`][hopsworks_agents.protocol.RemoteEvent].
+            The events, in order: see [`RemoteEvent`][hopsworks_agents.protocol.a2a_client.RemoteEvent].
 
         Raises:
-            hopsworks_agents.protocol.RemoteAgentError: The agent could not be reached or refused the request.
+            hopsworks_agents.protocol.a2a_client.RemoteAgentError: The agent could not be reached or refused the request.
         """
         await self._connect()
         request = self._request(
@@ -871,7 +871,7 @@ class RemoteAgent:
             The task as it stands, then its events until it ends or pauses.
 
         Raises:
-            hopsworks_agents.protocol.RemoteAgentError: The agent could not be reached, or the task is not running.
+            hopsworks_agents.protocol.a2a_client.RemoteAgentError: The agent could not be reached, or the task is not running.
         """
         await self._connect()
         try:
@@ -922,15 +922,17 @@ class RemoteAgent:
             The text of the remote agent's reply.
 
         Raises:
-            hopsworks_agents.protocol.RemoteAgentError: The agent could not be found or reached, the task ended failed, cancelled or rejected, it did not end in time, or it asked a question outside a turn that could put it to a person.
+            hopsworks_agents.protocol.a2a_client.RemoteAgentError: The agent could not be found or reached, the task ended failed, cancelled or rejected, it did not end in time, or it asked a question outside a turn that could put it to a person.
         """
-        task = await self.run(message, context_id=context_id, key=key, timeout=timeout)
+        task = await self.ask_task(
+            message, context_id=context_id, key=key, timeout=timeout
+        )
         if isinstance(task, Message):
             return _text_of_parts(task.parts)
         return _task_text(task)
 
     @public
-    async def run(
+    async def ask_task(
         self,
         message: str | Message,
         *,
@@ -938,7 +940,7 @@ class RemoteAgent:
         key: str | None = None,
         timeout: float | None = None,
     ) -> Task | Message:
-        """Ask the remote agent, as [`ask`][hopsworks_agents.protocol.RemoteAgent.ask] does, and return the finished task itself, with its artifacts.
+        """Ask the remote agent, as [`ask`][hopsworks_agents.protocol.a2a_client.RemoteAgent.ask] does, and return the finished task itself, with its artifacts.
 
         Parameters:
             message: The text to send, or an A2A `Message` built by the caller.
@@ -950,7 +952,7 @@ class RemoteAgent:
             The completed task, or the message when the agent replies without a task.
 
         Raises:
-            hopsworks_agents.protocol.RemoteAgentError: As for [`ask`][hopsworks_agents.protocol.RemoteAgent.ask].
+            hopsworks_agents.protocol.a2a_client.RemoteAgentError: As for [`ask`][hopsworks_agents.protocol.a2a_client.RemoteAgent.ask].
         """
         await self._connect()
         ctx = _current_context()
@@ -1407,7 +1409,7 @@ class RemoteAgent:
     ) -> Any:
         """The remote agent as a tool a model can call, in a framework's tool type.
 
-        The tool takes one argument, the request in words, and returns the remote agent's answer; it is [`ask`][hopsworks_agents.protocol.RemoteAgent.ask], so the remote task is recorded and a question the remote agent asks pauses the calling turn.
+        The tool takes one argument, the request in words, and returns the remote agent's answer; it is [`ask`][hopsworks_agents.protocol.a2a_client.RemoteAgent.ask], so the remote task is recorded and a question the remote agent asks pauses the calling turn.
         When the remote agent fails, the tool returns a sentence saying so, for the model to act on, rather than raising.
 
         Example:
@@ -1591,7 +1593,7 @@ def _grpc_channel(url: str) -> Any:
     )
 
 
-@public("hopsworks_agents.protocol.remote_agent")
+@public
 def remote_agent(
     target: str,
     *,

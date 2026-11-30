@@ -525,14 +525,14 @@ The binding is the first of JSON-RPC and HTTP+JSON the remote card lists, or the
 | Call | What it does |
 |---|---|
 | `await agent.ask(text)` | Ask and return the answer's text, once the remote task completed |
-| `await agent.run(text)` | The same, returning the completed A2A `Task` with its artifacts |
+| `await agent.ask_task(text)` | The same, returning the completed A2A `Task` with its artifacts |
 | `agent.stream(text)` | An async iterator of the task's events (`task`, `status`, `delta`, `artifact`, `message`) |
 | `await agent.send(message, return_immediately=...)` | One `SendMessage`, as the protocol answers it; nothing recorded, nothing waited for |
 | `get_task`, `list_tasks`, `cancel`, `subscribe` | The rest of the A2A client surface |
 | `agent.as_tool("langgraph")` | `ask` as a tool for a model, for `langgraph`, `llamaindex`, `openai_agents`, `claude_agents` or `plain` |
 | `await agent.card()`, `extended_card()`, `signature()` | The remote card, and whether its signature verifies against the issuers trusted |
 
-`ask`, `run` and the tool are what a handler should use, because a handler can run more than once for one turn (`ctx.interrupt` replays it; a lost task of an idempotent agent is run again):
+`ask`, `ask_task` and the tool are what a handler should use, because a handler can run more than once for one turn (`ctx.interrupt` replays it; a lost task of an idempotent agent is run again):
 
 - **Asked once.** The remote task a call opens is recorded under the turn and the call before the handler sees it. A later run of the same turn finds the record and follows that task, so the remote agent is not asked, and does not act, a second time. A call is named by its place among the turn's calls to that agent, or by `key=`; it is followed again only when the replay sends the same message, and a call that changed opens a new task (the earlier one is cancelled). The records are in the project's online database when the agent's tasks are (`agent_a2a_delegations`), and in the process otherwise; the manifest's `a2a.delegations` says which. They go when the turn completes.
 - **Its questions are yours.** When the remote task pauses on a question (`INPUT_REQUIRED`, `AUTH_REQUIRED`), the calling turn pauses with that question through `ctx.interrupt`, so the person answers in whichever client they use. The run that resumes passes the answer on and returns the remote agent's final answer. Outside a turn there is nobody to ask, and the call raises `RemoteAgentError` with code `remote_input_required` and the task. The answer to a request for credentials is a reference, never the credentials; a project secret's name (`{"secret": ...}`) is passed on only to an agent found by name in the project.
