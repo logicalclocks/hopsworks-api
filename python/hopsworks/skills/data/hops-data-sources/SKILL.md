@@ -118,7 +118,7 @@ hops datasource create s3 <name> --bucket my-bucket --access-key AK --secret-key
 hops datasource create gcs <name> --bucket my-bucket --key-path /Projects/<project>/Resources/key.json
 hops datasource create adls <name> --account-name A --generation 2 --container-name C --directory-id T --application-id APP --service-credential - < credential.txt
 hops datasource create hopsfs <name> --dataset Resources
-hops datasource create snowflake <name> --url https://acct.snowflakecomputing.com --user U --database D --schema S --warehouse W --password - < pw.txt
+hops datasource create snowflake <name> --url https://acct.snowflakecomputing.com --user U --database D --schema S --warehouse W --password - < pw.txt   # or --token - (OAuth), --private-key-file key.pem [--passphrase -] (PKCS8 PEM), or --generate-key --egress-ip <cluster egress IPv4>: makes the key pair, keeps the private key in the data source only, and prints the Snowsight script (role, grants, network policy, service user, public key) for a Snowflake admin to run
 hops datasource create bigquery <name> --parent-project billed-proj --project-id proj --dataset ds --key-path /Projects/<project>/Resources/key.json
 hops datasource create redshift <name> --cluster-identifier C --endpoint E --database D --port 5439 --user U --password - < pw.txt
 hops datasource create glue <name> --database D --region eu-north-1 --iam-role arn:aws:iam::123456789012:role/R
