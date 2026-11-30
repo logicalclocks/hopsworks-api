@@ -384,7 +384,6 @@ def test_the_template_has_the_contracts_keys():
         "name",
         "app",
         "feature_store",
-        "feature_groups",
         "embedding",
         "llm",
         "sources",

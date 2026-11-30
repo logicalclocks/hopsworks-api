@@ -4,10 +4,6 @@ schema_version: 1
 name: <slug>
 app: <slug>
 feature_store: null
-feature_groups:
-  data_objects: <slug_>_data_objects
-  semantic: <slug_>_semantic
-  version: 1
 embedding:
   mode: <requirements.embedding_mode>        # local | external
   deployment: nemotronembed

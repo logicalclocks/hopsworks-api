@@ -767,6 +767,7 @@ def _owned_check(doc: dict, slug: str, others: dict[str, dict]):
 
     One is the system's when its system.yaml records it or its name carries the slug,
     and no other registered system's system.yaml names it.
+    A feature group whose description names its maker (`teardown.made_by`) is that system's alone.
     """
     from hopsworks.cli import teardown
     from hopsworks.cli.commands import analytics
@@ -778,9 +779,9 @@ def _owned_check(doc: dict, slug: str, others: dict[str, dict]):
         own = {(a.kind, a.name) for a in teardown.inventory(doc, slug)}
     claimed = teardown.claims(others)
 
-    def check(kind: str, name: str) -> None:
+    def check(kind: str, name: str, description: str | None = None) -> None:
         other = (
-            teardown.group_claimant(claimed, tuple(others), slug, name)
+            teardown.group_claimant(claimed, tuple(others), slug, name, description)
             if kind == "feature group"
             else claimed.get((kind, name))
         )
@@ -788,6 +789,8 @@ def _owned_check(doc: dict, slug: str, others: dict[str, dict]):
             raise click.ClickException(
                 f"{kind} {name} is named by the system {other}; nothing was deleted"
             )
+        if kind == "feature group" and teardown.made_by(description) == slug:
+            return
         if (kind, name) not in own and not teardown.derives(name, slug):
             raise click.ClickException(
                 f"{kind} {name} is not in {slug}'s system.yaml and does not carry its name; nothing was deleted"

@@ -297,26 +297,50 @@ def _copies(*names):
     }
 
 
+def _manifest(name: str, **changed):
+    """The publication manifest of the project copy `name`, as the fork writes it, with `changed` keys replaced."""
+    own = name.removeprefix("checkpoint-")
+    return {
+        "manifest_version": 1,
+        "store": "project-copy",
+        "checkpoint_id": own,
+        "generation": int(own.split("-")[0]),
+        "parent_id": own.split("-")[-1],
+        **changed,
+    }
+
+
 class TestProjectCopy:
     """`_checkpoint` for a member who cannot mint the proxy token, such as an Observer."""
 
-    def _refused_token(self, hopsworks_client, listing):
-        """Refuse the token with 403 and answer the dataset listing with `listing`, or raise it."""
-        listed = []
+    def _refused_token(self, hopsworks_client, listing, manifests=None):
+        """Refuse the token with 403, answer the dataset listing with `listing`, or raise it, and a copy's manifest with `manifests[name]`: an exception is raised, bytes are the file, anything else is its JSON."""
+        asked = []
 
         def send(method, path, *args, **kwargs):
             if path[-1] == "proxy-token":
                 raise _error(403, url=_MINTING)
-            listed.append((method, path, args[0]["action"]))
+            if path[3] == "download":
+                name = path[-1].split("/")[-2]
+                asked.append(("manifest", name))
+                found = (manifests or {}).get(name, _manifest(name))
+                if isinstance(found, Exception):
+                    raise found
+                response = MagicMock()
+                response.content = (
+                    found if isinstance(found, bytes) else json.dumps(found).encode()
+                )
+                return response
+            asked.append((method, path, args[0]["action"]))
             if isinstance(listing, Exception):
                 raise listing
             return listing
 
         hopsworks_client._send_request.side_effect = send
-        return listed
+        return asked
 
     def test_names_the_newest_copy_and_its_generation(self, hopsworks_client, mocker):
-        listed = self._refused_token(
+        asked = self._refused_token(
             hopsworks_client,
             _copies(
                 "checkpoint-000000000011-5e1a",
@@ -329,13 +353,18 @@ class TestProjectCopy:
         graph = ontology_api._checkpoint("sales-ontology")
 
         app.assert_not_called()
-        assert listed == [
+        assert asked == [
             (
                 "GET",
                 ["project", 119, "dataset", "Resources/ontology/sales-ontology/graph"],
                 "listing",
-            )
+            ),
+            ("manifest", "checkpoint-000000000012-6f2c"),
         ]
+        download = hopsworks_client._send_request.call_args
+        assert download.args[1][-1] == (
+            "Resources/ontology/sales-ontology/graph/checkpoint-000000000012-6f2c/publication.json"
+        )
         assert graph == {
             "checkpoint_id": "6f2c",
             "generation": 12,
@@ -346,6 +375,68 @@ class TestProjectCopy:
             "project_copy": "/hopsfs/Resources/ontology/sales-ontology/graph",
             "copy_path": "/hopsfs/Resources/ontology/sales-ontology/graph/checkpoint-000000000012-6f2c",
         }
+
+    def test_a_newer_copy_whose_manifest_does_not_match_its_name_is_passed_over(
+        self, hopsworks_client
+    ):
+        newest = "checkpoint-000000000014-8a8a"
+        asked = self._refused_token(
+            hopsworks_client,
+            _copies(
+                "checkpoint-000000000011-5e1a",
+                "checkpoint-000000000012-6f2c",
+                "checkpoint-000000000013-7b7b",
+                newest,
+            ),
+            {
+                newest: _error(404, url=_LISTING),
+                "checkpoint-000000000013-7b7b": b"{not json",
+                "checkpoint-000000000012-6f2c": _manifest(
+                    "checkpoint-000000000012-6f2c", parent_id="9d9d"
+                ),
+            },
+        )
+
+        graph = ontology_api._checkpoint("sales-ontology")
+
+        assert [name for kind, name, *_ in asked if kind == "manifest"] == [
+            newest,
+            "checkpoint-000000000013-7b7b",
+            "checkpoint-000000000012-6f2c",
+            "checkpoint-000000000011-5e1a",
+        ]
+        assert (graph["checkpoint_id"], graph["generation"]) == ("5e1a", 11)
+        assert graph["copy_path"].endswith("/checkpoint-000000000011-5e1a")
+
+    def test_no_copy_whose_manifest_matches_its_name_is_no_copy(self, hopsworks_client):
+        name = "checkpoint-000000000012-6f2c"
+        self._refused_token(
+            hopsworks_client,
+            _copies(name),
+            {name: _manifest(name, store="graph")},
+        )
+
+        with pytest.raises(RuntimeError, match="is of the store 'graph'"):
+            ontology_api._checkpoint("sales-ontology")
+
+    @pytest.mark.parametrize(
+        ("changed", "why"),
+        [
+            ({"store": "graph"}, "of the store 'graph'"),
+            ({"checkpoint_id": "000000000012-7b7b"}, "names the copy"),
+            ({"generation": 11}, "has generation 11"),
+            ({"parent_id": "7b7b"}, "copies '7b7b'"),
+            ({"parent_id": "000000000012"}, "copies '000000000012'"),
+            ({"parent_id": None}, "copies None"),
+        ],
+    )
+    def test_a_manifest_matches_the_name_generation_and_parent_of_its_copy(
+        self, changed, why
+    ):
+        name = "checkpoint-000000000012-p2-6f2c"
+        assert ontology_api._copy_mismatch(name, 12, _manifest(name)) is None
+        assert why in ontology_api._copy_mismatch(name, 12, _manifest(name, **changed))
+        assert "not an object" in ontology_api._copy_mismatch(name, 12, [])
 
     @pytest.mark.parametrize(
         "listing",

@@ -11,10 +11,11 @@ It keeps the labels and relationship types of NVIDIA Auto-Ontology, whose store 
 | Reader | Directory | Holds |
 | --- | --- | --- |
 | The owner, in whose home the system's directory is | `owner reads` of `hops ontology checkpoint <slug>` | everything below, and what the project's copy leaves out |
-| Every other member, Observers included | the newest `checkpoint-<generation>-<id>` in `/hopsfs/Resources/ontology/<slug>/graph/` (`members read`) | the labels, properties and relationship types below, and no relationship properties |
+| Every other member, Observers included | the newest `checkpoint-<generation>-v<version>-<id>` in `/hopsfs/Resources/ontology/<slug>/graph/` (`members read`) | the labels, properties and relationship types below, and no relationship properties |
 
-The project's copy is built from the accepted generation when a job ends, so an edit made in the app reaches it after the next job; until then it is the generation before.
-Its names sort by generation and only complete copies carry them, so the last one listed is the newest.
+The project's copy is built from the accepted generation when a job ends and about 30 s after the app serves an edit, so for that long it can be the generation before.
+Its names sort by generation and only complete copies carry them, so the last one listed is the newest; `<version>` is the version of the rules the copy was built under, and each build removes older copies, copies of other versions and those an earlier system of the slug left.
+Its `CustomAnalysis` nodes are the analyses the app lists to an Observer: not rejected, with a SQL statement or a structured query.
 Both kinds hold `publication.json` beside the store: the system, the generation, the publication time, the graph model (2) and the counts per label and relationship type.
 
 ## Nodes

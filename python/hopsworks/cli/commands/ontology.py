@@ -182,7 +182,7 @@ def ontology_checkpoint(ctx: click.Context, slug: str) -> None:
 
     The owner, in whose home the system's directory is, reads the checkpoint itself.
     Every other member reads the project's copy, the newest `checkpoint-*` directory in it, which leaves out what an Observer may not see and is built when a job ends.
-    An Observer, who cannot mint the app's proxy token, gets that newest copy by name, without the owner's path or the head generation.
+    An Observer, who cannot mint the app's proxy token, gets the newest copy whose manifest matches its name, without the owner's path or the head generation.
     Open either read-only.
 
     Args:
@@ -215,8 +215,8 @@ def ontology_checkpoint(ctx: click.Context, slug: str) -> None:
             ],
         )
         output.info(
-            "Your role cannot mint a proxy token for %s, so this is the newest checkpoint in the project's copy, "
-            "read from its name; the owner's path and the head generation are not available to your role.",
+            "Your role cannot mint a proxy token for %s, so this is the newest checkpoint in the project's copy "
+            "whose manifest matches its name; the owner's path and the head generation are not available to your role.",
             slug,
         )
         return

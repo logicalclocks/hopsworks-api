@@ -514,7 +514,8 @@ def test_the_longer_slug_deletes_its_groups_though_the_shorter_ones_pattern_matc
 
     _delete_patterns("sales-eu", {"sales": _ontology("sales")}, deleted)
 
-    # The supplier group's description names sales, so neither system deletes it.
+    # The supplier group's description, written before the maker phrase, names
+    # sales, so neither system deletes it.
     assert deleted == [
         ("sales_eu_customer_5e6f7a8b_entity_vectors", 1),
         ("sales_eu_customer_5e6f7a8b_entity_alias", 1),
@@ -546,6 +547,124 @@ def test_delete_assets_refuses_a_group_of_the_system_whose_slug_extends_it():
     mlsystem._owned_check(
         _ontology("sales-eu"), "sales-eu", {"sales": _ontology("sales")}
     )("feature group", "sales_eu_customer_5e6f7a8b_entity_alias")
+
+
+def _made(term: str, system: str, term_id: str) -> str:
+    """The description the fork gives an entity resolution group of `system` since it names its maker."""
+    return (
+        f"Entity aliases of ontology system {system}; term {term_id}: the spellings "
+        f"in its sources of the entities of Term {term} ({term_id})"
+    )
+
+
+MADE_GROUPS = [
+    # sales's Term "EU Supplier": sales-eu's pattern matches it, and its name
+    # starts with sales-eu's stem.
+    (
+        "sales_eu_supplier_3a4b5c6d_entity_alias",
+        1,
+        _made("EU Supplier", "sales", "term-eu-supplier"),
+    ),
+    ("sales_eu_customer_5e6f7a8b_entity_alias", 1, _made("Customer", "sales-eu", "t1")),
+    # Named after sales, made by a system that is no longer registered.
+    (
+        "sales_region_9a8b7c6d_entity_alias",
+        1,
+        _made("Region", "sales-archive", "t2"),
+    ),
+    # sales's, under a stem cut to fit Hopsworks' name limit.
+    ("sa_0f1e2d3c_store_7b8c9d0e_entity_alias", 1, _made("Store", "sales", "t3")),
+    ("hr_store_1c2d3e4f_entity_alias", 1, _made("Store", "hr", "t4")),
+]
+
+
+def test_a_group_whose_description_names_its_maker_is_that_systems_alone():
+    from hopsworks.cli import teardown
+
+    def delete_as(slug, other):
+        deleted = []
+        fs = _feature_store(MADE_GROUPS, deleted)
+        others = {other: _ontology(other)}
+        deleter = teardown.Deleter(
+            SimpleNamespace(get_feature_store=lambda: fs), others
+        )
+        asset = teardown.Asset(
+            "feature group",
+            f"{slug.replace('-', '_')}_*_entity_alias",
+            1,
+            owned_by=slug,
+        )
+        return deleter.delete(asset), deleted
+
+    outcome, deleted = delete_as("sales", "sales-eu")
+    assert deleted == [
+        ("sales_eu_supplier_3a4b5c6d_entity_alias", 1),
+        ("sa_0f1e2d3c_store_7b8c9d0e_entity_alias", 1),
+    ]
+    assert "sales_eu_customer_5e6f7a8b_entity_alias (sales-eu made it)" in outcome
+    assert "sales_region_9a8b7c6d_entity_alias (sales-archive made it)" in outcome
+
+    outcome, deleted = delete_as("sales-eu", "sales")
+    assert deleted == [("sales_eu_customer_5e6f7a8b_entity_alias", 1)]
+    assert "sales_eu_supplier_3a4b5c6d_entity_alias (sales made it)" in outcome
+
+
+def test_a_group_that_names_its_maker_is_kept_while_another_system_reads_it():
+    from hopsworks.cli import teardown
+
+    deleted = []
+    fs = _feature_store(MADE_GROUPS, deleted)
+    reader = {
+        "features": {
+            "pipelines": [{"reads": ["sales_eu_supplier_3a4b5c6d_entity_alias"]}]
+        }
+    }
+    deleter = teardown.Deleter(
+        SimpleNamespace(get_feature_store=lambda: fs), {"reader": reader}
+    )
+    asset = teardown.Asset("feature group", "sales_*_entity_alias", 1, owned_by="sales")
+
+    outcome = deleter.delete(asset)
+
+    assert deleted == [("sa_0f1e2d3c_store_7b8c9d0e_entity_alias", 1)]
+    assert "sales_eu_supplier_3a4b5c6d_entity_alias (reader names it)" in outcome
+
+
+def test_delete_assets_takes_the_maker_a_groups_description_names():
+    from hopsworks.cli.commands import mlsystem
+
+    def check(slug, other):
+        return mlsystem._owned_check(_ontology(slug), slug, {other: _ontology(other)})
+
+    supplier = MADE_GROUPS[0]
+    check("sales", "sales-eu")("feature group", supplier[0], supplier[2])
+    with pytest.raises(click.ClickException, match="named by the system sales;"):
+        check("sales-eu", "sales")("feature group", supplier[0], supplier[2])
+    region = MADE_GROUPS[2]
+    with pytest.raises(click.ClickException, match="the system sales-archive"):
+        check("sales", "sales-eu")("feature group", region[0], region[2])
+    # Its name does not carry the slug; its description does.
+    cut = MADE_GROUPS[3]
+    check("sales", "sales-eu")("feature group", cut[0], cut[2])
+    with pytest.raises(click.ClickException, match="does not carry its name"):
+        check("sales", "sales-eu")("feature group", cut[0], None)
+
+
+@pytest.mark.parametrize(
+    ("description", "maker"),
+    [
+        (_made("Customer", "sales-eu", "t1"), "sales-eu"),
+        ("ontology system sales; term ab12", "sales"),
+        (_of("Customer", "sales-eu"), None),
+        ("Entity aliases of ontology system sales: the spellings", None),
+        ("old ontology system sales; terms", None),
+        (None, None),
+    ],
+)
+def test_the_maker_is_the_slug_of_the_phrase_alone(description, maker):
+    from hopsworks.cli import teardown
+
+    assert teardown.made_by(description) == maker
 
 
 def test_prefixed_jobs_leave_a_longer_slug_alone():
@@ -736,8 +855,6 @@ def _ontology(slug: str) -> dict:
                 {"name": "resolve", "job": {"name": f"{slug}-resolve"}},
             ],
             "writes": [
-                {"feature_group": f"{pkg}_data_objects", "version": 1},
-                {"feature_group": f"{pkg}_semantic", "version": 1},
                 {"feature_group": f"{pkg}_*_entity_alias", "version": 1},
                 {"feature_group": f"{pkg}_*_entity_vectors", "version": 1},
             ],
@@ -790,10 +907,6 @@ def test_the_inventory_takes_an_ontology_systems_shared_deployments():
         "feature group sales_ontology_*_entity_vectors (every other version sales-ontology made)",
         "feature group sales_ontology_*_entity_alias v1 (if sales-ontology made it)",
         "feature group sales_ontology_*_entity_alias (every other version sales-ontology made)",
-        "feature group sales_ontology_semantic v1",
-        "feature group sales_ontology_semantic (every other version sales-ontology made)",
-        "feature group sales_ontology_data_objects v1",
-        "feature group sales_ontology_data_objects (every other version sales-ontology made)",
         "directory Resources/sales-ontology",
         "directory Resources/ontology/sales-ontology",
     ]
@@ -804,11 +917,40 @@ def test_the_inventory_takes_an_ontology_systems_shared_deployments():
     )
 
 
+def test_a_system_named_ontology_deletes_only_its_own_copy_of_the_graph():
+    from hopsworks.cli import teardown
+
+    others = {"sales-ontology": _ontology("sales-ontology")}
+    assets, _ = teardown.plan(_ontology("ontology"), "ontology", others)
+    removed = []
+    datasets = SimpleNamespace(exists=lambda path: True, remove=removed.append)
+    deleter = teardown.Deleter(
+        SimpleNamespace(get_dataset_api=lambda: datasets), others
+    )
+    for asset in assets:
+        if asset.kind == "directory":
+            deleter.delete(asset)
+    assert removed == ["Resources/ontology/ontology"]
+
+    sales, _ = teardown.plan(
+        _ontology("sales-ontology"),
+        "sales-ontology",
+        {"ontology": _ontology("ontology")},
+    )
+    assert [a.name for a in sales if a.kind == "directory"] == [
+        "Resources/sales-ontology",
+        "Resources/ontology/sales-ontology",
+    ]
+
+
 def test_an_ontology_system_recorded_before_the_patterns_still_owns_its_entity_groups():
     from hopsworks.cli import teardown
 
     doc = _ontology("sales-ontology")
-    doc["features"]["writes"] = doc["features"]["writes"][:2]
+    doc["features"]["writes"] = [
+        {"feature_group": "sales_ontology_data_objects", "version": 1},
+        {"feature_group": "sales_ontology_semantic", "version": 1},
+    ]
     groups = [
         str(a)
         for a in teardown.inventory(doc, "sales-ontology")
@@ -870,7 +1012,7 @@ def test_deployments_another_ontology_system_names_are_kept():
         assert key not in names
         assert f"kept {key[0]} {key[1]}: hr-ontology names it too" in kept
     assert ("app", "sales-ontology") in names
-    assert ("feature group", "sales_ontology_semantic") in names
+    assert ("feature group", "sales_ontology_*_entity_alias") in names
 
 
 def test_the_last_ontology_system_deletes_only_the_deployments_it_created():

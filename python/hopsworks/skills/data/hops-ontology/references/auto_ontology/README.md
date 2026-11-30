@@ -20,9 +20,12 @@ echo "$ENV"
 Outside a terminal, `REF` is `skills/data/hops-ontology/references/auto_ontology` under the installed `hopsworks` package.
 
 The ontology is a relate graph store whose root is `relate/graph/` in this directory: the app and the jobs publish its checkpoints there, and a history in the app's tables accepts them.
-Every member reads the project's copy of it in `/hopsfs/Resources/ontology/$SLUG/graph/`, which the jobs build.
+Its vectors are a second relate store, `relate/vectors/` in this directory, derived from the graph: only the owner reads it, since its text holds sample values, and it is never copied to the project's copy.
+Every member reads the project's copy of the graph in `/hopsfs/Resources/ontology/$SLUG/graph/`, which the jobs build.
 A system built before this version, with a `relate.db` beside its `ontology.yaml`, its ontology in the app's tables and a `<slug>-graph` job, is not upgraded, since its app refuses to start on the new environment: delete it with `hops factory system delete <slug> --assets` and build it again.
 A model export taken from its app first keeps the terms, SQL attributes, custom analyses and zones for an import into the new one.
+A system built before its vectors moved to `relate/vectors/` is upgraded in place: the first start of its app or of one of its jobs on the new environment builds the vectors store from the accepted graph.
+Its feature groups `<slug_>_data_objects` and `<slug_>_semantic` are no longer used: delete them with `hops fg delete <slug_>_data_objects --version 1` and `hops fg delete <slug_>_semantic --version 1`.
 
 The form's answers are in `requirements`, each under its field id:
 
@@ -72,10 +75,10 @@ An example system never asks: a gap goes under `unavailable` and is named at the
 3. **External modes.** For `llm_mode: external`, `LLM_URL` and `LLM_MODEL` must be account variables; for `embedding_mode: external`, `EMBEDDING_URL` and `EMBEDDING_MODEL`. Check them by name only, never by value:
    `python -c "import hopsworks; hopsworks.login(); print(sorted(v.name for v in hopsworks.get_env_vars_api().get_env_vars(include_value=False)))"`.
    The runtime asks an external embedding model for `requirements.embedding_dim` dimensions through the `dimensions` field of the embeddings request, so the model must take that field (OpenAI's text-embedding-3 models do) or return that size anyway.
-   With `embedding_mode: local`, `requirements.embedding_dim` must be `"2048"`: the local deployment returns 2048 dimensions and the runtime does not truncate them, so a 1024-dimension index would refuse every vector.
+   With `embedding_mode: local`, `requirements.embedding_dim` must be `"2048"`: the local deployment returns 2048 dimensions and the runtime does not truncate them, so a 1024-dimension vectors store would refuse every vector.
    Set `reqs` `unmet` with that reason otherwise.
 4. **ontology.yaml.** Write `ontology.yaml` in this directory from `$REF/ontology.yaml.template`, the only file written from the answers:
-   - `name` and `app` are the slug; the feature groups are `<slug_>_data_objects` and `<slug_>_semantic`, version 1;
+   - `name` and `app` are the slug;
    - `embedding.mode` and `llm.mode` are the two modes; in external mode `embedding.model` and `llm.model` are null, and the runtime reads `EMBEDDING_MODEL` and `LLM_MODEL`;
    - `embedding.dimension` is `requirements.embedding_dim` as a number (2048 in local mode), and `embedding.request` stays `v1-prefix`;
    - `sources` has one entry per source, `schemas` split on commas (null when empty) and `table_regex` null when empty;
@@ -289,14 +292,7 @@ hops job run $SLUG-ingest --wait
 ```
 
 A scheduled run starts as the job's creator, so record each job's creator.
-Check the result: the ingest run ends `SUCCEEDED` (else `hops job logs $SLUG-ingest --stdout`), `hops ontology status <slug>` lists the sources' databases with `catalog_present` true, and the data-objects feature group has a row for each table and column in scope:
-
-```python
-import hopsworks
-
-fs = hopsworks.login().get_feature_store()
-print(fs.get_feature_group("<slug_>_data_objects", 1).read(online=True).shape)
-```
+Check the result: the ingest run ends `SUCCEEDED` (else `hops job logs $SLUG-ingest --stdout`), `hops ontology status <slug>` lists the sources' databases with `catalog_present` true, and no `Published the vectors as generation <n>, built for graph generation <m>` line of `hops job logs $SLUG-ingest --stdout` ends with `(behind it)`; one that does means an embedding failed, and `hops job run $SLUG-embed --wait` embeds what it left out.
 
 Record:
 
@@ -310,11 +306,9 @@ features:
     - {name: import,  job: {name: <slug>-import}}
     - {name: resolve, job: {name: <slug>-resolve}}
   writes:
-    - {feature_group: <slug_>_data_objects, version: 1}
-    - {feature_group: <slug_>_semantic, version: 1}
     - {feature_group: "<slug_>_*_entity_alias", version: 1}
     - {feature_group: "<slug_>_*_entity_vectors", version: 1}
-ingest: {status: met, tables: <n>, data_object_rows: <n>}
+ingest: {status: met, tables: <n>}
 ```
 
 `on_demand` records no `schedule`.
@@ -332,7 +326,7 @@ When `mount_tables` is on, the semantic layer is on and the project has a Trino 
 Its metrics are the aggregate SQL attributes and, for each table with a single-column key and a date or time column, a count of its rows; a MySQL source has no query history, so the counts can be all it has until someone writes an aggregate SQL attribute.
 The job log lists what the semantic project left out, and why.
 Compile also proposes which columns name an entity of a term (a customer's or a supplier's name), and ends by running entity resolution on the columns a person has certified in the app (a term's Entities section, where entities are also merged and split): each such term gets an online feature group `<slug_>_<term>_<key>_entity_alias`, version 1, with every spelling the sources use and the entity it names, and `<slug_>_<term>_<key>_entity_vectors`, version 1, with the embeddings of the spellings that are not personal data; `<slug>-resolve` runs it on its own.
-The patterns in `writes` are how `hops factory system delete --assets` finds those groups, which appear only once columns are certified; it deletes a group a pattern matches only when the group's description names the system and no other system names the group.
+The patterns in `writes` are how `hops factory system delete --assets` finds those groups, which appear only once columns are certified; it deletes a group a pattern matches only when the group's description says `ontology system <slug>; term <term id>` with this system's slug and no other system names the group.
 The same delete removes the project's copy of the graph, `Resources/ontology/<slug>`, for a system whose `factory.name` is `ontology`.
 Without such a catalog the job says so and publishes no semantic project: tell the user, who can create the catalog from the data source; the build does not create catalogs.
 Then check the four exit conditions.
@@ -352,34 +346,14 @@ An environment whose image has no `relate` CLI (`command -v relate` prints nothi
 python -c "import relate, sys; print(relate.connect(sys.argv[1], read_only=True).execute(sys.argv[2]).fetchall())" $G "MATCH (:Table)-[:REPRESENTS]->(term:Term) RETURN count(DISTINCT term) AS terms"
 ```
 
-What each feature group holds is in the app's own record of it, which the member's database user reads (`p` is the app's `table_prefix`):
-
-```python
-from urllib.parse import urlsplit
-
-import hopsworks
-import pymysql
-
-SLUG, SLUG_ = "<slug>", "<slug_>"
-project = hopsworks.login()
-fs = project.get_feature_store()
-p = project.get_app_api().get_app(SLUG).table_prefix
-options = fs.get_online_storage_connector().spark_options()
-url = urlsplit(options["url"].removeprefix("jdbc:"))
-with pymysql.connect(host=url.hostname, port=url.port or 3306, user=options["user"], password=options["password"], database=url.path.lstrip("/")) as conn, conn.cursor() as cur:
-    cur.execute(f"SELECT collection, COUNT(*) FROM {p}vector_row GROUP BY collection")
-    print("vector rows:", cur.fetchall())
-print("semantic rows:", fs.get_feature_group(f"{SLUG_}_semantic", 1).read(online=True).shape[0])
-```
-
 - **Graph.** `hops ontology checkpoint` prints a `generation` above the one it printed before the run, equal to `head generation`, and a `published at` after the run started.
-  The graph is never found by listing `relate/graph/`, which also holds uploads that were never accepted.
+  The graph and its vectors are never found by listing `relate/graph/` or `relate/vectors/`, which also hold uploads that were never accepted.
 - **Terms.** The first query returns no table, and the second counts the Terms.
-- **Vector work.** Run `hops job run $SLUG-embed --wait` once: it reconciles every ontology row whose text is not embedded, or embedded from older text, and fails when a row stays unreconciled.
-- **Rows.** The semantic feature group's row count equals the `vector_row` count of its collection.
+- **Vectors.** Run `hops job run $SLUG-embed --wait` once: it renders every object of the graph's head, embeds those without a vector of their current text, deletes the vectors of objects that are gone and publishes the vectors store, and fails when an embedding fails.
+- **Vectors store.** `hops job logs $SLUG-embed --stdout` says `Published the vectors as generation <n>, built for graph generation <m>`, with `<m>` the `head generation` of `hops ontology checkpoint` and no `(behind it)`.
 
 A condition that fails after one more compile and embed: set `compile` `unmet` with the numbers.
-Record `compile: {status: met, terms: <n>, semantic_rows: <n>, tables_without_term: [], graph: {checkpoint: <checkpoint id>, generation: <n>, published_at: <UTC>, path: <owner path>, project_copy: Resources/ontology/<slug>/graph}}`.
+Record `compile: {status: met, terms: <n>, vectors: {generation: <n>, graph_generation: <m>}, tables_without_term: [], graph: {checkpoint: <checkpoint id>, generation: <n>, published_at: <UTC>, path: <owner path>, project_copy: Resources/ontology/<slug>/graph}}`.
 
 ## verify
 

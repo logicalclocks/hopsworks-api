@@ -6,6 +6,8 @@ its models, jobs, deployments and app, environments named after the system,
 data sources it created, ``Resources/<slug>``, and an ontology system's
 ``Resources/ontology/<slug>``), never a feature group it only reads, a data
 source it reused or a base environment it runs on.
+``Resources/ontology`` holds every ontology system's copy of its graph, so a
+system named ``ontology`` deletes only its own copy in it.
 
 Every step treats an asset that is already gone as done, and the steps run
 downstream first (an app before the model it serves, a feature view before the
@@ -44,6 +46,10 @@ _MENTION = re.compile(r"\b([A-Za-z_][\w]*) v(\d+)\b")
 _MONITORING_JOB = re.compile(r"^(\w+)_(\d+)_run_fm_(\w+)$")
 # The backend's job that materializes a feature view's logging group.
 _LOGGING_JOB = re.compile(r"^(\w+)_(\d+)_log_\d+_offline_fg_materialization$")
+# Every ontology system's directory of its graph's copies; no system owns it whole.
+_ONTOLOGY_COPIES = "Resources/ontology"
+# What an ontology system writes into the description of each entity resolution group it creates.
+_MADE_BY = re.compile(r"(?<![\w-])ontology system ([^\s;]+); term ")
 
 
 @dataclass(frozen=True)
@@ -57,6 +63,8 @@ class Asset:
     whose name it matches (such as the ones a system creates while it runs)
     whose description names `owned_by` and that no other system's
     system.yaml or slug claims.
+    A group whose description carries the `ontology system <slug>; term <id>`
+    phrase is that system's alone (`made_by`).
     """
 
     kind: str
@@ -217,10 +225,11 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
             groups.append(Asset("feature group", group, owned_by=slug))
     # Jobs follow the <slug>-<purpose> naming; some are named only in prose.
     add(Asset("job", f"{slug}-*"))
-    add(Asset("directory", f"Resources/{slug}"))
+    if f"Resources/{slug}" != _ONTOLOGY_COPIES:
+        add(Asset("directory", f"Resources/{slug}"))
     if (doc.get("factory") or {}).get("name") == "ontology":
         # The project's copy of an ontology system's graph, which its jobs write.
-        add(Asset("directory", f"Resources/ontology/{slug}"))
+        add(Asset("directory", f"{_ONTOLOGY_COPIES}/{slug}"))
         # The semantic projects its compile publishes, one per database,
         # whose definitions are in the system's directory.
         add(Asset("semantic project", f"{_stem(slug)}*", owned_by=slug))
@@ -368,15 +377,34 @@ def _stem(slug: str) -> str:
     return slug.replace("-", "_") + "_"
 
 
+def made_by(description: str | None) -> str | None:
+    """The system an entity resolution group's description names as its maker, or None for a group without the phrase.
+
+    An ontology system writes `ontology system <slug>; term <term id>` into the description of each alias and vectors group it creates.
+    Groups made before it did carry no such phrase.
+
+    Args:
+        description: The feature group's description.
+
+    Returns:
+        The slug the phrase names.
+    """
+    found = _MADE_BY.search(description or "")
+    return found.group(1) if found else None
+
+
 def group_claimant(
     claimed: dict[tuple[str, str], str],
     other_slugs: tuple[str, ...],
     slug: str,
     name: str,
+    description: str | None = None,
 ) -> str | None:
     """The other system that claims the feature group `name`, or None when the system `slug` may delete it.
 
-    Another system claims it when its system.yaml names it, exactly or with a
+    Another system claims it when its system.yaml names it exactly.
+    Otherwise a group whose description names its maker (`made_by`) is that system's alone, whatever its name.
+    Otherwise another system claims it when its system.yaml names it with a
     `*` pattern, or when its slug starts the name and extends `slug`:
     `sales_eu_customer_1f3a9c2e_entity_alias` is sales-eu's, not sales's, even where
     sales-eu's system.yaml cannot be read. A pattern of a system whose slug
@@ -388,12 +416,16 @@ def group_claimant(
         other_slugs: Every other registered system's slug.
         slug: The system deleting the group.
         name: The feature group's name.
+        description: The feature group's description.
 
     Returns:
         The other system's slug.
     """
     if ("feature group", name) in claimed:
         return claimed[("feature group", name)]
+    maker = made_by(description)
+    if maker is not None:
+        return None if maker == slug else maker
     own = _stem(slug)
     for (kind, pattern), other in claimed.items():
         if kind != "feature group" or not fnmatch.fnmatchcase(name, pattern):
@@ -576,10 +608,23 @@ class Deleter:
     def _feature_group(self, asset: Asset) -> str:
         try:
             if "*" in asset.name:
+                # A system whose stem is too long for Hopsworks' names cuts it
+                # in its groups' names, so a group the pattern misses is taken
+                # too when its name ends as the pattern does and its description
+                # names the system as its maker.
+                tail = "*" + asset.name.rsplit("*", 1)[1]
                 groups = [
                     g
                     for g in self.fs.get_feature_groups() or []
-                    if fnmatch.fnmatchcase(g.name, asset.name)
+                    if (
+                        fnmatch.fnmatchcase(g.name, asset.name)
+                        or (
+                            fnmatch.fnmatchcase(g.name, tail)
+                            and asset.owned_by is not None
+                            and made_by(getattr(g, "description", None))
+                            == asset.owned_by
+                        )
+                    )
                     and asset.version in (None, g.version)
                 ]
             elif asset.version is None:
@@ -598,19 +643,19 @@ class Deleter:
         """Delete the groups a pattern matched that name `asset.owned_by` in their description and that no other system claims."""
         if not asset.owned_by:
             return f"kept {asset}: a pattern deletes only the groups whose description names their system"
-        theirs = {
-            g.name: other
-            for g in groups
-            if (
-                other := group_claimant(
-                    self.claimed, self.other_slugs, asset.owned_by, g.name
-                )
+        theirs: dict[str, str] = {}
+        for g in groups:
+            description = getattr(g, "description", None)
+            other = group_claimant(
+                self.claimed, self.other_slugs, asset.owned_by, g.name, description
             )
-        }
+            if other:
+                why = "made it" if made_by(description) == other else "names it"
+                theirs[g.name] = f"{other} {why}"
         outcome = self._each(asset, [g for g in groups if g.name not in theirs])
         if theirs:
             outcome += "; kept " + ", ".join(
-                f"{name} ({other} names it)" for name, other in sorted(theirs.items())
+                f"{name} ({why})" for name, why in sorted(theirs.items())
             )
         return outcome
 

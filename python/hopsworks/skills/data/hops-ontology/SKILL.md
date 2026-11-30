@@ -1,6 +1,6 @@
 ---
 name: hops-ontology
-description: Use when building an ontology system with the `ontology` factory or using one, an auto-generated business glossary and text-to-SQL chat over the project's SQL data sources (Auto-Ontology on Hopsworks). Auto-invoke on "ontology", "text-to-SQL", "ask my database", "business glossary", "hops ontology", "/hops-factory-ontology". Input data sources with SHARED credentials and a question; output a Python app, jobs, feature groups with vector indexes and vLLM deployments, and answers with their SQL.
+description: Use when building an ontology system with the `ontology` factory or using one, an auto-generated business glossary and text-to-SQL chat over the project's SQL data sources (Auto-Ontology on Hopsworks). Auto-invoke on "ontology", "text-to-SQL", "ask my database", "business glossary", "hops ontology", "/hops-factory-ontology". Input data sources with SHARED credentials and a question; output a Python app, jobs, a relate graph store and a vectors store, and vLLM deployments, and answers with their SQL.
 ---
 
 # Ontology systems
@@ -14,9 +14,9 @@ Each system of the `ontology` factory is one ontology, named by its slug:
 | Python app (API, UI, chat) | `<slug>`, a custom app in that environment |
 | App tables (catalog, ontology, chats) | `<app table_prefix><table>` in the project's online database |
 | Jobs | `<slug>-ingest`, `<slug>-compile` (both scheduled), `<slug>-embed`, `<slug>-reset`, `<slug>-import`, `<slug>-resolve` |
-| Entity aliases (online feature groups) | `<slug_>_<term>_<key>_entity_alias` v1: every spelling of a term's entities in the sources, and the entity it names; `<slug_>_<term>_<key>_entity_vectors` v1: their embeddings, personal data left out. `<key>` is 8 hex digits of the term's id, so a renamed term keeps its groups |
-| Ontology graph (relate) | the store: `checkpoint-<id>` directories in `relate/graph/` of the system's directory, which only the owner reads; the project's copy, which every member reads: `checkpoint-<generation>-<id>` directories in `/hopsfs/Resources/ontology/<slug>/graph/` |
-| Feature groups with vector indexes | `<slug_>_data_objects`, `<slug_>_semantic` (`<slug_>` is the slug with underscores) |
+| Entity aliases (online feature groups) | `<slug_>_<term>_<key>_entity_alias` v1: every spelling of a term's entities in the sources, and the entity it names; `<slug_>_<term>_<key>_entity_vectors` v1: their embeddings, personal data left out. `<slug_>` is the slug with underscores, and `<key>` is 8 hex digits of the term's id, so a renamed term keeps its groups |
+| Ontology graph (relate) | the store: `checkpoint-<id>` directories in `relate/graph/` of the system's directory, which only the owner reads; the project's copy, which every member reads: `checkpoint-<generation>-v<version>-<id>` directories in `/hopsfs/Resources/ontology/<slug>/graph/` |
+| Ontology vectors (relate) | the vectors store: `checkpoint-<id>` directories in `relate/vectors/` of the system's directory, derived from the graph, which only the owner reads, since its text holds sample values; it is never copied to the project's copy |
 | Models and vLLM deployments, shared by the project's ontology systems | `Nemotron_3_5_Embed_1B_BF16` as `nemotronembed`, `NVIDIA_Nemotron_3_5_Lightning_30B_A3B_FP8` as `nemotronllm` |
 
 In external mode the LLM or the embedding model is an OpenAI-compatible endpoint from the account variables (`LLM_URL`, `LLM_MODEL`, `LLM_API_KEY`, `EMBEDDING_URL`, `EMBEDDING_MODEL`, `EMBEDDING_API_KEY`) instead of a deployment.
@@ -41,6 +41,9 @@ It is not upgraded: its app refuses to start on the new environment.
 Delete it with `hops factory system delete <slug> --assets` and build it again.
 A model export from its app, taken first, keeps the terms, SQL attributes, custom analyses and zones, under new ids, for an import into the new system; rules, tag assignments, groups, PQL analyses, acronyms and query history are not in it.
 
+A system built before its vectors moved to the vectors store is upgraded in place: the first start of its app or of one of its jobs on the new environment builds `relate/vectors/` from the accepted graph, and until then the chat answers that the vectors are being built.
+Its feature groups `<slug_>_data_objects` and `<slug_>_semantic` are no longer used: delete them with `hops fg delete <slug_>_data_objects --version 1` and `hops fg delete <slug_>_semantic --version 1`.
+
 ## Use one
 
 ```bash
@@ -64,9 +67,9 @@ The app publishes each edit and every job each of its steps as a new checkpoint,
 `relate/graph/` also holds uploads that were never accepted and older generations, so never take the newest directory there: `hops ontology checkpoint <slug>` names the accepted checkpoint.
 
 - **The owner**, in whose home the system's directory is, reads the accepted checkpoint itself, the `owner reads` path; it holds everything, sample values and rules included.
-- **Every other member**, Observers included, reads the project's copy: the newest `checkpoint-<generation>-<id>` in `/hopsfs/Resources/ontology/<slug>/graph/`, built from the accepted generation when a job ends, which leaves out what an Observer may not see.
-  Only complete copies carry that name, and the names sort by generation, so the last one listed is the newest.
-  An Observer cannot mint the app's proxy token, so `hops ontology checkpoint <slug>` lists this directory with the Observer's own permissions and names the newest copy (`copy_path` in `--json`), without the owner's path or the head generation.
+- **Every other member**, Observers included, reads the project's copy: the newest `checkpoint-<generation>-v<version>-<id>` in `/hopsfs/Resources/ontology/<slug>/graph/`, built from the accepted generation when a job ends and about 30 s after the app serves an edit, which leaves out what an Observer may not see.
+  Only complete copies carry that name, and the names sort by generation, so the last one listed is the newest; `<version>` is the version of the rules the copy was built under, and each build removes older copies, copies of other versions and those an earlier system of the slug left.
+  An Observer cannot mint the app's proxy token, so `hops ontology checkpoint <slug>` lists this directory with the Observer's own permissions and names the newest copy whose `publication.json` names it, its generation and the checkpoint it copies (`copy_path` in `--json`), without the owner's path or the head generation.
 
 The `relate` CLI and the `relate-db` package are in `python-feature-pipeline`, `python-app-pipeline`, `python-agent-pipeline` and the terminal images; the terminals also carry relate's own skill for its CLI and Cypher dialect.
 
@@ -111,14 +114,14 @@ Only Data owners and Data scientists can mint the proxy token, so only they can 
 - **409 not compiled:** run `hops job run <slug>-compile --wait`, then `hops job run <slug>-embed --wait`.
 - **No database ingested:** `hops job run <slug>-ingest --wait`; its log says which source failed.
 - **App not serving:** `hops app logs <slug>`, then `hops app start <slug>`.
-- **An answer from stale terms:** an edit in the app reaches the vectors after `<slug>-embed` runs.
+- **An answer from stale terms:** an edit in the app reaches the vectors once it is saved; an object whose embedding failed is left out of searches until the app or `<slug>-embed` embeds it again.
 - **A stale graph:** an edit in the app is in the accepted checkpoint once it is saved, and a job's work once the job publishes it; the project's copy follows when a job ends.
 - **The app does not start, and its log says the system was built with the earlier layout:** delete the system and build it again (Build one).
 
 ## Delete
 
-`hops factory system delete <slug> --assets` deletes the app, the jobs, the feature groups, the semantic projects whose definitions are in the system's directory, the system's directory with the graph store in it, and the project's copy of the graph in `Resources/ontology/<slug>`.
-Of the entity resolution groups, it deletes only those whose description names the system and that no other system names, so a system whose slug extends this one's (`sales-eu` for `sales`) keeps its own.
+`hops factory system delete <slug> --assets` deletes the app, the jobs, the feature groups, the semantic projects whose definitions are in the system's directory, the system's directory with the graph store and the vectors store in it, and the project's copy of the graph in `Resources/ontology/<slug>`.
+Of the entity resolution groups, it deletes only those whose description says `ontology system <slug>; term <term id>` with this system's slug and that no other system's `system.yaml` names, so a system whose slug extends this one's (`sales-eu` for `sales`) keeps its own.
 The shared models and deployments stay while another system names them, and go with the last one only when their description names it.
 
 ## Next steps

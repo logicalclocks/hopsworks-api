@@ -62,6 +62,8 @@ _GRAPH_PATH = "api/graph"
 _COPY_DIR = "Resources/ontology/{}/graph"
 # A complete copy is renamed into place under this name; an upload under way is `.tmp-<id>`.
 _COPY_NAME = re.compile(r"checkpoint-(\d+)-(.+)")
+# In every copy beside its relate store: the copy's name, generation and the accepted checkpoint it copies.
+_COPY_MANIFEST = "publication.json"
 # The dataset API answers a missing path with HTTP 400 and this code (PATH_NOT_FOUND), not 404.
 _PATH_NOT_FOUND = 110018
 
@@ -286,11 +288,11 @@ def _checkpoint(app_name: str) -> dict[str, Any]:
 
     Returns:
         `checkpoint_id`, `generation` (the one the app serves), `head_generation` (the newest the history accepted, ahead of `generation` while the app installs it), `published_at`, `graph_model`, `owner_path` (the checkpoint's directory in the graph store, which only the owner, in whose home the system is, can read) and `project_copy` (the directory of the project's copies of the graph, which every member reads: the newest `checkpoint-<generation>-<id>` in it).
-        For a member who cannot mint the token, `checkpoint_id` and `generation` are those of the newest copy, read from its name, `copy_path` is its directory, and `head_generation`, `published_at`, `graph_model` and `owner_path` are None.
+        For a member who cannot mint the token, `checkpoint_id` and `generation` are those of the newest copy whose manifest matches its name (`_project_copy`), `copy_path` is its directory, and `head_generation`, `published_at`, `graph_model` and `owner_path` are None.
 
     Raises:
         hopsworks.client.exceptions.RestAPIError: The app or its proxy refused the request, or Hopsworks refused the listing of the project's copy.
-        RuntimeError: The app keeps the ontology in the layout before the relate graph store, whose system is deleted and built again, or the project has no copy of the graph yet.
+        RuntimeError: The app keeps the ontology in the layout before the relate graph store, whose system is deleted and built again, or the project has no copy of the graph yet whose manifest matches its name.
     """
     try:
         graph = _get(app_name, _GRAPH_PATH)
@@ -316,11 +318,15 @@ def _checkpoint(app_name: str) -> dict[str, Any]:
 
 
 def _project_copy(app_name: str) -> dict[str, Any]:
-    """The newest copy in the project's copy of the system's graph, listed with the caller's own permissions.
+    """The newest copy in the project's copy of the system's graph whose manifest matches its name, read with the caller's own permissions.
+
+    The copies are tried from the highest generation down, and the first whose manifest reads and matches its name (`_copy_mismatch`) is taken.
+    Without the system's history, which only the app reads, a copy an earlier system of the same slug left looks like any other; the system's next build of its copy removes it.
+    `checkpoint_id` is the accepted checkpoint the copy copies, from its manifest.
 
     Raises:
         hopsworks.client.exceptions.RestAPIError: Hopsworks refused the listing.
-        RuntimeError: The project has no copy of the graph yet.
+        RuntimeError: The project has no copy of the graph yet whose manifest matches its name.
     """
     directory = _COPY_DIR.format(app_name)
     try:
@@ -330,27 +336,75 @@ def _project_copy(app_name: str) -> dict[str, Any]:
         if getattr(exc, "error_code", None) != _PATH_NOT_FOUND and status != 404:
             raise
         listed = []
-    copies = [
-        found
-        for path in listed
-        if (found := _COPY_NAME.fullmatch(path.rsplit("/", 1)[-1]))
-    ]
+    copies = sorted(
+        (
+            (int(found.group(1)), found.group(0))
+            for path in listed
+            if (found := _COPY_NAME.fullmatch(path.rsplit("/", 1)[-1]))
+        ),
+        reverse=True,
+    )
     if not copies:
         raise RuntimeError(
             f"the project has no copy of the graph of {app_name} in {directory} yet; "
             "one of the system's jobs builds it when it ends"
         )
-    newest = max(copies, key=lambda found: (int(found.group(1)), found.group(0)))
-    return {
-        "checkpoint_id": newest.group(2),
-        "generation": int(newest.group(1)),
-        "head_generation": None,
-        "published_at": None,
-        "graph_model": None,
-        "owner_path": None,
-        "project_copy": f"/hopsfs/{directory}",
-        "copy_path": f"/hopsfs/{directory}/{newest.group(0)}",
-    }
+    passed_over = []
+    for generation, name in copies:
+        try:
+            response = dataset_api.DatasetApi().read_content(
+                f"/{directory}/{name}/{_COPY_MANIFEST}"
+            )
+            manifest = json.loads(response.content)
+        except RestAPIError as exc:
+            status = getattr(exc.response, "status_code", None)
+            passed_over.append(f"{name}: its {_COPY_MANIFEST} answered HTTP {status}")
+            continue
+        except (ValueError, AttributeError, TypeError):
+            passed_over.append(f"{name}: its {_COPY_MANIFEST} is not JSON")
+            continue
+        mismatch = _copy_mismatch(name, generation, manifest)
+        if mismatch is not None:
+            passed_over.append(f"{name}: {mismatch}")
+            continue
+        if passed_over:
+            _logger.warning(
+                "Passed over newer copies in %s: %s", directory, "; ".join(passed_over)
+            )
+        return {
+            "checkpoint_id": manifest["parent_id"],
+            "generation": generation,
+            "head_generation": None,
+            "published_at": None,
+            "graph_model": None,
+            "owner_path": None,
+            "project_copy": f"/hopsfs/{directory}",
+            "copy_path": f"/hopsfs/{directory}/{name}",
+        }
+    raise RuntimeError(
+        f"no copy of the graph of {app_name} in {directory} has a manifest that matches its name: "
+        + "; ".join(passed_over)
+    )
+
+
+def _copy_mismatch(name: str, generation: int, manifest: Any) -> str | None:
+    """Why the manifest of the copy `name` of `generation` does not describe it, or None when it does.
+
+    A copy's manifest is of the store `project-copy`, names the copy as its `checkpoint_id` and has its generation, and its `parent_id`, the accepted checkpoint it copies, is one of the dash-separated parts of the copy's name.
+    """
+    if not isinstance(manifest, dict):
+        return f"its {_COPY_MANIFEST} is not an object"
+    if manifest.get("store") != "project-copy":
+        return f"its {_COPY_MANIFEST} is of the store {manifest.get('store')!r}"
+    own = name.removeprefix("checkpoint-")
+    if manifest.get("checkpoint_id") != own:
+        return f"its {_COPY_MANIFEST} names the copy {manifest.get('checkpoint_id')!r}"
+    if manifest.get("generation") != generation:
+        return f"its {_COPY_MANIFEST} has generation {manifest.get('generation')!r}"
+    parent = manifest.get("parent_id")
+    if not isinstance(parent, str) or parent not in own.split("-")[1:]:
+        return f"its {_COPY_MANIFEST} copies {parent!r}, which its name does not name"
+    return None
 
 
 def _step_line(event: dict[str, Any]) -> str:
