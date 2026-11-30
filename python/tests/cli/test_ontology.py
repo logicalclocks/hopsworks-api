@@ -575,6 +575,32 @@ def test_the_embedding_predictor_encodes_by_length_in_passes_of_32(embedding_pre
     assert lengths == sorted(lengths)
 
 
+def test_the_embedding_predictor_bounds_a_pass_by_its_padded_size(embedding_predictor):
+    module, passes, _ = embedding_predictor
+    texts = ["x" * 400] * 9 + ["y" * 3000] + ["short"] * 3
+
+    answer = asyncio.run(
+        module.Predict().predict(
+            [{"text": text, "input_type": "passage"} for text in texts]
+        )
+    )
+
+    assert [vector[0] for vector in answer["predictions"]] == [
+        float(len("passage: " + text)) for text in texts
+    ]
+    assert [[len(text) for text in batch] for batch in passes] == [
+        [14, 14, 14, 409, 409],
+        [409] * 5,
+        [409] * 2,
+        [3009],
+    ]
+    assert all(
+        len(batch) * len(batch[-1]) <= module.PASS_BYTES
+        for batch in passes
+        if len(batch) > 1
+    )
+
+
 @pytest.mark.parametrize(
     "instances",
     [

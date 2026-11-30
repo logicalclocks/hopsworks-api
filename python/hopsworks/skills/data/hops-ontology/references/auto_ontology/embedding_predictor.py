@@ -42,8 +42,12 @@ except ImportError:  # outside a serving image, where the script is only tried o
 
 # The e5 models were trained with these prefixes and embed worse without them.
 PREFIXES = {"query": "query: ", "passage": "passage: "}
-# Texts per forward pass, sorted by length so that a pass pads little.
+# Most texts in a forward pass, sorted by length so that a pass pads little.
 BATCH = 32
+# Most padded bytes in a pass, its texts times its longest one. A chat question
+# waits for the pass in progress, and a pass of this size takes e5-base on
+# 2 cores just under a second.
+PASS_BYTES = 2048
 
 
 def _cores():
@@ -76,6 +80,20 @@ def _text(instance):
             f"input_type is 'query' or 'passage', not {instance.get('input_type')!r:.50}"
         )
     return prefix + instance["text"]
+
+
+def _passes(sizes):
+    """The texts of each forward pass, as indexes into `sizes` in ascending size: at most BATCH texts whose padded size is within PASS_BYTES, and at least one."""
+    order = sorted(range(len(sizes)), key=sizes.__getitem__)
+    start = 0
+    for end in range(1, len(order) + 1):
+        if (
+            end == len(order)
+            or end - start == BATCH
+            or (end - start + 1) * sizes[order[end]] > PASS_BYTES
+        ):
+            yield order[start:end]
+            start = end
 
 
 class Predict:
@@ -124,10 +142,8 @@ class Predict:
         if not isinstance(inputs, list):
             raise InvalidInput("instances is a list")
         texts = [_text(instance) for instance in inputs]
-        order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
         vectors = [None] * len(texts)
-        for start in range(0, len(order), BATCH):
-            part = order[start : start + BATCH]
+        for part in _passes([len(text.encode()) for text in texts]):
             encoded = await self._encode([texts[i] for i in part], len(texts) <= BATCH)
             for i, vector in zip(part, encoded):
                 vectors[i] = vector.tolist()

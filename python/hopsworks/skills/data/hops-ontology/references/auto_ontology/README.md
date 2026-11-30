@@ -269,10 +269,10 @@ The predictor answers KServe `:predict`, not the OpenAI API: the app and the job
 | `intfloat/multilingual-e5-base` (the default; English and Swedish) | `d128750597153bb5987e10b1c3493a34e5a4502a` | `multilingual_e5_base` | `e5baseembed` | 768 |
 | `intfloat/multilingual-e5-small` (English-only sites, or little CPU) | `614241f622f53c4eeff9890bdc4f31cfecc418b3` | `multilingual_e5_small` | `e5smallembed` | 384 |
 
-Each instance has 2 cores and 3 GB, of which e5-base takes about 2 GB, and runs one forward pass at a time.
+Each instance has 2 cores and 3 GB, of which e5-base takes about 1.3 GB under load, and runs one forward pass at a time.
 One instance is always up, so a chat question never waits for a cold start, and the autoscaler adds instances, up to four, while their CPU stays above 70%, as during a first build of a large catalog.
 On 2 cores e5-base embeds about 5 texts per second and e5-small about 25: a first build of 36,000 objects takes 1.9 to 2.6 hours on one instance of e5-base, less as instances are added, and 24 to 44 minutes with e5-small; one question takes about 35 ms with e5-base.
-A chat question asked during a build goes before the build's next pass, so it waits at most for the pass in progress, 32 texts, about 6 s with e5-base on 2 cores.
+A chat question asked during a build goes before the build's next pass, so each of its embedding calls waits at most for the pass in progress, which is sized to take under a second with e5-base on 2 cores.
 Cloning the environment and downloading the model, 1.1 GB for e5-base, take several minutes: say so before it starts.
 
 ```python
