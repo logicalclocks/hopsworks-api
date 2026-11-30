@@ -66,6 +66,8 @@ A spark-avro bump changes the version in every cache key, in every `PYSPARK_SUBM
 - Lint rule violation → run `ruff check --fix`, fix remaining manually
 - Docstring/signature mismatch → align `Parameters:` with signature
 - Test assertion fails → fix the logic or update the test
+- `Install uv` fails with `Error: fetch failed` → setup-uv could not fetch the uv version manifest from the Astral mirror or from GitHub after its retries; re-run the job.
+  setup-uv publishes no major tags since v8, so a bump changes the exact release (`@v10.4.0`) in every workflow.
 - Every Spark test fails with `JAVA_GATEWAY_EXITED` after `unresolved dependency: org.apache.spark#spark-avro_2.13;4.1.1: not found` → the spark-avro download failed (see Spark Ivy Cache); re-run the job
 - Import error at test collection → check for missing guards on optional imports
 - Module fails to import / `__all__` entry unresolved → fix the stale import or re-export (often a rename left a dangling `from X import Y`)
