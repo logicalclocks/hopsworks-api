@@ -334,7 +334,7 @@ hops job run $SLUG-compile --wait
 ```
 
 When semantic compilation is on, the ingest run starts a compile run itself as it ends: check `hops job history $SLUG-compile` first, and when that run is there, wait for it to finish instead of starting another.
-It sends many LLM calls, nearly all of them to the strong role (`llm`): with OpenAI's gpt-5.4-mini for both roles, about a minute for the example's six tables; on one GPU, expect tens of minutes for a few dozen tables.
+It sends many LLM calls, to both roles as [Which LLM role each step uses](#which-llm-role-each-step-uses) lists: with OpenAI's gpt-5.4-mini for both roles, about a minute for the example's six tables; on one GPU, expect tens of minutes for a few dozen tables.
 When `mount_tables` is on, the semantic layer is on and the project has a Trino catalog created from the source (`project.get_trino_catalog_api().get_catalogs()` lists it with `createdFromDataSource`, or under the name `<project>__<source>`, status `SYNCED`), the job then publishes each database as the semantic project `<slug_>_<database>`, its tables bound to the feature groups they are mounted as.
 Its metrics are the aggregate SQL attributes and, for each table with a single-column key and a date or time column, a count of its rows; a MySQL source has no query history, so the counts can be all it has until someone writes an aggregate SQL attribute.
 The job log lists what the semantic project left out, and why.
@@ -399,14 +399,14 @@ A call on `llm_fast` that fails after its retries is made again on `llm`, and a 
 
 | Step | Where | Role |
 | --- | --- | --- |
-| Detect the columns that hold personal data | ingest, with `pii_detection` | `llm` |
-| A table's term, with its description and synonyms | compile | `llm` |
-| Suggest foreign keys | compile | `llm` |
+| Detect the columns that hold personal data | ingest, with `pii_detection` | `llm_fast` |
+| A table's term, with its description and synonyms | compile | `llm_fast` |
+| Suggest foreign keys | compile | `llm_fast` |
 | SQL attributes from a table's columns | compile | `llm` |
 | SQL attributes from the query history | compile | `llm` |
 | SQL attributes of bridge tables | compile | `llm` |
 | Joins between terms (semantic foreign keys) | compile | `llm` |
-| Column descriptions | compile | `llm` |
+| Descriptions of columns and of their column attributes | compile | `llm_fast` |
 | The columns that name a term's entities | compile | `llm_fast` |
 | Suggested questions of a semantic project | compile | `llm` |
 | Entity resolution: which spellings name one entity | compile, resolve | `llm` |

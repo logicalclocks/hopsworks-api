@@ -11,7 +11,7 @@ embedding:
   model: nvidia/Nemotron-3.5-Embed-1B-BF16   # external: null, and the runtime reads EMBEDDING_MODEL
   dimension: <int(requirements.embedding_dim)>  # local: 2048, the only size the local deployment returns
   request: v1-prefix
-llm:                                         # the strong role: SQL generation and compilation
+llm:                                         # the strong role; the README lists each step's role
   mode: <requirements.llm_mode>              # external | local
   deployment: nemotronllm
   model: null                                # external: the runtime reads LLM_MODEL
