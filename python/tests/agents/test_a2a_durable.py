@@ -762,6 +762,11 @@ class TestPrivateMode:
             assert holder["seen"] == ["user:alice"]
             with pytest.raises(TaskNotFoundError):
                 await bob.get_task(GetTaskRequest(id=task.id))
+            # The lost replica's handler is let go before the loop closes: left
+            # waiting, it is cancelled while the loop shuts down, and on Windows
+            # that shutdown has been seen to never return.
+            holder["never"].set()
+            await asyncio.sleep(0.1)
 
         run(scenario())
 
