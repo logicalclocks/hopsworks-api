@@ -19,15 +19,17 @@ Each system of the `ontology` factory is one ontology, named by its slug:
 | Ontology vectors (relate) | the vectors store: `checkpoint-<id>` directories in `relate/vectors/` of the system's directory, derived from the graph, which only the owner reads, since its text holds sample values; it is never copied to the project's copy |
 | Models and vLLM deployments, only for models set to local, shared by the project's ontology systems | `Nemotron_3_5_Embed_1B_BF16` as `nemotronembed`, `NVIDIA_Nemotron_3_5_Lightning_30B_A3B_FP8` as `nemotronllm` |
 
-The system uses two LLM roles and an embedding model, each external (the default) or local.
-`llm` is the strong role, for SQL generation and compilation, and `llm_fast` the cheap one, for follow-up questions, charts and entity columns; [references/auto_ontology/README.md](references/auto_ontology/README.md) lists which step uses which.
-An external model is an OpenAI-compatible endpoint from the account variables: `LLM_URL`, `LLM_MODEL` and `LLM_API_KEY` for `llm`; `LLM_FAST_URL`, `LLM_FAST_MODEL` and `LLM_FAST_API_KEY` for `llm_fast`, each falling back to the `LLM_*` one when unset; `EMBEDDING_URL`, `EMBEDDING_MODEL` and `EMBEDDING_API_KEY` for the embedding model.
+The system uses two LLM roles and an embedding model, each on the project's LLM gateway (`gateway`, the default), on an OpenAI-compatible endpoint of your own (`external`), or local.
+`llm` is the strong role, for SQL generation and compilation, and `llm_fast` the cheap one, for descriptions, personal data detection, foreign key suggestions, follow-up questions and charts; [references/auto_ontology/README.md](references/auto_ontology/README.md) lists which step uses which.
+A model on the LLM gateway is named `<provider>/<model>`, such as `openai/gpt-5.4` for `llm`, `openai/gpt-5.4-mini` for `llm_fast` and `openai/text-embedding-3-small` at 1,024 dimensions for the embedding model, as a cluster administrator registered the provider under **Cluster settings > LLM Providers** and granted the model to the project, or is a vLLM deployment of the project.
+The app and the jobs call the gateway with their own Hopsworks credentials, so the provider's key stays with the cluster, and they refuse to start when the gateway is off for the project or does not serve the model.
+An external model is an OpenAI-compatible endpoint from the account variables: `LLM_URL`, `LLM_MODEL` and `LLM_API_KEY` for `llm`; `LLM_FAST_URL`, `LLM_FAST_MODEL` and `LLM_FAST_API_KEY` for `llm_fast`, each falling back to the `LLM_*` one when unset and `llm` is external too; `EMBEDDING_URL`, `EMBEDDING_MODEL` and `EMBEDDING_API_KEY` for the embedding model.
 `LLM_API_KEY` is sent only to `LLM_URL`, so a fast model on an endpoint of its own needs `LLM_FAST_API_KEY`.
 With OpenAI, `LLM_URL` and `EMBEDDING_URL` are `https://api.openai.com/v1`, `LLM_MODEL` is `gpt-5.4`, `LLM_FAST_MODEL` is `gpt-5.4-mini`, `EMBEDDING_MODEL` is `text-embedding-3-small` at 1,024 dimensions, `LLM_API_KEY` and `EMBEDDING_API_KEY` are the OpenAI key, and `LLM_FAST_URL` and `LLM_FAST_API_KEY` stay unset.
 A local model is a vLLM deployment in the project, for sites that keep their data in the cluster: one GPU, time-sliced, serves the LLM for both roles and the embedding model.
 
 ## Contract
-- **Input:** data sources of type MySQL, PostgreSQL, ClickHouse, Snowflake or Databricks with SHARED credentials; the account variables of each external model; for local models, a GPU node with time-slicing.
+- **Input:** data sources of type MySQL, PostgreSQL, ClickHouse, Snowflake or Databricks with SHARED credentials; for models on the LLM gateway, the gateway switched on for the project and the models granted to it; the account variables of each external model; for local models, a GPU node with time-slicing.
 - **Output:** a running app that answers questions with their SQL, and its catalog and ontology.
 - **Pre-condition:** a Data owner builds it (the example creates tables, and delete needs a Data owner); `hopsable_proxy_enabled` on the cluster for the CLI and MCP tools.
 

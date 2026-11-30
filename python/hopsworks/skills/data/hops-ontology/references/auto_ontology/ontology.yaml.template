@@ -6,19 +6,19 @@ name: <slug>
 app: <slug>
 feature_store: null
 embedding:
-  mode: <requirements.embedding_mode>        # external | local
+  mode: <requirements.embedding_mode>        # gateway | external | local
   deployment: nemotronembed
-  model: nvidia/Nemotron-3.5-Embed-1B-BF16   # external: null, and the runtime reads EMBEDDING_MODEL
+  model: nvidia/Nemotron-3.5-Embed-1B-BF16   # gateway: requirements.embedding_gateway_model; external: null
   dimension: <int(requirements.embedding_dim)>  # local: 2048, the only size the local deployment returns
   request: v1-prefix
 llm:                                         # the strong role; the README lists each step's role
-  mode: <requirements.llm_mode>              # external | local
+  mode: <requirements.llm_mode>              # gateway | external | local
   deployment: nemotronllm
-  model: null                                # external: the runtime reads LLM_MODEL
-# llm_fast:                                  # the cheap role; only when requirements.llm_fast_mode is not llm_mode
-#   mode: <requirements.llm_fast_mode>       # without this block the cheap role takes llm's mode
+  model: null                                # gateway: requirements.llm_gateway_model; external: LLM_MODEL is read
+# llm_fast:                                  # the cheap role; only when its mode or gateway model differs from llm's
+#   mode: <requirements.llm_fast_mode>       # without this block the cheap role takes llm's mode and model
 #   deployment: nemotronllm
-#   model: null                              # external: the runtime reads LLM_FAST_MODEL, else LLM_MODEL
+#   model: null                              # gateway: requirements.llm_fast_gateway_model; external: LLM_FAST_MODEL
 sources:                                     # one entry per requirements.sources item
   - name: <data source name>
     schemas: null                            # or a list from the comma-separated answer

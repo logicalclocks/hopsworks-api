@@ -32,7 +32,8 @@ The form's answers are in `requirements`, each under its field id:
 | Key | Values |
 | --- | --- |
 | `requirements.sources` | a list of `{name, schemas, table_regex}`; `schemas` is a comma-separated allowlist or empty |
-| `requirements.llm_mode`, `requirements.llm_fast_mode`, `requirements.embedding_mode` | `external` (the default) or `local`; an answer without `llm_fast_mode` takes `llm_mode` for it |
+| `requirements.llm_mode`, `requirements.llm_fast_mode`, `requirements.embedding_mode` | `gateway` (the form's default), `external` or `local`; an answer without `llm_fast_mode` takes `llm_mode` for it |
+| `requirements.llm_gateway_model`, `requirements.llm_fast_gateway_model`, `requirements.embedding_gateway_model` | the model on the LLM gateway of each role set to `gateway`: `<provider>/<model>` as a cluster administrator registered it, such as `openai/gpt-5.4`, `openai/gpt-5.4-mini` and `openai/text-embedding-3-small` (the form's defaults), or the name of a vLLM deployment of the project |
 | `requirements.embedding_dim` | the string `"1024"` (the default) or `"2048"`; `embedding_mode: local` always gets 2048 |
 | `requirements.ingest_cadence`, `requirements.compile_cadence` | `daily`, `weekly` or `on_demand` |
 | `requirements.pii_detection` | true or false |
@@ -72,26 +73,52 @@ An example system never asks: a gap goes under `unavailable` and is named at the
 
    Supported are MySQL, PostgreSQL and ClickHouse SQL data sources, Snowflake, and Databricks (Unity Catalog).
    A missing or refused source stops the build: set `reqs` `unmet` with the reason, naming the source and, when it exists, its type and its credentials mode.
-3. **External models.** Each model set to `external` needs its account variables; check them by name only, never by value:
+3. **Models on the LLM gateway.** The LLM gateway is the project's OpenAI-compatible endpoint, where a cluster administrator registers external providers with their keys and grants their models to projects, so no key is in the project.
+   The app and the jobs reach it with their own Hopsworks credentials and refuse to start when it does not serve a model set to `gateway`; check it here first:
+
+   ```python
+   import hopsworks
+
+   project = hopsworks.login()
+   serving = project.get_model_serving()
+   state = serving._serving_api._get_llm_gateway()  # get_llm_gateway() leaves out externalModels
+   granted = sorted(m["name"] for m in state.get("externalModels") or [])
+   print("available:", state["available"], "enabled:", state["enabled"], "blocked by:", state.get("reservedDeployment"))
+   print("granted:", granted)
+   for role, model in {"llm": "<model>", "llm_fast": "<model>", "embedding": "<model>"}.items():  # only the roles set to gateway
+       served = model in granted or ("/" not in model and serving.get_deployment(model) is not None)
+       print(role, model, "ok" if served else "NOT SERVED")
+   ```
+
+   - `available: False`: the cluster does not publish the LLM gateway; the user asks a cluster administrator to turn it on.
+   - `enabled: False`: the LLM gateway is switched off for the project; a Data owner switches it on in the project's settings, under **LLM gateway**, or with `project.get_model_serving().set_llm_gateway(True)`.
+   - `blocked by` a deployment name: that deployment has the gateway's name and stops it for the project; it is renamed or deleted.
+   - `NOT SERVED`: the user asks a cluster administrator to register the provider under **Cluster settings > LLM Providers** (`/settings/llm-providers`) and grant the model to the project; the name must be exactly one of `granted`: a provider registered as `openai-eu` makes `openai-eu/gpt-5.4`, and the build writes that name.
+
+   Any of these sets `reqs` `unmet`, naming what to ask for; the `external` and `local` modes are the alternatives.
+   The gateway routes a request by its model name alone, so a granted embedding model such as `openai/text-embedding-3-small` answers `/embeddings`.
+   An administrator registers it with the chat capability, since every registered model declares chat, messages or responses: the check takes a model by its name and never by its capabilities.
+4. **External models.** Each model set to `external` needs its account variables; check them by name only, never by value:
    `python -c "import hopsworks; hopsworks.login(); print(sorted(v.name for v in hopsworks.get_env_vars_api().get_env_vars(include_value=False)))"`.
 
    | Answer | Account variables it needs |
    | --- | --- |
    | `llm_mode: external` | `LLM_URL`, `LLM_MODEL`, `LLM_API_KEY` |
-   | `llm_fast_mode: external` | `LLM_FAST_URL` or `LLM_URL`; `LLM_FAST_MODEL` or `LLM_MODEL`; `LLM_FAST_API_KEY` when `LLM_FAST_URL` is set, else `LLM_API_KEY` |
+   | `llm_fast_mode: external` | with `llm_mode: external`: `LLM_FAST_URL` or `LLM_URL`; `LLM_FAST_MODEL` or `LLM_MODEL`; `LLM_FAST_API_KEY` when `LLM_FAST_URL` is set, else `LLM_API_KEY`; with `llm_mode` `gateway` or `local`: `LLM_FAST_URL`, `LLM_FAST_MODEL` and `LLM_FAST_API_KEY` |
    | `embedding_mode: external` | `EMBEDDING_URL`, `EMBEDDING_MODEL`, and `EMBEDDING_API_KEY` when the endpoint needs a key |
 
    The runtime builds no LLM client without a key, so an LLM endpoint that takes none still needs its key variable, set to any value.
    `LLM_API_KEY` is sent only to `LLM_URL`: `LLM_FAST_URL` is for a fast model on another endpoint, and needs `LLM_FAST_API_KEY` with it.
    With OpenAI's models: `LLM_URL` and `EMBEDDING_URL` are `https://api.openai.com/v1`, `LLM_MODEL` is `gpt-5.4`, `LLM_FAST_MODEL` is `gpt-5.4-mini`, `EMBEDDING_MODEL` is `text-embedding-3-small`, and `LLM_API_KEY` and `EMBEDDING_API_KEY` are the OpenAI key.
    Without `LLM_FAST_MODEL` the fast role runs on `LLM_MODEL`.
-   The runtime asks an external embedding model for `requirements.embedding_dim` dimensions through the `dimensions` field of the embeddings request, so the model must take that field (OpenAI's text-embedding-3 models do) or return that size anyway.
+   The runtime asks a gateway or external embedding model for `requirements.embedding_dim` dimensions through the `dimensions` field of the embeddings request, so the model must take that field (OpenAI's text-embedding-3 models do) or return that size anyway.
    With `embedding_mode: local` the dimension is 2048 whatever the answer, since the local deployment returns 2048 dimensions and the runtime does not truncate them: when the answer was `"1024"`, say so in the phase's report.
    A missing variable sets `reqs` `unmet`, naming the variables.
-4. **ontology.yaml.** Write `ontology.yaml` in this directory from `$REF/ontology.yaml.template`, the only file written from the answers:
+5. **ontology.yaml.** Write `ontology.yaml` in this directory from `$REF/ontology.yaml.template`, the only file written from the answers:
    - `name` and `app` are the slug;
-   - `embedding.mode` and `llm.mode` are `requirements.embedding_mode` and `requirements.llm_mode`; in external mode `embedding.model` and `llm.model` are null, and the runtime reads `EMBEDDING_MODEL` and `LLM_MODEL`;
-   - `llm_fast` stays commented out when `requirements.llm_fast_mode` is `requirements.llm_mode`: the cheap role then takes `llm`'s mode, and in external mode still reads each `LLM_FAST_*` variable before its `LLM_*` one; otherwise uncomment it, with `mode` the answer, `deployment: nemotronllm` and `model: null`;
+   - `embedding.mode` and `llm.mode` are `requirements.embedding_mode` and `requirements.llm_mode`;
+   - in gateway mode `embedding.model` and `llm.model` are `requirements.embedding_gateway_model` and `requirements.llm_gateway_model`, and the runtime reads no account variable; in external mode they are null, and the runtime reads `EMBEDDING_MODEL` and `LLM_MODEL`; in local mode `llm.model` is null and `embedding.model` stays the template's;
+   - `llm_fast` stays commented out when `requirements.llm_fast_mode` is `requirements.llm_mode` and, in gateway mode, `requirements.llm_fast_gateway_model` is `requirements.llm_gateway_model`: the cheap role then takes `llm`'s mode and model, and in external mode still reads each `LLM_FAST_*` variable before its `LLM_*` one; otherwise uncomment it, with `mode` the answer, `deployment: nemotronllm`, and `model` the fast model on the gateway in gateway mode, else null;
    - `embedding.dimension` is `requirements.embedding_dim` as a number, 2048 in local mode whatever the answer, and `embedding.request` stays `v1-prefix`;
    - `sources` has one entry per source, `schemas` split on commas (null when empty) and `table_regex` null when empty;
    - `pii_detection` is `requirements.pii_detection`;
@@ -138,7 +165,7 @@ Record `env: {status: met, name: <ENV>, auto_ontology_commit: <AO_COMMIT>}`.
 
 ## models
 
-With `llm_mode`, `llm_fast_mode` and `embedding_mode` all `external`, the default, there is nothing to do: set the phase `skipped`.
+With no model set to `local`, the default, there is nothing to do: set the phase `skipped`.
 Otherwise each local model is imported and deployed once per project and shared by every ontology system in it: reuse what another system already made.
 One `nemotronllm` deployment serves every LLM role set to `local`.
 
@@ -214,7 +241,7 @@ client = ms.get_deployment("nemotronembed").get_openai_client()
 print(len(client.embeddings.create(model="nemotronembed", input=["query: How many orders?"]).data[0].embedding))  # 2048
 ```
 
-Record, leaving out what an external mode does not use:
+Record, leaving out what the models not set to local do not use:
 
 ```yaml
 models: {status: met, revisions: {embed: e24ca1e346bcc53572bd7bdc02b3e8ebf66c197c, llm: bff279eb543e15f7c0e3f922661e66a1b78ac2e0}, configs: Resources/ontology-vllm}
@@ -226,7 +253,7 @@ serving:
     - {deployment: nemotronembed, role: embed, model: Nemotron_3_5_Embed_1B_BF16, model_version: <v>, shared: true}
 ```
 
-With `llm_mode` and `llm_fast_mode` both external leave out `model` and the `nemotronllm` entry; with `embedding_mode: external` leave out `embedding_model` and the `nemotronembed` entry.
+With neither `llm_mode` nor `llm_fast_mode` local leave out `model` and the `nemotronllm` entry; with `embedding_mode` not local leave out `embedding_model` and the `nemotronembed` entry.
 
 ## app
 
