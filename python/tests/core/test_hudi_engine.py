@@ -15,7 +15,7 @@
 #
 
 import pytest
-from hsfs import feature_group
+from hsfs import feature, feature_group
 from hsfs.constructor import hudi_feature_group_alias
 from hsfs.core import data_source, hudi_engine
 
@@ -234,6 +234,45 @@ class TestHudiEngine:
             "hoodie.datasource.write.table.type": "COPY_ON_WRITE",
             "hoodie.datasource.write.storage.type": "COPY_ON_WRITE",
         }
+
+    def test__setup_hudi_write_opts_partition_key_from_backend(self, mocker):
+        # Arrange
+        mocker.patch("hsfs.engine._get_type", return_value="spark")
+        mocker.patch(
+            "hsfs.feature_group.FeatureGroup._has_deltalake", return_value=True
+        )
+        # A fetched group whose stored partition key order differs from the
+        # order of its partition features.
+        fg = feature_group.FeatureGroup(
+            id=1,
+            name="test",
+            version=1,
+            featurestore_id=99,
+            features=[
+                feature.Feature("key1", primary=True),
+                feature.Feature("key3", partition=True),
+                feature.Feature("key4", partition=True),
+            ],
+            partition_key=["key4", "key3"],
+        )
+        h_engine = hudi_engine.HudiEngine(
+            feature_store_id=99,
+            feature_store_name=None,
+            feature_group=fg,
+            spark_context=None,
+            spark_session=None,
+        )
+
+        # Act
+        result = h_engine._setup_hudi_write_opts(operation="test", write_options={})
+
+        # Assert
+        assert (
+            result["hoodie.datasource.write.partitionpath.field"]
+            == "key4:SIMPLE,key3:SIMPLE"
+        )
+        assert result["hoodie.table.partition.fields"] == "key4:SIMPLE,key3:SIMPLE"
+        assert result["hoodie.datasource.hive_sync.partition_fields"] == "key4,key3"
 
     def _partitioned_by_fg(
         self, mocker, partitioned_by=None, zorder_by=None, bucket_index=None

@@ -18,6 +18,7 @@
 package com.logicalclocks.hsfs;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonProperty;
 
 import com.logicalclocks.hsfs.engine.FeatureGroupEngineBase;
 import com.logicalclocks.hsfs.engine.FeatureGroupUtils;
@@ -139,8 +140,12 @@ public abstract class FeatureGroupBase<T> {
   @Setter
   protected DataSource dataSource = new DataSource();
 
-  @JsonIgnore
-  // These are only used in the client. In the server they are aggregated in the `features` field
+  // Partition columns in nesting order, outermost first.
+  // Sent on creation; on a fetched or saved group it is the backend's stored order, and null when the backend
+  // stores none, in which case the order is that of the partition features (see FeatureGroupUtils).
+  @Getter
+  @Setter
+  @JsonProperty("partitionKey")
   protected List<String> partitionKeys;
 
   @JsonIgnore
