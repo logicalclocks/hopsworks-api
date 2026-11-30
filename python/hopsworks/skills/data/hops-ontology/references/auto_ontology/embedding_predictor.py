@@ -1,0 +1,134 @@
+#
+#   Copyright 2026 Hopsworks AB
+#
+#   Licensed under the Apache License, Version 2.0 (the "License");
+#   you may not use this file except in compliance with the License.
+#   You may obtain a copy of the License at
+#
+#       http://www.apache.org/licenses/LICENSE-2.0
+#
+#   Unless required by applicable law or agreed to in writing, software
+#   distributed under the License is distributed on an "AS IS" BASIS,
+#   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#   See the License for the specific language governing permissions and
+#   limitations under the License.
+#
+"""Predictor of the ontology systems' CPU embedding deployment (`embedding.mode: deployment`).
+
+A Hopsworks Python predictor serving a sentence-transformers model of the e5 family, such as `intfloat/multilingual-e5-base`, from the deployment's model files.
+The KServe wrapper of the deployment's image creates `Predict` once and passes `predict` the `instances` of each request and nothing else of its body, so the input type rides on each instance:
+
+    request:  {"instances": [{"text": "How many orders?", "input_type": "query"}, ...]}
+    response: {"predictions": [[0.0123, ...], ...]}
+
+`input_type` is `query` for a search string and `passage` for a stored text.
+The answer has one L2-normalised vector per instance, in request order.
+A malformed instance is answered with HTTP 400.
+"""
+
+import asyncio
+import glob
+import os
+import threading
+
+import torch
+from sentence_transformers import SentenceTransformer
+
+
+try:
+    from kserve.errors import InvalidInput
+except ImportError:  # outside a serving image, where the script is only tried out
+    InvalidInput = ValueError
+
+# The e5 models were trained with these prefixes and embed worse without them.
+PREFIXES = {"query": "query: ", "passage": "passage: "}
+# Texts per forward pass, sorted by length so that a pass pads little.
+BATCH = 32
+
+
+def _cores():
+    """The container's CPU limit; torch otherwise starts a thread per core of the node."""
+    try:
+        with open("/sys/fs/cgroup/cpu.max") as limit:
+            quota, period = limit.read().split()
+        if quota != "max":
+            return max(1, int(float(quota) / float(period)))
+    except (OSError, ValueError):
+        pass
+    return len(os.sched_getaffinity(0))
+
+
+def _model_directory():
+    root = os.environ.get("MODEL_FILES_PATH", "/mnt/models")
+    found = sorted(glob.glob(f"{root}/**/modules.json", recursive=True), key=len)
+    return os.path.dirname(found[0]) if found else root
+
+
+def _text(instance):
+    if not isinstance(instance, dict) or not isinstance(instance.get("text"), str):
+        raise InvalidInput(
+            "an instance is {'text': str, 'input_type': 'query' or 'passage'}, "
+            f"not {instance!r:.200}"
+        )
+    prefix = PREFIXES.get(instance.get("input_type"))
+    if prefix is None:
+        raise InvalidInput(
+            f"input_type is 'query' or 'passage', not {instance.get('input_type')!r:.50}"
+        )
+    return prefix + instance["text"]
+
+
+class Predict:
+    def __init__(self):
+        torch.set_num_threads(_cores())
+        self.model = SentenceTransformer(_model_directory(), device="cpu")
+        # One pass at a time: the passes share the cores, and the tokenizer is
+        # not safe across threads. The condition orders the passes; the lock
+        # also holds for the pass of a request cancelled while it ran.
+        self.turns = asyncio.Condition()
+        self.busy = False
+        self.short_waiting = 0
+        self.encoding = threading.Lock()
+
+    def _pass(self, texts):
+        with self.encoding:
+            return self.model.encode(
+                texts, batch_size=BATCH, normalize_embeddings=True, convert_to_numpy=True
+            )
+
+    async def _encode(self, texts, short):
+        """One pass; a short request, such as a chat question, goes before the waiting passes of longer ones, such as a build's."""
+        async with self.turns:
+            if short:
+                self.short_waiting += 1
+            try:
+                await self.turns.wait_for(
+                    lambda: not self.busy and (short or not self.short_waiting)
+                )
+            finally:
+                if short:
+                    self.short_waiting -= 1
+                    # A question cancelled while it waited holds no pass back.
+                    self.turns.notify_all()
+            self.busy = True
+        try:
+            # In a thread, so that the server keeps answering its health checks
+            # while the pass runs.
+            return await asyncio.to_thread(self._pass, texts)
+        finally:
+            async with self.turns:
+                self.busy = False
+                self.turns.notify_all()
+
+    async def predict(self, inputs):
+        if not isinstance(inputs, list):
+            raise InvalidInput("instances is a list")
+        texts = [_text(instance) for instance in inputs]
+        order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
+        vectors = [None] * len(texts)
+        for start in range(0, len(order), BATCH):
+            part = order[start : start + BATCH]
+            encoded = await self._encode([texts[i] for i in part], len(texts) <= BATCH)
+            for i, vector in zip(part, encoded):
+                vectors[i] = vector.tolist()
+        return {"predictions": vectors}

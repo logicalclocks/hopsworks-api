@@ -1,6 +1,6 @@
 ---
 name: hops-ontology
-description: Use when building an ontology system with the `ontology` factory or using one, an auto-generated business glossary and text-to-SQL chat over the project's SQL data sources (Auto-Ontology on Hopsworks). Auto-invoke on "ontology", "text-to-SQL", "ask my database", "business glossary", "hops ontology", "/hops-factory-ontology". Input data sources with SHARED credentials and a question; output a Python app, jobs, a relate graph store and a vectors store, vLLM deployments only for models set to local, and answers with their SQL.
+description: Use when building an ontology system with the `ontology` factory or using one, an auto-generated business glossary and text-to-SQL chat over the project's SQL data sources (Auto-Ontology on Hopsworks). Auto-invoke on "ontology", "text-to-SQL", "ask my database", "business glossary", "hops ontology", "/hops-factory-ontology". Input data sources with SHARED credentials and a question; output a Python app, jobs, a relate graph store and a vectors store, vLLM deployments only for models set to local, a CPU embedding deployment only for embeddings set to deployment, and answers with their SQL.
 ---
 
 # Ontology systems
@@ -18,6 +18,7 @@ Each system of the `ontology` factory is one ontology, named by its slug:
 | Ontology graph (relate) | the store: `checkpoint-<id>` directories in `relate/graph/` of the system's directory, which only the owner reads; the project's copy, which every member reads: `checkpoint-<generation>-v<version>-<id>` directories in `/hopsfs/Resources/ontology/<slug>/graph/` |
 | Ontology vectors (relate) | the vectors store: `checkpoint-<id>` directories in `relate/vectors/` of the system's directory, derived from the graph, which only the owner reads, since its text holds sample values; it is never copied to the project's copy |
 | Models and vLLM deployments, only for models set to local, shared by the project's ontology systems | `Nemotron_3_5_Embed_1B_BF16` as `nemotronembed`, `NVIDIA_Nemotron_3_5_Lightning_30B_A3B_FP8` as `nemotronllm` |
+| Model and CPU deployment, only for embeddings set to deployment, shared by the project's ontology systems | `multilingual_e5_base` as `e5baseembed` (or `multilingual_e5_small` as `e5smallembed`), a Python deployment in the environment `ontology-embedding`, a clone of `python-agent-pipeline` |
 
 The system uses two LLM roles and an embedding model, each on the project's LLM gateway (`gateway`, the default), on an OpenAI-compatible endpoint of your own (`external`), or local.
 `llm` is the strong role, for SQL generation and compilation, and `llm_fast` the cheap one, for descriptions, personal data detection, foreign key suggestions, follow-up questions and charts; [references/auto_ontology/README.md](references/auto_ontology/README.md) lists which step uses which.
@@ -27,6 +28,7 @@ An external model is an OpenAI-compatible endpoint from the account variables: `
 `LLM_API_KEY` is sent only to `LLM_URL`, so a fast model on an endpoint of its own needs `LLM_FAST_API_KEY`.
 With OpenAI, `LLM_URL` and `EMBEDDING_URL` are `https://api.openai.com/v1`, `LLM_MODEL` is `gpt-5.4`, `LLM_FAST_MODEL` is `gpt-5.4-mini`, `EMBEDDING_MODEL` is `text-embedding-3-small` at 1,024 dimensions, `LLM_API_KEY` and `EMBEDDING_API_KEY` are the OpenAI key, and `LLM_FAST_URL` and `LLM_FAST_API_KEY` stay unset.
 A local model is a vLLM deployment in the project, for sites that keep their data in the cluster: one GPU, time-sliced, serves the LLM for both roles and the embedding model.
+The embedding model can also run in the project without a GPU (`deployment`): `intfloat/multilingual-e5-base` (768 dimensions, English and Swedish) or `intfloat/multilingual-e5-small` (384, for English-only sites or little CPU) on a Python deployment of 2 cores and 3 GB, with one instance always up and up to four during a first build of a large catalog.
 
 ## Contract
 - **Input:** data sources of type MySQL, PostgreSQL, ClickHouse, Snowflake or Databricks with SHARED credentials; for models on the LLM gateway, the gateway switched on for the project and the models granted to it; the account variables of each external model; for local models, a GPU node with time-slicing.

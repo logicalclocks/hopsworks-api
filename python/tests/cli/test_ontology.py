@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import json
 import sqlite3
+import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -487,6 +490,134 @@ def test_the_vllm_configs_leave_the_served_name_to_hopsworks():
     assert embed["runner"] == "pooling"
     assert json.loads(embed["pooler-config"])["pooling_type"] == "MEAN"
     assert "served-model-name" not in llm and "served-model-name" not in embed
+
+
+@pytest.fixture
+def embedding_predictor(monkeypatch):
+    """The CPU embedding deployment's predictor over a model that records its passes."""
+    import numpy
+
+    passes = []
+    first_pass = {"gate": None}
+
+    class _Model:
+        def __init__(self, path, device):
+            self.path = path
+
+        def encode(self, texts, **kwargs):
+            passes.append(list(texts))
+            gate = first_pass.pop("gate", None)
+            if gate is not None:
+                gate.wait(5)
+            return numpy.array(
+                [
+                    [float(len(text)), float(text.startswith("query: "))]
+                    for text in texts
+                ]
+            )
+
+    monkeypatch.setitem(
+        sys.modules, "torch", SimpleNamespace(set_num_threads=lambda threads: None)
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "sentence_transformers",
+        SimpleNamespace(SentenceTransformer=_Model),
+    )
+    spec = importlib.util.spec_from_file_location(
+        "embedding_predictor", REF / "embedding_predictor.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module, passes, first_pass
+
+
+def test_the_embedding_predictor_prefixes_each_text_and_keeps_the_request_order(
+    embedding_predictor,
+):
+    module, passes, _ = embedding_predictor
+    instances = [
+        {"text": "Which customer ordered most?", "input_type": "query"},
+        {"text": "orders", "input_type": "passage"},
+        {"text": "Term: Order. One order of a customer.", "input_type": "passage"},
+    ]
+
+    answer = asyncio.run(module.Predict().predict(instances))
+
+    expected = [
+        "query: Which customer ordered most?",
+        "passage: orders",
+        "passage: Term: Order. One order of a customer.",
+    ]
+    assert answer == {
+        "predictions": [
+            [float(len(text)), float(text.startswith("query: "))] for text in expected
+        ]
+    }
+    assert passes == [sorted(expected, key=len)]
+
+
+def test_the_embedding_predictor_encodes_by_length_in_passes_of_32(embedding_predictor):
+    module, passes, _ = embedding_predictor
+    texts = [f"t{'x' * (i % 11)}{i}" for i in range(70)]
+
+    answer = asyncio.run(
+        module.Predict().predict(
+            [{"text": text, "input_type": "passage"} for text in texts]
+        )
+    )
+
+    assert [vector[0] for vector in answer["predictions"]] == [
+        float(len("passage: " + text)) for text in texts
+    ]
+    assert [len(batch) for batch in passes] == [32, 32, 6]
+    lengths = [len(text) for batch in passes for text in batch]
+    assert lengths == sorted(lengths)
+
+
+@pytest.mark.parametrize(
+    "instances",
+    [
+        [{"text": "orders"}],
+        [{"text": "orders", "input_type": "document"}],
+        [{"text": 3, "input_type": "query"}],
+        ["orders"],
+        {"text": "orders", "input_type": "query"},
+    ],
+)
+def test_the_embedding_predictor_refuses_a_malformed_request(
+    embedding_predictor, instances
+):
+    module, passes, _ = embedding_predictor
+
+    with pytest.raises(module.InvalidInput):
+        asyncio.run(module.Predict().predict(instances))
+    assert passes == []
+
+
+def test_a_question_goes_before_the_next_pass_of_a_build(embedding_predictor):
+    module, passes, first_pass = embedding_predictor
+    gate = threading.Event()
+    first_pass["gate"] = gate
+    build = [{"text": f"passage {i:03d}", "input_type": "passage"} for i in range(96)]
+    question = [{"text": "How many orders?", "input_type": "query"}]
+
+    async def scenario():
+        predictor = module.Predict()
+        building = asyncio.create_task(predictor.predict(build))
+        while not passes:
+            await asyncio.sleep(0.01)
+        asking = asyncio.create_task(predictor.predict(question))
+        await asyncio.sleep(0.05)
+        gate.set()
+        return await asyncio.gather(building, asking)
+
+    built, asked = asyncio.run(scenario())
+
+    assert [len(batch) for batch in passes] == [32, 1, 32, 32]
+    assert passes[1] == ["query: How many orders?"]
+    assert len(built["predictions"]) == 96
+    assert asked["predictions"] == [[float(len("query: How many orders?")), 1.0]]
 
 
 def test_the_template_has_the_contracts_keys():
