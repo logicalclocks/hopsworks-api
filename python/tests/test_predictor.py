@@ -2768,3 +2768,65 @@ class TestPredictorDefaultPredictor:
             _fv(), training_dataset_version=1, script_file=str(script)
         )
         assert p.script_file == str(script)
+
+
+class TestPredictorLlm:
+    def _predictor(self, mocker, **kwargs):
+        mocker.patch(
+            "hopsworks_common.client._get_serving_num_instances_limits",
+            return_value=-1,
+        )
+        mocker.patch(
+            "hopsworks_common.client._is_scale_to_zero_required", return_value=False
+        )
+        mocker.patch("hopsworks_common.client._is_saas_connection", return_value=False)
+        mocker.patch("hopsworks_common.client._is_kserve_installed", return_value=True)
+        return predictor.Predictor(
+            name="my_agent",
+            model_server=PREDICTOR.MODEL_SERVER_PYTHON,
+            script_file="/Projects/p/Resources/agents/my_agent/agent.py",
+            **kwargs,
+        )
+
+    def test_to_dict_sends_the_pick(self, mocker):
+        p = self._predictor(mocker, llm={"source": "SHARED", "id": "owner/dep"})
+
+        assert p.to_dict()["llm"] == {"source": "SHARED", "id": "owner/dep"}
+
+    def test_to_dict_leaves_an_untouched_pick_out(self, mocker):
+        assert "llm" not in self._predictor(mocker).to_dict()
+
+    def test_to_dict_sends_the_explicit_default(self, mocker):
+        p = self._predictor(mocker)
+
+        p.llm = {"source": "DEFAULT"}
+
+        assert p.to_dict()["llm"] == {"source": "DEFAULT"}
+
+    def test_response_pick_round_trips(self, mocker):
+        p = self._predictor(mocker)
+        body = p.to_dict()
+        body["llm"] = {"source": "PROJECT", "id": "mymodel"}
+
+        p.update_from_response_json(body)
+
+        assert p.llm == {"source": "PROJECT", "id": "mymodel"}
+        assert p.to_dict()["llm"] == {"source": "PROJECT", "id": "mymodel"}
+
+    def test_null_response_clears_the_local_value(self, mocker):
+        p = self._predictor(mocker)
+        p.llm = {"source": "DEFAULT"}
+        body = p.to_dict()
+        body["llm"] = None
+
+        p.update_from_response_json(body)
+
+        assert p.llm is None
+        assert "llm" not in p.to_dict()
+
+    @pytest.mark.parametrize(
+        "llm", ["gpt", {"source": "OTHER", "id": "x"}, {"source": "PROJECT"}]
+    )
+    def test_invalid_pick_is_refused(self, mocker, llm):
+        with pytest.raises(ValueError):
+            self._predictor(mocker, llm=llm)

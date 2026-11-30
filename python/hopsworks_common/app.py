@@ -96,6 +96,7 @@ class App:
         cold_start_timeout_seconds=None,
         agent_deployment_id=None,
         agent_chat_app=None,
+        llm=None,
         **kwargs,
     ):
         self._job_id = job_id
@@ -141,6 +142,7 @@ class App:
         self._cold_start_timeout_seconds = cold_start_timeout_seconds
         self._agent_deployment_id = agent_deployment_id
         self._agent_chat_app = bool(agent_chat_app)
+        self._llm = llm
         # Runtime env-var override; set by AppApi.create_app() and applied on run().
         # Not part of the persisted app config — the backend has no field for it.
         self._env_vars: dict[str, str] | None = None
@@ -453,6 +455,12 @@ class App:
 
     @public
     @property
+    def llm(self) -> dict[str, str] | None:
+        """The model of the project's LLM gateway that code in the app gets by default, as `{"source": ..., "id": ...}`; `None` when the app follows the project default model."""
+        return self._llm
+
+    @public
+    @property
     def agent_chat_app(self) -> bool:
         """Whether the app is an agent's own chat app (`Agent.create_chat_app()`), as opposed to an app of your own that reaches an agent."""
         return self._agent_chat_app
@@ -734,6 +742,7 @@ class App:
         self._idle_scale_to_zero = updated._idle_scale_to_zero
         self._idle_cooldown_seconds = updated._idle_cooldown_seconds
         self._cold_start_timeout_seconds = updated._cold_start_timeout_seconds
+        self._llm = updated._llm
         return self
 
     def _wait_for_serving(self) -> App:

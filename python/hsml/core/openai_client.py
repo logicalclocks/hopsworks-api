@@ -28,7 +28,9 @@ if TYPE_CHECKING:
 
 
 @_uses_openai
-def _build_openai_client(url: str, /, **kwargs) -> openai.OpenAI:
+def _build_openai_client(
+    url: str, /, token: str | None = None, **kwargs
+) -> openai.OpenAI:
     """Build an OpenAI client that authenticates against the serving endpoint.
 
     The token is sent both as the client API key and as an explicit `ApiKey` authorization header.
@@ -36,6 +38,7 @@ def _build_openai_client(url: str, /, **kwargs) -> openai.OpenAI:
 
     Parameters:
         url: OpenAI-compatible URL the client talks to.
+        token: API key to authenticate with; defaults to the one of the Istio client.
         **kwargs: Passed to `openai.OpenAI`; `default_headers` are merged over the authorization header.
             Without an `http_client`, the client verifies certificates as the main Hopsworks connection does.
 
@@ -53,8 +56,8 @@ def _build_openai_client(url: str, /, **kwargs) -> openai.OpenAI:
 
     import openai
 
-    istio = client.istio._get_instance()
-    token = istio._auth._token
+    if token is None:
+        token = client.istio._get_instance()._auth._token
     headers = {
         "Authorization": f"ApiKey {token}",
         **(kwargs.pop("default_headers", None) or {}),

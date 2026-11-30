@@ -218,6 +218,37 @@ class TestAppApiCreate:
         assert "idleCooldownSeconds" not in body
         assert "coldStartTimeoutSeconds" not in body
 
+    def test_create_app_sends_the_llm_pick(self, mock_client, api):
+        api.create_app(
+            "dash",
+            app_path="Resources/dash.py",
+            llm={"source": "external", "id": "openai/gpt-5.4-mini"},
+        )
+
+        body = json.loads(mock_client._send_request.call_args.kwargs["data"])
+        assert body["llm"] == {"source": "EXTERNAL", "id": "openai/gpt-5.4-mini"}
+
+    @pytest.mark.parametrize("llm", [None, {"source": "DEFAULT"}])
+    def test_create_app_without_a_pick_follows_the_default(self, mock_client, api, llm):
+        api.create_app("dash", app_path="Resources/dash.py", llm=llm)
+
+        body = json.loads(mock_client._send_request.call_args.kwargs["data"])
+        assert "llm" not in body
+
+    def test_create_app_refuses_a_pick_without_an_id(self, mock_client, api):
+        with pytest.raises(ValueError, match="id"):
+            api.create_app(
+                "dash", app_path="Resources/dash.py", llm={"source": "PROJECT"}
+            )
+
+    def test_app_reads_the_llm_pick_from_the_response(self):
+        app = App.from_response_json(
+            {"name": "dash", "llm": {"source": "PROJECT", "id": "mymodel"}}
+        )
+
+        assert app.llm == {"source": "PROJECT", "id": "mymodel"}
+        assert App.from_response_json({"name": "dash", "llm": None}).llm is None
+
     def test_create_app_with_idle_scale_to_zero_off_sends_it_off(
         self, mock_client, api
     ):

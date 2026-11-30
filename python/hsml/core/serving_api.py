@@ -264,6 +264,16 @@ class ServingApi:
         path_params = ["project", _client._project_id, "serving", "tritonImageTags"]
         return _client._send_request("GET", path_params)
 
+    def _get_llm_models(self) -> dict[str, Any]:
+        """Get the models the project can reach through the LLM gateway.
+
+        Returns:
+            The response body, with the keys `available`, `items`, `defaultModel` and `defaultRoutable`.
+        """
+        _client = client._get_instance()
+        path_params = ["project", _client._project_id, "llm", "models"]
+        return _client._send_request("GET", path_params)
+
     def _get_llm_gateway(self) -> dict[str, Any]:
         """Get the LLM gateway switch and whether the cluster publishes the endpoint.
 

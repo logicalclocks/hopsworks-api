@@ -43,6 +43,10 @@ except ImportError:
     import tomli as tomllib
 
 
+_LLM_BASE_URL_ENV = "HOPSWORKS_LLM_OPENAI_BASE_URL"
+_LLM_MODEL_ENV = "HOPSWORKS_LLM_MODEL"
+_LLM_DEFAULT_MODEL = "default"
+_NO_LLM_MESSAGE = "No LLM is configured for this project: ask a cluster admin to set the project default model."
 _AGENT_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _GIT_PROVIDER_ALIASES = {
     "github": "GitHub",
@@ -710,6 +714,7 @@ class ModelServing:
         memory: DeploymentMemoryConfig | dict | None = None,
         framework: str | None = None,
         chat_config: dict[str, Any] | str | None = None,
+        llm: dict[str, str] | None = None,
     ) -> Deployment:
         """Deploy a Python script or package as an agent.
 
@@ -782,6 +787,10 @@ class ModelServing:
                 Chat contract of the agent, telling the chat panel and chat clients how to talk to it.
                 A protocol name (`"hopsworks"`, `"openai"`) or a dict with `protocol` and, for a custom endpoint (`simple`/`generic`), `path`, `message_field_in` and `message_field_name`.
                 When omitted, a new agent whose local entry builds an `AgentApp` gets `"hopsworks"`, and an existing agent keeps its contract.
+            llm:
+                Model of the project's LLM gateway that code in the agent gets by default, as `{"source": "PROJECT" | "SHARED" | "EXTERNAL", "id": ...}` taken from the project's model list.
+                When omitted, a new agent follows the project default model and an existing agent keeps its choice.
+                To make an existing agent follow the project default again, set `{"source": "DEFAULT"}`.
 
         Returns:
             The deployment metadata object.
@@ -904,6 +913,7 @@ class ModelServing:
             git_branch=git_branch if git_backed else None,
             git_auto_redeploy=git_auto_redeploy if git_backed else False,
             knative_mode=knative_mode,
+            llm=llm,
         )
 
         existing = self.get_deployment(name)
@@ -1203,6 +1213,54 @@ class ModelServing:
                 "This happens when KServe is not installed or the Istio ingress gateway has no load balancer address."
             )
         return _build_openai_client(url, **kwargs)
+
+    @public
+    def get_workload_llm_client(self, **kwargs: Any) -> tuple[openai.OpenAI, str]:
+        """Get an OpenAI client and the model name for the LLM of the current workload.
+
+        Call it from code running in a Hopsworks job, app, notebook or deployment.
+        Hopsworks gives such code the address of the project's LLM gateway in `HOPSWORKS_LLM_OPENAI_BASE_URL` and the model to use in `HOPSWORKS_LLM_MODEL`, which is the model picked for the workload or `default` for the project default.
+        The client authenticates with the `SERVING_API_KEY` of the workload.
+        Requires the `openai` package, installed with `pip install "hopsworks[openai]"`.
+        Keyword arguments are passed to `openai.OpenAI`, for example `timeout` or `max_retries`.
+        `base_url` and `api_key` are set by Hopsworks and cannot be passed.
+
+        Parameters:
+            **kwargs: Passed to `openai.OpenAI`.
+
+        Returns:
+            The OpenAI client and the model name to pass as `model` in each request.
+
+        Raises:
+            hopsworks.client.exceptions.ModelServingException: If no LLM is configured for the workload, which includes the project having no default model while the workload follows it.
+            ValueError: If `base_url` or `api_key` is passed.
+            ModuleNotFoundError: If the `openai` package is not installed.
+            hopsworks.client.exceptions.RestAPIError: If the backend fails to list the project's models.
+
+        Example: Chat with the LLM of the workload
+            ```python
+            project = hopsworks.login()
+            llm_client, model = project.get_model_serving().get_workload_llm_client()
+            response = llm_client.chat.completions.create(
+                model=model,
+                messages=[{"role": "user", "content": "Hello"}],
+            )
+            ```
+        """
+        base_url = os.environ.get(_LLM_BASE_URL_ENV)
+        model = os.environ.get(_LLM_MODEL_ENV)
+        api_key = os.environ.get("SERVING_API_KEY")
+        if not base_url or not model:
+            raise ModelServingException(_NO_LLM_MESSAGE)
+        if not api_key:
+            raise ModelServingException(
+                "SERVING_API_KEY is not set, so the workload cannot authenticate to the LLM gateway."
+            )
+        if model == _LLM_DEFAULT_MODEL and not self._serving_api._get_llm_models().get(
+            "defaultRoutable"
+        ):
+            raise ModelServingException(_NO_LLM_MESSAGE)
+        return _build_openai_client(base_url, token=api_key, **kwargs), model
 
     @public
     @property

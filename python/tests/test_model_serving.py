@@ -1372,3 +1372,93 @@ class TestDeployAgentFrameworkAndChatConfig:
         # Assert
         assert predictor._agent_framework == "custom"
         assert predictor._chat_config == {"protocol": "hopsworks"}
+
+
+class TestWorkloadLlmClient:
+    NO_LLM = "No LLM is configured for this project: ask a cluster admin to set the project default model."
+
+    @pytest.fixture
+    def workload_env(self, monkeypatch):
+        monkeypatch.setenv(
+            "HOPSWORKS_LLM_OPENAI_BASE_URL", "http://istio.example.com/v1/ns/v1"
+        )
+        monkeypatch.setenv("HOPSWORKS_LLM_MODEL", "mymodel")
+        monkeypatch.setenv("SERVING_API_KEY", "key.secret")
+
+    def test_builds_the_client_from_the_environment(
+        self, ms, mocker, stub_openai, main_client, workload_env
+    ):
+        get_models = mocker.patch.object(ms._serving_api, "_get_llm_models")
+
+        llm_client, model = ms.get_workload_llm_client(timeout=3)
+
+        assert model == "mymodel"
+        assert llm_client.kwargs["base_url"] == "http://istio.example.com/v1/ns/v1"
+        assert llm_client.kwargs["api_key"] == "key.secret"
+        assert llm_client.kwargs["timeout"] == 3
+        get_models.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "missing", ["HOPSWORKS_LLM_OPENAI_BASE_URL", "HOPSWORKS_LLM_MODEL"]
+    )
+    def test_refuses_without_the_llm_variables(
+        self, ms, monkeypatch, workload_env, missing
+    ):
+        monkeypatch.delenv(missing)
+
+        with pytest.raises(ModelServingException) as error:
+            ms.get_workload_llm_client()
+
+        assert str(error.value).endswith(self.NO_LLM)
+
+    def test_refuses_without_the_serving_api_key(self, ms, monkeypatch, workload_env):
+        monkeypatch.delenv("SERVING_API_KEY")
+
+        with pytest.raises(ModelServingException, match="SERVING_API_KEY"):
+            ms.get_workload_llm_client()
+
+    def test_default_model_needs_a_routable_default(
+        self, ms, mocker, monkeypatch, workload_env
+    ):
+        monkeypatch.setenv("HOPSWORKS_LLM_MODEL", "default")
+        mocker.patch.object(
+            ms._serving_api,
+            "_get_llm_models",
+            return_value={"available": True, "items": [], "defaultRoutable": False},
+        )
+
+        with pytest.raises(ModelServingException) as error:
+            ms.get_workload_llm_client()
+
+        assert str(error.value).endswith(self.NO_LLM)
+
+    def test_default_model_with_a_routable_default(
+        self, ms, mocker, monkeypatch, stub_openai, main_client, workload_env
+    ):
+        monkeypatch.setenv("HOPSWORKS_LLM_MODEL", "default")
+        mocker.patch.object(
+            ms._serving_api,
+            "_get_llm_models",
+            return_value={"defaultRoutable": True},
+        )
+
+        _, model = ms.get_workload_llm_client()
+
+        assert model == "default"
+
+    def test_refuses_to_override_the_api_key(
+        self, ms, stub_openai, main_client, workload_env
+    ):
+        with pytest.raises(ValueError, match="api_key"):
+            ms.get_workload_llm_client(api_key="x")
+
+    def test_deploy_agent_forwards_llm(self, ms, mocker, stub_apis, tmp_path):
+        script = tmp_path / "agent.py"
+        script.write_text("print('hi')")
+        mocker.patch.object(ms, "get_deployment", return_value=None)
+        mock_for_server = mocker.patch("hsml.model_serving.Predictor.for_server")
+        pick = {"source": "PROJECT", "id": "mymodel"}
+
+        ms.deploy_agent(entry=str(script), name="my_agent", llm=pick)
+
+        assert mock_for_server.call_args.kwargs["llm"] == pick
