@@ -231,6 +231,8 @@ public class FeatureStore extends FeatureStoreBase<Query> {
    *                     features and will be used as joining key.
    * @param partitionKeys A list of feature names to be used as partition key when writing the feature data to the
    *                      offline storage.
+   *                      The list order is the partition nesting order, outermost first, and it is fixed once the
+   *                      feature group is created.
    * @param onlineEnabled Define whether the feature group should be made available also in the online feature store
    *                      for low latency access.
    * @param eventTime Name of the feature containing the event time for the features in this feature group. If
@@ -270,6 +272,8 @@ public class FeatureStore extends FeatureStoreBase<Query> {
    *                     features and will be used as joining key.
    * @param partitionKeys A list of feature names to be used as partition key when writing the feature data to the
    *                      offline storage.
+   *                      The list order is the partition nesting order, outermost first, and it is fixed once the
+   *                      feature group is created.
    * @param hudiPrecombineKey A feature name to be used as a precombine key for the `HUDI` feature group.  If feature
    *                          group has time travel format `HUDI` and hudi precombine key was not specified then
    *                          the first primary key of the feature group will be used as hudi precombine key.
@@ -486,6 +490,8 @@ public class FeatureStore extends FeatureStoreBase<Query> {
    *                     features and will be used as joining key.
    * @param partitionKeys A list of feature names to be used as partition key when writing the feature data to the
    *                      offline storage.
+   *                      The list order is the partition nesting order, outermost first, and it is fixed once the
+   *                      feature group is created.
    * @param onlineEnabled Define whether the feature group should be made available also in the online feature store
    *                      for low latency access.
    * @param eventTime Name of the feature containing the event time for the features in this feature group. If
@@ -525,6 +531,8 @@ public class FeatureStore extends FeatureStoreBase<Query> {
    *                     features and will be used as joining key.
    * @param partitionKeys A list of feature names to be used as partition key when writing the feature data to the
    *                      offline storage.
+   *                      The list order is the partition nesting order, outermost first, and it is fixed once the
+   *                      feature group is created.
    * @param hudiPrecombineKey A feature name to be used as a precombine key for the `HUDI` feature group.  If feature
    *                          group has time travel format `HUDI` and hudi precombine key was not specified then
    *                          the first primary key of the feature group will be used as hudi precombine key.
@@ -577,6 +585,8 @@ public class FeatureStore extends FeatureStoreBase<Query> {
    *                     features and will be used as joining key.
    * @param partitionKeys A list of feature names to be used as partition key when writing the feature data to the
    *                      offline storage.
+   *                      The list order is the partition nesting order, outermost first, and it is fixed once the
+   *                      feature group is created.
    * @param hudiPrecombineKey A feature name to be used as a precombine key for the `HUDI` feature group.  If feature
    *                          group has time travel format `HUDI` and hudi precombine key was not specified then
    *                          the first primary key of the feature group will be used as hudi precombine key.
