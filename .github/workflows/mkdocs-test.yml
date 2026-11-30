@@ -5,6 +5,8 @@ on: pull_request
 jobs:
   test-docs-build:
     runs-on: ubuntu-latest
+    # Without a limit, a hung test holds the job until GitHub cancels it after 6 h.
+    timeout-minutes: 45
 
     steps:
       - name: Checkout the API repo
@@ -27,6 +29,9 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v10.4.0
         with:
+          # Restoring uv's cache (about 2 GB per job) takes longer than uv's own install, and the entries fill the
+          # repository's 10 GB of Actions cache, which evicts the Maven and Ivy caches.
+          enable-cache: false
           activate-environment: true
           working-directory: logicalclocks.github.io
 
@@ -68,7 +73,7 @@ jobs:
         # against upstream Apache Spark instead. The Hops Hudi fork bundles
         # resolve anonymously from the open nexus.hops.works/repository/hudi,
         # so no hudi override is needed.
-        run: mvn clean install javadoc:javadoc javadoc:aggregate -Pspark-4.1 -DskipTests -Dspark.version=4.1.3 && cp -r target/site/apidocs ../logicalclocks.github.io/docs/javadoc
+        run: mvn -s ../.github/maven-settings.xml clean install javadoc:javadoc javadoc:aggregate -Pspark-4.1 -DskipTests -Dspark.version=4.1.3 && cp -r target/site/apidocs ../logicalclocks.github.io/docs/javadoc
 
       - name: Check for broken links
         working-directory: logicalclocks.github.io

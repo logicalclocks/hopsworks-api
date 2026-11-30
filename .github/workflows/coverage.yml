@@ -9,10 +9,17 @@ on:
 permissions:
   contents: write
 
+env:
+  # Spark resolves --packages from Maven Central, which rate-limits the runners (HTTP 429, reported by Ivy as "not found").
+  # Spark's central resolver reads its URL from this variable, here Google's mirror of Maven Central.
+  DEFAULT_ARTIFACT_REPOSITORY: https://maven-central.storage-download.googleapis.com/maven2/
+
 jobs:
   coverage:
     name: Coverage Report
     runs-on: ubuntu-latest
+    # Without a limit, a hung test holds the job until GitHub cancels it after 6 h.
+    timeout-minutes: 45
 
     steps:
       - name: Set up JDK 17
@@ -37,6 +44,9 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v10.4.0
         with:
+          # Restoring uv's cache (about 2 GB per job) takes longer than uv's own install, and the entries fill the
+          # repository's 10 GB of Actions cache, which evicts the Maven and Ivy caches.
+          enable-cache: false
           activate-environment: true
           working-directory: python
 

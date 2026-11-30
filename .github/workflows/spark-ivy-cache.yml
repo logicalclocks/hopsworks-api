@@ -53,6 +53,7 @@ jobs:
         shell: bash
         env:
           PYSPARK_SUBMIT_ARGS: --packages org.apache.spark:spark-avro_2.13:4.1.1 pyspark-shell
+          DEFAULT_ARTIFACT_REPOSITORY: https://maven-central.storage-download.googleapis.com/maven2/ # see python.yml
         run: |
           pip install pyspark==4.1.1
           jar=~/.ivy2.5.2/jars/org.apache.spark_spark-avro_2.13-4.1.1.jar
