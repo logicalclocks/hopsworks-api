@@ -524,6 +524,8 @@ def connector_create_snowflake(
         problem = "--passphrase needs --private-key-file."
     if not problem and _given(v, "--egress-ip") and not generate_key:
         problem = "--egress-ip needs --generate-key."
+    if not problem and generate_key and role:
+        problem = "--generate-key creates the role, named after --user, so it does not take --role."
     if not problem and generate_key:
         problem = _needs(v, "--generate-key", "--egress-ip")
     if not problem and generate_key:
@@ -568,7 +570,9 @@ def connector_create_snowflake(
     public_key = ""
     if generate_key:
         body["privateKey"], public_key = _generate_snowflake_key()
-    if role:
+    if generate_key:
+        body["role"] = user
+    elif role:
         body["role"] = role
     stored = _create_connector(ctx, body)
     if not generate_key:

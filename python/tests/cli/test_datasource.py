@@ -2541,6 +2541,7 @@ def test_snowflake_generate_key_sends_a_pem_and_prints_the_setup_script():
     assert f"rsa_public_key = '{body_b64}'" in sql
     assert "allowed_ip_list = ('203.0.113.9')" in sql
     assert "PRIVATE KEY" not in sql and pem.splitlines()[1] not in sql
+    assert body["role"] == "svc_hops"
     for line in (
         "create role if not exists svc_hops;",
         "grant usage on warehouse WH to role svc_hops;",
@@ -2556,6 +2557,15 @@ def test_snowflake_generate_key_sends_a_pem_and_prints_the_setup_script():
         "grant role svc_hops to user svc_hops;",
     ):
         assert line in sql
+
+
+def test_snowflake_generate_key_refuses_a_role():
+    result, create = _invoke(
+        [*_SF, "--generate-key", "--egress-ip", "1.2.3.4", "--role", "OTHER"]
+    )
+
+    assert result.exit_code == 2 and "does not take --role" in result.output
+    create.assert_not_called()
 
 
 def test_snowflake_generate_key_prints_json_under_json():
