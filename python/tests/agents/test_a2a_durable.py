@@ -1329,6 +1329,43 @@ class TestReviewRoundTwo:
 
         run(scenario())
 
+    def test_a_cancelled_poll_whose_session_fails_to_close_is_not_retried(
+        self, database
+    ):
+        from a2a.server.cluster.version import TaskVersion
+        from sqlalchemy.exc import OperationalError
+
+        app = replica()
+
+        # On SQLite, closing the session of a cancelled query can find its
+        # connection already terminated.
+        class SessionThatFailsToClose:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc_info):
+                raise OperationalError("ROLLBACK", None, Exception("no connection"))
+
+            async def execute(self, statement):
+                raise asyncio.CancelledError
+
+        async def scenario():
+            stream = app._a2a.stores.event_stream
+            await stream._ensure_initialized()
+            stream._poll_interval_s = 0.02
+            stream._session_maker = SessionThatFailsToClose
+
+            async def follow():
+                async for _ in stream.subscribe(
+                    "t-cancel", after=TaskVersion.MISSING, context=owner_context()
+                ):
+                    pass
+
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(follow(), timeout=5)
+
+        run(scenario())
+
     # F6: one recovery policy, on the lease row
 
     def test_the_retry_policy_is_read_from_the_lease_not_the_reaper(self, database):
