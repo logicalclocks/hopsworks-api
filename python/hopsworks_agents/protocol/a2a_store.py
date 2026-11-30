@@ -1012,16 +1012,24 @@ def _version_ordered_stream() -> type:
                 conditions = [model.task_id == task_id, model.task_version > cursor]
                 if owner is not None:
                     conditions.append(model.owner == owner)
+                query = (
+                    select(model.task_version, model.event_data)
+                    .where(and_(*conditions))
+                    .order_by(model.task_version.asc(), model.seq.asc())
+                )
+                cancelled = False
                 try:
                     async with self._session_maker() as session:
-                        rows = (
-                            await session.execute(
-                                select(model.task_version, model.event_data)
-                                .where(and_(*conditions))
-                                .order_by(model.task_version.asc(), model.seq.asc())
-                            )
-                        ).all()
+                        try:
+                            rows = (await session.execute(query)).all()
+                        except asyncio.CancelledError:
+                            cancelled = True
+                            raise
                 except OperationalError:
+                    # Closing the session of a cancelled query can fail, and that
+                    # error then replaces the cancellation: retrying it polls for good.
+                    if cancelled:
+                        raise asyncio.CancelledError from None
                     _logger.debug(
                         "transient database error polling the events of %s; retrying",
                         task_id,

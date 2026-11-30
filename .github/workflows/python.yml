@@ -436,6 +436,7 @@ jobs:
     name: Unit Tests (Windows)
     needs: lint_stylecheck
     runs-on: windows-latest
+    timeout-minutes: 45
 
     steps:
       - name: Set Timezone
@@ -484,6 +485,7 @@ jobs:
     name: Unit Tests (Windows) (Local TZ)
     needs: lint_stylecheck
     runs-on: windows-latest
+    timeout-minutes: 45
 
     steps:
       - name: Set Timezone
