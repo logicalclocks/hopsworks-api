@@ -31,6 +31,7 @@ import ipaddress
 import json
 import logging
 import os
+import secrets
 import socket
 import threading
 import time
@@ -2438,14 +2439,46 @@ class _Pinned:
     host_header: str
 
 
-def _internal_host(host: str, allowed_hosts: set[str]) -> bool:
-    """Whether the platform listed a host: by name, or under an entry that starts with a dot (``.agents.example.com``)."""
-    if host in allowed_hosts:
-        return True
-    return any(
-        entry.startswith(".") and len(entry) > 1 and host.endswith(entry)
-        for entry in allowed_hosts
-    )
+#: Starts the name resolved to find a domain's wildcard record; the rest of the label is random.
+_WILDCARD_PROBE_PREFIX = "hopsworks-wildcard-"
+
+
+def _wildcard_addresses(domain: str, port: int) -> set[Any]:
+    """What a name with no record of its own resolves to under a domain (``.agents.example.com``): its wildcard record's addresses."""
+    unregistered = f"{_WILDCARD_PROBE_PREFIX}{secrets.token_hex(16)}{domain}"
+    try:
+        answers = _resolve(unregistered, port)
+    except OSError:
+        return set()
+    return {_unmapped(ipaddress.ip_address(raw.split("%", 1)[0])) for raw in answers}
+
+
+def _at_wildcard(
+    host: str,
+    address: Any,
+    allowed_hosts: set[str],
+    port: int,
+    resolved: dict[str, set[Any]],
+) -> bool:
+    """Whether an address is where the wildcard record of a listed domain the host is under points.
+
+    An entry that starts with a dot (``.agents.example.com``) lists a domain
+    whose hosts exist through its wildcard record, which the administrator
+    points at the gateway: the agent hostnames.
+    The name alone does not make a private address the platform's own.
+    The zone may hold other records, of an internal service say, and a caller
+    who supplies the URL would reach it.
+    So a name nobody registered is resolved under the domain, which only the
+    wildcard answers, and the host's address has to be one of those.
+    """
+    for entry in allowed_hosts:
+        if not (entry.startswith(".") and len(entry) > 1 and host.endswith(entry)):
+            continue
+        if entry not in resolved:
+            resolved[entry] = _wildcard_addresses(entry, port)
+        if _unmapped(address) in resolved[entry]:
+            return True
+    return False
 
 
 _tls_cache: dict[tuple[str | None, str | None], Any] = {}
@@ -2559,7 +2592,9 @@ def _pin(url: str, what: str = "The URL part") -> _Pinned:
     addresses allowed; loopback, link-local, multicast, reserved and cloud
     metadata addresses refused whatever the platform listed, except loopback
     in a local run; a private address only when the platform listed the host
-    or its network (the cluster's own services, say).
+    or its network (the cluster's own services, say), or listed the host's
+    domain and the address is where that domain's wildcard record points (an
+    agent hostname, at the gateway).
 
     Raises:
         AgentError: The URL is not HTTPS (or HTTP, locally), its host does not
@@ -2588,6 +2623,7 @@ def _pin(url: str, what: str = "The URL part") -> _Pinned:
             422,
         ) from err
     chosen: str | None = None
+    wildcards: dict[str, set[Any]] = {}
     for raw in addresses:
         address = ipaddress.ip_address(raw.split("%", 1)[0])
         local_loopback = not platform and _unmapped(address).is_loopback
@@ -2597,10 +2633,13 @@ def _pin(url: str, what: str = "The URL part") -> _Pinned:
                 "unsupported_content",
                 422,
             )
-        internal = _internal_host(host, allowed_hosts) or any(
-            address in network for network in allowed_networks
+        blocked = _address_blocked(address) and not local_loopback
+        internal = blocked and (
+            host in allowed_hosts
+            or any(address in network for network in allowed_networks)
+            or _at_wildcard(host, address, allowed_hosts, port, wildcards)
         )
-        if _address_blocked(address) and not internal and not local_loopback:
+        if blocked and not internal:
             raise AgentError(
                 f"{what}'s host resolves to a private address the platform "
                 f"did not list: {host}",

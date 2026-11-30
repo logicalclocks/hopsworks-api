@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -386,6 +387,71 @@ class TestWhereAWebhookMayBe:
         assert run(_valid_webhook("https://evilagents.example.test/x")) is False
         monkeypatch.setenv("HOPSWORKS_AGENT_PUSH_INTERNAL_ALLOW", ".")
         assert run(_valid_webhook("https://mnist-7.agents.example.test/x")) is False
+
+    @staticmethod
+    def _zone(wildcard, own_name, own_address, asked=None):
+        """A zone whose wildcard record points at the gateway, with one record of its own beside it."""
+
+        def resolve(host, port):
+            if asked is not None:
+                asked.append(host)
+            if host == own_name:
+                return [own_address]
+            if wildcard is None:
+                raise OSError(host)
+            return [wildcard]
+
+        return resolve
+
+    @pytest.mark.parametrize(
+        ("host", "wildcard", "own_address", "allowed"),
+        [
+            # an agent host: no record of its own, so the wildcard's address, the gateway
+            ("mnist-7.agents.example.test", "10.1.2.3", "10.9.9.9", True),
+            # an internal service with a record in the same zone is not the platform's because of its name
+            ("grafana.agents.example.test", "10.1.2.3", "10.9.9.9", False),
+            # nor where the domain has no wildcard record at all
+            ("grafana.agents.example.test", None, "10.9.9.9", False),
+            # a record of its own that points at the gateway is the gateway all the same
+            ("grafana.agents.example.test", "10.1.2.3", "10.1.2.3", True),
+            # and a public address needs no listing
+            ("grafana.agents.example.test", None, "93.184.216.34", True),
+        ],
+    )
+    def test_a_host_under_a_listed_domain_is_reached_only_where_the_wildcard_points(
+        self, monkeypatch, host, wildcard, own_address, allowed
+    ):
+        monkeypatch.setenv("DEPLOYMENT_ID", "42")
+        monkeypatch.setenv(
+            "HOPSWORKS_AGENT_PUSH_INTERNAL_ALLOW", ".agents.example.test"
+        )
+        monkeypatch.setattr(
+            a2a_module,
+            "_resolve",
+            self._zone(wildcard, "grafana.agents.example.test", own_address),
+        )
+        assert run(_valid_webhook(f"https://{host}/x")) is allowed
+
+    def test_the_wildcard_is_found_with_a_name_nobody_could_have_registered(
+        self, monkeypatch
+    ):
+        asked: list[str] = []
+        monkeypatch.setenv("DEPLOYMENT_ID", "42")
+        monkeypatch.setenv(
+            "HOPSWORKS_AGENT_PUSH_INTERNAL_ALLOW", ".agents.example.test"
+        )
+        monkeypatch.setattr(
+            a2a_module, "_resolve", self._zone("10.1.2.3", "", "", asked)
+        )
+        assert run(_valid_webhook("https://mnist-7.agents.example.test/x")) is True
+        assert run(_valid_webhook("https://mnist-7.agents.example.test/x")) is True
+        probes = [name for name in asked if name != "mnist-7.agents.example.test"]
+        assert len(probes) == 2
+        assert probes[0] != probes[1]
+        for name in probes:
+            assert re.fullmatch(
+                r"hopsworks-wildcard-[0-9a-f]{32}\.agents\.example\.test", name
+            )
 
     def test_an_administrators_host_list_narrows_it(self, monkeypatch):
         monkeypatch.setenv("DEPLOYMENT_ID", "42")
