@@ -299,3 +299,49 @@ class TestInferenceEndpoint:
 
         # Assert
         assert port is None
+
+
+class TestWhereAnEndpointIsReached:
+    """The protocol and base URL are what Hopsworks states; an older Hopsworks leaves them to the ports."""
+
+    @staticmethod
+    def _endpoint(ports, **stated):
+        return inference_endpoint.InferenceEndpoint.from_response_json(
+            {
+                "type": "LOAD_BALANCER",
+                "hosts": ["10.0.0.120"],
+                "ports": [{"name": name, "number": number} for name, number in ports],
+                **stated,
+            }
+        )
+
+    def test_the_stated_scheme_and_url_are_read(self):
+        endpoint = self._endpoint(
+            [("HTTP", 80)], scheme="http", url="http://10.0.0.120"
+        )
+        assert endpoint.scheme == "http"
+        assert endpoint.url == "http://10.0.0.120"
+        assert endpoint._get_scheme() == "http"
+        assert endpoint._get_scheme_port().number == 80
+
+    def test_the_stated_scheme_wins_over_the_names_of_the_ports(self):
+        # a Service that exposes 443 with nothing listening behind it
+        endpoint = self._endpoint(
+            [("HTTP", 80), ("HTTPS", 443)], scheme="http", url="http://10.0.0.120"
+        )
+        assert endpoint._get_scheme() == "http"
+        assert endpoint._get_scheme_port().number == 80
+
+    def test_an_older_hopsworks_is_read_by_its_ports(self):
+        https = self._endpoint([("HTTP", 80), ("HTTPS", 443)])
+        assert https.scheme is None
+        assert https.url is None
+        assert https._get_scheme() == "https"
+        assert https._get_scheme_port().number == 443
+        http = self._endpoint([("HTTP", 32080)])
+        assert http._get_scheme() == "http"
+        assert http._get_scheme_port().number == 32080
+
+    def test_a_scheme_that_is_neither_is_not_taken(self):
+        endpoint = self._endpoint([("HTTP", 80)], scheme="ftp")
+        assert endpoint._get_scheme() == "http"
