@@ -419,10 +419,13 @@ class TestAnyReplicaServesATask:
 
             await wait_for(stopped)
             assert seen["flag"] is True
-            await asyncio.sleep(0.1)
+
+            async def released():
+                return not await lease_rows(first)
+
+            await wait_for(released)
             final = await a.get_task(GetTaskRequest(id=task.id))
             assert state_name(final) == "TASK_STATE_CANCELED"
-            assert await lease_rows(first) == []
 
         run(scenario())
 
