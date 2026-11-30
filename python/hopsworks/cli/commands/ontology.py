@@ -1,4 +1,4 @@
-"""``hops ontology``: ask an ``ontology`` factory system questions about its data, check it can answer them, and find its ontology graph.
+"""``hops ontology``: ask an ``ontology`` factory system questions about its data, check it can answer them, find its ontology graph, and restore an earlier generation of it.
 
 Every command reaches the system's app through the Hopsworks app proxy with a proxy token, which only a Data owner or Data scientist can mint, and only on a cluster with ``hopsable_proxy_enabled``.
 Only ``checkpoint`` also serves a member who cannot mint one, from the project's copy of the graph.
@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 
 @click.group("ontology")
 def ontology_group() -> None:
-    """Ontology systems: ask questions about the data in plain language, check readiness, find the ontology graph."""
+    """Ontology systems: ask questions about the data in plain language, check readiness, find and restore the ontology graph."""
 
 
 def _shown(events: Iterable[dict[str, Any]]) -> Iterator[dict[str, Any]]:
@@ -237,6 +237,91 @@ def ontology_checkpoint(ctx: click.Context, slug: str) -> None:
             "The app is installing generation %s; run the command again for its checkpoint.",
             graph["head_generation"],
         )
+
+
+@ontology_group.command("history")
+@click.argument("slug")
+@click.pass_context
+def ontology_history(ctx: click.Context, slug: str) -> None:
+    """List the generations of the ontology graph of the system SLUG that `hops ontology restore` can publish again, newest first.
+
+    Retention keeps the last five generations, every generation younger than an hour, and the last of each of the previous seven days.
+    A retired generation is listed until a job deletes its directory, and a lost one is what a restore found missing or damaged.
+    Only a Data owner can list them.
+
+    Args:
+        ctx: Click context.
+        slug: The system, which is also its app's name.
+    """
+    session.get_project(ctx)
+    failure = None
+    try:
+        generations = ontology_api._history(slug)
+    except RestAPIError as exc:
+        failure = ontology_api._restore_refusal(exc, slug)
+        if failure is None:
+            raise
+    # Raised outside the handler, so the CLI's REST error rewriting does not append the raw error again.
+    if failure:
+        raise click.ClickException(failure)
+    if output.JSON_MODE:
+        output.print_json(generations)
+        return
+    output.print_table(
+        ["CHECKPOINT", "GENERATION", "STATE", "ACCEPTED AT", "ORIGIN"],
+        [
+            [
+                g["checkpoint_id"],
+                f"{g['generation']} (head)" if g["head"] else g["generation"],
+                g["state"],
+                g["accepted_at"],
+                _cell(g["origin"]),
+            ]
+            for g in generations
+        ],
+    )
+
+
+@ontology_group.command("restore")
+@click.argument("slug")
+@click.argument("checkpoint_id")
+@click.pass_context
+def ontology_restore(ctx: click.Context, slug: str, checkpoint_id: str) -> None:
+    """Publish the generation CHECKPOINT_ID of the ontology graph of the system SLUG again, as its newest generation, which the app then serves.
+
+    CHECKPOINT_ID is one `hops ontology history` lists, with or without the `checkpoint-` of its directory's name.
+    A copy of an accepted checkpoint directory put back into the graph store under its own name is restored by its id the same way.
+    The generation it replaces stays in the history and can be restored in turn, and the vectors are rebuilt for the restored generation in the background.
+    Only a Data owner can restore, and not while one of the system's jobs runs.
+
+    Args:
+        ctx: Click context.
+        slug: The system, which is also its app's name.
+        checkpoint_id: The generation to restore.
+    """
+    session.get_project(ctx)
+    failure = None
+    try:
+        restored = ontology_api._restore(slug, checkpoint_id)
+    except RestAPIError as exc:
+        failure = ontology_api._restore_refusal(exc, slug)
+        if failure is None:
+            raise
+    except ValueError as exc:
+        failure = str(exc)
+    # Raised outside the handler, so the CLI's REST error rewriting does not append the raw error again.
+    if failure:
+        raise click.ClickException(failure)
+    if output.JSON_MODE:
+        output.print_json(restored)
+        return
+    output.success(
+        "Restored generation %s of %s as generation %s, checkpoint %s",
+        restored["restored_generation"],
+        slug,
+        restored["generation"],
+        restored["checkpoint_id"],
+    )
 
 
 @ontology_group.command("status")

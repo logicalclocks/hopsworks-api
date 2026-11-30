@@ -287,6 +287,119 @@ def test_checkpoint_of_a_system_of_the_earlier_layout(mock_project, monkeypatch)
     assert "build it again" in done.output
 
 
+GENERATIONS = [
+    {
+        "checkpoint_id": "b" * 32,
+        "generation": 13,
+        "epoch": 1,
+        "state": "accepted",
+        "accepted_at": "2026-11-30T10:00:00",
+        "origin": f"checkpoint {'a' * 32}, generation 11",
+        "head": True,
+    },
+    {
+        "checkpoint_id": "a" * 32,
+        "generation": 11,
+        "epoch": 0,
+        "state": "retired",
+        "accepted_at": "2026-11-29T09:00:00",
+        "origin": None,
+        "head": False,
+    },
+]
+
+
+def test_history_lists_the_generations_a_restore_can_publish(mock_project, monkeypatch):
+    asked = []
+    monkeypatch.setattr(
+        ontology_api, "_history", lambda app: asked.append(app) or GENERATIONS
+    )
+
+    done = CliRunner().invoke(cli, ["ontology", "history", "sales-ontology"])
+
+    assert done.exit_code == 0, done.output
+    assert asked == ["sales-ontology"]
+    rows = [line.split() for line in done.output.splitlines()]
+    assert rows[2][:5] == ["b" * 32, "13", "(head)", "accepted", "2026-11-30T10:00:00"]
+    assert rows[3] == ["a" * 32, "11", "retired", "2026-11-29T09:00:00"]
+
+
+def test_history_in_json_mode(mock_project, monkeypatch):
+    monkeypatch.setattr(ontology_api, "_history", lambda app: GENERATIONS)
+
+    done = CliRunner().invoke(cli, ["ontology", "history", "sales-ontology", "--json"])
+
+    assert done.exit_code == 0, done.output
+    assert json.loads(done.output) == GENERATIONS
+
+
+def test_restore_publishes_the_generation_again(mock_project, monkeypatch):
+    asked = []
+
+    def restore(app, checkpoint_id):
+        asked.append((app, checkpoint_id))
+        return {
+            "checkpoint_id": "c" * 32,
+            "generation": 14,
+            "epoch": 2,
+            "restored_from": "a" * 32,
+            "restored_generation": 11,
+        }
+
+    monkeypatch.setattr(ontology_api, "_restore", restore)
+
+    done = CliRunner().invoke(
+        cli, ["ontology", "restore", "sales-ontology", f"checkpoint-{'a' * 32}"]
+    )
+
+    assert done.exit_code == 0, done.output
+    assert asked == [("sales-ontology", f"checkpoint-{'a' * 32}")]
+    assert (
+        f"Restored generation 11 of sales-ontology as generation 14, checkpoint {'c' * 32}"
+        in done.output
+    )
+
+
+@pytest.mark.parametrize(
+    ("status", "detail", "expected"),
+    [
+        (403, "Missing permission: checkpoint:restore", "only a Data owner"),
+        (
+            423,
+            "The ontology is being updated by sales-ontology-compile: try again in 80 s",
+            "refused: The ontology is being updated by sales-ontology-compile",
+        ),
+        (404, "the history of the graph store has no checkpoint", "has no checkpoint"),
+    ],
+)
+def test_restore_says_why_the_app_refused(
+    mock_project, monkeypatch, status, detail, expected
+):
+    response = mock.Mock(status_code=status, reason="refused", content=b"{}")
+    response.json.return_value = {"detail": detail}
+
+    def refused(app, checkpoint_id):
+        raise RestAPIError(
+            "https://h/hopsworks-api/pythonapp/demo/sales-ontology/api/graph/restore",
+            response,
+        )
+
+    monkeypatch.setattr(ontology_api, "_restore", refused)
+
+    done = CliRunner().invoke(cli, ["ontology", "restore", "sales-ontology", "a" * 32])
+
+    assert done.exit_code != 0
+    assert expected in done.output
+    assert "Metadata operation error" not in done.output
+
+
+def test_restore_refuses_what_is_not_a_checkpoint_id(mock_project):
+    done = CliRunner().invoke(cli, ["ontology", "restore", "sales-ontology", "../x"])
+
+    assert done.exit_code != 0
+    assert "is not a checkpoint id" in done.output
+
+
 def test_status_of_an_app_that_is_not_serving(mock_project):
     mock_project.get_app_api.return_value.get_app.return_value = SimpleNamespace(
         state="STOPPED", serving=False, app_url=None

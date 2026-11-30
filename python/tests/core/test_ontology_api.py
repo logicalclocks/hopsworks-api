@@ -278,6 +278,74 @@ class TestCheckpoint:
             ontology_api._checkpoint("sales-ontology")
 
 
+class TestRestore:
+    def test_history_lists_the_generations_the_app_answers(
+        self, hopsworks_client, mocker
+    ):
+        generations = [{"checkpoint_id": "a" * 32, "generation": 3, "head": True}]
+        request = mocker.patch(
+            "hopsworks_common.core.ontology_api.requests.request",
+            return_value=_response(200, {"generations": generations}),
+        )
+
+        assert ontology_api._history("sales-ontology") == generations
+        args = request.call_args.args
+        assert args[0] == "GET"
+        assert args[1].endswith("/sales-ontology/api/graph/history")
+
+    @pytest.mark.parametrize(
+        "given", ["a" * 32, f"checkpoint-{'a' * 32}", " " + "a" * 32]
+    )
+    def test_restore_posts_the_id_and_waits_for_the_publish(
+        self, hopsworks_client, mocker, given
+    ):
+        restored = {"checkpoint_id": "c" * 32, "generation": 4}
+        request = mocker.patch(
+            "hopsworks_common.core.ontology_api.requests.request",
+            return_value=_response(200, restored),
+        )
+
+        assert ontology_api._restore("sales-ontology", given) == restored
+        args, kwargs = request.call_args
+        assert args[0] == "POST"
+        assert args[1].endswith("/sales-ontology/api/graph/restore")
+        assert kwargs["json"] == {"checkpoint_id": "a" * 32}
+        assert kwargs["timeout"] == (30.0, ontology_api._RESTORE_TIMEOUT_S)
+        assert kwargs["cookies"] == {"proxy_session": "minted"}
+
+    @pytest.mark.parametrize(
+        "given", ["../" + "a" * 29, "a" * 16 + "/" + "a" * 15, "A" * 32, "a" * 31, ""]
+    )
+    def test_restore_sends_nothing_for_what_is_not_a_checkpoint_id(
+        self, hopsworks_client, mocker, given
+    ):
+        request = mocker.patch("hopsworks_common.core.ontology_api.requests.request")
+
+        with pytest.raises(ValueError, match="not a checkpoint id"):
+            ontology_api._restore("sales-ontology", given)
+        request.assert_not_called()
+        hopsworks_client._send_request.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("status", "body", "expected"),
+        [
+            (403, {"detail": "Missing permission"}, "only a Data owner"),
+            (409, {"detail": "graph model 3"}, "sales refused: graph model 3"),
+            (423, {"detail": "being updated"}, "sales refused: being updated"),
+            (503, None, "start it with `hops app start sales`"),
+        ],
+    )
+    def test_a_refusal_of_a_restore_says_what_it_means(self, status, body, expected):
+        assert expected in ontology_api._restore_refusal(_error(status, body), "sales")
+
+    def test_hopsworks_refusing_the_token_is_left_to_its_own_message(self):
+        exc = _error(
+            403, url="https://h/hopsworks-api/api/project/119/apps/sales/proxy-token"
+        )
+
+        assert ontology_api._restore_refusal(exc, "sales") is None
+
+
 _MINTING = "https://h/hopsworks-api/api/project/119/apps/sales-ontology/proxy-token"
 _LISTING = "https://h/hopsworks-api/api/project/119/dataset/Resources/ontology/sales-ontology/graph"
 
