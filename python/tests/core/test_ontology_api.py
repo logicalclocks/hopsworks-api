@@ -278,6 +278,113 @@ class TestCheckpoint:
             ontology_api._checkpoint("sales-ontology")
 
 
+_MINTING = "https://h/hopsworks-api/api/project/119/apps/sales-ontology/proxy-token"
+_LISTING = "https://h/hopsworks-api/api/project/119/dataset/Resources/ontology/sales-ontology/graph"
+
+
+def _copies(*names):
+    return {
+        "count": len(names),
+        "items": [
+            {
+                "attributes": {
+                    "name": name,
+                    "path": f"/Projects/demo project/Resources/ontology/sales-ontology/graph/{name}",
+                }
+            }
+            for name in names
+        ],
+    }
+
+
+class TestProjectCopy:
+    """`_checkpoint` for a member who cannot mint the proxy token, such as an Observer."""
+
+    def _refused_token(self, hopsworks_client, listing):
+        """Refuse the token with 403 and answer the dataset listing with `listing`, or raise it."""
+        listed = []
+
+        def send(method, path, *args, **kwargs):
+            if path[-1] == "proxy-token":
+                raise _error(403, url=_MINTING)
+            listed.append((method, path, args[0]["action"]))
+            if isinstance(listing, Exception):
+                raise listing
+            return listing
+
+        hopsworks_client._send_request.side_effect = send
+        return listed
+
+    def test_names_the_newest_copy_and_its_generation(self, hopsworks_client, mocker):
+        listed = self._refused_token(
+            hopsworks_client,
+            _copies(
+                "checkpoint-000000000011-5e1a",
+                ".tmp-9f9f",
+                "checkpoint-000000000012-6f2c",
+            ),
+        )
+        app = mocker.patch("hopsworks_common.core.ontology_api.requests.request")
+
+        graph = ontology_api._checkpoint("sales-ontology")
+
+        app.assert_not_called()
+        assert listed == [
+            (
+                "GET",
+                ["project", 119, "dataset", "Resources/ontology/sales-ontology/graph"],
+                "listing",
+            )
+        ]
+        assert graph == {
+            "checkpoint_id": "6f2c",
+            "generation": 12,
+            "head_generation": None,
+            "published_at": None,
+            "graph_model": None,
+            "owner_path": None,
+            "project_copy": "/hopsfs/Resources/ontology/sales-ontology/graph",
+            "copy_path": "/hopsfs/Resources/ontology/sales-ontology/graph/checkpoint-000000000012-6f2c",
+        }
+
+    @pytest.mark.parametrize(
+        "listing",
+        [
+            _error(400, {"errorCode": 110018, "errorMsg": "Path not found"}, _LISTING),
+            _copies(".tmp-9f9f"),
+        ],
+    )
+    def test_a_project_without_a_copy_yet(self, hopsworks_client, listing):
+        self._refused_token(hopsworks_client, listing)
+
+        with pytest.raises(
+            RuntimeError, match="no copy of the graph of sales-ontology"
+        ):
+            ontology_api._checkpoint("sales-ontology")
+
+    def test_a_refused_listing_is_left_to_its_own_message(self, hopsworks_client):
+        self._refused_token(hopsworks_client, _error(403, url=_LISTING))
+
+        with pytest.raises(RestAPIError) as raised:
+            ontology_api._checkpoint("sales-ontology")
+        assert ontology_api._refusal(raised.value, "sales-ontology") is None
+
+    def test_only_a_refused_token_falls_back(self, hopsworks_client, mocker):
+        # A cluster with the app proxy off refuses the token with 400.
+        hopsworks_client._send_request.side_effect = _error(400, url=_MINTING)
+        with pytest.raises(RestAPIError):
+            ontology_api._checkpoint("sales-ontology")
+
+        # The app itself refusing is the app's answer, not the token's.
+        hopsworks_client._send_request.side_effect = None
+        mocker.patch(
+            "hopsworks_common.core.ontology_api.requests.request",
+            return_value=_response(403, {"detail": "graph:read"}),
+        )
+        with pytest.raises(RestAPIError):
+            ontology_api._checkpoint("sales-ontology")
+
+
 class TestRefusal:
     def test_hopsworks_refusing_the_token_is_left_to_its_own_message(self):
         exc = _error(

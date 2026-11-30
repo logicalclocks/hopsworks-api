@@ -17,12 +17,14 @@
 
 The app serves the Auto-Ontology HTTP API under `/api` at `/hopsworks-api/pythonapp/<project>/<app>/`.
 The proxy admits a client that holds an API key or a JWT when it sends a proxy token, minted for that app, as the `proxy_session` cookie; the proxy then signs the caller's username for the app, which decides what the caller's project role may do.
+Only the project copy of the ontology graph is found without the app, through the dataset API, for a member who cannot mint the token.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 import weakref
 from typing import TYPE_CHECKING, Any
@@ -31,6 +33,7 @@ from urllib.parse import quote
 import requests
 from hopsworks_common import client
 from hopsworks_common.client.exceptions import RestAPIError
+from hopsworks_common.core import dataset_api
 
 
 if TYPE_CHECKING:
@@ -54,6 +57,13 @@ _STATUS_PATH = "api/semantic-compilation/status"
 _SOURCES_PATH = "api/sources"
 _DATABASES_PATH = "api/datasources/dbs"
 _GRAPH_PATH = "api/graph"
+
+# The project's copy of a system's graph, which every member reads; the owner's store is in the system's directory.
+_COPY_DIR = "Resources/ontology/{}/graph"
+# A complete copy is renamed into place under this name; an upload under way is `.tmp-<id>`.
+_COPY_NAME = re.compile(r"checkpoint-(\d+)-(.+)")
+# The dataset API answers a missing path with HTTP 400 and this code (PATH_NOT_FOUND), not 404.
+_PATH_NOT_FOUND = 110018
 
 # Per client: a login creates a new client, so a token never outlives the user or the host it was minted for.
 _tokens: weakref.WeakKeyDictionary[Any, dict[tuple[Any, str], tuple[str, int]]] = (
@@ -272,14 +282,23 @@ def _answer(events: Iterable[dict[str, Any]]) -> dict[str, Any]:
 def _checkpoint(app_name: str) -> dict[str, Any]:
     """The accepted checkpoint of the ontology graph the app serves, and where it is read with Cypher.
 
+    A member who cannot mint the proxy token, an Observer, gets the newest checkpoint in the project's copy instead, which catches up with the accepted one when a job ends.
+
     Returns:
         `checkpoint_id`, `generation` (the one the app serves), `head_generation` (the newest the history accepted, ahead of `generation` while the app installs it), `published_at`, `graph_model`, `owner_path` (the checkpoint's directory in the graph store, which only the owner, in whose home the system is, can read) and `project_copy` (the directory of the project's copies of the graph, which every member reads: the newest `checkpoint-<generation>-<id>` in it).
+        For a member who cannot mint the token, `checkpoint_id` and `generation` are those of the newest copy, read from its name, `copy_path` is its directory, and `head_generation`, `published_at`, `graph_model` and `owner_path` are None.
 
     Raises:
-        hopsworks.client.exceptions.RestAPIError: The app or its proxy refused the request.
-        RuntimeError: The app keeps the ontology in the layout before the relate graph store, whose system is deleted and built again.
+        hopsworks.client.exceptions.RestAPIError: The app or its proxy refused the request, or Hopsworks refused the listing of the project's copy.
+        RuntimeError: The app keeps the ontology in the layout before the relate graph store, whose system is deleted and built again, or the project has no copy of the graph yet.
     """
-    graph = _get(app_name, _GRAPH_PATH)
+    try:
+        graph = _get(app_name, _GRAPH_PATH)
+    except RestAPIError as exc:
+        status = getattr(exc.response, "status_code", None)
+        if not (_minting(exc) and status == RestAPIError.STATUS_CODE_FORBIDDEN):
+            raise
+        return _project_copy(app_name)
     if not graph.get("published") or "generation" not in graph:
         raise RuntimeError(
             f"{app_name} was built before its ontology moved to the relate graph store and has no accepted checkpoint: "
@@ -296,6 +315,44 @@ def _checkpoint(app_name: str) -> dict[str, Any]:
     }
 
 
+def _project_copy(app_name: str) -> dict[str, Any]:
+    """The newest copy in the project's copy of the system's graph, listed with the caller's own permissions.
+
+    Raises:
+        hopsworks.client.exceptions.RestAPIError: Hopsworks refused the listing.
+        RuntimeError: The project has no copy of the graph yet.
+    """
+    directory = _COPY_DIR.format(app_name)
+    try:
+        listed = dataset_api.DatasetApi().list(directory)
+    except RestAPIError as exc:
+        status = getattr(exc.response, "status_code", None)
+        if getattr(exc, "error_code", None) != _PATH_NOT_FOUND and status != 404:
+            raise
+        listed = []
+    copies = [
+        found
+        for path in listed
+        if (found := _COPY_NAME.fullmatch(path.rsplit("/", 1)[-1]))
+    ]
+    if not copies:
+        raise RuntimeError(
+            f"the project has no copy of the graph of {app_name} in {directory} yet; "
+            "one of the system's jobs builds it when it ends"
+        )
+    newest = max(copies, key=lambda found: (int(found.group(1)), found.group(0)))
+    return {
+        "checkpoint_id": newest.group(2),
+        "generation": int(newest.group(1)),
+        "head_generation": None,
+        "published_at": None,
+        "graph_model": None,
+        "owner_path": None,
+        "project_copy": f"/hopsfs/{directory}",
+        "copy_path": f"/hopsfs/{directory}/{newest.group(0)}",
+    }
+
+
 def _step_line(event: dict[str, Any]) -> str:
     label = event.get("label") or event.get("node") or "working"
     thought = event.get("thought")
@@ -303,8 +360,8 @@ def _step_line(event: dict[str, Any]) -> str:
 
 
 def _refusal(exc: RestAPIError, app_name: str) -> str | None:
-    """What a refusal by the app or its proxy means for the caller, or None when Hopsworks refused to mint the proxy token, whose own error says why."""
-    if _minting(exc):
+    """What a refusal by the app or its proxy means for the caller, or None when Hopsworks itself refused, such as minting the proxy token, whose own error says why."""
+    if "/hopsworks-api/pythonapp/" not in str(getattr(exc, "url", "")):
         return None
     status = getattr(exc.response, "status_code", None)
     detail = _detail(exc.response)

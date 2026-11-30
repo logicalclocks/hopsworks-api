@@ -331,7 +331,8 @@ When `mount_tables` is on, the semantic layer is on and the project has a Trino 
 Its metrics are the aggregate SQL attributes and, for each table with a single-column key and a date or time column, a count of its rows; a MySQL source has no query history, so the counts can be all it has until someone writes an aggregate SQL attribute.
 The job log lists what the semantic project left out, and why.
 Compile also proposes which columns name an entity of a term (a customer's or a supplier's name), and ends by running entity resolution on the columns a person has certified in the app (a term's Entities section, where entities are also merged and split): each such term gets an online feature group `<slug_>_<term>_entity_alias`, version 1, with every spelling the sources use and the entity it names, and `<slug_>_<term>_entity_vectors`, version 1, with the embeddings of the spellings that are not personal data; `<slug>-resolve` runs it on its own.
-The patterns in `writes` are how `hops factory system delete --assets` finds those groups, which appear only once columns are certified.
+The patterns in `writes` are how `hops factory system delete --assets` finds those groups, which appear only once columns are certified; it deletes a group a pattern matches only when the group's description names the system and no other system names the group.
+The same delete removes the project's copy of the graph, `Resources/ontology/<slug>`, for a system whose `factory.name` is `ontology`.
 Without such a catalog the job says so and publishes no semantic project: tell the user, who can create the catalog from the data source; the build does not create catalogs.
 Then check the four exit conditions.
 The compile run publishes what it writes as new generations of the graph store; read the accepted one, read-only:

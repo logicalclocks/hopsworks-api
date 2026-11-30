@@ -357,7 +357,7 @@ def system_delete(
             ]
         else:
             others = _other_docs(entry)
-            deleter = teardown.Deleter(project, other_slugs=tuple(others))
+            deleter = teardown.Deleter(project, others)
             planned, kept = teardown.plan(doc, slug, others)
             steps = [(str(a), lambda a=a: deleter.delete(a)) for a in planned]
             if repo:
@@ -779,7 +779,11 @@ def _owned_check(doc: dict, slug: str, others: dict[str, dict]):
     claimed = teardown.claims(others)
 
     def check(kind: str, name: str) -> None:
-        other = claimed.get((kind, name))
+        other = (
+            teardown.group_claimant(claimed, tuple(others), slug, name)
+            if kind == "feature group"
+            else claimed.get((kind, name))
+        )
         if other:
             raise click.ClickException(
                 f"{kind} {name} is named by the system {other}; nothing was deleted"

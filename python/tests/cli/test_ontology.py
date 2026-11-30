@@ -251,6 +251,28 @@ def test_checkpoint_in_json_mode(mock_project, monkeypatch):
     assert json.loads(done.output) == CHECKPOINT
 
 
+def test_checkpoint_for_an_observer_names_the_newest_project_copy(
+    mock_project, monkeypatch
+):
+    copy = {
+        **CHECKPOINT,
+        "head_generation": None,
+        "published_at": None,
+        "graph_model": None,
+        "owner_path": None,
+        "copy_path": "/hopsfs/Resources/ontology/sales-ontology/graph/checkpoint-000000000012-6f2c",
+    }
+    monkeypatch.setattr(ontology_api, "_checkpoint", lambda app: copy)
+
+    done = CliRunner().invoke(cli, ["ontology", "checkpoint", "sales-ontology"])
+
+    assert done.exit_code == 0, done.output
+    assert copy["copy_path"] in done.output
+    rows = [line.split("  ")[0] for line in done.output.splitlines()]
+    assert "owner reads" not in rows and "head generation" not in rows
+    assert "the owner's path and the head generation are not available" in done.output
+
+
 def test_checkpoint_of_a_system_of_the_earlier_layout(mock_project, monkeypatch):
     def earlier(app):
         raise RuntimeError(

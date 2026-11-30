@@ -41,6 +41,7 @@ The owner's checkpoint also has:
 - on `Column`, `sample_values`, `distinct_values`, `format`, `is_unique`, `is_nullable` and `distinct_ratio`; on `Table`, `pk` and `is_junction_table`; on `Sql`, its counters (`total_counter`, `last_seen`, `join_count`, `union_count`); on `Term` and `ColumnAttribute`, `source`;
 - the labels `Rule` (a tagging rule and its search), `Group` and `Account` (user groups and their members), `TermFamily` and `Zone`, and `Ontology`, the store's record of its schema;
 - on every node and relationship, where the fact came from: `src` (such as `source_catalog`, `model`, `person` or `rule`), `src_ref`, `at` (when), `by` (who) and `gen` (the operation that first wrote it).
+  The `Ontology` node, the store's record of its schema, is the exception and carries none of them.
 
 ## Relationships
 

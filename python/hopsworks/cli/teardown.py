@@ -3,8 +3,9 @@
 The assets come from the system's ``system.yaml``, conservatively: only what the
 build writes or names as its own (feature groups it writes, its feature view,
 its models, jobs, deployments and app, environments named after the system,
-data sources it created, ``Resources/<slug>``), never a feature group it only
-reads, a data source it reused or a base environment it runs on.
+data sources it created, ``Resources/<slug>``, and an ontology system's
+``Resources/ontology/<slug>``), never a feature group it only reads, a data
+source it reused or a base environment it runs on.
 
 Every step treats an asset that is already gone as done, and the steps run
 downstream first (an app before the model it serves, a feature view before the
@@ -53,7 +54,9 @@ class Asset:
     description names that system in (for a feature group without a version,
     every version whose description does). A job named `<slug>-*` means every
     job with that prefix, and a feature group name with a `*` every group
-    whose name it matches, such as the ones a system creates while it runs.
+    whose name it matches (such as the ones a system creates while it runs)
+    whose description names `owned_by` and that no other system's
+    system.yaml or slug claims.
     """
 
     kind: str
@@ -203,8 +206,10 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
         versions = sorted(
             {v for g, v in mentioned if g == group and v is not None}, reverse=True
         )
+        # A pattern also matches other systems' groups, so each match must name this one.
+        owner = slug if "*" in group else None
         for version in versions or [None]:
-            groups.append(Asset("feature group", group, version))
+            groups.append(Asset("feature group", group, version, owned_by=owner))
         # Earlier rounds' versions the file no longer names; a version counts
         # as this system's only when its description names the system.
         if versions:
@@ -212,6 +217,9 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
     # Jobs follow the <slug>-<purpose> naming; some are named only in prose.
     add(Asset("job", f"{slug}-*"))
     add(Asset("directory", f"Resources/{slug}"))
+    # The project's copy of an ontology system's graph, which its jobs write.
+    if (doc.get("factory") or {}).get("name") == "ontology":
+        add(Asset("directory", f"Resources/ontology/{slug}"))
 
     rank = {kind: i for i, kind in enumerate(ORDER)}
     rest = sorted(found, key=lambda a: rank[a.kind])
@@ -344,8 +352,54 @@ def claims(others: dict[str, dict]) -> dict[tuple[str, str], str]:
     return claimed
 
 
+def _stem(slug: str) -> str:
+    return slug.replace("-", "_") + "_"
+
+
+def group_claimant(
+    claimed: dict[tuple[str, str], str],
+    other_slugs: tuple[str, ...],
+    slug: str,
+    name: str,
+) -> str | None:
+    """The other system that claims the feature group `name`, or None when the system `slug` may delete it.
+
+    Another system claims it when its system.yaml names it, exactly or with a
+    `*` pattern, or when its slug starts the name and extends `slug`:
+    `sales_eu_customer_entity_alias` is sales-eu's, not sales's, even where
+    sales-eu's system.yaml cannot be read. A pattern of a system whose slug
+    `slug` extends claims nothing that carries `slug`, since sales's
+    `sales_*_entity_alias` also matches sales-eu's groups.
+
+    Args:
+        claimed: What `claims` returned for the other systems.
+        other_slugs: Every other registered system's slug.
+        slug: The system deleting the group.
+        name: The feature group's name.
+
+    Returns:
+        The other system's slug.
+    """
+    if ("feature group", name) in claimed:
+        return claimed[("feature group", name)]
+    own = _stem(slug)
+    for (kind, pattern), other in claimed.items():
+        if kind != "feature group" or not fnmatch.fnmatchcase(name, pattern):
+            continue
+        theirs = _stem(other)
+        shorter = theirs != own and own.startswith(theirs)
+        if not (shorter and name.startswith(own)):
+            return other
+    for other in other_slugs:
+        if _stem(other).startswith(own) and name.startswith(_stem(other)):
+            return other
+    return None
+
+
 def _names(slug: str):
-    return re.compile(rf"(?<![\w-]){re.escape(slug)}(?![\w-])")
+    # A description may name the system as `<slug_>`, as feature groups do.
+    stem = "[-_]".join(re.escape(part) for part in re.split(r"[-_]", slug))
+    return re.compile(rf"(?<![\w-]){stem}(?![\w-])")
 
 
 def _missing(exc: Exception) -> bool:
@@ -356,10 +410,12 @@ def _missing(exc: Exception) -> bool:
 class Deleter:
     """Deletes assets of one project; each call returns "deleted", "gone" or why it kept the asset, or raises."""
 
-    def __init__(self, project: Any, other_slugs: tuple[str, ...] = ()) -> None:
+    def __init__(self, project: Any, others: dict[str, dict] | None = None) -> None:
         self.project = project
-        # Other systems in the project, whose `<slug>-*` jobs are theirs.
-        self.other_slugs = other_slugs
+        # Every other registered system's system.yaml, by slug; one whose code
+        # this terminal cannot read is empty, so only its slug protects its assets.
+        self.other_slugs = tuple(others or {})
+        self.claimed = claims(others or {})
         self._fs = None
 
     @property
@@ -522,7 +578,29 @@ class Deleter:
             if _missing(exc):
                 return "gone"
             raise
+        if "*" in asset.name:
+            return self._matched(asset, groups)
         return self._each(asset, groups)
+
+    def _matched(self, asset: Asset, groups: list) -> str:
+        """Delete the groups a pattern matched that name `asset.owned_by` in their description and that no other system claims."""
+        if not asset.owned_by:
+            return f"kept {asset}: a pattern deletes only the groups whose description names their system"
+        theirs = {
+            g.name: other
+            for g in groups
+            if (
+                other := group_claimant(
+                    self.claimed, self.other_slugs, asset.owned_by, g.name
+                )
+            )
+        }
+        outcome = self._each(asset, [g for g in groups if g.name not in theirs])
+        if theirs:
+            outcome += "; kept " + ", ".join(
+                f"{name} ({other} names it)" for name, other in sorted(theirs.items())
+            )
+        return outcome
 
     def _data_source(self, asset: Asset) -> str:
         from hopsworks_common.core import rest

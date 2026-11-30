@@ -1,6 +1,7 @@
 """``hops ontology``: ask an ``ontology`` factory system questions about its data, check it can answer them, and find its ontology graph.
 
 Every command reaches the system's app through the Hopsworks app proxy with a proxy token, which only a Data owner or Data scientist can mint, and only on a cluster with ``hopsable_proxy_enabled``.
+Only ``checkpoint`` also serves a member who cannot mint one, from the project's copy of the graph.
 The app is named after the system's slug.
 """
 
@@ -181,6 +182,7 @@ def ontology_checkpoint(ctx: click.Context, slug: str) -> None:
 
     The owner, in whose home the system's directory is, reads the checkpoint itself.
     Every other member reads the project's copy, the newest `checkpoint-*` directory in it, which leaves out what an Observer may not see and is built when a job ends.
+    An Observer, who cannot mint the app's proxy token, gets that newest copy by name, without the owner's path or the head generation.
     Open either read-only.
 
     Args:
@@ -202,6 +204,21 @@ def ontology_checkpoint(ctx: click.Context, slug: str) -> None:
         raise click.ClickException(failure)
     if output.JSON_MODE:
         output.print_json(graph)
+        return
+    if graph["owner_path"] is None:
+        output.print_table(
+            ["FIELD", "VALUE"],
+            [
+                ["checkpoint", graph["checkpoint_id"]],
+                ["generation", graph["generation"]],
+                ["members read", graph["copy_path"]],
+            ],
+        )
+        output.info(
+            "Your role cannot mint a proxy token for %s, so this is the newest checkpoint in the project's copy, "
+            "read from its name; the owner's path and the head generation are not available to your role.",
+            slug,
+        )
         return
     output.print_table(
         ["FIELD", "VALUE"],

@@ -66,7 +66,7 @@ The app publishes each edit and every job each of its steps as a new checkpoint,
 - **The owner**, in whose home the system's directory is, reads the accepted checkpoint itself, the `owner reads` path; it holds everything, sample values and rules included.
 - **Every other member**, Observers included, reads the project's copy: the newest `checkpoint-<generation>-<id>` in `/hopsfs/Resources/ontology/<slug>/graph/`, built from the accepted generation when a job ends, which leaves out what an Observer may not see.
   Only complete copies carry that name, and the names sort by generation, so the last one listed is the newest.
-  An Observer, who cannot use `hops ontology`, finds it there by name.
+  An Observer cannot mint the app's proxy token, so `hops ontology checkpoint <slug>` lists this directory with the Observer's own permissions and names the newest copy (`copy_path` in `--json`), without the owner's path or the head generation.
 
 The `relate` CLI and the `relate-db` package are in `python-feature-pipeline`, `python-app-pipeline`, `python-agent-pipeline` and the terminal images; the terminals also carry relate's own skill for its CLI and Cypher dialect.
 
@@ -104,7 +104,7 @@ db.close()
 | Observer, Feature store restricted | the catalog and tags, read-only, without sample values; no chat, since chat runs SQL on the data sources |
 | Not a member | refused |
 
-Only Data owners and Data scientists can mint the proxy token, so only they can use `hops ontology` and the MCP tools.
+Only Data owners and Data scientists can mint the proxy token, so only they can use `hops ontology` and the MCP tools; `hops ontology checkpoint` alone also answers an Observer, from the project's copy.
 
 ## When it does not answer
 
@@ -117,8 +117,8 @@ Only Data owners and Data scientists can mint the proxy token, so only they can 
 
 ## Delete
 
-`hops factory system delete <slug> --assets` deletes the app, the jobs, the feature groups and the system's directory, the graph store in it included.
-The project's copy of the graph stays: remove it with `hops files remove Resources/ontology/<slug>`.
+`hops factory system delete <slug> --assets` deletes the app, the jobs, the feature groups, the system's directory with the graph store in it, and the project's copy of the graph in `Resources/ontology/<slug>`.
+Of the entity resolution groups, it deletes only those whose description names the system and that no other system names, so a system whose slug extends this one's (`sales-eu` for `sales`) keeps its own.
 The shared models and deployments stay while another system names them, and go with the last one only when their description names it.
 
 ## Next steps
