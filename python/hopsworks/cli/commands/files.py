@@ -19,7 +19,7 @@ from hopsworks.cli import output, session
 
 @click.group("files")
 def files_group() -> None:
-    """File-system commands on HopsFS (list, mkdir, upload, download, share, remove)."""
+    """File-system commands on HopsFS (list, mkdir, upload, download, cat, share, remove)."""
 
 
 @files_group.command("list")
@@ -45,6 +45,18 @@ def dataset_list(ctx: click.Context, path: str) -> None:
 
     rows = [_entry_row(e) for e in entries or []]
     output.print_table(["NAME", "KIND", "SIZE"], rows)
+
+
+# `hops files ls` is what agents type first; it answers as `list`, with the same options.
+files_group.add_command(
+    click.Command(
+        "ls",
+        params=list(dataset_list.params),
+        callback=dataset_list.callback,
+        help=dataset_list.help,
+        hidden=True,
+    )
+)
 
 
 def _entry_row(entry: Any) -> list[Any]:
@@ -146,6 +158,79 @@ def dataset_download(
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Download failed: {exc}") from exc
     output.success("✓ Downloaded to %s", path)
+
+
+CAT_HEAD_DEFAULT = 200
+CAT_MAX_CHARS = 30_000
+CAT_MAX_BYTES = 50 * 1024 * 1024
+
+
+@files_group.command("cat")
+@click.argument("remote_path")
+@click.option(
+    "--head",
+    "head",
+    type=click.IntRange(min=1),
+    default=CAT_HEAD_DEFAULT,
+    show_default=True,
+    help="Lines to print, from the top.",
+)
+@click.pass_context
+def dataset_cat(ctx: click.Context, remote_path: str, head: int) -> None:
+    r"""Print the first lines of a text file on HopsFS.
+
+    Output stops at --head lines or 30,000 characters, whichever comes first: a tool
+    result is clipped near that size, so more would be lost anyway. A binary file
+    (a NUL byte, or bytes that are not UTF-8) and a file over 50 MB are refused;
+    `hops files download` copies those.
+
+    \f
+    Args:
+        ctx: Click context.
+        remote_path: HopsFS file path.
+        head: Number of lines to print.
+    """
+    import tempfile  # noqa: PLC0415
+    from pathlib import Path  # noqa: PLC0415
+
+    api = session.get_project(ctx).get_dataset_api()
+    try:
+        size = int(api.get(remote_path)["attributes"]["size"])
+    except Exception as exc:  # noqa: BLE001
+        raise click.ClickException(f"Could not read '{remote_path}': {exc}") from exc
+    if size > CAT_MAX_BYTES:
+        raise click.ClickException(
+            f"File '{remote_path}' is {size:,} bytes, over the {CAT_MAX_BYTES:,} limit of `cat`. "
+            "Copy it with `hops files download`."
+        )
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            local = api.download(path=remote_path, local_path=tmp, overwrite=True)
+        except Exception as exc:  # noqa: BLE001
+            raise click.ClickException(
+                f"Could not read '{remote_path}': {exc}"
+            ) from exc
+        raw = Path(local).read_bytes()
+    # The whole file is checked, within the 50 MB bound: a NUL or a bad byte past the head is binary too.
+    try:
+        if b"\0" in raw:
+            raise UnicodeDecodeError("utf-8", b"", 0, 1, "NUL byte")
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise click.ClickException(
+            f"File '{remote_path}' is not a text file. Copy it with `hops files download`."
+        ) from exc
+    lines = text.splitlines(keepends=True)
+    shown = "".join(lines[:head])[:CAT_MAX_CHARS]
+    click.echo(shown, nl=False)
+    if shown and not shown.endswith("\n"):
+        click.echo()
+    if len(shown) < len(text):
+        output.warn(
+            "Showing the first %d lines of %s; `hops files download` copies the whole file.",
+            shown.count("\n") + (0 if shown.endswith("\n") else 1),
+            remote_path,
+        )
 
 
 @files_group.command("share")
