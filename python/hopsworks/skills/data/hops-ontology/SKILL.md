@@ -51,6 +51,7 @@ hops ontology status <slug>                                    # can it answer, 
 hops ontology ask <slug> "Which state has the most customers, and how many?"  # the answer, its SQL and up to 100 rows
 hops ontology ask <slug> "And in Texas?" --conversation-id <uuid>  # a follow-up in a saved conversation
 hops ontology checkpoint <slug>                                # the accepted checkpoint of the ontology graph, and where to read it
+hops ontology history <slug>                                   # the earlier generations a Data owner can restore
 hops app url <slug>                                            # the app: catalog, terms, graph, chat
 ```
 
@@ -98,11 +99,30 @@ db.close()
 - Each checkpoint has `publication.json` beside the store: its generation, publication time, graph model and counts.
 - The labels, properties and relationships, and more queries: [references/graph.md](references/graph.md).
 
+## Restore an earlier generation
+
+The history keeps earlier generations of the graph: the last five, every one younger than an hour, and the last of each of the previous seven days.
+A job deletes the directories of the others.
+A Data owner lists the generations still there and publishes one of them again as the newest, after a bad import or reset for example:
+
+```bash
+hops ontology history <slug>                     # newest first: checkpoint id, generation, state, when it was accepted, what it was restored from
+hops ontology restore <slug> <checkpoint id>     # publish that generation again as the newest; the app serves it when the command returns
+```
+
+- A restore adds a generation and deletes nothing: the generation it replaces stays in the history and can be restored in turn.
+- It is refused while one of the system's jobs runs (HTTP 423): run it again once the job has ended.
+- The vectors are rebuilt for the restored generation in the background, and until then a search can miss objects the restore brought back.
+- Retention is not a backup: every generation is in the owner's home directory, and the store has only the HopsFS backup the deployment makes of a project's files, if any.
+- A copy of an accepted checkpoint directory is a complete backup.
+  The history keeps the row of every generation it accepted after its directory is deleted, so a copy put back into `relate/graph/` of the system's directory under its own name, `checkpoint-<id>`, is restored by its id with `hops ontology restore <slug> <id>`.
+  It is checked against the digest the history recorded before anything changes.
+
 ## Roles
 
 | Project role | In the app |
 | --- | --- |
-| Data owner | everything: sources, compilation and PII settings, reset, import and export, tags and rules, prompts, analytics, chat |
+| Data owner | everything: sources, compilation and PII settings, reset, import and export, restore, tags and rules, prompts, analytics, chat |
 | Data scientist | read, catalog edits, saved analyses, chat |
 | Observer, Feature store restricted | the catalog and tags, read-only, without sample values; no chat, since chat runs SQL on the data sources |
 | Not a member | refused |

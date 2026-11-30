@@ -57,6 +57,12 @@ _STATUS_PATH = "api/semantic-compilation/status"
 _SOURCES_PATH = "api/sources"
 _DATABASES_PATH = "api/datasources/dbs"
 _GRAPH_PATH = "api/graph"
+_HISTORY_PATH = "api/graph/history"
+_RESTORE_PATH = "api/graph/restore"
+# A restore copies and verifies the checkpoint, publishes it, and then copies and verifies every other accepted generation.
+_RESTORE_TIMEOUT_S = 900.0
+# A checkpoint id, alone or as its directory's name.
+_CHECKPOINT_ID = re.compile(r"(?:checkpoint-)?([0-9a-f]{32})")
 
 # The project's copy of a system's graph, which every member reads; the owner's store is in the system's directory.
 _COPY_DIR = "Resources/ontology/{}/graph"
@@ -317,6 +323,44 @@ def _checkpoint(app_name: str) -> dict[str, Any]:
     }
 
 
+def _history(app_name: str) -> list[dict[str, Any]]:
+    """The generations of the ontology graph that `_restore` can publish again, newest first: each accepted, retired or lost generation whose checkpoint directory is in the graph store.
+
+    Returns:
+        One dict per generation: `checkpoint_id`, `generation`, `epoch`, `state` (`accepted`, `retired` or `lost`), `accepted_at`, `origin` (what a restored generation was restored from, or None) and `head` (whether it is the generation the history accepted last).
+
+    Raises:
+        hopsworks.client.exceptions.RestAPIError: The app or its proxy refused the request, 403 for a caller who is not a Data owner.
+    """
+    return _get(app_name, _HISTORY_PATH)["generations"]
+
+
+def _restore(app_name: str, checkpoint_id: str) -> dict[str, Any]:
+    """Publish the generation `checkpoint_id` of the ontology graph again, as the newest generation, which the app then serves.
+
+    `checkpoint_id` may be given as its directory's name, `checkpoint-<id>`.
+
+    Returns:
+        `checkpoint_id`, `generation` and `epoch` of the new generation, and the `restored_from` id and `restored_generation`.
+
+    Raises:
+        ValueError: `checkpoint_id` is not a checkpoint id.
+        hopsworks.client.exceptions.RestAPIError: The app or its proxy refused the restore: 403 for a caller who is not a Data owner, 404 when the history has no such generation or its directory is not in the graph store, 409 when the directory does not verify or the app cannot read it, 423 while a job of the system holds the lease.
+    """
+    found = _CHECKPOINT_ID.fullmatch(checkpoint_id.strip())
+    if found is None:
+        raise ValueError(
+            f"{checkpoint_id!r} is not a checkpoint id: 32 hexadecimal digits, as `hops ontology history` lists them"
+        )
+    return _request(
+        "POST",
+        app_name,
+        _RESTORE_PATH,
+        body={"checkpoint_id": found.group(1)},
+        timeout=(30.0, _RESTORE_TIMEOUT_S),
+    ).json()
+
+
 def _project_copy(app_name: str) -> dict[str, Any]:
     """The newest copy in the project's copy of the system's graph whose manifest matches its name, read with the caller's own permissions.
 
@@ -431,6 +475,19 @@ def _refusal(exc: RestAPIError, app_name: str) -> str | None:
     if status in (502, 503, 504):
         return f"{app_name} is not serving (HTTP {status}); start it with `hops app start {app_name}`"
     return f"{app_name} answered HTTP {status}: {detail}"
+
+
+def _restore_refusal(exc: RestAPIError, app_name: str) -> str | None:
+    """What the app's refusal of a history or restore request means for the caller, or None when Hopsworks itself refused, such as minting the proxy token, whose own error says why."""
+    if "/hopsworks-api/pythonapp/" not in str(getattr(exc, "url", "")):
+        return None
+    status = getattr(exc.response, "status_code", None)
+    detail = _detail(exc.response)
+    if status == RestAPIError.STATUS_CODE_FORBIDDEN:
+        return f"{app_name} refused: only a Data owner can list and restore the generations of its ontology graph. ({detail})"
+    if status in (RestAPIError.STATUS_CODE_NOT_FOUND, 409, 423):
+        return f"{app_name} refused: {detail}"
+    return _refusal(exc, app_name)
 
 
 def _detail(response: Any) -> str:
