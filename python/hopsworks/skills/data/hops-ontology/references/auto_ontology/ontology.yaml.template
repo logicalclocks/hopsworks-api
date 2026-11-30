@@ -28,7 +28,6 @@ jobs:
   embed: <slug>-embed
   reset: <slug>-reset
   import: <slug>-import
-  graph: <slug>-graph
   resolve: <slug>-resolve
 semantic_compilation: true
 pii_detection: <requirements.pii_detection>

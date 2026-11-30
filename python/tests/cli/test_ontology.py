@@ -201,6 +201,70 @@ def test_ask_says_why_the_app_refused(mock_project, monkeypatch):
     assert "Metadata operation error" not in done.output
 
 
+CHECKPOINT = {
+    "checkpoint_id": "6f2c",
+    "generation": 12,
+    "head_generation": 12,
+    "published_at": "2026-11-30T09:45:00",
+    "graph_model": 2,
+    "owner_path": "/hopsfs/Users/meb10000/sales-ontology/relate/graph/checkpoint-6f2c",
+    "project_copy": "/hopsfs/Resources/ontology/sales-ontology/graph",
+}
+
+
+def test_checkpoint_prints_the_accepted_checkpoint_and_where_to_read_it(
+    mock_project, monkeypatch
+):
+    asked = []
+    monkeypatch.setattr(
+        ontology_api, "_checkpoint", lambda app: asked.append(app) or CHECKPOINT
+    )
+
+    done = CliRunner().invoke(cli, ["ontology", "checkpoint", "sales-ontology"])
+
+    assert done.exit_code == 0, done.output
+    assert asked == ["sales-ontology"]
+    assert "6f2c" in done.output
+    assert CHECKPOINT["owner_path"] in done.output
+    assert "/hopsfs/Resources/ontology/sales-ontology/graph/checkpoint-*" in done.output
+    assert "installing" not in done.output
+
+
+def test_checkpoint_says_when_the_app_is_behind_the_head(mock_project, monkeypatch):
+    behind = {**CHECKPOINT, "head_generation": 13}
+    monkeypatch.setattr(ontology_api, "_checkpoint", lambda app: behind)
+
+    done = CliRunner().invoke(cli, ["ontology", "checkpoint", "sales-ontology"])
+
+    assert done.exit_code == 0, done.output
+    assert "installing generation 13" in done.output
+
+
+def test_checkpoint_in_json_mode(mock_project, monkeypatch):
+    monkeypatch.setattr(ontology_api, "_checkpoint", lambda app: CHECKPOINT)
+
+    done = CliRunner().invoke(
+        cli, ["ontology", "checkpoint", "sales-ontology", "--json"]
+    )
+
+    assert done.exit_code == 0, done.output
+    assert json.loads(done.output) == CHECKPOINT
+
+
+def test_checkpoint_of_a_system_of_the_earlier_layout(mock_project, monkeypatch):
+    def earlier(app):
+        raise RuntimeError(
+            f"{app} was built before ...: delete the system and build it again"
+        )
+
+    monkeypatch.setattr(ontology_api, "_checkpoint", earlier)
+
+    done = CliRunner().invoke(cli, ["ontology", "checkpoint", "sales-ontology"])
+
+    assert done.exit_code != 0
+    assert "build it again" in done.output
+
+
 def test_status_of_an_app_that_is_not_serving(mock_project):
     mock_project.get_app_api.return_value.get_app.return_value = SimpleNamespace(
         state="STOPPED", serving=False, app_url=None
@@ -260,14 +324,18 @@ def test_the_launchers_are_the_contracts_guarded_calls():
         guard,
         "    app()",
     ]
-    for launcher, job in [
+    launchers = [
         ("ingest", "ingest"),
         ("compile", "compile"),
         ("embed", "embed"),
         ("reset", "reset"),
         ("import_model", "import"),
-        ("graph", "graph"),
-    ]:
+        ("resolve", "resolve"),
+    ]
+    assert sorted(path.stem for path in (REF / "jobs").glob("*.py")) == sorted(
+        launcher for launcher, _ in launchers
+    )
+    for launcher, job in launchers:
         assert code(REF / "jobs" / f"{launcher}.py") == [
             "from auto_ontology.hopsworks.launch import job",
             guard,
@@ -312,7 +380,6 @@ def test_the_template_has_the_contracts_keys():
         "embed",
         "reset",
         "import",
-        "graph",
         "resolve",
     ]
 

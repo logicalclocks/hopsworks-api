@@ -19,6 +19,11 @@ echo "$ENV"
 
 Outside a terminal, `REF` is `skills/data/hops-ontology/references/auto_ontology` under the installed `hopsworks` package.
 
+The ontology is a relate graph store whose root is `relate/graph/` in this directory: the app and the jobs publish its checkpoints there, and a history in the app's tables accepts them.
+Every member reads the project's copy of it in `/hopsfs/Resources/ontology/$SLUG/graph/`, which the jobs build.
+A system built before this version, with a `relate.db` beside its `ontology.yaml`, its ontology in the app's tables and a `<slug>-graph` job, is not upgraded, since its app refuses to start on the new environment: delete it with `hops factory system delete <slug> --assets` and build it again.
+A model export taken from its app first keeps the terms, SQL attributes, custom analyses and zones for an import into the new one.
+
 The form's answers are in `requirements`, each under its field id:
 
 | Key | Values |
@@ -248,7 +253,7 @@ Record `app: {status: met, name: <slug>, url: /hopsworks-api/pythonapp/<project>
 
 ## ingest
 
-Create the seven jobs, each a PYTHON job in `$ENV` with 2 cores, 4096 MB and no GPU, whose default arguments name `ontology.yaml` by its project-relative path:
+Create the six jobs, each a PYTHON job in `$ENV` with 2 cores, 4096 MB and no GPU, whose default arguments name `ontology.yaml` by its project-relative path:
 
 ```python
 import hopsworks
@@ -256,7 +261,7 @@ import hopsworks
 SLUG, SYSTEM_DIR, ENV = "<slug>", "<SYSTEM_DIR>", "<ENV>"
 project = hopsworks.login()
 api = project.get_job_api()
-for name, launcher in [("ingest", "ingest"), ("compile", "compile"), ("embed", "embed"), ("reset", "reset"), ("import", "import_model"), ("graph", "graph"), ("resolve", "resolve")]:
+for name, launcher in [("ingest", "ingest"), ("compile", "compile"), ("embed", "embed"), ("reset", "reset"), ("import", "import_model"), ("resolve", "resolve")]:
     job_name = f"{SLUG}-{name}"
     if api.get_job(job_name) is None:
         config = api.get_configuration("PYTHON")
@@ -303,7 +308,6 @@ features:
     - {name: embed,   job: {name: <slug>-embed}}
     - {name: reset,   job: {name: <slug>-reset}}
     - {name: import,  job: {name: <slug>-import}}
-    - {name: graph,   job: {name: <slug>-graph}}
     - {name: resolve, job: {name: <slug>-resolve}}
   writes:
     - {feature_group: <slug_>_data_objects, version: 1}
@@ -318,6 +322,7 @@ ingest: {status: met, tables: <n>, data_object_rows: <n>}
 ## compile
 
 ```bash
+hops ontology checkpoint $SLUG          # note the generation: the run publishes the ones after it
 hops job run $SLUG-compile --wait
 ```
 
@@ -327,8 +332,19 @@ Its metrics are the aggregate SQL attributes and, for each table with a single-c
 The job log lists what the semantic project left out, and why.
 Compile also proposes which columns name an entity of a term (a customer's or a supplier's name), and ends by running entity resolution on the columns a person has certified in the app (a term's Entities section, where entities are also merged and split): each such term gets an online feature group `<slug_>_<term>_entity_alias`, version 1, with every spelling the sources use and the entity it names, and `<slug_>_<term>_entity_vectors`, version 1, with the embeddings of the spellings that are not personal data; `<slug>-resolve` runs it on its own.
 The patterns in `writes` are how `hops factory system delete --assets` finds those groups, which appear only once columns are certified.
-Without such a catalog the job says so and publishes nothing: tell the user, who can create the catalog from the data source; the build does not create catalogs.
-Then check the three exit conditions with the member's own database user, which reads the app's tables (`p` is the app's `table_prefix`):
+Without such a catalog the job says so and publishes no semantic project: tell the user, who can create the catalog from the data source; the build does not create catalogs.
+Then check the four exit conditions.
+The compile run publishes what it writes as new generations of the graph store; read the accepted one, read-only:
+
+```bash
+hops ontology checkpoint $SLUG
+G=$(hops ontology checkpoint $SLUG --json | python -c "import json, sys; print(json.load(sys.stdin)['owner_path'])")
+# Every eligible table has a Term; a table whose columns are all foreign keys legitimately gets none.
+relate --read-only -d $G --json "MATCH (t:Table) WHERE NOT (t)-[:REPRESENTS]->(:Term) AND EXISTS { MATCH (t)-[:CONTAINS]->(c:Column) WHERE NOT (c)-[:FOREIGN_KEY]->(:Column) } RETURN t.name AS table"
+relate --read-only -d $G "MATCH (:Table)-[:REPRESENTS]->(term:Term) RETURN count(DISTINCT term) AS terms"
+```
+
+What each feature group holds is in the app's own record of it, which the member's database user reads (`p` is the app's `table_prefix`):
 
 ```python
 from urllib.parse import urlsplit
@@ -343,36 +359,19 @@ p = project.get_app_api().get_app(SLUG).table_prefix
 options = fs.get_online_storage_connector().spark_options()
 url = urlsplit(options["url"].removeprefix("jdbc:"))
 with pymysql.connect(host=url.hostname, port=url.port or 3306, user=options["user"], password=options["password"], database=url.path.lstrip("/")) as conn, conn.cursor() as cur:
-    # 1. Every eligible table has a Term; a table whose columns are all foreign keys legitimately gets none.
-    cur.execute(f"""SELECT t.name FROM {p}catalog_table t
-        WHERE NOT EXISTS (SELECT 1 FROM {p}table__term tt WHERE tt.table_id = t.id)
-          AND EXISTS (SELECT 1 FROM {p}catalog_column c WHERE c.table_id = t.id
-                      AND NOT EXISTS (SELECT 1 FROM {p}column__foreign_key f WHERE f.source_column_id = c.id))""")
-    print("tables without a Term:", [r[0] for r in cur.fetchall()])
-    # 2 and 3. What each feature group holds, by the app's own record of it.
     cur.execute(f"SELECT collection, COUNT(*) FROM {p}vector_row GROUP BY collection")
     print("vector rows:", cur.fetchall())
 print("semantic rows:", fs.get_feature_group(f"{SLUG_}_semantic", 1).read(online=True).shape[0])
 ```
 
-- **Terms.** The first list is empty.
+- **Graph.** `hops ontology checkpoint` prints a `generation` above the one it printed before the run, equal to `head generation`, and a `published at` after the run started.
+  The graph is never found by listing `relate/graph/`, which also holds uploads that were never accepted.
+- **Terms.** The first query returns no table, and the second counts the Terms.
 - **Vector work.** Run `hops job run $SLUG-embed --wait` once: it reconciles every ontology row whose text is not embedded, or embedded from older text, and fails when a row stays unreconciled.
 - **Rows.** The semantic feature group's row count equals the `vector_row` count of its collection.
 
-Then publish the ontology graph and read it back.
-The compile run starts `<slug>-graph` when it ends; running it once more here waits for that run and publishes the same graph again:
-
-```bash
-hops job run $SLUG-graph --wait
-G=$(ls -d /hopsfs/$SYSTEM_DIR/relate.db/checkpoint-* | tail -1)
-relate --read-only -d $G "MATCH (o:Ontology) RETURN o.published_at AS published_at, o.graph_model AS graph_model"
-relate --read-only -d $G "MATCH (t:Table)-[:REPRESENTS]->(term:Term) RETURN count(term) AS terms"
-```
-
-- **Graph.** The run ends `SUCCEEDED`, `relate.db` holds one `checkpoint-*` directory, the first query prints today's `published_at`, and the second the number of Terms.
-
 A condition that fails after one more compile and embed: set `compile` `unmet` with the numbers.
-Record `compile: {status: met, terms: <n>, semantic_rows: <n>, tables_without_term: [], graph: {path: <SYSTEM_DIR>/relate.db, checkpoint: <checkpoint-...>, published_at: <UTC>}}`.
+Record `compile: {status: met, terms: <n>, semantic_rows: <n>, tables_without_term: [], graph: {checkpoint: <checkpoint id>, generation: <n>, published_at: <UTC>, path: <owner path>, project_copy: Resources/ontology/<slug>/graph}}`.
 
 ## verify
 

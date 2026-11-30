@@ -216,6 +216,68 @@ class TestReadiness:
             ontology_api._probe("sales", "api/sources")
 
 
+class TestCheckpoint:
+    def test_names_the_served_checkpoint_and_where_each_member_reads_it(
+        self, hopsworks_client, mocker
+    ):
+        served = {
+            "published": True,
+            "path": "/hopsfs/Users/meb10000/sales-ontology/relate/graph",
+            "name": "sales-ontology",
+            "checkpoint": "checkpoint-6f2c",
+            "checkpoint_id": "6f2c",
+            "generation": 12,
+            "head_generation": 13,
+            "published_at": "2026-11-30T09:45:00",
+            "graph_model": 2,
+            "nodes": {"Term": 4},
+            "relationships": {},
+            "project_copy": "/hopsfs/Resources/ontology/sales-ontology/graph",
+        }
+        request = mocker.patch(
+            "hopsworks_common.core.ontology_api.requests.request",
+            return_value=_response(200, served),
+        )
+
+        graph = ontology_api._checkpoint("sales-ontology")
+
+        assert request.call_args.args[1].endswith("/sales-ontology/api/graph")
+        assert graph == {
+            "checkpoint_id": "6f2c",
+            "generation": 12,
+            "head_generation": 13,
+            "published_at": "2026-11-30T09:45:00",
+            "graph_model": 2,
+            "owner_path": "/hopsfs/Users/meb10000/sales-ontology/relate/graph/checkpoint-6f2c",
+            "project_copy": "/hopsfs/Resources/ontology/sales-ontology/graph",
+        }
+
+    @pytest.mark.parametrize(
+        "projection",
+        [
+            {
+                "path": "/hopsfs/Users/meb10000/sales-ontology/relate.db",
+                "published": False,
+            },
+            {
+                "path": "/hopsfs/Users/meb10000/sales-ontology/relate.db",
+                "published": True,
+                "checkpoint": "checkpoint-20261128T000000000000Z-a",
+            },
+        ],
+    )
+    def test_a_system_of_the_earlier_layout_is_to_be_built_again(
+        self, hopsworks_client, mocker, projection
+    ):
+        mocker.patch(
+            "hopsworks_common.core.ontology_api.requests.request",
+            return_value=_response(200, projection),
+        )
+
+        with pytest.raises(RuntimeError, match="build it again"):
+            ontology_api._checkpoint("sales-ontology")
+
+
 class TestRefusal:
     def test_hopsworks_refusing_the_token_is_left_to_its_own_message(self):
         exc = _error(

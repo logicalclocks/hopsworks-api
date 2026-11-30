@@ -1,6 +1,6 @@
-"""``hops ontology``: ask an ``ontology`` factory system questions about its data, and check it can answer them.
+"""``hops ontology``: ask an ``ontology`` factory system questions about its data, check it can answer them, and find its ontology graph.
 
-Both commands reach the system's app through the Hopsworks app proxy with a proxy token, which only a Data owner or Data scientist can mint, and only on a cluster with ``hopsable_proxy_enabled``.
+Every command reaches the system's app through the Hopsworks app proxy with a proxy token, which only a Data owner or Data scientist can mint, and only on a cluster with ``hopsable_proxy_enabled``.
 The app is named after the system's slug.
 """
 
@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
 @click.group("ontology")
 def ontology_group() -> None:
-    """Ontology systems: ask questions about the data in plain language, check readiness."""
+    """Ontology systems: ask questions about the data in plain language, check readiness, find the ontology graph."""
 
 
 def _shown(events: Iterable[dict[str, Any]]) -> Iterator[dict[str, Any]]:
@@ -171,6 +171,55 @@ def ontology_ask(
     if failure:
         raise click.ClickException(failure)
     _print_answer(answer)
+
+
+@ontology_group.command("checkpoint")
+@click.argument("slug")
+@click.pass_context
+def ontology_checkpoint(ctx: click.Context, slug: str) -> None:
+    """Show the accepted checkpoint of the ontology graph of the system SLUG, and where to read it with Cypher.
+
+    The owner, in whose home the system's directory is, reads the checkpoint itself.
+    Every other member reads the project's copy, the newest `checkpoint-*` directory in it, which leaves out what an Observer may not see and is built when a job ends.
+    Open either read-only.
+
+    Args:
+        ctx: Click context.
+        slug: The system, which is also its app's name.
+    """
+    session.get_project(ctx)
+    failure = None
+    try:
+        graph = ontology_api._checkpoint(slug)
+    except RestAPIError as exc:
+        failure = ontology_api._refusal(exc, slug)
+        if failure is None:
+            raise
+    except RuntimeError as exc:
+        failure = str(exc)
+    # Raised outside the handler, so the CLI's REST error rewriting does not append the raw error again.
+    if failure:
+        raise click.ClickException(failure)
+    if output.JSON_MODE:
+        output.print_json(graph)
+        return
+    output.print_table(
+        ["FIELD", "VALUE"],
+        [
+            ["checkpoint", graph["checkpoint_id"]],
+            ["generation", graph["generation"]],
+            ["head generation", graph["head_generation"]],
+            ["published at", graph["published_at"]],
+            ["graph model", graph["graph_model"]],
+            ["owner reads", graph["owner_path"]],
+            ["members read", f"{graph['project_copy']}/checkpoint-* (the newest)"],
+        ],
+    )
+    if graph["head_generation"] != graph["generation"]:
+        output.info(
+            "The app is installing generation %s; run the command again for its checkpoint.",
+            graph["head_generation"],
+        )
 
 
 @ontology_group.command("status")

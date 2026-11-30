@@ -13,9 +13,9 @@ Each system of the `ontology` factory is one ontology, named by its slug:
 | Python environment, shared by the project's ontology systems | `ontology-<commit>`, a clone of `python-feature-pipeline` with Auto-Ontology installed from the pinned fork commit |
 | Python app (API, UI, chat) | `<slug>`, a custom app in that environment |
 | App tables (catalog, ontology, chats) | `<app table_prefix><table>` in the project's online database |
-| Jobs | `<slug>-ingest`, `<slug>-compile` (both scheduled), `<slug>-embed`, `<slug>-reset`, `<slug>-import`, `<slug>-graph`, `<slug>-resolve` |
+| Jobs | `<slug>-ingest`, `<slug>-compile` (both scheduled), `<slug>-embed`, `<slug>-reset`, `<slug>-import`, `<slug>-resolve` |
 | Entity aliases (online feature groups) | `<slug_>_<term>_entity_alias` v1: every spelling of a term's entities in the sources, and the entity it names; `<slug_>_<term>_entity_vectors` v1: their embeddings, personal data left out |
-| Ontology graph (relate, read-only) | the newest `checkpoint-*` in `relate.db`, beside `ontology.yaml` in the system's directory |
+| Ontology graph (relate) | the store: `checkpoint-<id>` directories in `relate/graph/` of the system's directory, which only the owner reads; the project's copy, which every member reads: `checkpoint-<generation>-<id>` directories in `/hopsfs/Resources/ontology/<slug>/graph/` |
 | Feature groups with vector indexes | `<slug_>_data_objects`, `<slug_>_semantic` (`<slug_>` is the slug with underscores) |
 | Models and vLLM deployments, shared by the project's ontology systems | `Nemotron_3_5_Embed_1B_BF16` as `nemotronembed`, `NVIDIA_Nemotron_3_5_Lightning_30B_A3B_FP8` as `nemotronllm` |
 
@@ -36,12 +36,18 @@ hops factory run ontology --preset wwi-example     # the sales example: its own 
 Then `/hops-factory-ontology <slug>` in the system's directory builds it, phase by phase (reqs, models, app, ingest, compile, verify), from [references/auto_ontology/README.md](references/auto_ontology/README.md).
 The build copies the app and job launchers in [references/auto_ontology/](references/auto_ontology/) verbatim and writes only `ontology.yaml` from the answers: the code is the `auto_ontology` package the environment ships.
 
+A system built before this version keeps its ontology in the app's tables, with a `relate.db` beside `ontology.yaml` and a `<slug>-graph` job.
+It is not upgraded: its app refuses to start on the new environment.
+Delete it with `hops factory system delete <slug> --assets` and build it again.
+A model export from its app, taken first, keeps the terms, SQL attributes, custom analyses and zones, under new ids, for an import into the new system; rules, tag assignments, groups, PQL analyses, acronyms and query history are not in it.
+
 ## Use one
 
 ```bash
 hops ontology status <slug>                                    # can it answer, and what blocks it; exits 1 when not
 hops ontology ask <slug> "Which state has the most customers, and how many?"  # the answer, its SQL and up to 100 rows
 hops ontology ask <slug> "And in Texas?" --conversation-id <uuid>  # a follow-up in a saved conversation
+hops ontology checkpoint <slug>                                # the accepted checkpoint of the ontology graph, and where to read it
 hops app url <slug>                                            # the app: catalog, terms, graph, chat
 ```
 
@@ -53,31 +59,40 @@ The CLI and the tools reach the app through the Hopsworks app proxy with a proxy
 
 ## Query the ontology graph
 
-The ontology is also a [relate](https://github.com/relatedb/relate) graph, queried with Cypher from any job, app, agent or terminal that can read the system's directory, without the app.
-`<slug>-graph` is its only writer: it rebuilds the graph from the app's tables and publishes it as one checkpoint, a store with an empty write-ahead log, in a new `checkpoint-<UTC time>-<id>` directory of `/hopsfs/<SYSTEM_DIR>/relate.db`, removing the one before.
-It runs after every compile, reset and import, after an ingest when compilation is off, and on `hops job run <slug>-graph`.
+The ontology is a [relate](https://github.com/relatedb/relate) graph store, queried with Cypher from any job, app, agent or terminal without the app.
+The app publishes each edit and every job each of its steps as a new checkpoint, and a history in the app's tables accepts one generation at a time.
+`relate/graph/` also holds uploads that were never accepted and older generations, so never take the newest directory there: `hops ontology checkpoint <slug>` names the accepted checkpoint.
+
+- **The owner**, in whose home the system's directory is, reads the accepted checkpoint itself, the `owner reads` path; it holds everything, sample values and rules included.
+- **Every other member**, Observers included, reads the project's copy: the newest `checkpoint-<generation>-<id>` in `/hopsfs/Resources/ontology/<slug>/graph/`, built from the accepted generation when a job ends, which leaves out what an Observer may not see.
+  Only complete copies carry that name, and the names sort by generation, so the last one listed is the newest.
+  An Observer, who cannot use `hops ontology`, finds it there by name.
+
 The `relate` CLI and the `relate-db` package are in `python-feature-pipeline`, `python-app-pipeline`, `python-agent-pipeline` and the terminal images; the terminals also carry relate's own skill for its CLI and Cypher dialect.
 
 ```bash
-G=$(ls -d /hopsfs/<SYSTEM_DIR>/relate.db/checkpoint-* | tail -1)   # the newest checkpoint
-relate --read-only -d $G "MATCH (o:Ontology) RETURN o.published_at AS published_at"
+hops ontology checkpoint <slug>                                          # generation, publication time, and both paths
+G=$(hops ontology checkpoint <slug> --json | python -c "import json, sys; print(json.load(sys.stdin)['owner_path'])")
+# Every other member: G=$(ls -d /hopsfs/Resources/ontology/<slug>/graph/checkpoint-* | tail -1)
 relate --read-only -d $G --json "MATCH (t:Table)-[:REPRESENTS]->(term:Term) RETURN t.name AS table, term.name AS term, term.synonyms AS synonyms"
 ```
 
 ```python
-import pathlib
+import json
+import subprocess
 
 import relate
 
-checkpoint = max(pathlib.Path("/hopsfs/<SYSTEM_DIR>/relate.db").glob("checkpoint-*"))
-db = relate.connect(str(checkpoint), read_only=True)  # loads the graph into memory once
+graph = json.loads(subprocess.run(["hops", "ontology", "checkpoint", "<slug>", "--json"], capture_output=True, text=True, check=True).stdout)
+db = relate.connect(graph["owner_path"], read_only=True)  # loads the generation into memory once
 for row in db.execute("MATCH (c:Column)-[:FOREIGN_KEY]->(k:Column)<-[:CONTAINS]-(t:Table) RETURN c.name AS column, t.name AS references"):
     print(row)
 db.close()
 ```
 
-- **Always `--read-only` / `read_only=True`.** A writable open would write a log next to the checkpoint on HopsFS and become a second writer; the graph job's next run replaces whatever it wrote.
-- **A read-only handle keeps the graph it loaded.** To see a newer publish, find the newest checkpoint again and open it; never cache its path, since the next publish removes it.
+- **Always `--read-only` / `read_only=True`.** A writable open writes a log into the checkpoint, which then no longer matches its `publication.json`, and the app and the jobs refuse it; nothing written there is ever accepted.
+- **A read-only handle keeps the generation it loaded.** For a newer one, run `hops ontology checkpoint` again and open what it names; a checkpoint's directory is never reused, and an old one is deleted once it is past retention.
+- Each checkpoint has `publication.json` beside the store: its generation, publication time, graph model and counts.
 - The labels, properties and relationships, and more queries: [references/graph.md](references/graph.md).
 
 ## Roles
@@ -97,11 +112,13 @@ Only Data owners and Data scientists can mint the proxy token, so only they can 
 - **No database ingested:** `hops job run <slug>-ingest --wait`; its log says which source failed.
 - **App not serving:** `hops app logs <slug>`, then `hops app start <slug>`.
 - **An answer from stale terms:** an edit in the app reaches the vectors after `<slug>-embed` runs.
-- **A stale or missing graph:** an edit in the app reaches the graph after `<slug>-graph` runs; `hops job logs <slug>-graph` says why a run failed.
+- **A stale graph:** an edit in the app is in the accepted checkpoint once it is saved, and a job's work once the job publishes it; the project's copy follows when a job ends.
+- **The app does not start, and its log says the system was built with the earlier layout:** delete the system and build it again (Build one).
 
 ## Delete
 
-`hops factory system delete <slug> --assets` deletes the app, the jobs, the feature groups and the system's directory.
+`hops factory system delete <slug> --assets` deletes the app, the jobs, the feature groups and the system's directory, the graph store in it included.
+The project's copy of the graph stays: remove it with `hops files remove Resources/ontology/<slug>`.
 The shared models and deployments stay while another system names them, and go with the last one only when their description names it.
 
 ## Next steps

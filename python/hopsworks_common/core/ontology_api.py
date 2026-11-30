@@ -53,6 +53,7 @@ _MINT_TIMEOUT_S = 30.0
 _STATUS_PATH = "api/semantic-compilation/status"
 _SOURCES_PATH = "api/sources"
 _DATABASES_PATH = "api/datasources/dbs"
+_GRAPH_PATH = "api/graph"
 
 # Per client: a login creates a new client, so a token never outlives the user or the host it was minted for.
 _tokens: weakref.WeakKeyDictionary[Any, dict[tuple[Any, str], tuple[str, int]]] = (
@@ -265,6 +266,33 @@ def _answer(events: Iterable[dict[str, Any]]) -> dict[str, Any]:
         "reasoning": str(result.get("thoughts") or "\n".join(steps)),
         "chart": chart,
         "sources": sources,
+    }
+
+
+def _checkpoint(app_name: str) -> dict[str, Any]:
+    """The accepted checkpoint of the ontology graph the app serves, and where it is read with Cypher.
+
+    Returns:
+        `checkpoint_id`, `generation` (the one the app serves), `head_generation` (the newest the history accepted, ahead of `generation` while the app installs it), `published_at`, `graph_model`, `owner_path` (the checkpoint's directory in the graph store, which only the owner, in whose home the system is, can read) and `project_copy` (the directory of the project's copies of the graph, which every member reads: the newest `checkpoint-<generation>-<id>` in it).
+
+    Raises:
+        hopsworks.client.exceptions.RestAPIError: The app or its proxy refused the request.
+        RuntimeError: The app keeps the ontology in the layout before the relate graph store, whose system is deleted and built again.
+    """
+    graph = _get(app_name, _GRAPH_PATH)
+    if not graph.get("published") or "generation" not in graph:
+        raise RuntimeError(
+            f"{app_name} was built before its ontology moved to the relate graph store and has no accepted checkpoint: "
+            "delete the system and build it again"
+        )
+    return {
+        "checkpoint_id": graph["checkpoint_id"],
+        "generation": graph["generation"],
+        "head_generation": graph["head_generation"],
+        "published_at": graph["published_at"],
+        "graph_model": graph["graph_model"],
+        "owner_path": f"{graph['path'].rstrip('/')}/{graph['checkpoint']}",
+        "project_copy": graph["project_copy"],
     }
 
 
