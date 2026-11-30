@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import copy
 import os
+import posixpath
 import re
 import shutil
 import sys
@@ -1951,8 +1952,43 @@ def _resolve_table(ds, table: str, database: str | None, listed: list | None = N
         )
     if found:
         return found[0]
+    # A file source (S3, GCS, ADLS) lists each file as a table named without
+    # its extension and with no schema: a file name, with or without its
+    # folders, is that table.
+    stem = posixpath.splitext(posixpath.basename(table))[0]
+    by_file = [
+        entry
+        for entry in listed or []
+        if getattr(entry, "table", None) == stem and not getattr(entry, "group", None)
+    ]
+    if stem != table and len(by_file) == 1:
+        return by_file[0]
     ds.table = table
     return ds
+
+
+def _unlisted_hint(reads: list, listed: list) -> str:
+    """Name the listed tables when a read asked for one the source does not list.
+
+    A read that failed on a name the listing lacks is most often a misspelt
+    table: the names the source does list say what to pass.
+    """
+    names = sorted(
+        {
+            f"{entry.group}.{entry.table}"
+            if getattr(entry, "group", None)
+            else entry.table
+            for entry in listed
+            if getattr(entry, "table", None)
+        }
+    )
+    asked = [table for table, read in reads if not any(read is e for e in listed)]
+    if not names or not asked:
+        return ""
+    shown = ", ".join(names[:20]) + (", ..." if len(names) > 20 else "")
+    return (
+        f" It lists no table {', '.join(repr(t) for t in asked)}; its tables: {shown}."
+    )
 
 
 def _preview_rows(preview) -> list[dict]:
@@ -2055,7 +2091,11 @@ def connector_preview(
     try:
         datas = _read_previews(ds, [read for _, read in reads])
     except Exception as exc:  # noqa: BLE001
-        raise click.ClickException(f"Preview failed: {exc}") from exc
+        hint = _unlisted_hint(reads, listed) if tables else ""
+        reason = str(exc).rstrip()
+        if hint and not reason.endswith("."):
+            reason += "."
+        raise click.ClickException(f"Preview failed: {reason}{hint}") from exc
     shown = [
         _show_preview(name, table, read, data, limit, len(reads) > 1)
         for (table, read), data in zip(reads, datas, strict=True)

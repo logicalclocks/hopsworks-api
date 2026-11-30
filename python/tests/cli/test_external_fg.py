@@ -379,3 +379,84 @@ def test_datasource_preview_of_one_crm_table_keeps_the_single_read(mock_project)
     assert result.exit_code == 0, result.output
     connector.get_data_batch.assert_not_called()
     assert json.loads(result.output)["preview"] == [{"id": "account-1"}]
+
+
+def _files(*names):
+    """A file source's listing: one schema-less table per file, as S3 lists them."""
+    source = DataSource(storage_connector=mock.MagicMock())
+    listed = [DataSource(storage_connector=mock.MagicMock(), table=n) for n in names]
+    source.get_tables = lambda database=None: listed
+    return source, listed
+
+
+@pytest.mark.parametrize(
+    "given", ["customers", "customers.csv", "retail/customers.csv", "customers.parquet"]
+)
+def test_a_file_name_resolves_to_the_table_a_file_source_lists(given):
+    from hopsworks.cli.commands.datasource import _resolve_table
+
+    source, listed = _files("customers", "orders")
+    assert _resolve_table(source, given, None) is listed[0]
+
+
+def test_a_dotted_name_on_a_source_with_schemas_is_not_read_as_a_file():
+    from hopsworks.cli.commands.datasource import _resolve_table
+
+    source = DataSource(storage_connector=mock.MagicMock())
+    source.get_tables = lambda database=None: [
+        DataSource(storage_connector=mock.MagicMock(), group="sales", table="orders")
+    ]
+    picked = _resolve_table(source, "orders.csv", None)
+    assert picked is source
+    assert picked.table == "orders.csv"
+
+
+def test_datasource_preview_reads_a_file_source_by_its_file_name(mock_project):
+    source, listed = _files("customers", "orders")
+    listed[0].get_data = mock.MagicMock(
+        return_value=types.SimpleNamespace(
+            features=[types.SimpleNamespace(name="id", type="string")],
+            preview={"preview": [{"values": [{"value0": "id", "value1": "C0001"}]}]},
+        )
+    )
+    mock_project.get_feature_store.return_value.get_data_source.return_value = source
+
+    result = CliRunner().invoke(
+        cli, ["datasource", "preview", "sales_s3", "--table", "customers.csv"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "C0001" in result.output
+    listed[0].get_data.assert_called_once()
+
+
+def test_datasource_preview_names_the_listed_tables_when_the_name_is_not_one(
+    mock_project,
+):
+    source, _ = _files("customers", "orders")
+    source.get_data = mock.MagicMock(side_effect=RuntimeError("HTTP 400, error 270136"))
+    mock_project.get_feature_store.return_value.get_data_source.return_value = source
+
+    with mock.patch("copy.copy", lambda ds: ds):
+        result = CliRunner().invoke(
+            cli, ["datasource", "preview", "sales_s3", "--table", "clients.csv"]
+        )
+
+    assert result.exit_code != 0
+    assert (
+        "error 270136. It lists no table 'clients.csv'; its tables: customers, orders."
+        in result.output
+    )
+
+
+def test_the_hint_names_a_table_with_its_schema():
+    from hopsworks.cli.commands.datasource import _unlisted_hint
+
+    source = DataSource(storage_connector=mock.MagicMock())
+    listed = [
+        DataSource(storage_connector=mock.MagicMock(), group=g, table="orders")
+        for g in ("sales", "archive")
+    ]
+    assert _unlisted_hint([("order", source)], listed) == (
+        " It lists no table 'order'; its tables: archive.orders, sales.orders."
+    )
