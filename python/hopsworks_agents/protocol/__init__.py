@@ -30,7 +30,19 @@ to import it without a web framework installed.
 from __future__ import annotations
 
 import importlib
+import os
 from typing import TYPE_CHECKING, Any
+
+
+#: The switch of the a2a-sdk's own OpenTelemetry instrumentation, which the SDK
+#: reads once, when it is first imported.
+A2A_SDK_TRACING_ENV = "OTEL_INSTRUMENTATION_A2A_SDK_ENABLED"
+# Off unless the author turns it on. The a2a-sdk wraps its internal methods in
+# spans of their own, dozens for one message, named after the qualified method:
+# they bury the agent's turn, its model calls and its tools in a trace, and are
+# most of what a traced A2A agent would store. Set here, in the package every
+# A2A module of ours is under, so it is in place before the a2a-sdk is imported.
+os.environ.setdefault(A2A_SDK_TRACING_ENV, "false")
 
 
 if TYPE_CHECKING:  # pragma: no cover - for type checkers only

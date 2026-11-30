@@ -496,6 +496,14 @@ client = ClientFactory(
 
 The manifest's `a2a` lists `grpc`, `grpc_url`, `hostname`, `url` (the agent's own URL on its hostname, scheme included), `public_card` and, without a hostname, `hostname_off`, and the extended card carries the same.
 
+### What a trace of an A2A turn holds
+
+A turn that arrives over A2A is traced like any other: the turn's span, the model calls and the tools under it, with the caller's trace continued when the request carries one.
+The `a2a-sdk` can also trace itself, wrapping its internal methods in spans of their own, dozens for one message.
+That instrumentation is off in an agent built on this SDK, because those spans bury the agent's own and are most of what a traced A2A agent would store.
+Set `OTEL_INSTRUMENTATION_A2A_SDK_ENABLED=true` on the deployment to turn it on, when debugging the protocol layer itself.
+The `a2a-sdk` reads the variable once, when it is first imported, so a program that imports `a2a` before `hopsworks_agents.protocol` keeps the SDK's own default, which is on.
+
 ### Calling another agent
 
 An agent calls another one with `remote_agent`: a deployment of the same project by name, or any A2A agent by URL.

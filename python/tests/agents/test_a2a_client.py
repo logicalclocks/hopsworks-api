@@ -1003,3 +1003,43 @@ class TestWhatRidesOnACall:
             A2AConfig(delegation_timeout=0)
         assert state_name  # the helpers are the A2A suite's
         assert TaskState.TASK_STATE_COMPLETED
+
+
+class TestTheA2ASdksOwnTracing:
+    """Off unless the author says otherwise: its spans bury the agent's own."""
+
+    @staticmethod
+    def _enabled(env_value):
+        import os
+        import subprocess
+        import sys
+
+        env = dict(os.environ)
+        env.pop("OTEL_INSTRUMENTATION_A2A_SDK_ENABLED", None)
+        if env_value is not None:
+            env["OTEL_INSTRUMENTATION_A2A_SDK_ENABLED"] = env_value
+        code = (
+            "import hopsworks_agents.protocol.a2a, os, a2a.utils.telemetry as t;"
+            "print(os.environ['OTEL_INSTRUMENTATION_A2A_SDK_ENABLED']);"
+            "print(type(t.trace).__name__)"
+        )
+        out = subprocess.run(
+            [sys.executable, "-c", code],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+            cwd=os.path.dirname(os.path.dirname(os.path.dirname(__file__))),
+        ).stdout.split()
+        return out[-2], out[-1]
+
+    def test_it_is_off_when_nothing_is_said(self):
+        value, tracer = self._enabled(None)
+        assert value == "false"
+        # the SDK swaps its tracing for a stand-in that records nothing
+        assert tracer == "_NoOp"
+
+    def test_an_author_turns_it_on(self):
+        value, tracer = self._enabled("true")
+        assert value == "true"
+        assert tracer != "_NoOp"
