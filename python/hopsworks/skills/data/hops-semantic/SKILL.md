@@ -211,7 +211,7 @@ sql = sales.sql(metrics=["revenue"], group_by=["metric_time__month"])
 result = sales.execute(metrics=["revenue"], group_by=["customer__country"])   # the same query, with how it was answered
 result.rows, result.sql, result.build_id, result.truncated, result.cache, result.served_from
 
-rows = sales.query(group_by=["order__order_id", "order__status"], apply_group_by=False, limit=100)   # no metrics: every row, not distinct values
+rows = sales.query(group_by=["order", "order__status"], apply_group_by=False, limit=100)   # no metrics: every row, not distinct values; metric_time would repeat each row per period
 artifact = sales.get_artifact()   # the build's source files, and the feature group and columns behind each semantic model
 ```
 

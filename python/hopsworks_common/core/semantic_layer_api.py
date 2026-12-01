@@ -364,7 +364,7 @@ class SemanticLayerApi:
     ) -> semantic_layer.SemanticFile:
         response = self._file_request(sp, "GET", path, "read", stream=True)
         return semantic_layer.SemanticFile(
-            path=path.strip("/"),
+            path=path,
             size=len(response.content),
             etag=(response.headers.get("ETag") or "").strip('"') or None,
             content=response.content.decode("utf-8"),
@@ -402,12 +402,13 @@ class SemanticLayerApi:
         done: str,
         **kwargs: Any,
     ) -> Any:
+        segments = _file_path_segments(path)
         _client = client._get_instance()
         try:
             return _client._send_request(
                 method,
                 # One URL segment per directory, so that the slashes of the path are not encoded.
-                self._path(sp.id, "files", *path.strip("/").split("/")),
+                self._path(sp.id, "files", *segments),
                 **kwargs,
             )
         except RestAPIError as err:
@@ -827,13 +828,17 @@ class SemanticLayerApi:
                     sp.name,
                     max_rows,
                 )
-            sql = headers.get("X-Semantic-Sql-Base64")
+            truncated = _flag(headers.get("X-Semantic-Truncated"))
+            if at_cap:
+                truncated = True
+            elif truncated is None and max_rows:
+                # The gateway sends the header only when the result was cut, and the result is below the cap.
+                truncated = False
             answered.update(
-                sql=base64.b64decode(sql).decode("utf-8") if sql else None,
-                build_id=int(build_id) if build_id else None,
-                stale=headers.get("X-Semantic-Stale", "").lower() == "true",
-                truncated=at_cap
-                or headers.get("X-Semantic-Truncated", "").lower() == "true",
+                sql=_decoded(sp, "X-Semantic-Sql-Base64", headers, _base64_text),
+                build_id=_decoded(sp, "X-Semantic-Build", headers, int),
+                stale=_flag(headers.get("X-Semantic-Stale")),
+                truncated=truncated,
             )
             return table, answered
         result = _json_of(sp, response)
@@ -847,8 +852,8 @@ class SemanticLayerApi:
         answered.update(
             sql=result.get("sql"),
             build_id=result.get("buildId"),
-            stale=result.get("stale") is True,
-            truncated=result.get("truncated") is True,
+            stale=_flag(result.get("stale")),
+            truncated=_flag(result.get("truncated")),
         )
         return result, answered
 
@@ -861,6 +866,63 @@ def _json_of(
     result = response.json() or {}
     _warn_if_stale(sp, result.get("stale"), result.get("buildId"))
     return result
+
+
+def _flag(value: Any) -> bool | None:
+    """A boolean the gateway sent, as a JSON boolean or a header; `None` when it sent none."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.lower() in ("true", "false"):
+        return value.lower() == "true"
+    return None
+
+
+def _base64_text(value: str) -> str:
+    return base64.b64decode(value, validate=True).decode("utf-8")
+
+
+def _decoded(
+    sp: semantic_layer.SemanticProject,
+    header: str,
+    headers: Mapping[str, str],
+    decode: Callable[[str], Any],
+) -> Any:
+    """A header the rows do not depend on, decoded; `None`, with a warning, when it is absent or malformed."""
+    value = headers.get(header)
+    if not value:
+        return None
+    try:
+        return decode(value)
+    except ValueError:
+        _logger.warning(
+            "Semantic project '%s' answered with a malformed %s header, which is ignored: %r",
+            sp.name,
+            header,
+            value,
+        )
+        return None
+
+
+def _file_path_segments(path: str) -> list[str]:
+    """The URL segments of a definition file's path.
+
+    Raises:
+        ValueError: Unless `path` is relative, names a `.yml` or `.yaml` file, has no empty, `.` or `..` component, and has none of `:`, a backslash, `%`, `;` and control characters.
+    """
+    problem = None
+    if not isinstance(path, str) or not path:
+        problem = "is empty"
+    elif path.startswith("/"):
+        problem = "must be relative to the root path"
+    elif any(c in ":\\%;" or ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in path):
+        problem = "must not contain ':', '\\', '%', ';' or a control character"
+    elif any(part in ("", ".", "..") for part in path.split("/")):
+        problem = "must not have an empty, '.' or '..' component"
+    elif not path.lower().endswith((".yml", ".yaml")):
+        problem = "must name a .yml or .yaml file"
+    if problem is not None:
+        raise ValueError(f"File path {path!r} {problem}.")
+    return path.split("/")
 
 
 def _warn_if_stale(

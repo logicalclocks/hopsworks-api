@@ -363,9 +363,9 @@ class SemanticQueryResult:
 
     `rows` are the rows as [`SemanticProject.query`][hopsworks_common.semantic_layer.SemanticProject.query] returns them, in the `dataframe_type` asked for.
     `sql` is the statement that ran on the query engine.
-    `build_id` is the build that answered, and `stale` is set when that build is older than the project's newest compile.
+    `build_id` is the build that answered, and `stale` is set when the project's newest compile is invalid, failed or still running, so a newer definition may not be served yet; a `PINNED` project that serves an older build after a valid compile is not stale.
     `truncated` is set when the gateway's row cap cut the result; a result returned as an Arrow stream that exactly fills the cap is counted as cut, since the stream cannot say.
-    `cache` is `hit` when the gateway's result cache answered, `miss` when the query ran and its result was stored, and `bypass` when the cache was not used.
+    `cache` is `hit` when the gateway's result cache answered, `miss` when the query ran, its result kept only when it fits in the cache, and `bypass` when the cache was not used.
     `served_from` is `export:<export name>` when the rows were read from an export's feature group instead of being computed from the sources, and `None` otherwise.
     A value the gateway did not send is `None`, as `cache` is on an Arrow answer from a gateway older than 5.3.
     """
@@ -802,28 +802,33 @@ class SemanticProject:
             ```python
             artifact = sales.get_artifact()
             for model, relation in artifact["relations"].items():
-                print(model, relation["table"], relation["featureGroupId"])
+                print(model, relation["table"], relation.get("featureGroupId"))
             ```
 
         Parameters:
-            build_id: Id of a `VALID` build of this project; by default the build that answers queries.
+            build_id: Id of a `VALID` build of this project; by default the build that answers queries, read from the backend, so this object's `current_build_id` is updated too.
 
         Returns:
-            A dict with `formatVersion`, `format` (`DBT`, `NATIVE` or `MANIFEST_JSON`), `files` (a list of `{"path", "content"}`, every source file as compiled), `relations` (semantic model name to `{"catalog", "schema", "table", "columns", "featureGroupId", "eventTime"}`, with `columns` a dict of column name to type), `timeSpines` (grain to such a relation) and `issues` (the build's warnings).
+            A dict with `formatVersion`, `format` (`DBT`, `NATIVE` or `MANIFEST_JSON`), `files` (a list of `{"path", "content"}`, every source file as compiled), `relations` (semantic model name to `{"catalog", "schema", "table", "columns"}`, with `columns` a dict of column name to type, `featureGroupId` only when the relation is a feature group and `eventTime` only when it has an event time), `timeSpines` (grain to such a relation, only from format version 2 on) and `issues` (the build's warnings).
 
         Raises:
             hopsworks.client.exceptions.SemanticLayerException: If `build_id` is not given and the project has no build that answers queries.
-            hopsworks.client.exceptions.RestAPIError: If the build does not exist, is not valid and so has no artifact, or the backend encounters another error.
+            hopsworks.client.exceptions.RestAPIError: If the build is not one of this project's, is not valid and so has no artifact, or the backend encounters another error.
         """
+        api = self._semantic_layer_api
         if build_id is None:
+            self.update_from_response_json(api._get(self, None))
             build_id = self._current_build_id
-        if build_id is None:
-            raise SemanticLayerException(
-                f"Semantic project '{self._name}' has no valid build yet, so there is "
-                "no artifact to read. Compile it and fix its errors first.",
-                error_code="SEMANTIC_LAYER_NO_VALID_BUILD",
-            )
-        return self._semantic_layer_api._artifact(build_id)
+            if build_id is None:
+                raise SemanticLayerException(
+                    f"Semantic project '{self._name}' has no valid build yet, so there is "
+                    "no artifact to read. Compile it and fix its errors first.",
+                    error_code="SEMANTIC_LAYER_NO_VALID_BUILD",
+                )
+        else:
+            # Looked up through this semantic project first, so a build of another one is refused.
+            api._get_build(self, build_id)
+        return api._artifact(build_id)
 
     # endregion
 
@@ -889,7 +894,8 @@ class SemanticProject:
             The file, with `content` and `etag` filled.
 
         Raises:
-            hopsworks.client.exceptions.SemanticLayerException: With status 404 if the file does not exist, 400 for a path that is not a `.yml` or `.yaml` file under the root path, or if the backend refuses the request for another reason.
+            ValueError: Before any request, for a `path` that is not relative, does not end in `.yml` or `.yaml`, has an empty, `.` or `..` component, or contains `:`, a backslash, `%`, `;` or a control character.
+            hopsworks.client.exceptions.SemanticLayerException: With status 404 if the file does not exist, 400 for a path in a directory a compile does not read, or if the backend refuses the request for another reason.
         """
         return self._semantic_layer_api._read_file(self, path)
 
@@ -921,6 +927,7 @@ class SemanticProject:
             The file as saved, with its new `etag`.
 
         Raises:
+            ValueError: Before any request, for a `path` that [`read_file`][hopsworks_common.semantic_layer.SemanticProject.read_file] refuses.
             hopsworks.client.exceptions.SemanticLayerException:
                 With status 412 when the file is not the version `etag` names or, for a create, exists already; nothing was written, so read the file again and repeat the change.
                 With status 409 when the project's files cannot be changed here, and 400 for a refused path or content.
@@ -939,6 +946,7 @@ class SemanticProject:
             etag: The file's ETag, to delete only that version, or `"*"` to delete whatever version exists.
 
         Raises:
+            ValueError: Before any request, for a `path` that [`read_file`][hopsworks_common.semantic_layer.SemanticProject.read_file] refuses.
             hopsworks.client.exceptions.SemanticLayerException:
                 With status 412 when the file is not the version `etag` names or no longer exists; nothing was deleted.
                 With status 409 when the project's files cannot be changed here.
@@ -1199,6 +1207,7 @@ class SemanticProject:
 
         A query without metrics lists the distinct values of its group-bys under its filters, read from the semantic model that reaches them all with the fewest joins; `having` and `group_limit` do not apply to it.
         With `apply_group_by=False` it lists every row instead, one per row of that semantic model, which is how to read rows and not aggregates through the semantic layer.
+        `metric_time` among its group-bys comes from the time spine, cross joined to the rows, so each row then repeats once per time spine period the query keeps; group by the model's own time dimension, such as `order__order_ts__day`, to keep one per row.
 
         Example: Run a saved query by month instead of its own grain
             ```python
@@ -1227,7 +1236,7 @@ class SemanticProject:
                 It keeps `metric_time` from `start` through `end`, both inclusive, each truncated to the query's time grain: a monthly query ending `2026-02-01` includes all of February.
             group_limit: Keep only the top groups, as a dict `{"group_by", "top", "metric", "descending"}`, for example the five countries with the most revenue.
             saved_query: Name of a saved query to run, from [`list_saved_queries`][hopsworks_common.semantic_layer.SemanticProject.list_saved_queries].
-            apply_group_by: `False` on a query without metrics keeps every row, where the default returns each combination of group-by values once.
+            apply_group_by: `False` on a query without metrics keeps every row, where the default returns each combination of group-by values once; with `metric_time` among the group-bys each row repeats once per time spine period.
 
         Returns:
             The SQL statement.
@@ -1292,7 +1301,7 @@ class SemanticProject:
         Example: List rows instead of aggregates
             ```python
             rows = sales.query(
-                group_by=["order__order_id", "order__status", "order__order_ts__day"],
+                group_by=["order", "order__status", "order__order_ts__day"],
                 filters=[("order__status", "=", "open")],
                 apply_group_by=False,
                 limit=100,
@@ -1313,7 +1322,7 @@ class SemanticProject:
             dataframe_type: `pandas`, `polars`, `pyarrow`, or `python` for a list of rows, each a dict keyed by column name.
             saved_query: Name of a saved query to run, from [`list_saved_queries`][hopsworks_common.semantic_layer.SemanticProject.list_saved_queries].
             read_cache: Whether the gateway may answer from its result cache; `False` always runs the query on the engine.
-            apply_group_by: `False` on a query without metrics keeps every row, where the default returns each combination of group-by values once.
+            apply_group_by: `False` on a query without metrics keeps every row, where the default returns each combination of group-by values once; with `metric_time` among the group-bys each row repeats once per time spine period.
 
         Returns:
             The rows, one column per group-by and metric.
@@ -1387,7 +1396,7 @@ class SemanticProject:
             dataframe_type: `pandas`, `polars`, `pyarrow`, or `python` for a list of rows, each a dict keyed by column name.
             saved_query: Name of a saved query to run, from [`list_saved_queries`][hopsworks_common.semantic_layer.SemanticProject.list_saved_queries].
             read_cache: Whether the gateway may answer from its result cache; `False` always runs the query on the engine.
-            apply_group_by: `False` on a query without metrics keeps every row, where the default returns each combination of group-by values once.
+            apply_group_by: `False` on a query without metrics keeps every row, where the default returns each combination of group-by values once; with `metric_time` among the group-bys each row repeats once per time spine period.
 
         Returns:
             The rows, and the SQL, build, truncation, cache outcome and export of the run.

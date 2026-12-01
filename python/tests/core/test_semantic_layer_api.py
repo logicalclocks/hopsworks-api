@@ -21,12 +21,13 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from unittest.mock import MagicMock
+from urllib.parse import quote
 
 import pandas as pd
 import pyarrow as pa
 import pytest
 import requests
-from hopsworks_common.client import auth
+from hopsworks_common.client import auth, base
 from hopsworks_common.client.exceptions import (
     RestAPIError,
     SemanticBuildException,
@@ -514,7 +515,7 @@ class TestDefinitionFiles:
             headers={"ETag": '"bb"'},
         )
 
-        file = sales.read_file("/models/metrics.yml")
+        file = sales.read_file("models/metrics.yml")
 
         call = http._send_request.call_args
         # One segment per directory: an encoded slash would name another file.
@@ -635,6 +636,79 @@ class TestDefinitionFiles:
         assert "Why." in str(err.value)
 
 
+class TestFilePaths:
+    """The URL a file request sends, as the client prepares it, and the paths refused before any request."""
+
+    @pytest.fixture
+    def sent(self, http, sales, mocker):
+        """The requests the real client prepares and sends, each answered 200 with an empty body."""
+        real = base.Client()
+        real._connected = True
+        real._base_url = "https://hopsworks.example.com:443"
+        real._auth = None
+        real._verify = False
+        real._session = requests.Session()
+        requests_sent = []
+
+        def send(prepared, **kwargs):
+            requests_sent.append(prepared)
+            return _response(content=b"a: 1\n", content_type="text/plain")
+
+        mocker.patch.object(real._session, "send", side_effect=send)
+        mocker.patch("hopsworks_common.client._get_instance", return_value=real)
+        return requests_sent
+
+    FILES_URL = "https://hopsworks.example.com/hopsworks-api/api/project/119/semantic/projects/7/files/"
+
+    @pytest.mark.parametrize(
+        "path",
+        ["models/metrics.yml", "dbt_project.yaml", "models/ünits sold.YML"],
+    )
+    def test_a_valid_path_is_one_segment_per_component(self, sales, sent, path):
+        sales.read_file(path)
+
+        assert len(sent) == 1
+        assert sent[0].url == self.FILES_URL + "/".join(
+            quote(part) for part in path.split("/")
+        )
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "",
+            "/models/metrics.yml",
+            "models/metrics.yml/",
+            "models//metrics.yml",
+            "./metrics.yml",
+            "models/../dbt_project.yml",
+            "../other/metrics.yml",
+            "models/..",
+            "models;draft/metrics.yml",
+            "models/metrics.yml;v=1",
+            "models\\metrics.yml",
+            "models/%2e%2e/metrics.yml",
+            "s3://bucket/metrics.yml",
+            "models/metr\nics.yml",
+            "models/metrics.json",
+            "models",
+        ],
+    )
+    @pytest.mark.parametrize(
+        "call",
+        [
+            lambda sp, path: sp.read_file(path),
+            lambda sp, path: sp.save_file(path, "a: 1\n"),
+            lambda sp, path: sp.delete_file(path, "bb"),
+        ],
+        ids=["read", "save", "delete"],
+    )
+    def test_an_invalid_path_raises_before_any_request(self, sales, sent, path, call):
+        with pytest.raises(ValueError, match="File path"):
+            call(sales, path)
+
+        assert sent == []
+
+
 class TestArtifact:
     ARTIFACT = {
         "formatVersion": 2,
@@ -654,40 +728,59 @@ class TestArtifact:
         "issues": [],
     }
 
-    def test_the_artifact_of_the_build_that_answers_queries(self, http, sales):
-        http._send_request.return_value = self.ARTIFACT
+    def test_the_artifact_of_the_build_that_answers_queries_now(self, http, sales):
+        http._send_request.reset_mock()
+        # Another client promoted build 13 since this handle was fetched with build 12.
+        http._send_request.side_effect = [
+            {**SP_JSON, "currentBuildId": 13},
+            self.ARTIFACT,
+        ]
 
         artifact = sales.get_artifact()
 
-        assert http._send_request.call_args.args == (
-            "GET",
-            ["semantic", "builds", 12, "artifact"],
-        )
+        assert [c.args for c in http._send_request.call_args_list] == [
+            ("GET", ["project", 119, "semantic", "projects", 7]),
+            ("GET", ["semantic", "builds", 13, "artifact"]),
+        ]
         assert artifact["relations"]["orders"]["featureGroupId"] == 11
+        assert sales.current_build_id == 13
 
-    def test_the_artifact_of_a_named_build(self, http, sales):
-        http._send_request.return_value = self.ARTIFACT
+    def test_the_artifact_of_a_named_build_of_this_project(self, http, sales):
+        http._send_request.reset_mock()
+        http._send_request.side_effect = [
+            {"id": 9, "semanticProjectId": 7, "status": "VALID"},
+            self.ARTIFACT,
+        ]
 
         sales.get_artifact(9)
 
-        assert http._send_request.call_args.args[1] == [
-            "semantic",
-            "builds",
-            9,
-            "artifact",
+        assert [c.args for c in http._send_request.call_args_list] == [
+            ("GET", ["project", 119, "semantic", "projects", 7, "builds", 9]),
+            ("GET", ["semantic", "builds", 9, "artifact"]),
         ]
 
-    def test_a_project_without_a_valid_build_has_no_artifact(self, http):
-        http._send_request.return_value = {
-            "items": [{**SP_JSON, "currentBuildId": None}]
-        }
-        unbuilt = SemanticLayerApi().get_project("sales")
+    def test_a_build_of_another_semantic_project_is_not_read(self, http, sales):
+        http._send_request.reset_mock()
+        http._send_request.side_effect = _refusal(
+            404, 600002, "The semantic build was not found", None
+        )
+
+        with pytest.raises(RestAPIError):
+            sales.get_artifact(41)
+
+        assert http._send_request.call_count == 1
+        assert http._send_request.call_args.args[1][-1] == 41
+
+    def test_a_project_without_a_valid_build_has_no_artifact(self, http, sales):
+        http._send_request.return_value = {**SP_JSON, "currentBuildId": None}
         http._send_request.reset_mock()
 
         with pytest.raises(SemanticLayerException, match="no valid build yet"):
-            unbuilt.get_artifact()
+            sales.get_artifact()
 
-        http._send_request.assert_not_called()
+        assert [c.args for c in http._send_request.call_args_list] == [
+            ("GET", ["project", 119, "semantic", "projects", 7])
+        ]
 
 
 def _control_plane(*builds):
@@ -1703,7 +1796,52 @@ class TestExecute:
         result = sales.execute(["revenue"])
 
         assert (result.sql, result.build_id, result.cache) == (None, None, None)
-        assert (result.stale, result.truncated) == (False, False)
+        assert (result.stale, result.truncated) == (None, None)
+
+    def test_an_arrow_answer_below_the_cap_is_complete(self, http, sales):
+        http._session.request.return_value = self._arrow(
+            **{"X-Semantic-Max-Rows": "1000000", "X-Semantic-Stale": "true"}
+        )
+
+        result = sales.execute(["revenue"])
+
+        assert (result.stale, result.truncated) == (True, False)
+
+    def test_a_json_answer_without_the_flags_leaves_them_none(
+        self, http, sales, mocker
+    ):
+        mocker.patch("hopsworks_common.semantic_layer.HAS_PYARROW", False)
+        http._session.request.return_value = _response(
+            body={
+                "columns": [{"name": "revenue", "type": "DOUBLE"}],
+                "rows": [[1.0]],
+                "rowCount": 1,
+            }
+        )
+
+        result = sales.execute(["revenue"])
+
+        assert (result.stale, result.truncated, result.build_id) == (None, None, None)
+
+    def test_malformed_headers_leave_their_values_none_and_keep_the_rows(
+        self, http, sales, caplog
+    ):
+        http._session.request.return_value = self._arrow(
+            **{
+                "X-Semantic-Sql-Base64": "not base64!",
+                "X-Semantic-Build": "twelve",
+                "X-Semantic-Cache": "hit",
+            }
+        )
+
+        with caplog.at_level(logging.WARNING):
+            result = sales.execute(["revenue"], dataframe_type="python")
+            rows = sales.query(["revenue"], dataframe_type="python")
+
+        assert result.rows == rows == [{"revenue": 1.0}, {"revenue": 1.0}]
+        assert (result.sql, result.build_id, result.cache) == (None, None, "hit")
+        assert "malformed X-Semantic-Sql-Base64" in caplog.text
+        assert "malformed X-Semantic-Build" in caplog.text
 
     def test_a_json_answer_says_it_in_its_body_and_headers(self, http, sales, mocker):
         mocker.patch("hopsworks_common.semantic_layer.HAS_PYARROW", False)

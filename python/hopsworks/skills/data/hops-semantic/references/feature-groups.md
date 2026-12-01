@@ -11,7 +11,8 @@ A private catalog never resolves, and a data source whose members provide their 
 An external feature group over a SQL query or a path, a spine group, and any other table do not resolve; `hops semantic init --from-fg` refuses the first two before it creates anything.
 Every `expr` is checked against the feature group's columns at compile time.
 The compiler links the FG `event_time` to the model's time dimension on that column, adding one at `day` grain named after the column when none is declared, and a measure with no `agg_time_dimension`, its own or in `defaults`, aggregates over it.
-Declare the time dimension for a finer grain, and set `agg_time_dimension` only to aggregate over another time; an `EVENT_TIME` warning means the link clashed with another element's name or the column is not a date or timestamp.
+Declare the time dimension for a finer grain, and set `agg_time_dimension` only to aggregate over another time.
+An `EVENT_TIME` warning means the link clashed with another element's name or the column is not a date or timestamp; each measure then needs an `agg_time_dimension`, else `AGG_TIME_DIMENSION`: declare a time dimension on the column under another name for a clash, or one whose `expr` converts it to a date or timestamp for another type.
 
 ## A feature group without a time of its own
 
