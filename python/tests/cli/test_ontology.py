@@ -761,12 +761,24 @@ def test_an_air_gapped_cluster_is_told_to_put_the_model_into_the_registry(
     message = str(raised.value)
     for expected in [
         f"{E5_BASE[0]} at revision {E5_BASE[1]} is not in this project's Model Registry",
-        "cannot download it from Hugging Face (huggingface.co did not answer within 10 s)",
+        "cannot download it from Hugging Face (huggingface.co could not be reached: ConnectionError)",
         "save it as a Python model named multilingual_e5_base",
         "before the app can run",
         "Or choose another embedding model in the factory.",
     ]:
         assert expected in message
+
+
+def test_a_silent_hugging_face_is_reported_as_a_timeout(model_source):
+    module, reach = model_source
+    reach.side_effect = module.requests.ConnectTimeout("timed out")
+
+    with pytest.raises(module.ModelUnavailable) as raised:
+        module.model_for(
+            _registry(), "multilingual_e5_base", repo=E5_BASE[0], revision=E5_BASE[1]
+        )
+
+    assert "(huggingface.co did not answer within 10 s)" in str(raised.value)
 
 
 def test_a_failed_import_counts_as_a_cluster_that_cannot_download(model_source):

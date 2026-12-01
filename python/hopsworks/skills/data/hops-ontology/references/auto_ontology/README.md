@@ -289,9 +289,10 @@ On 2 cores e5-base embeds about 5 texts per second and e5-small about 25: a firs
 A chat question asked during a build goes before the build's next pass, so each of its embedding calls waits at most for the pass in progress, which is sized to take under a second with e5-base on 2 cores.
 Cloning the environment, and an import of the model from Hugging Face, 1.1 GB for e5-base, take several minutes: say so before it starts.
 With any of these models entity resolution joins two spellings by its rules or by the LLM's decision, and never on their embeddings' similarity alone: no threshold was measured for them, and e5-base scores two different customers of one chain 0.97.
-When the predictor script shipped with the skill differs from the deployed one, or the deployment's environment from the row's prefixes, the block below saves the deployment, which replaces its instances one by one, about a minute each; the deployment is shared by the project's systems, so say so first.
+When the predictor script shipped with the skill differs from the one the deployment's instances started with, whose hash the deployment's `EMBEDDING_PREDICTOR_SHA256` records, or the deployment's environment from the row's prefixes, the block below saves the deployment, which replaces its instances one by one, about a minute each; the deployment is shared by the project's systems, so say so first.
 
 ```python
+import hashlib
 import os
 import sys
 
@@ -332,17 +333,13 @@ if not datasets.exists(SCRIPTS):
     datasets.mkdir(SCRIPTS)
 script = f"/Projects/{project.name}/{SCRIPTS}/embedding_predictor.py"
 with open(f"{REF}/embedding_predictor.py", "rb") as shipped:
-    predictor = shipped.read()
-deployed = datasets.read_content(script) if datasets.exists(f"{SCRIPTS}/embedding_predictor.py") else None
+    predictor_sha256 = hashlib.sha256(shipped.read()).hexdigest()
 datasets.upload(f"{REF}/embedding_predictor.py", SCRIPTS, overwrite=True)
 # One worker per instance: the predictor gives every core to one copy of the model.
-wanted = {"KSERVE_WORKERS": "1", **PREFIXES}
+# The hash records the script the instances started with: they run a copy made when the deployment was saved, and the file in SCRIPTS is shared by every CPU embedding deployment.
+wanted = {"KSERVE_WORKERS": "1", "EMBEDDING_PREDICTOR_SHA256": predictor_sha256, **PREFIXES}
 deployment = ms.get_deployment(NAME)
-if deployment is not None and (
-    deployed is None
-    or deployed.content != predictor
-    or any((deployment.env_vars or {}).get(k) != v for k, v in wanted.items())
-):
+if deployment is not None and any((deployment.env_vars or {}).get(k) != v for k, v in wanted.items()):
     # A deployment reads its script and environment when an instance starts: saving it replaces the instances one by one.
     deployment.script_file = script
     deployment.env_vars = {**(deployment.env_vars or {}), **wanted}
@@ -388,7 +385,7 @@ serving:
 ```
 
 For a registry model, `revisions` gives way to `prefixes: {query: <prefix>, passage: <prefix>}`, and `embedding_model` and the deployment entry name the registry name, the version served and the deployment `deployment_name` gives it.
-A model whose revision is not verified adds `revision_verified: false` to the block.
+A model of a pinned row whose revision is not verified adds `revision_verified: false` to the block; a registry model has no pinned revision and records none.
 With local LLM roles beside it, the `nemotronllm` entry and `model` are recorded as well.
 
 ### A model the cluster cannot download
@@ -402,17 +399,28 @@ When the registry has no version and the import is not possible, `model_for` rai
 They put it there under the registry name of its row above before the app can run, as below; or they choose another model in the factory: for embeddings, a model on the LLM gateway, which in an air-gapped install serves an embedding model hosted in Hopsworks, or a sentence-transformers model already in the Model Registry (`embedding_deployment_model: registry`).
 Nothing after the models phase runs until then; the build resumes at `models`.
 
-On a machine with internet access, download the model directory at the pinned revision, here e5-base without its ONNX, OpenVINO and PyTorch-format copies of the weights:
+On a machine with internet access, download the model directory at the pinned revision, here e5-base, keeping only the safetensors weights: the other formats are copies of the same weights, and the download's cache directory is not part of the model:
 
 ```python
+import shutil
+from pathlib import Path
+
 from huggingface_hub import snapshot_download
 
-snapshot_download(
+directory = snapshot_download(
     "intfloat/multilingual-e5-base",
     revision="d128750597153bb5987e10b1c3493a34e5a4502a",
     local_dir="multilingual-e5-base",
-    ignore_patterns=["onnx/*", "openvino/*", "pytorch_model.bin"],
+    ignore_patterns=[
+        "onnx/*",
+        "openvino/*",
+        "pytorch_model.bin",
+        "tf_model.h5",
+        "rust_model.ot",
+        "flax_model.msgpack",
+    ],
 )
+shutil.rmtree(Path(directory) / ".cache", ignore_errors=True)
 ```
 
 Bring the directory into the project, such as to `Resources/multilingual-e5-base`, and save it as a Python model under the registry name, with the repository and the revision in its description, from a terminal or a notebook of the project:

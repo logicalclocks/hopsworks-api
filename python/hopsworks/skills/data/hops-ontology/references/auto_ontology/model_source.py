@@ -65,15 +65,10 @@ def model_for(
             f"Save the sentence-transformers model directory there as a Python model named {registry_name} before the app can run, "
             f"or choose another {role} in the factory."
         )
-    if not _answers(repo, revision):
+    unreachable = _unreachable_reason(repo, revision)
+    if unreachable is not None:
         raise ModelUnavailable(
-            _unreachable(
-                repo,
-                revision,
-                registry_name,
-                role,
-                f"huggingface.co did not answer within {REACH_SECONDS} s",
-            )
+            _unreachable(repo, revision, registry_name, role, unreachable)
         )
     try:
         return mr.hf_download(repo, hf_token=hf_token, revision=revision), True
@@ -91,15 +86,18 @@ def deployment_name(registry_name):
     return "mr" + re.sub(r"[^a-z0-9]", "", registry_name.lower())[:24] + "embed"
 
 
-def _answers(repo, revision):
+def _unreachable_reason(repo, revision):
+    """Why `huggingface.co` cannot be reached from here, or None when it answers at all."""
     try:
         requests.get(
             f"https://huggingface.co/api/models/{repo}/revision/{revision}",
             timeout=REACH_SECONDS,
         )
-    except requests.RequestException:
-        return False
-    return True
+    except requests.Timeout:
+        return f"huggingface.co did not answer within {REACH_SECONDS} s"
+    except requests.RequestException as e:
+        return f"huggingface.co could not be reached: {type(e).__name__}"
+    return None
 
 
 def _unreachable(repo, revision, registry_name, role, reason):
