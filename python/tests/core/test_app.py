@@ -561,6 +561,29 @@ class TestAppTables:
         assert (notes["on_disk"], notes["in_memory"]) == (True, False)
         assert (settings["on_disk"], settings["in_memory"]) == (False, True)
         assert "in_memory" not in later
+        assert (notes["onDisk"], settings["onDisk"]) == (True, False)
+        assert "onDisk" not in later
+
+    def test_get_tables_keeps_on_disk_under_its_earlier_key(self, mocker):
+        app = self._app(mocker, managedDb=True, tablePrefix="app_reviews__")
+        # A backend from before in-memory app tables sends onDisk only.
+        mocker.patch.object(
+            AppApi,
+            "_get_tables",
+            return_value=[
+                {
+                    "name": "app_reviews__notes",
+                    "registered": "2026-11-01T10:00:00Z",
+                    "created": True,
+                    "rows": 3,
+                    "onDisk": True,
+                }
+            ],
+        )
+        (notes,) = app.get_tables()
+        assert notes["onDisk"] is True
+        assert notes["on_disk"] is True
+        assert "in_memory" not in notes
 
     def test_get_table_says_where_the_table_is_stored(self, mocker):
         app = self._app(mocker, managedDb=True, tablePrefix="app_reviews__")
