@@ -106,6 +106,34 @@ class HandlerContext:
         self._claimed = False
         # the turn asked a person and is waiting: the record is fresh, not held
         self._paused = False
+        # The app's A2A side, for a call to another agent made from this turn
+        # (remote_agent): where its records are kept and its notifications land.
+        self._a2a: Any = None
+        # how many calls this turn made to each remote agent, which names a
+        # call the same way on every run of the turn
+        self._delegations_made: dict[str, int] = {}
+        # whether this turn looked at what earlier turns left recorded
+        self._delegations_checked = False
+        # what earlier runs of this turn asked of each remote agent, the calls
+        # of those this run has taken up, and the place its next new call gets
+        self._delegations_prior: dict[str, list[Any]] = {}
+        self._delegations_claimed: set[str] = set()
+        self._delegations_next: dict[str, int] = {}
+        # one call at a time decides which earlier call it is
+        self._delegations_lock = asyncio.Lock()
+        # the calls of this run by the record they file under, each with the
+        # future of its outcome: a second call under the same key waits for
+        # the first instead of sending the message again
+        self._delegations_inflight: dict[str, Any] = {}
+        # Whether the app keeps its callers apart (memory_routes=False): what
+        # this turn asks of other agents is then filed and named per caller,
+        # whether or not the app serves A2A itself.
+        self._private = False
+        # Questions a tool of this turn has for a person, asked where raising
+        # would not reach the handler (a framework that turns a tool's
+        # exception into a message for the model): the turn pauses with them
+        # once the handler returns.
+        self._deferred_interrupts: list[dict[str, Any]] = []
         # the turn's root OTel span, set by the route when tracing is active.
         # None when untraced, so every read must tolerate it.
         self._span: Any = None

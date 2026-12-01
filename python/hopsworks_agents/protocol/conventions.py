@@ -187,6 +187,9 @@ EVAL_TASK_ID = "hopsworks.eval.task_id"
 EVAL_TASK_VERSION = "hopsworks.eval.task_version"
 EVAL_TRIAL_ID = "hopsworks.eval.trial_id"
 EVAL_TRIAL_INDEX = "hopsworks.eval.trial_index"
+# The platform's signed word that the deployment a run targets passes a trial
+# on to the agent it calls: a compact JWS, issued to that deployment alone.
+EVAL_DELEGATION = "hopsworks.eval.delegation"
 
 # Baggage crosses the network from whoever called the agent, so it is only as
 # trustworthy as the caller. The span processor copies entries under these

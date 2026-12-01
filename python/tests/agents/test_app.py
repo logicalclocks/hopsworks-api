@@ -87,6 +87,7 @@ class TestManifestAndHealth:
             "agent_card": "/.well-known/agent-card.json",
             "a2a": "/a2a",
             "a2a_rest": "/a2a/rest",
+            "a2a_notifications": "/a2a/notifications",
         }
         capabilities = manifest["capabilities"]
         # AG-UI's AgentCapabilities, so an AG-UI client can read it as it is
