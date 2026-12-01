@@ -72,7 +72,7 @@ hopsworks = "hopsworks.cli.main:main"
 
 [project.optional-dependencies]
 python = [
-    "pyarrow>=17.0,<26",
+    "pyarrow>=17.0,<27",
     "confluent-kafka<=2.15.1",
     "fastavro>=1.4.11,<=1.12.1",
     "tqdm",
@@ -82,6 +82,9 @@ python = [
 ]
 sqlalchemy-1 = [
     "pandas<2.2.0; python_version < '3.13'",
+    # SQLAlchemy 1 resolves pandas<2.2 and NumPy 1, and pyarrow 26 only imports
+    # with NumPy 2 without declaring it.
+    "pyarrow<26",
     "sqlalchemy<2.0.0",
 ]
 great-expectations = ["great_expectations>=0.18.12,<=1.24.0"]
@@ -94,6 +97,10 @@ dev-no-opt = [
     # project.get_agent_serving() is documented as working on the core
     # dependencies alone. They are in [dev], where the agent tests run.
     "hopsworks[python,trino,terminal]",
+    # Test the newest pyarrow: uv locks one version for every extra, and the
+    # NumPy 1 extras hold pyarrow below 26, which only imports with NumPy 2.
+    "pyarrow>=26; python_version >= '3.11'",
+    "numpy>=2; python_version >= '3.11'",
     "httpx",
     "pytest==7.4.4",
     "pytest-mock==3.12.0",
@@ -126,6 +133,9 @@ dev-pandas1 = [
     "moto[s3]==5.0.0",
     "pandas<=1.5.3; python_version < '3.12'",
     "numpy<2; python_version < '3.12'",
+    # SQLAlchemy 1 keeps NumPy 1 on every Python, and pyarrow 26 only imports
+    # with NumPy 2 without declaring it.
+    "pyarrow<26",
     "sqlalchemy<=1.4.48",
     "delta-spark==4.3.1",
 ]
@@ -144,7 +154,7 @@ dev = [
 ]
 polars = [
     "polars>=0.20.31,<=1.40.1",
-    "pyarrow>=17.0,<26",
+    "pyarrow>=17.0,<27",
 ]
 openai = [
     "openai>=1.55.3,<4",
