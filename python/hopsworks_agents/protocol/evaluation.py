@@ -75,6 +75,9 @@ class EvalTrial:
     task_version: str = ""
     trial_id: str = ""
     trial_index: int | None = None
+    #: The deployment the run targets, when this turn was asked for by that
+    #: deployment's agent during a trial rather than by the runner itself.
+    delegated_from: str = ""
 
 
 _current: contextvars.ContextVar[EvalTrial | None] = contextvars.ContextVar(
@@ -143,7 +146,30 @@ _FIELDS = {
     conventions.EVAL_TASK_VERSION: "task_version",
     conventions.EVAL_TRIAL_ID: "trial_id",
     conventions.EVAL_TRIAL_INDEX: "trial_index",
+    conventions.EVAL_DELEGATED_FROM: "delegated_from",
 }
+
+
+def _delegated(baggage: str) -> str:
+    """A ``baggage`` header as it leaves for another agent: an evaluation's ids with the deployment the run targets.
+
+    A trial of this deployment that calls another agent is still that trial
+    there; the other agent accepts the run because the deployment it targets
+    is the one that called (see :class:`RunVerifier`).
+    Baggage that names no run, or already says whose run it is (a call
+    further down the same chain), is passed as it is.
+    """
+    deployment = (os.environ.get("DEPLOYMENT_ID") or "").strip()
+    if not deployment:
+        return baggage
+    keys = {
+        unquote(member.split(";", 1)[0].split("=", 1)[0].strip())
+        for member in baggage.split(",")
+        if "=" in member
+    }
+    if conventions.EVAL_RUN_ID not in keys or conventions.EVAL_DELEGATED_FROM in keys:
+        return baggage
+    return f"{baggage},{conventions.EVAL_DELEGATED_FROM}={deployment}"
 
 
 @public
@@ -214,7 +240,13 @@ class RunVerifier:
     """Checks a claimed run with Hopsworks before a turn is treated as one.
 
     A run is accepted when Hopsworks knows it, it is still going, and it
-    targets this deployment. Accepted runs are remembered for
+    targets this deployment, or targets the deployment the request says
+    called this one (a delegated trial: the agent under evaluation asked this
+    agent for something, see ``_delegated``). The run is looked up in this
+    deployment's own project, so only an agent of the project can delegate a
+    trial, and a turn accepted that way is a trial of that other deployment's
+    run and nothing more: a run that targets some third deployment is refused
+    as before. Accepted runs are remembered for
     :data:`ACCEPTANCE_TTL_S`, so a suite of a hundred tasks costs one lookup
     rather than a hundred without the answer standing for ever -- a run that
     finished, or was stopped, stops being a licence to skip production side
@@ -241,8 +273,11 @@ class RunVerifier:
     @public
     def verify(self, trial: EvalTrial) -> bool:
         now = self._now()
+        # a run accepted for the deployment it targets is not thereby
+        # accepted as delegated, nor the other way round
+        accepted_as = f"{trial.run_id}\x1f{trial.delegated_from}"
         with self._lock:
-            until = self._accepted.get(trial.run_id)
+            until = self._accepted.get(accepted_as)
             if until is not None and until > now:
                 return True
         try:
@@ -268,7 +303,10 @@ class RunVerifier:
         if target is None:
             log.warning("evaluation run %s names no deployment", trial.run_id)
             return False
-        if deployment and str(target) != str(deployment):
+        delegated = bool(trial.delegated_from) and str(target) == str(
+            trial.delegated_from
+        )
+        if deployment and str(target) != str(deployment) and not delegated:
             log.warning(
                 "evaluation run %s targets deployment %s, not this one (%s)",
                 trial.run_id,
@@ -286,7 +324,7 @@ class RunVerifier:
                 trial.run_id,
             )
         with self._lock:
-            self._accepted[trial.run_id] = now + ACCEPTANCE_TTL_S
+            self._accepted[accepted_as] = now + ACCEPTANCE_TTL_S
         return True
 
 

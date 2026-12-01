@@ -187,6 +187,9 @@ EVAL_TASK_ID = "hopsworks.eval.task_id"
 EVAL_TASK_VERSION = "hopsworks.eval.task_version"
 EVAL_TRIAL_ID = "hopsworks.eval.trial_id"
 EVAL_TRIAL_INDEX = "hopsworks.eval.trial_index"
+# The deployment a run targets, said by that deployment when a turn of the run
+# calls another agent: the other agent checks the run against it.
+EVAL_DELEGATED_FROM = "hopsworks.eval.delegated_from"
 
 # Baggage crosses the network from whoever called the agent, so it is only as
 # trustworthy as the caller. The span processor copies entries under these

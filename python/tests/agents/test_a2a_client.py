@@ -119,6 +119,17 @@ async def answer_of(app, text, *, context_id, task_id=None, parts=None):
     )
 
 
+async def until(read, holds, timeout=5.0):
+    """Read until what is read holds; what was read last."""
+    deadline = asyncio.get_running_loop().time() + timeout
+    while True:
+        found = await read()
+        if holds(found) or asyncio.get_running_loop().time() > deadline:
+            assert holds(found), found
+            return found
+        await asyncio.sleep(0.02)
+
+
 def reply_text(task):
     return "".join(
         p.text for a in task.artifacts if a.artifact_id == "response" for p in a.parts
@@ -469,7 +480,11 @@ class TestATurnThatRunsAgain:
             outer = outer_app(chat)
             done = await answer_of(outer, "go", context_id="c1")
             assert state_name(done) == "TASK_STATE_COMPLETED"
-            assert not outer._a2a.delegations._records
+            # dropped once the task's final state is stored
+            await until(
+                lambda: asyncio.sleep(0, dict(outer._a2a.delegations._records)),
+                lambda found: not found,
+            )
             # the next task of the conversation asks again
             await answer_of(outer, "go", context_id="c1")
             assert inner.seen == ["price it", "price it"]
@@ -540,8 +555,8 @@ class TestATurnThatRunsAgain:
                 done = await answer_of(outer, "yes", context_id="c1", task_id=paused.id)
                 assert reply_text(done) == "inner says price it, accepted: yes"
                 assert inner.seen == ["price it"]
-                # the finished turn's record is gone from the table
-                assert await rows() == []
+                # the finished turn's record goes once its final state is stored
+                await until(rows, lambda found: found == [])
             finally:
                 await outer._a2a.stores._close()
 
@@ -592,7 +607,7 @@ class TestATurnThatRunsAgain:
 
                     await conn.execute(
                         update(records.table).values(
-                            updated_at=datetime.utcnow() - timedelta(days=30)
+                            expires_at=datetime.utcnow() - timedelta(seconds=1)
                         )
                     )
                 assert await records._expire() == 1
@@ -692,7 +707,7 @@ class TestQuestionsOfTheRemoteAgent:
             assert state_name(paused) == "TASK_STATE_AUTH_REQUIRED"
             # the agent is called by URL, so it is not known to be the project's
             reference = data_part(
-                {asked[0]["id"]: {"secret": "warehouse_token", "done": True}}
+                {asked[0]["id"]: {"credential_ref": "warehouse_token", "done": True}}
             )
             done = await answer_of(
                 outer, None, context_id="c1", task_id=paused.id, parts=[reference]
@@ -829,7 +844,7 @@ class TestAsATool:
             agent = remote(inner_app())
             tool = agent.as_tool(name="ask_inner", description="Ask the inner agent.")
             assert tool.__name__ == "ask_inner"
-            assert tool.__doc__ == "Ask the inner agent."
+            assert tool.__doc__.startswith("Ask the inner agent.")
             assert await tool("hello") == "inner says hello"
 
         run(scenario())

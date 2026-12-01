@@ -265,6 +265,8 @@ tools = [pricing.as_tool("langgraph", description="Quote a price. Give items and
 
 Use `ask` (or the tool) in a handler: the remote task is recorded, so a turn replayed after `ctx.interrupt` follows the task it opened instead of asking again, and a question the remote agent asks pauses this agent's turn with the same question.
 A failed remote task raises `RemoteAgentError`; the tool returns a sentence instead.
+`headers=` go only to the address named (add `credential_hosts=[...]` for an agent whose API is on another host).
+The tool has a second argument, `earlier`, that the model sets only when the tool's reply asks which earlier request a reworded call repeats.
 `A2AConfig(delegation_timeout=...)` bounds how long a call waits (an hour by default).
 
 ### Let the deployed agent use Hopsworks skills

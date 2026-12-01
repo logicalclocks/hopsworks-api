@@ -40,8 +40,10 @@ import hashlib
 import logging
 from collections import OrderedDict
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from typing import Any
 
+from . import pending as _pending
 from .a2a_store import _serving_id
 
 
@@ -51,9 +53,14 @@ _logger = logging.getLogger(__name__)
 DELEGATIONS_TABLE = "agent_a2a_delegations"
 #: How many records a process keeps when there is no database, oldest dropped first.
 PROCESS_LIMIT = 10_000
-#: How long a record is kept after it last changed, in days: by then the turn
-#: that made it ended one way or another, and nothing replays it.
-RETENTION_DAYS = 7
+#: How long a record is kept after it last changed, when nothing says longer: as
+#: long as a question nobody answers keeps its turn resumable, so a turn that
+#: can still run again still finds what it asked.
+#: A turn that pauses on a question with a later expiry keeps its records
+#: until then (``_keep``).
+RETENTION = _pending.RETENTION + _pending.EXPIRED_GRACE
+#: How much of a request's words a record keeps, for a model to recognise the request by.
+REQUEST_CHARS = 300
 
 
 def _digest(*parts: str) -> str:
@@ -87,6 +94,16 @@ class _Delegation:
     state: str
     #: The hash of the token the remote agent's notifications carry, when it was asked for them.
     token_hash: str | None = None
+    #: The id of the message that opened the task: the same when it is sent
+    #: again, and what a task is recognised by when its id never came back.
+    message_id: str = ""
+    #: The start of the request in words, for a model's tool call to be recognised by.
+    request: str = ""
+
+    @property
+    def _sent(self) -> bool:
+        """Whether the remote task's id is known; before that, the record is only the intent to open one."""
+        return bool(self.task_id)
 
     @property
     def _id(self) -> str:
@@ -121,6 +138,9 @@ class _ProcessDelegations:
             self._records[record._id] = changed
         return changed
 
+    async def _exists(self) -> bool:
+        return True
+
     async def _forget(self, record: _Delegation) -> None:
         self._records.pop(record._id, None)
 
@@ -128,6 +148,13 @@ class _ProcessDelegations:
         outer_id = _digest(owner, outer)
         for key in [k for k, r in self._records.items() if r._outer_id == outer_id]:
             del self._records[key]
+
+    async def _list(self, owner: str, outer: str) -> list[_Delegation]:
+        outer_id = _digest(owner, outer)
+        return [r for r in self._records.values() if r._outer_id == outer_id]
+
+    async def _keep(self, owner: str, outer: str, until: datetime) -> None:
+        """Nothing to do: a process's records go by count, not by age."""
 
     async def _token_known(self, token_hash: str) -> bool:
         return any(r.token_hash == token_hash for r in self._records.values())
@@ -171,10 +198,13 @@ class _StoredDelegations:
             Column("remote_context_id", String(255), nullable=False),
             Column("state", String(32), nullable=False),
             Column("token_hash", String(64), nullable=True),
+            Column("message_id", String(64), nullable=False),
+            Column("request", String(REQUEST_CHARS), nullable=False),
             Column("updated_at", DateTime, nullable=False),
+            Column("expires_at", DateTime, nullable=False),
             Index(f"idx_{DELEGATIONS_TABLE}_outer", "outer_id"),
             Index(f"idx_{DELEGATIONS_TABLE}_token", "token_hash"),
-            Index(f"idx_{DELEGATIONS_TABLE}_updated", "deployment_id", "updated_at"),
+            Index(f"idx_{DELEGATIONS_TABLE}_expires", "deployment_id", "expires_at"),
         )
 
     async def _ensure(self) -> None:
@@ -186,16 +216,24 @@ class _StoredDelegations:
         self._ready = True
 
     async def _exists(self) -> bool:
-        """Whether the table is there: a platform older than the client side of A2A has none."""
+        """Whether the table is there, as this SDK writes it: a platform older than the client side of A2A has none.
+
+        Raises:
+            Exception: The database could not be asked, which says nothing
+                about the table: the caller asks again.
+        """
         from sqlalchemy import select  # noqa: PLC0415
 
         try:
             await self._ensure()
             async with self._engine.connect() as conn:
-                await conn.execute(select(self.table.c.id).limit(1))
-        except Exception:  # noqa: BLE001 -- said by the caller
-            _logger.debug("the A2A delegation table could not be read", exc_info=True)
-            return False
+                # every column, so a table of another shape is not taken for this one
+                await conn.execute(select(self.table).limit(1))
+        except Exception as err:
+            if _no_such_table(err):
+                _logger.debug("the A2A delegation table is not there", exc_info=True)
+                return False
+            raise
         return True
 
     @staticmethod
@@ -211,6 +249,8 @@ class _StoredDelegations:
             context_id=str(row.remote_context_id),
             state=str(row.state),
             token_hash=str(row.token_hash) if row.token_hash else None,
+            message_id=str(row.message_id or ""),
+            request=str(row.request or ""),
         )
 
     async def _get(self, owner: str, outer: str, call: str) -> _Delegation | None:
@@ -250,7 +290,10 @@ class _StoredDelegations:
                     remote_context_id=record.context_id,
                     state=record.state,
                     token_hash=record.token_hash,
+                    message_id=record.message_id[:64],
+                    request=record.request[:REQUEST_CHARS],
                     updated_at=func.now(),
+                    expires_at=_now() + RETENTION,
                 )
             )
 
@@ -265,6 +308,37 @@ class _StoredDelegations:
                 .values(state=state, updated_at=func.now())
             )
         return replace(record, state=state)
+
+    async def _list(self, owner: str, outer: str) -> list[_Delegation]:
+        from sqlalchemy import select  # noqa: PLC0415
+
+        await self._ensure()
+        async with self._engine.connect() as conn:
+            rows = (
+                await conn.execute(
+                    select(self.table).where(
+                        self.table.c.outer_id == _digest(owner, outer)
+                    )
+                )
+            ).all()
+        return [self._of(row) for row in rows]
+
+    async def _keep(self, owner: str, outer: str, until: datetime) -> None:
+        """Keep a turn's records at least until an instant: the turn can run again until then."""
+        from sqlalchemy import update  # noqa: PLC0415
+
+        await self._ensure()
+        table = self.table
+        until = until.astimezone(timezone.utc).replace(tzinfo=None)
+        async with self._engine.begin() as conn:
+            await conn.execute(
+                update(table)
+                .where(
+                    table.c.outer_id == _digest(owner, outer),
+                    table.c.expires_at < until,
+                )
+                .values(expires_at=until)
+            )
 
     async def _forget(self, record: _Delegation) -> None:
         from sqlalchemy import delete  # noqa: PLC0415
@@ -300,25 +374,44 @@ class _StoredDelegations:
         return row is not None
 
     async def _expire(self) -> int:
-        """Drop this deployment's records nothing has touched for the retention; how many went."""
-        from datetime import datetime, timedelta, timezone  # noqa: PLC0415
-
+        """Drop this deployment's records whose turn can no longer run again; how many went."""
         from sqlalchemy import delete  # noqa: PLC0415
 
         await self._ensure()
         table = self.table
-        # the rows carry the database's clock, read back here as naive UTC
-        before = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(
-            days=RETENTION_DAYS
-        )
         async with self._engine.begin() as conn:
             result = await conn.execute(
                 delete(table).where(
                     table.c.deployment_id == _serving_id(),
-                    table.c.updated_at < before,
+                    table.c.expires_at < _now(),
                 )
             )
         return int(result.rowcount or 0)
+
+
+def _now() -> datetime:
+    """Now, as the rows carry it: naive UTC."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _no_such_table(err: BaseException) -> bool:
+    """Whether a failed read says the table (or one of its columns) is not there, rather than that the database could not be asked."""
+    seen: BaseException | None = err
+    while seen is not None:
+        code = seen.args[0] if seen.args else None
+        # MySQL: no such table, unknown column
+        if code in (1146, 1054):
+            return True
+        said = str(seen).lower()
+        if (
+            "no such table" in said
+            or "no such column" in said
+            or "doesn't exist" in said
+            or "unknown column" in said
+        ):
+            return True
+        seen = getattr(seen, "orig", None) or seen.__cause__
+    return False
 
 
 class _Wakeups:

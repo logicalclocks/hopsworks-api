@@ -1150,13 +1150,17 @@ class AgentApp(FastAPI):
             # what each question asked: its answer is for that question only
             "asked": {q["id"]: _question_fingerprint(q) for q in interrupts},
         }
+        expiry = _record_expiry(interrupts)
         try:
             await asyncio.to_thread(
                 self._pending_store()._put,
                 ctx._pending_key,
                 json.dumps(record),
-                _record_expiry(interrupts),
+                expiry,
             )
+            # what the turn asked of other agents is kept as long as the turn
+            # can still be resumed, so the run that resumes it asks nothing twice
+            await self._keep_delegations(ctx, expiry)
         except Exception:  # noqa: BLE001
             import logging  # noqa: PLC0415
 
@@ -1221,22 +1225,55 @@ class AgentApp(FastAPI):
         answer again. Best effort: a record that cannot be deleted stays
         claimed, which refuses a second resume until the lease runs out.
         """
-        if answered and (ctx._delegations_made or ctx._claimed):
-            # the turn is over: what it asked of other agents is not followed again
+        if answered or (ctx._claimed and not ctx._paused):
+            store = self._pending_store()
+            try:
+                if answered:
+                    await asyncio.to_thread(store._clear, ctx._pending_key)
+                else:
+                    await asyncio.to_thread(store._release, ctx._pending_key)
+            except Exception:  # noqa: BLE001
+                import logging  # noqa: PLC0415
+
+                logging.getLogger(__name__).exception(
+                    "could not settle what conversation %s waited on",
+                    ctx.conversation_id,
+                )
+                # the turn may be resumed once more: what it asked is kept
+                return
+        if (
+            answered
+            and ctx.protocol != "a2a"
+            and (ctx._delegations_made or ctx._delegations_claimed or ctx._claimed)
+        ):
+            # The turn is over and can no longer be resumed: what it asked of
+            # other agents is not followed again. Dropped last, so a turn that
+            # can still run again still finds it. Over A2A the turn is a task,
+            # run again until its final state is stored: its records go then
+            # (``_A2AServer``), not here.
             await self._forget_delegations(ctx)
-        if not answered and not (ctx._claimed and not ctx._paused):
+
+    async def _keep_delegations(self, ctx: HandlerContext, until: Any) -> None:
+        """Keep what a paused turn asked of other agents for as long as its questions can be answered. Best effort."""
+        if not (ctx._delegations_made or ctx._delegations_claimed):
             return
-        store = self._pending_store()
         try:
-            if answered:
-                await asyncio.to_thread(store._clear, ctx._pending_key)
-            else:
-                await asyncio.to_thread(store._release, ctx._pending_key)
+            from .a2a_client import RemoteAgent  # noqa: PLC0415
+            from .pending import EXPIRED_GRACE  # noqa: PLC0415
+
+            records, _ = RemoteAgent._stores(ctx)
+            await records._keep(
+                RemoteAgent._owner(ctx),
+                ctx._pending_key or ctx.conversation_id,
+                until + EXPIRED_GRACE,
+            )
         except Exception:  # noqa: BLE001
             import logging  # noqa: PLC0415
 
-            logging.getLogger(__name__).exception(
-                "could not settle what conversation %s waited on", ctx.conversation_id
+            logging.getLogger(__name__).warning(
+                "could not extend the delegation records of conversation %s",
+                ctx.conversation_id,
+                exc_info=True,
             )
 
     async def _forget_delegations(self, ctx: HandlerContext) -> None:

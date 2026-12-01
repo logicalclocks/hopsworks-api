@@ -114,6 +114,13 @@ class HandlerContext:
         self._delegations_made: dict[str, int] = {}
         # whether this turn looked at what earlier turns left recorded
         self._delegations_checked = False
+        # what earlier runs of this turn asked of each remote agent, the calls
+        # of those this run has taken up, and the place its next new call gets
+        self._delegations_prior: dict[str, list[Any]] = {}
+        self._delegations_claimed: set[str] = set()
+        self._delegations_next: dict[str, int] = {}
+        # one call at a time decides which earlier call it is
+        self._delegations_lock = asyncio.Lock()
         # Questions a tool of this turn has for a person, asked where raising
         # would not reach the handler (a framework that turns a tool's
         # exception into a message for the model): the turn pauses with them

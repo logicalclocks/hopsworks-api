@@ -159,6 +159,10 @@ INTERNAL_ALLOW_ENV = "HOPSWORKS_AGENT_PUSH_INTERNAL_ALLOW"
 GATEWAY_CA_ENV = "HOPSWORKS_AGENT_GATEWAY_CA"
 #: Where the platform says a client reaches the agent over gRPC (``host:port``).
 GRPC_URL_ENV = "HOPSWORKS_AGENT_GRPC_URL"
+#: How often, and how many times, a finished task is read back before its
+#: delegation records are dropped: until its final state is in the store.
+STORED_CHECK_SECONDS = 0.1
+STORED_CHECKS = 300
 #: ``true`` when the platform serves the Agent Card at the agent's hostname
 #: without a credential.
 PUBLIC_CARD_ENV = "HOPSWORKS_AGENT_PUBLIC_CARD"
@@ -497,6 +501,10 @@ class A2AServer:
             if self.stores is not None
             else _delegations._ProcessDelegations()
         )
+        # the tasks that wait for a finished turn's state to be stored
+        self._settling: set[asyncio.Task] = set()
+        # whether the database was asked for the delegation table and answered
+        self._delegations_found = False
         self.wakeups = _delegations._Wakeups()
         # Push notifications: the configs live beside the tasks, and the
         # sender delivers from a queue so a slow receiver never holds a task's
@@ -748,18 +756,41 @@ class A2AServer:
                     "(Hopsworks 5.3 or later); until then, serve A2A from "
                     'memory with a2a=A2AConfig(task_store="memory")'
                 )
-            if not await self.delegations._exists():
-                # a platform older than the client side of A2A: calls to other
-                # agents still work, recorded on this replica only
-                _logger.warning(
-                    "the project's online database has no table for what this "
-                    "agent asks of other agents (Hopsworks 5.3 or later creates "
-                    "it when an agent deployment starts), so those records are "
-                    "kept in memory, per replica"
-                )
-                self.delegations = _delegations._ProcessDelegations()
+            await self._find_delegations()
             self._sweeper = asyncio.create_task(self._sweep())
         await self._sign()
+
+    async def _find_delegations(self) -> None:
+        """Settle where what this agent asks of other agents is recorded: the database when its table is there.
+
+        A database that could not be asked settles nothing: the records stay
+        with the database, and it is asked again on the next sweep.
+        Falling back to memory on a failed read would leave this replica
+        recording per process for as long as it lives, beside replicas that
+        record for all.
+        """
+        if self._delegations_found:
+            return
+        try:
+            there = await self.delegations._exists()
+        except Exception as err:  # noqa: BLE001 -- asked again on the next sweep
+            _logger.warning(
+                "the project's online database could not be asked for the table "
+                "of what this agent asks of other agents; it is asked again: %s",
+                err,
+            )
+            return
+        self._delegations_found = True
+        if not there:
+            # a platform older than the client side of A2A: calls to other
+            # agents still work, recorded on this replica only
+            _logger.warning(
+                "the project's online database has no table for what this "
+                "agent asks of other agents (Hopsworks 5.3 or later creates "
+                "it when an agent deployment starts), so those records are "
+                "kept in memory, per replica"
+            )
+            self.delegations = _delegations._ProcessDelegations()
 
     async def _start_grpc(self) -> None:
         """Open the gRPC port; a port that cannot be opened leaves gRPC off, said in the log."""
@@ -907,6 +938,7 @@ class A2AServer:
         while True:
             try:
                 await self._take_handed_back()
+                await self._find_delegations()
                 if loop.time() >= next_sweep:
                     next_sweep = loop.time() + SWEEP_SECONDS
                     await self._reap()
@@ -1692,6 +1724,7 @@ class HopsworksAgentExecutor(AgentExecutor):
                         _record_span_error(span, payload)
                         await run._close(None)
                         await self._fail(updater, payload, trace_id)
+                        self._delegations_over(app, ctx, context)
                         return
                 response = run._response()
                 completed = response
@@ -1702,6 +1735,7 @@ class HopsworksAgentExecutor(AgentExecutor):
                         "The agent reported the turn as failed.", "turn_failed", 500
                     )
                     await self._fail(updater, failure, trace_id, response=response)
+                    self._delegations_over(app, ctx, context)
                     return
                 # the facts ride on the final message and on the event, so
                 # they are on the task itself as well as on its status
@@ -1718,6 +1752,7 @@ class HopsworksAgentExecutor(AgentExecutor):
                     ),
                     metadata=facts,
                 )
+                self._delegations_over(app, ctx, context)
             except asyncio.CancelledError:
                 # CancelTask, or the pod being told to stop: the SDK writes the
                 # terminal state; the turn is ended the way a hang-up ends it.
@@ -2143,6 +2178,41 @@ class HopsworksAgentExecutor(AgentExecutor):
             await updater.requires_auth(message)
         else:
             await updater.requires_input(message)
+
+    def _delegations_over(
+        self, app: Any, ctx: HandlerContext, context: RequestContext
+    ) -> None:
+        """Drop what a task asked of other agents, once its final state is stored.
+
+        Not before: a task whose replica is lost between its handler
+        returning and its final state being stored is run again, and the
+        handler must find the tasks it opened elsewhere, finished as they
+        are, rather than open them again.
+        The final state is stored after this executor returns, so the
+        records are dropped by a task of their own that waits for it.
+        """
+        if not (ctx._delegations_made or ctx._delegations_claimed or ctx._claimed):
+            return
+        waiting = asyncio.create_task(self._forget_when_stored(app, ctx, context))
+        server = app._a2a
+        server._settling.add(waiting)
+        waiting.add_done_callback(server._settling.discard)
+
+    async def _forget_when_stored(
+        self, app: Any, ctx: HandlerContext, context: RequestContext
+    ) -> None:
+        """Wait for the task's final state to be in the store, then drop its delegation records; left to expire when it never shows."""
+        for _ in range(STORED_CHECKS):
+            try:
+                stored = await app._a2a.task_store.get(
+                    context.task_id, context.call_context
+                )
+            except Exception:  # noqa: BLE001 -- read again
+                stored = None
+            if stored is not None and stored.status.state in TERMINAL_TASK_STATES:
+                await app._forget_delegations(ctx)
+                return
+            await asyncio.sleep(STORED_CHECK_SECONDS)
 
     async def _fail(
         self,
