@@ -36,6 +36,7 @@ pytest.importorskip("fastapi")
 pytest.importorskip("a2a")
 
 from a2a.types import Role, Task, TaskState, TaskStatus
+from fastapi.testclient import TestClient
 from google.protobuf.json_format import MessageToDict
 from hopsworks_agents.protocol import (
     AgentApp,
@@ -49,8 +50,9 @@ from hopsworks_agents.protocol import (
 )
 from hopsworks_agents.protocol.a2a import A2AConfig
 from hopsworks_agents.protocol.evaluation import (
+    DELEGATION_TYPE,
     RunVerifier,
-    _delegated,
+    _outgoing,
     parse_baggage,
 )
 
@@ -87,6 +89,7 @@ class TestWhereCredentialsGo:
         monkeypatch.setattr(a2a, "_resolve", lambda host, port: ["93.184.216.34"])
 
     def test_the_issuers_keys_are_fetched_without_them(self, monkeypatch):
+        """Also when the caller brought a client that sends credentials wherever it goes."""
         from starlette.applications import Starlette
         from starlette.responses import JSONResponse
         from starlette.routing import Route
@@ -94,6 +97,7 @@ class TestWhereCredentialsGo:
         inner = inner_app()
         jku = "http://keys.test/jwks.json"
         fetched = []
+        through_the_callers_client = []
 
         async def card(request):
             async with httpx.AsyncClient(
@@ -106,37 +110,41 @@ class TestWhereCredentialsGo:
             served["signatures"] = [{"protected": protected, "signature": "AAAA"}]
             return JSONResponse(served)
 
-        async def keys(request):
-            fetched.append(dict(request.headers))
+        async def keys_by_mistake(request):
+            through_the_callers_client.append(dict(request.headers))
             return JSONResponse({"keys": []})
 
         site = Starlette(
             routes=[
                 Route("/.well-known/agent-card.json", card),
-                Route("/jwks.json", keys),
+                Route("/jwks.json", keys_by_mistake),
             ]
         )
-        # the client the agent makes for itself, over a transport of the test's
-        monkeypatch.setattr(
-            a2a_client,
-            "_pinning_transport",
-            lambda verify, hosts: httpx.ASGITransport(app=site),
-        )
+
+        def issuer(request):
+            fetched.append(dict(request.headers))
+            return httpx.Response(200, json={"keys": []})
+
+        async def issuer_client():
+            return httpx.AsyncClient(transport=httpx.MockTransport(issuer))
+
+        monkeypatch.setattr(a2a_client, "_issuer_client", issuer_client)
 
         async def scenario():
-            agent = remote_agent(
-                INNER,
+            mine = httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=site),
                 headers={"Authorization": "Bearer partner"},
-                trusted_issuers=[jku],
             )
+            agent = remote_agent(INNER, httpx_client=mine, trusted_issuers=[jku])
             with pytest.raises(RemoteAgentError) as refused:
                 await agent.card()
             # a signature that does not match, by an issuer whose keys were read
             assert refused.value.code == "remote_card_refused"
 
         run(scenario())
-        assert fetched
-        assert all("authorization" not in headers for headers in fetched)
+        assert len(fetched) == 1
+        assert "authorization" not in fetched[0]
+        assert not through_the_callers_client
 
     def test_an_interface_at_another_address_is_not_called_with_them(self, public):
         inner = inner_app(public_url=self.ELSEWHERE)
@@ -245,17 +253,18 @@ class TestTheClustersOwnSignature:
         jwk = {**json.loads(ECAlgorithm.to_jwk(key.public_key())), "kid": "k1"}
         return inner, jwk
 
-    def _client(self, inner, jwk, asked):
-        calls = httpx.ASGITransport(app=inner)
+    def _client(self, inner, jwk, asked, monkeypatch):
+        def keys(request):
+            asked.append(str(request.url))
+            return httpx.Response(200, json={"keys": [jwk]})
 
-        class Both(httpx.AsyncBaseTransport):
-            async def handle_async_request(self, request):
-                if request.url.host == "inner.test":
-                    return await calls.handle_async_request(request)
-                asked.append(str(request.url))
-                return httpx.Response(200, json={"keys": [jwk]})
+        async def issuer_client():
+            return httpx.AsyncClient(transport=httpx.MockTransport(keys))
 
-        return httpx.AsyncClient(transport=Both(), base_url=INNER)
+        monkeypatch.setattr(a2a_client, "_issuer_client", issuer_client)
+        return httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=inner), base_url=INNER
+        )
 
     def test_a_card_signed_under_the_public_address_is_verified(self, monkeypatch):
         jku = f"https://{self.PUBLIC_HOST}{a2a_client.JWKS_PATH}"
@@ -267,7 +276,9 @@ class TestTheClustersOwnSignature:
         async def scenario():
             await inner._a2a._sign()
             agent = remote_agent(
-                INNER, httpx_client=self._client(inner, jwk, asked), require_signed=True
+                INNER,
+                httpx_client=self._client(inner, jwk, asked, monkeypatch),
+                require_signed=True,
             )
             assert await agent.signature() == "verified"
             assert await agent.ask("hi") == "inner says hi"
@@ -284,47 +295,82 @@ class TestTheClustersOwnSignature:
 
         async def scenario():
             await inner._a2a._sign()
-            agent = remote_agent(INNER, httpx_client=self._client(inner, jwk, []))
+            agent = remote_agent(
+                INNER, httpx_client=self._client(inner, jwk, [], monkeypatch)
+            )
             assert await agent.signature() == "untrusted_issuer"
 
         run(scenario())
 
 
 class TestCallersDoNotMeet:
-    def test_two_callers_of_one_conversation_id_get_two_remote_conversations(
-        self, monkeypatch
+    """Two callers of a private agent who choose the same conversation id get two conversations with the remote agent."""
+
+    def _notes(self):
+        inner = AgentApp(name="Inner agent", description="notes its conversation")
+        inner.conversations = []
+
+        @inner.chat
+        async def inner_chat(request, ctx):
+            inner.conversations.append(ctx.conversation_id)
+            return "ok"
+
+        return inner
+
+    def _asked_by(self, outer, callers):
+        body = {
+            "message": {"role": "user", "content": [{"type": "text", "text": "go"}]},
+            "conversation_id": "shared",
+        }
+        with TestClient(outer) as client:
+            for caller in callers:
+                answered = client.post(
+                    "/v1/chat", json=body, headers={"x-hopsworks-principal": caller}
+                )
+                assert answered.status_code == 200, answered.text
+
+    @pytest.mark.parametrize("a2a_served", [False, None])
+    def test_a_private_agent_keeps_them_apart_whether_or_not_it_serves_a2a(
+        self, a2a_served
     ):
-        async def scenario():
-            inner = AgentApp(name="Inner agent", description="notes its conversation")
-            conversations = []
+        inner = self._notes()
+        agent = remote(inner)
 
-            @inner.chat
-            async def inner_chat(request, ctx):
-                conversations.append(ctx.conversation_id)
-                return "ok"
+        async def chat(request, ctx):
+            return await agent.ask("hi")
 
-            agent = remote(inner)
-            caller = {"is": "alice"}
-            monkeypatch.setattr(
-                a2a_client.RemoteAgent,
-                "_owner",
-                staticmethod(lambda ctx: f"42\x1fuser:{caller['is']}"),
-            )
+        outer = outer_app(chat, memory_routes=False, a2a=a2a_served)
+        assert (outer._a2a is None) is (a2a_served is False)
+        self._asked_by(outer, ["user:alice", "user:alice", "user:bob"])
+        alice, alice_again, bob = inner.conversations
+        assert alice == alice_again
+        assert bob != alice
+        assert "shared" not in alice
 
-            async def chat(request, ctx):
-                return await agent.ask("hi")
+    def test_their_records_are_filed_apart_too(self):
+        inner = self._notes()
+        agent = remote(inner)
+        owners = []
 
-            outer = outer_app(chat)
-            await answer_of(outer, "go", context_id="shared")
-            await answer_of(outer, "again", context_id="shared")
-            caller["is"] = "bob"
-            await answer_of(outer, "go", context_id="shared")
-            alice, alice_again, bob = conversations
-            assert alice == alice_again
-            assert bob != alice
-            assert "shared" not in alice
+        async def chat(request, ctx):
+            owners.append(a2a_client.RemoteAgent._owner(ctx))
+            return await agent.ask("hi")
 
-        run(scenario())
+        outer = outer_app(chat, memory_routes=False, a2a=False)
+        self._asked_by(outer, ["user:alice", "user:bob"])
+        assert owners[0] != owners[1]
+        assert owners[0].endswith("user:alice")
+
+    def test_a_shared_agent_has_one_conversation_per_conversation_id(self):
+        inner = self._notes()
+        agent = remote(inner)
+
+        async def chat(request, ctx):
+            return await agent.ask("hi")
+
+        outer = outer_app(chat, a2a=False)
+        self._asked_by(outer, ["user:alice", "user:bob"])
+        assert inner.conversations[0] == inner.conversations[1]
 
 
 class TestALostRun:
@@ -400,6 +446,112 @@ class TestALostRun:
                 if m.role == Role.ROLE_USER
             ]
             assert "never-arrived" in sent
+
+        run(scenario())
+
+    def test_a_recovered_task_comes_back_whole(self):
+        """A listing may leave a task's artifacts out; the task that is followed is read in full."""
+
+        async def scenario():
+            inner = inner_app()
+            agent = remote(inner)
+            seen = []
+
+            async def chat(request, ctx):
+                task = await agent.ask_task("price it")
+                seen.append([a.artifact_id for a in task.artifacts])
+                ctx.interrupt("Go on?", key="go")
+                return "done"
+
+            outer = outer_app(chat)
+            paused = await answer_of(outer, "go", context_id="c1")
+            records = outer._a2a.delegations
+            (record,) = list(records._records.values())
+            await records._put(replace(record, task_id="", state=""))
+            listing = agent._plain_client.list_tasks
+
+            async def bare(request, **kwargs):
+                page = await listing(request, **kwargs)
+                for task in page.tasks:
+                    del task.artifacts[:]
+                    del task.history[:]
+                return page
+
+            agent._plain_client.list_tasks = bare
+            await answer_of(outer, "yes", context_id="c1", task_id=paused.id)
+            assert seen[0] and seen[1] == seen[0]
+            assert inner.seen == ["price it"]
+
+        run(scenario())
+
+    def test_an_agent_that_may_have_answered_without_a_task_is_not_asked_again(self):
+        async def scenario():
+            inner = inner_app()
+            agent = remote(inner)
+            outer, paused, records, record = await self._paused_after_asking(agent)
+            await records._put(
+                replace(record, task_id="", state="", message_id="never-arrived")
+            )
+            # any agent but a Hopsworks one: no task proves nothing
+            agent._speaks_hopsworks = lambda: False
+            failed = await answer_of(outer, "yes", context_id="c1", task_id=paused.id)
+            assert state_name(failed) == "TASK_STATE_FAILED"
+            assert "cannot be told" in text_of(failed.status.message)
+            assert inner.seen == ["price it"]
+
+        run(scenario())
+
+    def test_an_answer_that_came_as_a_message_is_kept_and_not_asked_for_again(self):
+        async def scenario():
+            from a2a.types import Message, Part
+
+            agent = remote(inner_app())
+            sent = []
+
+            async def answers_directly(outbound, record, notify=True, *, deadline):
+                sent.append(outbound.message_id)
+                return Message(
+                    role=Role.ROLE_AGENT,
+                    message_id="reply-1",
+                    parts=[Part(text="forty-two")],
+                )
+
+            agent._open = answers_directly
+
+            async def chat(request, ctx):
+                quote = await agent.ask("price it")
+                accepted = ctx.interrupt(f"Accept {quote}?", key="accept")
+                return f"{quote}, accepted: {accepted.payload}"
+
+            outer = outer_app(chat)
+            paused = await answer_of(outer, "go", context_id="c1")
+            (record,) = list(outer._a2a.delegations._records.values())
+            assert record.state == a2a_delegations.REPLIED
+            done = await answer_of(outer, "yes", context_id="c1", task_id=paused.id)
+            assert reply_text(done) == "forty-two, accepted: yes"
+            # the run that resumed the turn sent nothing
+            assert len(sent) == 1
+
+        run(scenario())
+
+    def test_two_calls_under_one_key_at_once_are_one_call(self):
+        async def scenario():
+            inner = inner_app()
+            agent = remote(inner)
+
+            async def chat(request, ctx):
+                first, second = await asyncio.gather(
+                    agent.ask("price it", key="quote"),
+                    agent.ask("price it", key="quote"),
+                )
+                third = await agent.ask("price it", key="quote")
+                return f"{first} | {second} | {third}"
+
+            outer = outer_app(chat)
+            done = await answer_of(outer, "go", context_id="c1")
+            assert reply_text(done) == " | ".join(["inner says price it"] * 3)
+            assert inner.seen == ["price it"]
+            assert len(await tasks_of(inner)) == 1
 
         run(scenario())
 
@@ -584,6 +736,47 @@ class TestAModelsCalls:
 
         run(scenario())
 
+    def test_a_new_request_ahead_of_an_earlier_one_does_not_get_its_answer(self):
+        """The turn asked for red; the run that resumes it asks for blue first, then red."""
+
+        async def scenario():
+            inner = inner_app()
+            tool = remote(inner).as_tool()
+            told = []
+            outer = self._outer(
+                tool,
+                [[("red",)], [("blue",), ("blue", "new"), ("red",)]],
+                told,
+            )
+            paused = await answer_of(outer, "go", context_id="c1")
+            done = await answer_of(outer, "yes", context_id="c1", task_id=paused.id)
+            assert state_name(done) == "TASK_STATE_COMPLETED"
+            unclear, blue, red = told[1:]
+            # one earlier request, and still not taken for it
+            assert '[r1] "red"' in unclear
+            assert "not sent" in unclear
+            assert blue == "inner says blue"
+            assert red == "inner says red"
+            assert inner.seen == ["red", "blue"]
+
+        run(scenario())
+
+    def test_a_reworded_only_request_is_put_to_the_model_too(self):
+        async def scenario():
+            inner = inner_app()
+            tool = remote(inner).as_tool()
+            told = []
+            outer = self._outer(
+                tool, [[("red",)], [("the red one",), ("the red one", "r1")]], told
+            )
+            paused = await answer_of(outer, "go", context_id="c1")
+            await answer_of(outer, "yes", context_id="c1", task_id=paused.id)
+            assert "not sent" in told[1]
+            assert told[2] == "inner says red"
+            assert inner.seen == ["red"]
+
+        run(scenario())
+
     def test_a_name_the_model_made_up_is_put_to_it_again(self):
         async def scenario():
             inner = inner_app()
@@ -635,6 +828,48 @@ class TestTheDeadline:
             assert late.value.code == "delegation_timeout"
             assert time.monotonic() - started < 1.0
             inner.release.set()
+
+        run(scenario())
+
+    def test_a_replays_read_of_the_task_is_inside_it(self):
+        async def scenario():
+            agent = remote(inner_app())
+            runs = []
+
+            async def chat(request, ctx):
+                runs.append(1)
+                quote = await agent.ask("price it", timeout=0.1 if len(runs) > 1 else 5)
+                ctx.interrupt("Accept?", key="accept")
+                return quote
+
+            outer = outer_app(chat)
+            paused = await answer_of(outer, "go", context_id="c1")
+            read = agent.get_task
+
+            async def slow(task_id, history_length=None):
+                await asyncio.sleep(0.5)
+                return await read(task_id, history_length)
+
+            agent.get_task = slow
+            started = time.monotonic()
+            failed = await answer_of(outer, "yes", context_id="c1", task_id=paused.id)
+            assert state_name(failed) == "TASK_STATE_FAILED"
+            assert "in time" in text_of(failed.status.message)
+            assert time.monotonic() - started < 0.45
+
+        run(scenario())
+
+    def test_finding_the_agent_is_inside_it(self):
+        async def scenario():
+            agent = remote(inner_app())
+
+            async def slow():
+                await asyncio.sleep(0.5)
+
+            agent._connect = slow
+            with pytest.raises(RemoteAgentError) as late:
+                await agent.ask("hi", timeout=0.05)
+            assert late.value.code == "delegation_timeout"
 
         run(scenario())
 
@@ -767,81 +1002,193 @@ class TestGrpcChannels:
 
 
 class TestADelegatedEvaluation:
-    """A trial of one deployment that calls another agent is that trial there too, and nothing else is."""
+    """A trial of one deployment that calls another agent is that trial there too, on the platform's word for who calls."""
 
     RUN = {"status": "RUNNING", "deploymentId": 7}
 
-    def _verifier(self):
-        return RunVerifier(lambda run_id: dict(self.RUN) if run_id == "run-1" else None)
+    @pytest.fixture(autouse=True)
+    def cluster(self, monkeypatch):
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from jwt.algorithms import ECAlgorithm
 
-    def _trial(self, **said):
-        entries = {"hopsworks.eval.run_id": "run-1", **said}
+        self.key = ec.generate_private_key(ec.SECP256R1())
+        self.jwk = {
+            **json.loads(ECAlgorithm.to_jwk(self.key.public_key())),
+            "kid": "k1",
+        }
+        # this agent is deployment 8; the run targets deployment 7
+        monkeypatch.setenv("DEPLOYMENT_ID", "8")
+        monkeypatch.setattr(a2a_client, "_eval_delegations", {})
+
+    def _delegation(self, key=None, typ=DELEGATION_TYPE, **claims):
+        import jwt
+
+        said = {
+            "sub": "7",
+            "aud": "8",
+            "run_id": "run-1",
+            "exp": int(time.time()) + 600,
+            **claims,
+        }
+        return jwt.encode(
+            said, key or self.key, algorithm="ES256", headers={"typ": typ, "kid": "k1"}
+        )
+
+    def _verifier(self):
+        return RunVerifier(
+            lambda run_id: dict(self.RUN) if run_id == "run-1" else None,
+            keys=lambda: [self.jwk],
+        )
+
+    def _trial(self, delegation=None):
+        entries = {"hopsworks.eval.run_id": "run-1"}
+        if delegation:
+            entries["hopsworks.eval.delegation"] = delegation
         return parse_baggage(
             {"baggage": ",".join(f"{k}={v}" for k, v in entries.items())}
         )
 
-    def test_the_calling_deployment_says_whose_run_it_is(self, monkeypatch):
-        monkeypatch.setenv("DEPLOYMENT_ID", "7")
-        sent = _delegated("hopsworks.eval.run_id=run-1,other=x")
-        assert sent.endswith(",hopsworks.eval.delegated_from=7")
-        # further down the chain the run is still the first deployment's
-        monkeypatch.setenv("DEPLOYMENT_ID", "8")
-        assert _delegated(sent) == sent
-        # baggage that names no run is not an evaluation's
-        assert _delegated("other=x") == "other=x"
+    def test_a_run_the_platform_says_was_passed_on_is_accepted(self):
+        assert self._verifier().verify(self._trial(self._delegation())) is True
 
-    def test_a_run_of_the_calling_deployment_is_accepted(self, monkeypatch):
-        monkeypatch.setenv("DEPLOYMENT_ID", "8")
-        trial = self._trial(**{"hopsworks.eval.delegated_from": "7"})
-        assert trial.delegated_from == "7"
-        assert self._verifier().verify(trial) is True
+    def test_a_run_of_another_deployment_is_refused_without_the_platforms_word(self):
+        assert self._verifier().verify(self._trial()) is False
 
-    def test_a_run_of_some_other_deployment_is_not(self, monkeypatch):
-        monkeypatch.setenv("DEPLOYMENT_ID", "8")
+    def test_what_the_request_says_of_itself_is_not_the_platforms_word(self):
+        """Signed by anyone else, for another agent, for another run, by another deployment, expired, or a signed card."""
+        from cryptography.hazmat.primitives.asymmetric import ec
+
+        forged = [
+            self._delegation(key=ec.generate_private_key(ec.SECP256R1())),
+            self._delegation(aud="9"),
+            self._delegation(run_id="run-2"),
+            self._delegation(sub="9"),
+            self._delegation(exp=int(time.time()) - 5),
+            self._delegation(typ="JOSE"),
+            "not-a-token",
+        ]
         verifier = self._verifier()
-        # not delegated at all, and delegated by a deployment the run does not target
-        assert verifier.verify(self._trial()) is False
-        assert (
-            verifier.verify(self._trial(**{"hopsworks.eval.delegated_from": "9"}))
-            is False
-        )
+        for delegation in forged:
+            assert verifier.verify(self._trial(delegation)) is False, delegation
 
-    def test_accepting_a_delegated_run_does_not_accept_it_undelegated(
-        self, monkeypatch
-    ):
-        monkeypatch.setenv("DEPLOYMENT_ID", "8")
+    def test_accepting_a_delegated_run_does_not_accept_it_undelegated(self):
         verifier = self._verifier()
-        assert verifier.verify(self._trial(**{"hopsworks.eval.delegated_from": "7"}))
+        assert verifier.verify(self._trial(self._delegation()))
         assert verifier.verify(self._trial()) is False
 
     @pytest.mark.parametrize("per_request", [True, False])
-    def test_both_kinds_of_inner_agent_take_the_turn_as_a_trial(
-        self, monkeypatch, per_request
-    ):
-        monkeypatch.setenv("DEPLOYMENT_ID", "8")
+    def test_both_kinds_of_inner_agent_take_the_turn_as_a_trial(self, per_request):
         inner = AgentApp(name="Inner agent", eval_per_request=per_request)
         inner._eval_verifier = self._verifier()
         ctx = SimpleNamespace(evaluation=None, _eval_labelled=False)
         headers = {
-            "baggage": "hopsworks.eval.run_id=run-1,hopsworks.eval.delegated_from=7"
+            "baggage": "hopsworks.eval.run_id=run-1,hopsworks.eval.delegation="
+            + self._delegation()
         }
         assert run(inner._attach_evaluation(ctx, headers)) is None
         # labelled as the trial it is, and run as one where the agent's tools check
         assert ctx._eval_labelled is True
         assert (ctx.evaluation is not None) is per_request
 
-    def test_the_baggage_a_call_carries_says_so(self, monkeypatch):
+    @pytest.mark.parametrize("per_request", [True, False])
+    def test_neither_kind_takes_a_claim_for_one(self, per_request):
+        inner = AgentApp(name="Inner agent", eval_per_request=per_request)
+        inner._eval_verifier = self._verifier()
+        ctx = SimpleNamespace(evaluation=None, _eval_labelled=False)
+        headers = {
+            "baggage": "hopsworks.eval.run_id=run-1,hopsworks.eval.delegated_from=7"
+        }
+        refusal = run(inner._attach_evaluation(ctx, headers))
+        # an agent whose tools check refuses the turn; any other serves it unlabelled
+        assert (refusal is not None) is per_request
+        assert ctx.evaluation is None
+        assert ctx._eval_labelled is False
+
+    def test_the_delegation_a_turn_arrived_with_is_not_passed_on(self):
+        arrived = "hopsworks.eval.run_id=run-1,hopsworks.eval.delegation=for-me,x=y"
+        assert _outgoing(arrived, None) == "hopsworks.eval.run_id=run-1,x=y"
+        assert _outgoing(arrived, "for-them").endswith(
+            ",x=y,hopsworks.eval.delegation=for-them"
+        )
+
+    def test_a_trial_that_calls_an_agent_of_the_project_carries_the_platforms_word(
+        self, monkeypatch
+    ):
         pytest.importorskip("opentelemetry.sdk")
         from opentelemetry import baggage, context
 
-        monkeypatch.setenv("DEPLOYMENT_ID", "7")
-        token = context.attach(baggage.set_baggage("hopsworks.eval.run_id", "run-1"))
-        try:
-            carried = a2a_client._trace_headers()["baggage"]
-        finally:
-            context.detach(token)
-        assert "hopsworks.eval.run_id=run-1" in carried
-        assert "hopsworks.eval.delegated_from=7" in carried
+        asked = []
+        granted = self._delegation()
+
+        class Platform:
+            project_id = "119"
+            deployment_id = "7"
+
+            def _post_as_deployment(self, url, body):
+                asked.append((url, body))
+                return {"delegation": granted, "expiresAt": "2099-01-01T00:00:00Z"}
+
+        # the agents of this case are not deployment 8: nothing here is verified
+        monkeypatch.delenv("DEPLOYMENT_ID")
+        monkeypatch.setenv("REST_ENDPOINT", "https://glassfish.internal:8182")
+        monkeypatch.setattr(a2a_client, "_platform_client", Platform)
+        inner = inner_app()
+        seen = []
+
+        @inner.middleware("http")
+        async def note(request, call_next):
+            seen.append(request.headers.get("baggage") or "")
+            return await call_next(request)
+
+        async def scenario():
+            agent = remote(inner)
+            await agent.card()
+            # found by name in the project; an agent called by URL is asked nothing for
+            agent._in_project = True
+            agent._target = "pricing"
+            token = context.attach(
+                baggage.set_baggage("hopsworks.eval.run_id", "run-1")
+            )
+            try:
+                assert await agent.ask("hi") == "inner says hi"
+                assert await agent.ask("again") == "inner says again"
+            finally:
+                context.detach(token)
+
+        run(scenario())
+        # asked of the platform once, for this run and this agent
+        assert asked == [
+            (
+                "https://glassfish.internal:8182/hopsworks-api/api/project/119"
+                "/serving/7/agents/eval-delegation",
+                {"runId": "run-1", "target": "pricing"},
+            )
+        ]
+        sent = [b for b in seen if "hopsworks.eval.run_id=run-1" in b]
+        assert sent
+        assert all(f"hopsworks.eval.delegation={granted}" in b for b in sent)
+
+    def test_an_agent_called_by_url_is_given_no_delegation(self, monkeypatch):
+        pytest.importorskip("opentelemetry.sdk")
+        from opentelemetry import baggage, context
+
+        def no_platform():
+            raise AssertionError("the platform is not asked for an agent outside it")
+
+        monkeypatch.delenv("DEPLOYMENT_ID")
+        monkeypatch.setattr(a2a_client, "_platform_client", no_platform)
+
+        async def scenario():
+            agent = remote(inner_app())
+            token = context.attach(
+                baggage.set_baggage("hopsworks.eval.run_id", "run-1")
+            )
+            try:
+                assert await agent.ask("hi") == "inner says hi"
+            finally:
+                context.detach(token)
+
+        run(scenario())
 
 
 class TestANotificationThatGoesWrong:

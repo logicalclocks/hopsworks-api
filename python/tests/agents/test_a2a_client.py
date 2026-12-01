@@ -889,6 +889,10 @@ class TestAsATool:
                 # the model's words differ between the two runs of the turn
                 said = await tool(f"ask me, wording {len(runs)}")
                 told.append(said)
+                if len(runs) == 2:
+                    # told what was asked before, the model says it is that one
+                    said = await tool(f"ask me, wording {len(runs)}", "r1")
+                    told.append(said)
                 if len(runs) == 1:
                     # a model that calls again anyway, while the question is open
                     told.append(await tool("ask me once more"))
@@ -906,8 +910,10 @@ class TestAsATool:
             assert inner.seen == ["ask me, wording 1"]
             done = await answer_of(outer, "green", context_id="c1", task_id=paused.id)
             assert state_name(done) == "TASK_STATE_COMPLETED"
-            # the reworded call followed the task the first run opened
-            assert told[2] == "inner got green"
+            # the reworded call was not sent, and not guessed at either
+            assert '[r1] "ask me, wording 1"' in told[2]
+            # named by the model, it followed the task the first run opened
+            assert told[3] == "inner got green"
             assert inner.seen[:1] == ["ask me, wording 1"]
             assert "ask me, wording 2" not in inner.seen
 

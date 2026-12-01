@@ -61,6 +61,12 @@ PROCESS_LIMIT = 10_000
 RETENTION = _pending.RETENTION + _pending.EXPIRED_GRACE
 #: How much of a request's words a record keeps, for a model to recognise the request by.
 REQUEST_CHARS = 300
+#: The state of a record whose call was answered with a message, kept in ``reply``.
+REPLIED = "MESSAGE"
+#: The state of a record whose call was answered with a message too large to keep.
+REPLIED_UNKEPT = "MESSAGE_UNKEPT"
+#: The largest reply a record keeps, in characters of JSON.
+REPLY_CHARS = 1_000_000
 
 
 def _digest(*parts: str) -> str:
@@ -99,6 +105,9 @@ class _Delegation:
     message_id: str = ""
     #: The start of the request in words, for a model's tool call to be recognised by.
     request: str = ""
+    #: The remote agent's answer, as JSON, when it replied with a message and
+    #: opened no task: there is nothing on the remote agent to read it from again.
+    reply: str = ""
 
     @property
     def _sent(self) -> bool:
@@ -176,6 +185,7 @@ class _StoredDelegations:
             MetaData,
             String,
             Table,
+            Text,
         )
 
         self._engine = engine
@@ -200,6 +210,7 @@ class _StoredDelegations:
             Column("token_hash", String(64), nullable=True),
             Column("message_id", String(64), nullable=False),
             Column("request", String(REQUEST_CHARS), nullable=False),
+            Column("reply", Text, nullable=True),
             Column("updated_at", DateTime, nullable=False),
             Column("expires_at", DateTime, nullable=False),
             Index(f"idx_{DELEGATIONS_TABLE}_outer", "outer_id"),
@@ -251,6 +262,7 @@ class _StoredDelegations:
             token_hash=str(row.token_hash) if row.token_hash else None,
             message_id=str(row.message_id or ""),
             request=str(row.request or ""),
+            reply=str(row.reply or ""),
         )
 
     async def _get(self, owner: str, outer: str, call: str) -> _Delegation | None:
@@ -292,6 +304,7 @@ class _StoredDelegations:
                     token_hash=record.token_hash,
                     message_id=record.message_id[:64],
                     request=record.request[:REQUEST_CHARS],
+                    reply=record.reply or None,
                     updated_at=func.now(),
                     expires_at=_now() + RETENTION,
                 )

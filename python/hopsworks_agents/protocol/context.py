@@ -121,6 +121,14 @@ class HandlerContext:
         self._delegations_next: dict[str, int] = {}
         # one call at a time decides which earlier call it is
         self._delegations_lock = asyncio.Lock()
+        # the calls of this run by the record they file under, each with the
+        # future of its outcome: a second call under the same key waits for
+        # the first instead of sending the message again
+        self._delegations_inflight: dict[str, Any] = {}
+        # Whether the app keeps its callers apart (memory_routes=False): what
+        # this turn asks of other agents is then filed and named per caller,
+        # whether or not the app serves A2A itself.
+        self._private = False
         # Questions a tool of this turn has for a person, asked where raising
         # would not reach the handler (a framework that turns a tool's
         # exception into a message for the model): the turn pauses with them

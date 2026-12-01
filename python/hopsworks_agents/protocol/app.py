@@ -294,6 +294,7 @@ class AgentApp(FastAPI):
         # conversations, memory and open questions apart: every id is
         # namespaced by the caller the gateway named, at the stores, and a
         # request that names no caller is refused at the door. See scope.py.
+        self._private = not memory_routes
         if not memory_routes:
             from .scope import _PrincipalGate, _ScopedMemory, _ScopedPending
 
@@ -648,6 +649,7 @@ class AgentApp(FastAPI):
         )
         ctx.protocol = protocol
         ctx._a2a = self._a2a
+        ctx._private = self._private
         return ctx
 
     async def _attach_evaluation(

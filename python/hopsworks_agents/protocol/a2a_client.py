@@ -51,7 +51,7 @@ import re
 import secrets
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
@@ -83,7 +83,7 @@ from . import a2a_delegations as _delegations
 from .a2a import HOPSWORKS_EXTENSION_URI, NOTIFICATIONS_PATH
 from .a2a_store import OWNER_SEPARATOR, _serving_id
 from .context import Interrupted, _question_fingerprint
-from .evaluation import _delegated
+from .evaluation import _outgoing, parse_baggage
 from .models import AgentError
 from .scope import _principal
 
@@ -123,6 +123,14 @@ PIN_SECONDS = 60.0
 _CREDENTIAL_REFERENCES = ("credential_ref", "secret", "secret_name")
 #: What a model passes as `earlier` to say its request is none of the earlier ones.
 _NEW_REQUEST = "new"
+#: How long before a delegation of an evaluation expires a new one is asked for, in seconds.
+DELEGATION_MARGIN_SECONDS = 120.0
+#: How long the platform is not asked again after it gave no delegation, in seconds.
+DELEGATION_RETRY_SECONDS = 60.0
+
+# the platform's delegations of evaluation runs, by run and agent called:
+# (the delegation or None, the monotonic time it is good until)
+_eval_delegations: dict[tuple[str, str], tuple[str | None, float]] = {}
 
 # the records and wake-ups of a process whose app serves no A2A of its own
 _process_delegations = _delegations._ProcessDelegations()
@@ -230,10 +238,6 @@ def _trace_headers() -> dict[str, str]:
         inject(carrier)
     except Exception:  # noqa: BLE001 -- an untraced call is still a call
         _logger.debug("the trace context could not be attached", exc_info=True)
-    if carrier.get("baggage"):
-        # an evaluation of this deployment that reaches another agent says
-        # whose evaluation it is, which is what that agent checks it by
-        carrier["baggage"] = _delegated(carrier["baggage"])
     return carrier
 
 
@@ -521,8 +525,11 @@ class RemoteAgent:
         keys: dict[tuple[str, str], Any] = {}
         for jku in named:
             try:
-                # without the agent's credentials: the keys are another party's
-                response = await self._http.get(trusted[jku])
+                # With a client of its own that carries nothing: the keys
+                # are another party's, and the client the calls are made with
+                # may send the agent's credentials wherever it goes.
+                async with await _issuer_client() as plain:
+                    response = await plain.get(trusted[jku])
                 response.raise_for_status()
                 for jwk in response.json().get("keys") or []:
                     keys[(jku, str(jwk.get("kid")))] = jwt.PyJWK(jwk)
@@ -701,10 +708,66 @@ class RemoteAgent:
 
     def _call(self) -> ClientCallContext:
         """What rides on one call: the credentials, for the bindings that take them per call, and the trace."""
+        carried = _trace_headers()
+        if carried.get("baggage"):
+            trial = parse_baggage(carried)
+            found = (
+                _eval_delegations.get((trial.run_id, self._url))
+                if trial is not None
+                else None
+            )
+            carried["baggage"] = _outgoing(
+                carried["baggage"],
+                found[0] if found and found[1] > time.monotonic() else None,
+            )
         return ClientCallContext(
-            service_parameters={**self._call_headers, **_trace_headers()},
+            service_parameters={**self._call_headers, **carried},
             timeout=self._timeout,
         )
+
+    async def _evaluation_pass(self) -> None:
+        """Ask the platform to say that this deployment passes the turn's trial on to the agent, when the turn is one.
+
+        An agent of the project accepts another deployment's evaluation run
+        only on the platform's signed word for which deployment calls it.
+        Best effort: without it the agent treats the run as it treats any run
+        it cannot verify.
+        """
+        if not self._in_project:
+            return
+        trial = parse_baggage(_trace_headers())
+        if trial is None:
+            return
+        cached = _eval_delegations.get((trial.run_id, self._url))
+        now = time.monotonic()
+        if cached is not None and cached[1] > now:
+            return
+        delegation: str | None = None
+        until = now + DELEGATION_RETRY_SECONDS
+        try:
+            platform = _platform_client()
+            rest = (os.environ.get("REST_ENDPOINT") or "").rstrip("/")
+            answer = await asyncio.to_thread(
+                platform._post_as_deployment,
+                f"{rest}/hopsworks-api/api/project/{platform.project_id}"
+                f"/serving/{platform.deployment_id}/agents/eval-delegation",
+                {"runId": trial.run_id, "target": self._target},
+            )
+            delegation = str(answer["delegation"])
+            until = (
+                now
+                + max(_epoch(str(answer.get("expiresAt") or "")) - time.time(), 0)
+                - DELEGATION_MARGIN_SECONDS
+            )
+        except Exception as err:  # noqa: BLE001 -- the call is made all the same
+            _logger.warning(
+                "the platform gave no delegation of evaluation run %s to %s, which "
+                "will treat the turn as a run it cannot verify: %s",
+                trial.run_id,
+                self._target,
+                err,
+            )
+        _eval_delegations[(trial.run_id, self._url)] = (delegation, until)
 
     # endregion
 
@@ -829,6 +892,7 @@ class RemoteAgent:
             hopsworks_agents.protocol.a2a_client.RemoteAgentError: The agent could not be reached or refused the request.
         """
         await self._connect()
+        await self._evaluation_pass()
         request = self._request(
             self._message(
                 message, context_id=context_id, task_id=task_id, ctx=_current_context()
@@ -1101,10 +1165,13 @@ class RemoteAgent:
         when the turn runs again, so the call is recognised by more than its
         words (see ``_placed``); ``earlier`` is the model's own word for which
         earlier request this one is.
+        The time allowed covers everything the call does: finding the agent,
+        settling what an earlier run left, the message and the wait.
         """
-        await self._connect()
         ctx = _current_context()
         deadline = time.monotonic() + self._budget(ctx, timeout)
+        await self._bounded(self._connect(), deadline)
+        await self._bounded(self._evaluation_pass(), deadline)
         if ctx is not None and not context_id:
             # One conversation with the remote agent per conversation of ours
             # and per caller of ours: two callers of a private agent who chose
@@ -1114,16 +1181,61 @@ class RemoteAgent:
                 f"{self._owner(ctx)}\x1f{ctx.conversation_id}\x1f{self._url}".encode()
             ).hexdigest()[:32]
         outbound = self._message(message, context_id=context_id, task_id=None, ctx=ctx)
-        record: _delegations._Delegation | None = None
-        task: Task | None = None
-        if ctx is not None:
-            record, task = await self._recorded(ctx, outbound, key, tool, earlier)
-            if task is None and record.message_id:
+        if ctx is None:
+            opened = await self._open(outbound, None, deadline=deadline)
+            if isinstance(opened, Message):
+                return opened
+            return await self._follow(opened[0], None, None, deadline)
+        async with ctx._delegations_lock:
+            found = await self._recorded(ctx, outbound, key, tool, earlier, deadline)
+            if found.running is None:
+                outcome: asyncio.Future = asyncio.get_running_loop().create_future()
+                ctx._delegations_inflight[found.record.call] = outcome
+        if found.running is not None:
+            # the same call, made a second time while the first is under way
+            # or after it ended: its outcome, and nothing sent
+            return await asyncio.shield(found.running)
+        try:
+            answer = await self._settle(ctx, outbound, found, deadline)
+        except BaseException as err:
+            outcome.set_exception(err)
+            # nobody may be waiting for it
+            outcome.exception()
+            raise
+        outcome.set_result(answer)
+        return answer
+
+    async def _settle(
+        self,
+        ctx: HandlerContext,
+        outbound: Message,
+        found: _Recorded,
+        deadline: float,
+    ) -> Task | Message:
+        """Bring a recorded call to its answer: send it when nothing was sent, keep a direct reply, follow a task."""
+        records, _ = self._stores(ctx)
+        record, task = found.record, found.task
+        if found.reply is not None:
+            return found.reply
+        if task is None:
+            if record.message_id:
                 # sent again under the id it was first sent with
                 outbound.message_id = record.message_id
-        if task is None:
             opened = await self._open(outbound, record, deadline=deadline)
             if isinstance(opened, Message):
+                # There is no task to read this answer from again: it is kept,
+                # so a later run of the turn gets it without asking.
+                said = json.dumps(MessageToDict(opened))
+                kept = len(said) <= _delegations.REPLY_CHARS
+                await records._put(
+                    replace(
+                        record,
+                        state=_delegations.REPLIED
+                        if kept
+                        else _delegations.REPLIED_UNKEPT,
+                        reply=said if kept else "",
+                    )
+                )
                 return opened
             task, record = opened
         return await self._follow(task, record, ctx, deadline)
@@ -1146,8 +1258,12 @@ class RemoteAgent:
 
     @staticmethod
     def _owner(ctx: HandlerContext) -> str:
+        # the app's own word for whether it keeps its callers apart; an app
+        # that serves no A2A itself has no server to ask
         server = getattr(ctx, "_a2a", None)
-        private = bool(getattr(getattr(server, "ownership", None), "private", False))
+        private = bool(getattr(ctx, "_private", False)) or bool(
+            getattr(getattr(server, "ownership", None), "private", False)
+        )
         principal = _principal.get() if private else None
         serving = _serving_id()
         return f"{serving}{OWNER_SEPARATOR}{principal}" if principal else serving
@@ -1157,94 +1273,111 @@ class RemoteAgent:
         ctx: HandlerContext,
         outbound: Message,
         key: str | None,
-        tool: bool = False,
-        earlier: str | None = None,
-    ) -> tuple[_delegations._Delegation, Task | None]:
-        """The record this call files under, and the remote task it opened on an earlier run of the turn, when there is one.
+        tool: bool,
+        earlier: str | None,
+        deadline: float,
+    ) -> _Recorded:
+        """The record this call files under, and what an earlier run of the turn, or an earlier call of this run, already got for it.
 
         A call that opens a task files its intent here, before anything is
         sent: a run that is lost between the remote agent taking the message
         and its task id being stored leaves the intent, which the next run
         settles by asking the remote agent (``_reconcile``).
+        Called with the turn's delegation lock held.
         """
         records, _ = self._stores(ctx)
         owner = self._owner(ctx)
         outer = ctx._pending_key or ctx.conversation_id
-        async with ctx._delegations_lock:
-            if not ctx._delegations_checked:
-                ctx._delegations_checked = True
-                if ctx.protocol != "a2a" and not ctx._claimed:
-                    # A conversation's turns share its key outside A2A, where a
-                    # turn is not a task: a turn that is not a replay starts with
-                    # nothing recorded, whatever an earlier one left.
-                    await records._clear(owner, outer)
-            prior = ctx._delegations_prior.get(self._url)
-            if prior is None:
-                # what earlier runs of this turn asked of this agent, in order
-                prior = sorted(
-                    (
-                        r
-                        for r in await records._list(owner, outer)
-                        if r.remote_url == self._url and _place(r) is not None
-                    ),
-                    key=_place,
-                )
-                ctx._delegations_prior[self._url] = prior
-                ctx._delegations_next[self._url] = _place(prior[-1]) + 1 if prior else 0
-            asked = _asked(outbound)
-            stale: _delegations._Delegation | None = None
-            if key is not None:
-                call = f"{self._url}#key:{key}"
-                found = await records._get(owner, outer, call)
-                if found is not None and found.asked != asked:
-                    found, stale = None, found
-            else:
-                found, stale = self._placed(ctx, prior, asked, tool, earlier)
-                call = found.call if found is not None else ""
-            if stale is not None:
-                # the replay asks something else in this call's place: the
-                # task of the earlier question is nobody's any more
-                if stale._sent:
-                    with contextlib.suppress(Exception):
-                        await self.cancel(stale.task_id)
-                await records._forget(stale)
-                call = stale.call
-            task: Task | None = None
-            if found is not None:
-                ctx._delegations_claimed.add(found.call)
-                if not found._sent:
-                    task = await self._reconcile(found)
-                    if task is None:
-                        # the remote agent never had it: sent again, as it was
-                        return found, None
-                    return await self._file(records, found, task, None), task
-                try:
-                    return found, await self.get_task(found.task_id)
-                except RemoteAgentError as err:
-                    if err.retryable:
-                        raise
-                    # the remote agent no longer has the task: asked again
-                    await records._forget(found)
-            if not call:
-                place = ctx._delegations_next[self._url]
-                ctx._delegations_next[self._url] = place + 1
-                call = f"{self._url}#{place}"
-            fresh = _delegations._Delegation(
-                owner=owner,
-                outer=outer,
-                call=call,
-                asked=asked,
-                remote_name=self._card.name,
-                remote_url=self._url,
-                task_id="",
-                context_id=outbound.context_id,
-                state="",
-                message_id=outbound.message_id,
-                request=_text_of_parts(outbound.parts)[: _delegations.REQUEST_CHARS],
+        if not ctx._delegations_checked:
+            ctx._delegations_checked = True
+            if ctx.protocol != "a2a" and not ctx._claimed:
+                # A conversation's turns share its key outside A2A, where a
+                # turn is not a task: a turn that is not a replay starts with
+                # nothing recorded, whatever an earlier one left.
+                await records._clear(owner, outer)
+        prior = ctx._delegations_prior.get(self._url)
+        if prior is None:
+            # what earlier runs of this turn asked of this agent, in order
+            prior = sorted(
+                (
+                    r
+                    for r in await records._list(owner, outer)
+                    if r.remote_url == self._url and _place(r) is not None
+                ),
+                key=_place,
             )
-            ctx._delegations_claimed.add(call)
-            await records._put(fresh)
-            return fresh, None
+            ctx._delegations_prior[self._url] = prior
+            ctx._delegations_next[self._url] = _place(prior[-1]) + 1 if prior else 0
+        asked = _asked(outbound)
+        stale: _delegations._Delegation | None = None
+        if key is not None:
+            call = f"{self._url}#key:{key}"
+            running = ctx._delegations_inflight.get(call)
+            if running is not None:
+                return _Recorded(None, running=running)
+            found = await records._get(owner, outer, call)
+            if found is not None and found.asked != asked:
+                found, stale = None, found
+        else:
+            found, stale = self._placed(ctx, prior, asked, tool, earlier)
+            call = found.call if found is not None else ""
+        if stale is not None:
+            # the replay asks something else in this call's place: the
+            # task of the earlier question is nobody's any more
+            if stale._sent:
+                with contextlib.suppress(Exception):
+                    await self._bounded(self.cancel(stale.task_id), deadline)
+            await records._forget(stale)
+            call = stale.call
+        if found is not None:
+            ctx._delegations_claimed.add(found.call)
+            if found.state == _delegations.REPLIED:
+                return _Recorded(
+                    found, reply=ParseDict(json.loads(found.reply), Message())
+                )
+            if found.state == _delegations.REPLIED_UNKEPT:
+                raise RemoteAgentError(
+                    f"{self._target} answered this request before this turn was "
+                    "run again, with a message too large to keep: asking again "
+                    "could make it act twice. Ask under another key to send it anew.",
+                    "remote_outcome_unknown",
+                    409,
+                )
+            if not found._sent:
+                task = await self._reconcile(found, deadline)
+                if task is None:
+                    # the remote agent never had it: sent again, as it was
+                    return _Recorded(found)
+                return _Recorded(await self._file(records, found, task, None), task)
+            try:
+                return _Recorded(
+                    found, await self._bounded(self.get_task(found.task_id), deadline)
+                )
+            except RemoteAgentError as err:
+                if err.retryable:
+                    raise
+                # the remote agent no longer has the task: asked again
+                await records._forget(found)
+        if not call:
+            place = ctx._delegations_next[self._url]
+            ctx._delegations_next[self._url] = place + 1
+            call = f"{self._url}#{place}"
+        fresh = _delegations._Delegation(
+            owner=owner,
+            outer=outer,
+            call=call,
+            asked=asked,
+            remote_name=self._card.name,
+            remote_url=self._url,
+            task_id="",
+            context_id=outbound.context_id,
+            state="",
+            message_id=outbound.message_id,
+            request=_text_of_parts(outbound.parts)[: _delegations.REQUEST_CHARS],
+        )
+        ctx._delegations_claimed.add(call)
+        await records._put(fresh)
+        return _Recorded(fresh)
 
     def _placed(
         self,
@@ -1262,9 +1395,11 @@ class RemoteAgent:
         Failing that, a handler's own call takes the place it stands at and
         what was asked there before is dropped: the handler changed its mind.
         A model's call is different, because a model words a request anew on
-        every run: when the turn asked this agent once, the one call of the
-        new run is that call; with more than one to choose from nothing here
-        can tell, and the model is asked which it means (``_Ambiguous``).
+        every run, and may as well ask something new first: a call that
+        matches no earlier request word for word, while earlier requests are
+        still open, could be any of them or none. Nothing here can tell, so
+        the model is asked which it means (``_Ambiguous``), even when there
+        is only one to choose from.
         """
         place = ctx._delegations_made.get(self._url, 0)
         open_ones = [r for r in prior if r.call not in ctx._delegations_claimed]
@@ -1279,10 +1414,7 @@ class RemoteAgent:
             elif found is not None:
                 found = None
         elif found is None and tool and open_ones:
-            if len(prior) == 1 and place == 0:
-                found = prior[0]
-            else:
-                raise _Ambiguous(open_ones)
+            raise _Ambiguous(open_ones)
         elif found is None and not tool and place < len(prior):
             at = prior[place]
             if at.call not in ctx._delegations_claimed:
@@ -1290,55 +1422,74 @@ class RemoteAgent:
         ctx._delegations_made[self._url] = place + 1
         return found, stale
 
-    async def _reconcile(self, record: _delegations._Delegation) -> Task | None:
+    async def _reconcile(
+        self, record: _delegations._Delegation, deadline: float
+    ) -> Task | None:
         """The task a message opened, when the run that sent it never learnt its id; None when the remote agent never took the message.
 
-        The remote agent's tasks of the conversation are read, and the one
-        whose history holds the message is the task.
+        The remote agent's tasks of the conversation are listed and each is
+        read in full; the one whose history holds the message is the task.
+        That no task holds it means the message never arrived only for an
+        agent known to open a task for every message it takes, which a
+        Hopsworks agent is. Any other agent may have answered with a message
+        and kept nothing.
 
         Raises:
             RemoteAgentError: ``remote_outcome_unknown`` when the remote
-                agent cannot say (it does not list its tasks, or lists them
-                without their messages): sending the message again could make
-                it act twice, so that is left to the handler.
+                agent cannot say (it does not list its tasks, keeps them
+                without their messages, or may have answered without a task):
+                sending the message again could make it act twice, so that is
+                left to the handler.
         """
         unknown = (
             f"A request was sent to {self._target} before this turn was run "
             "again, and whether the agent took it cannot be told: "
         )
+        again = " Ask again under another key to send it anew."
         token = ""
         try:
             while True:
-                request = ListTasksRequest(
-                    context_id=record.context_id, page_size=100, history_length=100
-                )
+                request = ListTasksRequest(context_id=record.context_id, page_size=100)
                 if token:
                     request.page_token = token
-                page = await self._plain_client.list_tasks(
-                    request, context=self._call()
+                page = await self._bounded(
+                    self._plain_client.list_tasks(request, context=self._call()),
+                    deadline,
                 )
-                for task in page.tasks:
+                for listed in page.tasks:
+                    # read whole: a listing may leave out messages and artifacts
+                    task = await self._bounded(self.get_task(listed.id), deadline)
                     if any(m.message_id == record.message_id for m in task.history):
                         return task
                     if not task.history:
                         raise RemoteAgentError(
-                            unknown + "it lists its tasks without their messages. "
-                            "Ask again under another key to send it anew.",
+                            unknown
+                            + "it keeps its tasks without their messages."
+                            + again,
                             "remote_outcome_unknown",
                             409,
                         )
                 token = page.next_page_token
                 if not token:
-                    return None
+                    break
         except RemoteAgentError:
             raise
         except Exception as err:
             raise RemoteAgentError(
-                unknown + f"its tasks could not be listed ({type(err).__name__}: "
-                f"{err}). Ask again under another key to send it anew.",
+                unknown
+                + f"its tasks could not be listed ({type(err).__name__}: {err})."
+                + again,
                 "remote_outcome_unknown",
                 409,
             ) from err
+        if self._speaks_hopsworks():
+            return None
+        raise RemoteAgentError(
+            unknown + "none of its tasks holds it, and it may have answered "
+            "without opening one." + again,
+            "remote_outcome_unknown",
+            409,
+        )
 
     async def _push(
         self, ctx: HandlerContext | None
@@ -1999,15 +2150,49 @@ class _Ambiguous(Exception):
     def _said(self, target: str) -> str:
         """What the model is told, so that it says which request it means."""
         listed = "; ".join(f'[{_handle(r)}] "{r.request}"' for r in self.candidates)
+        one = len(self.candidates) == 1
         return (
             f"The agent {target} was already asked, earlier in this same turn: "
             f"{listed}. Your request was not sent, because it is not clear "
-            "whether it is one of those. Call this tool again with the same "
+            f"whether it is {'that request' if one else 'one of those'}. Call this tool again with the same "
             "request and `earlier` set to the bracketed name of the request it "
             f'repeats (for example "{_handle(self.candidates[0])}"), which '
             f'returns that request\'s answer, or to "{_NEW_REQUEST}" if it is a '
             "different request."
         )
+
+
+@dataclass
+class _Recorded:
+    """What a call found recorded for itself."""
+
+    #: The record the call files under; None only when ``running`` is set.
+    record: Any
+    #: The remote task an earlier run opened for it, as it stands now.
+    task: Task | None = None
+    #: The answer an earlier run got for it as a message, with no task behind it.
+    reply: Message | None = None
+    #: The outcome of the same call made earlier in this run, when there is one.
+    running: Any = None
+
+
+def _platform_client() -> Any:
+    from .platform import PlatformClient  # noqa: PLC0415
+
+    return PlatformClient()
+
+
+async def _issuer_client() -> Any:
+    """An HTTP client for an issuer's keys: no headers, no credentials, the cluster's trust."""
+    import httpx  # noqa: PLC0415
+
+    from .a2a import _tls_verify  # noqa: PLC0415
+
+    return httpx.AsyncClient(
+        timeout=REQUEST_TIMEOUT_SECONDS,
+        follow_redirects=False,
+        verify=await asyncio.to_thread(_tls_verify),
+    )
 
 
 def _place(record: _delegations._Delegation) -> int | None:
