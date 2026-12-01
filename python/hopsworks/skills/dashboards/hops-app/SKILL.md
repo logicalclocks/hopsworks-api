@@ -461,6 +461,11 @@ cloned_env.install_requirements("Users/<username>/app-requirements.txt", await_i
 
 Then pass `environment="my_cloned_env"` to `create_app(...)`, not the base.
 
+An app that embeds text in its own process runs on `python-app-torch`: `python-app-pipeline` plus CPU PyTorch and sentence-transformers, at the versions `python-agent-pipeline` ships.
+Pass `environment="python-app-torch"`, or clone it rather than `python-app-pipeline` when the app needs more libraries: installing torch into a clone takes many minutes, and an air-gapped cluster cannot do it.
+The image ships no model, and the app pod may have no route to Hugging Face, so load one the project holds (the Model Registry or a dataset path).
+An embedding deployment serves many apps and jobs from one copy of the model; embed in the app when only that app needs vectors for a few texts.
+
 If the app loads a pickled model (e.g. scikit-learn via `joblib`), the base
 `python-app-pipeline` may ship a different scikit-learn than the one that pickled
 it, and the load fails. The base env exposes no library list (no `get_libraries`),

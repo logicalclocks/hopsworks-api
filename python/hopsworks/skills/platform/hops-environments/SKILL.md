@@ -87,9 +87,13 @@ the workload, then add libs.
 | LLM RL post-training (Ray) | `rl-post-training` (SkyRL with FSDP training and vLLM rollouts) |
 | Inference / deployment | `pandas-inference-pipeline`, `torch-inference-pipeline`, `tensorflow-inference-pipeline`, `minimal-inference-pipeline` |
 | Streamlit / Custom app | `python-app-pipeline` |
+| App that embeds text (sentence-transformers on CPU PyTorch) | `python-app-torch` |
 | Agent job / deployment | `agent-job`, `python-agent-pipeline` |
 
 `hops env list` shows the live set for the project — it can differ from this table.
+
+A Python job can run on `python-app-pipeline`, `python-app-torch` and their clones, so a job that serves an app can share the app's environment.
+The other inference environments refuse jobs.
 
 ## Clone-then-install (the core workflow)
 Both steps block until the backend finishes. Duration varies with the base image
