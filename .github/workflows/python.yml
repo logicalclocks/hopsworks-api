@@ -59,7 +59,7 @@ jobs:
         run: ruff format --config python/pyproject.toml --check $ALL_CHANGED_FILES
 
       - name: install docsig
-        run: pip install docsig==0.79.0
+        run: pip install docsig==0.79.0 "astroid<4.4"
 
       - name: docsig
         if: steps.get-changed-files.outputs.src_any_changed == 'true'
@@ -336,8 +336,9 @@ jobs:
           uv cache clean hopsworks
           uv sync --extra dev --project python --reinstall-package hopsworks
 
+      # Great Expectations 0.18 needs NumPy 1, and pyarrow 26 only imports with NumPy 2.
       - name: Pin Great Expectations and Polars to lower bounds
-        run: uv pip install "great-expectations==0.18.12" "polars==0.20.31"
+        run: uv pip install "great-expectations==0.18.12" "polars==0.20.31" "pyarrow<26"
 
       # A transient Maven Central failure while resolving spark-avro kills the
       # Spark JVM at launch (JAVA_GATEWAY_EXITED) and fails every Spark test in

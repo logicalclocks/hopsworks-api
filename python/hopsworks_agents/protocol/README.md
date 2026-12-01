@@ -9,6 +9,7 @@ Server helpers that make any Python agent chat-ready in the Hopsworks UI with a 
 | `POST /v1/chat` | The same turn as one JSON reply, for callers that do not stream |
 | `GET /health` | Liveness probe |
 | `GET /.well-known/agent-card.json`, `POST /a2a`, `/a2a/rest/...` | The A2A face of the same agent (see below) |
+| `POST /a2a/notifications` | Where an agent this one called posts that a task changed (see "Calling another agent") |
 
 What Hopsworks adds to AG-UI rides under a `hopsworks` key in AG-UI's own extension points: the subject, context and metadata in `forwardedProps.hopsworks`; the trace id in `RUN_STARTED.metadata.hopsworks`; the trace id, subject and citations in `RUN_FINISHED.result.hopsworks`, and there too, as `text`, a stream handler's final text when it rewrites the draft it streamed (a final text that only adds to the draft streams the rest instead); the would-be HTTP status and retryability in `RUN_ERROR.metadata.hopsworks`; and image, file or audio parts of the reply as `CUSTOM` events named `hopsworks.media`. A client that knows nothing of it ignores it.
 
@@ -365,6 +366,7 @@ Every `AgentApp` serves the A2A 1.0 protocol next to AG-UI, built on the officia
 | `POST /a2a` | The JSON-RPC binding (`SendMessage`, `SendStreamingMessage`, `GetTask`, `ListTasks`, `CancelTask`, `SubscribeToTask`) |
 | `/a2a/rest/...` | The HTTP+JSON binding of the same operations (`/message:send`, `/tasks/{id}`, ...) |
 | `GET /a2a/artifacts/{task}/{digest}` | A large part of a task, kept beside the database, for whoever may read the task |
+| gRPC, port `HOPSWORKS_AGENT_GRPC_PORT` (9090) | The gRPC binding (`lf.a2a.v1.A2AService`, and `a2a.v1.A2AService` for 0.3), when the platform routes gRPC to the deployment; see [Hostnames, the public card and gRPC](#hostnames-the-public-card-and-grpc) |
 
 A message becomes a turn: `contextId` is the `conversation_id`, `text` parts the text, `raw` parts images, audio or files by media type, `data` parts the request `context`, and `url` parts reach the handler as `request.urls` untouched, unless `AgentApp(fetch_urls=["files.example.com"])` names hosts whose URLs are fetched into files first. The turn becomes a task: the reply text is always the artifact named `response`, streamed chunk by chunk from a stream handler, and the final status message carries the answer with `metadata.hopsworks` (`trace_id`, `citations`, `usage`, `subject`). `ctx.emit_event` goes out as a working status with the step under `metadata.hopsworks.step`; `ctx.interrupt` pauses the task in `INPUT_REQUIRED`, or `AUTH_REQUIRED` for `reason="auth_required"`, and the answer comes back as a message on the same task: a `data` part `{"<interrupt id>": <payload>}`, or plain text when one question is open. An answer that names a question the task did not ask, or leaves one open, is refused as the JSON-RPC `InvalidParamsError` and the task stays paused; a question that expired, or whose record is gone (the pod restarted, the task was dropped past the store budget, the conversation was erased), fails the task with `interrupt_expired` or `nothing_to_resume`. `CancelTask` stops a running turn, and clears the question of a paused one; a resumed turn is running the action a person approved, so the cancel waits for it and is refused as `TaskNotCancelableError`, with the task in the state the action earned. Credentials never travel in a message: an `auth_required` question describes what is needed in its `metadata`, and the answer is a reference such as `{"credential_ref": "<secret name>"}` the handler resolves itself.
 
@@ -406,7 +408,7 @@ async with httpx.AsyncClient(headers={"Authorization": f"ApiKey {serving_key}"})
         task = event.task
 ```
 
-A URL part from a host in `fetch_urls` is fetched at the address the host resolved to when it was checked (the name is kept for TLS and `Host`), with no redirects, a size cap and a deadline for the whole fetch; on a deployment the URL must be HTTPS, loopback, link-local, multicast and cloud metadata addresses are refused whatever was listed, and a private address only when the platform listed the host or its network in `HOPSWORKS_AGENT_PUSH_INTERNAL_ALLOW` (a local run may also fetch `http://localhost`). What the card says comes from the app: `skills=` (one `chat` skill from the name, description and suggested prompts when absent), `input_media_types=` / `output_media_types=` to replace the media types derived from the modalities (the lists are exact, a wildcard matches nothing), and `public_url=` for the interface URLs when the platform has not set `HOPSWORKS_AGENT_PUBLIC_URL` and the request's `Host` is not the right base. `a2a=False` removes the card and the routes; left unsaid, A2A is on when the `a2a-sdk` package is installed (the `agents` extra) and off, with a line in the log and `a2a: {enabled: false, reason: "sdk_missing"}` in the manifest, when it is not. The card also carries the 0.3 fields (`url`, `preferredTransport`, `protocolVersion`), so a 0.3 client can discover the agent and call it without the version header.
+A URL part from a host in `fetch_urls` is fetched at the address the host resolved to when it was checked (the name is kept for TLS and `Host`), with no redirects, a size cap and a deadline for the whole fetch; on a deployment the URL must be HTTPS, loopback, link-local, multicast and cloud metadata addresses are refused whatever was listed, and a private address only when the platform listed the host or its network in `HOPSWORKS_AGENT_PUSH_INTERNAL_ALLOW` (an entry starting with a dot, which the platform adds for the agent domain, covers a host under it at the address the domain's wildcard record points at, the gateway, and not a name in that zone with a record of its own elsewhere; a local run may also fetch `http://localhost`). The server's certificate is verified against the public roots, plus the cluster's CA chain and `HOPSWORKS_AGENT_GATEWAY_CA` (the CA of the agent hostnames' certificate, which the platform sets when a private or self-signed issuer signed it); the same trust applies to push notifications, and the hostname is always checked. What the card says comes from the app: `skills=` (one `chat` skill from the name, description and suggested prompts when absent), `input_media_types=` / `output_media_types=` to replace the media types derived from the modalities (the lists are exact, a wildcard matches nothing), and `public_url=` for the interface URLs when the platform has not set `HOPSWORKS_AGENT_PUBLIC_URL` and the request's `Host` is not the right base. `a2a=False` removes the card and the routes; left unsaid, A2A is on when the `a2a-sdk` package is installed (the `agents` extra) and off, with a line in the log and `a2a: {enabled: false, reason: "sdk_missing"}` in the manifest, when it is not. The card also carries the 0.3 fields (`url`, `preferredTransport`, `protocolVersion`), so a 0.3 client can discover the agent and call it without the version header.
 
 ### Where tasks are kept
 
@@ -427,6 +429,7 @@ A streaming caller receives the bytes inline in the events; a caller that reads 
 
 By default every holder of the deployment's credential sees every task of the deployment, as `/v1/conversations` works.
 An agent built with `memory_routes=False` is **private**: a task, a conversation, its memory, its open questions and its push configs belong to the caller the gateway verified (`x-hopsworks-principal`), over A2A and over `/v1/run` and `/v1/chat` alike.
+Where the platform gives the deployment the gateway's public key (`HOPSWORKS_AGENT_PRINCIPAL_KEY`) and the deployment a signature must name (`HOPSWORKS_AGENT_PRINCIPAL_AUDIENCE`, `<namespace>/<deployment>`), the header counts only with the authenticator's signature over it (`x-hopsworks-principal-signature`: Ed25519 over `hopsworks-agent-principal-v1`, the deployment, the principal, the auth kind and `x-hopsworks-principal-time`, at most five minutes old, or as old as `HOPSWORKS_AGENT_PRINCIPAL_MAX_AGE_S` allows: the platform sets it to the deployment's cold-start timeout plus five minutes, since the gateway holds the request that wakes a deployment scaled to zero). The private key never leaves the Hopsworks namespace, so a workload that reaches the pod around the gateway, even one that can read the pod's spec, cannot name a caller, and a signature made for another deployment does not verify. Without the key (an older platform, a local run) the header is taken as it comes.
 Another caller's task is `TaskNotFoundError`, and a new task by another caller on the same `contextId` starts an empty conversation.
 The handler and the wire still see the plain ids; the caller's namespace is added where memory is stored.
 Behind the gateway a private agent refuses a request that names no caller (`401`, `principal_required`); a local run has no gateway and treats every caller as `anonymous`.
@@ -452,6 +455,108 @@ Events before the last are best effort and may be dropped under backpressure; th
 
 `GetExtendedAgentCard` returns the card with what the Hopsworks manifest knows (memory tiers, the conversation and feedback endpoints, tool events, the graph) under the Hopsworks extension's `agent` parameter.
 On a deployment the card served at `HOPSWORKS_AGENT_PUBLIC_URL` carries a signature the platform made at start: the key never enters a pod, the platform signs only a card whose URLs it gave this deployment, and a client verifies it against the cluster's `/hopsworks-api/api/agents/jwks.json`. The manifest's `signed` says whether it is.
+
+### Hostnames, the public card and gRPC
+
+A cluster that serves agents on the Gateway API path can give every agent deployment a hostname of its own (`<deployment>-<serving id>.<domain>`, set up by the administrator).
+The platform then sets `HOPSWORKS_AGENT_PUBLIC_URL` to `https://<host>`, the card's interfaces are at the domain root (`https://<host>/a2a`, `https://<host>/a2a/rest`), and A2A discovery works as the protocol expects: a client needs only the hostname.
+Without one the path form stays, and the manifest says why under `hostname_off`: `no_domain` (the cluster configures no agent domain), `knative_mode` (a Knative-mode deployment while Envoy Gateway serves inference), `not_reserved` (the deployment owns no hostname yet: one from before hostnames were reserved that was not restarted since, or one whose hostname another deployment owns), or `not_set` (a local run or an older platform).
+
+The card is anonymous only when the deployment asks for it, `deploy_agent(..., public_card=True)` or the "Public Agent Card" switch, and the administrator allows public cards: the gateway then lets `GET /.well-known/agent-card.json` on the agent's hostname through without a credential, and the platform sets `HOPSWORKS_AGENT_PUBLIC_CARD=true`.
+What is served there is the public card, the same one an authenticated caller reads; the extended card and every other request still need the deployment's credential, and a private agent refuses them without a caller, a principal header that is present but empty included.
+
+gRPC is served when the platform routes it to the deployment (Standard mode, gRPC on in the cluster): it sets `HOPSWORKS_AGENT_GRPC_URL` to `<host>:443`, and the card lists a `GRPC` interface at that address after the HTTP ones.
+The server starts with the app, before it reports ready, on `HOPSWORKS_AGENT_GRPC_PORT` (9090) with the same handler, so a task sent over gRPC is read, followed and cancelled over HTTP and the other way round; on a stop signal it takes no new calls and the open ones get the drain budget.
+The gateway passes the caller as gRPC metadata (`x-hopsworks-principal`), which a private agent reads as it reads the HTTP header, and a call without it is refused as `UNAUTHENTICATED`.
+gRPC needs `grpcio`, which the agent image has (`a2a-sdk[grpc]`); without it, or when the port cannot be opened, the agent serves HTTP alone, the card names no gRPC interface and the manifest's `grpc` is false.
+
+```python
+import grpc
+from a2a.client import A2ACardResolver, ClientConfig, ClientFactory
+from a2a.utils.constants import TransportProtocol
+
+# the card at the hostname: anonymous when the card is public, with the API key otherwise
+card = await A2ACardResolver(http, "https://<host>").get_agent_card()
+
+
+def api_key(context, callback):
+    callback((("authorization", f"ApiKey {serving_key}"),), None)
+
+
+credentials = grpc.composite_channel_credentials(
+    grpc.ssl_channel_credentials(), grpc.metadata_call_credentials(api_key)
+)
+client = ClientFactory(
+    ClientConfig(
+        grpc_channel_factory=lambda url: grpc.aio.secure_channel(url, credentials),
+        supported_protocol_bindings=[TransportProtocol.GRPC],
+    )
+).create(card)
+```
+
+The manifest's `a2a` lists `grpc`, `grpc_url`, `hostname`, `url` (the agent's own URL on its hostname, scheme included), `public_card` and, without a hostname, `hostname_off`, and the extended card carries the same.
+
+### What a trace of an A2A turn holds
+
+A turn that arrives over A2A is traced like any other: the turn's span, the model calls and the tools under it, with the caller's trace continued when the request carries one.
+The `a2a-sdk` can also trace itself, wrapping its internal methods in spans of their own, dozens for one message.
+That instrumentation is off in an agent built on this SDK, because those spans bury the agent's own and are most of what a traced A2A agent would store.
+Set `OTEL_INSTRUMENTATION_A2A_SDK_ENABLED=true` on the deployment to turn it on, when debugging the protocol layer itself.
+The `a2a-sdk` reads the variable once, when it is first imported, so a program that imports `a2a` before `hopsworks_agents.protocol` keeps the SDK's own default, which is on.
+
+### Calling another agent
+
+An agent calls another one with `remote_agent`: a deployment of the same project by name, or any A2A agent by URL.
+
+```python
+from hopsworks_agents.protocol import AgentApp, remote_agent
+
+agent_app = AgentApp(name="concierge")
+pricing = remote_agent("pricing-assistant")
+partner = remote_agent(
+    "https://agents.partner.example.com/quotes",
+    headers={"Authorization": f"Bearer {partner_token}"},
+)
+
+
+@agent_app.chat
+async def chat(request, ctx):
+    quote = await pricing.ask(f"Price this order: {request.text}")
+    return f"Here is the quote: {quote}"
+```
+
+A name is looked up in the project's agent directory and called with the deployment's own key (`SERVING_API_KEY`), so it works only on a deployment.
+A URL is called with the `headers` given and nothing else: the deployment's key is never sent to an address the author wrote.
+The credentials go to the address named and nowhere else: an interface the card names at another address is not called by an agent that has credentials to send, unless its host is listed in `credential_hosts=[...]`, and the keys a card is signed with are fetched without them.
+Nothing is contacted until the first call, so `remote_agent(...)` can be made at import time.
+The binding is the first of JSON-RPC and HTTP+JSON the remote card lists, or the ones named in `bindings=` (`"GRPC"` included, with `grpcio`).
+
+| Call | What it does |
+|---|---|
+| `await agent.ask(text)` | Ask and return the answer's text, once the remote task completed |
+| `await agent.ask_task(text)` | The same, returning the completed A2A `Task` with its artifacts |
+| `agent.stream(text)` | An async iterator of the task's events (`task`, `status`, `delta`, `artifact`, `message`) |
+| `await agent.send(message, return_immediately=...)` | One `SendMessage`, as the protocol answers it; nothing recorded, nothing waited for |
+| `get_task`, `list_tasks`, `cancel`, `subscribe` | The rest of the A2A client surface |
+| `agent.as_tool("langgraph")` | `ask` as a tool for a model, for `langgraph`, `llamaindex`, `openai_agents`, `claude_agents` or `plain` |
+| `await agent.card()`, `extended_card()`, `signature()` | The remote card, and whether its signature verifies against the issuers trusted |
+
+`ask`, `ask_task` and the tool are what a handler should use, because a handler can run more than once for one turn (`ctx.interrupt` replays it; a lost task of an idempotent agent is run again):
+
+- **Asked once.** The remote task a call opens is recorded under the turn and the call before the handler sees it. A later run of the same turn finds the record and follows that task, so the remote agent is not asked, and does not act, a second time. A call is the earlier call that sent the same message, wherever it stood, so the same calls in another order, or with a new call ahead of them, get each its own answer; a message no earlier call sent is a new call, which takes no earlier call's place and cancels nothing. A message must therefore be the same on every run to be recognised; `key=` names a call yourself, and a named call is the same call whatever it says. The record is written before the message is sent and gets the task's id when the remote agent gives it: a run lost in between is settled by the next one, which lists the remote agent's tasks of that conversation, reads each in full and takes the one holding the message; when none does, the message is sent again under the same id to a Hopsworks agent (which opens a task for every message it takes), and `remote_outcome_unknown` is raised for any other agent, which may have answered without a task, or when the tasks cannot be listed or are kept without their messages. An answer that comes as a message, with no task behind it, is kept in the record and returned by a later run without asking. Two calls under one `key=` are one call: the second gets the first's outcome. The records are in the project's online database when the agent's tasks are (`agent_a2a_delegations`), and in the process otherwise; the manifest's `a2a.delegations` says which; a database that could not be asked at start is asked again rather than given up on. They are kept while the turn can still run again (until an A2A task's final state is stored, and as long as a question the turn asked can be answered), then dropped.
+- **Its questions are yours.** When the remote task pauses on a question (`INPUT_REQUIRED`, `AUTH_REQUIRED`), the calling turn pauses with that question through `ctx.interrupt`, so the person answers in whichever client they use. The run that resumes passes the answer on and returns the remote agent's final answer. Outside a turn there is nobody to ask, and the call raises `RemoteAgentError` with code `remote_input_required` and the task. The answer to a request for credentials is a reference, never the credentials; the reference (`{"credential_ref": ...}`, a project secret's name) is passed on only to an agent found by name in the project, and each answer of a pause that asks for both input and credentials is held to its own question.
+- **Waited for by reading.** A remote agent that streams is followed over its stream. Otherwise the task is read again after 5 seconds, then 10, up to every 60, until it ends or `A2AConfig(delegation_timeout=...)` (an hour) passes, which bounds the whole call, from finding the agent and settling an earlier run to a stream and the reads; the call then raises `delegation_timeout` and the remote task is left running, for a later run to find. When both agents can, the remote one is also told to post to this agent's `POST /a2a/notifications`, with a token per task and, on a deployment, a key that opens only that route. A notification only cuts the wait short: the task is read for the truth, so a duplicate, a late or a lost notification changes nothing.
+- **One trace.** Every call carries the turn's `traceparent`, so the remote turn is a child span of the calling one; the turn's subject is told to an agent that declares the Hopsworks extension, beside whatever metadata the message carries.
+- **One evaluation.** A trial that makes the agent call another agent of the project is the same trial there, on the platform's word for who calls: the calling deployment asks Hopsworks (`POST .../serving/{id}/agents/eval-delegation`, served only to the deployment's own workload key) for a signed delegation naming itself, the agent called and the run, and sends it in the baggage (`hopsworks.eval.delegation`). The remote agent verifies it against the cluster's keys and accepts a live run that targets the deployment it names. An `eval_per_request` agent then runs the turn as a trial; any other serves it as usual with its trace labelled as the trial's. A delegation is not passed on, and an agent called by URL gets none.
+
+The tool is `ask` made for a model.
+A model words and orders its calls anew each time the turn runs. A call that repeats an earlier request word for word follows that request's task; any other call made while requests of an earlier run are still open could be one of them reworded or a new one, and the tool does not guess, even with one to choose from: it sends nothing, tells the model what was asked before under short names (`r1`, `r2`), and the model calls again with the tool's second argument, `earlier`, set to the one it repeats or to `new`.
+Most frameworks turn an exception raised in a tool into a message for the model, so the tool does not raise the pause: it tells the model the person is being asked, and the turn pauses with the remote agent's question once the handler returns.
+
+A remote task that ends failed, cancelled or rejected raises `RemoteAgentError` (`remote_task_failed`, `remote_task_canceled`, `remote_task_rejected`) with the remote agent's message; the tool returns a sentence saying so instead, for the model to act on.
+A card signed by the cluster is verified against its JWKS: the signature names the cluster's public address (`HOPSWORKS_PUBLIC_HOST`), and the keys are read from inside the cluster (`REST_ENDPOINT`), with a client that carries no credentials whichever client makes the calls; `trusted_issuers=[...]` adds issuers, and `require_signed=True` refuses an agent whose card no trusted issuer signed.
+An interface the card names at another address than the one called is held to the rule for any URL an agent is handed, so a card cannot send the caller's requests into the cluster, and it is connected to at the address that was checked.
+gRPC uses TLS, except to an agent named over plain HTTP, whose gRPC the platform serves without TLS on the same port; `await agent.close()` closes the HTTP client and the gRPC channels.
 
 ## Handler context (optional)
 
