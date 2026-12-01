@@ -22,6 +22,7 @@ from hopsworks_common import semantic_layer
 from hopsworks_common.semantic_layer import (
     SemanticBuild,
     SemanticExport,
+    SemanticFile,
     SemanticGroupBy,
     SemanticIssue,
     SemanticMetric,
@@ -226,6 +227,23 @@ class TestSavedQueryRequest:
             None, saved_query="revenue_by_country", group_by=[], order_by=[]
         ) == {"savedQuery": "revenue_by_country", "groupBy": [], "orderBy": []}
 
+    def test_apply_group_by_is_sent_only_to_list_every_row(self):
+        assert "applyGroupBy" not in _query_request(None, group_by=["order__status"])
+        assert _query_request(
+            None, group_by=["order__status"], apply_group_by=False
+        ) == {
+            "metrics": [],
+            "groupBy": [{"name": "order__status"}],
+            "applyGroupBy": False,
+        }
+
+    @pytest.mark.parametrize(
+        "query", [{"metrics": ["revenue"]}, {"metrics": None, "saved_query": "by_day"}]
+    )
+    def test_every_row_is_only_for_a_query_without_metrics(self, query):
+        with pytest.raises(ValueError, match="without metrics"):
+            _query_request(**query, apply_group_by=False)
+
     def test_without_metrics_or_a_saved_query_the_metrics_are_empty(self):
         assert _query_request(None, group_by="customer__country") == {
             "metrics": [],
@@ -328,6 +346,14 @@ class TestModels:
             SemanticBuild.from_response_json(build.to_dict() | {"issues": None}).id
             == 12
         )
+
+    def test_file_round_trip(self):
+        listed = {"path": "models/metrics.yml", "size": 42, "etag": "ab12"}
+
+        file = SemanticFile.from_response_json({**listed, "newField": 1})
+
+        assert file.to_dict() == {**listed, "content": None}
+        assert SemanticFile.from_response_json(None) is None
 
     def test_metric_and_group_by(self):
         metric = SemanticMetric.from_response_json(

@@ -3,7 +3,7 @@
 What `hops semantic init` writes and the flags it takes; the parent skill's "Start a project" section has the commands.
 
 - Each feature group becomes a semantic model pinned to its version (`config.meta.hopsworks.feature_group` and `version`): its primary key is the primary entity, a column named like another model's single-column key a foreign entity, its `event_time` the time dimension (day grain) behind `metric_time`, each string feature a categorical dimension, and a row count and a sum per numeric feature its measures.
-- A feature group without an `event_time` gets dimensions but no measures, since every measure needs a time dimension; it still serves as a dimension table that other models join to.
+- A feature group without an `event_time` gets dimensions but no measures, and still serves as a dimension table that other models join to. Add its measures by hand: they have no time, or take a parent's date with `agg_time_dimension: <entity>__<time dimension>` ([feature-groups.md](feature-groups.md)).
 - Element names are the column names in lower snake case.
   A name the compiler refuses ([naming.md](naming.md)) gets a `_value` suffix: a one-letter `x`, a time grain such as `day` or `month`, `metric_time`, or an SQL keyword such as `select`.
   A key `day_id` keeps its column name as the entity, since `day` is refused.

@@ -1964,7 +1964,7 @@ def _scaffold(
 
     Each model pins its feature group version in ``config.meta.hopsworks``, so a new version changes no metric until the YAML does.
     A single-column primary key is the primary entity, and a column named like another model's single-column key a foreign entity; any other key makes the model its own ``primary_entity``.
-    A ``timestamp`` or ``date`` event time is the time dimension, with day grain; without one the model has no measures, since every measure needs a time dimension.
+    A ``timestamp`` or ``date`` event time is the time dimension, with day grain; without one the model is written without measures, for the author to add: they have no time unless they name a parent's.
     String features are categorical dimensions; the measures are a row count and a sum per other numeric feature.
     One simple metric per measure is written commented out, for the author to choose, name and describe.
     Element names are the column names in lower snake case, suffixed ``_value`` when the compiler refuses the name itself (one character, a time grain, ``metric_time`` or an SQL keyword).
@@ -2129,9 +2129,11 @@ def _semantic_model(
             if fg.event_time
             else "the feature group has no event time"
         )
-        lines.append(
-            f"    # No measures: {reason}, and every measure needs a time dimension."
-        )
+        lines += [
+            f"    # No measures: {reason}.",
+            "    # A measure added here has no time, so its metrics cannot use metric_time;",
+            "    # to aggregate by a parent's date, set agg_time_dimension: <entity>__<time dimension>.",
+        ]
         return lines
     measures = [
         (

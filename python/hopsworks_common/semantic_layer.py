@@ -38,7 +38,7 @@ from hopsworks_common.decorators import _uses_polars, _uses_pyarrow
 
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
     import pandas as pd
     import polars as pl
@@ -326,6 +326,57 @@ class SemanticServing:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+@public("hopsworks.semantic_layer.SemanticFile")
+@dataclass
+class SemanticFile:
+    """A definition file of a semantic project: a `.yml` or `.yaml` file under its root path that a compile reads.
+
+    `path` is relative to the project's root path, such as `models/metrics.yml`.
+    `size` is its length in bytes.
+    `etag` identifies its content, so a save or delete can name the version it read: pass it to [`SemanticProject.save_file`][hopsworks_common.semantic_layer.SemanticProject.save_file] or [`SemanticProject.delete_file`][hopsworks_common.semantic_layer.SemanticProject.delete_file].
+    `content` is its text, filled by [`SemanticProject.read_file`][hopsworks_common.semantic_layer.SemanticProject.read_file] and by a save, and `None` on files from a listing.
+    """
+
+    path: str | None = None
+    size: int | None = None
+    etag: str | None = None
+    content: str | None = None
+
+    @classmethod
+    def from_response_json(
+        cls, json_dict: dict[str, Any] | None
+    ) -> SemanticFile | None:
+        if not json_dict:
+            return None
+        return cls(**_known_fields(cls, humps.decamelize(json_dict)))
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@public("hopsworks.semantic_layer.SemanticQueryResult")
+@dataclass
+class SemanticQueryResult:
+    """The rows of a metric query together with what the gateway says about the run that produced them.
+
+    `rows` are the rows as [`SemanticProject.query`][hopsworks_common.semantic_layer.SemanticProject.query] returns them, in the `dataframe_type` asked for.
+    `sql` is the statement that ran on the query engine.
+    `build_id` is the build that answered, and `stale` is set when that build is older than the project's newest compile.
+    `truncated` is set when the gateway's row cap cut the result; a result returned as an Arrow stream that exactly fills the cap is counted as cut, since the stream cannot say.
+    `cache` is `hit` when the gateway's result cache answered, `miss` when the query ran and its result was stored, and `bypass` when the cache was not used.
+    `served_from` is `export:<export name>` when the rows were read from an export's feature group instead of being computed from the sources, and `None` otherwise.
+    A value the gateway did not send is `None`, as `cache` is on an Arrow answer from a gateway older than 5.3.
+    """
+
+    rows: Any = None
+    sql: str | None = None
+    build_id: int | None = None
+    stale: bool | None = None
+    truncated: bool | None = None
+    cache: str | None = None
+    served_from: str | None = None
 
 
 @public("hopsworks.semantic_layer.SemanticGroupBy")
@@ -739,6 +790,161 @@ class SemanticProject:
             self._semantic_layer_api._transfer_ownership(self, email)
         )
 
+    @public
+    @usage._method_logger
+    def get_artifact(self, build_id: int | None = None) -> dict[str, Any]:
+        """The compiled document of a valid build: the definition files it was compiled from and the feature groups its semantic models were bound to.
+
+        A build never changes, so its artifact can be kept for as long as the build is.
+        It is the place to read which feature group and columns a semantic model stands for, which the metric and dimension listings do not say.
+
+        Example: The feature group behind each semantic model
+            ```python
+            artifact = sales.get_artifact()
+            for model, relation in artifact["relations"].items():
+                print(model, relation["table"], relation["featureGroupId"])
+            ```
+
+        Parameters:
+            build_id: Id of a `VALID` build of this project; by default the build that answers queries.
+
+        Returns:
+            A dict with `formatVersion`, `format` (`DBT`, `NATIVE` or `MANIFEST_JSON`), `files` (a list of `{"path", "content"}`, every source file as compiled), `relations` (semantic model name to `{"catalog", "schema", "table", "columns", "featureGroupId", "eventTime"}`, with `columns` a dict of column name to type), `timeSpines` (grain to such a relation) and `issues` (the build's warnings).
+
+        Raises:
+            hopsworks.client.exceptions.SemanticLayerException: If `build_id` is not given and the project has no build that answers queries.
+            hopsworks.client.exceptions.RestAPIError: If the build does not exist, is not valid and so has no artifact, or the backend encounters another error.
+        """
+        if build_id is None:
+            build_id = self._current_build_id
+        if build_id is None:
+            raise SemanticLayerException(
+                f"Semantic project '{self._name}' has no valid build yet, so there is "
+                "no artifact to read. Compile it and fix its errors first.",
+                error_code="SEMANTIC_LAYER_NO_VALID_BUILD",
+            )
+        return self._semantic_layer_api._artifact(build_id)
+
+    # endregion
+
+    # region Definition files
+
+    @public
+    @usage._method_logger
+    def validate(self, files: Mapping[str, str | None] | None = None) -> SemanticBuild:
+        """Check the definitions as a compile would, without storing a build or changing what answers queries.
+
+        The check is the whole compile: the YAML is parsed, the feature groups are resolved, the definitions are validated and every metric and saved query is planned.
+        `files` are laid over the files stored under `root_path`, so a draft can be checked before it is saved: keep an unconfirmed draft out of the root path, where the next background compile would pick it up.
+
+        Example: Check a drafted metric before saving it
+            ```python
+            with open("units_sold.yml") as draft_file:
+                draft = draft_file.read()
+            checked = sales.validate({"models/units_sold.yml": draft})
+            if checked.status == "VALID":
+                sales.save_file("models/units_sold.yml", draft)
+                sales.compile()
+            else:
+                for issue in checked.issues:
+                    print(issue.rule, issue.file, issue.line, issue.message)
+            ```
+
+        Parameters:
+            files:
+                Unsaved files, each a path relative to `root_path` to the text to check in place of the stored file, or in addition to the stored files when there is none at that path.
+                A path given as `None` is checked as if its stored file were deleted.
+
+        Returns:
+            A build that was not stored: its `status` is `VALID` or `INVALID`, `error_count`, `warning_count` and `issues` are filled, and `id`, `fingerprint`, `git_commit`, `created` and `creator` are `None`.
+            Each issue has its `rule`, `message`, `file`, `line`, `column` and `element`.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: If a path is refused, with status 429 when the cluster is busy with other validations, or if the backend encounters another error.
+        """
+        return self._semantic_layer_api._validate(self, files)
+
+    @public
+    @usage._method_logger
+    def list_files(self) -> list[SemanticFile]:
+        """The definition files stored under `root_path` now, which may be newer than the build that answers queries.
+
+        Returns:
+            The files a compile reads, each with its path, size and ETag, without its content.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
+        """
+        return self._semantic_layer_api._files(self)
+
+    @public
+    @usage._method_logger
+    def read_file(self, path: str) -> SemanticFile:
+        """One definition file with its text and its ETag.
+
+        Parameters:
+            path: Path of the file relative to `root_path`, such as `models/metrics.yml`.
+
+        Returns:
+            The file, with `content` and `etag` filled.
+
+        Raises:
+            hopsworks.client.exceptions.SemanticLayerException: With status 404 if the file does not exist, 400 for a path that is not a `.yml` or `.yaml` file under the root path, or if the backend refuses the request for another reason.
+        """
+        return self._semantic_layer_api._read_file(self, path)
+
+    @public
+    @usage._method_logger
+    def save_file(
+        self, path: str, content: str, etag: str | None = None
+    ) -> SemanticFile:
+        """Create a definition file, or replace the version of it that was read.
+
+        A save never overwrites a change it has not seen.
+        Without `etag` the file is created, and the save is refused when a file exists at `path`.
+        With the `etag` of [`read_file`][hopsworks_common.semantic_layer.SemanticProject.read_file] or of an earlier save, the file is replaced, and the save is refused when it has changed since or no longer exists.
+        A save does not compile: call [`compile`][hopsworks_common.semantic_layer.SemanticProject.compile] to build and serve the change at once, or leave it to the next background compile.
+        Files in a Hopsworks git repository, and those of a project compiled from a `semantic_manifest.json`, cannot be saved here.
+
+        Example: Change a file that others may be editing
+            ```python
+            file = sales.read_file("models/metrics.yml")
+            saved = sales.save_file(file.path, file.content.replace("Revenue", "Net revenue"), etag=file.etag)
+            ```
+
+        Parameters:
+            path: Path of the file relative to `root_path`, ending in `.yml` or `.yaml`; missing directories are created.
+            content: Text of the file, at most 1 MiB as UTF-8.
+            etag: `None` to create the file only if it does not exist, the file's ETag to replace only that version, or `"*"` to replace whatever version exists.
+
+        Returns:
+            The file as saved, with its new `etag`.
+
+        Raises:
+            hopsworks.client.exceptions.SemanticLayerException:
+                With status 412 when the file is not the version `etag` names or, for a create, exists already; nothing was written, so read the file again and repeat the change.
+                With status 409 when the project's files cannot be changed here, and 400 for a refused path or content.
+        """
+        return self._semantic_layer_api._save_file(self, path, content, etag)
+
+    @public
+    @usage._method_logger
+    def delete_file(self, path: str, etag: str) -> None:
+        """Delete the version of a definition file that was read.
+
+        Like a save, a delete does not compile.
+
+        Parameters:
+            path: Path of the file relative to `root_path`.
+            etag: The file's ETag, to delete only that version, or `"*"` to delete whatever version exists.
+
+        Raises:
+            hopsworks.client.exceptions.SemanticLayerException:
+                With status 412 when the file is not the version `etag` names or no longer exists; nothing was deleted.
+                With status 409 when the project's files cannot be changed here.
+        """
+        self._semantic_layer_api._delete_file(self, path, etag)
+
     # endregion
 
     # region Tags
@@ -982,6 +1188,7 @@ class SemanticProject:
         time_range: tuple | dict[str, Any] | None = None,
         group_limit: dict[str, Any] | None = None,
         saved_query: str | None = None,
+        apply_group_by: bool = True,
     ) -> str:
         """The SQL a metric query compiles to, without running it.
 
@@ -989,6 +1196,9 @@ class SemanticProject:
         On a saved query, `group_by`, `order_by` and `limit` replace its own when given, and `where` and `filters` are added to its filters.
         An empty `group_by` replaces its group-bys too, asking for its totals, and an empty `order_by` drops its sort.
         Its own order-bys by a group-by that a given `group_by` leaves out are dropped.
+
+        A query without metrics lists the distinct values of its group-bys under its filters, read from the semantic model that reaches them all with the fewest joins; `having` and `group_limit` do not apply to it.
+        With `apply_group_by=False` it lists every row instead, one per row of that semantic model, which is how to read rows and not aggregates through the semantic layer.
 
         Example: Run a saved query by month instead of its own grain
             ```python
@@ -1017,12 +1227,13 @@ class SemanticProject:
                 It keeps `metric_time` from `start` through `end`, both inclusive, each truncated to the query's time grain: a monthly query ending `2026-02-01` includes all of February.
             group_limit: Keep only the top groups, as a dict `{"group_by", "top", "metric", "descending"}`, for example the five countries with the most revenue.
             saved_query: Name of a saved query to run, from [`list_saved_queries`][hopsworks_common.semantic_layer.SemanticProject.list_saved_queries].
+            apply_group_by: `False` on a query without metrics keeps every row, where the default returns each combination of group-by values once.
 
         Returns:
             The SQL statement.
 
         Raises:
-            ValueError: If both `metrics` and `saved_query` are given.
+            ValueError: If both `metrics` and `saved_query` are given, or `apply_group_by` is `False` on a query with metrics or of a saved query.
             hopsworks.client.exceptions.SemanticLayerException: If the gateway refuses the query, for example for an unknown metric, group-by or saved query.
         """
         return self._semantic_layer_api._sql(
@@ -1039,6 +1250,7 @@ class SemanticProject:
                 time_range=time_range,
                 group_limit=group_limit,
                 saved_query=saved_query,
+                apply_group_by=apply_group_by,
             ),
         )
 
@@ -1059,6 +1271,7 @@ class SemanticProject:
         dataframe_type: Literal["pandas", "polars", "pyarrow", "python"] = "pandas",
         saved_query: str | None = None,
         read_cache: bool = True,
+        apply_group_by: bool = True,
     ) -> pd.DataFrame | pl.DataFrame | pa.Table | list[dict[str, Any]]:
         """Run a metric query on the query engine, as the caller, and return its rows.
 
@@ -1066,12 +1279,23 @@ class SemanticProject:
         Results come back as an Arrow stream when `pyarrow` is installed, which keeps column types, and as JSON otherwise.
         The gateway caps the number of rows it returns, and a result that may have been cut by the cap logs a warning.
         The gateway may answer a repeated query from its result cache, which drops a result once a feature group the query reads has a new commit; a change of the caller's access reaches the cache within a minute.
+        [`execute`][hopsworks_common.semantic_layer.SemanticProject.execute] runs the same query and also returns its SQL, the build that answered and whether the result was cut or came from the cache or an export.
 
         Example: Run a saved query, only for one country
             ```python
             df = sales.query(
                 saved_query="revenue_by_country",
                 where=["{{ Dimension('customer__country') }} = 'SE'"],
+            )
+            ```
+
+        Example: List rows instead of aggregates
+            ```python
+            rows = sales.query(
+                group_by=["order__order_id", "order__status", "order__order_ts__day"],
+                filters=[("order__status", "=", "open")],
+                apply_group_by=False,
+                limit=100,
             )
             ```
 
@@ -1089,20 +1313,19 @@ class SemanticProject:
             dataframe_type: `pandas`, `polars`, `pyarrow`, or `python` for a list of rows, each a dict keyed by column name.
             saved_query: Name of a saved query to run, from [`list_saved_queries`][hopsworks_common.semantic_layer.SemanticProject.list_saved_queries].
             read_cache: Whether the gateway may answer from its result cache; `False` always runs the query on the engine.
+            apply_group_by: `False` on a query without metrics keeps every row, where the default returns each combination of group-by values once.
 
         Returns:
             The rows, one column per group-by and metric.
 
         Raises:
-            ValueError: For an unknown `dataframe_type`, or if both `metrics` and `saved_query` are given.
+            ValueError: For an unknown `dataframe_type`, if both `metrics` and `saved_query` are given, or if `apply_group_by` is `False` on a query with metrics or of a saved query.
             ModuleNotFoundError: When `dataframe_type` is `polars` or `pyarrow` and that package is not installed.
             hopsworks.client.exceptions.SemanticLayerException: If the gateway refuses the query, the query engine fails to run it, or the result stops before its end, in which case no rows are returned and the query can be run again.
         """
-        if dataframe_type not in _DATAFRAME_TYPES:
-            raise ValueError(
-                f"dataframe_type {dataframe_type!r} is not one of {', '.join(_DATAFRAME_TYPES)}."
-            )
-        request = _query_request(
+        return self._run(
+            dataframe_type,
+            read_cache,
             metrics,
             group_by=group_by,
             where=where,
@@ -1114,11 +1337,100 @@ class SemanticProject:
             time_range=time_range,
             group_limit=group_limit,
             saved_query=saved_query,
+            apply_group_by=apply_group_by,
+        ).rows
+
+    @public
+    @usage._method_logger
+    def execute(
+        self,
+        metrics: str | Sequence[str] | None = None,
+        group_by: str | dict[str, Any] | Sequence[str | dict[str, Any]] | None = None,
+        where: str | Sequence[str] | None = None,
+        filters: Sequence[dict[str, Any] | tuple] | None = None,
+        having: Sequence[dict[str, Any] | tuple] | None = None,
+        order_by: str | dict[str, Any] | Sequence[str | dict[str, Any]] | None = None,
+        limit: int | None = None,
+        offset: int | None = None,
+        time_range: tuple | dict[str, Any] | None = None,
+        group_limit: dict[str, Any] | None = None,
+        dataframe_type: Literal["pandas", "polars", "pyarrow", "python"] = "pandas",
+        saved_query: str | None = None,
+        read_cache: bool = True,
+        apply_group_by: bool = True,
+    ) -> SemanticQueryResult:
+        """Run a metric query as [`query`][hopsworks_common.semantic_layer.SemanticProject.query] does, and return its rows together with what the gateway says about the run.
+
+        Use it when the answer has to be explained or checked: to show the SQL behind a number, to tell a complete result from one the row cap cut, or to know whether the rows were computed now or read from the result cache or an export.
+        The arguments, the rows and the errors are those of `query`.
+
+        Example: Show the SQL behind an answer, and refuse a cut result
+            ```python
+            result = sales.execute(metrics=["revenue"], group_by=["customer__country"])
+            if result.truncated:
+                raise RuntimeError("Narrow the query: the result was cut.")
+            print(result.sql, result.build_id, result.cache, result.served_from)
+            df = result.rows
+            ```
+
+        Parameters:
+            metrics: Metric names; leave them out with `saved_query`.
+            group_by: Group-bys, as qualified names or dicts.
+            where: Text filters in MetricFlow's call syntax.
+            filters: Structured filters, each a dict `{"group_by", "op", "value"}` or a tuple `(group_by, op, value)`.
+            having: Filters on metric values, each a dict `{"metric", "op", "value"}` or a tuple `(metric, op, value)`.
+            order_by: Metric or group-by column names; a leading `-` sorts descending.
+            limit: Maximum number of rows.
+            offset: Number of rows to skip.
+            time_range: A `(start, end)` tuple or a `{"start", "end"}` dict bounding `metric_time`, both ends inclusive and truncated to the query's time grain.
+            group_limit: Keep only the top groups, as a dict `{"group_by", "top", "metric", "descending"}`.
+            dataframe_type: `pandas`, `polars`, `pyarrow`, or `python` for a list of rows, each a dict keyed by column name.
+            saved_query: Name of a saved query to run, from [`list_saved_queries`][hopsworks_common.semantic_layer.SemanticProject.list_saved_queries].
+            read_cache: Whether the gateway may answer from its result cache; `False` always runs the query on the engine.
+            apply_group_by: `False` on a query without metrics keeps every row, where the default returns each combination of group-by values once.
+
+        Returns:
+            The rows, and the SQL, build, truncation, cache outcome and export of the run.
+
+        Raises:
+            ValueError: For an unknown `dataframe_type`, if both `metrics` and `saved_query` are given, or if `apply_group_by` is `False` on a query with metrics or of a saved query.
+            ModuleNotFoundError: When `dataframe_type` is `polars` or `pyarrow` and that package is not installed.
+            hopsworks.client.exceptions.SemanticLayerException: If the gateway refuses the query, the query engine fails to run it, or the result stops before its end, in which case no rows are returned and the query can be run again.
+        """
+        return self._run(
+            dataframe_type,
+            read_cache,
+            metrics,
+            group_by=group_by,
+            where=where,
+            filters=filters,
+            having=having,
+            order_by=order_by,
+            limit=limit,
+            offset=offset,
+            time_range=time_range,
+            group_limit=group_limit,
+            saved_query=saved_query,
+            apply_group_by=apply_group_by,
         )
+
+    def _run(
+        self, dataframe_type: str, read_cache: bool, *args: Any, **kwargs: Any
+    ) -> SemanticQueryResult:
+        """Run the query `_query_request` builds from the other arguments."""
+        if dataframe_type not in _DATAFRAME_TYPES:
+            raise ValueError(
+                f"dataframe_type {dataframe_type!r} is not one of {', '.join(_DATAFRAME_TYPES)}."
+            )
+        request = _query_request(*args, **kwargs)
         if not read_cache:
             request["cache"] = False
-        result = self._semantic_layer_api._query(self, request, arrow=HAS_PYARROW)
-        return _to_dataframe(result, dataframe_type)
+        result, answered = self._semantic_layer_api._execute(
+            self, request, arrow=HAS_PYARROW
+        )
+        return SemanticQueryResult(
+            rows=_to_dataframe(result, dataframe_type), **answered
+        )
 
     # endregion
 
@@ -1460,11 +1772,17 @@ def _query_request(
     time_range: tuple | dict[str, Any] | None = None,
     group_limit: dict[str, Any] | None = None,
     saved_query: str | None = None,
+    apply_group_by: bool = True,
 ) -> dict[str, Any]:
-    """Build the gateway's `Query` body, leaving out every argument that is `None`."""
+    """Build the gateway's `Query` body, leaving out every argument that is `None` and `applyGroupBy` unless it is `False`."""
     if saved_query is not None and _as_list(metrics):
         raise ValueError(
             f"Saved query '{saved_query}' names its own metrics: leave out metrics."
+        )
+    if not apply_group_by and (saved_query is not None or _as_list(metrics)):
+        raise ValueError(
+            "apply_group_by=False lists the rows of a query without metrics: "
+            "leave out metrics and saved_query."
         )
     request: dict[str, Any] = {
         "metrics": None if saved_query is not None else _as_list(metrics) or [],
@@ -1482,6 +1800,7 @@ def _query_request(
         "offset": offset,
         "timeRange": None if time_range is None else _time_range(time_range),
         "groupLimit": None if group_limit is None else _group_limit(group_limit),
+        "applyGroupBy": None if apply_group_by else False,
     }
     return {key: value for key, value in request.items() if value is not None}
 

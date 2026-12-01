@@ -410,6 +410,53 @@ class TestControlPlane:
         assert (checked.id, checked.status, checked.error_count) == (None, "INVALID", 1)
         assert (checked.issues[0].rule, checked.issues[0].line) == ("METRIC", 4)
 
+    def test_validate_lays_unsaved_files_over_the_stored_ones(self, http, sales):
+        http._send_request.return_value = {
+            "status": "INVALID",
+            "errorCount": 1,
+            "warningCount": 0,
+            "issues": [
+                {
+                    "level": "ERROR",
+                    "rule": "REFERENCE",
+                    "message": "measure 'unitz' does not exist",
+                    "file": "models/draft.yml",
+                    "line": 4,
+                    "column": 5,
+                    "element": "metric:units_sold",
+                }
+            ],
+        }
+        files = {"models/draft.yml": "metrics: []\n", "models/old.yml": None}
+
+        checked = sales.validate(files)
+
+        call = http._send_request.call_args
+        assert call.args == (
+            "POST",
+            ["project", 119, "semantic", "projects", 7, "validate"],
+        )
+        assert json.loads(call.kwargs["data"]) == {"files": files}
+        assert (checked.id, checked.status, checked.error_count) == (None, "INVALID", 1)
+        issue = checked.issues[0]
+        assert (issue.rule, issue.message) == (
+            "REFERENCE",
+            "measure 'unitz' does not exist",
+        )
+        assert (issue.file, issue.line, issue.column, issue.element) == (
+            "models/draft.yml",
+            4,
+            5,
+            "metric:units_sold",
+        )
+
+    def test_validate_without_files_checks_the_stored_ones(self, http, sales):
+        http._send_request.return_value = {"status": "VALID", "issues": []}
+
+        assert sales.validate().status == "VALID"
+
+        assert json.loads(http._send_request.call_args.kwargs["data"]) == {"files": {}}
+
     def test_get_builds_newest_first_without_issues(self, http, sales):
         http._send_request.return_value = {
             "count": 2,
@@ -420,6 +467,227 @@ class TestControlPlane:
 
         assert [b.id for b in builds] == [12, 11]
         assert builds[0].issues is None
+
+
+def _refusal(status, code, error_msg, usr_msg):
+    return RestAPIError(
+        "https://h/hopsworks-api/api/project/119/semantic/projects/7/files/m.yml",
+        _response(
+            status=status,
+            body={"errorCode": code, "errorMsg": error_msg, "usrMsg": usr_msg},
+        ),
+    )
+
+
+class TestDefinitionFiles:
+    FILES = ["project", 119, "semantic", "projects", 7, "files"]
+    SAVED = {"path": "models/metrics.yml", "size": 12, "etag": "new"}
+
+    def test_list_files_reads_each_path_size_and_etag(self, http, sales):
+        http._send_request.return_value = {
+            "files": [
+                {"path": "dbt_project.yml", "size": 30, "etag": "aa"},
+                {"path": "models/metrics.yml", "size": 12, "etag": "bb"},
+            ],
+            "readOnly": False,
+            "readOnlyReason": None,
+        }
+
+        files = sales.list_files()
+
+        assert http._send_request.call_args.args == ("GET", self.FILES)
+        assert [(f.path, f.size, f.etag, f.content) for f in files] == [
+            ("dbt_project.yml", 30, "aa", None),
+            ("models/metrics.yml", 12, "bb", None),
+        ]
+
+    def test_a_root_path_without_files_lists_none(self, http, sales):
+        http._send_request.return_value = {"files": [], "readOnly": False}
+
+        assert sales.list_files() == []
+
+    def test_read_file_returns_the_text_and_the_unquoted_etag(self, http, sales):
+        text = "metrics:\n  - name: omsättning\n"
+        http._send_request.return_value = _response(
+            content=text.encode(),
+            content_type="text/plain;charset=utf-8",
+            headers={"ETag": '"bb"'},
+        )
+
+        file = sales.read_file("/models/metrics.yml")
+
+        call = http._send_request.call_args
+        # One segment per directory: an encoded slash would name another file.
+        assert call.args == ("GET", [*self.FILES, "models", "metrics.yml"])
+        assert call.kwargs == {"stream": True}
+        assert (file.path, file.etag, file.content) == (
+            "models/metrics.yml",
+            "bb",
+            text,
+        )
+        assert file.size == len(text.encode())
+
+    def test_a_save_without_an_etag_creates_only_if_absent(self, http, sales):
+        http._send_request.return_value = self.SAVED
+
+        file = sales.save_file("models/metrics.yml", "metrics: []\n")
+
+        call = http._send_request.call_args
+        assert call.args == ("PUT", [*self.FILES, "models", "metrics.yml"])
+        assert call.kwargs["headers"] == {
+            "content-type": "application/yaml",
+            "If-None-Match": "*",
+        }
+        assert call.kwargs["data"] == b"metrics: []\n"
+        assert (file.path, file.size, file.etag, file.content) == (
+            "models/metrics.yml",
+            12,
+            "new",
+            "metrics: []\n",
+        )
+
+    @pytest.mark.parametrize(
+        ("etag", "header"), [("bb", '"bb"'), ('"bb"', '"bb"'), ("*", "*")]
+    )
+    def test_a_save_with_an_etag_replaces_only_that_version(
+        self, http, sales, etag, header
+    ):
+        http._send_request.return_value = self.SAVED
+
+        sales.save_file("models/metrics.yml", "metrics: []\n", etag=etag)
+
+        headers = http._send_request.call_args.kwargs["headers"]
+        assert headers["If-Match"] == header
+        assert "If-None-Match" not in headers
+
+    def test_delete_file_names_the_version(self, http, sales):
+        http._send_request.return_value = None
+
+        assert sales.delete_file("models/metrics.yml", "bb") is None
+
+        call = http._send_request.call_args
+        assert call.args == ("DELETE", [*self.FILES, "models", "metrics.yml"])
+        assert call.kwargs == {"headers": {"If-Match": '"bb"'}}
+
+    @pytest.mark.parametrize(
+        ("change", "done", "usr_msg"),
+        [
+            (
+                lambda sp: sp.save_file("models/metrics.yml", "a: 1\n", etag="old"),
+                "saved",
+                "models/metrics.yml changed since it was read; reload it.",
+            ),
+            (
+                lambda sp: sp.save_file("models/metrics.yml", "a: 1\n"),
+                "saved",
+                "models/metrics.yml exists already; reload it.",
+            ),
+            (
+                lambda sp: sp.delete_file("models/metrics.yml", "old"),
+                "deleted",
+                "models/metrics.yml does not exist any more.",
+            ),
+        ],
+        ids=["changed", "exists", "gone"],
+    )
+    def test_a_conflict_says_that_nothing_was_written(
+        self, http, sales, change, done, usr_msg
+    ):
+        http._send_request.side_effect = _refusal(
+            412,
+            600061,
+            "The definition file is not the version the request names",
+            usr_msg,
+        )
+
+        with pytest.raises(SemanticLayerException) as err:
+            change(sales)
+
+        assert err.value.status_code == 412
+        assert err.value.error_code == 600061
+        assert err.value.usr_msg == usr_msg
+        assert str(err.value).startswith(
+            f"File 'models/metrics.yml' of semantic project 'sales' was not {done}: "
+            f"{usr_msg}"
+        )
+        assert "Read it again" in str(err.value)
+        assert isinstance(err.value.__cause__, RestAPIError)
+
+    @pytest.mark.parametrize(
+        ("status", "code", "error_msg"),
+        [
+            (409, 600063, "The semantic project's files cannot be edited here"),
+            (404, 600060, "The definition file does not exist"),
+            (400, 600004, "Illegal argument provided"),
+        ],
+    )
+    def test_another_refusal_carries_the_backends_status_and_message(
+        self, http, sales, status, code, error_msg
+    ):
+        http._send_request.side_effect = _refusal(status, code, error_msg, "Why.")
+
+        with pytest.raises(SemanticLayerException) as err:
+            sales.save_file("models/metrics.yml", "a: 1\n")
+
+        assert (err.value.status_code, err.value.error_code) == (status, code)
+        assert f"HTTP {status}, {code}" in str(err.value)
+        assert error_msg in str(err.value)
+        assert "Why." in str(err.value)
+
+
+class TestArtifact:
+    ARTIFACT = {
+        "formatVersion": 2,
+        "format": "DBT",
+        "files": [{"path": "models/metrics.yml", "content": "metrics: []\n"}],
+        "relations": {
+            "orders": {
+                "catalog": "delta",
+                "schema": "demo_featurestore",
+                "table": "orders_1",
+                "columns": {"order_id": "bigint"},
+                "featureGroupId": 11,
+                "eventTime": "order_ts",
+            }
+        },
+        "timeSpines": {},
+        "issues": [],
+    }
+
+    def test_the_artifact_of_the_build_that_answers_queries(self, http, sales):
+        http._send_request.return_value = self.ARTIFACT
+
+        artifact = sales.get_artifact()
+
+        assert http._send_request.call_args.args == (
+            "GET",
+            ["semantic", "builds", 12, "artifact"],
+        )
+        assert artifact["relations"]["orders"]["featureGroupId"] == 11
+
+    def test_the_artifact_of_a_named_build(self, http, sales):
+        http._send_request.return_value = self.ARTIFACT
+
+        sales.get_artifact(9)
+
+        assert http._send_request.call_args.args[1] == [
+            "semantic",
+            "builds",
+            9,
+            "artifact",
+        ]
+
+    def test_a_project_without_a_valid_build_has_no_artifact(self, http):
+        http._send_request.return_value = {
+            "items": [{**SP_JSON, "currentBuildId": None}]
+        }
+        unbuilt = SemanticLayerApi().get_project("sales")
+        http._send_request.reset_mock()
+
+        with pytest.raises(SemanticLayerException, match="no valid build yet"):
+            unbuilt.get_artifact()
+
+        http._send_request.assert_not_called()
 
 
 def _control_plane(*builds):
@@ -1336,6 +1604,137 @@ class TestQuery:
         ]
         assert "cache" not in bodies[0]
         assert bodies[1] == {"metrics": ["revenue"], "cache": False}
+
+
+class TestRowsWithoutMetrics:
+    def test_apply_group_by_false_asks_for_every_row(self, http, sales):
+        http._session.request.return_value = _response(
+            content=_arrow_stream(pa.table({"order__status": ["open", "open"]})),
+            content_type=ARROW,
+        )
+
+        rows = sales.query(
+            group_by=["order__status"], apply_group_by=False, dataframe_type="python"
+        )
+        sales.query(group_by=["order__status"])
+
+        bodies = [
+            json.loads(c.kwargs["data"]) for c in http._session.request.call_args_list
+        ]
+        assert bodies[0] == {
+            "metrics": [],
+            "groupBy": [{"name": "order__status"}],
+            "applyGroupBy": False,
+        }
+        assert "applyGroupBy" not in bodies[1]
+        assert rows == [{"order__status": "open"}, {"order__status": "open"}]
+
+    def test_sql_takes_it_too(self, http, sales):
+        http._session.request.return_value = _response(body={"sql": "SELECT 1"})
+
+        sales.sql(group_by=["order__status"], apply_group_by=False)
+
+        assert json.loads(_gateway_call(http)[2]["data"])["applyGroupBy"] is False
+
+    @pytest.mark.parametrize("call", ["query", "sql", "execute"])
+    def test_with_metrics_it_fails_before_any_request(self, http, sales, call):
+        with pytest.raises(ValueError, match="apply_group_by=False"):
+            getattr(sales, call)(["revenue"], apply_group_by=False)
+
+        http._session.request.assert_not_called()
+
+
+class TestExecute:
+    SQL = "SELECT SUM(amount) AS revenue FROM orders_1"
+
+    def _arrow(self, rows=2, **headers):
+        return _response(
+            content=_arrow_stream(pa.table({"revenue": [1.0] * rows})),
+            content_type=ARROW,
+            headers=headers,
+        )
+
+    def test_an_arrow_answer_says_how_it_was_produced_in_its_headers(self, http, sales):
+        import base64
+
+        http._session.request.return_value = self._arrow(
+            **{
+                "X-Semantic-Build": "12",
+                "X-Semantic-Stale": "false",
+                "X-Semantic-Max-Rows": "1000000",
+                "X-Semantic-Sql-Base64": base64.b64encode(self.SQL.encode()).decode(),
+                "X-Semantic-Cache": "hit",
+            }
+        )
+
+        result = sales.execute(["revenue"], dataframe_type="python")
+
+        assert result.rows == [{"revenue": 1.0}, {"revenue": 1.0}]
+        assert (result.sql, result.build_id) == (self.SQL, 12)
+        assert (result.stale, result.truncated) == (False, False)
+        assert (result.cache, result.served_from) == ("hit", None)
+
+    def test_an_answer_read_from_an_export_names_it(self, http, sales):
+        http._session.request.return_value = self._arrow(
+            **{
+                "X-Semantic-Cache": "miss",
+                "X-Semantic-Served-From": "export:revenue_by_country_monthly",
+            }
+        )
+
+        result = sales.execute(saved_query="revenue_by_country")
+
+        assert result.served_from == "export:revenue_by_country_monthly"
+        assert result.cache == "miss"
+
+    @pytest.mark.parametrize(
+        "headers",
+        [{"X-Semantic-Truncated": "true"}, {"X-Semantic-Max-Rows": "2"}],
+        ids=["flagged", "fills_the_cap"],
+    )
+    def test_a_cut_arrow_answer_is_truncated(self, http, sales, headers):
+        http._session.request.return_value = self._arrow(**headers)
+
+        assert sales.execute(["revenue"]).truncated is True
+
+    def test_an_older_gateway_leaves_what_it_does_not_send_as_none(self, http, sales):
+        http._session.request.return_value = self._arrow()
+
+        result = sales.execute(["revenue"])
+
+        assert (result.sql, result.build_id, result.cache) == (None, None, None)
+        assert (result.stale, result.truncated) == (False, False)
+
+    def test_a_json_answer_says_it_in_its_body_and_headers(self, http, sales, mocker):
+        mocker.patch("hopsworks_common.semantic_layer.HAS_PYARROW", False)
+        http._session.request.return_value = _response(
+            body={
+                **TestQuery.JSON_RESULT,
+                "sql": self.SQL,
+                "truncated": True,
+                "stale": True,
+            },
+            headers={"X-Semantic-Cache": "bypass"},
+        )
+
+        result = sales.execute(["revenue"], read_cache=False)
+
+        assert list(result.rows.columns) == ["metric_time__month", "revenue"]
+        assert (result.sql, result.build_id) == (self.SQL, 12)
+        assert (result.stale, result.truncated) == (True, True)
+        assert (result.cache, result.served_from) == ("bypass", None)
+        assert json.loads(_gateway_call(http)[2]["data"])["cache"] is False
+
+    def test_query_returns_the_rows_of_execute(self, http, sales):
+        http._session.request.return_value = self._arrow()
+
+        df = sales.query(["revenue"])
+        result = sales.execute(["revenue"])
+
+        assert df.equals(result.rows)
+        assert [
+            json.loads(c.kwargs["data"]) for c in http._session.request.call_args_list
+        ] == [{"metrics": ["revenue"]}] * 2
 
 
 class TestArrowAnswerRead:
