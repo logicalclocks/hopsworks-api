@@ -112,7 +112,8 @@ class ModelServingApi:
                     port = endpoint._get_scheme_port()
                     if port is None:
                         raise ValueError(
-                            f"The inference endpoint has no {scheme} port: {endpoint.to_dict()}"
+                            f"The inference endpoint {endpoint.type} at "
+                            f"{endpoint.hosts} has no {scheme} port"
                         )
                     _client = client._get_instance()
                     client.istio.init(
@@ -121,6 +122,8 @@ class ModelServingApi:
                         _client._project_name,
                         _client._auth._token,  # reuse hopsworks client token
                         scheme=scheme,
+                        # the base URL as Hopsworks states it, when it does
+                        url=endpoint.url,
                     )
                     return
 

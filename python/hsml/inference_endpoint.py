@@ -164,7 +164,7 @@ class InferenceEndpoint:
         return {
             "type": self._type,
             "hosts": self._hosts,
-            "ports": [port.to_dict() for port in self._ports],
+            "ports": [port.to_dict() for port in self._ports or []],
             "scheme": self._scheme,
             "url": self._url,
         }

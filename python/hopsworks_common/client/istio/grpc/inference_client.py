@@ -65,6 +65,8 @@ class GRPCInferenceServerClient:
         url,
         serving_api_key,
         path_prefix=None,
+        secure=False,
+        trust_store_path=None,
     ):
         channel_opt = [
             ("grpc.max_send_message_length", -1),
@@ -72,7 +74,20 @@ class GRPCInferenceServerClient:
         ]
 
         # Authentication is done via API Key in the Authorization header
-        self._channel = grpc.insecure_channel(url, options=channel_opt)
+        if secure:
+            # the gateway terminates TLS: verified against the trust store the
+            # client was given, else the system's certificate authorities
+            roots = None
+            if trust_store_path:
+                with open(trust_store_path, "rb") as trust_store:
+                    roots = trust_store.read()
+            self._channel = grpc.secure_channel(
+                url,
+                grpc.ssl_channel_credentials(root_certificates=roots),
+                options=channel_opt,
+            )
+        else:
+            self._channel = grpc.insecure_channel(url, options=channel_opt)
 
         # Apply path prefix interceptor for path-based routing
         if path_prefix:

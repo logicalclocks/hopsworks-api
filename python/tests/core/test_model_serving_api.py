@@ -128,7 +128,7 @@ class TestIstioInitIfAvailable:
         api._istio_init_if_available()
 
         self.istio_init.assert_called_once_with(
-            "host.example", 443, "proj", "tok", scheme="https"
+            "host.example", 443, "proj", "tok", scheme="https", url=None
         )
 
     def test_external_load_balancer_falls_back_to_http(self, mocker, api):
@@ -151,7 +151,7 @@ class TestIstioInitIfAvailable:
         api._istio_init_if_available()
 
         self.istio_init.assert_called_once_with(
-            "host.example", 80, "proj", "tok", scheme="http"
+            "host.example", 80, "proj", "tok", scheme="http", url=None
         )
 
     def test_external_no_load_balancer_falls_back_without_crashing(
@@ -197,3 +197,131 @@ class TestGet:
         ms = api._get()
 
         assert ms.project_namespace is None
+
+
+class TestTheStatedAddressReachesEveryClient:
+    """What Hopsworks states for the endpoint is what the REST client and the gRPC channel use."""
+
+    @pytest.fixture
+    def external(self, mocker):
+        mocker.patch(
+            "hsml.core.model_serving_api.client._is_kserve_installed", return_value=True
+        )
+        mocker.patch(
+            "hsml.core.model_serving_api.client.istio._get_instance", return_value=None
+        )
+        mocker.patch(
+            "hsml.core.model_serving_api.client._is_external", return_value=True
+        )
+        fake_client = mocker.MagicMock()
+        fake_client._project_name = "proj"
+        fake_client._auth._token = "tok"
+        mocker.patch(
+            "hsml.core.model_serving_api.client._get_instance", return_value=fake_client
+        )
+        api = ModelServingApi()
+        mocker.patch.object(api, "_serving_api")
+        return api
+
+    def test_the_base_url_is_the_one_hopsworks_states(self, mocker, external):
+        init = mocker.patch("hsml.core.model_serving_api.client.istio.init")
+        external._serving_api._get_inference_endpoints.return_value = [
+            InferenceEndpoint(
+                type=INFERENCE_ENDPOINTS.ENDPOINT_TYPE_LOAD_BALANCER,
+                hosts=["fd00::120"],
+                ports=[InferenceEndpointPort(INFERENCE_ENDPOINTS.PORT_NAME_HTTPS, 443)],
+                scheme="https",
+                url="https://[fd00::120]",
+            )
+        ]
+        external._istio_init_if_available()
+        init.assert_called_once_with(
+            "fd00::120", 443, "proj", "tok", scheme="https", url="https://[fd00::120]"
+        )
+
+    def test_an_endpoint_with_no_ports_is_refused_by_what_it_is(self, mocker, external):
+        mocker.patch("hsml.core.model_serving_api.client.istio.init")
+        external._serving_api._get_inference_endpoints.return_value = [
+            InferenceEndpoint(
+                type=INFERENCE_ENDPOINTS.ENDPOINT_TYPE_LOAD_BALANCER,
+                hosts=["host.example"],
+                ports=None,
+                scheme="https",
+            )
+        ]
+        with pytest.raises(ValueError, match="host.example.*no https port"):
+            external._istio_init_if_available()
+
+    def _external_client(self, **kwargs):
+        from hopsworks_common.client.istio import external as istio_external
+
+        return istio_external.Client(
+            kwargs.pop("host", "host.example"),
+            kwargs.pop("port", 443),
+            "proj",
+            "tok",
+            **kwargs,
+        )
+
+    def test_the_rest_client_uses_the_stated_url_and_builds_one_without_it(self):
+        stated = self._external_client(
+            scheme="https", url="https://inference.example.com"
+        )
+        assert stated._base_url == "https://inference.example.com"
+        older = self._external_client(port=80, scheme="http")
+        assert older._base_url == "http://host.example:80"
+        # an IPv6 address goes in brackets, as in the URL Hopsworks states
+        v6 = self._external_client(host="fd00::120", scheme="https")
+        assert v6._base_url == "https://[fd00::120]:443"
+
+    @pytest.mark.parametrize(
+        ("scheme", "port", "secure"), [("https", 443, True), ("http", 80, False)]
+    )
+    def test_the_grpc_channel_speaks_what_the_endpoint_is_reached_over(
+        self, mocker, scheme, port, secure
+    ):
+        grpc = pytest.importorskip("grpc")
+        made = mocker.patch(
+            "hopsworks_common.client.istio.base.GRPCInferenceServerClient"
+        )
+        client = self._external_client(port=port, scheme=scheme)
+        client._create_grpc_channel("/v1/ns/model")
+        made.assert_called_once_with(
+            url=f"host.example:{port}",
+            path_prefix="/v1/ns/model",
+            serving_api_key="tok",
+            secure=secure,
+            trust_store_path=None,
+        )
+        # and the channel itself is the kind asked for
+        from hopsworks_common.client.istio.grpc import inference_client
+
+        tls = mocker.patch.object(grpc, "secure_channel")
+        plain = mocker.patch.object(grpc, "insecure_channel")
+        mocker.patch.object(inference_client, "GRPCInferenceServiceStub")
+        inference_client.GRPCInferenceServerClient(
+            url=f"host.example:{port}", serving_api_key="tok", secure=secure
+        )
+        assert tls.called is secure
+        assert plain.called is not secure
+
+    def test_the_grpc_channel_trusts_the_trust_store_the_client_was_given(
+        self, mocker, tmp_path
+    ):
+        grpc = pytest.importorskip("grpc")
+        from hopsworks_common.client.istio.grpc import inference_client
+
+        store = tmp_path / "ca.pem"
+        store.write_bytes(b"-----BEGIN CERTIFICATE-----\n")
+        credentials = mocker.patch.object(grpc, "ssl_channel_credentials")
+        mocker.patch.object(grpc, "secure_channel")
+        mocker.patch.object(inference_client, "GRPCInferenceServiceStub")
+        inference_client.GRPCInferenceServerClient(
+            url="host.example:443",
+            serving_api_key="tok",
+            secure=True,
+            trust_store_path=str(store),
+        )
+        credentials.assert_called_once_with(
+            root_certificates=b"-----BEGIN CERTIFICATE-----\n"
+        )

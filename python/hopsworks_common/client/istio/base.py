@@ -74,8 +74,20 @@ class Client(base.Client):
         self._connected = False
 
     def _create_grpc_channel(self, path_prefix: str) -> GRPCInferenceServerClient:
+        host = self._host
+        if ":" in host and not host.startswith("["):
+            # an IPv6 address goes in brackets in a gRPC target, as in a URL
+            host = f"[{host}]"
+        # The channel speaks what the endpoint is reached over: TLS to a gateway
+        # that terminates it, where a plaintext channel to its TLS port only fails.
+        secure = getattr(self, "_scheme", None) == "https" or str(
+            getattr(self, "_base_url", "")
+        ).startswith("https://")
+        verify = getattr(self, "_verify", None)
         return GRPCInferenceServerClient(
-            url=self._host + ":" + str(self._port),
+            url=host + ":" + str(self._port),
             path_prefix=path_prefix,
             serving_api_key=self._auth._token,
+            secure=secure,
+            trust_store_path=verify if isinstance(verify, str) else None,
         )
