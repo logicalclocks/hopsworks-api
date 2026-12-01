@@ -112,13 +112,22 @@ import os, hopsworks
 project = hopsworks.login()
 app = project.get_app_api().get_app(os.environ["HOPSWORKS_JOB_NAME"])
 NOTES = app.create_table(                    # -> "app_reviews__notes"; a no-op if it exists
-    "notes", "id BIGINT AUTO_INCREMENT PRIMARY KEY, note TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP"
+    "notes",
+    "id BIGINT AUTO_INCREMENT PRIMARY KEY, note TEXT, score DOUBLE, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
 )
 SETTINGS = app.create_table(                 # small and operational: kept in RonDB memory
     "settings", "name VARCHAR(100) PRIMARY KEY, value TEXT", in_memory=True
 )
-if "score" not in [c["name"] for c in app.get_table(NOTES)["columns"]]:
-    app.alter_table("notes", "ADD COLUMN score DOUBLE")  # a one-time migration, through Hopsworks too
+```
+
+Put every column in the definition `create_table` gets, and keep `alter_table` out of the code that runs on every start.
+Two sessions of an app starting together can both read the column list before either adds the column, and the second `ALTER` then fails with a duplicate-column error.
+A column added after a table shipped is a migration to run once (from a terminal or a one-off job), for the tables an earlier version of the app created:
+
+```python
+columns = [c["name"] for c in app.get_table(NOTES)["columns"]]
+if "score" not in columns:
+    app.alter_table("notes", "ADD COLUMN score DOUBLE")  # through Hopsworks too
 ```
 
 Choose the storage per table when creating it:
@@ -160,9 +169,12 @@ Choose the storage per table when creating it:
   rows of every app table, but not create, alter or drop one; a Data Owner has
   `ALL PRIVILEGES` on the project database.
 - Apps created before table registration (`app.managed_db` is False) keep
-  connecting as the user who started them: a Data Owner starter gets
-  `ALL PRIVILEGES` on the project database, a Data Scientist `SELECT` only. They
-  have no registered tables and none are dropped on delete.
+  connecting as the user who started them, with that user's privileges: a Data
+  Owner starter gets `ALL PRIVILEGES` on the project database; a Data Scientist
+  starter reads the whole project database, creates no table, and writes the
+  rows of the tables a Data Scientist is granted writes on, the registered
+  tables of the project's newer apps among them. They have no registered tables
+  of their own and none are dropped on delete.
 
 ### Table rules on RonDB
 
