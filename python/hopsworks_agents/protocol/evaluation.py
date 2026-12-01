@@ -75,6 +75,10 @@ class EvalTrial:
     task_version: str = ""
     trial_id: str = ""
     trial_index: int | None = None
+    #: The platform's signed statement that the deployment the run targets
+    #: passed this trial on to this agent, when the turn was asked for by that
+    #: deployment's agent rather than by the runner itself.
+    delegation: str = ""
 
 
 _current: contextvars.ContextVar[EvalTrial | None] = contextvars.ContextVar(
@@ -143,7 +147,35 @@ _FIELDS = {
     conventions.EVAL_TASK_VERSION: "task_version",
     conventions.EVAL_TRIAL_ID: "trial_id",
     conventions.EVAL_TRIAL_INDEX: "trial_index",
+    conventions.EVAL_DELEGATION: "delegation",
 }
+
+#: The type a delegation's protected header carries; the platform signs
+#: nothing else under it, so a signed Agent Card is never taken for one.
+DELEGATION_TYPE = "hopsworks-eval-delegation+jwt"
+#: Where the cluster publishes the keys it signs with, under the REST endpoint.
+JWKS_PATH = "/hopsworks-api/api/agents/jwks.json"
+#: How long the cluster's keys are kept before they are read again, in seconds.
+KEYS_TTL_S = 600.0
+
+
+def _outgoing(baggage: str, delegation: str | None) -> str:
+    """A ``baggage`` header as it leaves for another agent.
+
+    The delegation this turn arrived with is taken out: it was the platform's
+    word to this agent and is nobody else's. The one the platform gave this
+    deployment for the agent it is about to call, when there is one, is put
+    in its place.
+    """
+    kept = [
+        member
+        for member in baggage.split(",")
+        if unquote(member.split(";", 1)[0].split("=", 1)[0].strip())
+        != conventions.EVAL_DELEGATION
+    ]
+    if delegation:
+        kept.append(f"{conventions.EVAL_DELEGATION}={delegation}")
+    return ",".join(member for member in kept if member.strip())
 
 
 @public
@@ -214,7 +246,14 @@ class RunVerifier:
     """Checks a claimed run with Hopsworks before a turn is treated as one.
 
     A run is accepted when Hopsworks knows it, it is still going, and it
-    targets this deployment. Accepted runs are remembered for
+    targets this deployment, or targets the deployment that passed the trial
+    on to this one. Which deployment that is, is not taken from the request:
+    the request carries the platform's signed statement of it (a delegation,
+    a compact JWS under the cluster's key, issued only to that deployment's own
+    workload key, naming it, this deployment and the run), and a run is
+    accepted as delegated only when that statement verifies and the run
+    targets the deployment it names. Without it, a run that targets another
+    deployment is refused as before. Accepted runs are remembered for
     :data:`ACCEPTANCE_TTL_S`, so a suite of a hundred tasks costs one lookup
     rather than a hundred without the answer standing for ever -- a run that
     finished, or was stopped, stops being a licence to skip production side
@@ -232,8 +271,10 @@ class RunVerifier:
         lookup: Callable[[str], dict[str, Any] | None] | None = None,
         *,
         now: Callable[[], float] = time.monotonic,
+        keys: Callable[[], list[dict[str, Any]]] | None = None,
     ):
         self._lookup = lookup or _lookup_run
+        self._keys = keys or _cluster_keys
         self._accepted: dict[str, float] = {}
         self._lock = threading.Lock()
         self._now = now
@@ -241,8 +282,11 @@ class RunVerifier:
     @public
     def verify(self, trial: EvalTrial) -> bool:
         now = self._now()
+        # a run accepted for the deployment it targets is not thereby
+        # accepted as delegated, nor the other way round
+        accepted_as = f"{trial.run_id}\x1f{trial.delegation}"
         with self._lock:
-            until = self._accepted.get(trial.run_id)
+            until = self._accepted.get(accepted_as)
             if until is not None and until > now:
                 return True
         try:
@@ -268,7 +312,12 @@ class RunVerifier:
         if target is None:
             log.warning("evaluation run %s names no deployment", trial.run_id)
             return False
-        if deployment and str(target) != str(deployment):
+        delegated = (
+            bool(deployment)
+            and str(target) != str(deployment)
+            and self._delegator(trial, str(deployment)) == str(target)
+        )
+        if deployment and str(target) != str(deployment) and not delegated:
             log.warning(
                 "evaluation run %s targets deployment %s, not this one (%s)",
                 trial.run_id,
@@ -286,8 +335,90 @@ class RunVerifier:
                 trial.run_id,
             )
         with self._lock:
-            self._accepted[trial.run_id] = now + ACCEPTANCE_TTL_S
+            self._accepted[accepted_as] = now + ACCEPTANCE_TTL_S
         return True
+
+    def _delegator(self, trial: EvalTrial, deployment: str) -> str | None:
+        return _delegator_of(trial, deployment, self._keys)
+
+
+def _delegator_of(
+    trial: EvalTrial, deployment: str, keys: Callable[[], list[dict[str, Any]]]
+) -> str | None:
+    """The deployment the platform says passed this trial on to ``deployment``, or None when it says no such thing.
+
+    The delegation is verified, not read: its signature under one of the
+    cluster's keys, its type, that it is addressed to this deployment, that it
+    is for this run, and that it has not expired.
+    """
+    token = trial.delegation
+    if not token:
+        return None
+    try:
+        import jwt  # noqa: PLC0415
+
+        header = jwt.get_unverified_header(token)
+        if header.get("typ") != DELEGATION_TYPE or header.get("alg") != "ES256":
+            return None
+        key = next((k for k in keys() if k.get("kid") == header.get("kid")), None)
+        refresh = getattr(keys, "refresh", None)
+        if key is None and callable(refresh):
+            # a key the cluster began to sign with since its keys were read
+            key = next(
+                (k for k in refresh() if k.get("kid") == header.get("kid")), None
+            )
+        if key is None:
+            return None
+        claims = jwt.decode(
+            token,
+            jwt.PyJWK(key).key,
+            algorithms=["ES256"],
+            audience=deployment,
+            options={"require": ["exp", "sub", "aud"]},
+        )
+    except Exception:  # noqa: BLE001 -- anything short of verified is not verified
+        log.warning(
+            "the delegation of evaluation run %s did not verify",
+            trial.run_id,
+            exc_info=True,
+        )
+        return None
+    if claims.get("run_id") != trial.run_id:
+        log.warning("a delegation of another run came with run %s", trial.run_id)
+        return None
+    return str(claims["sub"])
+
+
+_keys_cache: dict[str, Any] = {}
+_keys_lock = threading.Lock()
+
+
+def _cluster_keys(fresh: bool = False) -> list[dict[str, Any]]:
+    """The keys the cluster signs with, read from inside the cluster and kept for a while; ``fresh`` reads them again now."""
+    import json  # noqa: PLC0415
+    import urllib.request  # noqa: PLC0415
+
+    host = (os.environ.get("REST_ENDPOINT") or "").rstrip("/")
+    if not host:
+        return []
+    now = time.monotonic()
+    with _keys_lock:
+        if (
+            not fresh
+            and _keys_cache.get("host") == host
+            and _keys_cache.get("until", 0) > now
+        ):
+            return _keys_cache["keys"]
+    with urllib.request.urlopen(
+        urllib.request.Request(host + JWKS_PATH), timeout=10, context=_tls_context()
+    ) as response:
+        keys = (json.loads(response.read() or b"{}") or {}).get("keys") or []
+    with _keys_lock:
+        _keys_cache.update(host=host, keys=keys, until=now + KEYS_TTL_S)
+    return keys
+
+
+_cluster_keys.refresh = lambda: _cluster_keys(fresh=True)  # type: ignore[attr-defined]
 
 
 def _lookup_run(run_id: str) -> dict[str, Any] | None:

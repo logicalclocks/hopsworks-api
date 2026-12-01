@@ -59,7 +59,7 @@ jobs:
         run: ruff format --config python/pyproject.toml --check $ALL_CHANGED_FILES
 
       - name: install docsig
-        run: pip install docsig==0.79.0
+        run: pip install docsig==0.79.0 "astroid<4.4"
 
       - name: docsig
         if: steps.get-changed-files.outputs.src_any_changed == 'true'

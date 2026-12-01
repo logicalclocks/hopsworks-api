@@ -246,6 +246,8 @@ class TestAgentCard:
             "serialize_context": False,
             "private": False,
             "retry_lost_tasks": 0,
+            "delegations": "memory",
+            "delegation_timeout": 3600.0,
             # a local run: no gRPC, no hostname, no public card
             "grpc": False,
             "grpc_url": None,
