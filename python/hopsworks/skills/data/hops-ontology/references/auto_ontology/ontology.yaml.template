@@ -6,11 +6,14 @@ name: <slug>
 app: <slug>
 feature_store: null
 embedding:
-  mode: <requirements.embedding_mode>        # gateway | external | local | deployment
-  deployment: nemotronembed                  # deployment: e5baseembed, e5smallembed, or the registry model's, as the README names it
-  model: nvidia/Nemotron-3.5-Embed-1B-BF16   # gateway: requirements.embedding_gateway_model; external: null; deployment: requirements.embedding_deployment_model, or for registry requirements.embedding_registry_model
-  dimension: <int(requirements.embedding_dim)>  # local: 2048, the only size the local deployment returns; deployment: the size the deployment answers, which the models phase writes
-  request: v1-prefix                         # deployment: unused, the predictor writes the prefixes
+  mode: <requirements.embedding_mode>        # cpu (the default) | gateway | external | local | deployment
+  model: multilingual_e5_base                # cpu: the row's registry name, or for registry requirements.embedding_registry_model; gateway: requirements.embedding_gateway_model; external: null; local: nvidia/Nemotron-3.5-Embed-1B-BF16; deployment: requirements.embedding_deployment_model, or for registry requirements.embedding_registry_model
+  model_version: <the version the models phase found>  # cpu only: the Model Registry version the app and the jobs load
+  query_prefix: "query: "                    # cpu only: e5's, or for registry requirements.embedding_query_prefix, null when absent
+  passage_prefix: "passage: "                # cpu only: e5's, or for registry requirements.embedding_passage_prefix, null when absent
+  deployment: null                           # local: nemotronembed; deployment: e5baseembed, e5smallembed, or the registry model's, as the README names it
+  dimension: <the size the model answers>    # cpu and deployment: 768 for e5-base, 384 for e5-small, which the models phase writes; local: 2048; gateway and external: int(requirements.embedding_dim)
+  request: v1-prefix                         # cpu and deployment: unused, the app or the predictor writes the prefixes
 llm:                                         # the strong role; the README lists each step's role
   mode: <requirements.llm_mode>              # gateway | external | local
   deployment: nemotronllm

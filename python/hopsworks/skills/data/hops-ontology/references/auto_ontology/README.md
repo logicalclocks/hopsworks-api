@@ -35,12 +35,12 @@ The form's answers are in `requirements`, each under its field id:
 | `requirements.feature_group_exclude` | comma-separated names or patterns, only with `all_feature_groups` |
 | `requirements.semantic_project`, `requirements.semantic_mode` | the semantic project's name, empty for `<slug_>`; `FOLLOW` or `PINNED` |
 | `requirements.describe_tables` | true or false |
-| `requirements.llm_mode`, `requirements.llm_fast_mode`, `requirements.embedding_mode` | `gateway` (the form's default), `external` or `local`, and for `embedding_mode` also `deployment`, a CPU deployment in the project; an answer without `llm_fast_mode` takes `llm_mode` for it |
+| `requirements.llm_mode`, `requirements.llm_fast_mode`, `requirements.embedding_mode` | `gateway` (the form's default for the LLM roles), `external` or `local`, and for `embedding_mode` also `cpu` (the form's default), the model loaded on CPU by the app and the jobs, and `deployment`, a CPU deployment in the project; an answer without `llm_fast_mode` takes `llm_mode` for it |
 | `requirements.llm_gateway_model`, `requirements.llm_fast_gateway_model`, `requirements.embedding_gateway_model` | the model on the LLM gateway of each role set to `gateway`: `<provider>/<model>` as a cluster administrator registered it, such as `openai/gpt-5.4`, `openai/gpt-5.4-mini` and `openai/text-embedding-3-small` (the form's defaults), or the name of a vLLM deployment of the project |
-| `requirements.embedding_deployment_model` | with `embedding_mode: deployment`, `intfloat/multilingual-e5-base` (the form's default), `intfloat/multilingual-e5-small`, or `registry`, a sentence-transformers model already in the project's Model Registry; the rows of [The CPU embedding deployment](#the-cpu-embedding-deployment) |
+| `requirements.embedding_deployment_model` | with `embedding_mode` `cpu` or `deployment`, `intfloat/multilingual-e5-base` (the form's default), `intfloat/multilingual-e5-small`, or `registry`, a sentence-transformers model already in the project's Model Registry; the rows of [The embedding model on CPU](#the-embedding-model-on-cpu) |
 | `requirements.embedding_registry_model`, `requirements.embedding_registry_version` | with `embedding_deployment_model: registry`, the model's name in the Model Registry and its version, absent for the newest |
 | `requirements.embedding_query_prefix`, `requirements.embedding_passage_prefix` | with `embedding_deployment_model: registry`, the text the model expects before a question and before a stored text, absent for none; the form drops a trailing space, so a prefix ending in `:` gets one back (e5's are `query: ` and `passage: `) |
-| `requirements.embedding_dim` | the string `"1024"` (the default) or `"2048"`; `embedding_mode: local` always gets 2048, and `embedding_mode: deployment` the size the deployment answers |
+| `requirements.embedding_dim` | the string `"1024"` (the default) or `"2048"`; `embedding_mode: local` always gets 2048, and `embedding_mode` `cpu` or `deployment` the size the model answers |
 | `requirements.ingest_cadence`, `requirements.compile_cadence` | `daily`, `weekly` or `on_demand` |
 | `requirements.pii_detection` | true or false |
 | `requirements.example` | `wwi` for the sales example, else absent |
@@ -140,16 +140,17 @@ An example system never asks: a gap goes under `unavailable` and is named at the
    Without `LLM_FAST_MODEL` the fast role runs on `LLM_MODEL`.
    The runtime asks a gateway or external embedding model for `requirements.embedding_dim` dimensions through the `dimensions` field of the embeddings request, so the model must take that field (OpenAI's text-embedding-3 models do) or return that size anyway.
    With `embedding_mode: local` the dimension is 2048 whatever the answer, since the local deployment returns 2048 dimensions and the runtime does not truncate them: when the answer was `"1024"`, say so in the phase's report.
-   With `embedding_mode: deployment` it is the size the deployment answers, whatever the answer: 768 for `intfloat/multilingual-e5-base` and 384 for `intfloat/multilingual-e5-small`, and the models phase measures it for any model; say so in the phase's report too.
+   With `embedding_mode` `cpu` or `deployment` it is the size the model answers, whatever the answer: 768 for `intfloat/multilingual-e5-base` and 384 for `intfloat/multilingual-e5-small`, and the models phase measures it for any model; say so in the phase's report too.
    A missing variable sets `reqs` `unmet`, naming the variables.
    So does `embedding_deployment_model: registry` without an `embedding_registry_model`, naming the field.
 8. **ontology.yaml.** Write `ontology.yaml` in this directory from `$REF/ontology.yaml.template`, the only file written from the answers:
    - `name` and `app` are the slug;
    - `embedding.mode` and `llm.mode` are `requirements.embedding_mode` and `requirements.llm_mode`;
-   - in gateway mode `embedding.model` and `llm.model` are `requirements.embedding_gateway_model` and `requirements.llm_gateway_model`, and the runtime reads no account variable; in external mode they are null, and the runtime reads `EMBEDDING_MODEL` and `LLM_MODEL`; in local mode `llm.model` is null and `embedding.model` stays the template's;
-   - in deployment mode `embedding.model` is `requirements.embedding_deployment_model` and `embedding.deployment` its deployment in [The CPU embedding deployment](#the-cpu-embedding-deployment), `e5baseembed` or `e5smallembed`, and for `registry` `embedding.model` is `requirements.embedding_registry_model` and `embedding.deployment` the deployment named after it there; the runtime calls that deployment and reads no account variable;
+   - in cpu mode, the default, `embedding.model` is the registry name of `requirements.embedding_deployment_model`'s row in [The embedding model on CPU](#the-embedding-model-on-cpu), `multilingual_e5_base` or `multilingual_e5_small`, and for `registry` `requirements.embedding_registry_model`; `embedding.query_prefix` and `embedding.passage_prefix` are the row's, e5's, and for `registry` `requirements.embedding_query_prefix` and `requirements.embedding_passage_prefix`, null when absent; `embedding.model_version` is the version the models phase writes; the app and the jobs load the model themselves and read no account variable;
+   - in the other modes leave out `embedding.model_version`, `embedding.query_prefix` and `embedding.passage_prefix`; in gateway mode `embedding.model` and `llm.model` are `requirements.embedding_gateway_model` and `requirements.llm_gateway_model`, and the runtime reads no account variable; in external mode they are null, and the runtime reads `EMBEDDING_MODEL` and `LLM_MODEL`; in local mode `llm.model` is null and `embedding.model` is `nvidia/Nemotron-3.5-Embed-1B-BF16` with `embedding.deployment` `nemotronembed`;
+   - in deployment mode `embedding.model` is `requirements.embedding_deployment_model` and `embedding.deployment` its deployment in [The embedding model on CPU](#the-embedding-model-on-cpu), `e5baseembed` or `e5smallembed`, and for `registry` `embedding.model` is `requirements.embedding_registry_model` and `embedding.deployment` the deployment named after it there; the runtime calls that deployment and reads no account variable;
    - `llm_fast` stays commented out when `requirements.llm_fast_mode` is `requirements.llm_mode` and, in gateway mode, `requirements.llm_fast_gateway_model` is `requirements.llm_gateway_model`: the cheap role then takes `llm`'s mode and model, and in external mode still reads each `LLM_FAST_*` variable before its `LLM_*` one; otherwise uncomment it, with `mode` the answer, `deployment: nemotronllm`, and `model` the fast model on the gateway in gateway mode, else null;
-   - `embedding.dimension` is `requirements.embedding_dim` as a number, 2048 in local mode, and in deployment mode 768 for e5-base, 384 for e5-small and the answer for a registry model until the models phase writes the size the deployment answers; `embedding.request` stays `v1-prefix`;
+   - `embedding.dimension` is `requirements.embedding_dim` as a number, 2048 in local mode, and in cpu and deployment mode 768 for e5-base, 384 for e5-small and the answer for a registry model until the models phase writes the size the model answers; `embedding.request` stays `v1-prefix`;
    - `sources` has one `data_source` entry per data source: `tables: all` when its `tables` answer is empty, with `exclude` split on commas, else `tables` split on commas and no `exclude`; `database` only when answered;
    - then, when any feature group is picked, one `feature_groups` entry listing them as `{name, version}`, or with `all_feature_groups` the entry `{feature_groups: all, exclude: [...]}`; no entry otherwise;
    - `semantic_project.name` is `requirements.semantic_project`, or `<slug_>` when it is empty, and `semantic_project.mode` is `requirements.semantic_mode`;
@@ -165,6 +166,7 @@ Record `reqs: {status: met, data_sources: [{name, type, credentials: SHARED, cat
 The app and the jobs run in `python-feature-pipeline` itself when its image already ships the ontology app at `$AO_COMMIT`, and otherwise in `ontology-<first 8 characters of $AO_COMMIT>`, a clone of `python-feature-pipeline` with the app installed from the commit `$REF/requirements.txt` pins.
 The clone is shared by the project's ontology systems: reuse it when another system already made it, and a newer pin makes a new one.
 The repository commits the built web UI, so the install needs no Node.
+With `embedding_mode: cpu` the app and the jobs also need the CPU torch and sentence-transformers of the image, which a Hopsworks release that ships the ontology app carries; the models phase checks them.
 
 1. **What the image ships.** `hops env libraries python-feature-pipeline --json` lists `auto-ontology-server` when the image ships an app at all; then run `$REF/app_commit.py` there as a Python job, which prints the app's version and the commit pip recorded for it:
 
@@ -221,8 +223,11 @@ Record `env: {status: met, name: <ENV>, auto_ontology_commit: <AO_COMMIT>, clone
 
 ## models
 
-With no model set to `local` and `embedding_mode` not `deployment`, the default, there is nothing to do: set the phase `skipped`.
-Otherwise each local model, and the embedding model of `embedding_mode: deployment` ([The CPU embedding deployment](#the-cpu-embedding-deployment)), is deployed once per project and shared by every ontology system in it: reuse what another system already made.
+With `embedding_mode: cpu`, the default, the phase takes the embedding model from the project's Model Registry and deploys nothing: the app and the jobs load it themselves ([The embedding model on CPU](#the-embedding-model-on-cpu)).
+With `embedding_mode: deployment` it deploys that model as a Python deployment ([The CPU embedding deployment](#the-cpu-embedding-deployment)).
+Each model set to `local` it deploys with vLLM, below.
+With no model set to `local` and the embedding model on the gateway or external, there is nothing to do: set the phase `skipped`.
+The models and the deployments are shared by every ontology system of the project: reuse what another system already made.
 Each model comes from the project's Model Registry first, and is imported from Hugging Face only when the registry has no version of it and the cluster can download it: [A model the cluster cannot download](#a-model-the-cluster-cannot-download).
 One `nemotronllm` deployment serves every LLM role set to `local`.
 
@@ -319,26 +324,108 @@ serving:
 
 With neither `llm_mode` nor `llm_fast_mode` local leave out `model` and the `nemotronllm` entry; with `embedding_mode` not local leave out `embedding_model` and the `nemotronembed` entry.
 
-### The CPU embedding deployment
+### The embedding model on CPU
 
-With `embedding_mode: deployment` the embedding model is a sentence-transformers model served on CPU by a Python deployment of the project, for sites that keep their data in the cluster and have no GPU: a multilingual E5 model, or one already in the project's Model Registry.
-The deployment runs [embedding_predictor.py](embedding_predictor.py) in a clone of `python-agent-pipeline`, which carries CPU torch and sentence-transformers, so nothing is installed.
-The predictor answers KServe `:predict`, not the OpenAI API: the app and the jobs call it through the Hopsworks client, with each text's input type, and it writes the model's prefixes itself, from the deployment's environment variables `EMBEDDING_QUERY_PREFIX` and `EMBEDDING_PASSAGE_PREFIX`, which default to e5's.
+With `embedding_mode` `cpu` or `deployment` the embedding model is a sentence-transformers model on CPU, for sites that keep their data in the cluster and have no GPU: a multilingual E5 model, or one already in the project's Model Registry.
+Each text gets its input type's prefix before it is embedded, and the vectors are L2-normalised.
 
-| `requirements.embedding_deployment_model` | Revision | Registry name | Deployment | Prefixes | Dimension |
+| `requirements.embedding_deployment_model` | Revision | Registry name | Prefixes | Dimension | Deployment, in deployment mode |
 | --- | --- | --- | --- | --- | --- |
-| `intfloat/multilingual-e5-base` (the default; English and Swedish) | `d128750597153bb5987e10b1c3493a34e5a4502a` | `multilingual_e5_base` | `e5baseembed` | `query: `, `passage: ` | 768 |
-| `intfloat/multilingual-e5-small` (English-only sites, or little CPU) | `614241f622f53c4eeff9890bdc4f31cfecc418b3` | `multilingual_e5_small` | `e5smallembed` | `query: `, `passage: ` | 384 |
-| `registry`, a sentence-transformers model a user saved into the Model Registry | none | `requirements.embedding_registry_model`, at `requirements.embedding_registry_version` or the newest version | `deployment_name(<registry name>)` of [model_source.py](model_source.py): `mr`, the name's letters and digits in lowercase (at most 24), and `embed`, such as `mrallminilml6v2embed` for `all_MiniLM_L6_v2` | `requirements.embedding_query_prefix`, `requirements.embedding_passage_prefix`, empty when absent | the size it answers |
+| `intfloat/multilingual-e5-base` (the default; English and Swedish) | `d128750597153bb5987e10b1c3493a34e5a4502a` | `multilingual_e5_base` | `query: `, `passage: ` | 768 | `e5baseembed` |
+| `intfloat/multilingual-e5-small` (English-only sites, or little CPU) | `614241f622f53c4eeff9890bdc4f31cfecc418b3` | `multilingual_e5_small` | `query: `, `passage: ` | 384 | `e5smallembed` |
+| `registry`, a sentence-transformers model a user saved into the Model Registry | none | `requirements.embedding_registry_model`, at `requirements.embedding_registry_version` or the newest version | `requirements.embedding_query_prefix`, `requirements.embedding_passage_prefix`, none when absent | the size it answers | `deployment_name(<registry name>)` of [model_source.py](model_source.py): `mr`, the name's letters and digits in lowercase (at most 24), and `embed`, such as `mrallminilml6v2embed` for `all_MiniLM_L6_v2` |
 
 A registry model's files are a sentence-transformers model directory, with its `modules.json`, saved as [A model the cluster cannot download](#a-model-the-cluster-cannot-download) shows; it is never imported from Hugging Face, and its speed was not measured.
 
-Each instance has 2 cores and 3 GB, of which e5-base takes about 1.3 GB under load, and runs one forward pass at a time.
-One instance is always up, so a chat question never waits for a cold start, and the autoscaler adds instances, up to four, while their CPU stays above 70%, as during a first build of a large catalog.
-On 2 cores e5-base embeds about 5 texts per second and e5-small about 25: a first build of 36,000 objects takes 1.9 to 2.6 hours on one instance of e5-base, less as instances are added, and 24 to 44 minutes with e5-small; one question takes about 35 ms with e5-base.
+| `embedding_mode` | The right one for |
+| --- | --- |
+| `cpu`, the default | Most systems, and an air-gapped cluster: no deployment and no endpoint outside the project. The app loads one copy of the model as it starts and its chat workers embed through it; each job loads its own copy as it starts and frees it when its step ends. |
+| `deployment` | A large catalog, since the deployment adds instances, up to four, during a first build, where a job embeds on its own 2 cores; or several systems in one project, which then share one copy of the model instead of one in each app. |
+| `gateway` | An embedding model a cluster administrator registered on the LLM gateway, such as OpenAI's, or one hosted in Hopsworks in an air-gapped install: no CPU or memory for it in the project. |
+| `external` | An OpenAI-compatible embeddings endpoint of your own outside Hopsworks. |
+| `local` | A GPU node with time-slicing, which also serves the LLM. |
+
+On 2 cores e5-base embeds about 5 texts per second and e5-small about 25: a first build of 36,000 objects takes 1.9 to 2.6 hours with e5-base on one job or one instance, less as a deployment adds instances, and 24 to 44 minutes with e5-small; one question takes about 35 ms with e5-base.
 A chat question asked during a build goes before the build's next pass, so each of its embedding calls waits at most for the pass in progress, which is sized to take under a second with e5-base on 2 cores.
-Cloning the environment, and an import of the model from Hugging Face, 1.1 GB for e5-base, take several minutes: say so before it starts.
+The CPU deployment's process holds e5-base in about 1.3 GB under load; in `cpu` mode the app's pod and each running job hold one copy each, within their 4 GB.
+An import of the model from Hugging Face, 1.1 GB for e5-base, takes several minutes: say so before it starts.
 With any of these models entity resolution joins two spellings by its rules or by the LLM's decision, and never on their embeddings' similarity alone: no threshold was measured for them, and e5-base scores two different customers of one chain 0.97.
+
+#### In the app and the jobs
+
+With `embedding_mode: cpu` the app and the jobs load the model from the Model Registry in their own process, `$ENV`, whose image carries CPU torch and sentence-transformers: `python-feature-pipeline` from a Hopsworks release that ships the ontology app.
+They write each text's prefix from `embedding.query_prefix` and `embedding.passage_prefix`, and the vectors store is named after the model's registry name and version, so another version rebuilds the vectors.
+The block takes the model from the registry, or imports it, and runs [embedding_dimension.py](embedding_dimension.py) as a Python job in `$ENV`, which loads the model as the app does and prints the size of its vectors; it deploys nothing:
+
+```bash
+cp $REF/embedding_dimension.py .
+```
+
+```python
+import json
+import os
+import sys
+
+import hopsworks
+
+SLUG, SYSTEM_DIR, ENV = "<slug>", "<SYSTEM_DIR>", "<ENV>"
+REF = "/opt/hopsworks-api/python/hopsworks/skills/data/hops-ontology/references/auto_ontology"
+# The row of requirements.embedding_deployment_model; for registry, REPO and REVISION are None and VERSION is requirements.embedding_registry_version.
+REPO, REVISION, REGISTRY_NAME, VERSION = (
+    "intfloat/multilingual-e5-base", "d128750597153bb5987e10b1c3493a34e5a4502a", "multilingual_e5_base", None,
+)
+
+sys.path.insert(0, REF)
+from model_source import model_for
+
+project = hopsworks.login()
+model, verified = model_for(
+    project.get_model_registry(), REGISTRY_NAME, repo=REPO, revision=REVISION, version=VERSION,
+    hf_token=os.environ.get("HF_TOKEN") or None,
+)
+if REVISION and not verified:
+    print(model.name, model.version, "REVISION NOT VERIFIED")
+api = project.get_job_api()
+config = api.get_configuration("PYTHON")
+config["appPath"] = f"/Projects/{project.name}/{SYSTEM_DIR}/embedding_dimension.py"
+config["environmentName"] = ENV
+config["resourceConfig"].update(cores=2.0, memory=4096, gpus=0)  # as the system's jobs
+job = api.get_job(f"{SLUG}-embedding-dimension") or api.create_job(f"{SLUG}-embedding-dimension", config)
+execution = job.run(args=f"{model.name} {model.version}", await_termination=True)
+out, err = execution.download_logs()
+job.delete()
+if not execution.success:
+    raise SystemExit(open(err).read()[-3000:])
+print(model.name, model.version, json.loads(open(out).read().strip().splitlines()[-1]))  # {"dimension": 768, ...}
+```
+
+Delete `embedding_dimension.py` from this directory afterwards.
+A `ModelUnavailable` from `model_for` stops the phase before any job runs: [A model the cluster cannot download](#a-model-the-cluster-cannot-download).
+A job that fails with `No module named 'torch'` or `No module named 'sentence_transformers'` ran in an environment whose image has no CPU torch, one of a Hopsworks release before it: set `models` `unmet` and tell the user to choose `deployment` or `gateway` for the embedding model in the factory.
+Any other failure: the error the block prints names it.
+
+Write into `ontology.yaml` `embedding.model_version`, the version the block printed, and `embedding.dimension`, the size it printed, for any model, and say so in the phase's report when the size differs from the number `reqs` wrote.
+
+Record, with the e5-small names for that model:
+
+```yaml
+models: {status: met, revisions: {embed: d128750597153bb5987e10b1c3493a34e5a4502a}, dimension: 768, load_seconds: <s>, peak_mib: <MiB>}
+embedding_model: {name: multilingual_e5_base, version: <v>}
+```
+
+For a registry model, `revisions` gives way to `prefixes: {query: <prefix>, passage: <prefix>}`, and `embedding_model` names the registry name and the version loaded.
+A model of a pinned row whose revision is not verified adds `revision_verified: false` to the block.
+With local LLM roles beside it, the `nemotronllm` entry and `model` are recorded as well.
+
+### The CPU embedding deployment
+
+With `embedding_mode: deployment` the model of [The embedding model on CPU](#the-embedding-model-on-cpu) is served by a Python deployment of the project, shared by its ontology systems.
+The deployment runs [embedding_predictor.py](embedding_predictor.py) in a clone of `python-agent-pipeline`, which carries CPU torch and sentence-transformers, so nothing is installed.
+The predictor answers KServe `:predict`, not the OpenAI API: the app and the jobs call it through the Hopsworks client, with each text's input type, and it writes the model's prefixes itself, from the deployment's environment variables `EMBEDDING_QUERY_PREFIX` and `EMBEDDING_PASSAGE_PREFIX`, which default to e5's.
+
+Each instance has 2 cores and 3 GB, and runs one forward pass at a time.
+One instance is always up, so a chat question never waits for a cold start, and the autoscaler adds instances, up to four, while their CPU stays above 70%, as during a first build of a large catalog.
+Cloning the environment takes several minutes: say so before it starts.
 When the predictor script shipped with the skill differs from the one the deployment's instances started with, whose hash the deployment's `EMBEDDING_PREDICTOR_SHA256` records, or the deployment's environment from the row's prefixes, the block below saves the deployment, which replaces its instances one by one, about a minute each; the deployment is shared by the project's systems, so say so first.
 
 ```python
@@ -525,6 +612,7 @@ print(app.state, app.serving, app.table_prefix, app.table_count)
 ```
 
 Serving means `/health` answered the readiness probe; a `table_count` above zero means the app created its tables on start.
+With `embedding_mode: cpu` the app copies the model's files to its pod's disk and loads them before it serves, which each start of a pod waits for; it refuses to start, naming the fix, when its environment has no torch or sentence-transformers, the model's version is not in the Model Registry, or the model answers another size than `embedding.dimension`.
 The jobs refuse to start until the app has created them, so the app comes before the `sources` phase.
 Then check it through the app proxy: `hops ontology status <slug>` prints the facts and, before ingest and compile, exits 1 with blockers such as no source ingested and the ontology not compiled, which is expected here; an HTTP error is not.
 A failed start: `hops app logs <slug>`, fix, `hops app start <slug>`, at most five times.

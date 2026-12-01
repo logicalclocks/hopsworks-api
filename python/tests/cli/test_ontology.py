@@ -1099,6 +1099,178 @@ def test_the_templates_fast_llm_block_has_the_llm_blocks_shape():
     assert list(llm_fast) == list(llm) == ["mode", "deployment", "model"]
 
 
+def _render_template(answers):
+    """ontology.yaml as a build writes it: each `<...>` of the template replaced by its answer, `x` when the test gives none."""
+    text = (REF / "ontology.yaml.template").read_text()
+    return yaml.safe_load(
+        re.sub(r"<([^>]+)>", lambda m: str(answers.get(m.group(1), "x")), text)
+    )
+
+
+def test_the_template_renders_the_embedding_model_on_cpu_by_default():
+    rendered = _render_template(
+        {
+            "requirements.embedding_mode": "cpu",
+            "the version the models phase found": 3,
+            "the size the model answers": 768,
+        }
+    )
+
+    # The keys the app's cpu mode refuses to start without; a prefix keeps the
+    # space after its colon only when quoted.
+    assert rendered["embedding"] == {
+        "mode": "cpu",
+        "model": "multilingual_e5_base",
+        "model_version": 3,
+        "query_prefix": "query: ",
+        "passage_prefix": "passage: ",
+        "deployment": None,
+        "dimension": 768,
+        "request": "v1-prefix",
+    }
+
+
+def _cpu_models_block():
+    """The models phase's block for `embedding_mode: cpu`, the first Python block of its README section, filled in as the build fills it."""
+    readme = (REF / "README.md").read_text()
+    section = readme[readme.index("#### In the app and the jobs") :]
+    code = section[section.index("```python\n") + len("```python\n") :]
+    code = code[: code.index("```\n")]
+    return code.replace(
+        '"<slug>", "<SYSTEM_DIR>", "<ENV>"',
+        '"sales", "Users/me/sales", "python-feature-pipeline"',
+    ).replace(
+        '"/opt/hopsworks-api/python/hopsworks/skills/data/hops-ontology/references/auto_ontology"',
+        repr(str(REF)),
+    )
+
+
+@pytest.fixture
+def cpu_models_phase(model_source, monkeypatch, tmp_path):
+    """Runs the cpu block against a project whose dimension job prints `printed` and ends as `succeeded` says."""
+    import hopsworks
+
+    module, reach = model_source
+    monkeypatch.setitem(sys.modules, "model_source", module)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    project = mock.Mock()
+    project.name = "p"
+    project.get_job_api.return_value.get_job.return_value = None
+    project.get_job_api.return_value.get_configuration.return_value = {
+        "resourceConfig": {}
+    }
+    monkeypatch.setattr(hopsworks, "login", lambda *a, **k: project)
+
+    def run(registry, printed="", errors="", succeeded=True):
+        project.get_model_registry.return_value = registry
+        (tmp_path / "out").write_text(printed)
+        (tmp_path / "err").write_text(errors)
+        job = project.get_job_api.return_value.create_job.return_value
+        job.run.return_value = SimpleNamespace(
+            success=succeeded,
+            download_logs=lambda: (str(tmp_path / "out"), str(tmp_path / "err")),
+        )
+        exec(compile(_cpu_models_block(), "README.md", "exec"), {})
+        return project, job
+
+    return run, reach
+
+
+def test_the_cpu_models_phase_loads_the_registry_model_in_a_job_and_deploys_nothing(
+    cpu_models_phase, capsys
+):
+    run, reach = cpu_models_phase
+    registry = _registry((3, f"{E5_BASE[0]} at revision {E5_BASE[1]}"))
+
+    project, job = run(
+        registry, printed='{"dimension": 768, "load_seconds": 9.8, "peak_mib": 1310}\n'
+    )
+
+    project.get_model_serving.assert_not_called()
+    registry.hf_download.assert_not_called()
+    reach.assert_not_called()
+    name, config = project.get_job_api.return_value.create_job.call_args.args
+    assert name == "sales-embedding-dimension"
+    assert config["appPath"] == "/Projects/p/Users/me/sales/embedding_dimension.py"
+    assert config["environmentName"] == "python-feature-pipeline"
+    assert job.run.call_args.kwargs["args"] == "multilingual_e5_base 3"
+    job.delete.assert_called_once()
+    printed = capsys.readouterr().out
+    assert "REVISION NOT VERIFIED" not in printed
+    assert "'dimension': 768" in printed
+
+
+def test_the_cpu_models_phase_stops_when_the_model_cannot_be_had(
+    cpu_models_phase, model_source
+):
+    run, reach = cpu_models_phase
+    module, _ = model_source
+    reach.side_effect = module.requests.ConnectionError("no route to host")
+    registry = _registry()
+
+    with pytest.raises(module.ModelUnavailable, match="before the app can run"):
+        run(registry)
+
+    registry.hf_download.assert_not_called()
+
+
+def test_the_cpu_models_phase_stops_on_an_environment_without_torch(cpu_models_phase):
+    run, _ = cpu_models_phase
+    registry = _registry((1, f"{E5_BASE[0]} at revision {E5_BASE[1]}"))
+
+    with pytest.raises(SystemExit, match="No module named 'torch'"):
+        run(
+            registry,
+            errors="ModuleNotFoundError: No module named 'torch'\n",
+            succeeded=False,
+        )
+
+
+def test_embedding_dimension_loads_the_shallowest_model_directory(
+    monkeypatch, tmp_path
+):
+    loaded = []
+
+    class _Model:
+        def __init__(self, path, device, local_files_only):
+            loaded.append((Path(path), device, local_files_only))
+
+        def encode(self, texts):
+            return [[0.0] * 384 for _ in texts]
+
+    def download(local):
+        for directory in ["model/1_Pooling", "model"]:
+            (Path(local) / directory).mkdir(parents=True, exist_ok=True)
+            (Path(local) / directory / "modules.json").write_text("[]")
+        return local
+
+    registry = mock.Mock()
+    registry.get_model.return_value = SimpleNamespace(download=download)
+    monkeypatch.setitem(
+        sys.modules,
+        "sentence_transformers",
+        SimpleNamespace(SentenceTransformer=_Model),
+    )
+    module = _load("embedding_dimension", REF / "embedding_dimension.py")
+    monkeypatch.setattr(
+        module.hopsworks,
+        "login",
+        lambda: SimpleNamespace(get_model_registry=lambda: registry),
+    )
+
+    measured = module.measure("all_MiniLM_L6_v2", 2)
+
+    registry.get_model.assert_called_once_with("all_MiniLM_L6_v2", 2)
+    assert measured["dimension"] == 384
+    assert [(path.name, device, only) for path, device, only in loaded] == [
+        ("model", "cpu", True)
+    ]
+
+    registry.get_model.return_value = None
+    with pytest.raises(SystemExit, match="Version 2 of all_MiniLM_L6_v2 is not in"):
+        module.measure("all_MiniLM_L6_v2", 2)
+
+
 @pytest.fixture
 def wwi():
     return _load("wwi_setup", REF / "examples/wwi/setup.py")
