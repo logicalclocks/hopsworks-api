@@ -14,6 +14,24 @@ A private agent refuses a request that arrives without it, rather than taking
 the caller for an anonymous one, so a misconfigured gateway cannot merge every
 caller into one.
 
+The header alone is not proof: a workload that reaches the pod directly,
+around the gateway, can send one. So the authenticator also signs it with
+an Ed25519 key whose private half never leaves the Hopsworks namespace; the
+platform gives the pods the public half (``HOPSWORKS_AGENT_PRINCIPAL_KEY``)
+and the deployment the signature must name
+(``HOPSWORKS_AGENT_PRINCIPAL_AUDIENCE``, ``<namespace>/<deployment>``). The
+signature covers that deployment, the principal, the auth kind and the
+time, in ``x-hopsworks-principal-signature`` and
+``x-hopsworks-principal-time``. A workload that reads the pod's spec learns
+only the public key, which verifies and cannot sign, and a signature made
+for another deployment does not verify here. Where the platform gave the
+key, a principal without a valid recent signature is no principal, and a
+private agent refuses the request. Recent is five minutes, or as long as the
+platform says the gateway may hold a request while the deployment starts
+(``HOPSWORKS_AGENT_PRINCIPAL_MAX_AGE_S``); a time more than five minutes
+ahead of this pod's clock is refused either way. Without the key (an
+older platform, a local run) the header is taken as it comes.
+
 The separation is made at the storage boundary, in one place: every
 conversation id and subject is namespaced by the caller on its way into the
 memory store and the pending-questions store, and the namespace is taken off
@@ -23,7 +41,9 @@ The handler and the wire keep seeing the plain ids, so no agent code changes.
 
 from __future__ import annotations
 
+import base64
 import os
+import time
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
@@ -39,6 +59,23 @@ if TYPE_CHECKING:
 
 #: Who the gateway verified the caller to be.
 PRINCIPAL_HEADER = "x-hopsworks-principal"
+#: How the gateway verified the caller (apikey, jwt), signed with the principal.
+AUTH_KIND_HEADER = "x-hopsworks-auth-kind"
+#: The authenticator's signature over the principal headers, and when it made it.
+SIGNATURE_HEADER = "x-hopsworks-principal-signature"
+TIME_HEADER = "x-hopsworks-principal-time"
+#: The public key that verifies that signature, set by the platform.
+PRINCIPAL_KEY_ENV = "HOPSWORKS_AGENT_PRINCIPAL_KEY"
+#: The deployment a signature must name, ``<namespace>/<deployment>``, set by the platform.
+PRINCIPAL_AUDIENCE_ENV = "HOPSWORKS_AGENT_PRINCIPAL_AUDIENCE"
+#: What the signed message starts with; the authenticator signs the same.
+SIGNATURE_CONTEXT = "hopsworks-agent-principal-v1"
+#: How far a signature's time may be from this pod's clock, either way, in seconds.
+SIGNATURE_MAX_AGE_S = 300
+#: How old a signature may be, in seconds, when the platform says: longer than
+#: the clock allowance, since the gateway holds the request that wakes a
+#: deployment scaled to zero for as long as the deployment may take to start.
+SIGNATURE_MAX_AGE_ENV = "HOPSWORKS_AGENT_PRINCIPAL_MAX_AGE_S"
 #: The caller of a local run, which has no gateway to say who it is.
 ANONYMOUS = "anonymous"
 #: What separates the caller from the id it namespaces.
@@ -61,8 +98,60 @@ def _on_platform() -> bool:
     return bool(os.environ.get("DEPLOYMENT_ID"))
 
 
+def _principal_key() -> bytes | None:
+    """The public key for the gateway's signature, or None where the platform gave none."""
+    raw = os.environ.get(PRINCIPAL_KEY_ENV) or ""
+    if not raw:
+        return None
+    try:
+        return base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
+    except (ValueError, TypeError):
+        # set but unreadable: a key that verifies nothing, never "no key"
+        return b""
+
+
+def _max_age() -> float:
+    """How old a signature may be: the platform's word, never less than the clock allowance."""
+    try:
+        return max(
+            float(os.environ.get(SIGNATURE_MAX_AGE_ENV) or 0), SIGNATURE_MAX_AGE_S
+        )
+    except ValueError:
+        return SIGNATURE_MAX_AGE_S
+
+
+def _signed(headers: Any, principal: str, key: bytes) -> bool:
+    """Whether the gateway signed this principal for this deployment, recently."""
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    audience = os.environ.get(PRINCIPAL_AUDIENCE_ENV) or ""
+    try:
+        signature = str(headers.get(SIGNATURE_HEADER) or "")
+        stamp = str(headers.get(TIME_HEADER) or "")
+        kind = str(headers.get(AUTH_KIND_HEADER) or "")
+        at = int(stamp)
+        raw = base64.urlsafe_b64decode(signature + "=" * (-len(signature) % 4))
+        public = Ed25519PublicKey.from_public_bytes(key)
+    except (AttributeError, ValueError, TypeError):
+        return False
+    age = time.time() - at
+    if not audience or not raw or age > _max_age() or -age > SIGNATURE_MAX_AGE_S:
+        return False
+    message = f"{SIGNATURE_CONTEXT}\n{audience}\n{principal}\n{kind}\n{stamp}"
+    try:
+        public.verify(raw, message.encode())
+    except InvalidSignature:
+        return False
+    return True
+
+
 def _header_principal(headers: Any) -> str | None:
-    """The verified caller a request names, or None when the gateway said nothing."""
+    """The verified caller a request names, or None when the gateway said nothing.
+
+    Where the platform gave this deployment its key, a principal the gateway
+    did not sign is None too: another workload made it up.
+    """
     if not headers:
         return None
     try:
@@ -70,7 +159,12 @@ def _header_principal(headers: Any) -> str | None:
     except AttributeError:
         return None
     value = str(value).strip() if value else ""
-    return value or None
+    if not value:
+        return None
+    key = _principal_key()
+    if key is not None and not _signed(headers, value, key):
+        return None
+    return value
 
 
 def _principal_of(headers: Any) -> str:
@@ -376,6 +470,14 @@ class _PrincipalGate:
     Sets the caller for the stores below it.
     The routes anyone may read without being someone, the card, the manifest
     and the probes, pass through unscoped.
+    The Agent Card in particular is served to a request that names no caller:
+    when the deployment opted into a public card
+    (``HOPSWORKS_AGENT_PUBLIC_CARD=true``) the gateway sends anonymous requests
+    for it, and the platform's agent directory reads it in-cluster. It is the
+    public card; the extended one is asked for under ``/a2a`` and stays gated.
+    A principal header that is present but empty (how the gateway blanks a
+    client's copy on an unauthenticated route) names no caller either.
+    gRPC calls are gated the same way, from their metadata (``a2a_grpc``).
     """
 
     #: Path prefixes that open or read a caller's conversations and tasks.

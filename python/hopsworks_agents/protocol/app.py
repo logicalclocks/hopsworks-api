@@ -294,6 +294,7 @@ class AgentApp(FastAPI):
         # conversations, memory and open questions apart: every id is
         # namespaced by the caller the gateway named, at the stores, and a
         # request that names no caller is refused at the door. See scope.py.
+        self._private = not memory_routes
         if not memory_routes:
             from .scope import _PrincipalGate, _ScopedMemory, _ScopedPending
 
@@ -647,6 +648,8 @@ class AgentApp(FastAPI):
             trial_subjects=self._trial_subjects,
         )
         ctx.protocol = protocol
+        ctx._a2a = self._a2a
+        ctx._private = self._private
         return ctx
 
     async def _attach_evaluation(
@@ -927,9 +930,22 @@ class AgentApp(FastAPI):
 
     def _invoke_stream(self, ctx: HandlerContext) -> AsyncIterator[str | ChatResponse]:
         assert self._stream_handler is not None
-        if _wants_context(self._stream_handler):
-            return self._stream_handler(ctx.request, ctx)
-        return self._stream_handler(ctx.request)
+        stream = (
+            self._stream_handler(ctx.request, ctx)
+            if _wants_context(self._stream_handler)
+            else self._stream_handler(ctx.request)
+        )
+        return self._then_pause(stream, ctx)
+
+    @staticmethod
+    async def _then_pause(
+        stream: AsyncIterator[str | ChatResponse], ctx: HandlerContext
+    ) -> AsyncIterator[str | ChatResponse]:
+        """The handler's stream, ending in a pause when a tool of the turn left a question for a person."""
+        async for item in stream:
+            yield item
+        if ctx._deferred_interrupts:
+            raise Interrupted(list(ctx._deferred_interrupts))
 
     async def _run_chat(self, ctx: HandlerContext) -> ChatResponse:
         from .autoevents import current_context
@@ -959,6 +975,10 @@ class AgentApp(FastAPI):
                     # a sync function that returned a coroutine: it has not
                     # started, so awaiting it here runs it on the loop
                     result = await result
+                if ctx._deferred_interrupts:
+                    # a tool of the turn has a question for a person, asked
+                    # where raising would not have reached this handler
+                    raise Interrupted(list(ctx._deferred_interrupts))
                 return self._finalize(result, ctx)
             # collect the stream into a single response
             chunks: list[str] = []
@@ -1132,13 +1152,17 @@ class AgentApp(FastAPI):
             # what each question asked: its answer is for that question only
             "asked": {q["id"]: _question_fingerprint(q) for q in interrupts},
         }
+        expiry = _record_expiry(interrupts)
         try:
             await asyncio.to_thread(
                 self._pending_store()._put,
                 ctx._pending_key,
                 json.dumps(record),
-                _record_expiry(interrupts),
+                expiry,
             )
+            # what the turn asked of other agents is kept as long as the turn
+            # can still be resumed, so the run that resumes it asks nothing twice
+            await self._keep_delegations(ctx, expiry)
         except Exception:  # noqa: BLE001
             import logging  # noqa: PLC0415
 
@@ -1203,19 +1227,73 @@ class AgentApp(FastAPI):
         answer again. Best effort: a record that cannot be deleted stays
         claimed, which refuses a second resume until the lease runs out.
         """
-        if not answered and not (ctx._claimed and not ctx._paused):
+        if answered or (ctx._claimed and not ctx._paused):
+            store = self._pending_store()
+            try:
+                if answered:
+                    await asyncio.to_thread(store._clear, ctx._pending_key)
+                else:
+                    await asyncio.to_thread(store._release, ctx._pending_key)
+            except Exception:  # noqa: BLE001
+                import logging  # noqa: PLC0415
+
+                logging.getLogger(__name__).exception(
+                    "could not settle what conversation %s waited on",
+                    ctx.conversation_id,
+                )
+                # the turn may be resumed once more: what it asked is kept
+                return
+        if (
+            answered
+            and ctx.protocol != "a2a"
+            and (ctx._delegations_made or ctx._delegations_claimed or ctx._claimed)
+        ):
+            # The turn is over and can no longer be resumed: what it asked of
+            # other agents is not followed again. Dropped last, so a turn that
+            # can still run again still finds it. Over A2A the turn is a task,
+            # run again until its final state is stored: its records go then
+            # (``_A2AServer``), not here.
+            await self._forget_delegations(ctx)
+
+    async def _keep_delegations(self, ctx: HandlerContext, until: Any) -> None:
+        """Keep what a paused turn asked of other agents for as long as its questions can be answered. Best effort."""
+        if not (ctx._delegations_made or ctx._delegations_claimed):
             return
-        store = self._pending_store()
         try:
-            if answered:
-                await asyncio.to_thread(store._clear, ctx._pending_key)
-            else:
-                await asyncio.to_thread(store._release, ctx._pending_key)
+            from .a2a_client import RemoteAgent  # noqa: PLC0415
+            from .pending import EXPIRED_GRACE  # noqa: PLC0415
+
+            records, _ = RemoteAgent._stores(ctx)
+            await records._keep(
+                RemoteAgent._owner(ctx),
+                ctx._pending_key or ctx.conversation_id,
+                until + EXPIRED_GRACE,
+            )
         except Exception:  # noqa: BLE001
             import logging  # noqa: PLC0415
 
-            logging.getLogger(__name__).exception(
-                "could not settle what conversation %s waited on", ctx.conversation_id
+            logging.getLogger(__name__).warning(
+                "could not extend the delegation records of conversation %s",
+                ctx.conversation_id,
+                exc_info=True,
+            )
+
+    async def _forget_delegations(self, ctx: HandlerContext) -> None:
+        """Drop the records of the tasks a finished turn opened on other agents. Best effort: a record left behind expires."""
+        try:
+            from .a2a_client import RemoteAgent  # noqa: PLC0415
+
+            records, _ = RemoteAgent._stores(ctx)
+            await records._clear(
+                RemoteAgent._owner(ctx), ctx._pending_key or ctx.conversation_id
+            )
+        except Exception:  # noqa: BLE001
+            import logging  # noqa: PLC0415
+
+            logging.getLogger(__name__).debug(
+                "could not drop the delegation records of conversation %s",
+                ctx.conversation_id,
+                exc_info=True,
             )
 
     def _register_routes(self) -> None:
@@ -1803,6 +1881,10 @@ class AgentApp(FastAPI):
         self._draining = True
         self._drain_deadline = asyncio.get_running_loop().time() + self._drain_window()
         self._drain_watchdog = asyncio.create_task(self._abort_at_deadline())
+        # uvicorn closes the HTTP listener here; the gRPC server stops taking
+        # calls too, and the ones open get the same budget
+        if self._a2a is not None:
+            self._a2a._stop_accepting(self._drain_window())
 
     async def _abort_at_deadline(self) -> None:
         loop = asyncio.get_running_loop()
@@ -1844,6 +1926,10 @@ class AgentApp(FastAPI):
         if not self._draining:
             self._draining = True
             self._drain_deadline = loop.time() + self._drain_window()
+        if self._a2a is not None:
+            self._a2a._stop_accepting(
+                max(0.0, (self._drain_deadline or loop.time()) - loop.time())
+            )
         if self._drain_watchdog is not None and not self._drain_watchdog.done():
             self._drain_watchdog.cancel()
         keepers = {task for task in _DETACHED if not task.done()}

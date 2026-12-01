@@ -25,7 +25,7 @@ from a2a.types import (
 from a2a.utils.errors import TaskNotFoundError
 from fastapi.testclient import TestClient
 from google.protobuf.json_format import MessageToDict
-from hopsworks_agents.protocol import AgentApp, InMemoryAgentMemory, a2a_store
+from hopsworks_agents.protocol import AgentApp, InMemoryAgentMemory, a2a_store, scope
 from hopsworks_agents.protocol.a2a import A2AConfig
 
 
@@ -671,6 +671,102 @@ class TestPrivateMode:
             assert list(listed.tasks) == []
             listed = await alice.list_tasks(ListTasksRequest(context_id="shared-ctx"))
             assert [t.id for t in listed.tasks] == [task.id]
+
+        run(scenario())
+
+    def test_a_lost_task_is_run_again_as_its_caller_without_the_gateways_signature(
+        self, database, monkeypatch
+    ):
+        # On the platform a principal counts only with the gateway's signature.
+        # A lost task run again has no request behind it and nothing signed:
+        # its caller is the one the task was filed under.
+        import base64
+        import time
+
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+            Ed25519PrivateKey,
+        )
+
+        seed = base64.urlsafe_b64decode("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
+        monkeypatch.setenv("DEPLOYMENT_ID", "42")
+        monkeypatch.setenv(
+            "HOPSWORKS_AGENT_PRINCIPAL_KEY",
+            "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
+        )
+        monkeypatch.setenv("HOPSWORKS_AGENT_PRINCIPAL_AUDIENCE", "proj1/agent")
+
+        def signed(principal):
+            at = str(int(time.time()))
+            message = (
+                f"hopsworks-agent-principal-v1\nproj1/agent\n{principal}\napikey\n{at}"
+            )
+            signature = Ed25519PrivateKey.from_private_bytes(seed).sign(
+                message.encode()
+            )
+            return {
+                "x-hopsworks-principal": principal,
+                "x-hopsworks-auth-kind": "apikey",
+                "x-hopsworks-principal-time": at,
+                "x-hopsworks-principal-signature": base64.urlsafe_b64encode(signature)
+                .rstrip(b"=")
+                .decode(),
+            }
+
+        holder = {"seen": []}
+
+        def private(handler):
+            app = AgentApp(
+                memory=InMemoryAgentMemory(),
+                memory_routes=False,
+                a2a=A2AConfig(idempotent=True, retry_lost_tasks=1),
+            )
+            app.chat(handler)
+            return app
+
+        async def stuck(request, ctx):
+            await holder["never"].wait()
+            return "never"
+
+        async def works(request, ctx):
+            holder["seen"].append(scope._current())
+            return f"did: {request.text}"
+
+        lost, survivor = private(stuck), private(works)
+
+        async def scenario():
+            import datetime
+
+            holder["never"] = asyncio.Event()
+            a = await connect(lost, headers=signed("user:alice"))
+            b = await connect(survivor, headers=signed("user:alice"))
+            bob = await connect(survivor, headers=signed("user:bob"))
+            task = await send(a, user_message("report"), return_immediately=True)
+
+            async def leased():
+                return await lease_rows(lost)
+
+            await wait_for(leased)
+            await change_leases(lost, heartbeat_at=datetime.datetime(2000, 1, 1))
+            assert await survivor._a2a._reap() == 1
+
+            async def finished():
+                current = await b.get_task(GetTaskRequest(id=task.id))
+                assert state_name(current) != "TASK_STATE_FAILED"
+                return (
+                    current if state_name(current) == "TASK_STATE_COMPLETED" else None
+                )
+
+            done = await wait_for(finished)
+            assert text_of(done.status.message) == "did: report"
+            # run as the caller it belongs to, and still that caller's alone
+            assert holder["seen"] == ["user:alice"]
+            with pytest.raises(TaskNotFoundError):
+                await bob.get_task(GetTaskRequest(id=task.id))
+            # The lost replica's handler is let go before the loop closes: left
+            # waiting, it is cancelled while the loop shuts down, and on Windows
+            # that shutdown has been seen to never return.
+            holder["never"].set()
+            await asyncio.sleep(0.1)
 
         run(scenario())
 
