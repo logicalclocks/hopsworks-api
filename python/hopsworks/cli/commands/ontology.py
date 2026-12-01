@@ -1,4 +1,4 @@
-"""``hops ontology``: ask an ``ontology`` factory system questions about its data, check it can answer them, find its ontology graph, and restore an earlier generation of it.
+"""``hops ontology``: ask an ``ontology`` factory system questions about its data, confirm the metrics it drafts, check it can answer, find its ontology graph, and restore an earlier generation of it.
 
 Every command reaches the system's app through the Hopsworks app proxy with a proxy token, which only a Data owner or Data scientist can mint, and only on a cluster with ``hopsable_proxy_enabled``.
 Only ``checkpoint`` also serves a member who cannot mint one, from the project's copy of the graph.
@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 
 @click.group("ontology")
 def ontology_group() -> None:
-    """Ontology systems: ask questions about the data in plain language, check readiness, find and restore the ontology graph."""
+    """Ontology systems: ask questions about the data in plain language, confirm drafted metrics, check readiness, find and restore the ontology graph."""
 
 
 def _shown(events: Iterable[dict[str, Any]]) -> Iterator[dict[str, Any]]:
@@ -35,11 +35,27 @@ def _cell(value: Any) -> str:
     return "" if value is None else str(value)
 
 
-def _print_answer(answer: dict[str, Any]) -> None:
+def _print_answer(answer: dict[str, Any], slug: str) -> None:
     if output.JSON_MODE:
         output.print_json(answer)
         return
     click.echo(answer["answer"] or "(no answer text)")
+    if answer.get("semantic_query"):
+        click.echo("")
+        for line in _semantic_lines(answer["semantic_query"]):
+            click.echo(line)
+    _print_rows(answer)
+    if answer.get("draft"):
+        click.echo("")
+        for line in _draft_lines(answer["draft"], slug):
+            click.echo(line)
+    if answer.get("sources"):
+        click.echo("\nSources:")
+        for line in _source_lines(answer["sources"]):
+            click.echo("  " + line)
+
+
+def _print_rows(answer: dict[str, Any]) -> None:
     if answer["sql"]:
         click.echo("\nSQL:\n" + answer["sql"])
     rows = answer["rows"]
@@ -51,42 +67,82 @@ def _print_answer(answer: dict[str, Any]) -> None:
         )
     if answer["truncated"]:
         click.echo(f"(the first {len(rows)} of {answer['row_count']} rows)")
-    if answer.get("sources"):
-        click.echo("\nSources:")
-        for line in _source_lines(answer["sources"]):
-            click.echo("  " + line)
+
+
+def _semantic_lines(semantic: dict[str, Any]) -> list[str]:
+    """What the answer asked of the system's semantic project, one part of the request per line."""
+    lines = [
+        f"Semantic query ({semantic.get('kind')}) on {semantic.get('project')}, "
+        f"build {semantic.get('build')}:"
+    ]
+    request = semantic.get("request") or {}
+    parts = [
+        ("saved query", semantic.get("saved_query")),
+        ("metrics", ", ".join(request.get("metrics") or [])),
+        ("group by", ", ".join(request.get("group_by") or [])),
+        (
+            "filters",
+            "; ".join(
+                f"{f.get('group_by')} {f.get('op')} {f.get('value')}"
+                for f in request.get("filters") or []
+            ),
+        ),
+        ("where", "; ".join(request.get("where") or [])),
+        (
+            "having",
+            "; ".join(
+                f"{h.get('metric')} {h.get('op')} {h.get('value')}"
+                for h in request.get("having") or []
+            ),
+        ),
+        ("time range", _time_range(request.get("time_range"))),
+        ("order by", ", ".join(request.get("order_by") or [])),
+        ("limit", request.get("limit")),
+        ("rows", None if request.get("apply_group_by", True) else "every row"),
+        ("missing", semantic.get("missing")),
+    ]
+    lines += [f"  {label}: {value}" for label, value in parts if value]
+    return lines
+
+
+def _time_range(bounds: dict[str, Any] | None) -> str | None:
+    if not bounds:
+        return None
+    return f"{bounds.get('start') or 'the start'} to {bounds.get('end') or 'the end'}"
+
+
+def _draft_lines(draft: dict[str, Any], slug: str) -> list[str]:
+    """A drafted metric in words and as YAML, and what to do next by its state."""
+    lines = [
+        f"Drafted metric {draft.get('label') or draft.get('name')} ({draft.get('name')}): {draft.get('state')}",
+        f"  {draft.get('words')}",
+    ]
+    lines += [f"    {line}" for line in str(draft.get("definition") or "").splitlines()]
+    state = draft.get("state")
+    if state == "pending_confirmation":
+        lines.append(
+            f"Confirm it: hops ontology draft confirm {slug} {draft.get('id')} --hash {draft.get('hash')}"
+        )
+    elif state == "pending_promotion":
+        lines.append(
+            f"Build {draft.get('build_id')} holds it; the semantic project serves only a build a Data owner promotes."
+        )
+    elif state == "failed":
+        lines.append(f"The semantic layer refused it: {draft.get('message')}")
+    return lines
 
 
 def _source_lines(sources: dict[str, Any]) -> list[str]:
-    """The answer's sources record in plain lines, the full statements left to --json."""
+    """The answer's sources record in plain lines."""
     lines = [
         f"ontology generation: {sources.get('ontology_generation') or 'none published'}"
     ]
-    for statement in sources.get("statements") or []:
-        outcome = statement.get("error") or f"{statement.get('rows')} row(s)"
-        lines.append(
-            f"{statement.get('role', 'statement')} query on {statement.get('database')}"
-            f" through {statement.get('connection')} at {statement.get('started_at')}: {outcome}"
-        )
-        for table in statement.get("tables") or []:
-            name = ".".join(
-                p for p in (table.get("schema_name"), table.get("name")) if p
-            )
-            group = table.get("feature_group")
-            mounted = (
-                f"feature group {group['name']} v{group['version']}"
-                if group
-                else table.get("mount", "unknown").replace("_", " ")
-            )
-            lines.append(f"  {name}: read live at {table.get('read_at')}, {mounted}")
     semantic = sources.get("semantic_query")
     if semantic:
         lines.append(
             f"semantic project {semantic.get('project')}, saved query "
             f"{semantic.get('saved_query')}, build {semantic.get('build')}"
         )
-    for analysis in sources.get("analyses_used") or []:
-        lines.append(f"analysis {analysis.get('name')}: {analysis.get('stage')}")
     for found in sources.get("entity_resolutions") or []:
         # A canonical name is withheld when one of the entity's spellings is personal data.
         name = found.get("canonical_name")
@@ -143,10 +199,13 @@ def ontology_ask(
     conversation_id: str | None,
     timeout: float,
 ) -> None:
-    """Ask the ontology system SLUG a QUESTION; print the answer, its SQL, its rows and its sources.
+    """Ask the ontology system SLUG a QUESTION; print the answer, its semantic query, its SQL, its rows and its sources.
 
-    The agent's steps are printed as it takes them.
+    The steps are printed as they are taken.
+    The semantic query is what the answer asked of the system's semantic project: its metrics, group-bys, filters and time range, and the build that answered.
+    The SQL is what the semantic layer planned, which Trino ran.
     At most 100 rows are shown, and the output says how many the query returned.
+    A question no metric answers comes back with a drafted metric and the command that confirms it.
 
     Args:
         ctx: Click context.
@@ -171,7 +230,109 @@ def ontology_ask(
     # Raised outside the handler, so the CLI's REST error rewriting does not append the raw error again.
     if failure:
         raise click.ClickException(failure)
-    _print_answer(answer)
+    _print_answer(answer, slug)
+
+
+@ontology_group.group("draft")
+def draft_group() -> None:
+    """Metrics chat drafted for your questions that no metric answered."""
+
+
+def _print_draft(state: dict[str, Any], slug: str) -> None:
+    if output.JSON_MODE:
+        output.print_json(state)
+        return
+    for line in _draft_lines(state["draft"], slug):
+        click.echo(line)
+    answer = state["answer"]
+    if answer:
+        click.echo("")
+        click.echo(answer["error"] or answer["answer"] or "(no answer text)")
+        if answer.get("semantic_query"):
+            click.echo("")
+            for line in _semantic_lines(answer["semantic_query"]):
+                click.echo(line)
+        _print_rows(answer)
+
+
+def _draft_call(slug: str, call: Any, *args: Any) -> dict[str, Any]:
+    failure = None
+    try:
+        return call(slug, *args)
+    except RestAPIError as exc:
+        failure = ontology_api._refusal(exc, slug)
+        if failure is None:
+            raise
+    # OSError covers a timeout and every requests connection error.
+    except OSError as exc:
+        failure = f"{slug}: {exc}"
+    # Raised outside the handler, so the CLI's REST error rewriting does not append the raw error again.
+    raise click.ClickException(failure)
+
+
+@draft_group.command("show")
+@click.argument("slug")
+@click.argument("draft_id")
+@click.pass_context
+def draft_show(ctx: click.Context, slug: str, draft_id: str) -> None:
+    """Show the metric the ontology system SLUG drafted for you as DRAFT_ID, and where its confirmation stands.
+
+    Only the member who asked the question sees the draft.
+
+    Args:
+        ctx: Click context.
+        slug: The system, which is also its app's name.
+        draft_id: The draft, as `hops ontology ask` printed it.
+    """
+    session.get_project(ctx)
+    _print_draft(_draft_call(slug, ontology_api._draft, draft_id), slug)
+
+
+@draft_group.command("confirm")
+@click.argument("slug")
+@click.argument("draft_id")
+@click.option(
+    "--hash",
+    "definition_hash",
+    required=True,
+    help="The draft's hash as `hops ontology ask` printed it: the definition you confirm.",
+)
+@click.option(
+    "--timeout",
+    type=float,
+    default=ontology_api._CONFIRM_TIMEOUT_S,
+    show_default=True,
+    help="Seconds to wait for the semantic layer to compile and serve it.",
+)
+@click.pass_context
+def draft_confirm(
+    ctx: click.Context,
+    slug: str,
+    draft_id: str,
+    definition_hash: str,
+    timeout: float,
+) -> None:
+    """Add the metric the ontology system SLUG drafted for you as DRAFT_ID to its semantic project, and answer the question with it.
+
+    The definition is saved as `models/drafted/<metric>.yml` of the semantic project and compiled.
+    In a FOLLOW project the draft ends `completed` with the answer, once the semantic layer serves the build; in a PINNED one it ends `pending_promotion` until a Data owner promotes the build.
+    Running it again, as after a lost connection, prints where the draft stands and changes nothing.
+    Exits 1 when the semantic layer refuses the definition, which leaves the draft `failed`.
+
+    Args:
+        ctx: Click context.
+        slug: The system, which is also its app's name.
+        draft_id: The draft, as `hops ontology ask` printed it.
+        definition_hash: The draft's hash.
+        timeout: Seconds to wait.
+    """
+    session.get_project(ctx)
+    state = _draft_call(
+        slug, ontology_api._confirm_draft, draft_id, definition_hash, timeout
+    )
+    _print_draft(state, slug)
+    if state["draft"].get("state") == "failed":
+        ctx.exit(1)
 
 
 @ontology_group.command("checkpoint")

@@ -8,30 +8,33 @@ Names and shapes are fixed by the HWORKS-3744 contract; nothing here may rename 
 
 ```bash
 SLUG=<slug>                                  # the system, also the app's name
-SLUG_=${SLUG//-/_}                           # feature groups use underscores
+SLUG_=${SLUG//-/_}                           # feature groups and the semantic project use underscores
 REF=/opt/hopsworks-api/python/hopsworks/skills/data/hops-ontology/references/auto_ontology
 SYSTEM_DIR=$(python -c "import os, pathlib; h = pathlib.Path(os.environ['HOPSFS_USER_HOME_DIR']); print(pathlib.Path.cwd().resolve().relative_to(h.parent.parent.resolve()))")
 echo "$SYSTEM_DIR"                           # project-relative, such as Users/meb10000/sales-ontology
 AO_COMMIT=$(grep -o '@[0-9a-f]\{40\}' $REF/requirements.txt | tr -d @)
-ENV=ontology-${AO_COMMIT:0:8}                # the environment the app and the jobs run in
-echo "$ENV"
+echo "$AO_COMMIT"                            # the commit of logicalclocks/ontology-app the system runs
 ```
 
 Outside a terminal, `REF` is `skills/data/hops-ontology/references/auto_ontology` under the installed `hopsworks` package.
 
-The ontology is a relate graph store whose root is `relate/graph/` in this directory: the app and the jobs publish its checkpoints there, and a history in the app's tables accepts them.
-Its vectors are a second relate store, `relate/vectors/` in this directory, derived from the graph: only the owner reads it, since its text holds sample values, and it is never copied to the project's copy.
-Every member reads the project's copy of the graph in `/hopsfs/Resources/ontology/$SLUG/graph/`, which the jobs build.
-A system built before this version, with a `relate.db` beside its `ontology.yaml`, its ontology in the app's tables and a `<slug>-graph` job, is not upgraded, since its app refuses to start on the new environment: delete it with `hops factory system delete <slug> --assets` and build it again.
-A model export taken from its app first keeps the terms, SQL attributes, custom analyses and zones for an import into the new one.
-A system built before its vectors moved to `relate/vectors/` is upgraded in place: the first start of its app or of one of its jobs on the new environment builds the vectors store from the accepted graph.
-Its feature groups `<slug_>_data_objects` and `<slug_>_semantic` are no longer used: delete them with `hops fg delete <slug_>_data_objects --version 1` and `hops fg delete <slug_>_semantic --version 1`.
+A system's sources are feature groups: the tables of a SQL data source, which the ingest job mounts as external feature groups and reads through the project's Trino catalog of the data source, and cached, stream or external feature groups picked directly.
+Its jobs compile business terms into a relate graph store whose root is `relate/graph/` in this directory, with a project copy in `/hopsfs/Resources/ontology/$SLUG/graph/` that every member reads, and its vectors into a second relate store, `relate/vectors/`, which only the owner reads since its text holds sample values.
+Compile also generates the system's semantic project under `Resources/ontology/$SLUG/semantic`, whose metrics the chat queries through the Hopsworks semantic layer.
+The jobs record what they create in this directory's `system.yaml`, which the factory wrote: the catalogs and mounts under `sources`, the semantic project under `semantic_project`.
+Never move or rename `system.yaml`: a job that does not find it beside `ontology.yaml` records nothing, and `hops factory system delete` then keeps what the system created.
+A system built before `ontology.yaml` schema version 2 is not upgraded: its app refuses to start on the new app; delete it with `hops factory system delete <slug> --assets` and build it again.
 
 The form's answers are in `requirements`, each under its field id:
 
 | Key | Values |
 | --- | --- |
-| `requirements.sources` | a list of `{name, schemas, table_regex}`; `schemas` is a comma-separated allowlist or empty |
+| `requirements.data_sources` | a list of `{name, tables, exclude, database}`: `tables` comma-separated, empty for every table; `exclude` comma-separated names or patterns, only with every table; `database` empty unless the data source lists several |
+| `requirements.feature_groups` | the picked feature groups, each with its `name` and `version` |
+| `requirements.all_feature_groups` | true for every feature group of the project instead of the picked ones |
+| `requirements.feature_group_exclude` | comma-separated names or patterns, only with `all_feature_groups` |
+| `requirements.semantic_project`, `requirements.semantic_mode` | the semantic project's name, empty for `<slug_>`; `FOLLOW` or `PINNED` |
+| `requirements.describe_tables` | true or false |
 | `requirements.llm_mode`, `requirements.llm_fast_mode`, `requirements.embedding_mode` | `gateway` (the form's default), `external` or `local`, and for `embedding_mode` also `deployment`, a CPU deployment in the project; an answer without `llm_fast_mode` takes `llm_mode` for it |
 | `requirements.llm_gateway_model`, `requirements.llm_fast_gateway_model`, `requirements.embedding_gateway_model` | the model on the LLM gateway of each role set to `gateway`: `<provider>/<model>` as a cluster administrator registered it, such as `openai/gpt-5.4`, `openai/gpt-5.4-mini` and `openai/text-embedding-3-small` (the form's defaults), or the name of a vLLM deployment of the project |
 | `requirements.embedding_deployment_model` | with `embedding_mode: deployment`, `intfloat/multilingual-e5-base` (the form's default), `intfloat/multilingual-e5-small`, or `registry`, a sentence-transformers model already in the project's Model Registry; the rows of [The CPU embedding deployment](#the-cpu-embedding-deployment) |
@@ -40,7 +43,6 @@ The form's answers are in `requirements`, each under its field id:
 | `requirements.embedding_dim` | the string `"1024"` (the default) or `"2048"`; `embedding_mode: local` always gets 2048, and `embedding_mode: deployment` the size the deployment answers |
 | `requirements.ingest_cadence`, `requirements.compile_cadence` | `daily`, `weekly` or `on_demand` |
 | `requirements.pii_detection` | true or false |
-| `requirements.mount_tables` | `automatic`, `yes` or `no`; absent means `automatic` |
 | `requirements.example` | `wwi` for the sales example, else absent |
 | `requirements.description` | who asks questions, and about what |
 
@@ -54,29 +56,51 @@ An example system never asks: a gap goes under `unavailable` and is named at the
    python $REF/examples/wwi/setup.py
    ```
 
-   It creates the `sales_*` tables in the project's online database, fills them from a fixed seed, creates the MySQL data source `sales_mysql` with SHARED credentials, and prints the one `sources` entry to use, such as `{"name": "sales_mysql", "schemas": ["demo"], "table_regex": "^sales_"}`.
-   The schema is the project's online database: a member cannot create a database named `sales`, so the tables carry the `sales_` prefix instead.
-   That entry replaces `requirements.sources`.
-2. **Check every source.** Each must exist, be a supported type, and have SHARED credentials: a PROVIDED source answers with one member's credentials while the app and the jobs answer every member.
+   It creates the `sales_*` tables in the project's online database, fills them from a fixed seed, creates the MySQL data source `sales_mysql` with SHARED credentials, and prints the one `sources` entry to use, `{"data_source": "sales_mysql", "tables": ["sales_state_provinces", ...]}`.
+   That entry is the system's only source: the six tables by name, since every table of the project's online database would also take the project's feature groups.
+2. **The platform.** The semantic layer and Trino must be on, and the build is told whether Trino loads a new catalog at once:
 
    ```python
    import hopsworks
 
-   SUPPORTED = {("SQL", "MYSQL"), ("SQL", "POSTGRESQL"), ("SQL", "CLICKHOUSE"), ("SNOWFLAKE", None), ("UNITY_CATALOG", None)}
-   fs = hopsworks.login().get_feature_store()
-   for name in ["<each requirements.sources[].name>"]:
+   project = hopsworks.login()
+   try:
+       project.get_semantic_layer_api().get_projects()
+       print("semantic layer: on")
+   except Exception as err:
+       print("semantic layer:", err)                     # HTTP 404 SEMANTIC_LAYER_DISABLED: it is off
+   print(project.get_trino_catalog_api().get_capabilities())  # an error: Trino is off
+   ```
+
+   With `dynamicCatalogs` false, Trino loads a catalog the build creates only at its next restart, `nextScheduledRestart`: say so now, since the `sources` phase then stops until that time.
+3. **The data sources.** Each must exist, have SHARED credentials, be of a type Trino reads, and have a project catalog created from it, or you must be allowed to create one, which takes a Data owner (`hops project list` prints your role):
+
+   ```python
+   import hopsworks
+
+   project = hopsworks.login()
+   fs = project.get_feature_store()
+   trino = project.get_trino_catalog_api()
+   catalogs = trino.get_catalogs()
+   for name in ["<each requirements.data_sources[].name>"]:
        sc = fs.get_data_source(name).storage_connector          # None: the project has no data source by that name
        if sc is None:
            print(name, "MISSING")
            continue
-       kind = (sc.type, getattr(sc, "database_type", None) if sc.type == "SQL" else None)
-       mode = getattr(sc, "credentials_mode", "SHARED")
-       print(name, kind, mode, "ok" if kind in SUPPORTED and mode == "SHARED" else "REFUSED")
+       template = trino.get_catalog_template(name, fs.id)
+       made = [c["name"] for c in catalogs if c.get("createdFromDataSource") == name or c["name"] == f"{project.name.lower()}__{name.lower()}"]
+       print(name, sc.type, getattr(sc, "database_type", None), getattr(sc, "credentials_mode", "SHARED"),
+             "catalog type:", template.get("connectorType") if template.get("supported", True) else f"none ({template.get('reason')})",
+             "catalog:", made or "none yet")
    ```
 
-   Supported are MySQL, PostgreSQL and ClickHouse SQL data sources, Snowflake, and Databricks (Unity Catalog).
-   A missing or refused source stops the build: set `reqs` `unmet` with the reason, naming the source and, when it exists, its type and its credentials mode.
-3. **Models on the LLM gateway.** The LLM gateway is the project's OpenAI-compatible endpoint, where a cluster administrator registers external providers with their keys and grants their models to projects, so no key is in the project.
+   Refuse, setting `reqs` `unmet` with the reason, a missing data source; one with PROVIDED credentials, whose catalog would be private to one member and which the semantic layer does not read; one with no catalog type; and one without a catalog when you are not a Data owner: a Data owner creates the catalog from the data source, or builds the system.
+   The ingest job reads a source's declared keys through its catalog only when a Data owner runs it, so a Data scientist's system takes Platform Intelligence's suggestion or a column named like a key instead.
+4. **The feature groups.** Each picked one must exist at its version (`fs.get_feature_group(name, version)`).
+   With `all_feature_groups`, the ingest job takes every cached, stream and external feature group but those of agents and of ontology systems, less what `feature_group_exclude` matches.
+5. **Resources, for a Data scientist.** When you are a Data scientist, `Resources` must be editable by members (`project.get_dataset_api().get("Resources")` answers its `permission`, `EDITABLE`): the semantic project's root is under it, and a confirmed drafted metric is saved there as the member who runs the app.
+   Ask a Data owner to make it editable otherwise, and set `reqs` `unmet` until then.
+6. **Models on the LLM gateway.** The LLM gateway is the project's OpenAI-compatible endpoint, where a cluster administrator registers external providers with their keys and grants their models to projects, so no key is in the project.
    The app and the jobs reach it with their own Hopsworks credentials and refuse to start when it does not serve a model set to `gateway`; check it here first:
 
    ```python
@@ -101,7 +125,7 @@ An example system never asks: a gap goes under `unavailable` and is named at the
    Any of these sets `reqs` `unmet`, naming what to ask for; the `external` and `local` modes are the alternatives.
    The gateway routes a request by its model name alone, so a granted embedding model such as `openai/text-embedding-3-small` answers `/embeddings`.
    An administrator registers it with the chat capability, since every registered model declares chat, messages or responses: the check takes a model by its name and never by its capabilities.
-4. **External models.** Each model set to `external` needs its account variables; check them by name only, never by value:
+7. **External models.** Each model set to `external` needs its account variables; check them by name only, never by value:
    `python -c "import hopsworks; hopsworks.login(); print(sorted(v.name for v in hopsworks.get_env_vars_api().get_env_vars(include_value=False)))"`.
 
    | Answer | Account variables it needs |
@@ -119,55 +143,81 @@ An example system never asks: a gap goes under `unavailable` and is named at the
    With `embedding_mode: deployment` it is the size the deployment answers, whatever the answer: 768 for `intfloat/multilingual-e5-base` and 384 for `intfloat/multilingual-e5-small`, and the models phase measures it for any model; say so in the phase's report too.
    A missing variable sets `reqs` `unmet`, naming the variables.
    So does `embedding_deployment_model: registry` without an `embedding_registry_model`, naming the field.
-5. **ontology.yaml.** Write `ontology.yaml` in this directory from `$REF/ontology.yaml.template`, the only file written from the answers:
+8. **ontology.yaml.** Write `ontology.yaml` in this directory from `$REF/ontology.yaml.template`, the only file written from the answers:
    - `name` and `app` are the slug;
    - `embedding.mode` and `llm.mode` are `requirements.embedding_mode` and `requirements.llm_mode`;
    - in gateway mode `embedding.model` and `llm.model` are `requirements.embedding_gateway_model` and `requirements.llm_gateway_model`, and the runtime reads no account variable; in external mode they are null, and the runtime reads `EMBEDDING_MODEL` and `LLM_MODEL`; in local mode `llm.model` is null and `embedding.model` stays the template's;
    - in deployment mode `embedding.model` is `requirements.embedding_deployment_model` and `embedding.deployment` its deployment in [The CPU embedding deployment](#the-cpu-embedding-deployment), `e5baseembed` or `e5smallembed`, and for `registry` `embedding.model` is `requirements.embedding_registry_model` and `embedding.deployment` the deployment named after it there; the runtime calls that deployment and reads no account variable;
    - `llm_fast` stays commented out when `requirements.llm_fast_mode` is `requirements.llm_mode` and, in gateway mode, `requirements.llm_fast_gateway_model` is `requirements.llm_gateway_model`: the cheap role then takes `llm`'s mode and model, and in external mode still reads each `LLM_FAST_*` variable before its `LLM_*` one; otherwise uncomment it, with `mode` the answer, `deployment: nemotronllm`, and `model` the fast model on the gateway in gateway mode, else null;
    - `embedding.dimension` is `requirements.embedding_dim` as a number, 2048 in local mode, and in deployment mode 768 for e5-base, 384 for e5-small and the answer for a registry model until the models phase writes the size the deployment answers; `embedding.request` stays `v1-prefix`;
-   - `sources` has one entry per source, `schemas` split on commas (null when empty) and `table_regex` null when empty;
-   - `pii_detection` is `requirements.pii_detection`;
-   - `entity_resolution_pii` is false: entity resolution leaves columns tagged as personal data alone unless an administrator sets it true later;
-   - `mount_tables` and `describe_tables` come from `requirements.mount_tables` and the cluster.
-     Run `hops datasource platform-intelligence`, which prints `enabled` or `disabled` and calls no model.
-     `automatic` mounts and describes when it prints `enabled` and does neither otherwise; `yes` mounts either way and describes only when it prints `enabled`; `no` does neither.
-     Before a build that will describe tables, tell the user once that a preview of the rows of every table in scope goes to the cluster's platform intelligence model.
+   - `sources` has one `data_source` entry per data source: `tables: all` when its `tables` answer is empty, with `exclude` split on commas, else `tables` split on commas and no `exclude`; `database` only when answered;
+   - then, when any feature group is picked, one `feature_groups` entry listing them as `{name, version}`, or with `all_feature_groups` the entry `{feature_groups: all, exclude: [...]}`; no entry otherwise;
+   - `semantic_project.name` is `requirements.semantic_project`, or `<slug_>` when it is empty, and `semantic_project.mode` is `requirements.semantic_mode`;
+   - `pii_detection` and `describe_tables` are their answers;
+   - `entity_resolution_pii` is false: entity resolution leaves columns tagged as personal data alone unless an administrator sets it true later.
+   Before a build with `describe_tables`, tell the user once that 50 rows of each table it mounts go to the cluster's Platform Intelligence model.
+   `tables: all` over the project's own online database leaves out the tables of apps, of agents and of the platform, reads each feature group through its offline table instead of its online one, and, unless a `feature_groups` entry is written, stands for every feature group of the project too.
 
-Record `reqs: {status: met, sources: [{name, type, credentials: SHARED}], mount_tables: <true|false>, describe_tables: <true|false>}`.
+Record `reqs: {status: met, data_sources: [{name, type, credentials: SHARED, catalog: <name, or "created by the sources phase">}], feature_groups: <the picked ones, or all>, semantic_project: {name, mode}}`.
 
 ## env
 
-The app and the jobs run in `$ENV`, a clone of `python-feature-pipeline` with the ontology app installed from the commit of logicalclocks/ontology-app that `$REF/requirements.txt` pins.
+The app and the jobs run in `python-feature-pipeline` itself when its image already ships the ontology app at `$AO_COMMIT`, and otherwise in `ontology-<first 8 characters of $AO_COMMIT>`, a clone of `python-feature-pipeline` with the app installed from the commit `$REF/requirements.txt` pins.
+The clone is shared by the project's ontology systems: reuse it when another system already made it, and a newer pin makes a new one.
 The repository commits the built web UI, so the install needs no Node.
-The name carries the commit: a newer pin makes a new environment, and systems built on an older one keep theirs.
-It is shared by the project's ontology systems, so reuse it when another system already made it.
-Cloning and installing the package's dependencies takes several minutes: say so before it starts.
 
-```bash
-cp $REF/requirements.txt .
-```
+1. **What the image ships.** `hops env libraries python-feature-pipeline --json` lists `auto-ontology-server` when the image ships an app at all; then run `$REF/app_commit.py` there as a Python job, which prints the app's version and the commit pip recorded for it:
 
-```python
-import hopsworks
+   ```bash
+   cp $REF/app_commit.py .
+   ```
 
-ENV, SYSTEM_DIR = "<ENV>", "<SYSTEM_DIR>"
-env_api = hopsworks.login().get_environment_api()
-if env_api.get_environment(ENV) is None:
-    env = env_api.create_environment(
-        ENV,
-        description="Auto-Ontology for the project's ontology systems",
-        base_environment_name="python-feature-pipeline",
-        await_creation=True,
-    )
-    env.install_requirements(f"{SYSTEM_DIR}/requirements.txt", await_installation=True)
-print(ENV, "ready")
-```
+   ```python
+   import hopsworks
 
-`install_requirements` returning without an error is the success signal.
-A failed install leaves the clone behind without the package: read the error, delete the clone with `env_api.get_environment(ENV).delete()`, fix the cause and run the block again.
+   SLUG, SYSTEM_DIR = "<slug>", "<SYSTEM_DIR>"
+   project = hopsworks.login()
+   api = project.get_job_api()
+   config = api.get_configuration("PYTHON")
+   config["appPath"] = f"/Projects/{project.name}/{SYSTEM_DIR}/app_commit.py"
+   config["environmentName"] = "python-feature-pipeline"
+   job = api.create_job(f"{SLUG}-app-commit", config)
+   execution = job.run(await_termination=True)
+   out, _ = execution.download_logs()
+   print(open(out).read().strip().splitlines()[-1])    # {"version": "1.3.0", "commit": "<40 hex>"}
+   job.delete()
+   ```
 
-Record `env: {status: met, name: <ENV>, auto_ontology_commit: <AO_COMMIT>}`.
+   Delete `app_commit.py` from this directory afterwards.
+   The image ships the pinned app when that `commit` is `$AO_COMMIT`; an image that installed the app from a wheel records no commit and does not match a commit pin.
+2. **The image's environment.** When it matches, `ENV=python-feature-pipeline`: nothing is cloned or installed.
+3. **A clone.** Otherwise `ENV=ontology-${AO_COMMIT:0:8}`; cloning and installing the app's dependencies takes several minutes, so say so before it starts:
+
+   ```bash
+   cp $REF/requirements.txt .
+   ```
+
+   ```python
+   import hopsworks
+
+   ENV, SYSTEM_DIR = "<ENV>", "<SYSTEM_DIR>"
+   env_api = hopsworks.login().get_environment_api()
+   if env_api.get_environment(ENV) is None:
+       env = env_api.create_environment(
+           ENV,
+           description="The ontology app for the project's ontology systems",
+           base_environment_name="python-feature-pipeline",
+           await_creation=True,
+       )
+       env.install_requirements(f"{SYSTEM_DIR}/requirements.txt", await_installation=True)
+   print(ENV, "ready")
+   ```
+
+   `install_requirements` returning without an error is the success signal.
+   A failed install leaves the clone behind without the package: read the error, delete the clone with `env_api.get_environment(ENV).delete()`, fix the cause and run the block again.
+
+Record `env: {status: met, name: <ENV>, auto_ontology_commit: <AO_COMMIT>, cloned: <true for ontology-..., false for python-feature-pipeline>}`.
+`hops factory system delete` deletes a clone only when no other system names it and no job or app runs in it, and never `python-feature-pipeline`.
 
 ## models
 
@@ -440,9 +490,10 @@ A machine that reaches both Hugging Face and the cluster saves the downloaded di
 The Nemotron models of local mode are saved the same way, under their own registry names, repositories and revisions, and without `ignore_patterns`.
 Any other sentence-transformers model is saved the same way, under a name the user chooses, and served with `embedding_deployment_model: registry`, that name and the model's prefixes.
 
+
 ## app
 
-Copy the launchers verbatim, then create and start the app.
+Copy the launchers verbatim, then create and start the app in `$ENV`.
 
 ```bash
 cp $REF/app.py . && mkdir -p jobs && cp $REF/jobs/*.py jobs/
@@ -466,7 +517,7 @@ app = apps.get_app(SLUG) or apps.create_app(
     db_access=True,
     idle_scale_to_zero=False,
     sign_identity=True,                     # the app reads each caller's name, and so their project role, from the proxy
-    description=f"Ontology and text-to-SQL app of the ontology system {SLUG}",
+    description=f"Ontology app of the ontology system {SLUG}",
 )
 app.run(await_serving=True)
 app = apps.get_app(SLUG)
@@ -474,52 +525,78 @@ print(app.state, app.serving, app.table_prefix, app.table_count)
 ```
 
 Serving means `/health` answered the readiness probe; a `table_count` above zero means the app created its tables on start.
-Then check it through the app proxy: `hops ontology status <slug>` prints the facts and, before ingest and compile, exits 1 with blockers such as no data source configured and the ontology not compiled, which is expected here; an HTTP error is not.
+The jobs refuse to start until the app has created them, so the app comes before the `sources` phase.
+Then check it through the app proxy: `hops ontology status <slug>` prints the facts and, before ingest and compile, exits 1 with blockers such as no source ingested and the ontology not compiled, which is expected here; an HTTP error is not.
 A failed start: `hops app logs <slug>`, fix, `hops app start <slug>`, at most five times.
 
 Record `app: {status: met, name: <slug>, url: /hopsworks-api/pythonapp/<project>/<slug>/, table_prefix: <prefix>}`: the phase's block is the app's.
 
-## ingest
+## sources
 
-Create the six jobs, each a PYTHON job in `$ENV` with 2 cores, 4096 MB and no GPU, whose default arguments name `ontology.yaml` by its project-relative path:
+1. **The time spine.** A cumulative or offset metric needs the day time spine, `time_spine_day` version 1, which the semantic project's `models/time_spine.yml` binds by name.
+   When `hops fg list` has none, create it, which takes seconds:
 
-```python
-import hopsworks
+   ```bash
+   hops semantic time-spine create --start 2000-01-01 --end 2040-12-31
+   ```
 
-SLUG, SYSTEM_DIR, ENV = "<slug>", "<SYSTEM_DIR>", "<ENV>"
-project = hopsworks.login()
-api = project.get_job_api()
-for name, launcher in [("ingest", "ingest"), ("compile", "compile"), ("embed", "embed"), ("reset", "reset"), ("import", "import_model"), ("resolve", "resolve")]:
-    job_name = f"{SLUG}-{name}"
-    if api.get_job(job_name) is None:
-        config = api.get_configuration("PYTHON")
-        config["appPath"] = f"/Projects/{project.name}/{SYSTEM_DIR}/jobs/{launcher}.py"
-        config["environmentName"] = ENV
-        config["defaultArgs"] = f"--config {SYSTEM_DIR}/ontology.yaml"
-        config["resourceConfig"].update(cores=2.0, memory=4096, gpus=0)
-        api.create_job(job_name, config)
-    # create_job's response carries no creator; read the job back for it.
-    print(job_name, api.get_job(job_name).creator["username"])
-```
+   Record `time_spine: {feature_group: time_spine_day, version: 1, created: <true when you created it, false when it was there>}`.
+   `hops factory system delete` deletes the spine only when the system created it and no other semantic project remains in the project, since any of them may read it.
+2. **The jobs.** Create the five jobs, each a PYTHON job in `$ENV` with 2 cores, 4096 MB and no GPU, whose default arguments name `ontology.yaml` by its project-relative path:
 
-Schedule ingest and compile by their cadences, ingest an hour before compile:
+   ```python
+   import hopsworks
 
-| Cadence | `<slug>-ingest` | `<slug>-compile` |
-| --- | --- | --- |
-| `daily` | `0 0 2 * * ?` | `0 0 3 * * ?` |
-| `weekly` | `0 0 2 ? * MON` | `0 0 3 ? * MON` |
-| `on_demand` | no schedule | no schedule |
+   SLUG, SYSTEM_DIR, ENV = "<slug>", "<SYSTEM_DIR>", "<ENV>"
+   project = hopsworks.login()
+   api = project.get_job_api()
+   for name in ["ingest", "compile", "embed", "reset", "resolve"]:
+       job_name = f"{SLUG}-{name}"
+       if api.get_job(job_name) is None:
+           config = api.get_configuration("PYTHON")
+           config["appPath"] = f"/Projects/{project.name}/{SYSTEM_DIR}/jobs/{name}.py"
+           config["environmentName"] = ENV
+           config["defaultArgs"] = f"--config {SYSTEM_DIR}/ontology.yaml"
+           config["resourceConfig"].update(cores=2.0, memory=4096, gpus=0)
+           api.create_job(job_name, config)
+       # create_job's response carries no creator; read the job back for it.
+       print(job_name, api.get_job(job_name).creator["username"])
+   ```
 
-```bash
-hops job schedule $SLUG-ingest "0 0 2 * * ?"
-hops job schedule $SLUG-compile "0 0 3 * * ?"
-hops job run $SLUG-ingest --wait
-```
+   Schedule ingest and compile by their cadences, ingest an hour before compile:
 
-A scheduled run starts as the job's creator, so record each job's creator.
-Check the result: the ingest run ends `SUCCEEDED` (else `hops job logs $SLUG-ingest --stdout`), `hops ontology status <slug>` lists the sources' databases with `catalog_present` true, and no `Published the vectors as generation <n>, built for graph generation <m>` line of `hops job logs $SLUG-ingest --stdout` ends with `(behind it)`; one that does means an embedding failed, and `hops job run $SLUG-embed --wait` embeds what it left out.
+   | Cadence | `<slug>-ingest` | `<slug>-compile` |
+   | --- | --- | --- |
+   | `daily` | `0 0 2 * * ?` | `0 0 3 * * ?` |
+   | `weekly` | `0 0 2 ? * MON` | `0 0 3 ? * MON` |
+   | `on_demand` | no schedule | no schedule |
 
-Record:
+   ```bash
+   hops job schedule $SLUG-ingest "0 0 2 * * ?"
+   hops job schedule $SLUG-compile "0 0 3 * * ?"
+   ```
+
+   A scheduled run starts as the job's creator, so record each job's creator.
+3. **Ingest.** Run it; the first ingest of a source takes a few minutes, most of it the wait for a new catalog:
+
+   ```bash
+   hops job run $SLUG-ingest --wait
+   ```
+
+   Its first stage, the sources stage, runs before the job takes the ontology's writer, so a wait for a catalog never blocks the app's edits.
+   For each `data_source` entry it uses the project's Trino catalog created from the data source, or creates one and waits, up to five minutes, until a statement on it answers, which is the test, since the catalog's status lags it.
+   It reads each table's keys before mounting it, since a feature group's key cannot change: the source's declared keys through the catalog, which Trino answers only in a Data owner's run, else Platform Intelligence's suggestion where it is on, else a column named like a key; a key is kept only when a probe shows it unique and never null, and a table without one is mounted without a key.
+   It mounts each selected table that no feature group reads yet, named after the table, its features named after the columns with Trino's types and no statistics, and an event time only for a date or timestamp column that is not personal data.
+   It reads a table some feature group already reads through that feature group, and extends only the mounts it created: a column the source gained is added to them, and a changed key or type stops the stage, since it needs a new version of the feature group.
+   It records each catalog and each mount in this phase's block, `sources.catalogs` and `sources.mounts`, with `created: true` for what it made and `created: false` for what it found; never edit them.
+   Then ingest reads the feature groups and their features into the catalog, detects personal data when `pii_detection` is on, embeds them into the vectors store, and starts `<slug>-compile` as it ends.
+4. **When the stage stops.** Its log says why, and the phase is `unmet` with that reason:
+   - **Static catalogs**: the stage created the catalog and stopped with the time of Trino's next restart, after which Trino loads it; an administrator can apply it sooner. Resume this phase after that time; never restart Trino.
+   - **No catalog, and a Data scientist's run**: a Data owner creates the catalog from the data source, or runs the job once.
+   - **A changed key or type** of a mount the system created: a new version of the feature group is needed; tell the user.
+5. **Check.** The run ends `SUCCEEDED` (else `hops job logs $SLUG-ingest --stdout`); `sources.catalogs` in `system.yaml` has an entry for every `data_source` entry; every mount in `sources.mounts` exists at its version (`fs.get_feature_group(name, version)`); `hops ontology status <slug>` lists every source with its tables (`sources`) and the feature store with `catalog_present` true; and no `Published the vectors as generation <n>, built for graph generation <m>` line of `hops job logs $SLUG-ingest --stdout` ends with `(behind it)`, which would mean an embedding failed and `hops job run $SLUG-embed --wait` embeds what it left out.
+
+Record, besides what the job wrote into the block:
 
 ```yaml
 features:
@@ -528,12 +605,11 @@ features:
     - {name: compile, job: {name: <slug>-compile, schedule: "0 0 3 * * ?", creator: <username>}}
     - {name: embed,   job: {name: <slug>-embed}}
     - {name: reset,   job: {name: <slug>-reset}}
-    - {name: import,  job: {name: <slug>-import}}
     - {name: resolve, job: {name: <slug>-resolve}}
   writes:
     - {feature_group: "<slug_>_*_entity_alias", version: 1}
     - {feature_group: "<slug_>_*_entity_vectors", version: 1}
-ingest: {status: met, tables: <n>}
+sources: {status: met, tables: <n>}
 ```
 
 `on_demand` records no `schedule`.
@@ -542,21 +618,22 @@ ingest: {status: met, tables: <n>}
 
 ```bash
 hops ontology checkpoint $SLUG          # note the generation: the run publishes the ones after it
-hops job run $SLUG-compile --wait
+hops job history $SLUG-compile          # the run the ingest started, if it did
 ```
 
-When semantic compilation is on, the ingest run starts a compile run itself as it ends: check `hops job history $SLUG-compile` first, and when that run is there, wait for it to finish instead of starting another.
-A job started while another of the system's jobs runs (a certification starts `<slug>-resolve`, for example) waits up to 15 minutes for it to end before it fails.
-It sends many LLM calls, to both roles as [Which LLM role each step uses](#which-llm-role-each-step-uses) lists: with OpenAI's gpt-5.4-mini for both roles, about a minute for the example's six tables; on one GPU, expect tens of minutes for a few dozen tables.
-When `mount_tables` is on, the semantic layer is on and the project has a Trino catalog created from the source (`project.get_trino_catalog_api().get_catalogs()` lists it with `createdFromDataSource`, or under the name `<project>__<source>`, status `SYNCED`), the job then publishes each database as the semantic project `<slug_>_<database>`, its tables bound to the feature groups they are mounted as.
-Its metrics are the aggregate SQL attributes and, for each table with a single-column key and a date or time column, a count of its rows; a MySQL source has no query history, so the counts can be all it has until someone writes an aggregate SQL attribute.
-The job log lists what the semantic project left out, and why.
-Compile also proposes which columns name an entity of a term (a customer's or a supplier's name), and ends by running entity resolution on the columns a person has certified in the app (a term's Entities section, where entities are also merged and split): each such term gets an online feature group `<slug_>_<term>_<key>_entity_alias`, version 1, with every spelling the sources use and the entity it names, and `<slug_>_<term>_<key>_entity_vectors`, version 1, with the embeddings of the spellings that are not personal data; `<slug>-resolve` runs it on its own.
-The patterns in `writes` are how `hops factory system delete --assets` finds those groups, which appear only once columns are certified; it deletes a group a pattern matches only when the group's description says `ontology system <slug>; term <term id>` with this system's slug and no other system names the group.
-The same delete removes the project's copy of the graph, `Resources/ontology/<slug>`, for a system whose `factory.name` is `ontology`.
-Without such a catalog the job says so and publishes no semantic project: tell the user, who can create the catalog from the data source; the build does not create catalogs.
-Then check the four exit conditions.
-The compile run publishes what it writes as new generations of the graph store; read the accepted one, read-only:
+When semantic compilation is on, the ingest run started a compile run as it ended: wait for it instead of starting another, or else run `hops job run $SLUG-compile --wait`.
+A job started while another of the system's jobs runs waits up to 15 minutes for it to end before it fails.
+It sends many LLM calls, to both roles as [Which LLM role each step uses](#which-llm-role-each-step-uses) lists: on one GPU, expect tens of minutes for a few dozen tables; with an external model such as OpenAI's, a few minutes for the example's six tables.
+
+Compile profiles each feature group through Trino, finds keys and joins, writes the terms, their column attributes and the semantic foreign keys into the graph, and then generates the semantic project:
+
+- **The project.** One per system, in the dbt format, named as `ontology.yaml`'s `semantic_project` says, with its root `Resources/ontology/<slug>/semantic`, which every member can read, recorded in `system.yaml` as `semantic_project: {id, name, root, created}`.
+- **Its files.** `dbt_project.yml` and `models/time_spine.yml`, written once; `models/generated.yml`, every semantic model, entity, dimension, measure and metric compile generates, replaced whole at each run in one save; `models/drafted/<metric>.yml`, the metrics members confirm in chat; anything else under `models/`, what members write themselves, which compile never touches.
+- **What it generates.** A semantic model per feature group, entities from its key and the joins, a dimension per column (time dimensions at the grain of a day), the measures and metrics the LLM proposes from the numeric columns, each kept only if the project still validates and the metric answers a one-row query, and the suggested questions as saved queries. No definition reads a column tagged as personal data, except a key as an entity and in the count of its own rows; the job log lists what was left out, and why.
+- **Serving.** In `FOLLOW` the semantic layer serves each valid build; in `PINNED` compile promotes the first valid build once, and from then on a Data owner promotes builds in Hopsworks.
+  Then the graph mirrors the served build: a `Metric` node per metric, with `READS` to what it reads, and on each column the group-by over it.
+
+Then check the exit conditions, reading the accepted generation read-only:
 
 ```bash
 hops ontology checkpoint $SLUG
@@ -564,6 +641,7 @@ G=$(hops ontology checkpoint $SLUG --json | python -c "import json, sys; print(j
 # Every eligible table has a Term; a table whose columns are all foreign keys legitimately gets none.
 relate --read-only -d $G --json "MATCH (t:Table) WHERE NOT (t)-[:REPRESENTS]->(:Term) AND EXISTS { MATCH (t)-[:CONTAINS]->(c:Column) WHERE NOT (c)-[:FOREIGN_KEY]->(:Column) } RETURN t.name AS table"
 relate --read-only -d $G "MATCH (:Table)-[:REPRESENTS]->(term:Term) RETURN count(DISTINCT term) AS terms"
+relate --read-only -d $G --json "MATCH (o:Ontology) RETURN o.semantic_build AS build; MATCH (m:Metric) RETURN count(m) AS metrics"
 ```
 
 An environment whose image has no `relate` CLI (`command -v relate` prints nothing) runs the same queries through the Python package:
@@ -572,14 +650,26 @@ An environment whose image has no `relate` CLI (`command -v relate` prints nothi
 python -c "import relate, sys; print(relate.connect(sys.argv[1], read_only=True).execute(sys.argv[2]).fetchall())" $G "MATCH (:Table)-[:REPRESENTS]->(term:Term) RETURN count(DISTINCT term) AS terms"
 ```
 
+```python
+import hopsworks
+import yaml
+
+record = yaml.safe_load(open("system.yaml"))["semantic_project"]
+project = hopsworks.login().get_semantic_layer_api().get_project(record["name"])
+build = project.get_build(project.serving().build_id)
+print(project.id == record["id"], project.root_path, build.id, build.status, len(project.list_metrics()))
+```
+
 - **Graph.** `hops ontology checkpoint` prints a `generation` above the one it printed before the run, equal to `head generation`, and a `published at` after the run started.
-  The graph and its vectors are never found by listing `relate/graph/` or `relate/vectors/`, which also hold uploads that were never accepted.
 - **Terms.** The first query returns no table, and the second counts the Terms.
-- **Vectors.** Run `hops job run $SLUG-embed --wait` once: it renders every object of the graph's head, embeds those without a vector of their current text, deletes the vectors of objects that are gone and publishes the vectors store, and fails when an embedding fails.
-- **Vectors store.** `hops job logs $SLUG-embed --stdout` says `Published the vectors as generation <n>, built for graph generation <m>`, with `<m>` the `head generation` of `hops ontology checkpoint` and no `(behind it)`.
+- **Semantic project.** The recorded project has that id and a root that ends in `/ontology/<slug>/semantic`, it serves a `VALID` build with at least one metric, and the graph's `Ontology` node names that build.
+- **Vectors.** Run `hops job run $SLUG-embed --wait` once: it renders every object of the graph's head, embeds those without a vector of their current text, deletes the vectors of objects that are gone and publishes the vectors store; `hops job logs $SLUG-embed --stdout` then says `Published the vectors as generation <n>, built for graph generation <m>`, with `<m>` the `head generation` and no `(behind it)`.
+
+Compile also proposes which columns name an entity of a term (a customer's or a supplier's name), and ends by running entity resolution on the columns a person has certified in the app (a term's Entities section, where entities are also merged and split): each such term gets an online feature group `<slug_>_<term>_<key>_entity_alias`, version 1, with every spelling the sources use and the entity it names, and `<slug_>_<term>_<key>_entity_vectors`, version 1, with the embeddings of the spellings that are not personal data; `<slug>-resolve` runs it on its own.
+The patterns in `writes` are how `hops factory system delete --assets` finds those groups; it deletes a group a pattern matches only when the group's description says `ontology system <slug>; term <term id>` with this system's slug and no other system names the group.
 
 A condition that fails after one more compile and embed: set `compile` `unmet` with the numbers.
-Record `compile: {status: met, terms: <n>, vectors: {generation: <n>, graph_generation: <m>}, tables_without_term: [], graph: {checkpoint: <checkpoint id>, generation: <n>, published_at: <UTC>, path: <owner path>, project_copy: Resources/ontology/<slug>/graph}}`.
+Record `compile: {status: met, terms: <n>, metrics: <n>, semantic_project: {name: <name>, build: <served build id>}, vectors: {generation: <n>, graph_generation: <m>}, tables_without_term: [], graph: {checkpoint: <checkpoint id>, generation: <n>, published_at: <UTC>, path: <owner path>, project_copy: Resources/ontology/<slug>/graph}}`.
 
 ## verify
 
@@ -589,21 +679,22 @@ Ask the questions: for `wwi` the five in `$REF/examples/wwi/questions.yaml`, oth
 time hops ontology ask $SLUG "How many orders were placed in March 2025?" --json
 ```
 
-Each answer prints the answer text, its SQL and its rows (at most 100, with `truncated`).
-For `wwi`, compare each with `answer` in `questions.yaml`; its `sql` is the reference query.
+Each answer has its text, `semantic_query` (the kind, `metric_query` or `listing`, and the metrics, group-bys, filters and time range the chat asked of the semantic project, with the project and the build that answered), the SQL the semantic layer planned, which is the statement Trino ran, and its rows (at most 100, with `truncated`).
+For `wwi`, compare each with `answer` in `questions.yaml`; its `sql` is the reference query over the source tables.
+A question no metric answers comes back with a drafted metric, `draft` in the answer, `pending_confirmation`: record it as drafted, with the draft's name, and leave it, since only the member who asked confirms a draft (`hops ontology draft confirm`).
 Then run `hops ontology status <slug>` (exits 0 when ready) and `hops factory system status <slug>`, fix what fails, and run them again.
 
-Record each question, answer, SQL and time, and set `system.status: built`:
+Record each question, answer, kind, metrics, SQL and time, and set `system.status: built`:
 
 ```yaml
 verify:
   status: met
   questions:
-    - {question: "How many orders were placed in March 2025?", answer: "14", sql: "SELECT ...", seconds: 21.4, matches: true}
+    - {question: "How many orders were placed in March 2025?", answer: "14", kind: metric_query, metrics: [order_count], sql: "SELECT ...", seconds: 21.4, matches: true}
   last_run: {when: <UTC>, problems: []}
 ```
 
-Tell the user where the app is (`hops app url <slug>`, and the system's App view in the Factory), that `hops ontology ask` and the MCP tools ask it from a terminal, and that Observers and Feature store restricted members get the catalog read-only and no chat, since chat runs SQL on the data sources.
+Tell the user where the app is (`hops app url <slug>`, and the system's App view in the Factory), that `hops ontology ask` and the MCP tools ask it from a terminal, that the semantic project can be opened and extended in Hopsworks under `Resources/ontology/<slug>/semantic`, and that Observers and Feature store restricted members get the catalog read-only and no chat, since chat answers with the login of the member who runs the app.
 
 ## Which LLM role each step uses
 
@@ -615,17 +706,14 @@ A call on `llm_fast` that fails after its retries is made again on `llm`, and a 
 | Detect the columns that hold personal data | ingest, with `pii_detection` | `llm_fast` |
 | A table's term, with its description and synonyms | compile | `llm_fast` |
 | Suggest foreign keys | compile | `llm_fast` |
-| SQL attributes from a table's columns | compile | `llm` |
-| SQL attributes from the query history | compile | `llm` |
-| SQL attributes of bridge tables | compile | `llm` |
 | Joins between terms (semantic foreign keys) | compile | `llm` |
 | Descriptions of columns and of their column attributes | compile | `llm_fast` |
 | The columns that name a term's entities | compile | `llm_fast` |
-| Suggested questions of a semantic project | compile | `llm` |
+| The measures and metrics of the semantic project | compile | `llm` |
+| Suggested questions of the semantic project | compile | `llm` |
 | Entity resolution: which spellings name one entity | compile, resolve | `llm` |
-| The chat's SQL agent | app | `llm`, or `llm_fast` when no `llm` client can be built |
+| The chat's semantic query, or a drafted metric | app | `llm` |
+| The answer in words | app | `llm_fast` |
 | Rewrite a follow-up question to stand alone | app | `llm_fast` |
 | Charts of an answer | app | `llm_fast` |
-| Predictions (KumoRFM), where configured | app | `llm_fast` |
 | Entity coverage of a question | app | `llm` |
-| Suggest a SQL attribute's description | app | `llm` |

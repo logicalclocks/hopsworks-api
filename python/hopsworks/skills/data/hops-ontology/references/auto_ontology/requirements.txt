@@ -1,3 +1,6 @@
-# Auto-Ontology for the ontology factory, installed into a clone of python-feature-pipeline.
-# The build names the environment after this commit: change it here only.
-auto-ontology-server @ git+https://github.com/logicalclocks/ontology-app@bb944a264a5e9e8a83d6c698132ec54440d7f91c
+# The ontology app for the ontology factory, at the commit the build pins: the environment phase uses
+# python-feature-pipeline when its image ships this commit, else installs this file into a clone of it named after the
+# commit. Change the commit here only.
+auto-ontology-server @ git+https://github.com/logicalclocks/ontology-app@1a214b4e1c2285796917643729625ccf9ec96be7
+# The jobs read the sources through Trino with the hopsworks client's trino extra, which python-feature-pipeline ships.
+trino[sqlalchemy]==0.336.0

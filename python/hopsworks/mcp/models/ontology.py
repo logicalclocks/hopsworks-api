@@ -25,7 +25,10 @@ class OntologyAnswer(BaseModel):
     """The result of one question to an ontology system."""
 
     answer: str = Field(description="The answer in plain language.")
-    sql: str = Field(default="", description="The SQL that produced the rows.")
+    sql: str = Field(
+        default="",
+        description="The SQL the semantic layer planned, which Trino ran to produce the rows.",
+    )
     rows: list[dict[str, Any]] = Field(
         default_factory=list, description=f"The result rows, at most {MAX_ROWS}."
     )
@@ -42,25 +45,37 @@ class OntologyAnswer(BaseModel):
         default=None,
         description="The chart or table the app saved with the turn; only in a conversation.",
     )
+    semantic_query: dict[str, Any] | None = Field(
+        default=None,
+        description="What the answer asked of the system's semantic project: its kind, project, build and request (metrics, group-bys, filters, time range).",
+    )
+    draft: dict[str, Any] | None = Field(
+        default=None,
+        description="A metric drafted for a question no metric answers: its id, name, hash, words, YAML definition and state; only the member who asked confirms it.",
+    )
 
 
 class OntologyReadiness(BaseModel):
     """Whether an ontology system can answer questions."""
 
     ready: bool = Field(
-        description="True when a question can be understood and its SQL run on data."
+        description="True when a question can be understood and answered through the system's semantic project."
     )
     ontology_compiled: bool | None = Field(
         default=False,
         description="Whether the ontology is compiled; null when the caller may not see it.",
     )
-    can_execute_sql: bool | None = Field(
+    sources_ingested: bool | None = Field(
         default=False,
-        description="Whether a data source is configured to run SQL on; null when it could not be checked.",
+        description="Whether a source, a data source's tables or picked feature groups, is ingested; null when it could not be checked.",
     )
     catalog_present: bool | None = Field(
         default=False,
         description="Whether any database is ingested; null when it could not be checked.",
+    )
+    sources: list[str] = Field(
+        default_factory=list,
+        description="The ingested sources: each data source, and feature_groups for the picked feature groups.",
     )
     databases: list[str] = Field(
         default_factory=list, description="The databases in the catalog."

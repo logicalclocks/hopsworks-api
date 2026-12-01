@@ -20,7 +20,7 @@
 The six `sales_*` tables go into the project's own online database, through the caller's online storage connector, because a member can create tables there and nowhere else.
 Run it as a Data owner: a Data scientist's database user can only read.
 It is idempotent: a missing table is created, an empty one is filled, and an existing data source is kept.
-It prints the `sources` entry for ontology.yaml, as JSON.
+It prints the `sources` entry for ontology.yaml (schema version 2), as JSON: the data source and its six tables.
 
 The data source carries the caller's online database credentials with SHARED access, so every Data owner and Data scientist of the project can read them and write to the project's online database with them.
 Build the example in a project made for it.
@@ -35,7 +35,6 @@ from urllib.parse import urlsplit
 
 
 SOURCE = "sales_mysql"
-TABLE_REGEX = "^sales_"
 SEED = 7
 
 TABLES = {
@@ -270,7 +269,7 @@ def _create_source(fs, url, options: dict) -> None:
 
 
 def main() -> None:
-    """Create the tables, fill them, create the data source, and print the sources entry."""
+    """Create the tables, fill them, create the data source, and print its sources entry."""
     import hopsworks
 
     fs = hopsworks.login().get_feature_store()
@@ -279,15 +278,7 @@ def main() -> None:
     with _connect(url, options) as conn:
         _create_tables(conn, generate())
     _create_source(fs, url, options)
-    print(
-        json.dumps(
-            {
-                "name": SOURCE,
-                "schemas": [url.path.lstrip("/")],
-                "table_regex": TABLE_REGEX,
-            }
-        )
-    )
+    print(json.dumps({"data_source": SOURCE, "tables": list(TABLES)}))
 
 
 if __name__ == "__main__":

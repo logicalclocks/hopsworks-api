@@ -76,37 +76,110 @@ def test_ask_prints_the_steps_the_answer_its_sql_and_its_rows(
     assert ["14"] in [line.split() for line in done.output.splitlines()]
 
 
+SEMANTIC_QUERY = {
+    "kind": "metric_query",
+    "project": "sales_ontology",
+    "build": 6145,
+    "saved_query": None,
+    "request": {
+        "metrics": ["total_line_amount"],
+        "group_by": ["order__salesperson"],
+        "where": [],
+        "filters": [{"group_by": "order__status", "op": "=", "value": "Delivered"}],
+        "having": [],
+        "order_by": ["-total_line_amount"],
+        "limit": 1,
+        "time_range": {"start": "2025-01-01", "end": None},
+        "apply_group_by": True,
+    },
+    "sql": 'SELECT ... FROM "ontmount__sales_mysql"."ontmount"."sales_order_lines"',
+    "draft": None,
+}
+
+
+def test_ask_prints_the_semantic_query_its_sql_and_its_rows(mock_project, monkeypatch):
+    rows = [{"order__salesperson": "Archer Lamble", "total_line_amount": 33722.0}]
+    events = [
+        {"type": "sql", "sql": SEMANTIC_QUERY["sql"], "semantic_query": SEMANTIC_QUERY},
+        {
+            "type": "result",
+            "answer": {
+                "response": "Archer Lamble brought in 33,722.",
+                "sql_code": SEMANTIC_QUERY["sql"],
+                "sql_response_from_db": [json.dumps(rows)],
+                "semantic_query": SEMANTIC_QUERY,
+            },
+        },
+    ]
+    monkeypatch.setattr(ontology_api, "_ask", _asked(events)[0])
+
+    done = CliRunner().invoke(cli, ["ontology", "ask", "sales-ontology", "Top?"])
+
+    assert done.exit_code == 0, done.output
+    lines = done.output.splitlines()
+    start = lines.index("Semantic query (metric_query) on sales_ontology, build 6145:")
+    assert lines[start + 1 : start + 7] == [
+        "  metrics: total_line_amount",
+        "  group by: order__salesperson",
+        "  filters: order__status = Delivered",
+        "  time range: 2025-01-01 to the end",
+        "  order by: -total_line_amount",
+        "  limit: 1",
+    ]
+    assert SEMANTIC_QUERY["sql"] in done.output
+    assert "Archer Lamble" in done.output
+    assert "Drafted metric" not in done.output
+
+
+def test_ask_prints_a_drafted_metric_and_how_to_confirm_it(mock_project, monkeypatch):
+    draft = {
+        "id": "9da815ea",
+        "name": "delivered_order_share",
+        "label": "Delivered Order Share",
+        "hash": "a" * 64,
+        "words": "Delivered Order Share: the average of CASE WHEN status = 'Delivered' ...",
+        "definition": "metrics:\n  - name: delivered_order_share\n    type: simple\n",
+        "state": "pending_confirmation",
+        "message": None,
+        "build_id": None,
+    }
+    semantic = {**SEMANTIC_QUERY, "kind": "draft", "sql": None, "draft": draft}
+    events = [
+        {
+            "type": "result",
+            "answer": {
+                "response": "No metric of the semantic project measures this. I drafted one.",
+                "sql_code": "",
+                "sql_response_from_db": None,
+                "semantic_query": semantic,
+                "draft": draft,
+                "state": "pending_confirmation",
+            },
+        }
+    ]
+    monkeypatch.setattr(ontology_api, "_ask", _asked(events)[0])
+
+    done = CliRunner().invoke(cli, ["ontology", "ask", "sales-ontology", "Share?"])
+
+    assert done.exit_code == 0, done.output
+    assert (
+        "Drafted metric Delivered Order Share (delivered_order_share): pending_confirmation"
+        in done.output
+    )
+    assert "    metrics:" in done.output
+    assert "      - name: delivered_order_share" in done.output
+    assert (
+        f"hops ontology draft confirm sales-ontology 9da815ea --hash {'a' * 64}"
+        in done.output
+    )
+    assert "\nSQL:" not in done.output
+
+
 def test_ask_prints_where_the_answer_came_from(mock_project, monkeypatch):
     sources = {
+        "question": "How many?",
         "ontology_generation": "checkpoint-20261129T094500Z-6f2c",
-        "statements": [
-            {
-                "role": "answer",
-                "database": "sales",
-                "connection": "sales_mysql",
-                "started_at": "2026-11-29T10:00:09Z",
-                "rows": 1,
-                "error": None,
-                "tables": [
-                    {
-                        "schema_name": "sales",
-                        "name": "orders",
-                        "read_at": "2026-11-29T10:00:09Z",
-                        "mount": "mounted",
-                        "feature_group": {"name": "sales_orders", "version": 1},
-                    },
-                    {
-                        "schema_name": None,
-                        "name": "notes",
-                        "read_at": "2026-11-29T10:00:09Z",
-                        "mount": "not_mounted",
-                        "feature_group": None,
-                    },
-                ],
-            }
-        ],
-        "semantic_query": None,
-        "analyses_used": [{"name": "Orders per month", "stage": "reference"}],
+        "semantic_query": SEMANTIC_QUERY,
         "models": {"reasoning_llm": "gpt-5.4-mini", "embedding": None},
         "entity_resolutions": [
             {
@@ -152,19 +225,16 @@ def test_ask_prints_where_the_answer_came_from(mock_project, monkeypatch):
     assert done.exit_code == 0, done.output
     assert "Sources:" in done.output
     assert "ontology generation: checkpoint-20261129T094500Z-6f2c" in done.output
-    assert "answer query on sales through sales_mysql" in done.output
     assert (
-        "sales.orders: read live at 2026-11-29T10:00:09Z, feature group sales_orders v1"
-        in done.output
+        "semantic project sales_ontology, saved query None, build 6145" in done.output
     )
-    assert "notes: read live at 2026-11-29T10:00:09Z, not mounted" in done.output
-    assert "analysis Orders per month: reference" in done.output
     assert "models: reasoning_llm gpt-5.4-mini" in done.output
     assert '"I.B.M." -> Customer "IBM" (normalised)' in done.output
     assert "  crm.public.accounts.name: 'IBM', 'I.B.M.'" in done.output
     assert "  and 2 more spelling(s)" in done.output
     assert '"Ada" -> Contact entity e2 (embedding)' in done.output
     assert "entity resolution skipped: the embedder did not answer" in done.output
+    assert "from 2026-11-29T10:00:00Z to 2026-11-29T10:00:14Z" in done.output
 
 
 def test_ask_in_json_mode_prints_only_the_answer(mock_project, monkeypatch):
@@ -425,14 +495,136 @@ def test_status_of_a_ready_system(mock_project, monkeypatch):
         ontology_api,
         "_readiness",
         lambda app: ontology_api._summarise(
-            {"calculated": True}, {"count": 1}, {"data": [{"name": "demo"}]}
+            {"calculated": True},
+            [{"schema": "feature_groups", "tables": 3}],
+            {"data": [{"name": "demo_featurestore"}]},
         ),
     )
 
     done = CliRunner().invoke(cli, ["ontology", "status", "sales-ontology", "--json"])
 
     assert done.exit_code == 0, done.output
-    assert json.loads(done.output)["ready"] is True
+    facts = json.loads(done.output)
+    assert facts["ready"] is True
+    assert facts["sources_ingested"] is True
+    assert facts["sources"] == ["feature_groups"]
+
+
+DRAFT = {
+    "id": "d1",
+    "name": "delivered_order_share",
+    "label": "Delivered Order Share",
+    "hash": "b" * 64,
+    "words": "Delivered Order Share: the share of orders delivered.",
+    "definition": "metrics:\n  - name: delivered_order_share\n",
+    "state": "completed",
+    "message": None,
+    "build_id": 6145,
+}
+
+
+def test_draft_confirm_sends_the_hash_and_prints_the_answer(mock_project, monkeypatch):
+    calls = []
+
+    def confirm(app_name, draft_id, definition_hash, timeout):
+        calls.append((app_name, draft_id, definition_hash, timeout))
+        return {
+            "draft": DRAFT,
+            "answer": {
+                "answer": "delivered_order_share: 0.8467.",
+                "sql": "SELECT AVG(...)",
+                "rows": [{"delivered_order_share": 0.8467}],
+                "row_count": 1,
+                "truncated": False,
+                "semantic_query": {
+                    **SEMANTIC_QUERY,
+                    "request": {"metrics": ["delivered_order_share"]},
+                },
+                "error": None,
+            },
+        }
+
+    monkeypatch.setattr(ontology_api, "_confirm_draft", confirm)
+
+    done = CliRunner().invoke(
+        cli,
+        ["ontology", "draft", "confirm", "sales-ontology", "d1", "--hash", "b" * 64],
+    )
+
+    assert done.exit_code == 0, done.output
+    assert calls == [
+        ("sales-ontology", "d1", "b" * 64, ontology_api._CONFIRM_TIMEOUT_S)
+    ]
+    assert (
+        "Drafted metric Delivered Order Share (delivered_order_share): completed"
+        in done.output
+    )
+    assert "delivered_order_share: 0.8467." in done.output
+    assert "  metrics: delivered_order_share" in done.output
+    assert "SELECT AVG(...)" in done.output
+
+
+def test_a_draft_the_semantic_layer_refuses_exits_1(mock_project, monkeypatch):
+    failed = {**DRAFT, "state": "failed", "message": "EXPR: unknown column 'state'"}
+    monkeypatch.setattr(
+        ontology_api,
+        "_confirm_draft",
+        lambda *args: {"draft": failed, "answer": None},
+    )
+
+    done = CliRunner().invoke(
+        cli,
+        [
+            "ontology",
+            "draft",
+            "confirm",
+            "sales-ontology",
+            "d1",
+            "--hash",
+            "b" * 64,
+            "--json",
+        ],
+    )
+
+    assert done.exit_code == 1
+    assert json.loads(done.output) == {"draft": failed, "answer": None}
+
+
+def test_draft_show_says_who_promotes_a_pinned_projects_build(
+    mock_project, monkeypatch
+):
+    pending = {**DRAFT, "state": "pending_promotion"}
+    monkeypatch.setattr(
+        ontology_api, "_draft", lambda app, draft_id: {"draft": pending, "answer": None}
+    )
+
+    done = CliRunner().invoke(
+        cli, ["ontology", "draft", "show", "sales-ontology", "d1"]
+    )
+
+    assert done.exit_code == 0, done.output
+    assert "Build 6145 holds it" in done.output
+    assert "a Data owner promotes" in done.output
+
+
+def test_draft_show_says_why_the_app_refused(mock_project, monkeypatch):
+    response = mock.Mock(status_code=404, reason="Not Found", content=b"{}")
+    response.json.return_value = {"detail": "No drafted metric of yours by that id"}
+
+    def refused(app, draft_id):
+        raise RestAPIError(
+            "https://h/hopsworks-api/pythonapp/demo/sales-ontology/api/metric-drafts/d1",
+            response,
+        )
+
+    monkeypatch.setattr(ontology_api, "_draft", refused)
+
+    done = CliRunner().invoke(
+        cli, ["ontology", "draft", "show", "sales-ontology", "d1"]
+    )
+
+    assert done.exit_code != 0
+    assert "No drafted metric of yours by that id" in done.output
 
 
 def test_status_of_a_missing_app(mock_project):
@@ -463,19 +655,10 @@ def test_the_launchers_are_the_contracts_guarded_calls():
         guard,
         "    app()",
     ]
-    launchers = [
-        ("ingest", "ingest"),
-        ("compile", "compile"),
-        ("embed", "embed"),
-        ("reset", "reset"),
-        ("import_model", "import"),
-        ("resolve", "resolve"),
-    ]
-    assert sorted(path.stem for path in (REF / "jobs").glob("*.py")) == sorted(
-        launcher for launcher, _ in launchers
-    )
-    for launcher, job in launchers:
-        assert code(REF / "jobs" / f"{launcher}.py") == [
+    jobs = ["ingest", "compile", "embed", "reset", "resolve"]
+    assert sorted(path.stem for path in (REF / "jobs").glob("*.py")) == sorted(jobs)
+    for job in jobs:
+        assert code(REF / "jobs" / f"{job}.py") == [
             "from auto_ontology.hopsworks.launch import job",
             guard,
             f'    job("{job}")',
@@ -845,22 +1028,63 @@ def test_the_template_has_the_contracts_keys():
         "embedding",
         "llm",
         "sources",
+        "semantic_project",
         "jobs",
         "semantic_compilation",
         "pii_detection",
         "distinct_value_probing",
-        "mount_tables",
         "describe_tables",
         "entity_resolution_pii",
     ]
-    assert list(template["jobs"]) == [
-        "ingest",
-        "compile",
-        "embed",
-        "reset",
-        "import",
-        "resolve",
-    ]
+    assert template["schema_version"] == 2
+    data_source, feature_groups = template["sources"]
+    assert list(data_source) == ["data_source", "tables", "exclude"]
+    assert list(feature_groups) == ["feature_groups"]
+    assert list(template["semantic_project"]) == ["name", "mode"]
+    assert list(template["jobs"]) == ["ingest", "compile", "embed", "reset", "resolve"]
+
+
+def test_every_commit_the_skill_names_is_the_pinned_one():
+    pinned = re.findall(
+        r"ontology-app@([0-9a-f]{40})", (REF / "requirements.txt").read_text()
+    )
+    assert len(pinned) == 1
+    skill = REF.parents[1]
+    named = {
+        commit
+        for path in skill.rglob("*")
+        if path.is_file()
+        and path.suffix in {".md", ".txt", ".yaml", ".template", ".py"}
+        for commit in re.findall(r"ontology-app@([0-9a-f]{7,40})", path.read_text())
+    }
+    assert named == set(pinned)
+
+
+def test_app_commit_prints_the_installed_apps_version_and_commit(monkeypatch, capsys):
+    spec = importlib.util.spec_from_file_location("app_commit", REF / "app_commit.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    installed = SimpleNamespace(
+        version="1.3.0",
+        read_text=lambda name: json.dumps(
+            {
+                "url": "https://github.com/logicalclocks/ontology-app",
+                "vcs_info": {"vcs": "git", "commit_id": "f" * 40},
+            }
+        ),
+    )
+    monkeypatch.setattr(module.metadata, "distribution", lambda name: installed)
+    assert module.installed() == {"version": "1.3.0", "commit": "f" * 40}
+
+    wheel = SimpleNamespace(version="1.4.0", read_text=lambda name: None)
+    monkeypatch.setattr(module.metadata, "distribution", lambda name: wheel)
+    assert module.installed() == {"version": "1.4.0", "commit": None}
+
+    def missing(name):
+        raise module.metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(module.metadata, "distribution", missing)
+    assert module.installed() == {"version": None, "commit": None}
 
 
 def test_the_templates_fast_llm_block_has_the_llm_blocks_shape():

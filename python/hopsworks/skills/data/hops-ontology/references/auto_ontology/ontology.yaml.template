@@ -1,7 +1,7 @@
-# ontology.yaml of an ontology system (HWORKS-3744 contract, section 3).
+# ontology.yaml of an ontology system (HWORKS-3744 contract, section 3), schema version 2.
 # The build writes it from the answers in system.yaml: replace every <...> and drop these comments.
 # Uncomment llm_fast only when the README says so.
-schema_version: 1
+schema_version: 2
 name: <slug>
 app: <slug>
 feature_store: null
@@ -19,20 +19,23 @@ llm:                                         # the strong role; the README lists
 #   mode: <requirements.llm_fast_mode>       # without this block the cheap role takes llm's mode and model
 #   deployment: nemotronllm
 #   model: null                              # gateway: requirements.llm_fast_gateway_model; external: LLM_FAST_MODEL
-sources:                                     # one entry per requirements.sources item
-  - name: <data source name>
-    schemas: null                            # or a list from the comma-separated answer
-    table_regex: null
+sources:
+  - data_source: <data source name>          # one entry per requirements.data_sources item
+    tables: all                              # or a list of table names: [sales_orders, sales_order_lines]
+    exclude: []                              # only with tables: all; names or patterns such as tmp_*
+  - feature_groups:                          # the picked feature groups; drop the entry when none is picked
+      - {name: <feature group>, version: <version>}
+semantic_project:
+  name: <requirements.semantic_project, or the slug with underscores>
+  mode: <requirements.semantic_mode>         # FOLLOW | PINNED
 jobs:
   ingest: <slug>-ingest
   compile: <slug>-compile
   embed: <slug>-embed
   reset: <slug>-reset
-  import: <slug>-import
   resolve: <slug>-resolve
 semantic_compilation: true
 pii_detection: <requirements.pii_detection>
 distinct_value_probing: true
-mount_tables: <true or false, resolved from requirements.mount_tables in reqs>
-describe_tables: <true only when platform intelligence is enabled and mount_tables is true>
+describe_tables: <requirements.describe_tables>
 entity_resolution_pii: false

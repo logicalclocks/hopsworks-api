@@ -8,6 +8,11 @@ data sources it created, ``Resources/<slug>``, and an ontology system's
 source it reused or a base environment it runs on.
 ``Resources/ontology`` holds every ontology system's copy of its graph, so a
 system named ``ontology`` deletes only its own copy in it.
+An ontology system's jobs record what they create (HWORKS-3744 plan D49): its
+semantic project by id and root, and each Trino catalog and mounted feature
+group with whether the system created it; its build records the time spine
+likewise. Only what is recorded as created is deleted, and the semantic
+project only while the project of that name is still the recorded one.
 
 Every step treats an asset that is already gone as done, and the steps run
 downstream first (an app before the model it serves, a feature view before the
@@ -31,6 +36,8 @@ import shutil
 import subprocess
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
+
+from hopsworks_common.core import ontology_api
 
 
 if TYPE_CHECKING:
@@ -65,16 +72,24 @@ class Asset:
     system.yaml or slug claims.
     A group whose description carries the `ontology system <slug>; term <id>`
     phrase is that system's alone (`made_by`).
+    An ontology system's recorded semantic project carries its id in
+    `version` and its root in `record`; a recorded catalog carries the data
+    source it was created from in `record`.
     """
 
     kind: str
     name: str
     version: int | None = None
     owned_by: str | None = None
+    record: str | None = None
 
     def __str__(self) -> str:
         if self.kind == "job" and self.name.endswith("-*"):
             return f"jobs {self.name} (any not named above)"
+        if self.kind == "semantic project" and self.version is not None:
+            return (
+                f"semantic project {self.name} (id {self.version}, root {self.record})"
+            )
         if self.owned_by and self.kind == "feature group" and self.version is None:
             return f"{self.kind} {self.name} (every other version {self.owned_by} made)"
         shown = f"{self.kind} {self.name}" + (
@@ -91,11 +106,22 @@ ORDER = [
     "model",
     "feature view",
     "semantic project",
+    "time spine",
+    "mount",
     "feature group",
+    "catalog",
     "data source",
+    "shared environment",
     "environment",
     "directory",
 ]
+# What system.yaml records as the system's own, so their names need not carry the slug.
+_RECORDED = {"semantic project", "time spine", "mount", "catalog", "shared environment"}
+# What the semantic project's generator and the factory write under its root; anything else is a member's.
+_GENERATED = {"dbt_project.yml", "models/time_spine.yml", "models/generated.yml"}
+_DRAFTED = "models/drafted/"
+# The environment ontology systems share when the image does not ship the pinned app.
+_SHARED_ENV = "ontology-"
 
 
 def _walk(node: Any, path: tuple = ()):
@@ -228,11 +254,11 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
     if f"Resources/{slug}" != _ONTOLOGY_COPIES:
         add(Asset("directory", f"Resources/{slug}"))
     if (doc.get("factory") or {}).get("name") == "ontology":
-        # The project's copy of an ontology system's graph, which its jobs write.
+        # The project's copy of an ontology system's graph, which its jobs
+        # write, and the root of its semantic project.
         add(Asset("directory", f"{_ONTOLOGY_COPIES}/{slug}"))
-        # The semantic projects its compile publishes, one per database,
-        # whose definitions are in the system's directory.
-        add(Asset("semantic project", f"{_stem(slug)}*", owned_by=slug))
+        for asset in _ontology_records(doc, slug):
+            add(asset)
         # Its entity resolution groups, also of a system whose system.yaml
         # was written before it recorded their patterns.
         for pattern in (
@@ -252,8 +278,60 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
     )
 
 
+def _ontology_records(doc: dict, slug: str) -> list[Asset]:
+    """What an ontology system's system.yaml records as created by it.
+
+    A system built before its compile recorded its semantic project gets the
+    projects its name pattern matches whose definitions are in its directory.
+    """
+    found: list[Asset] = []
+    project = doc.get("semantic_project")
+    if isinstance(project, dict) and project.get("name"):
+        if project.get("created") is not False:
+            found.append(
+                Asset(
+                    "semantic project",
+                    str(project["name"]),
+                    _version(project.get("id")),
+                    record=project.get("root"),
+                )
+            )
+    else:
+        found.append(Asset("semantic project", f"{_stem(slug)}*", owned_by=slug))
+    spine = doc.get("time_spine") or {}
+    if spine.get("created") and spine.get("feature_group"):
+        found.append(
+            Asset(
+                "time spine",
+                str(spine["feature_group"]),
+                _version(spine.get("version")),
+            )
+        )
+    recorded = doc.get("sources") or {}
+    for mount in recorded.get("mounts") or []:
+        if mount.get("created") and mount.get("feature_group"):
+            found.append(
+                Asset(
+                    "mount", str(mount["feature_group"]), _version(mount.get("version"))
+                )
+            )
+    for catalog in recorded.get("catalogs") or []:
+        if catalog.get("created") and catalog.get("catalog"):
+            found.append(
+                Asset(
+                    "catalog",
+                    str(catalog["catalog"]),
+                    record=catalog.get("data_source"),
+                )
+            )
+    env = str((doc.get("env") or {}).get("name") or "")
+    if env.startswith(_SHARED_ENV):
+        found.append(Asset("shared environment", env))
+    return found
+
+
 def _references(doc: dict) -> set[tuple[str, str]]:
-    """The feature groups and feature views `doc` reads, including those it did not create."""
+    """The feature groups and feature views `doc` reads, including those it did not create, and the Trino catalogs and the shared environment it uses."""
     found: set[tuple[str, str]] = set()
 
     def names(value: Any):
@@ -272,6 +350,15 @@ def _references(doc: dict) -> set[tuple[str, str]]:
             found.add(("feature view", node["feature_view"]))
         if node.get("kind") == "feature_group" and isinstance(node.get("name"), str):
             found.add(("feature group", node["name"]))
+        if isinstance(node.get("catalog"), str):
+            found.add(("catalog", node["catalog"]))
+        # A system's own mounts and spine are feature groups to the other systems.
+        if isinstance(node.get("feature_group"), str):
+            found.add(("mount", node["feature_group"]))
+            found.add(("time spine", node["feature_group"]))
+    env = (doc.get("env") or {}).get("name")
+    if isinstance(env, str):
+        found.add(("shared environment", env))
     return found
 
 
@@ -317,7 +404,7 @@ def plan(
         owner = claimed.get((asset.kind, asset.name))
         if owner:
             kept.append(f"kept {asset}: {owner} names it too")
-        elif asset.owned_by or derives(asset.name, slug):
+        elif asset.owned_by or asset.kind in _RECORDED or derives(asset.name, slug):
             assets.append(asset)
         else:
             assets.append(replace(asset, owned_by=slug))
@@ -660,8 +747,20 @@ class Deleter:
         return outcome
 
     def _semantic_project(self, asset: Asset) -> str:
-        """Delete the semantic projects the pattern matches whose definitions are in `asset.owned_by`'s directory."""
+        """Delete the recorded semantic project while the project of its name has the recorded id and root, or the projects a pattern matches whose definitions are in `asset.owned_by`'s directory."""
         layer = self.project.get_semantic_layer_api()
+        if "*" not in asset.name:
+            found = layer.get_project(asset.name)
+            if found is None:
+                return "gone"
+            if asset.version is not None and found.id != asset.version:
+                return f"kept {asset}: the project of that name is now id {found.id}"
+            if asset.record and ontology_api._project_relative(
+                found.root_path
+            ) != ontology_api._project_relative(asset.record):
+                return f"kept {asset}: its root is now {found.root_path}"
+            layer.delete_project(found.name)
+            return "deleted"
         marker = f"/{asset.owned_by}/semantic/"
         mine = [
             p
@@ -671,6 +770,75 @@ class Deleter:
         for found in mine:
             layer.delete_project(found.name)
         return "deleted" if mine else "gone"
+
+    def _time_spine(self, asset: Asset) -> str:
+        """Delete the time spine unless a semantic project is left in the project, since any of them may read it."""
+        left = [
+            p.name for p in self.project.get_semantic_layer_api().get_projects() or []
+        ]
+        if left:
+            return f"kept {asset}: the semantic projects {', '.join(sorted(left))} may read it"
+        return self._mount(asset)
+
+    def _mount(self, asset: Asset) -> str:
+        try:
+            group = self.fs.get_feature_group(asset.name, asset.version)
+        except Exception as exc:
+            if _missing(exc):
+                return "gone"
+            raise
+        return self._each(replace(asset, owned_by=None), [group])
+
+    def _catalog(self, asset: Asset) -> str:
+        """Delete the Trino catalog, then its connection secret when it is the caller's: Hopsworks leaves it among the secrets of the member who created the catalog."""
+        trino = self.project.get_trino_catalog_api()
+        try:
+            found = trino.get_catalog(asset.name)
+        except Exception as exc:
+            if _missing(exc):
+                return "gone"
+            raise
+        secret_name = None
+        if asset.record:
+            source = self.fs.get_data_source(asset.record).storage_connector
+            if source is not None:
+                secret_name = (
+                    f"trino_catalog_{self.fs.id}_{source.id}_connection_password"
+                )
+        trino.delete_catalog(asset.name)
+        if secret_name is None:
+            return "deleted"
+        from hopsworks_common.core import secret_api
+
+        secret = secret_api.SecretsApi().get_secret(secret_name)
+        if secret is not None:
+            secret.delete()
+            return f"deleted, with its secret {secret_name}"
+        return (
+            f"deleted; its secret {secret_name}, if it is still there, is "
+            f"{found.get('creator') or 'its creator'}'s to delete in Account settings"
+        )
+
+    def _shared_environment(self, asset: Asset) -> str:
+        """Delete the environment the project's ontology systems share unless a job, app or deployment still runs in it."""
+        users = [
+            f"job {j.name}"
+            for j in self.project.get_job_api().get_jobs() or []
+            if (j.config or {}).get("environmentName") == asset.name
+        ]
+        users += [
+            f"app {a.name}"
+            for a in self.project.get_app_api().get_apps() or []
+            if a.environment_name == asset.name
+        ]
+        users += [
+            f"deployment {d.name}"
+            for d in self.project.get_model_serving().get_deployments() or []
+            if getattr(d.predictor, "environment", None) == asset.name
+        ]
+        if users:
+            return f"kept {asset}: {', '.join(users)} runs in it"
+        return self._environment(asset)
 
     def _data_source(self, asset: Asset) -> str:
         from hopsworks_common.core import rest
@@ -704,6 +872,36 @@ class Deleter:
             return "gone"
         datasets.remove(asset.name)
         return "deleted"
+
+
+def authored_definitions(project: Any, asset: Asset) -> list[str]:
+    """The files under the recorded semantic project's root that neither the factory nor compile nor a confirmed draft wrote, which members wrote themselves.
+
+    Deleting the system deletes them with the root, so the delete lists them before it asks.
+
+    Args:
+        project: The project.
+        asset: A semantic project recorded by id.
+
+    Returns:
+        Their paths under the root; empty for a pattern, a project that is gone, or one that is no longer the recorded one.
+    """
+    if asset.kind != "semantic project" or "*" in asset.name:
+        return []
+    found = project.get_semantic_layer_api().get_project(asset.name)
+    if found is None or (asset.version is not None and found.id != asset.version):
+        return []
+    from hopsworks_common import client
+
+    rest = client._get_instance()
+    files = rest._send_request(
+        "GET", ["project", rest._project_id, "semantic", "projects", found.id, "files"]
+    )
+    return sorted(
+        path
+        for path in (str(f.get("path")) for f in (files or {}).get("files") or [])
+        if path not in _GENERATED and not path.startswith(_DRAFTED)
+    )
 
 
 # region GitHub repository

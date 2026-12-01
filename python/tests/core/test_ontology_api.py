@@ -110,7 +110,90 @@ class TestAnswer:
             "reasoning": "Intent: a count",
             "chart": "a bar chart",
             "sources": None,
+            "semantic_query": None,
+            "draft": None,
         }
+
+    def test_keeps_the_semantic_query_of_the_answer(self):
+        record = {
+            "kind": "metric_query",
+            "project": "sales_ontology",
+            "build": 6145,
+            "request": {"metrics": ["order_count"], "group_by": []},
+            "draft": None,
+        }
+        events = [
+            {"type": "sql", "sql": "SELECT 1", "semantic_query": {"kind": "planned"}},
+            {
+                "type": "result",
+                "answer": {
+                    "response": "14",
+                    "sql_code": "SELECT 1",
+                    "semantic_query": record,
+                },
+            },
+        ]
+
+        answer = ontology_api._answer(events)
+
+        assert answer["semantic_query"] == record
+        assert answer["draft"] is None
+
+    def test_a_drafted_metric_is_the_answer_of_a_question_no_metric_answers(self):
+        draft = {
+            "id": "d1",
+            "name": "delivered_order_share",
+            "hash": "a" * 64,
+            "words": "The share of orders delivered.",
+            "definition": "metrics: []",
+            "state": "pending_confirmation",
+        }
+        result = {
+            "response": "No metric of the semantic project measures this.",
+            "sql_code": "",
+            "sql_response_from_db": None,
+            "semantic_query": {"kind": "draft", "draft": draft},
+            "draft": draft,
+            "state": "pending_confirmation",
+        }
+
+        answer = ontology_api._answer([{"type": "result", "answer": result}])
+
+        assert answer["draft"] == draft
+        assert answer["rows"] == [] and answer["sql"] == ""
+        # An answer stored before the draft field was copied up still carries it in its semantic query.
+        del result["draft"]
+        assert (
+            ontology_api._answer([{"type": "result", "answer": result}])["draft"]
+            == draft
+        )
+
+    def test_falls_back_to_the_semantic_query_of_the_sources_and_then_of_the_plan(self):
+        planned = {"kind": "listing", "project": "p"}
+        recorded = {"kind": "metric_query", "project": "p"}
+
+        assert (
+            ontology_api._answer(
+                [
+                    {"type": "sql", "sql": "SELECT 1", "semantic_query": planned},
+                    {
+                        "type": "result",
+                        "answer": {"response": "x"},
+                        "sources": {"semantic_query": recorded},
+                    },
+                ]
+            )["semantic_query"]
+            == recorded
+        )
+        assert (
+            ontology_api._answer(
+                [
+                    {"type": "sql", "sql": "SELECT 1", "semantic_query": planned},
+                    {"type": "result", "answer": {"response": "x"}},
+                ]
+            )["semantic_query"]
+            == planned
+        )
 
     def test_keeps_the_sources_of_the_answer(self):
         sources = {"ontology_generation": "checkpoint-1", "statements": []}
@@ -154,13 +237,43 @@ class TestReadiness:
     def test_ready_with_everything_in_place(self):
         verdict = ontology_api._summarise(
             {"calculated": True},
-            [{"name": "sales_mysql"}],
+            [{"database_name": "demo", "schema": "sales_mysql", "tables": 7}],
             {"data": [{"name": "demo"}]},
         )
 
         assert verdict["ready"] is True
+        assert verdict["sources_ingested"] is True
+        assert verdict["sources"] == ["sales_mysql"]
         assert verdict["databases"] == ["demo"]
         assert verdict["blockers"] == verdict["unverified"] == []
+
+    def test_a_system_of_feature_groups_alone_is_ready(self):
+        verdict = ontology_api._summarise(
+            {"calculated": True},
+            [
+                {
+                    "database_name": "demo_featurestore",
+                    "schema": "feature_groups",
+                    "tables": 3,
+                    "source": {"feature_groups": "all", "exclude": []},
+                }
+            ],
+            {"data": [{"name": "demo_featurestore"}]},
+        )
+
+        assert verdict["ready"] is True
+        assert verdict["sources"] == ["feature_groups"]
+
+    def test_a_source_that_holds_no_table_is_not_ingested(self):
+        verdict = ontology_api._summarise(
+            {"calculated": True},
+            [{"database_name": "demo", "schema": "sales_mysql", "tables": 0}],
+            {"data": [{"name": "demo"}]},
+        )
+
+        assert verdict["ready"] is False
+        assert verdict["sources_ingested"] is False
+        assert "No source is ingested yet" in verdict["blockers"][0]
 
     def test_an_unreadable_source_list_is_unverified_not_a_blocker(self):
         verdict = ontology_api._summarise(
@@ -168,13 +281,13 @@ class TestReadiness:
         )
 
         assert verdict["ready"] is True
-        assert verdict["can_execute_sql"] is None
+        assert verdict["sources_ingested"] is None
         assert len(verdict["unverified"]) == 1
 
     def test_a_role_without_chat_is_a_blocker(self):
         verdict = ontology_api._summarise(
             ontology_api._UNVERIFIED,
-            [{"name": "sales_mysql"}],
+            [{"schema": "sales_mysql", "tables": 7}],
             {"data": [{"name": "demo"}]},
         )
 
@@ -214,6 +327,118 @@ class TestReadiness:
 
         with pytest.raises(RestAPIError):
             ontology_api._probe("sales", "api/sources")
+
+
+class TestDrafts:
+    DRAFT = {
+        "id": "d 1",
+        "name": "delivered_order_share",
+        "label": "Delivered order share",
+        "hash": "a" * 64,
+        "words": "The average of CASE WHEN status = 'Delivered' ...",
+        "definition": "metrics:\n  - name: delivered_order_share\n",
+        "state": "completed",
+        "message": None,
+        "build_id": 6145,
+    }
+
+    def test_confirm_posts_the_hash_and_folds_the_answer(
+        self, hopsworks_client, mocker
+    ):
+        rows = [{"delivered_order_share": 0.8467}]
+        request = mocker.patch(
+            "hopsworks_common.core.ontology_api.requests.request",
+            return_value=_response(
+                200,
+                {
+                    "data": {
+                        "draft": self.DRAFT,
+                        "answer": {
+                            "response": "delivered_order_share: 0.8467.",
+                            "sql_code": "SELECT AVG(...)",
+                            "sql_columns": ["delivered_order_share"],
+                            "sql_response_from_db": [json.dumps(rows)],
+                            "semantic_query": {"kind": "metric_query", "build": 6145},
+                            "error": None,
+                        },
+                    }
+                },
+            ),
+        )
+
+        state = ontology_api._confirm_draft("sales", "d 1", "a" * 64)
+
+        args, kwargs = request.call_args
+        assert args[0] == "POST"
+        assert args[1].endswith("/sales/api/metric-drafts/d%201/confirm")
+        assert kwargs["json"] == {"hash": "a" * 64}
+        assert kwargs["timeout"] == (30.0, ontology_api._CONFIRM_TIMEOUT_S)
+        assert state == {
+            "draft": self.DRAFT,
+            "answer": {
+                "answer": "delivered_order_share: 0.8467.",
+                "sql": "SELECT AVG(...)",
+                "rows": rows,
+                "row_count": 1,
+                "truncated": False,
+                "semantic_query": {"kind": "metric_query", "build": 6145},
+                "error": None,
+            },
+        }
+
+    def test_a_pending_draft_has_no_answer(self, hopsworks_client, mocker):
+        pending = {**self.DRAFT, "state": "pending_confirmation", "build_id": None}
+        request = mocker.patch(
+            "hopsworks_common.core.ontology_api.requests.request",
+            return_value=_response(200, {"data": {"draft": pending, "answer": None}}),
+        )
+
+        assert ontology_api._draft("sales", "d1") == {"draft": pending, "answer": None}
+        assert request.call_args.args[1].endswith("/sales/api/metric-drafts/d1")
+
+
+class TestMetrics:
+    def test_a_terms_metrics_come_from_the_app(self, hopsworks_client, mocker):
+        data = {"metrics": [{"id": "m1", "name": "order_count"}], "dimensions": []}
+        request = mocker.patch(
+            "hopsworks_common.core.ontology_api.requests.request",
+            return_value=_response(200, {"data": data}),
+        )
+
+        assert ontology_api._term_metrics("sales", "t/1") == data
+        assert request.call_args.args[1].endswith("/sales/api/terms/t%2F1/metrics")
+
+    def test_the_systems_metrics_come_from_its_semantic_project_found_by_root(
+        self, mocker
+    ):
+        metric = Mock()
+        metric.to_dict.return_value = {"name": "order_count", "type": "SIMPLE"}
+
+        def project(name, root):
+            found = Mock()
+            found.name = name
+            found.root_path = root
+            found.serving.return_value = Mock(build_id=6145)
+            found.list_metrics.return_value = [metric]
+            return found
+
+        mocker.patch(
+            "hopsworks_common.core.ontology_api.semantic_layer_api.SemanticLayerApi"
+        ).return_value.get_projects.return_value = [
+            project("other", "/Projects/demo/Resources/ontology/sales-eu/semantic"),
+            project(
+                "sales_ontology",
+                "hdfs:///Projects/demo/Resources/ontology/sales/semantic/",
+            ),
+        ]
+
+        assert ontology_api._metrics("sales") == {
+            "project": "sales_ontology",
+            "build": 6145,
+            "metrics": [{"name": "order_count", "type": "SIMPLE"}],
+        }
+        with pytest.raises(RuntimeError, match="Resources/ontology/hr/semantic"):
+            ontology_api._metrics("hr")
 
 
 class TestCheckpoint:
