@@ -10,7 +10,7 @@ Each system of the `ontology` factory is one ontology, named by its slug:
 
 | Part | Name |
 | --- | --- |
-| Python environment, shared by the project's ontology systems | `ontology-<commit>`, a clone of `python-feature-pipeline` with Auto-Ontology installed from the pinned fork commit |
+| Python environment, shared by the project's ontology systems | `ontology-<commit>`, a clone of `python-feature-pipeline` with the ontology app installed from the pinned commit |
 | Python app (API, UI, chat) | `<slug>`, a custom app in that environment |
 | App tables (catalog, ontology, chats) | `<app table_prefix><table>` in the project's online database |
 | Jobs | `<slug>-ingest`, `<slug>-compile` (both scheduled), `<slug>-embed`, `<slug>-reset`, `<slug>-import`, `<slug>-resolve` |

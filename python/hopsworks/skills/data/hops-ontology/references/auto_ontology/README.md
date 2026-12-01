@@ -135,8 +135,8 @@ Record `reqs: {status: met, sources: [{name, type, credentials: SHARED}], mount_
 
 ## env
 
-The app and the jobs run in `$ENV`, a clone of `python-feature-pipeline` with Auto-Ontology installed from the commit of the Hopsworks fork that `$REF/requirements.txt` pins.
-The fork commits the built web UI, so the install needs no Node.
+The app and the jobs run in `$ENV`, a clone of `python-feature-pipeline` with the ontology app installed from the commit of logicalclocks/ontology-app that `$REF/requirements.txt` pins.
+The repository commits the built web UI, so the install needs no Node.
 The name carries the commit: a newer pin makes a new environment, and systems built on an older one keep theirs.
 It is shared by the project's ontology systems, so reuse it when another system already made it.
 Cloning and installing the package's dependencies takes several minutes: say so before it starts.
