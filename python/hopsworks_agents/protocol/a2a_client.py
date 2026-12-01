@@ -706,8 +706,13 @@ class RemoteAgent:
             e.uri == HOPSWORKS_EXTENSION_URI for e in card.capabilities.extensions
         )
 
-    def _call(self) -> ClientCallContext:
-        """What rides on one call: the credentials, for the bindings that take them per call, and the trace."""
+    def _call(self, blocking: bool = False) -> ClientCallContext:
+        """What rides on one call: the credentials, for the bindings that take them per call, and the trace.
+
+        ``blocking`` is for a request the remote agent answers only when its
+        task ends: it is given as long as a call may take, where any other
+        request is given as long as one request may.
+        """
         carried = _trace_headers()
         if carried.get("baggage"):
             trial = parse_baggage(carried)
@@ -720,9 +725,12 @@ class RemoteAgent:
                 carried["baggage"],
                 found[0] if found and found[1] > time.monotonic() else None,
             )
+        timeout = self._timeout
+        if blocking and timeout is None:
+            timeout = self._budget(_current_context(), None)
         return ClientCallContext(
             service_parameters={**self._call_headers, **carried},
-            timeout=self._timeout,
+            timeout=timeout,
         )
 
     async def _evaluation_pass(self) -> None:
@@ -789,6 +797,8 @@ class RemoteAgent:
     @public
     async def extended_card(self) -> AgentCard:
         """The card the remote agent gives an authenticated caller, when it has one: every skill with its examples and exact media types.
+
+        Read when asked for, and not kept: calls are made on the interfaces of the public card, the one whose signature is checked.
 
         Returns:
             The extended card, or the public one when the agent serves no other.
@@ -902,7 +912,7 @@ class RemoteAgent:
         )
         if accepted_output_modes:
             request.configuration.accepted_output_modes.extend(accepted_output_modes)
-        return await self._send_plain(request)
+        return await self._send_plain(request, blocking=not return_immediately)
 
     @staticmethod
     def _request(
@@ -918,10 +928,12 @@ class RemoteAgent:
             request.configuration.task_push_notification_config.CopyFrom(push)
         return request
 
-    async def _send_plain(self, request: SendMessageRequest) -> Task | Message:
+    async def _send_plain(
+        self, request: SendMessageRequest, blocking: bool = False
+    ) -> Task | Message:
         try:
             async for event in self._plain_client.send_message(
-                request, context=self._call()
+                request, context=self._call(blocking)
             ):
                 return event.task if event.HasField("task") else event.message
         except Exception as err:
@@ -1044,7 +1056,9 @@ class RemoteAgent:
         )
         client = self._stream_client if self._streams() else self._plain_client
         try:
-            async for event in client.send_message(request, context=self._call()):
+            async for event in client.send_message(
+                request, context=self._call(blocking=not self._streams())
+            ):
                 yield _event(event)
         except Exception as err:
             raise self._unreachable(err) from err
@@ -1075,11 +1089,12 @@ class RemoteAgent:
         """A failed call as the error a handler sees; an interrupt or an error of ours passes as it is."""
         if isinstance(err, (AgentError, Interrupted, asyncio.CancelledError)):
             return err
-        return RemoteAgentError(
-            f"The call to {self._target} failed: {type(err).__name__}: {err}",
-            "remote_agent_unreachable",
-            retryable=True,
-        )
+        said = f"The call to {self._target} failed: {type(err).__name__}: {err}"
+        refusal = _refusal(err)
+        if refusal is not None:
+            # the agent answered, and would answer the same again
+            return RemoteAgentError(said, refusal[0], refusal[1], retryable=False)
+        return RemoteAgentError(said, "remote_agent_unreachable", retryable=True)
 
     # endregion
 
@@ -1103,8 +1118,9 @@ class RemoteAgent:
         Parameters:
             message: The text to send, or an A2A `Message` built by the caller.
             context_id: The conversation with the remote agent to continue; inside a turn it defaults to one kept for the calling conversation.
-            key: A name for this call that is the same each time the turn runs; by default its place among the turn's calls to this agent.
-                The recorded task is followed only when the replay sends the same message under the same key, and a call that changed opens a new task.
+            key: A name for this call that is the same each time the turn runs.
+                Without one, a call is recognised by its message: it must be the same on every run, and a message no earlier run sent opens a new task.
+                A named call is the same call whatever it says, and follows the task it first opened: name a call whose message a model words or that carries a time.
             timeout: How many seconds to wait for the remote task to end, instead of the app's `A2AConfig(delegation_timeout=...)`.
 
         Returns:
@@ -1172,7 +1188,8 @@ class RemoteAgent:
         deadline = time.monotonic() + self._budget(ctx, timeout)
         await self._bounded(self._connect(), deadline)
         await self._bounded(self._evaluation_pass(), deadline)
-        if ctx is not None and not context_id:
+        own = isinstance(message, Message) and bool(message.context_id)
+        if ctx is not None and not context_id and not own:
             # One conversation with the remote agent per conversation of ours
             # and per caller of ours: two callers of a private agent who chose
             # the same conversation id do not meet in the remote agent's
@@ -1302,33 +1319,35 @@ class RemoteAgent:
                 (
                     r
                     for r in await records._list(owner, outer)
-                    if r.remote_url == self._url and _place(r) is not None
+                    if r.call.startswith(self._call_key("")) and _place(r) is not None
                 ),
                 key=_place,
             )
             ctx._delegations_prior[self._url] = prior
             ctx._delegations_next[self._url] = _place(prior[-1]) + 1 if prior else 0
         asked = _asked(outbound)
-        stale: _delegations._Delegation | None = None
+        for what, value, width in (
+            ("message id", outbound.message_id, _delegations.MESSAGE_ID_CHARS),
+            ("context id", outbound.context_id, _delegations.CONTEXT_ID_CHARS),
+        ):
+            if len(value) > width:
+                # said before anything is sent, not after the remote agent acted
+                raise RemoteAgentError(
+                    f"The {what} of the message for {self._target} is longer than "
+                    f"the {width} characters a call is recorded with.",
+                    "remote_request_invalid",
+                    400,
+                )
         if key is not None:
-            call = f"{self._url}#key:{key}"
+            call = self._call_key(f"key:{hashlib.sha256(key.encode()).hexdigest()}")
             running = ctx._delegations_inflight.get(call)
             if running is not None:
                 return _Recorded(None, running=running)
+            # the author named the call: it is that call whatever it says now
             found = await records._get(owner, outer, call)
-            if found is not None and found.asked != asked:
-                found, stale = None, found
         else:
-            found, stale = self._placed(ctx, prior, asked, tool, earlier)
+            found = self._placed(ctx, prior, asked, tool, earlier)
             call = found.call if found is not None else ""
-        if stale is not None:
-            # the replay asks something else in this call's place: the
-            # task of the earlier question is nobody's any more
-            if stale._sent:
-                with contextlib.suppress(Exception):
-                    await self._bounded(self.cancel(stale.task_id), deadline)
-            await records._forget(stale)
-            call = stale.call
         if found is not None:
             ctx._delegations_claimed.add(found.call)
             if found.state == _delegations.REPLIED:
@@ -1354,14 +1373,14 @@ class RemoteAgent:
                     found, await self._bounded(self.get_task(found.task_id), deadline)
                 )
             except RemoteAgentError as err:
-                if err.retryable:
+                if err.code != "remote_task_not_found":
                     raise
                 # the remote agent no longer has the task: asked again
                 await records._forget(found)
         if not call:
             place = ctx._delegations_next[self._url]
             ctx._delegations_next[self._url] = place + 1
-            call = f"{self._url}#{place}"
+            call = self._call_key(str(place))
         fresh = _delegations._Delegation(
             owner=owner,
             outer=outer,
@@ -1379,6 +1398,10 @@ class RemoteAgent:
         await records._put(fresh)
         return _Recorded(fresh)
 
+    def _call_key(self, tail: str) -> str:
+        """The name of one of the turn's calls to this agent: the agent by a digest of its URL, then the call."""
+        return f"{hashlib.sha256(self._url.encode()).hexdigest()[:16]}#{tail}"
+
     def _placed(
         self,
         ctx: HandlerContext,
@@ -1386,14 +1409,16 @@ class RemoteAgent:
         asked: str,
         tool: bool,
         earlier: str | None,
-    ) -> tuple[_delegations._Delegation | None, _delegations._Delegation | None]:
-        """Which earlier call of the turn this one is: the record to follow, and the record it replaces.
+    ) -> _delegations._Delegation | None:
+        """Which earlier call of the turn this one is, when it is one.
 
-        A call is first the earlier one that asked the same thing, wherever
-        it stood, so a turn that asks the same things in another order gets
-        each its own answer.
-        Failing that, a handler's own call takes the place it stands at and
-        what was asked there before is dropped: the handler changed its mind.
+        A call is the earlier one that sent the same message, wherever it
+        stood, so a turn that asks the same things in another order, or with
+        a call put in ahead of them, gets each its own answer.
+        A handler's call that sent a message no earlier call sent is a new
+        call. It takes no earlier call's place: the earlier calls keep their
+        records for the calls that still repeat them, and a record nothing
+        repeats is left to expire, its task untouched.
         A model's call is different, because a model words a request anew on
         every run, and may as well ask something new first: a call that
         matches no earlier request word for word, while earlier requests are
@@ -1401,10 +1426,8 @@ class RemoteAgent:
         the model is asked which it means (``_Ambiguous``), even when there
         is only one to choose from.
         """
-        place = ctx._delegations_made.get(self._url, 0)
         open_ones = [r for r in prior if r.call not in ctx._delegations_claimed]
         found = next((r for r in open_ones if r.asked == asked), None)
-        stale: _delegations._Delegation | None = None
         if tool and earlier:
             if earlier != _NEW_REQUEST:
                 found = next((r for r in open_ones if _handle(r) == earlier), None)
@@ -1415,12 +1438,8 @@ class RemoteAgent:
                 found = None
         elif found is None and tool and open_ones:
             raise _Ambiguous(open_ones)
-        elif found is None and not tool and place < len(prior):
-            at = prior[place]
-            if at.call not in ctx._delegations_claimed:
-                stale = at
-        ctx._delegations_made[self._url] = place + 1
-        return found, stale
+        ctx._delegations_made[self._url] = ctx._delegations_made.get(self._url, 0) + 1
+        return found
 
     async def _reconcile(
         self, record: _delegations._Delegation, deadline: float
@@ -1593,7 +1612,34 @@ class RemoteAgent:
                         if event.HasField("task")
                         else await self.get_task(seen["task_id"])
                     )
-                    seen["record"] = await self._file(records, record, opened, None)
+                    try:
+                        seen["record"] = await self._file(records, record, opened, None)
+                    except RemoteAgentError:
+                        raise
+                    except Exception as err:
+                        # Not a broken stream: the task is known and could not
+                        # be recorded. Tried once more, then the call fails
+                        # rather than go on with a task no later run can find.
+                        _logger.warning(
+                            "the task %s opened on %s could not be recorded (%s); "
+                            "trying once more",
+                            seen["task_id"],
+                            self._target,
+                            err,
+                        )
+                        try:
+                            seen["record"] = await self._file(
+                                records, record, opened, None
+                            )
+                        except Exception as again:
+                            raise RemoteAgentError(
+                                f"The task opened on {self._target} could not be "
+                                f"recorded: {again}",
+                                "delegation_unrecorded",
+                                503,
+                                retryable=True,
+                                task=opened,
+                            ) from again
                     filed = True
                 if event.HasField("status_update"):
                     state = event.status_update.status.state
@@ -1654,8 +1700,16 @@ class RemoteAgent:
         task: Task,
         token_hash: str | None,
     ) -> _delegations._Delegation:
-        from dataclasses import replace  # noqa: PLC0415
-
+        if len(task.id) > _delegations.TASK_ID_CHARS:
+            # nothing could follow it on a later run: refused now, and said
+            raise RemoteAgentError(
+                "The remote agent named its task with an id of "
+                f"{len(task.id)} characters, longer than the "
+                f"{_delegations.TASK_ID_CHARS} a call is recorded with.",
+                "remote_task_unrecordable",
+                502,
+                task=task,
+            )
         filed = replace(
             record,
             task_id=task.id,
@@ -1903,7 +1957,7 @@ class RemoteAgent:
         The tool takes the request in words and returns the remote agent's answer.
         It is [`ask`][hopsworks_agents.protocol.a2a_client.RemoteAgent.ask] made for a model, which words a request anew every time the turn runs.
         A call that repeats an earlier request word for word follows that request's task, in whatever order the model makes its calls.
-        A reworded call is taken for the earlier one when the turn had asked this agent exactly once; when it had asked more than once, the tool does not guess: it tells the model what was asked before, and the model calls again saying which of those its request is (the tool's second argument, `earlier`) or that it is a new one.
+        Any other call made while requests of an earlier run are still open could be one of them reworded or a new one, and the tool does not guess, even with one to choose from: it sends nothing, tells the model what was asked before, and the model calls again saying which of those its request is (the tool's second argument, `earlier`) or that it is a new one.
         A question the remote agent asks pauses the calling turn once the handler returns; the model is told the person is being asked, and on the run that resumes the turn its call returns the remote agent's answer.
         When the remote agent fails, the tool returns a sentence saying so, for the model to act on, rather than raising.
 
@@ -2149,6 +2203,13 @@ class _Ambiguous(Exception):
 
     def _said(self, target: str) -> str:
         """What the model is told, so that it says which request it means."""
+        if not self.candidates:
+            return (
+                f"No earlier request to the agent {target} is waiting to be "
+                "repeated in this turn, so `earlier` names nothing. Your request "
+                "was not sent. Call this tool again with the same request and "
+                "`earlier` left empty."
+            )
         listed = "; ".join(f'[{_handle(r)}] "{r.request}"' for r in self.candidates)
         one = len(self.candidates) == 1
         return (
@@ -2193,6 +2254,29 @@ async def _issuer_client() -> Any:
         follow_redirects=False,
         verify=await asyncio.to_thread(_tls_verify),
     )
+
+
+def _refusal(err: BaseException) -> tuple[str, int] | None:
+    """What a failed call says that trying again would not change: the task is not there, or the caller may not; None otherwise.
+
+    Read from the A2A error the SDK decoded, or from the HTTP status under it.
+    """
+    seen: BaseException | None = err
+    while seen is not None:
+        if type(seen).__name__ == "TaskNotFoundError":
+            return "remote_task_not_found", 404
+        status = getattr(getattr(seen, "response", None), "status_code", None)
+        if status is None:
+            status = getattr(seen, "status_code", None)
+        if status is None:
+            found = re.search(r"HTTP Error (\d{3})", str(seen))
+            status = int(found.group(1)) if found else None
+        if status in (401, 403):
+            return "remote_agent_refused", int(status)
+        if status == 404:
+            return "remote_agent_not_found", 404
+        seen = seen.__cause__ or seen.__context__
+    return None
 
 
 def _place(record: _delegations._Delegation) -> int | None:

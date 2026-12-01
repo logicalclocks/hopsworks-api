@@ -361,6 +361,12 @@ def _delegator_of(
         if header.get("typ") != DELEGATION_TYPE or header.get("alg") != "ES256":
             return None
         key = next((k for k in keys() if k.get("kid") == header.get("kid")), None)
+        refresh = getattr(keys, "refresh", None)
+        if key is None and callable(refresh):
+            # a key the cluster began to sign with since its keys were read
+            key = next(
+                (k for k in refresh() if k.get("kid") == header.get("kid")), None
+            )
         if key is None:
             return None
         claims = jwt.decode(
@@ -387,8 +393,8 @@ _keys_cache: dict[str, Any] = {}
 _keys_lock = threading.Lock()
 
 
-def _cluster_keys() -> list[dict[str, Any]]:
-    """The keys the cluster signs with, read from inside the cluster and kept for a while."""
+def _cluster_keys(fresh: bool = False) -> list[dict[str, Any]]:
+    """The keys the cluster signs with, read from inside the cluster and kept for a while; ``fresh`` reads them again now."""
     import json  # noqa: PLC0415
     import urllib.request  # noqa: PLC0415
 
@@ -397,7 +403,11 @@ def _cluster_keys() -> list[dict[str, Any]]:
         return []
     now = time.monotonic()
     with _keys_lock:
-        if _keys_cache.get("host") == host and _keys_cache.get("until", 0) > now:
+        if (
+            not fresh
+            and _keys_cache.get("host") == host
+            and _keys_cache.get("until", 0) > now
+        ):
             return _keys_cache["keys"]
     with urllib.request.urlopen(
         urllib.request.Request(host + JWKS_PATH), timeout=10, context=_tls_context()
@@ -406,6 +416,9 @@ def _cluster_keys() -> list[dict[str, Any]]:
     with _keys_lock:
         _keys_cache.update(host=host, keys=keys, until=now + KEYS_TTL_S)
     return keys
+
+
+_cluster_keys.refresh = lambda: _cluster_keys(fresh=True)  # type: ignore[attr-defined]
 
 
 def _lookup_run(run_id: str) -> dict[str, Any] | None:

@@ -792,6 +792,96 @@ class TestAModelsCalls:
 
         run(scenario())
 
+    def test_a_call_put_in_ahead_of_the_others_does_not_send_them_again(self):
+        """Run 1 asks A then B; the run that resumes it asks X, A, B: A and B are followed, and only X is new."""
+
+        async def scenario():
+            inner = inner_app()
+            agent = remote(inner)
+            runs = []
+
+            async def chat(request, ctx):
+                runs.append(1)
+                order = ["A", "B"] if len(runs) == 1 else ["X", "A", "B"]
+                answers = [await agent.ask(asked) for asked in order]
+                ctx.interrupt("Go on?", key="go")
+                return " / ".join(answers)
+
+            outer = outer_app(chat)
+            paused = await answer_of(outer, "go", context_id="c1")
+            done = await answer_of(outer, "yes", context_id="c1", task_id=paused.id)
+            assert reply_text(done) == "inner says X / inner says A / inner says B"
+            assert inner.seen == ["A", "B", "X"]
+            states = sorted(state_name(t) for t in await tasks_of(inner))
+            # nothing was cancelled on the way
+            assert states == ["TASK_STATE_COMPLETED"] * 3
+
+        run(scenario())
+
+    def test_a_named_call_is_followed_whatever_it_says_on_the_next_run(self):
+        """A message that differs between runs (a model's words, a timestamp) is one call when the author names it."""
+
+        async def scenario():
+            inner = inner_app()
+            agent = remote(inner)
+            runs = []
+
+            async def chat(request, ctx):
+                runs.append(1)
+                quote = await agent.ask(f"price it, attempt {len(runs)}", key="quote")
+                ctx.interrupt("Accept?", key="accept")
+                return quote
+
+            outer = outer_app(chat)
+            paused = await answer_of(outer, "go", context_id="c1")
+            done = await answer_of(outer, "yes", context_id="c1", task_id=paused.id)
+            assert reply_text(done) == "inner says price it, attempt 1"
+            assert inner.seen == ["price it, attempt 1"]
+
+        run(scenario())
+
+    def test_an_unnamed_call_that_changed_is_a_new_call_and_cancels_nothing(self):
+        async def scenario():
+            inner = inner_app()
+            agent = remote(inner)
+            runs = []
+
+            async def chat(request, ctx):
+                runs.append(1)
+                quote = await agent.ask(f"price it, attempt {len(runs)}")
+                ctx.interrupt("Accept?", key="accept")
+                return quote
+
+            outer = outer_app(chat)
+            paused = await answer_of(outer, "go", context_id="c1")
+            await answer_of(outer, "yes", context_id="c1", task_id=paused.id)
+            assert inner.seen == ["price it, attempt 1", "price it, attempt 2"]
+            states = [state_name(t) for t in await tasks_of(inner)]
+            assert states == ["TASK_STATE_COMPLETED"] * 2
+
+        run(scenario())
+
+    def test_earlier_that_names_nothing_is_a_sentence_not_an_error(self):
+        async def scenario():
+            inner = inner_app()
+            tool = remote(inner).as_tool()
+            told = []
+
+            async def chat(request, ctx):
+                # a model that sets `earlier` although nothing was asked before
+                told.append(await tool("red", "r1"))
+                told.append(await tool("red"))
+                return told[-1]
+
+            outer = outer_app(chat)
+            done = await answer_of(outer, "go", context_id="c1")
+            assert "names nothing" in told[0]
+            assert "not sent" in told[0]
+            assert reply_text(done) == "inner says red"
+            assert inner.seen == ["red"]
+
+        run(scenario())
+
     def test_a_handlers_own_calls_in_another_order_are_followed_too(self):
         async def scenario():
             inner = inner_app()
@@ -1254,3 +1344,329 @@ class TestANotificationThatGoesWrong:
             assert late.status_code == 401
 
         run(scenario())
+
+
+class TestWhatIsWorthTryingAgain:
+    """An agent that answered no is not asked the same thing until the time runs out."""
+
+    def test_a_task_the_agent_does_not_have_is_not_an_agent_out_of_reach(self):
+        async def scenario():
+            agent = remote(inner_app())
+            with pytest.raises(RemoteAgentError) as gone:
+                await agent.get_task("no-such-task")
+            assert gone.value.code == "remote_task_not_found"
+            assert gone.value.retryable is False
+
+        run(scenario())
+
+    def test_what_an_error_says_is_read_from_the_sdks_error_or_the_status_under_it(
+        self,
+    ):
+        class TaskNotFoundError(Exception):
+            pass
+
+        status = httpx.HTTPStatusError(
+            "forbidden",
+            request=httpx.Request("GET", "http://x"),
+            response=httpx.Response(403),
+        )
+        wrapped = RuntimeError("the call failed")
+        wrapped.__cause__ = status
+        assert a2a_client._refusal(TaskNotFoundError()) == (
+            "remote_task_not_found",
+            404,
+        )
+        assert a2a_client._refusal(wrapped) == ("remote_agent_refused", 403)
+        assert a2a_client._refusal(RuntimeError("HTTP Error 401: nope")) == (
+            "remote_agent_refused",
+            401,
+        )
+        assert a2a_client._refusal(RuntimeError("HTTP Error 404: gone")) == (
+            "remote_agent_not_found",
+            404,
+        )
+        assert a2a_client._refusal(ConnectionError("reset by peer")) is None
+        assert a2a_client._refusal(RuntimeError("HTTP Error 503: busy")) is None
+
+    def test_a_wait_ends_on_a_refusal_and_says_what_it_was(self):
+        async def scenario():
+            inner = inner_app()
+            inner.release = asyncio.Event()
+            agent = remote(inner, streaming=False)
+            asking = asyncio.create_task(agent.ask("wait for it", timeout=30))
+            await until(lambda: asyncio.sleep(0, list(inner.seen)), bool)
+
+            async def refused(task_id, history_length=None):
+                raise agent._unreachable(
+                    RuntimeError("HTTP Error 403: no longer yours")
+                )
+
+            agent.get_task = refused
+            started = time.monotonic()
+            with pytest.raises(RemoteAgentError) as stopped:
+                await asyncio.wait_for(asking, 5)
+            assert stopped.value.code == "remote_agent_refused"
+            assert time.monotonic() - started < 2
+            inner.release.set()
+
+        run(scenario())
+
+    def test_a_replay_whose_task_is_gone_asks_again(self):
+        async def scenario():
+            inner = inner_app()
+            agent = remote(inner)
+
+            async def chat(request, ctx):
+                quote = await agent.ask("price it")
+                ctx.interrupt("Accept?", key="accept")
+                return quote
+
+            outer = outer_app(chat)
+            paused = await answer_of(outer, "go", context_id="c1")
+            (record,) = list(outer._a2a.delegations._records.values())
+            # the remote agent dropped the task since
+            await outer._a2a.delegations._put(replace(record, task_id="dropped"))
+            done = await answer_of(outer, "yes", context_id="c1", task_id=paused.id)
+            assert reply_text(done) == "inner says price it"
+            assert inner.seen == ["price it", "price it"]
+
+        run(scenario())
+
+
+class TestTheRecordIsWrittenOrTheCallFails:
+    def _failing(self, records, times):
+        put = records._put
+        left = {"n": times}
+
+        async def flaky(record):
+            # the intent goes in; the write of the task id is what fails
+            if record.task_id and left["n"] > 0:
+                left["n"] -= 1
+                raise ConnectionError("the database went away")
+            await put(record)
+
+        records._put = flaky
+
+    def test_a_write_that_fails_once_is_made_again(self):
+        async def scenario():
+            inner = inner_app()
+            agent = remote(inner)
+
+            async def chat(request, ctx):
+                return await agent.ask("price it")
+
+            outer = outer_app(chat)
+            self._failing(outer._a2a.delegations, 1)
+            seen = []
+            forget = outer._forget_delegations
+
+            async def noting(ctx):
+                seen.extend(outer._a2a.delegations._records.values())
+                await forget(ctx)
+
+            outer._forget_delegations = noting
+            done = await answer_of(outer, "go", context_id="c1")
+            assert reply_text(done) == "inner says price it"
+            await until(lambda: asyncio.sleep(0, seen), bool)
+            assert seen[0].task_id
+
+        run(scenario())
+
+    def test_a_write_that_keeps_failing_fails_the_call(self):
+        async def scenario():
+            inner = inner_app()
+            agent = remote(inner)
+
+            async def chat(request, ctx):
+                return await agent.ask("price it")
+
+            outer = outer_app(chat)
+            self._failing(outer._a2a.delegations, 5)
+            failed = await answer_of(outer, "go", context_id="c1")
+            assert state_name(failed) == "TASK_STATE_FAILED"
+            assert "could not be recorded" in text_of(failed.status.message)
+
+        run(scenario())
+
+
+class TestWhatFitsInARecord:
+    """Nothing a record is found by is cut short, and what cannot be kept is refused before it matters."""
+
+    def test_a_value_is_kept_whole_or_as_its_digest_never_cut(self):
+        long = "c" * 2000
+        fitted = a2a_delegations._fit(long, 512)
+        assert len(fitted) <= 512
+        assert fitted != long[:512]
+        assert a2a_delegations._fit(fitted, 512) == fitted
+        assert a2a_delegations._fit("short", 512) == "short"
+
+    def test_a_record_of_a_long_turn_and_a_long_caller_is_found_again(
+        self, tmp_path, monkeypatch
+    ):
+        pytest.importorskip("aiosqlite")
+        monkeypatch.setenv(
+            a2a_store.DATABASE_URL_ENV, f"sqlite+aiosqlite:///{tmp_path / 'tasks.db'}"
+        )
+
+        async def scenario():
+            async def chat(request, ctx):
+                return "ok"
+
+            outer = outer_app(chat)
+            records = outer._a2a.delegations
+            owner, turn = "o" * 900, "t" * 3000
+            record = a2a_delegations._Delegation(
+                owner=owner,
+                outer=turn,
+                call="0123456789abcdef#0",
+                asked="a",
+                remote_name="Inner agent",
+                remote_url="https://" + "h" * 3000,
+                task_id="task-1",
+                context_id="ctx",
+                state="TASK_STATE_WORKING",
+                message_id="m" * 200,
+            )
+            try:
+                await records._put(record)
+                found = await records._get(owner, turn, record.call)
+                # read back, it is still the same record
+                assert found._id == record._id
+                assert found.message_id == "m" * 200
+                assert [r._id for r in await records._list(owner, turn)] == [record._id]
+                changed = await records._set_state(found, "TASK_STATE_COMPLETED")
+                assert (await records._get(owner, turn, record.call)).state == (
+                    "TASK_STATE_COMPLETED"
+                )
+                await records._put(changed)
+                assert len(await records._list(owner, turn)) == 1
+                await records._forget(found)
+                assert await records._get(owner, turn, record.call) is None
+            finally:
+                await outer._a2a.stores.engine.dispose()
+
+        run(scenario())
+
+    def test_the_name_of_a_call_is_short_whatever_the_url_and_the_key(self):
+        agent = remote_agent("https://" + "h" * 3000)
+        agent._url = "https://" + "h" * 3000
+        assert len(agent._call_key("7")) < 32
+        assert a2a_client._place(SimpleNamespace(call=agent._call_key("7"))) == 7
+
+    def test_a_message_id_too_long_to_record_is_refused_before_it_is_sent(self):
+        async def scenario():
+            inner = inner_app()
+            agent = remote(inner)
+
+            async def chat(request, ctx):
+                message = user_message("price it")
+                message.message_id = "m" * 400
+                return await agent.ask(message)
+
+            outer = outer_app(chat)
+            failed = await answer_of(outer, "go", context_id="c1")
+            assert state_name(failed) == "TASK_STATE_FAILED"
+            assert "message id" in text_of(failed.status.message)
+            assert not inner.seen
+
+        run(scenario())
+
+    def test_a_task_id_too_long_to_record_fails_the_call(self):
+        async def scenario():
+            agent = remote(inner_app())
+            record = a2a_delegations._Delegation(
+                owner="o",
+                outer="t",
+                call="c#0",
+                asked="a",
+                remote_name="n",
+                remote_url="u",
+                task_id="",
+                context_id="",
+                state="",
+            )
+            task = Task(
+                id="t" * 600,
+                context_id="c1",
+                status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+            )
+            with pytest.raises(RemoteAgentError) as refused:
+                await agent._file(
+                    a2a_delegations._ProcessDelegations(), record, task, None
+                )
+            assert refused.value.code == "remote_task_unrecordable"
+
+        run(scenario())
+
+
+class TestSmallerThings:
+    def test_a_message_the_caller_built_keeps_its_own_conversation(self):
+        async def scenario():
+            inner = AgentApp(name="Inner agent", description="notes its conversation")
+            conversations = []
+
+            @inner.chat
+            async def inner_chat(request, ctx):
+                conversations.append(ctx.conversation_id)
+                return "ok"
+
+            agent = remote(inner)
+
+            async def chat(request, ctx):
+                await agent.ask(user_message("hi", context_id="the-callers-own"))
+                await agent.ask("hi again")
+                return "done"
+
+            await answer_of(outer_app(chat), "go", context_id="c1")
+            assert conversations[0] == "the-callers-own"
+            assert conversations[1] != "the-callers-own"
+
+        run(scenario())
+
+    def test_a_request_answered_only_when_the_task_ends_is_given_as_long_as_a_call(
+        self,
+    ):
+        async def scenario():
+            agent = remote(inner_app())
+            await agent.card()
+            assert agent._call().timeout is None
+            assert agent._call(blocking=True).timeout == (
+                a2a_client.DEFAULT_DELEGATION_TIMEOUT
+            )
+            mine = remote(inner_app(), timeout=7.0)
+            await mine.card()
+            # the author's own word for it stands
+            assert mine._call(blocking=True).timeout == 7.0
+
+        run(scenario())
+
+    def test_a_key_the_cluster_began_to_sign_with_is_read_at_once(self):
+        from hopsworks_agents.protocol.evaluation import _delegator_of
+
+        calls = []
+
+        def keys():
+            calls.append("cached")
+            return [{"kid": "old"}]
+
+        def refresh():
+            calls.append("fresh")
+            return [{"kid": "old"}]
+
+        keys.refresh = refresh
+        import jwt
+        from cryptography.hazmat.primitives.asymmetric import ec
+
+        token = jwt.encode(
+            {"sub": "7", "aud": "8", "run_id": "run-1", "exp": int(time.time()) + 60},
+            ec.generate_private_key(ec.SECP256R1()),
+            algorithm="ES256",
+            headers={"typ": DELEGATION_TYPE, "kid": "new"},
+        )
+        trial = parse_baggage(
+            {
+                "baggage": f"hopsworks.eval.run_id=run-1,hopsworks.eval.delegation={token}"
+            }
+        )
+        assert _delegator_of(trial, "8", keys) is None
+        assert calls == ["cached", "fresh"]

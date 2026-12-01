@@ -75,6 +75,34 @@ def _digest(*parts: str) -> str:
     return hashlib.sha256(joined.encode()).hexdigest()
 
 
+#: The widths of the columns a record is found by or follows a task by.
+OWNER_CHARS = 255
+OUTER_CHARS = 512
+MESSAGE_ID_CHARS = 255
+CONTEXT_ID_CHARS = 255
+TASK_ID_CHARS = 512
+
+
+def _fit(value: str, width: int) -> str:
+    """A value as it is kept in a column of a width: itself when it fits, its digest otherwise.
+
+    Never cut short: a record is found again by digests of these values, and
+    a value read back shorter than it was written would name another record.
+    Fitting a fitted value changes nothing.
+    """
+    if len(value) <= width:
+        return value
+    return "sha256:" + hashlib.sha256(value.encode()).hexdigest()
+
+
+def _record_id(owner: str, outer: str, call: str) -> str:
+    return _digest(_fit(owner, OWNER_CHARS), _fit(outer, OUTER_CHARS), call)
+
+
+def _turn_id(owner: str, outer: str) -> str:
+    return _digest(_fit(owner, OWNER_CHARS), _fit(outer, OUTER_CHARS))
+
+
 def _token_hash(token: str) -> str:
     """What is kept of a notification token: enough to recognise it, not to forge it."""
     return hashlib.sha256(token.encode()).hexdigest()
@@ -88,7 +116,8 @@ class _Delegation:
     owner: str
     #: The turn that asked: a task over A2A, the conversation otherwise.
     outer: str
-    #: Which of the turn's calls: the same on every run of the turn.
+    #: Which of the turn's calls: the same on every run of the turn. Short
+    #: whatever the agent's URL and the author's key are (``a2a_client._call_key``).
     call: str
     #: A digest of what was sent, so a call that changed is not taken for this one.
     asked: str
@@ -116,11 +145,11 @@ class _Delegation:
 
     @property
     def _id(self) -> str:
-        return _digest(self.owner, self.outer, self.call)
+        return _record_id(self.owner, self.outer, self.call)
 
     @property
     def _outer_id(self) -> str:
-        return _digest(self.owner, self.outer)
+        return _turn_id(self.owner, self.outer)
 
 
 class _ProcessDelegations:
@@ -133,7 +162,7 @@ class _ProcessDelegations:
         self._records: OrderedDict[str, _Delegation] = OrderedDict()
 
     async def _get(self, owner: str, outer: str, call: str) -> _Delegation | None:
-        return self._records.get(_digest(owner, outer, call))
+        return self._records.get(_record_id(owner, outer, call))
 
     async def _put(self, record: _Delegation) -> None:
         self._records[record._id] = record
@@ -154,12 +183,12 @@ class _ProcessDelegations:
         self._records.pop(record._id, None)
 
     async def _clear(self, owner: str, outer: str) -> None:
-        outer_id = _digest(owner, outer)
+        outer_id = _turn_id(owner, outer)
         for key in [k for k, r in self._records.items() if r._outer_id == outer_id]:
             del self._records[key]
 
     async def _list(self, owner: str, outer: str) -> list[_Delegation]:
-        outer_id = _digest(owner, outer)
+        outer_id = _turn_id(owner, outer)
         return [r for r in self._records.values() if r._outer_id == outer_id]
 
     async def _keep(self, owner: str, outer: str, until: datetime) -> None:
@@ -204,11 +233,11 @@ class _StoredDelegations:
             Column("asked", String(64), nullable=False),
             Column("remote_name", String(255), nullable=False),
             Column("remote_url", String(1024), nullable=False),
-            Column("remote_task_id", String(255), nullable=False),
-            Column("remote_context_id", String(255), nullable=False),
+            Column("remote_task_id", String(TASK_ID_CHARS), nullable=False),
+            Column("remote_context_id", String(CONTEXT_ID_CHARS), nullable=False),
             Column("state", String(32), nullable=False),
             Column("token_hash", String(64), nullable=True),
-            Column("message_id", String(64), nullable=False),
+            Column("message_id", String(MESSAGE_ID_CHARS), nullable=False),
             Column("request", String(REQUEST_CHARS), nullable=False),
             Column("reply", Text, nullable=True),
             Column("updated_at", DateTime, nullable=False),
@@ -273,7 +302,7 @@ class _StoredDelegations:
             row = (
                 await conn.execute(
                     select(self.table).where(
-                        self.table.c.id == _digest(owner, outer, call)
+                        self.table.c.id == _record_id(owner, outer, call)
                     )
                 )
             ).first()
@@ -292,9 +321,10 @@ class _StoredDelegations:
                     id=record._id,
                     outer_id=record._outer_id,
                     deployment_id=_serving_id(),
-                    owner=record.owner,
-                    outer_key=record.outer[:512],
-                    call_key=record.call[:512],
+                    # found by their digests, so kept whole or as a digest
+                    owner=_fit(record.owner, OWNER_CHARS),
+                    outer_key=_fit(record.outer, OUTER_CHARS),
+                    call_key=record.call,
                     asked=record.asked,
                     remote_name=record.remote_name[:255],
                     remote_url=record.remote_url[:1024],
@@ -302,7 +332,7 @@ class _StoredDelegations:
                     remote_context_id=record.context_id,
                     state=record.state,
                     token_hash=record.token_hash,
-                    message_id=record.message_id[:64],
+                    message_id=record.message_id,
                     request=record.request[:REQUEST_CHARS],
                     reply=record.reply or None,
                     updated_at=func.now(),
@@ -330,7 +360,7 @@ class _StoredDelegations:
             rows = (
                 await conn.execute(
                     select(self.table).where(
-                        self.table.c.outer_id == _digest(owner, outer)
+                        self.table.c.outer_id == _turn_id(owner, outer)
                     )
                 )
             ).all()
@@ -347,7 +377,7 @@ class _StoredDelegations:
             await conn.execute(
                 update(table)
                 .where(
-                    table.c.outer_id == _digest(owner, outer),
+                    table.c.outer_id == _turn_id(owner, outer),
                     table.c.expires_at < until,
                 )
                 .values(expires_at=until)
@@ -365,7 +395,9 @@ class _StoredDelegations:
         await self._ensure()
         async with self._engine.begin() as conn:
             await conn.execute(
-                delete(self.table).where(self.table.c.outer_id == _digest(owner, outer))
+                delete(self.table).where(
+                    self.table.c.outer_id == _turn_id(owner, outer)
+                )
             )
 
     async def _token_known(self, token_hash: str) -> bool:
