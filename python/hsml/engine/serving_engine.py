@@ -85,6 +85,13 @@ def _caller_stacklevel() -> int:
     return level
 
 
+def _warn_notice(deployment_instance) -> None:
+    """Warn with the notice the backend set on the last save or rollback, such as a restart the update needed."""
+    notice = getattr(deployment_instance, "_notice", None)
+    if isinstance(notice, str) and notice:
+        warnings.warn(notice, stacklevel=_caller_stacklevel())
+
+
 def _render_chunk(chunk) -> str:
     r"""Render a single log chunk's content with a trailing newline.
 
@@ -731,6 +738,7 @@ class ServingEngine:
             for component in ("predictor", "transformer")
         }
         self._serving_api._put(deployment_instance, new_version)
+        _warn_notice(deployment_instance)
         dropped = []
         for component, before in sent.items():
             after = _scaling_json(getattr(deployment_instance, component))
@@ -756,10 +764,14 @@ class ServingEngine:
         # come up is the main reason to roll back.
         self._apply(
             deployment_instance,
-            lambda: self._serving_api._rollback(deployment_instance, version),
+            lambda: self._rollback_and_check(deployment_instance, version),
             await_update,
             allow_updating=True,
         )
+
+    def _rollback_and_check(self, deployment_instance, version):
+        self._serving_api._rollback(deployment_instance, version)
+        _warn_notice(deployment_instance)
 
     def _apply(self, deployment_instance, change, await_update, allow_updating=False):
         """Run a change of the deployment's configuration and wait for the running instances to pick it up."""
