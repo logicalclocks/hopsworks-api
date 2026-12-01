@@ -34,6 +34,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
@@ -533,6 +534,11 @@ def _names(slug: str):
     return re.compile(rf"(?<![\w-]){stem}(?![\w-])")
 
 
+# Seconds a teardown waits for Hopsworks to remove a deleted Trino catalog before it
+# deletes the catalog's secret; a cluster run saw one go in about a minute.
+CATALOG_REMOVAL_SECONDS = 180
+
+
 def _missing(exc: Exception) -> bool:
     status = getattr(getattr(exc, "response", None), "status_code", None)
     return status == 404 or "not found" in str(exc).lower()
@@ -790,14 +796,18 @@ class Deleter:
         return self._each(replace(asset, owned_by=None), [group])
 
     def _catalog(self, asset: Asset) -> str:
-        """Delete the Trino catalog, then its connection secret when it is the caller's: Hopsworks leaves it among the secrets of the member who created the catalog."""
+        """Delete the Trino catalog, then its connection secret when it is the caller's: Hopsworks leaves it among the secrets of the member who created the catalog.
+
+        Waits up to `CATALOG_REMOVAL_SECONDS` for Hopsworks to remove the catalog before it deletes the secret, and raises when it has not, so the teardown stops with the system still registered.
+        A catalog deleted by an earlier run still has its secret deleted.
+        """
         trino = self.project.get_trino_catalog_api()
         try:
             found = trino.get_catalog(asset.name)
         except Exception as exc:
-            if _missing(exc):
-                return "gone"
-            raise
+            if not _missing(exc):
+                raise
+            found = None
         secret_name = None
         if asset.record:
             source = self.fs.get_data_source(asset.record).storage_connector
@@ -805,19 +815,44 @@ class Deleter:
                 secret_name = (
                     f"trino_catalog_{self.fs.id}_{source.id}_connection_password"
                 )
-        trino.delete_catalog(asset.name)
+        done = "gone" if found is None else "deleted"
+        if found is not None:
+            trino.delete_catalog(asset.name)
         if secret_name is None:
-            return "deleted"
+            return done
+        # Hopsworks removes a deleted catalog asynchronously, and refuses to
+        # delete its secret while the catalog still references it.
+        if found is not None and not self._catalog_gone(trino, asset.name):
+            raise RuntimeError(
+                f"deleted, but Hopsworks has not removed it after "
+                f"{CATALOG_REMOVAL_SECONDS} s, and its secret {secret_name} can be "
+                "deleted only after that: run the same delete again"
+            )
         from hopsworks_common.core import secret_api
 
         secret = secret_api.SecretsApi().get_secret(secret_name)
         if secret is not None:
             secret.delete()
-            return f"deleted, with its secret {secret_name}"
+            return f"{done}, with its secret {secret_name}"
+        if found is None:
+            return done
         return (
             f"deleted; its secret {secret_name}, if it is still there, is "
             f"{found.get('creator') or 'its creator'}'s to delete in Account settings"
         )
+
+    def _catalog_gone(self, trino: Any, name: str) -> bool:
+        deadline = time.monotonic() + CATALOG_REMOVAL_SECONDS
+        while True:
+            try:
+                trino.get_catalog(name)
+            except Exception as exc:
+                if _missing(exc):
+                    return True
+                raise
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(2)
 
     def _shared_environment(self, asset: Asset) -> str:
         """Delete the environment the project's ontology systems share unless a job, app or deployment still runs in it."""

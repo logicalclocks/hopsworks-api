@@ -1228,22 +1228,8 @@ def test_a_created_catalog_goes_with_its_secret_when_it_is_the_callers(
             else None
         ),
     )
-    trino = SimpleNamespace(
-        get_catalog=lambda name: {"name": name, "creator": "meb10000"},
-        delete_catalog=lambda name: removed.append(name),
-    )
-    fs = SimpleNamespace(
-        id=67,
-        get_data_source=lambda name: SimpleNamespace(
-            storage_connector=SimpleNamespace(id=12)
-        ),
-    )
-    deleter = teardown.Deleter(
-        SimpleNamespace(
-            get_trino_catalog_api=lambda: trino, get_feature_store=lambda: fs
-        )
-    )
-    outcome = deleter.delete(
+    trino = _catalogs(removed, lookups_until_gone=0)
+    outcome = _catalog_deleter(trino).delete(
         teardown.Asset("catalog", "demo__sales_mysql", record="sales_mysql")
     )
 
@@ -1255,6 +1241,107 @@ def test_a_created_catalog_goes_with_its_secret_when_it_is_the_callers(
         )
     else:
         assert "is meb10000's to delete" in outcome
+
+
+def _catalogs(removed, lookups_until_gone):
+    """A Trino catalog API whose deleted catalog is still found `lookups_until_gone` times, as Hopsworks removes it asynchronously."""
+    state = {"deleted": False, "lookups": 0}
+
+    def get_catalog(name):
+        if state["deleted"]:
+            if state["lookups"] >= lookups_until_gone:
+                raise Exception(f"catalog {name} not found")
+            state["lookups"] += 1
+        return {"name": name, "creator": "meb10000"}
+
+    def delete_catalog(name):
+        removed.append(name)
+        state["deleted"] = True
+
+    def removed_yet():
+        return state["deleted"] and state["lookups"] >= lookups_until_gone
+
+    return SimpleNamespace(
+        get_catalog=get_catalog, delete_catalog=delete_catalog, removed_yet=removed_yet
+    )
+
+
+def _secret(removed, trino):
+    """A catalog's secret, which Hopsworks refuses to delete while the catalog references it."""
+
+    def delete():
+        if not trino.removed_yet():
+            raise Exception(
+                "Cannot delete secret. Secret is in use by a Trino catalog."
+            )
+        removed.append("secret")
+
+    return SimpleNamespace(delete=delete)
+
+
+def _catalog_deleter(trino):
+    from hopsworks.cli import teardown
+
+    fs = SimpleNamespace(
+        id=67,
+        get_data_source=lambda name: SimpleNamespace(
+            storage_connector=SimpleNamespace(id=12)
+        ),
+    )
+    return teardown.Deleter(
+        SimpleNamespace(
+            get_trino_catalog_api=lambda: trino, get_feature_store=lambda: fs
+        )
+    )
+
+
+def test_a_catalogs_secret_waits_until_the_catalog_is_removed(monkeypatch):
+    from hopsworks.cli import teardown
+    from hopsworks_common.core import secret_api
+
+    removed = []
+    monkeypatch.setattr(teardown.time, "sleep", lambda seconds: None)
+    trino = _catalogs(removed, lookups_until_gone=3)
+    monkeypatch.setattr(
+        secret_api.SecretsApi, "get_secret", lambda self, name: _secret(removed, trino)
+    )
+    outcome = _catalog_deleter(trino).delete(
+        teardown.Asset("catalog", "demo__sales_mysql", record="sales_mysql")
+    )
+
+    assert removed == ["demo__sales_mysql", "secret"]
+    assert outcome.startswith("deleted, with its secret")
+
+
+def test_a_catalog_still_being_removed_keeps_its_secret_for_the_next_run(monkeypatch):
+    from hopsworks.cli import teardown
+    from hopsworks_common.core import secret_api
+
+    removed = []
+    monkeypatch.setattr(teardown, "CATALOG_REMOVAL_SECONDS", 0)
+    trino = _catalogs(removed, lookups_until_gone=1000)
+    monkeypatch.setattr(
+        secret_api.SecretsApi, "get_secret", lambda self, name: _secret(removed, trino)
+    )
+    with pytest.raises(RuntimeError, match="run the same delete again"):
+        _catalog_deleter(trino).delete(
+            teardown.Asset("catalog", "demo__sales_mysql", record="sales_mysql")
+        )
+
+    assert removed == ["demo__sales_mysql"]
+
+    trino = _catalogs(removed, lookups_until_gone=0)
+    trino.delete_catalog("demo__sales_mysql")
+    removed.clear()
+    monkeypatch.setattr(
+        secret_api.SecretsApi, "get_secret", lambda self, name: _secret(removed, trino)
+    )
+    outcome = _catalog_deleter(trino).delete(
+        teardown.Asset("catalog", "demo__sales_mysql", record="sales_mysql")
+    )
+
+    assert removed == ["secret"]
+    assert outcome == "gone, with its secret trino_catalog_67_12_connection_password"
 
 
 def test_the_shared_environment_stays_while_anything_runs_in_it():

@@ -1379,12 +1379,18 @@ def _cpu_models_block():
 
 @pytest.fixture
 def cpu_models_phase(model_source, monkeypatch, tmp_path):
-    """Runs the cpu block against a project whose dimension job prints `printed` and ends as `succeeded` says."""
+    """Runs the cpu block in a system directory, against a project whose dimension job prints `printed` and ends as `succeeded` says, or whose job API raises `refusal`.
+
+    `run` returns the project, the job, and what the system directory's copy of the job script held when the job ran.
+    """
     import hopsworks
 
     module, reach = model_source
     monkeypatch.setitem(sys.modules, "model_source", module)
     monkeypatch.setattr(sys, "path", list(sys.path))
+    system_dir = tmp_path / "sales"
+    system_dir.mkdir()
+    monkeypatch.chdir(system_dir)
     project = mock.Mock()
     project.name = "p"
     project.get_job_api.return_value.get_job.return_value = None
@@ -1393,28 +1399,35 @@ def cpu_models_phase(model_source, monkeypatch, tmp_path):
     }
     monkeypatch.setattr(hopsworks, "login", lambda *a, **k: project)
 
-    def run(registry, printed="", errors="", succeeded=True):
+    def run(registry, printed="", errors="", succeeded=True, refusal=None):
         project.get_model_registry.return_value = registry
         (tmp_path / "out").write_text(printed)
         (tmp_path / "err").write_text(errors)
+        project.get_job_api.return_value.create_job.side_effect = refusal
         job = project.get_job_api.return_value.create_job.return_value
-        job.run.return_value = SimpleNamespace(
-            success=succeeded,
-            download_logs=lambda: (str(tmp_path / "out"), str(tmp_path / "err")),
-        )
-        exec(compile(_cpu_models_block(), "README.md", "exec"), {})
-        return project, job
+        scripts = []
 
-    return run, reach
+        def ran(**kwargs):
+            scripts.append((system_dir / "embedding_dimension.py").read_bytes())
+            return SimpleNamespace(
+                success=succeeded,
+                download_logs=lambda: (str(tmp_path / "out"), str(tmp_path / "err")),
+            )
+
+        job.run.side_effect = ran
+        exec(compile(_cpu_models_block(), "README.md", "exec"), {})
+        return project, job, scripts
+
+    return run, reach, system_dir
 
 
 def test_the_cpu_models_phase_loads_the_registry_model_in_a_job_and_deploys_nothing(
     cpu_models_phase, capsys
 ):
-    run, reach = cpu_models_phase
+    run, reach, system_dir = cpu_models_phase
     registry = _registry((3, f"{E5_BASE[0]} at revision {E5_BASE[1]}"))
 
-    project, job = run(
+    project, job, scripts = run(
         registry, printed='{"dimension": 768, "load_seconds": 9.8, "peak_mib": 1310}\n'
     )
 
@@ -1427,6 +1440,8 @@ def test_the_cpu_models_phase_loads_the_registry_model_in_a_job_and_deploys_noth
     assert config["environmentName"] == "python-feature-pipeline"
     assert job.run.call_args.kwargs["args"] == "multilingual_e5_base 3"
     job.delete.assert_called_once()
+    assert scripts == [(REF / "embedding_dimension.py").read_bytes()]
+    assert list(system_dir.iterdir()) == []
     printed = capsys.readouterr().out
     assert "REVISION NOT VERIFIED" not in printed
     assert "'dimension': 768" in printed
@@ -1435,7 +1450,7 @@ def test_the_cpu_models_phase_loads_the_registry_model_in_a_job_and_deploys_noth
 def test_the_cpu_models_phase_stops_when_the_model_cannot_be_had(
     cpu_models_phase, model_source
 ):
-    run, reach = cpu_models_phase
+    run, reach, system_dir = cpu_models_phase
     module, _ = model_source
     reach.side_effect = module.requests.ConnectionError("no route to host")
     registry = _registry()
@@ -1444,10 +1459,11 @@ def test_the_cpu_models_phase_stops_when_the_model_cannot_be_had(
         run(registry)
 
     registry.hf_download.assert_not_called()
+    assert list(system_dir.iterdir()) == []
 
 
 def test_the_cpu_models_phase_stops_on_an_environment_without_torch(cpu_models_phase):
-    run, _ = cpu_models_phase
+    run, _, system_dir = cpu_models_phase
     registry = _registry((1, f"{E5_BASE[0]} at revision {E5_BASE[1]}"))
 
     with pytest.raises(SystemExit, match="No module named 'torch'"):
@@ -1456,6 +1472,20 @@ def test_the_cpu_models_phase_stops_on_an_environment_without_torch(cpu_models_p
             errors="ModuleNotFoundError: No module named 'torch'\n",
             succeeded=False,
         )
+
+    assert list(system_dir.iterdir()) == []
+
+
+def test_the_cpu_models_phase_deletes_its_copy_of_the_script_when_the_job_cannot_run(
+    cpu_models_phase,
+):
+    run, _, system_dir = cpu_models_phase
+    registry = _registry((1, f"{E5_BASE[0]} at revision {E5_BASE[1]}"))
+
+    with pytest.raises(RuntimeError, match="job quota reached"):
+        run(registry, refusal=RuntimeError("job quota reached"))
+
+    assert list(system_dir.iterdir()) == []
 
 
 def test_embedding_dimension_loads_the_shallowest_model_directory(
