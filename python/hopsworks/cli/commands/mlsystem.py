@@ -269,6 +269,27 @@ def system_remove(ctx: click.Context, system: str) -> None:
     output.success(f"Removed {entry.get('name')} from the registry")
 
 
+def _authored(project: Any, planned: list) -> list[str]:
+    """A line for each semantic project of the plan whose root holds definitions members wrote, which the delete takes with it."""
+    from hopsworks.cli import teardown
+
+    lines = []
+    for asset in planned:
+        try:
+            files = teardown.authored_definitions(project, asset)
+        except Exception as exc:  # noqa: BLE001 - the listing informs, the delete goes on
+            lines.append(
+                f"could not list the definitions members wrote under the root of {asset}: {exc}"
+            )
+            continue
+        if files:
+            lines.append(
+                f"{asset} also holds definitions members wrote, deleted with its root: "
+                + ", ".join(files)
+            )
+    return lines
+
+
 @system_group.command("delete")
 @click.argument("system")
 @click.option(
@@ -332,6 +353,7 @@ def system_delete(
         teardown.require_data_owner(project)
     steps: list = []
     kept: list[str] = []
+    notes: list[str] = []
     doc: dict = {}
     directory = path or _local_dir(entry)
     slug = directory.name if directory else str(entry.get("name"))
@@ -359,6 +381,7 @@ def system_delete(
             others = _other_docs(entry)
             deleter = teardown.Deleter(project, others)
             planned, kept = teardown.plan(doc, slug, others)
+            notes = _authored(project, planned)
             steps = [(str(a), lambda a=a: deleter.delete(a)) for a in planned]
             if repo:
                 found = teardown.repo_of(doc)
@@ -387,6 +410,8 @@ def system_delete(
             click.echo(f"  {label}")
         for line in kept:
             click.echo(f"  {line}")
+        for line in notes:
+            click.echo(f"  {line}")
     if not yes and not output.JSON_MODE:
         click.confirm("Delete all of these?", abort=True)
     outcomes: list[dict] = []
@@ -407,6 +432,7 @@ def system_delete(
                 "system": entry.get("id"),
                 "steps": outcomes,
                 "kept": kept,
+                "notes": notes,
                 "failed": failed,
             }
         )

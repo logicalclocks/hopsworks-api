@@ -994,6 +994,301 @@ def test_only_the_semantic_projects_defined_in_the_systems_directory_are_deleted
     assert deleter.delete(asset) == "gone"
 
 
+def _recorded(slug: str) -> dict:
+    """An ontology system's system.yaml once its jobs recorded what they created (HWORKS-3744 plan D49)."""
+    doc = _ontology(slug)
+    stem = slug.replace("-", "_")
+    doc["env"] = {"status": "met", "name": "ontology-feb80439", "cloned": True}
+    doc["time_spine"] = {
+        "feature_group": "time_spine_day",
+        "version": 1,
+        "created": True,
+    }
+    doc["sources"] = {
+        "status": "met",
+        "catalogs": [
+            {
+                "catalog": "demo__sales_mysql",
+                "data_source": "sales_mysql",
+                "created": True,
+            },
+            {"catalog": "demo__crm", "data_source": "crm", "created": False},
+        ],
+        "mounts": [
+            {"feature_group": "sales_orders", "version": 1, "id": 17, "created": True},
+            {"feature_group": "sales_cities", "version": 1, "id": 16, "created": False},
+        ],
+    }
+    doc["semantic_project"] = {
+        "id": 4107,
+        "name": stem,
+        "root": f"Resources/ontology/{slug}/semantic",
+        "created": True,
+    }
+    return doc
+
+
+def test_the_inventory_takes_what_an_ontology_systems_jobs_recorded_as_created():
+    from hopsworks.cli import teardown
+
+    plan = [str(a) for a in teardown.inventory(_recorded("sales"), "sales")]
+
+    assert (
+        "semantic project sales (id 4107, root Resources/ontology/sales/semantic)"
+        in plan
+    )
+    assert not any("sales_*" in line and "semantic" in line for line in plan)
+    assert {
+        "time spine time_spine_day v1",
+        "mount sales_orders v1",
+        "catalog demo__sales_mysql",
+        "shared environment ontology-feb80439",
+    } <= set(plan)
+    # What the system found stays.
+    assert "mount sales_cities v1" not in plan
+    assert "catalog demo__crm" not in plan
+    kinds = [a.kind for a in teardown.inventory(_recorded("sales"), "sales")]
+    assert kinds.index("semantic project") < kinds.index("time spine")
+    assert (
+        kinds.index("mount")
+        < kinds.index("catalog")
+        < kinds.index("shared environment")
+    )
+
+
+def test_a_semantic_project_the_system_found_or_never_recorded_is_handled_apart():
+    from hopsworks.cli import teardown
+
+    found = _recorded("sales")
+    found["semantic_project"]["created"] = False
+    assert not any(
+        a.kind == "semantic project" for a in teardown.inventory(found, "sales")
+    )
+    # A system from before the record falls back to the name pattern.
+    assert "semantic project sales_* (if sales made it)" in [
+        str(a) for a in teardown.inventory(_ontology("sales"), "sales")
+    ]
+
+
+def test_what_another_system_reads_or_found_is_kept():
+    from hopsworks.cli import teardown
+
+    other = _recorded("hr")
+    other["sources"]["catalogs"] = [
+        {"catalog": "demo__sales_mysql", "data_source": "sales_mysql", "created": False}
+    ]
+    other["sources"]["mounts"] = [
+        {"feature_group": "sales_orders", "version": 1, "created": False}
+    ]
+    other["time_spine"]["created"] = False
+
+    assets, kept = teardown.plan(_recorded("sales"), "sales", {"hr": other})
+
+    names = {(a.kind, a.name) for a in assets}
+    for key in [
+        ("catalog", "demo__sales_mysql"),
+        ("mount", "sales_orders"),
+        ("time spine", "time_spine_day"),
+        ("shared environment", "ontology-feb80439"),
+    ]:
+        assert key not in names
+        assert any(line.startswith(f"kept {key[0]} {key[1]}") for line in kept), kept
+    # Recorded assets are the system's by its record, not by a description.
+    alone, _ = teardown.plan(_recorded("sales"), "sales", {})
+    assert all(a.owned_by is None for a in alone if a.kind in {"mount", "catalog"})
+
+
+def _layer(projects: list, deleted: list):
+    return SimpleNamespace(
+        get_project=lambda name: next((p for p in projects if p.name == name), None),
+        get_projects=lambda: list(projects),
+        delete_project=deleted.append,
+    )
+
+
+@pytest.mark.parametrize(
+    ("found", "outcome"),
+    [
+        ((4107, "/Projects/demo/Resources/ontology/sales/semantic"), "deleted"),
+        ((4107, "hdfs:///Projects/demo/Resources/ontology/sales/semantic/"), "deleted"),
+        ((5000, "/Projects/demo/Resources/ontology/sales/semantic"), "now id 5000"),
+        ((4107, "/Projects/demo/Resources/semantic/sales"), "its root is now"),
+        (None, "gone"),
+    ],
+)
+def test_the_recorded_semantic_project_is_deleted_only_while_it_is_the_recorded_one(
+    found, outcome
+):
+    from hopsworks.cli import teardown
+
+    projects = (
+        []
+        if found is None
+        else [SimpleNamespace(name="sales", id=found[0], root_path=found[1])]
+    )
+    deleted = []
+    deleter = teardown.Deleter(
+        SimpleNamespace(get_semantic_layer_api=lambda: _layer(projects, deleted))
+    )
+    [asset] = [
+        a
+        for a in teardown.inventory(_recorded("sales"), "sales")
+        if a.kind == "semantic project"
+    ]
+
+    assert outcome in deleter.delete(asset)
+    assert deleted == (["sales"] if outcome == "deleted" else [])
+
+
+def test_the_time_spine_stays_while_another_semantic_project_is_left():
+    from hopsworks.cli import teardown
+
+    deleted = []
+    spine = SimpleNamespace(
+        name="time_spine_day", version=1, delete=lambda: deleted.append(1)
+    )
+    projects = [SimpleNamespace(name="s1_wwi")]
+    project = SimpleNamespace(
+        get_semantic_layer_api=lambda: _layer(projects, []),
+        get_feature_store=lambda: SimpleNamespace(
+            get_feature_group=lambda name, version: spine
+        ),
+    )
+    deleter = teardown.Deleter(project)
+    asset = teardown.Asset("time spine", "time_spine_day", 1)
+
+    assert deleter.delete(asset) == (
+        "kept time spine time_spine_day v1: the semantic projects s1_wwi may read it"
+    )
+    projects.clear()
+    assert deleter.delete(asset) == "deleted"
+    assert deleted == [1]
+
+
+@pytest.mark.parametrize("own_secret", [True, False])
+def test_a_created_catalog_goes_with_its_secret_when_it_is_the_callers(
+    monkeypatch, own_secret
+):
+    from hopsworks.cli import teardown
+    from hopsworks_common.core import secret_api
+
+    removed = []
+    secret = SimpleNamespace(delete=lambda: removed.append("secret"))
+    monkeypatch.setattr(
+        secret_api.SecretsApi,
+        "get_secret",
+        lambda self, name: (
+            secret
+            if own_secret and name == "trino_catalog_67_12_connection_password"
+            else None
+        ),
+    )
+    trino = SimpleNamespace(
+        get_catalog=lambda name: {"name": name, "creator": "meb10000"},
+        delete_catalog=lambda name: removed.append(name),
+    )
+    fs = SimpleNamespace(
+        id=67,
+        get_data_source=lambda name: SimpleNamespace(
+            storage_connector=SimpleNamespace(id=12)
+        ),
+    )
+    deleter = teardown.Deleter(
+        SimpleNamespace(
+            get_trino_catalog_api=lambda: trino, get_feature_store=lambda: fs
+        )
+    )
+    outcome = deleter.delete(
+        teardown.Asset("catalog", "demo__sales_mysql", record="sales_mysql")
+    )
+
+    assert removed[0] == "demo__sales_mysql"
+    if own_secret:
+        assert removed == ["demo__sales_mysql", "secret"]
+        assert outcome == (
+            "deleted, with its secret trino_catalog_67_12_connection_password"
+        )
+    else:
+        assert "is meb10000's to delete" in outcome
+
+
+def test_the_shared_environment_stays_while_anything_runs_in_it():
+    from hopsworks.cli import teardown
+
+    deleted = []
+    jobs = [
+        SimpleNamespace(
+            name="hr-ingest", config={"environmentName": "ontology-feb80439"}
+        )
+    ]
+    env = SimpleNamespace(delete=lambda: deleted.append("env"))
+    project = SimpleNamespace(
+        get_job_api=lambda: SimpleNamespace(get_jobs=lambda: list(jobs)),
+        get_app_api=lambda: SimpleNamespace(get_apps=list),
+        get_model_serving=lambda: SimpleNamespace(get_deployments=list),
+        get_environment_api=lambda: SimpleNamespace(get_environment=lambda name: env),
+    )
+    deleter = teardown.Deleter(project)
+    asset = teardown.Asset("shared environment", "ontology-feb80439")
+
+    assert deleter.delete(asset) == (
+        "kept shared environment ontology-feb80439: job hr-ingest runs in it"
+    )
+    jobs.clear()
+    assert deleter.delete(asset) == "deleted"
+    assert deleted == ["env"]
+
+
+def test_the_definitions_members_wrote_under_the_root_are_listed(monkeypatch):
+    from hopsworks.cli import teardown
+    from hopsworks_common import client
+
+    files = {
+        "files": [
+            {"path": "dbt_project.yml"},
+            {"path": "models/time_spine.yml"},
+            {"path": "models/generated.yml"},
+            {"path": "models/drafted/delivered_order_share.yml"},
+            {"path": "models/returns.yml"},
+            {"path": "models/finance/margin.yml"},
+        ]
+    }
+    asked = []
+
+    def send(method, path):
+        asked.append(path)
+        return files
+
+    monkeypatch.setattr(
+        client,
+        "_get_instance",
+        lambda: SimpleNamespace(_project_id=119, _send_request=send),
+    )
+    projects = [
+        SimpleNamespace(
+            name="sales", id=4107, root_path="Resources/ontology/sales/semantic"
+        )
+    ]
+    project = SimpleNamespace(get_semantic_layer_api=lambda: _layer(projects, []))
+    [asset] = [
+        a
+        for a in teardown.inventory(_recorded("sales"), "sales")
+        if a.kind == "semantic project"
+    ]
+
+    assert teardown.authored_definitions(project, asset) == [
+        "models/finance/margin.yml",
+        "models/returns.yml",
+    ]
+    assert asked == [["project", 119, "semantic", "projects", 4107, "files"]]
+    assert (
+        teardown.authored_definitions(
+            project, teardown.Asset("semantic project", "sales_*", owned_by="sales")
+        )
+        == []
+    )
+
+
 def test_deployments_another_ontology_system_names_are_kept():
     from hopsworks.cli import teardown
 

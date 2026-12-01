@@ -17,7 +17,7 @@
 
 The app serves the Auto-Ontology HTTP API under `/api` at `/hopsworks-api/pythonapp/<project>/<app>/`.
 The proxy admits a client that holds an API key or a JWT when it sends a proxy token, minted for that app, as the `proxy_session` cookie; the proxy then signs the caller's username for the app, which decides what the caller's project role may do.
-Only the project copy of the ontology graph is found without the app, through the dataset API, for a member who cannot mint the token.
+Only the project copy of the ontology graph is found without the app, through the dataset API, for a member who cannot mint the token, and the system's semantic project through the semantic layer, by its root.
 """
 
 from __future__ import annotations
@@ -33,7 +33,7 @@ from urllib.parse import quote
 import requests
 from hopsworks_common import client
 from hopsworks_common.client.exceptions import RestAPIError
-from hopsworks_common.core import dataset_api
+from hopsworks_common.core import dataset_api, semantic_layer_api
 
 
 if TYPE_CHECKING:
@@ -59,6 +59,11 @@ _DATABASES_PATH = "api/datasources/dbs"
 _GRAPH_PATH = "api/graph"
 _HISTORY_PATH = "api/graph/history"
 _RESTORE_PATH = "api/graph/restore"
+_DRAFT_PATH = "api/metric-drafts/{}"
+# A confirmation saves and compiles the drafted metric, then waits up to about a minute for the gateway to serve it.
+_CONFIRM_TIMEOUT_S = 300.0
+# The root the app gives the system's semantic project, relative to the project.
+_SEMANTIC_ROOT = "Resources/ontology/{}/semantic"
 # A restore copies and verifies the checkpoint, publishes it, and then copies and verifies every other accepted generation.
 _RESTORE_TIMEOUT_S = 900.0
 # A checkpoint id, alone or as its directory's name.
@@ -244,13 +249,14 @@ def _answer(events: Iterable[dict[str, Any]]) -> dict[str, Any]:
     """Fold the events of one turn into its answer.
 
     Returns:
-        `answer`, `sql`, `rows` (at most `MAX_ROWS`), `row_count` (before the cut), `truncated`, `reasoning` (one line per step), `chart` (the `charts` event's content, or None) and `sources` (where the answer came from and when: the ontology generation, each statement that ran with the tables it read and the feature groups they are mounted as, the analyses and models used, or None from an app that does not record them).
+        `answer`, `sql` (the SQL the semantic layer planned, which Trino ran), `rows` (at most `MAX_ROWS`), `row_count` (before the cut), `truncated`, `reasoning` (one line per step), `chart` (the `charts` event's content, or None), `sources` (where the answer came from and when: the ontology generation, the semantic query, the entity resolutions and the models used, or None from an app that does not record them), `semantic_query` (what the answer asked of the system's semantic project: its `kind`, `project`, `build` and `request`, or None) and `draft` (a metric drafted for a question no metric answers, with its `id`, `hash`, `words`, `definition` and `state`, or None).
 
     Raises:
         RuntimeError: The run reported an error, or ended without a result.
     """
     steps: list[str] = []
     sql = ""
+    planned = None
     result: dict[str, Any] | None = None
     chart = None
     sources = None
@@ -260,6 +266,7 @@ def _answer(events: Iterable[dict[str, Any]]) -> dict[str, Any]:
             steps.append(_step_line(event))
         elif kind == "sql":
             sql = str(event.get("sql") or "")
+            planned = event.get("semantic_query") or planned
         elif kind == "result":
             result = event.get("answer") or {}
             sources = event.get("sources")
@@ -273,6 +280,21 @@ def _answer(events: Iterable[dict[str, Any]]) -> dict[str, Any]:
         raise RuntimeError(
             "the run ended without an answer: it was cancelled, or the question does not map to the data"
         )
+    semantic = (
+        result.get("semantic_query") or (sources or {}).get("semantic_query") or planned
+    )
+    return {
+        **_folded(result, sql),
+        "reasoning": str(result.get("thoughts") or "\n".join(steps)),
+        "chart": chart,
+        "sources": sources,
+        "semantic_query": semantic,
+        "draft": result.get("draft") or (semantic or {}).get("draft"),
+    }
+
+
+def _folded(result: dict[str, Any], sql: str = "") -> dict[str, Any]:
+    """The text, SQL and rows of one answer as the app sends it, at most `MAX_ROWS` rows."""
     # A successful run puts its rows under sql_response_from_db; `result` only in the failure shape.
     rows = _rows(result.get("sql_response_from_db") or result.get("result"))
     return {
@@ -281,9 +303,110 @@ def _answer(events: Iterable[dict[str, Any]]) -> dict[str, Any]:
         "rows": rows[:MAX_ROWS],
         "row_count": len(rows),
         "truncated": len(rows) > MAX_ROWS,
-        "reasoning": str(result.get("thoughts") or "\n".join(steps)),
-        "chart": chart,
-        "sources": sources,
+    }
+
+
+def _draft_state(data: dict[str, Any]) -> dict[str, Any]:
+    """A drafted metric as the app answers it, and its question's answer once it is served.
+
+    Returns:
+        `draft` (`id`, `name`, `label`, `hash`, `words`, `definition`, `state`, `message`, `build_id`) and `answer`, None until the draft is `completed`, else `answer`, `sql`, `rows`, `row_count`, `truncated`, `semantic_query` and `error` (why the question did not run).
+    """
+    answer = data.get("answer")
+    if answer:
+        answer = {
+            **_folded(answer),
+            "semantic_query": answer.get("semantic_query"),
+            "error": answer.get("error"),
+        }
+    return {"draft": data["draft"], "answer": answer or None}
+
+
+def _draft(app_name: str, draft_id: str) -> dict[str, Any]:
+    """A metric chat drafted for the caller, and where its confirmation stands.
+
+    Raises:
+        hopsworks.client.exceptions.RestAPIError: The app refused: 404 for a draft that is not the caller's or does not exist.
+    """
+    path = _DRAFT_PATH.format(quote(draft_id, safe=""))
+    return _draft_state(_get(app_name, path)["data"])
+
+
+def _confirm_draft(
+    app_name: str,
+    draft_id: str,
+    definition_hash: str,
+    timeout: float = _CONFIRM_TIMEOUT_S,
+) -> dict[str, Any]:
+    """Add a metric chat drafted for the caller to the system's semantic project, and answer the question it was drafted for.
+
+    `definition_hash` is the hash chat showed with the draft: what is confirmed.
+    Repeating the call answers with where the first one left the draft and runs nothing again.
+
+    Raises:
+        hopsworks.client.exceptions.RestAPIError: The app refused: 404 for a draft that is not the caller's or does not exist, 409 for another hash or while another draft is being added.
+    """
+    path = _DRAFT_PATH.format(quote(draft_id, safe="")) + "/confirm"
+    response = _request(
+        "POST",
+        app_name,
+        path,
+        body={"hash": definition_hash},
+        timeout=(30.0, timeout),
+    )
+    return _draft_state(response.json()["data"])
+
+
+def _term_metrics(app_name: str, term_id: str) -> dict[str, Any]:
+    """The metrics of the system's served build that read a term's tables, and the group-bys over their columns.
+
+    Returns:
+        `metrics` (`id`, `name`, `label`, `description`, `type`, `origin`) and `dimensions` (`column_id`, `column_name`, `table_id`, `table_name`, `dimension`).
+
+    Raises:
+        hopsworks.client.exceptions.RestAPIError: The app or its proxy refused the request.
+    """
+    return _get(app_name, f"api/terms/{quote(term_id, safe='')}/metrics")["data"]
+
+
+def _semantic_project(app_name: str) -> Any:
+    """The system's semantic project, found by the root the app gives it, which any member of the project can list.
+
+    Raises:
+        RuntimeError: The project has no semantic project with that root.
+        hopsworks.client.exceptions.RestAPIError: The semantic layer refused the listing, for example because it is off.
+    """
+    root = _SEMANTIC_ROOT.format(app_name)
+    for found in semantic_layer_api.SemanticLayerApi().get_projects():
+        if _project_relative(found.root_path) == root:
+            return found
+    raise RuntimeError(
+        f"the project has no semantic project rooted at {root}: "
+        f"{app_name}'s compile job generates it"
+    )
+
+
+def _project_relative(path: str | None) -> str:
+    return re.sub(r"^(?:hdfs://[^/]*)?/*(?:Projects/[^/]+/)?", "", path or "").rstrip(
+        "/"
+    )
+
+
+def _metrics(app_name: str) -> dict[str, Any]:
+    """Every metric the system's semantic project serves, read from the semantic layer.
+
+    Returns:
+        `project`, `build` (the build served) and `metrics`, each with `name`, `label`, `description`, `type`, `agg`, `queryable_granularities`, `requires_metric_time`, `filter` and `tags`.
+
+    Raises:
+        RuntimeError: The project has no semantic project of the system.
+        hopsworks.client.exceptions.SemanticLayerException: The gateway refused, for example because no build is valid yet.
+    """
+    project = _semantic_project(app_name)
+    return {
+        "project": project.name,
+        "build": project.serving().build_id,
+        "metrics": [metric.to_dict() for metric in project.list_metrics()],
     }
 
 
@@ -532,12 +655,13 @@ def _probe(app_name: str, path: str) -> Any:
 
 
 def _readiness(app_name: str) -> dict[str, Any]:
-    """Whether the app can answer questions: a compiled ontology, a source to run SQL on, and an ingested catalog.
+    """Whether the app can answer questions: a compiled ontology, an ingested source, and a catalog of it.
 
+    A source is a data source's mounted tables or feature groups picked directly, so a system of feature groups alone is ready.
     A fact the caller may not read is listed under `unverified`, not as a blocker.
 
     Returns:
-        `ready`, `ontology_compiled`, `can_execute_sql`, `catalog_present` (each None when unverified), `databases`, `blockers` and `unverified`.
+        `ready`, `ontology_compiled`, `sources_ingested`, `catalog_present` (each None when unverified), `sources`, `databases`, `blockers` and `unverified`.
     """
     return _summarise(
         _probe(app_name, _STATUS_PATH),
@@ -553,7 +677,7 @@ def _summarise(status: Any, sources: Any, databases: Any) -> dict[str, Any]:
     compiled: bool | None
     if status is _UNVERIFIED:
         blockers.append(
-            "Your role in the project cannot use chat in this app, which runs SQL on the data sources; "
+            "Your role in the project cannot use chat in this app, which answers with the login of the member who runs it; "
             "only Data owners and Data scientists can ask questions."
         )
         compiled = None
@@ -569,22 +693,27 @@ def _summarise(status: Any, sources: Any, databases: Any) -> dict[str, Any]:
                 "The ontology is not compiled yet: run the system's compile job, or Compile in the app."
             )
 
-    can_execute: bool | None
+    ingested: bool | None
+    source_names: list[str] = []
     if sources is _UNVERIFIED:
         unverified.append(
-            f"Whether a data source is configured to run SQL on ({_SOURCES_PATH}) could not be checked."
+            f"Whether a source is ingested ({_SOURCES_PATH}) could not be checked."
         )
-        can_execute = None
+        ingested = None
     elif sources is None:
-        blockers.append(
-            f"The configured data sources ({_SOURCES_PATH}) could not be read."
-        )
-        can_execute = False
+        blockers.append(f"The ingested sources ({_SOURCES_PATH}) could not be read.")
+        ingested = False
     else:
-        can_execute = bool(sources)
-        if not can_execute:
+        # Each entry is a schema an ontology.yaml source filled: a data source, or the picked feature groups.
+        source_names = [
+            str(entry.get("schema"))
+            for entry in sources
+            if isinstance(entry, dict) and entry.get("schema") and entry.get("tables")
+        ]
+        ingested = bool(source_names)
+        if not ingested:
             blockers.append(
-                "No data source is configured, so generated SQL has nothing to run on: add one on the app's Sources page."
+                "No source is ingested yet: run the system's ingest job, whose log says why a source failed."
             )
 
     names: list[str] = []
@@ -612,8 +741,9 @@ def _summarise(status: Any, sources: Any, databases: Any) -> dict[str, Any]:
     return {
         "ready": not blockers,
         "ontology_compiled": compiled,
-        "can_execute_sql": can_execute,
+        "sources_ingested": ingested,
         "catalog_present": catalog,
+        "sources": source_names,
         "databases": names,
         "blockers": blockers,
         "unverified": unverified,

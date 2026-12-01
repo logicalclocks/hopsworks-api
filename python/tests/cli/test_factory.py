@@ -346,15 +346,22 @@ form:
     - id: sources
       title: Sources
       fields:
-        - id: sources
+        - id: data_sources
           type: list
           label: Data sources
           item_label: Data source
-          min_items: 1
           fields:
             - {id: name, type: text, label: Data source, required: true}
-            - {id: schemas, type: text, label: Schemas}
-            - {id: table_regex, type: text, label: Table regex}
+            - {id: tables, type: text, label: Tables}
+            - {id: exclude, type: text, label: Leave out}
+        - {id: feature_groups, type: feature_groups, label: Feature groups}
+        - {id: all_feature_groups, type: boolean, label: Every feature group, default: false}
+    - id: semantic
+      title: Semantic project
+      collapsed: true
+      fields:
+        - {id: semantic_project, type: text, label: Semantic project name}
+        - {id: semantic_mode, type: choice, label: Builds served, default: FOLLOW, options: [FOLLOW, PINNED]}
     - id: models
       title: Models
       collapsed: true
@@ -369,9 +376,10 @@ form:
         - {id: pii_detection, type: boolean, label: PII detection, default: false}
 phases:
   - {key: reqs, label: Requirements, minutes: 5}
+  - {key: env, label: Environment, minutes: 15}
   - {key: models, label: Models, minutes: 60}
   - {key: app, label: App, minutes: 10}
-  - {key: ingest, label: Ingest, minutes: 15}
+  - {key: sources, label: Sources, minutes: 20}
   - {key: compile, label: Compile, minutes: 60}
   - {key: verify, label: Verify, minutes: 10}
 build:

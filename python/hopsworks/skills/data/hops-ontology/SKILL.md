@@ -1,19 +1,22 @@
 ---
 name: hops-ontology
-description: Use when building an ontology system with the `ontology` factory or using one, an auto-generated business glossary and text-to-SQL chat over the project's SQL data sources (Auto-Ontology on Hopsworks). Auto-invoke on "ontology", "text-to-SQL", "ask my database", "business glossary", "hops ontology", "/hops-factory-ontology". Input data sources with SHARED credentials and a question; output a Python app, jobs, a relate graph store and a vectors store, and vLLM deployments, and answers with their SQL.
+description: Use when building an ontology system with the `ontology` factory or using one, an auto-generated business glossary and chat over the project's feature groups and SQL data sources, answered through the Hopsworks semantic layer (Auto-Ontology on Hopsworks). Auto-invoke on "ontology", "text-to-SQL", "ask my database", "business glossary", "hops ontology", "drafted metric", "/hops-factory-ontology". Input data sources with SHARED credentials or feature groups, and a question; output a Python app, jobs, a relate graph store and a vectors store, a semantic project, and answers with their semantic query and SQL.
 ---
 
 # Ontology systems
 
-An ontology system reads the metadata of the project's SQL data sources, compiles it with an LLM into business terms mapped to tables, columns and reviewed SQL, and answers questions about the data by writing and running SQL.
+An ontology system reads the project's feature groups, among them the tables of its SQL data sources mounted as external feature groups, compiles them with an LLM into business terms, generates a semantic project of metrics and dimensions over them, and answers questions about the data through the Hopsworks semantic layer.
 Each system of the `ontology` factory is one ontology, named by its slug:
 
 | Part | Name |
 | --- | --- |
-| Python environment, shared by the project's ontology systems | `ontology-<commit>`, a clone of `python-feature-pipeline` with the ontology app installed from the pinned commit |
+| Python environment | `python-feature-pipeline` when its image ships the ontology app at the pinned commit; otherwise `ontology-<commit>`, a clone of it with the app installed from that commit, shared by the project's ontology systems |
 | Python app (API, UI, chat) | `<slug>`, a custom app in that environment |
-| App tables (catalog, ontology, chats) | `<app table_prefix><table>` in the project's online database |
-| Jobs | `<slug>-ingest`, `<slug>-compile` (both scheduled), `<slug>-embed`, `<slug>-reset`, `<slug>-import`, `<slug>-resolve` |
+| App tables (settings, conversations, drafted metrics, the graph's history) | `<app table_prefix><table>` in the project's online database |
+| Jobs | `<slug>-ingest`, `<slug>-compile` (both scheduled), `<slug>-embed`, `<slug>-reset`, `<slug>-resolve` |
+| Sources | external feature groups mounted from a data source's tables, reached through the project's Trino catalog of the data source, and cached, stream or external feature groups picked directly; `system.yaml` records each catalog and mount with whether the system created it |
+| Semantic project | named in `ontology.yaml` (`<slug_>` by default), root `Resources/ontology/<slug>/semantic`, `FOLLOW` or `PINNED`, recorded in `system.yaml` by its id |
+| Time spine | `time_spine_day` v1, created by the build when the project has none |
 | Entity aliases (online feature groups) | `<slug_>_<term>_<key>_entity_alias` v1: every spelling of a term's entities in the sources, and the entity it names; `<slug_>_<term>_<key>_entity_vectors` v1: their embeddings, personal data left out. `<slug_>` is the slug with underscores, and `<key>` is 8 hex digits of the term's id, so a renamed term keeps its groups |
 | Ontology graph (relate) | the store: `checkpoint-<id>` directories in `relate/graph/` of the system's directory, which only the owner reads; the project's copy, which every member reads: `checkpoint-<generation>-v<version>-<id>` directories in `/hopsfs/Resources/ontology/<slug>/graph/` |
 | Ontology vectors (relate) | the vectors store: `checkpoint-<id>` directories in `relate/vectors/` of the system's directory, derived from the graph, which only the owner reads, since its text holds sample values; it is never copied to the project's copy |
@@ -22,44 +25,75 @@ Each system of the `ontology` factory is one ontology, named by its slug:
 In external mode the LLM or the embedding model is an OpenAI-compatible endpoint from the account variables (`LLM_URL`, `LLM_MODEL`, `LLM_API_KEY`, `EMBEDDING_URL`, `EMBEDDING_MODEL`, `EMBEDDING_API_KEY`) instead of a deployment.
 
 ## Contract
-- **Input:** data sources of type MySQL, PostgreSQL, ClickHouse, Snowflake or Databricks with SHARED credentials; for local models, a GPU node with time-slicing.
-- **Output:** a running app that answers questions with their SQL, and its catalog and ontology.
-- **Pre-condition:** a Data owner builds it (the example creates tables, and delete needs a Data owner); `hopsable_proxy_enabled` on the cluster for the CLI and MCP tools.
+- **Input:** SQL data sources with SHARED credentials of a type Trino reads (MySQL, PostgreSQL), feature groups of the project, or both; the semantic layer and Trino switched on; for local models, a GPU node with time-slicing.
+- **Output:** a running app that answers questions through the system's semantic project, with the semantic query and the SQL it planned, and drafts a metric for a question no metric answers.
+- **Pre-condition:** a Data owner builds it (the example creates tables, a new catalog needs a Data owner, and delete needs a Data owner); `hopsable_proxy_enabled` on the cluster for the CLI and MCP tools.
 
 ## Build one
 
 ```bash
 hops factory run ontology                          # asks the form's questions here
-hops factory run ontology --preset wwi-example     # the sales example: its own schema and data source
+hops factory run ontology --preset wwi-example     # the sales example: its own tables and data source
 ```
 
-Then `/hops-factory-ontology <slug>` in the system's directory builds it, phase by phase (reqs, models, app, ingest, compile, verify), from [references/auto_ontology/README.md](references/auto_ontology/README.md).
-The build copies the app and job launchers in [references/auto_ontology/](references/auto_ontology/) verbatim and writes only `ontology.yaml` from the answers: the code is the `auto_ontology` package the environment ships.
+Then `/hops-factory-ontology <slug>` in the system's directory builds it, phase by phase (reqs, env, models, app, sources, compile, verify), from [references/auto_ontology/README.md](references/auto_ontology/README.md).
+The build copies the app and job launchers in [references/auto_ontology/](references/auto_ontology/) verbatim and writes only `ontology.yaml` (schema version 2, [the template](references/auto_ontology/ontology.yaml.template)) from the answers: the code is the `auto_ontology` package the environment ships.
 
-A system built before this version keeps its ontology in the app's tables, with a `relate.db` beside `ontology.yaml` and a `<slug>-graph` job.
-It is not upgraded: its app refuses to start on the new environment.
+```yaml
+sources:
+  - data_source: sales_mysql                 # its tables, mounted as external feature groups
+    tables: [sales_orders, sales_order_lines]  # or all, with exclude: [tmp_*]
+  - feature_groups:                          # or all, with exclude
+      - {name: web_events, version: 2}
+semantic_project: {name: sales_ontology, mode: FOLLOW}   # or PINNED
+```
+
+`tables: all` over the project's own online database leaves out the tables of apps, agents and the platform, reads each feature group through its offline table instead of its online one, and stands for every feature group of the project unless a `feature_groups` entry is given.
+
+A system built before schema version 2, whose sources were the ontology's own connections, is not upgraded: its app refuses to start.
 Delete it with `hops factory system delete <slug> --assets` and build it again.
-A model export from its app, taken first, keeps the terms, SQL attributes, custom analyses and zones, under new ids, for an import into the new system; rules, tag assignments, groups, PQL analyses, acronyms and query history are not in it.
-
-A system built before its vectors moved to the vectors store is upgraded in place: the first start of its app or of one of its jobs on the new environment builds `relate/vectors/` from the accepted graph, and until then the chat answers that the vectors are being built.
-Its feature groups `<slug_>_data_objects` and `<slug_>_semantic` are no longer used: delete them with `hops fg delete <slug_>_data_objects --version 1` and `hops fg delete <slug_>_semantic --version 1`.
 
 ## Use one
 
 ```bash
 hops ontology status <slug>                                    # can it answer, and what blocks it; exits 1 when not
-hops ontology ask <slug> "Which state has the most customers, and how many?"  # the answer, its SQL and up to 100 rows
+hops ontology ask <slug> "Which state has the most customers, and how many?"  # the answer, its semantic query, its SQL and up to 100 rows
 hops ontology ask <slug> "And in Texas?" --conversation-id <uuid>  # a follow-up in a saved conversation
+hops ontology draft show <slug> <draft id>                     # a metric chat drafted for you, and where its confirmation stands
+hops ontology draft confirm <slug> <draft id> --hash <hash>    # add it to the semantic project and answer the question with it
 hops ontology checkpoint <slug>                                # the accepted checkpoint of the ontology graph, and where to read it
 hops ontology history <slug>                                   # the earlier generations a Data owner can restore
+hops semantic metrics <semantic project>                       # every metric the system's semantic project serves
 hops app url <slug>                                            # the app: catalog, terms, graph, chat
 ```
 
 The app is also the App view of the system on its Factory page, at `/hopsworks-api/pythonapp/<project>/<slug>/`.
-The MCP server (`hopsworks-mcp`) has the same reads as tools, each taking the slug as `system`: `check_readiness`, `search_terms`, `get_term`, `get_term_columns`, `get_term_sql_attributes`, `get_sql_attribute`, `describe_table`, `check_answerable` (a cheap pre-flight) and `ask_question` (slow: tens of seconds, steps reported as progress).
-Prefer a term's SQL attributes to inventing arithmetic, and check readiness when an answer comes back empty.
+
+Chat answers through the semantic layer, as the member who runs the app: it picks metrics, group-bys, filters and a time range from what the served build offers, or a listing of rows with no metric, and the semantic layer plans the SQL, which Trino runs.
+`hops ontology ask` prints the answer, the semantic query (its kind, the project and build, the metrics and the rest of the request), the planned SQL and the rows.
+A question no metric answers comes back with a drafted metric, `pending_confirmation`, in words and as YAML: only the member who asked sees it and confirms it, naming its hash.
+Confirmation saves it as `models/drafted/<metric>.yml` and compiles; it is then `completed` with the answer, `pending_promotion` in a `PINNED` project until a Data owner promotes the build, or `failed` with the semantic layer's message.
+A draft that computes a metric the project serves, or reads a column tagged as personal data, is refused with the reason.
+
+The MCP server (`hopsworks-mcp`) has the same reads as tools, each taking the slug as `system`: `check_readiness`, `search_terms`, `get_term`, `get_term_columns`, `get_term_metrics` (a term's metrics and dimensions), `list_metrics` (every metric of the system's semantic project), `describe_table`, `check_answerable` (a cheap pre-flight) and `ask_question` (slow: tens of seconds, steps reported as progress).
+Prefer a term's metrics to inventing arithmetic, and check readiness when an answer comes back empty.
 
 The CLI and the tools reach the app through the Hopsworks app proxy with a proxy token minted for the caller, so the app sees the caller's name and applies the caller's project role.
+
+## The semantic project
+
+Compile generates the system's semantic project from the ontology, in the dbt format, under `Resources/ontology/<slug>/semantic`:
+
+| File | Written by |
+| --- | --- |
+| `dbt_project.yml`, `models/time_spine.yml` | compile, once |
+| `models/generated.yml` | compile, replaced whole at every run: a semantic model per feature group, entities from keys and joins, dimensions from columns, the metrics the LLM proposes, the suggested questions as saved queries |
+| `models/drafted/<metric>.yml` | the app, when a member confirms a drafted metric |
+| any other file under `models/` | members, in Hopsworks; compile never touches it |
+
+No definition compile writes reads a column tagged as personal data, except a key as an entity and in the count of its own rows.
+A member adds or changes a definition in a file of their own under `models/`; it is compiled with the rest, and the graph mirrors the served build, so the app lists it with origin `authored` next to the `generated` and `drafted` ones.
+The graph's `Metric` nodes, with `READS` to the tables and columns they read, and each column's `dimension` mirror the served build.
 
 ## Query the ontology graph
 
@@ -89,7 +123,7 @@ import relate
 
 graph = json.loads(subprocess.run(["hops", "ontology", "checkpoint", "<slug>", "--json"], capture_output=True, text=True, check=True).stdout)
 db = relate.connect(graph["owner_path"], read_only=True)  # loads the generation into memory once
-for row in db.execute("MATCH (c:Column)-[:FOREIGN_KEY]->(k:Column)<-[:CONTAINS]-(t:Table) RETURN c.name AS column, t.name AS references"):
+for row in db.execute("MATCH (m:Metric)-[:READS]->(t:Table) RETURN m.name AS metric, m.origin AS origin, t.name AS reads"):
     print(row)
 db.close()
 ```
@@ -103,7 +137,7 @@ db.close()
 
 The history keeps earlier generations of the graph: the last five, every one younger than an hour, and the last of each of the previous seven days.
 A job deletes the directories of the others.
-A Data owner lists the generations still there and publishes one of them again as the newest, after a bad import or reset for example:
+A Data owner lists the generations still there and publishes one of them again as the newest, after a bad reset for example:
 
 ```bash
 hops ontology history <slug>                     # newest first: checkpoint id, generation, state, when it was accepted, what it was restored from
@@ -122,9 +156,9 @@ hops ontology restore <slug> <checkpoint id>     # publish that generation again
 
 | Project role | In the app |
 | --- | --- |
-| Data owner | everything: sources, compilation and PII settings, reset, import and export, restore, tags and rules, prompts, analytics, chat |
-| Data scientist | read, catalog edits, saved analyses, chat |
-| Observer, Feature store restricted | the catalog and tags, read-only, without sample values; no chat, since chat runs SQL on the data sources |
+| Data owner | everything: compilation and PII settings, reset, restore, tags and rules, prompts, analytics, chat, drafted metrics |
+| Data scientist | read, catalog edits, saved analyses, chat, drafted metrics |
+| Observer, Feature store restricted | the catalog and tags, read-only, without sample values; no chat, since chat answers with the login of the member who runs the app |
 | Not a member | refused |
 
 Only Data owners and Data scientists can mint the proxy token, so only they can use `hops ontology` and the MCP tools; `hops ontology checkpoint` alone also answers an Observer, from the project's copy.
@@ -132,19 +166,28 @@ Only Data owners and Data scientists can mint the proxy token, so only they can 
 ## When it does not answer
 
 - **409 not compiled:** run `hops job run <slug>-compile --wait`, then `hops job run <slug>-embed --wait`.
-- **No database ingested:** `hops job run <slug>-ingest --wait`; its log says which source failed.
+- **No source ingested:** `hops job run <slug>-ingest --wait`; its log says which source failed, and why its sources stage stopped (a catalog Trino has not loaded yet, a catalog a Data scientist may not create, a changed key of a mount).
+- **The semantic project serves no build:** `hops semantic builds <semantic project>` shows the builds and their issues; in `PINNED` a Data owner promotes one.
 - **App not serving:** `hops app logs <slug>`, then `hops app start <slug>`.
 - **An answer from stale terms:** an edit in the app reaches the vectors once it is saved; an object whose embedding failed is left out of searches until the app or `<slug>-embed` embeds it again.
 - **A stale graph:** an edit in the app is in the accepted checkpoint once it is saved, and a job's work once the job publishes it; the project's copy follows when a job ends.
-- **The app does not start, and its log says the system was built with the earlier layout:** delete the system and build it again (Build one).
+- **The app does not start, and its log says the system was built with an earlier layout:** delete the system and build it again (Build one).
 
 ## Delete
 
-`hops factory system delete <slug> --assets` deletes the app, the jobs, the feature groups, the semantic projects whose definitions are in the system's directory, the system's directory with the graph store and the vectors store in it, and the project's copy of the graph in `Resources/ontology/<slug>`.
-Of the entity resolution groups, it deletes only those whose description says `ontology system <slug>; term <term id>` with this system's slug and that no other system's `system.yaml` names, so a system whose slug extends this one's (`sales-eu` for `sales`) keeps its own.
-The shared models and deployments stay while another system names them, and go with the last one only when their description names it.
+`hops factory system delete <slug> --assets` deletes what `system.yaml` says the system created, after listing it:
+
+- the app and its tables, the jobs, and the entity resolution groups (only those whose description says `ontology system <slug>; term <term id>` with this system's slug and that no other system's `system.yaml` names, so a system whose slug extends this one's, `sales-eu` for `sales`, keeps its own);
+- the semantic project, by the id `system.yaml` records and only while the project of that name still has that id and root, and the definitions members wrote under its root, which the delete lists before it asks;
+- the Trino catalogs and the mounted feature groups the system created, never those it found, and a deleted catalog's connection secret when it is among the caller's secrets (else the delete says whose it is);
+- the time spine when the system created it and no other semantic project is left;
+- a cloned `ontology-<commit>` environment when no other system names it and no job, app or deployment runs in it (never `python-feature-pipeline`);
+- the system's directory with the graph store and the vectors store in it, and `Resources/ontology/<slug>`, the project's copy of the graph and the semantic project's root.
+
+The data sources and the example's tables are kept, and so are the shared models and deployments while another system names them; they go with the last one only when their description names it.
 
 ## Next steps
 - [hops-factory](../../platform/hops-factory/SKILL.md): the factory definitions and `hops factory system`.
 - [hops-data-sources](../hops-data-sources/SKILL.md): creating the SQL data sources an ontology reads.
+- [hops-semantic](../hops-semantic/SKILL.md): the semantic layer the system's semantic project lives in.
 - [hops-app](../../dashboards/hops-app/SKILL.md): the custom app the system runs.

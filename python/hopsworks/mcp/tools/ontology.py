@@ -15,8 +15,8 @@
 #
 """Tools that ask an `ontology` factory system about its data.
 
-The surface is the one the auto-ontology MCP server (Apache-2.0) publishes: the business glossary and table reads, a cheap coverage check, the text-to-SQL turn and a readiness verdict.
-Every tool names the system by its slug, which is also its app's name, and reaches the app through the Hopsworks app proxy as the logged-in member, so the member's project role decides what the app allows.
+The surface follows the one the auto-ontology MCP server (Apache-2.0) publishes: the business glossary and table reads, a cheap coverage check, a question answered through the system's semantic project and a readiness verdict, with the metrics of the semantic project where that server had SQL attributes.
+Every tool names the system by its slug, which is also its app's name, and reaches the app through the Hopsworks app proxy as the logged-in member, so the member's project role decides what the app allows; `list_system_metrics` reads the semantic layer as that member.
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ from fastmcp import (
 from fastmcp.exceptions import ToolError
 from hopsworks.mcp.models.ontology import OntologyAnswer, OntologyReadiness
 from hopsworks.mcp.utils.tags import TAGS
-from hopsworks_common.client.exceptions import RestAPIError
+from hopsworks_common.client.exceptions import RestAPIError, SemanticLayerException
 from hopsworks_common.core import ontology_api
 
 
@@ -64,8 +64,8 @@ class OntologyTools:
             self.search_terms,
             self.get_term,
             self.get_term_columns,
-            self.get_term_sql_attributes,
-            self.get_sql_attribute,
+            self.get_term_metrics,
+            self.list_system_metrics,
             self.describe_table,
             self.check_answerable,
             self.ask_question,
@@ -82,7 +82,7 @@ class OntologyTools:
     ) -> Any:
         """Search the business glossary of an ontology system.
 
-        Terms are the business concepts compiled over the system's data sources, such as Customer, Open Order or Net Revenue, each mapped to columns and SQL expressions.
+        Terms are the business concepts compiled over the system's feature groups, such as Customer, Open Order or Net Revenue, each mapped to columns and to the metrics of the system's semantic project.
         Use this first to learn what a business word means in this system before asking a question that depends on it.
 
         Parameters:
@@ -142,46 +142,35 @@ class OntologyTools:
             {"skip": skip, "limit": limit},
         )
 
-    async def get_term_sql_attributes(
-        self,
-        system: str,
-        term_id: str,
-        skip: int | None = None,
-        limit: int | None = None,
-    ) -> Any:
-        """List the reviewed SQL expressions under a glossary term, such as a margin, a ratio or a rolling total.
+    async def get_term_metrics(self, system: str, term_id: str) -> Any:
+        """List the metrics of the system's semantic project that read a glossary term's tables, and the dimensions over their columns.
 
-        Prefer one of these to writing the arithmetic yourself.
+        Prefer one of these metrics to writing the arithmetic yourself; the dimensions, such as `order__status`, are what a question can group and filter its metrics by.
 
         Parameters:
             system: The ontology system's slug, also its app's name.
             term_id: The term's id, from search_terms.
-            skip: Rows to skip before the page starts.
-            limit: Page size, at most 100; every row when omitted.
 
         Returns:
-            The term's SQL attributes.
+            `metrics`, each with its name, label, description, type and origin (generated, drafted or authored), and `dimensions`, each with its column, table and group-by name.
         """
-        return await _call(
-            system,
-            ontology_api._get,
-            f"api/terms/{quote(term_id, safe='')}/sql-attributes",
-            {"skip": skip, "limit": limit},
-        )
+        return await _call(system, ontology_api._term_metrics, term_id)
 
-    async def get_sql_attribute(self, system: str, attr_id: str) -> Any:
-        """Fetch one SQL attribute: its expression, the term it belongs to and what it is for.
+    async def list_system_metrics(self, system: str) -> Any:
+        """List every metric the system's semantic project serves, read from the Hopsworks semantic layer.
+
+        The semantic project is the one the system's compile job generates, with the metrics members drafted or wrote; query it by name with the semantic layer tools.
 
         Parameters:
             system: The ontology system's slug, also its app's name.
-            attr_id: The SQL attribute's id.
 
         Returns:
-            The SQL attribute.
+            The semantic project's name, the build it serves and its metrics, each with its name, label, description, type and the grains its time can be grouped by.
         """
-        return await _call(
-            system, ontology_api._get, f"api/sql-attributes/{quote(attr_id, safe='')}"
-        )
+        try:
+            return await asyncio.to_thread(ontology_api._metrics, system)
+        except (RestAPIError, SemanticLayerException, RuntimeError) as exc:
+            raise ToolError(f"{system}: {exc}") from exc
 
     async def describe_table(
         self,
@@ -190,7 +179,7 @@ class OntologyTools:
         skip: int | None = None,
         limit: int | None = None,
     ) -> Any:
-        """Describe one table in full: its columns, the glossary terms that reference it and the SQL attributes over it.
+        """Describe one table, a feature group of the system, through the glossary terms that reference it and their columns.
 
         Parameters:
             system: The ontology system's slug, also its app's name.
@@ -238,10 +227,11 @@ class OntologyTools:
         evidence: str | None = None,
         ctx: Context | None = None,
     ) -> OntologyAnswer:
-        """Ask an ontology system a question about its data: it resolves the question against its ontology, writes SQL, runs it and returns the answer with the SQL and the rows.
+        """Ask an ontology system a question about its data: it resolves the question against its ontology, queries the system's semantic project and returns the answer with the semantic query, the SQL the semantic layer planned and the rows.
 
-        It takes many model calls, typically tens of seconds, so use check_answerable first when unsure the question is in scope, and ask one well-formed question rather than several narrow ones.
-        Each step the agent takes is reported as progress.
+        It takes several model calls, typically tens of seconds, so use check_answerable first when unsure the question is in scope, and ask one well-formed question rather than several narrow ones.
+        Each step is reported as progress.
+        A question no metric answers comes back with a drafted metric, which only the member who asked confirms, in the app or with `hops ontology draft confirm`.
         Observers and Feature store restricted members get no chat.
 
         Parameters:
@@ -252,7 +242,7 @@ class OntologyTools:
             ctx: The MCP context, provided automatically.
 
         Returns:
-            The answer, its SQL and at most 100 rows.
+            The answer, its semantic query, its SQL, at most 100 rows, and a drafted metric when no metric answers it.
         """
         events = ontology_api._ask(system, question, conversation_id, evidence)
         received: list[dict[str, Any]] = []
@@ -275,7 +265,7 @@ class OntologyTools:
             raise ToolError(f"{system}: {exc}") from exc
 
     async def check_readiness(self, system: str) -> OntologyReadiness:
-        """Report whether an ontology system can answer questions: an ingested catalog, a data source to run SQL on, and a compiled ontology are all required.
+        """Report whether an ontology system can answer questions: an ingested source, a catalog of it and a compiled ontology are all required.
 
         Use it before the first question to an unfamiliar system, and whenever ask_question comes back empty: it separates a system that is not set up from a question that was not understood.
         Facts the caller may not read are listed as unverified, not as blockers.
