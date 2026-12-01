@@ -207,6 +207,7 @@ class ServingEngine:
     ):
         if await_status > 0:
             sleep_seconds = 5
+            state = None
             for _ in range(max(1, math.ceil(await_status / sleep_seconds))):
                 time.sleep(sleep_seconds)
                 state = deployment_instance.get_state()
@@ -237,8 +238,14 @@ class ServingEngine:
                             + "')`"
                         )
                     raise ModelServingException(error_msg)
+            last = ""
+            if state is not None:
+                last = f"Deployment is still {state.status}"
+                reason = state.condition.reason if state.condition else None
+                last += f": {reason}. " if reason else ". "
             raise ModelServingException(
-                "Deployment has not reached the desired status within the expected awaiting time. Check the current status by using `.get_state()`, "
+                last
+                + "Deployment has not reached the desired status within the expected awaiting time. Check the current status by using `.get_state()`, "
                 "explore the server logs using `.get_logs()` or set a higher value for await_"
                 + status.lower()
             )
