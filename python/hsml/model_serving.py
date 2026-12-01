@@ -1232,9 +1232,6 @@ class ModelServing:
         Keyword arguments are passed to `openai.OpenAI`, for example `timeout` or `max_retries`.
         `base_url` and `api_key` are set by Hopsworks and cannot be passed.
 
-        Parameters:
-            **kwargs: Passed to `openai.OpenAI`.
-
         Returns:
             The OpenAI client and the model name to pass as `model` in each request.
 

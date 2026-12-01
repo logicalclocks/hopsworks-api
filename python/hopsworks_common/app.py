@@ -96,7 +96,7 @@ class App:
         cold_start_timeout_seconds=None,
         agent_deployment_id=None,
         agent_chat_app=None,
-        llm=None,
+        llm: dict[str, str] | None = None,
         **kwargs,
     ):
         self._job_id = job_id

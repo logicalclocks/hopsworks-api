@@ -1339,7 +1339,7 @@ class Predictor(DeployableComponent):
         return self._llm
 
     @llm.setter
-    def llm(self, llm: dict[str, str] | None):
+    def llm(self, llm: dict[str, str] | None) -> None:
         self._llm = util._normalize_llm_pick(llm, allow_default=True)
 
     @public
