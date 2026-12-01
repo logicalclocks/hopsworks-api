@@ -345,3 +345,36 @@ class TestWhereAnEndpointIsReached:
     def test_a_scheme_that_is_neither_is_not_taken(self):
         endpoint = self._endpoint([("HTTP", 80)], scheme="ftp")
         assert endpoint._get_scheme() == "http"
+
+
+class TestWhatASerializedEndpointKeeps:
+    def test_the_protocol_and_the_url_hopsworks_stated_survive_a_round_trip(self):
+        from hsml.inference_endpoint import InferenceEndpoint
+
+        stated = {
+            "type": "LOAD_BALANCER",
+            "hosts": ["inference.example.com"],
+            "ports": [{"name": "HTTPS", "number": 443}],
+            "scheme": "https",
+            "url": "https://inference.example.com",
+        }
+        endpoint = InferenceEndpoint.from_response_json(stated)
+        again = InferenceEndpoint.from_response_json(endpoint.to_dict())
+        assert again.to_dict() == stated
+        assert again._get_scheme() == "https"
+        assert again._get_scheme_port().number == 443
+
+    def test_an_endpoint_of_an_older_hopsworks_serializes_without_them_set(self):
+        from hsml.inference_endpoint import InferenceEndpoint
+
+        endpoint = InferenceEndpoint.from_response_json(
+            {
+                "type": "LOAD_BALANCER",
+                "hosts": ["10.0.0.120"],
+                "ports": [{"name": "HTTP", "number": 80}],
+            }
+        )
+        kept = endpoint.to_dict()
+        assert kept["scheme"] is None
+        assert kept["url"] is None
+        assert endpoint._get_scheme() == "http"

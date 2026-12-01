@@ -18,6 +18,7 @@ import random
 
 import humps
 from hopsworks_common import util
+from hopsworks_common.constants import INFERENCE_ENDPOINTS
 
 
 class InferenceEndpointPort:
@@ -67,6 +68,13 @@ class InferenceEndpointPort:
         return f"InferenceEndpointPort(name: {self._name!r})"
 
 
+#: The name of the port each protocol is served on.
+_PORT_OF_SCHEME = {
+    "http": INFERENCE_ENDPOINTS.PORT_NAME_HTTP,
+    "https": INFERENCE_ENDPOINTS.PORT_NAME_HTTPS,
+}
+
+
 class InferenceEndpoint:
     """Inference endpoint available in the current project for model inference.
 
@@ -98,13 +106,14 @@ class InferenceEndpoint:
 
         Hopsworks says which since 5.3; for an older one it is worked out from the ports, as before: `https` when the endpoint has a port by that name, else `http`.
         """
-        if self._scheme in ("http", "https"):
+        if self._scheme in _PORT_OF_SCHEME:
             return self._scheme
-        return "https" if self._get_port("HTTPS") is not None else "http"
+        https = self._get_port(INFERENCE_ENDPOINTS.PORT_NAME_HTTPS)
+        return "https" if https is not None else "http"
 
     def _get_scheme_port(self) -> InferenceEndpointPort | None:
         """The port of the protocol the endpoint is reached over."""
-        return self._get_port(self._get_scheme().upper())
+        return self._get_port(_PORT_OF_SCHEME[self._get_scheme()])
 
     def _get_any_host(self):
         """Get any host available."""
@@ -156,6 +165,8 @@ class InferenceEndpoint:
             "type": self._type,
             "hosts": self._hosts,
             "ports": [port.to_dict() for port in self._ports],
+            "scheme": self._scheme,
+            "url": self._url,
         }
 
     @property
