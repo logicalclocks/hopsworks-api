@@ -18,6 +18,7 @@ llm:                                         # the strong role; the README lists
   mode: <requirements.llm_mode>              # gateway | external | local
   deployment: nemotronllm
   model: null                                # gateway: requirements.llm_gateway_model; external: LLM_MODEL is read
+  vision_model: null                         # requirements.vision_model; null reads scanned pages with the model above
 # llm_fast:                                  # the cheap role; only when its mode or gateway model differs from llm's
 #   mode: <requirements.llm_fast_mode>       # without this block the cheap role takes llm's mode and model
 #   deployment: nemotronllm
@@ -28,6 +29,13 @@ sources:
     exclude: []                              # only with tables: all; names or patterns such as tmp_*
   - feature_groups:                          # the picked feature groups; drop the entry when none is picked
       - {name: <feature group>, version: <version>}
+documents:                                   # one entry per requirements.documents item; drop the key when there is none
+  - path: <documents entry path>             # a project directory, read with its subdirectories, or one file
+    kinds: [glossary, guide]                 # the entry's kinds: [glossary], [guide] or both
+    scan: false                              # the entry's scan
+    include: []                              # the entry's include split on commas; drop it when empty
+    exclude: []                              # the entry's exclude split on commas; drop it when empty
+    language: null                           # the entry's language, such as sv; drop it when empty
 semantic_project:
   name: <requirements.semantic_project, or the slug with underscores>
   mode: <requirements.semantic_mode>         # FOLLOW | PINNED

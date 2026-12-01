@@ -1,6 +1,6 @@
 ---
 name: hops-ontology
-description: Use when building an ontology system with the `ontology` factory or using one, an auto-generated business glossary and chat over the project's feature groups and SQL data sources, answered through the Hopsworks semantic layer (Auto-Ontology on Hopsworks). Auto-invoke on "ontology", "text-to-SQL", "ask my database", "business glossary", "hops ontology", "drafted metric", "/hops-factory-ontology". Input data sources with SHARED credentials or feature groups, and a question; output a Python app, jobs, a relate graph store and a vectors store, a semantic project, an embedding model from the Model Registry that the app and the jobs load on CPU by default, vLLM deployments only for models set to local, a CPU embedding deployment only for embeddings set to deployment, and answers with their semantic query and SQL.
+description: Use when building an ontology system with the `ontology` factory or using one, an auto-generated business glossary and chat over the project's feature groups and SQL data sources, answered through the Hopsworks semantic layer (Auto-Ontology on Hopsworks). Auto-invoke on "ontology", "text-to-SQL", "ask my database", "business glossary", "hops ontology", "drafted metric", "/hops-factory-ontology". Input data sources with SHARED credentials or feature groups, glossaries and guides in project directories, and a question; output a Python app, jobs, a relate graph store and a vectors store, a semantic project, an embedding model from the Model Registry that the app and the jobs load on CPU by default, vLLM deployments only for models set to local, a CPU embedding deployment only for embeddings set to deployment, and answers with their semantic query and SQL.
 ---
 
 # Ontology systems
@@ -13,10 +13,11 @@ Each system of the `ontology` factory is one ontology, named by its slug:
 | Python environment | `python-feature-pipeline` when its image ships the ontology app at the pinned commit; otherwise `ontology-<commit>`, a clone of it with the app installed from that commit, shared by the project's ontology systems |
 | Python app (API, UI, chat) | `<slug>`, a custom app in that environment |
 | App tables (settings, conversations, drafted metrics, the graph's history) | `<app table_prefix><table>` in the project's online database |
-| Jobs | `<slug>-ingest`, `<slug>-compile` (both scheduled), `<slug>-embed`, `<slug>-reset`, `<slug>-resolve` |
+| Jobs | `<slug>-ingest`, `<slug>-compile` (both scheduled), `<slug>-embed`, `<slug>-reset`, `<slug>-resolve`, and with documents `<slug>-documents` (scheduled) |
 | Sources | external feature groups mounted from a data source's tables, reached through the project's Trino catalog of the data source, and cached, stream or external feature groups picked directly; `system.yaml` records each catalog and mount with whether the system created it |
 | Semantic project | named in `ontology.yaml` (`<slug_>` by default), root `Resources/ontology/<slug>/semantic`, `FOLLOW` or `PINNED`, recorded in `system.yaml` by its id |
 | Time spine | `time_spine_day` v1, created by the build when the project has none |
+| Documents (online feature groups), only with documents | `<slug_>_passages` v1: the documents' passages and their embeddings, in an embedding index; `<slug_>_documents` v1: one row per file; `<slug_>_document_pages` v1: the PDF pages without text, skipped or scanned; `system.yaml` records them under `documents.writes` |
 | Entity aliases (online feature groups) | `<slug_>_<term>_<key>_entity_alias` v1: every spelling of a term's entities in the sources, and the entity it names; `<slug_>_<term>_<key>_entity_vectors` v1: their embeddings, personal data left out. `<slug_>` is the slug with underscores, and `<key>` is 8 hex digits of the term's id, so a renamed term keeps its groups |
 | Ontology graph (relate) | the store: `checkpoint-<id>` directories in `relate/graph/` of the system's directory, which only the owner reads; the project's copy, which every member reads: `checkpoint-<generation>-v<version>-<id>` directories in `/hopsfs/Resources/ontology/<slug>/graph/` |
 | Ontology vectors (relate) | the vectors store: `checkpoint-<id>` directories in `relate/vectors/` of the system's directory, derived from the graph, which only the owner reads, since its text holds sample values; it is never copied to the project's copy |
@@ -52,7 +53,7 @@ hops factory run ontology                          # asks the form's questions h
 hops factory run ontology --preset wwi-example     # the sales example: its own tables and data source
 ```
 
-Then `/hops-factory-ontology <slug>` in the system's directory builds it, phase by phase (reqs, env, models, app, sources, compile, verify), from [references/auto_ontology/README.md](references/auto_ontology/README.md).
+Then `/hops-factory-ontology <slug>` in the system's directory builds it, phase by phase (reqs, env, models, app, sources, documents, compile, verify), from [references/auto_ontology/README.md](references/auto_ontology/README.md).
 The build copies the app and job launchers in [references/auto_ontology/](references/auto_ontology/) verbatim and writes only `ontology.yaml` (schema version 2, [the template](references/auto_ontology/ontology.yaml.template)) from the answers: the code is the `auto_ontology` package the environment ships.
 
 ```yaml
@@ -65,6 +66,21 @@ semantic_project: {name: sales_ontology, mode: FOLLOW}   # or PINNED
 ```
 
 `tables: all` over the project's own online database leaves out the tables of apps, agents and the platform, reads each feature group through its offline table instead of its online one, and stands for every feature group of the project unless a `feature_groups` entry is given.
+
+Documents are entries of project directories or files, each with what it is: a `glossary` (terms, definitions, synonyms, acronyms, a data dictionary's descriptions of tables and columns), a `guide` (a how-to or handbook: processes, their steps, roles and systems, business rules), or both.
+The `<slug>-documents` job reads PDF (the text layer), DOCX, XLSX, Markdown and text into passages of at most 1,000 characters, replaces personal identifiers in them, and embeds them into `<slug_>_passages`; later runs read only changed files.
+A PDF page without text is skipped unless the entry has `scan: true`, and then read once by `llm.vision_model`, one model call a page.
+Files in SharePoint, Google Drive or an object store are read from the project directory their sync or files ingestion copies them into.
+With the embedding model on CPU a job embeds about 1.5 passages a second, so a large document set wants the CPU deployment or the gateway's embedding model; [the README](references/auto_ontology/README.md#documents) has the estimate and the run report.
+
+```yaml
+documents:
+  - path: Resources/handbooks                # a directory, with its subdirectories, or one file
+    kinds: [glossary, guide]                 # required
+    scan: false                              # read PDF pages without text with llm.vision_model
+    include: ["*.pdf", "*.docx"]             # optional, as are exclude and language
+llm: {mode: gateway, model: openai/gpt-5.4, vision_model: null}   # null scans with the LLM itself
+```
 
 A system built before schema version 2, whose sources were the ontology's own connections, is not upgraded: its app refuses to start.
 Delete it with `hops factory system delete <slug> --assets` and build it again.
@@ -188,12 +204,14 @@ Only Data owners and Data scientists can mint the proxy token, so only they can 
 - **An answer from stale terms:** an edit in the app reaches the vectors once it is saved; an object whose embedding failed is left out of searches until the app or `<slug>-embed` embeds it again.
 - **A stale graph:** an edit in the app is in the accepted checkpoint once it is saved, and a job's work once the job publishes it; the project's copy follows when a job ends.
 - **The app does not start, and its log says the system was built with an earlier layout:** delete the system and build it again (Build one).
+- **A documents run failed:** its run report, `documents/runs/<time>-<execution id>.json` in the system's directory, lists each failed file with its error, and `refused` when the vision model does not read images, which `llm.vision_model` fixes.
 - **The app or a job does not start with the embedding model on CPU:** its log names the fix: torch missing from its environment's image (choose `deployment` or `gateway` for the embedding model), a model version not in the Model Registry, or the `embedding.dimension` to set.
 
 ## Delete
 
 `hops factory system delete <slug> --assets` deletes what `system.yaml` says the system created, after listing it:
 
+- the documents feature groups `documents.writes` records;
 - the app and its tables, the jobs, and the entity resolution groups (only those whose description says `ontology system <slug>; term <term id>` with this system's slug and that no other system's `system.yaml` names, so a system whose slug extends this one's, `sales-eu` for `sales`, keeps its own);
 - the semantic project, by the id `system.yaml` records and only while the project of that name still has that id and root, and the definitions members wrote under its root, which the delete lists before it asks;
 - the Trino catalogs and the mounted feature groups the system created, never those it found, and a deleted catalog's connection secret when it is among the caller's secrets (else the delete says whose it is);

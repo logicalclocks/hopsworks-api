@@ -21,7 +21,8 @@ Outside a terminal, `REF` is `skills/data/hops-ontology/references/auto_ontology
 A system's sources are feature groups: the tables of a SQL data source, which the ingest job mounts as external feature groups and reads through the project's Trino catalog of the data source, and cached, stream or external feature groups picked directly.
 Its jobs compile business terms into a relate graph store whose root is `relate/graph/` in this directory, with a project copy in `/hopsfs/Resources/ontology/$SLUG/graph/` that every member reads, and its vectors into a second relate store, `relate/vectors/`, which only the owner reads since its text holds sample values.
 Compile also generates the system's semantic project under `Resources/ontology/$SLUG/semantic`, whose metrics the chat queries through the Hopsworks semantic layer.
-The jobs record what they create in this directory's `system.yaml`, which the factory wrote: the catalogs and mounts under `sources`, the semantic project under `semantic_project`.
+A system with documents, glossaries and guides in project directories, has a sixth job, `<slug>-documents`, which reads them into passages in three feature groups of the system ([documents](#documents)).
+The jobs record what they create in this directory's `system.yaml`, which the factory wrote: the catalogs and mounts under `sources`, the semantic project under `semantic_project`, the documents feature groups under `documents.writes`.
 Never move or rename `system.yaml`: a job that does not find it beside `ontology.yaml` records nothing, and `hops factory system delete` then keeps what the system created.
 A system built before `ontology.yaml` schema version 2 is not upgraded: its app refuses to start on the new app; delete it with `hops factory system delete <slug> --assets` and build it again.
 
@@ -33,9 +34,11 @@ The form's answers are in `requirements`, each under its field id:
 | `requirements.feature_groups` | the picked feature groups, each with its `name` and `version` |
 | `requirements.all_feature_groups` | true for every feature group of the project instead of the picked ones |
 | `requirements.feature_group_exclude` | comma-separated names or patterns, only with `all_feature_groups` |
+| `requirements.documents` | a list of `{path, kinds, scan, include, exclude, language}`, empty for a system without documents: `path` a project directory or file; `kinds` `[glossary]`, `[guide]` or both; `scan` true or false; `include` and `exclude` comma-separated patterns, `language` such as `sv`, each empty when not answered; an entry may also carry `role_addresses`, a list of words, which the form does not ask for and only a change asked for in the system's chat adds |
 | `requirements.semantic_project`, `requirements.semantic_mode` | the semantic project's name, empty for `<slug_>`; `FOLLOW` or `PINNED` |
 | `requirements.describe_tables` | true or false |
 | `requirements.llm_mode`, `requirements.llm_fast_mode`, `requirements.embedding_mode` | `gateway` (the form's default for the LLM roles), `external` or `local`, and for `embedding_mode` also `cpu` (the form's default), the model loaded on CPU by the app and the jobs, and `deployment`, a CPU deployment in the project; an answer without `llm_fast_mode` takes `llm_mode` for it |
+| `requirements.vision_model` | the model that reads scanned pages, on the LLM's endpoint: a model on the gateway, on `LLM_URL`, or a deployment of the project for a local LLM; empty for the LLM's own model |
 | `requirements.llm_gateway_model`, `requirements.llm_fast_gateway_model`, `requirements.embedding_gateway_model` | the model on the LLM gateway of each role set to `gateway`: `<provider>/<model>` as a cluster administrator registered it, such as `openai/gpt-5.4`, `openai/gpt-5.4-mini` and `openai/text-embedding-3-small` (the form's defaults), or the name of a vLLM deployment of the project |
 | `requirements.embedding_deployment_model` | with `embedding_mode` `cpu` or `deployment`, `intfloat/multilingual-e5-base` (the form's default), `intfloat/multilingual-e5-small`, or `registry`, a sentence-transformers model already in the project's Model Registry; the rows of [The embedding model on CPU](#the-embedding-model-on-cpu) |
 | `requirements.embedding_registry_model`, `requirements.embedding_registry_version` | with `embedding_deployment_model: registry`, the model's name in the Model Registry and its version, absent for the newest |
@@ -98,9 +101,53 @@ An example system never asks: a gap goes under `unavailable` and is named at the
    The ingest job reads a source's declared keys through its catalog only when a Data owner runs it, so a Data scientist's system takes Platform Intelligence's suggestion or a column named like a key instead.
 4. **The feature groups.** Each picked one must exist at its version (`fs.get_feature_group(name, version)`).
    With `all_feature_groups`, the ingest job takes every cached, stream and external feature group but those of agents and of ontology systems, less what `feature_group_exclude` matches.
-5. **Resources, for a Data scientist.** When you are a Data scientist, `Resources` must be editable by members (`project.get_dataset_api().get("Resources")` answers its `permission`, `EDITABLE`): the semantic project's root is under it, and a confirmed drafted metric is saved there as the member who runs the app.
+5. **The documents.** Each `requirements.documents` entry needs a `path` that exists in the project, a directory or a file, and its `kinds`, `glossary`, `guide` or both: the app and every job refuse an `ontology.yaml` whose entry has none.
+   Set `reqs` `unmet` naming each entry that fails.
+   Then estimate what a first documents run embeds, which with the embedding model on CPU is the job's cost by far:
+
+   ```python
+   import fnmatch
+   from collections import Counter
+   from pathlib import Path
+
+   import hopsworks
+
+   ENTRIES = [  # each requirements.documents entry, include and exclude split on commas
+       {"path": "<path>", "include": [], "exclude": []},
+   ]
+   READ = {".pdf", ".docx", ".xlsx", ".md", ".markdown", ".txt"}
+   datasets = hopsworks.login().get_dataset_api()
+   seen, files, text_bytes = set(), Counter(), 0
+   for entry in ENTRIES:
+       if not datasets.exists(entry["path"]):
+           print(entry["path"], "MISSING")
+           continue
+       root = Path("/hopsfs") / entry["path"]
+       for found in [root] if root.is_file() else sorted(root.rglob("*")):
+           below = found.name if found == root else found.relative_to(root).as_posix()
+           suffix = found.suffix.lower()
+           if found in seen or not found.is_file() or suffix not in READ:
+               continue
+           if entry["include"] and not any(fnmatch.fnmatchcase(below, p) for p in entry["include"]):
+               continue
+           if any(fnmatch.fnmatchcase(below, p) for p in entry["exclude"]):
+               continue
+           seen.add(found)
+           files[suffix] += 1
+           if suffix in {".md", ".markdown", ".txt"}:
+               text_bytes += found.stat().st_size
+   print("files:", dict(files), "Markdown and text bytes:", text_bytes)
+   ```
+
+   A passage holds at most 1,000 characters.
+   Markdown and text give about one passage per 750 bytes (a handbook of 890 KB gave 1,230), and PDFs about two per page with text (60 municipal PDFs of 799 pages gave 1,799, 30 a file); count 30 for each PDF, DOCX or XLSX file, since the terminal does not read their pages.
+   With `embedding_mode: cpu` the job embeds about 1.5 passages a second on its 2 cores: 1,230 passages take about 14 minutes, 10,000 about two hours, 100,000 most of a day.
+   Tell the user the estimate.
+   Above about 5,000 passages, an hour, recommend before going on `embedding_mode: deployment`, the same model on a Python deployment, to which the job sends four requests at a time and which adds instances, up to four, or the gateway's embedding model, which takes no CPU of the project; neither was measured on passages.
+   Choose now: the first documents run creates the passages feature group with the embedding model's dimension.
+6. **Resources, for a Data scientist.** When you are a Data scientist, `Resources` must be editable by members (`project.get_dataset_api().get("Resources")` answers its `permission`, `EDITABLE`): the semantic project's root is under it, and a confirmed drafted metric is saved there as the member who runs the app.
    Ask a Data owner to make it editable otherwise, and set `reqs` `unmet` until then.
-6. **Models on the LLM gateway.** The LLM gateway is the project's OpenAI-compatible endpoint, where a cluster administrator registers external providers with their keys and grants their models to projects, so no key is in the project.
+7. **Models on the LLM gateway.** The LLM gateway is the project's OpenAI-compatible endpoint, where a cluster administrator registers external providers with their keys and grants their models to projects, so no key is in the project.
    The app and the jobs reach it with their own Hopsworks credentials and refuse to start when it does not serve a model set to `gateway`; check it here first:
 
    ```python
@@ -112,7 +159,8 @@ An example system never asks: a gap goes under `unavailable` and is named at the
    granted = sorted(m["name"] for m in state.get("externalModels") or [])
    print("available:", state["available"], "enabled:", state["enabled"], "blocked by:", state.get("reservedDeployment"))
    print("granted:", granted)
-   for role, model in {"llm": "<model>", "llm_fast": "<model>", "embedding": "<model>"}.items():  # only the roles set to gateway
+   # Only the roles set to gateway; llm.vision_model only when an entry scans and requirements.vision_model is set.
+   for role, model in {"llm": "<model>", "llm_fast": "<model>", "embedding": "<model>", "llm.vision_model": "<model>"}.items():
        served = model in granted or ("/" not in model and serving.get_deployment(model) is not None)
        print(role, model, "ok" if served else "NOT SERVED")
    ```
@@ -125,7 +173,7 @@ An example system never asks: a gap goes under `unavailable` and is named at the
    Any of these sets `reqs` `unmet`, naming what to ask for; the `external` and `local` modes are the alternatives.
    The gateway routes a request by its model name alone, so a granted embedding model such as `openai/text-embedding-3-small` answers `/embeddings`.
    An administrator registers it with the chat capability, since every registered model declares chat, messages or responses: the check takes a model by its name and never by its capabilities.
-7. **External models.** Each model set to `external` needs its account variables; check them by name only, never by value:
+8. **External models.** Each model set to `external` needs its account variables; check them by name only, never by value:
    `python -c "import hopsworks; hopsworks.login(); print(sorted(v.name for v in hopsworks.get_env_vars_api().get_env_vars(include_value=False)))"`.
 
    | Answer | Account variables it needs |
@@ -143,7 +191,7 @@ An example system never asks: a gap goes under `unavailable` and is named at the
    With `embedding_mode` `cpu` or `deployment` it is the size the model answers, whatever the answer: 768 for `intfloat/multilingual-e5-base` and 384 for `intfloat/multilingual-e5-small`, and the models phase measures it for any model; say so in the phase's report too.
    A missing variable sets `reqs` `unmet`, naming the variables.
    So does `embedding_deployment_model: registry` without an `embedding_registry_model`, naming the field.
-8. **ontology.yaml.** Write `ontology.yaml` in this directory from `$REF/ontology.yaml.template`, the only file written from the answers:
+9. **ontology.yaml.** Write `ontology.yaml` in this directory from `$REF/ontology.yaml.template`, the only file written from the answers:
    - `name` and `app` are the slug;
    - `embedding.mode` and `llm.mode` are `requirements.embedding_mode` and `requirements.llm_mode`;
    - in cpu mode, the default, `embedding.model` is the registry name of `requirements.embedding_deployment_model`'s row in [The embedding model on CPU](#the-embedding-model-on-cpu), `multilingual_e5_base` or `multilingual_e5_small`, and for `registry` `requirements.embedding_registry_model`; `embedding.query_prefix` and `embedding.passage_prefix` are the row's, e5's, and for `registry` `requirements.embedding_query_prefix` and `requirements.embedding_passage_prefix`, null when absent; `embedding.model_version` is the version the models phase writes; the app and the jobs load the model themselves and read no account variable;
@@ -154,12 +202,14 @@ An example system never asks: a gap goes under `unavailable` and is named at the
    - `sources` has one `data_source` entry per data source: `tables: all` when its `tables` answer is empty, with `exclude` split on commas, else `tables` split on commas and no `exclude`; `database` only when answered;
    - then, when any feature group is picked, one `feature_groups` entry listing them as `{name, version}`, or with `all_feature_groups` the entry `{feature_groups: all, exclude: [...]}`; no entry otherwise;
    - `semantic_project.name` is `requirements.semantic_project`, or `<slug_>` when it is empty, and `semantic_project.mode` is `requirements.semantic_mode`;
+   - `llm.vision_model` is `requirements.vision_model`, null when it is empty, and the job then scans with `llm`'s model;
+   - `documents` has one entry per `requirements.documents` item, in its order: `path` without a leading or trailing `/`, `kinds` and `scan` as answered, `include` and `exclude` split on commas and `language` only when answered, and `role_addresses` only when the item has it; no `documents` key without an item;
    - `pii_detection` and `describe_tables` are their answers;
    - `entity_resolution_pii` is false: entity resolution leaves columns tagged as personal data alone unless an administrator sets it true later.
    Before a build with `describe_tables`, tell the user once that 50 rows of each table it mounts go to the cluster's Platform Intelligence model.
    `tables: all` over the project's own online database leaves out the tables of apps, of agents and of the platform, reads each feature group through its offline table instead of its online one, and, unless a `feature_groups` entry is written, stands for every feature group of the project too.
 
-Record `reqs: {status: met, data_sources: [{name, type, credentials: SHARED, catalog: <name, or "created by the sources phase">}], feature_groups: <the picked ones, or all>, semantic_project: {name, mode}}`.
+Record `reqs: {status: met, data_sources: [{name, type, credentials: SHARED, catalog: <name, or "created by the sources phase">}], feature_groups: <the picked ones, or all>, documents: {entries: <n>, files: <n>, passages_estimate: <n>}, semantic_project: {name, mode}}`, `documents` only with documents.
 
 ## env
 
@@ -702,6 +752,71 @@ sources: {status: met, tables: <n>}
 
 `on_demand` records no `schedule`.
 
+## documents
+
+Without `requirements.documents` there is nothing to do: set the phase `skipped`.
+A system that gains documents later runs this phase then.
+
+The `<slug>-documents` job reads the files of `ontology.yaml`'s `documents` entries through the dataset API, as the member who runs it:
+
+- **Which files.** An entry is a directory, read with its subdirectories, or one file; `include` and `exclude` are shell patterns matched against a file's path below the entry's directory, where `*` also matches `/`, and a file two entries cover belongs to the one with the longer path.
+  It reads PDF (each page's text layer), DOCX (headings, paragraphs, lists and tables; not headers, footers or text boxes), XLSX (each sheet a table under its first non-empty row), Markdown and plain text (`.pdf`, `.docx`, `.xlsx`, `.md`, `.markdown`, `.txt`), and leaves out every other file.
+  A file over 64 MB, an encrypted PDF or one its parser cannot read is that document's error.
+- **What changed.** A later run reads only a new or changed file, by its size and modification time, or by the content hash of the index feature group that a files ingestion or a SharePoint sync keeps for its directory; a file gone from every entry loses its passages.
+- **Passages.** Each file is split along its headings, paragraphs and tables into passages of at most 1,000 characters, within one PDF page or sheet, a table's rows with its header row repeated.
+  Before a passage is stored, e-mail addresses of persons, phone numbers with a country code and Swedish mobile numbers, Swedish personal and coordination numbers, US social security numbers, payment card numbers and IBANs are replaced by `[<kind>]`; an address that names a function, such as `registrator@` or `info@`, is kept, and an entry's `role_addresses` adds such words; names and street addresses are not found.
+  The passages are embedded with the system's embedding model and written into the online feature group `<slug_>_passages`, version 1, with an embedding index of the system's dimension, beside `<slug_>_documents`, one row per file, and `<slug_>_document_pages`, one row per page without text; a long slug is cut as the entity groups' is, and the job records the three names under `documents.writes` in `system.yaml`.
+- **Pages without text.** A PDF page with fewer than 40 characters of text that draws an image, such as a scan, is recorded as skipped.
+  With `scan: true` on its entry, the job renders it and the vision model, `llm.vision_model` or else `llm`'s model on the LLM's endpoint, transcribes it: one model call a page, about 2,600 input tokens and 10 to 14 s, at most 200 pages a run (`--scan-pages`), the rest on the next run.
+  A page scanned once is never sent again while its content is unchanged, also when the file changes elsewhere; a failed page is tried again by the next run, three times in all; turning `scan` off keeps what was scanned.
+- **Its lease.** It holds a lease of its own and writes no graph, so it runs beside the compile run that ingest started; a documents run started while another runs fails at once.
+
+1. **The job.** Create `<slug>-documents` with the sources phase's block, its list of names `["documents"]`, and schedule it by `requirements.ingest_cadence`, half an hour after ingest:
+
+   | Cadence | `<slug>-documents` |
+   | --- | --- |
+   | `daily` | `0 30 2 * * ?` |
+   | `weekly` | `0 30 2 ? * MON` |
+   | `on_demand` | no schedule |
+
+2. **The first run.** Say how long it will take from the estimate `reqs` recorded, at 1.5 passages a second with the embedding model on CPU, then run it and read its run report, which the job writes to `documents/runs/<UTC time>-<execution id>.json` in this directory:
+
+   ```python
+   import json
+   from pathlib import Path
+
+   import hopsworks
+
+   SLUG = "<slug>"
+   job = hopsworks.login().get_job_api().get_job(f"{SLUG}-documents")
+   execution = job.run(await_termination=True)
+   reports = sorted(Path("documents/runs").glob(f"*-{execution.id}.json"))
+   if not reports:
+       _, err = execution.download_logs()
+       raise SystemExit(f"{execution.final_status}, no run report:\n{open(err).read()[-3000:]}")
+   report = json.loads(reports[-1].read_text())
+   for failure in report["failures"]:
+       print("FAILED", failure["path"], failure["error"])
+   if report["refused"]:
+       print("REFUSED", report["refused"])
+   print(execution.final_status, reports[-1].name, {k: v for k, v in report.items() if k not in ("failures", "changed")})
+   ```
+
+   A run fails when a document failed, an entry could not be listed, or the vision model was refused; the job still writes the passages of every other document.
+   A failed document's error says why, such as a file over 64 MB or an encrypted PDF: a file the parser cannot read is read again once it changes, and one that could not be downloaded, embedded or written is tried again by the next run.
+   A refusal is `pages without text are not scanned: this model does not read images (<the provider's answer>). Set llm.vision_model in ontology.yaml to a model that reads images (now <model>).`: tell the user to set **Vision model, for scanned pages** in the factory to a model on the LLM's endpoint that reads images, such as `openai/gpt-5.4` on the gateway, or to turn the entry's scan off; the pages stay skipped until then, and a run after the change scans only them.
+   `hops job run <slug>-documents --wait --args "--config <SYSTEM_DIR>/ontology.yaml --scan <path>"` scans one document's pages whatever its entry says.
+3. **Check.** The run's final status is `SUCCEEDED`, its report has no `failures` and no `refused`, and `documents.writes` in `system.yaml` names `<slug_>_documents`, `<slug_>_passages` and `<slug_>_document_pages` at version 1; each failure, or the refusal, sets the phase `unmet` with its words.
+
+Record, besides `writes`, which the job keeps in the same block, and the job in `features.pipelines`:
+
+```yaml
+features:
+  pipelines:
+    - {name: documents, job: {name: <slug>-documents, schedule: "0 30 2 * * ?", creator: <username>}}
+documents: {status: met, files: <documents>, read: <read>, passages: <passages_written>, pages_skipped: <n>, pages_scanned: <n>, seconds: <sum of seconds>, report: documents/runs/<name>.json}
+```
+
 ## compile
 
 ```bash
@@ -792,6 +907,7 @@ A call on `llm_fast` that fails after its retries is made again on `llm`, and a 
 | Step | Where | Role |
 | --- | --- | --- |
 | Detect the columns that hold personal data | ingest, with `pii_detection` | `llm_fast` |
+| Transcribe a page without text | documents, with `scan` | `llm.vision_model`, else `llm`'s model, on `llm`'s endpoint |
 | A table's term, with its description and synonyms | compile | `llm_fast` |
 | Suggest foreign keys | compile | `llm_fast` |
 | Joins between terms (semantic foreign keys) | compile | `llm` |

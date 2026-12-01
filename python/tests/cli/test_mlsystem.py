@@ -917,6 +917,51 @@ def test_the_inventory_takes_an_ontology_systems_shared_deployments():
     )
 
 
+def test_an_ontology_systems_documents_groups_are_deleted_by_their_record():
+    from hopsworks.cli import teardown
+
+    doc = _ontology("sales-ontology")
+    names = [
+        "sales_ontology_documents",
+        "sales_ontology_passages",
+        "sales_ontology_document_pages",
+    ]
+    # As the documents job records them (ontology-app, SystemRecord.documents_groups).
+    doc["documents"] = {
+        "status": "met",
+        "writes": [{"feature_group": name, "version": 1} for name in names],
+    }
+    assets, kept = teardown.plan(doc, "sales-ontology", {})
+    planned = [str(a) for a in assets if a.kind == "feature group"]
+    for name in names:
+        assert f"feature group {name} v1" in planned
+    assert kept == []
+
+    deleted = []
+    held = {
+        (name, 1): SimpleNamespace(
+            name=name,
+            version=1,
+            description=f"Documents of ontology system sales-ontology ({name})",
+            delete=lambda name=name: deleted.append(held.pop((name, 1)).name),
+        )
+        for name in names
+    }
+    fs = SimpleNamespace(
+        get_feature_group=lambda name, version: held.get((name, version)),
+        get_feature_groups=lambda name=None: [
+            g for (n, _), g in held.items() if n == name
+        ],
+    )
+    deleter = teardown.Deleter(SimpleNamespace(get_feature_store=lambda: fs))
+    for asset in assets:
+        if asset.kind == "feature group" and "*" not in asset.name:
+            deleter.delete(asset)
+    # The inventory takes written groups in reverse order of system.yaml.
+    assert deleted == names[::-1]
+    assert held == {}
+
+
 def test_a_system_named_ontology_deletes_only_its_own_copy_of_the_graph():
     from hopsworks.cli import teardown
 

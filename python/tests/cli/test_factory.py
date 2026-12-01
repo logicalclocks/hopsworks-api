@@ -356,6 +356,21 @@ form:
             - {id: exclude, type: text, label: Leave out}
         - {id: feature_groups, type: feature_groups, label: Feature groups}
         - {id: all_feature_groups, type: boolean, label: Every feature group, default: false}
+    - id: documents
+      title: Documents
+      collapsed: true
+      fields:
+        - id: documents
+          type: list
+          label: Documents
+          item_label: Documents entry
+          fields:
+            - {id: path, type: text, label: Directory or file, required: true}
+            - {id: kinds, type: multichoice, label: What they are, required: true, options: [glossary, guide]}
+            - {id: scan, type: boolean, label: Scan PDF pages without text, default: false}
+            - {id: include, type: text, label: Only files matching}
+            - {id: exclude, type: text, label: Leave out files matching}
+            - {id: language, type: text, label: Language}
     - id: semantic
       title: Semantic project
       collapsed: true
@@ -370,6 +385,7 @@ form:
         - {id: llm_fast_mode, type: choice, label: Fast LLM, default: external, options: [external, local]}
         - {id: embedding_mode, type: choice, label: Embedding model, default: external, options: [external, local]}
         - {id: embedding_dim, type: choice, label: Dimension, default: "1024", options: ["1024", "2048"]}
+        - {id: vision_model, type: text, label: Vision model}
         - {id: llm_fast_model, type: account_env, env: LLM_FAST_MODEL, label: Fast LLM model}
         - {id: hf_token, type: account_env, env: HF_TOKEN, secret: true, label: Hugging Face token}
     - id: schedule
@@ -383,6 +399,7 @@ phases:
   - {key: models, label: Models, minutes: 60}
   - {key: app, label: App, minutes: 10}
   - {key: sources, label: Sources, minutes: 20}
+  - {key: documents, label: Documents, minutes: 15}
   - {key: compile, label: Compile, minutes: 60}
   - {key: verify, label: Verify, minutes: 10}
 build:
@@ -400,6 +417,62 @@ presets:
 def test_ontology_is_a_built_in_that_takes_the_planned_form():
     assert "ontology" in factory_spec.BUILTINS
     assert factory_spec.text_problems(ONTOLOGY) == []
+
+
+def test_an_ontology_needs_no_documents_and_each_entry_its_path_and_kinds():
+    spec = yaml.safe_load(ONTOLOGY)
+    named = {"slug": "sales-ontology"}
+
+    assert factory_spec.answer_problems(spec, named) == []
+    assert factory_spec.answer_problems(spec, {**named, "documents": []}) == []
+    guide = {"path": "Resources/handbooks", "kinds": ["guide"]}
+    assert factory_spec.answer_problems(spec, {**named, "documents": [guide]}) == []
+    assert factory_spec.answer_problems(
+        spec,
+        {
+            **named,
+            "documents": [{"path": "Resources/codes.xlsx"}, {"kinds": ["manual"]}],
+        },
+    ) == [
+        "Documents 1: What they are is required.",
+        "Documents 2: Directory or file is required.",
+        "Documents 2: What they are must be some of glossary, guide.",
+    ]
+
+
+def test_an_ontology_records_its_documents_and_reads_them_between_ingest_and_compile(
+    tmp_path, monkeypatch, logged_in
+):
+    _recording(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        factory_api, "_get", lambda name, version=None: _definition(ONTOLOGY, 1)
+    )
+    entry = {
+        "path": "Resources/handbooks",
+        "kinds": ["glossary", "guide"],
+        "scan": True,
+        "include": "*.pdf, *.docx",
+    }
+    answers = tmp_path / "answers.json"
+    answers.write_text(json.dumps({"slug": "sales-ontology", "documents": [entry]}))
+
+    done = CliRunner().invoke(
+        cli, ["factory", "run", "ontology", "--answers", str(answers)]
+    )
+
+    assert done.exit_code == 0, done.output
+    doc = yaml.safe_load((tmp_path / "sales-ontology" / "system.yaml").read_text())
+    assert doc["requirements"]["documents"] == [entry]
+    assert [p["key"] for p in doc["factory"]["phases"]] == [
+        "reqs",
+        "env",
+        "models",
+        "app",
+        "sources",
+        "documents",
+        "compile",
+        "verify",
+    ]
 
 
 def test_the_skill_docs_name_every_built_in():

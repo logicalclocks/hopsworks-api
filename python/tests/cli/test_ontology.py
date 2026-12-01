@@ -8,6 +8,7 @@ import json
 import re
 import sqlite3
 import sys
+import textwrap
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -655,7 +656,7 @@ def test_the_launchers_are_the_contracts_guarded_calls():
         guard,
         "    app()",
     ]
-    jobs = ["ingest", "compile", "embed", "reset", "resolve"]
+    jobs = ["ingest", "compile", "embed", "reset", "resolve", "documents"]
     assert sorted(path.stem for path in (REF / "jobs").glob("*.py")) == sorted(jobs)
     for job in jobs:
         assert code(REF / "jobs" / f"{job}.py") == [
@@ -1028,6 +1029,7 @@ def test_the_template_has_the_contracts_keys():
         "embedding",
         "llm",
         "sources",
+        "documents",
         "semantic_project",
         "jobs",
         "semantic_compilation",
@@ -1040,6 +1042,15 @@ def test_the_template_has_the_contracts_keys():
     data_source, feature_groups = template["sources"]
     assert list(data_source) == ["data_source", "tables", "exclude"]
     assert list(feature_groups) == ["feature_groups"]
+    [documents] = template["documents"]
+    assert list(documents) == [
+        "path",
+        "kinds",
+        "scan",
+        "include",
+        "exclude",
+        "language",
+    ]
     assert list(template["semantic_project"]) == ["name", "mode"]
     assert list(template["jobs"]) == ["ingest", "compile", "embed", "reset", "resolve"]
 
@@ -1096,7 +1107,9 @@ def test_the_templates_fast_llm_block_has_the_llm_blocks_shape():
     llm_fast = yaml.safe_load("\n".join(block))["llm_fast"]
     llm = yaml.safe_load((REF / "ontology.yaml.template").read_text())["llm"]
 
-    assert list(llm_fast) == list(llm) == ["mode", "deployment", "model"]
+    # Only the strong role names a vision model.
+    assert list(llm_fast) == ["mode", "deployment", "model"]
+    assert list(llm) == ["mode", "deployment", "model", "vision_model"]
 
 
 def _render_template(answers):
@@ -1128,6 +1141,225 @@ def test_the_template_renders_the_embedding_model_on_cpu_by_default():
         "dimension": 768,
         "request": "v1-prefix",
     }
+
+
+# The keys and values the app's loader takes in a documents entry and in
+# llm.vision_model, at the pinned commit (auto_ontology/hopsworks/config.py,
+# _documents_entries and _vision_model): anything else stops the app and every job.
+APP_DOCUMENTS_KEYS = {
+    "path",
+    "kinds",
+    "include",
+    "exclude",
+    "language",
+    "scan",
+    "role_addresses",
+}
+APP_DOCUMENT_KINDS = {"glossary", "guide"}
+
+
+def _app_refuses(rendered):
+    """Why the app's loader refuses the rendered `documents` and `llm.vision_model`, one line each."""
+    found = []
+    vision = rendered["llm"].get("vision_model")
+    if vision is not None and not (isinstance(vision, str) and vision.strip()):
+        found.append("llm.vision_model must name a model")
+    for entry in rendered.get("documents") or []:
+        if not isinstance(entry.get("path"), str) or not entry["path"].strip("/ "):
+            found.append(f"{entry}: a path")
+        found += [
+            f"unknown key {key}" for key in sorted(set(entry) - APP_DOCUMENTS_KEYS)
+        ]
+        kinds = entry.get("kinds")
+        if (
+            not isinstance(kinds, list)
+            or not kinds
+            or not set(kinds) <= APP_DOCUMENT_KINDS
+        ):
+            found.append(f"kinds {kinds!r}")
+        if not isinstance(entry.get("scan", False), bool):
+            found.append("scan must be true or false")
+        for key in ("include", "exclude", "role_addresses"):
+            value = entry.get(key) or []
+            if not isinstance(value, list) or not all(
+                isinstance(v, str) and v.strip() for v in value
+            ):
+                found.append(f"{key} must be a list")
+        language = entry.get("language")
+        if language is not None and not (
+            isinstance(language, str) and language.strip()
+        ):
+            found.append("language must be text")
+    return found
+
+
+def test_the_template_renders_documents_entries_the_app_reads():
+    rendered = _render_template({"documents entry path": "Resources/handbooks"})
+
+    assert rendered["documents"] == [
+        {
+            "path": "Resources/handbooks",
+            "kinds": ["glossary", "guide"],
+            "scan": False,
+            "include": [],
+            "exclude": [],
+            "language": None,
+        }
+    ]
+    assert rendered["llm"]["vision_model"] is None
+    assert _app_refuses(rendered) == []
+    # As the README fills an entry in from its answers.
+    rendered["documents"] = [
+        {
+            "path": "Resources/handbooks",
+            "kinds": ["guide"],
+            "scan": True,
+            "include": ["*.pdf", "*.docx"],
+            "language": "sv",
+        },
+        {"path": "Resources/codes.xlsx", "kinds": ["glossary"], "scan": False},
+    ]
+    rendered["llm"]["vision_model"] = "openai/gpt-5.4"
+    assert _app_refuses(rendered) == []
+    rendered["documents"][1]["kinds"] = ["glossary", "manual"]
+    assert _app_refuses(rendered) == ["kinds ['glossary', 'manual']"]
+
+
+def test_the_readme_builds_the_documents_after_ingest_and_before_compile():
+    readme = (REF / "README.md").read_text()
+    phases = re.findall(r"^## (\w+)$", readme, re.M)
+
+    assert phases[: phases.index("verify") + 1] == [
+        "reqs",
+        "env",
+        "models",
+        "app",
+        "sources",
+        "documents",
+        "compile",
+        "verify",
+    ]
+    section = readme[readme.index("## documents") : readme.index("## compile")]
+    assert "set the phase `skipped`" in section.split("\n\n")[1]
+
+
+def _readme_python(after: str) -> str:
+    """The first Python block of the README after the text `after`, out of its list item's indent."""
+    readme = (REF / "README.md").read_text()
+    rest = readme[readme.index(after) :]
+    start = rest.index("```python\n") + len("```python\n")
+    return textwrap.dedent(rest[start : rest.index("```\n", start)].rstrip(" "))
+
+
+def test_the_documents_estimate_counts_what_the_job_reads(
+    monkeypatch, tmp_path, capsys
+):
+    import hopsworks
+
+    handbooks = tmp_path / "Resources" / "handbooks"
+    (handbooks / "drafts").mkdir(parents=True)
+    (handbooks / "guide.md").write_text("x" * 1500)
+    (handbooks / "codes.xlsx").write_bytes(b"xlsx")
+    (handbooks / "scan.pdf").write_bytes(b"%PDF")
+    (handbooks / "photo.png").write_bytes(b"png")
+    (handbooks / "drafts" / "old.md").write_text("x" * 700)
+    datasets = mock.Mock()
+    datasets.exists.side_effect = lambda path: (tmp_path / path).exists()
+    project = mock.Mock()
+    project.get_dataset_api.return_value = datasets
+    monkeypatch.setattr(hopsworks, "login", lambda *a, **k: project)
+    code = (
+        _readme_python("5. **The documents.**")
+        .replace('Path("/hopsfs")', f"Path({str(tmp_path)!r})")
+        .replace(
+            '{"path": "<path>", "include": [], "exclude": []},',
+            '{"path": "Resources/handbooks", "include": [], "exclude": ["drafts/*"]},'
+            '{"path": "Resources/handbooks/guide.md", "include": [], "exclude": []},'
+            '{"path": "Resources/missing", "include": [], "exclude": []},',
+        )
+    )
+
+    exec(compile(code, "README.md", "exec"), {})
+
+    printed = capsys.readouterr().out.splitlines()
+    assert printed == [
+        "Resources/missing MISSING",
+        "files: {'.xlsx': 1, '.md': 1, '.pdf': 1} Markdown and text bytes: 1500",
+    ]
+
+
+@pytest.fixture
+def documents_run(monkeypatch, tmp_path):
+    """Runs the documents phase's block against a job whose execution 42 ends as `status` says and writes `report`, if any."""
+    import hopsworks
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "documents" / "runs").mkdir(parents=True)
+    (tmp_path / "documents" / "runs" / "20261201T020000Z-41.json").write_text(
+        json.dumps({"failures": [], "refused": None, "documents": 9, "changed": []})
+    )
+    (tmp_path / "err").write_text("Traceback ...\nKeyError: 'documents'\n")
+    project = mock.Mock()
+    monkeypatch.setattr(hopsworks, "login", lambda *a, **k: project)
+
+    def run(status, report=None):
+        if report is not None:
+            (tmp_path / "documents" / "runs" / "20261201T030000Z-42.json").write_text(
+                json.dumps({"changed": ["0" * 32], "seconds": {"embed": 2.5}, **report})
+            )
+        job = project.get_job_api.return_value.get_job.return_value
+        job.run.return_value = SimpleNamespace(
+            id=42,
+            final_status=status,
+            download_logs=lambda: (None, str(tmp_path / "err")),
+        )
+        code = _readme_python("2. **The first run.**").replace("<slug>", "sales")
+        exec(compile(code, "README.md", "exec"), {})
+        return project.get_job_api.return_value.get_job.call_args.args
+
+    return run
+
+
+def test_the_documents_phase_reads_the_report_of_its_own_run(documents_run, capsys):
+    report = {"failures": [], "refused": None, "documents": 5, "read": 5}
+
+    assert documents_run("SUCCEEDED", report) == ("sales-documents",)
+
+    printed = capsys.readouterr().out
+    assert "SUCCEEDED 20261201T030000Z-42.json" in printed
+    assert "'documents': 5, 'read': 5" in printed
+    assert "FAILED" not in printed and "REFUSED" not in printed
+
+
+def test_the_documents_phase_names_each_failed_file_and_a_refused_scan(
+    documents_run, capsys
+):
+    refused = (
+        "pages without text are not scanned: this model does not read images "
+        "(Error code: 400). Set llm.vision_model in ontology.yaml to a model that "
+        "reads images (now openai/gpt-5.4-mini)."
+    )
+    documents_run(
+        "FAILED",
+        {
+            "failures": [
+                {"path": "Resources/handbooks/big.pdf", "error": "over 64 MB"}
+            ],
+            "refused": refused,
+        },
+    )
+
+    printed = capsys.readouterr().out.splitlines()
+    assert printed[:2] == [
+        "FAILED Resources/handbooks/big.pdf over 64 MB",
+        f"REFUSED {refused}",
+    ]
+
+
+def test_the_documents_phase_stops_on_a_run_that_wrote_no_report(documents_run):
+    # The report of the run before must not stand in for this one's.
+    with pytest.raises(SystemExit, match="FAILED, no run report:\nTraceback"):
+        documents_run("FAILED")
 
 
 def _cpu_models_block():
