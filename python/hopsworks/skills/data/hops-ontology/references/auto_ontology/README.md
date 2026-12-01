@@ -355,15 +355,13 @@ With any of these models entity resolution joins two spellings by its rules or b
 
 With `embedding_mode: cpu` the app and the jobs load the model from the Model Registry in their own processes, in `$ENV`, whose image carries CPU torch and sentence-transformers: `python-feature-pipeline` from a Hopsworks release that ships the ontology app.
 They write each text's prefix from `embedding.query_prefix` and `embedding.passage_prefix`, and the vectors store is named after the model's registry name and version, so another version rebuilds the vectors.
-The block takes the model from the registry, or imports it, and runs [embedding_dimension.py](embedding_dimension.py) as a Python job in `$ENV`, which loads the model as the app does and prints the size of its vectors; it deploys nothing:
-
-```bash
-cp $REF/embedding_dimension.py .
-```
+The block takes the model from the registry, or imports it, and runs [embedding_dimension.py](embedding_dimension.py) as a Python job in `$ENV`, which loads the model as the app does and prints the size of its vectors; it deploys nothing.
+It copies the script into this directory for the job and deletes the copy however the job ends:
 
 ```python
 import json
 import os
+import shutil
 import sys
 
 import hopsworks
@@ -385,22 +383,25 @@ model, verified = model_for(
 )
 if REVISION and not verified:
     print(model.name, model.version, "REVISION NOT VERIFIED")
-api = project.get_job_api()
-config = api.get_configuration("PYTHON")
-config["appPath"] = f"/Projects/{project.name}/{SYSTEM_DIR}/embedding_dimension.py"
-config["environmentName"] = ENV
-config["resourceConfig"].update(cores=2.0, memory=4096, gpus=0)  # as the system's jobs
-job = api.get_job(f"{SLUG}-embedding-dimension") or api.create_job(f"{SLUG}-embedding-dimension", config)
-execution = job.run(args=f"{model.name} {model.version}", await_termination=True)
-out, err = execution.download_logs()
-job.delete()
+shutil.copy(f"{REF}/embedding_dimension.py", "embedding_dimension.py")
+try:
+    api = project.get_job_api()
+    config = api.get_configuration("PYTHON")
+    config["appPath"] = f"/Projects/{project.name}/{SYSTEM_DIR}/embedding_dimension.py"
+    config["environmentName"] = ENV
+    config["resourceConfig"].update(cores=2.0, memory=4096, gpus=0)  # as the system's jobs
+    job = api.get_job(f"{SLUG}-embedding-dimension") or api.create_job(f"{SLUG}-embedding-dimension", config)
+    execution = job.run(args=f"{model.name} {model.version}", await_termination=True)
+    out, err = execution.download_logs()
+    job.delete()
+finally:
+    os.remove("embedding_dimension.py")
 if not execution.success:
     raise SystemExit(open(err).read()[-3000:])
 print(model.name, model.version, json.loads(open(out).read().strip().splitlines()[-1]))  # {"dimension": 768, ...}
 ```
 
-Delete `embedding_dimension.py` from this directory afterwards.
-A `ModelUnavailable` from `model_for` stops the phase before any job runs: [A model the cluster cannot download](#a-model-the-cluster-cannot-download).
+A `ModelUnavailable` from `model_for` stops the phase before the script is copied or any job runs: [A model the cluster cannot download](#a-model-the-cluster-cannot-download).
 A job that fails with `No module named 'torch'` or `No module named 'sentence_transformers'` ran in an environment whose image has no CPU torch, one of a Hopsworks release before it: set `models` `unmet` and tell the user to choose `deployment` or `gateway` for the embedding model in the factory.
 Any other failure: the error the block prints names it.
 
