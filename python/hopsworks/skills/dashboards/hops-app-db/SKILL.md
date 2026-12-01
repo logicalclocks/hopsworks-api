@@ -103,6 +103,7 @@ An app connects as its own user, which can `SELECT` anything in the project data
 Hopsworks does that for it, and sets the engine and the storage of every app table.
 `app.create_table(name, definition)` registers the table and runs `CREATE TABLE <name> (<definition>)` with `ENGINE=NDBCLUSTER TABLESPACE <ts> STORAGE DISK` appended, which stores the table on disk in RonDB.
 `app.create_table(name, definition, in_memory=True)` appends `ENGINE=NDBCLUSTER` alone, which keeps the table in RonDB memory.
+Memory storage needs Hopsworks 5.3 on the cluster as well as in the SDK: an earlier SDK has no `in_memory` argument, and an earlier cluster creates the table on disk.
 `app.alter_table(name, alteration)` runs `ALTER TABLE <name> <alteration>` and never changes where the table is stored.
 The app's user is granted `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `DROP` and `REFERENCES` on its tables (not `CREATE`, `ALTER`, `INDEX`, `CREATE VIEW` or `TRIGGER`):
 
@@ -116,7 +117,8 @@ NOTES = app.create_table(                    # -> "app_reviews__notes"; a no-op 
 SETTINGS = app.create_table(                 # small and operational: kept in RonDB memory
     "settings", "name VARCHAR(100) PRIMARY KEY, value TEXT", in_memory=True
 )
-app.alter_table("notes", "ADD COLUMN score DOUBLE")   # schema changes go through Hopsworks too
+if "score" not in [c["name"] for c in app.get_table(NOTES)["columns"]]:
+    app.alter_table("notes", "ADD COLUMN score DOUBLE")  # a one-time migration, through Hopsworks too
 ```
 
 Choose the storage per table when creating it:
@@ -128,7 +130,7 @@ Choose the storage per table when creating it:
   It takes no tablespace, but every column is in RonDB memory, which all projects share with the online feature groups and which the project's RonDB quota bounds where an administrator set one.
 - A table keeps the storage it was created with.
   `create_table` on a table that exists is a no-op whatever `in_memory` says, and there is no way to move a table: create a new one and copy the rows.
-  `app.get_table(name)["in_memory"]` says where a table is.
+  `app.get_table(SETTINGS).get("in_memory") is True` says a table is in memory: `get_table` takes the full name, which `create_table` returns, and a cluster before 5.3 leaves `in_memory` out.
 
 - Table names are `<app.table_prefix><name>`, the prefix being
   `app_<app name, lowercased, other characters as _>__` (an app name longer than
