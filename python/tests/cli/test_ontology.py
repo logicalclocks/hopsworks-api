@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import json
+import re
 import sqlite3
 import sys
 import threading
@@ -492,11 +493,20 @@ def test_the_vllm_configs_leave_the_served_name_to_hopsworks():
     assert "served-model-name" not in llm and "served-model-name" not in embed
 
 
+def _load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 @pytest.fixture
 def embedding_predictor(monkeypatch):
     """The CPU embedding deployment's predictor over a model that records its passes."""
     import numpy
 
+    monkeypatch.delenv("EMBEDDING_QUERY_PREFIX", raising=False)
+    monkeypatch.delenv("EMBEDDING_PASSAGE_PREFIX", raising=False)
     passes = []
     first_pass = {"gate": None}
 
@@ -524,11 +534,7 @@ def embedding_predictor(monkeypatch):
         "sentence_transformers",
         SimpleNamespace(SentenceTransformer=_Model),
     )
-    spec = importlib.util.spec_from_file_location(
-        "embedding_predictor", REF / "embedding_predictor.py"
-    )
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    module = _load("embedding_predictor", REF / "embedding_predictor.py")
     return module, passes, first_pass
 
 
@@ -646,6 +652,176 @@ def test_a_question_goes_before_the_next_pass_of_a_build(embedding_predictor):
     assert asked["predictions"] == [[float(len("query: How many orders?")), 1.0]]
 
 
+def test_the_embedding_predictor_takes_another_models_prefixes_from_its_environment(
+    embedding_predictor, monkeypatch
+):
+    _, passes, _ = embedding_predictor
+    monkeypatch.setenv("EMBEDDING_QUERY_PREFIX", "Represent this question: ")
+    monkeypatch.setenv("EMBEDDING_PASSAGE_PREFIX", "")
+    module = _load("embedding_predictor_bge", REF / "embedding_predictor.py")
+
+    asyncio.run(
+        module.Predict().predict(
+            [
+                {"text": "Which orders?", "input_type": "query"},
+                {"text": "orders", "input_type": "passage"},
+            ]
+        )
+    )
+
+    assert passes == [["orders", "Represent this question: Which orders?"]]
+
+
+E5_BASE = ("intfloat/multilingual-e5-base", "d128750597153bb5987e10b1c3493a34e5a4502a")
+
+
+@pytest.fixture
+def model_source(monkeypatch):
+    """The models phase's model_source, with huggingface.co answering unless a test says otherwise."""
+    module = _load("model_source", REF / "model_source.py")
+    reach = mock.Mock(return_value=SimpleNamespace(status_code=200))
+    monkeypatch.setattr(module.requests, "get", reach)
+    return module, reach
+
+
+def _registry(*versions):
+    mr = mock.Mock()
+    mr.get_models.return_value = [
+        SimpleNamespace(name="multilingual_e5_base", version=v, description=d)
+        for v, d in versions
+    ]
+    return mr
+
+
+def test_a_model_comes_from_the_registry_at_its_pinned_revision_first(model_source):
+    module, reach = model_source
+    mr = _registry((1, f"{E5_BASE[0]} at revision {E5_BASE[1]}"), (2, "saved by hand"))
+
+    model, verified = module.model_for(
+        mr, "multilingual_e5_base", repo=E5_BASE[0], revision=E5_BASE[1]
+    )
+
+    assert (model.version, verified) == (1, True)
+    mr.get_models.assert_called_once_with("multilingual_e5_base")
+    mr.hf_download.assert_not_called()
+    reach.assert_not_called()
+
+
+def test_without_the_pinned_revision_the_newest_version_by_hand_is_served_unverified(
+    model_source,
+):
+    module, reach = model_source
+    mr = _registry((1, ""), (3, None), (2, "copied from a laptop"))
+
+    model, verified = module.model_for(
+        mr, "multilingual_e5_base", repo=E5_BASE[0], revision=E5_BASE[1]
+    )
+
+    assert (model.version, verified) == (3, False)
+    mr.hf_download.assert_not_called()
+    reach.assert_not_called()
+
+
+def test_a_model_missing_from_the_registry_is_imported_when_hugging_face_answers(
+    model_source,
+):
+    module, reach = model_source
+    mr = _registry()
+    mr.hf_download.return_value = imported = SimpleNamespace(version=1)
+
+    assert module.model_for(
+        mr,
+        "multilingual_e5_base",
+        repo=E5_BASE[0],
+        revision=E5_BASE[1],
+        hf_token="hf_token",
+    ) == (imported, True)
+    mr.hf_download.assert_called_once_with(
+        E5_BASE[0], hf_token="hf_token", revision=E5_BASE[1]
+    )
+    assert reach.call_args.args == (
+        f"https://huggingface.co/api/models/{E5_BASE[0]}/revision/{E5_BASE[1]}",
+    )
+    assert reach.call_args.kwargs == {"timeout": module.REACH_SECONDS}
+
+
+def test_an_air_gapped_cluster_is_told_to_put_the_model_into_the_registry(
+    model_source,
+):
+    module, reach = model_source
+    reach.side_effect = module.requests.ConnectionError("no route to host")
+    mr = _registry()
+
+    with pytest.raises(module.ModelUnavailable) as raised:
+        module.model_for(
+            mr, "multilingual_e5_base", repo=E5_BASE[0], revision=E5_BASE[1]
+        )
+
+    mr.hf_download.assert_not_called()
+    message = str(raised.value)
+    for expected in [
+        f"{E5_BASE[0]} at revision {E5_BASE[1]} is not in this project's Model Registry",
+        "cannot download it from Hugging Face (huggingface.co did not answer within 10 s)",
+        "save it as a Python model named multilingual_e5_base",
+        "before the app can run",
+        "Or choose another embedding model in the factory.",
+    ]:
+        assert expected in message
+
+
+def test_a_failed_import_counts_as_a_cluster_that_cannot_download(model_source):
+    module, _ = model_source
+    mr = _registry()
+    mr.hf_download.side_effect = module.HuggingFaceImportException(
+        "fetch_failed", "fetch_failed: connect timed out"
+    )
+
+    with pytest.raises(module.ModelUnavailable) as raised:
+        module.model_for(
+            mr,
+            "NVIDIA_Nemotron_3_5_Lightning_30B_A3B_FP8",
+            repo="RedHatAI/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-FP8",
+            revision="bff279eb543e15f7c0e3f922661e66a1b78ac2e0",
+            role="LLM",
+        )
+
+    assert "(the import failed: fetch_failed: connect timed out)" in str(raised.value)
+    assert str(raised.value).endswith("Or choose another LLM in the factory.")
+
+
+def test_a_registry_model_is_served_at_its_version_and_never_imported(model_source):
+    module, reach = model_source
+    mr = _registry((1, ""), (2, ""))
+
+    assert module.model_for(mr, "all_MiniLM_L6_v2", version=1)[0].version == 1
+    assert module.model_for(mr, "all_MiniLM_L6_v2")[0].version == 2
+    with pytest.raises(
+        module.ModelUnavailable,
+        match="^Version 3 of all_MiniLM_L6_v2 is not in this project's Model Registry",
+    ):
+        module.model_for(mr, "all_MiniLM_L6_v2", version=3)
+    mr.hf_download.assert_not_called()
+    reach.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("registry_name", "deployment"),
+    [
+        ("all_MiniLM_L6_v2", "mrallminilml6v2embed"),
+        ("e5_base", "mre5baseembed"),
+        ("3D-retrieval", "mr3dretrievalembed"),
+        ("x" * 40, "mr" + "x" * 24 + "embed"),
+    ],
+)
+def test_a_registry_models_deployment_name_keeps_to_the_deployment_name_rules(
+    model_source, registry_name, deployment
+):
+    module, _ = model_source
+
+    assert module.deployment_name(registry_name) == deployment
+    assert re.fullmatch(r"[a-z][a-z0-9]*", deployment)
+
+
 def test_the_template_has_the_contracts_keys():
     template = yaml.safe_load((REF / "ontology.yaml.template").read_text())
 
@@ -689,12 +865,7 @@ def test_the_templates_fast_llm_block_has_the_llm_blocks_shape():
 
 @pytest.fixture
 def wwi():
-    spec = importlib.util.spec_from_file_location(
-        "wwi_setup", REF / "examples/wwi/setup.py"
-    )
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return _load("wwi_setup", REF / "examples/wwi/setup.py")
 
 
 def test_the_example_data_is_seeded_and_a_few_hundred_rows(wwi):

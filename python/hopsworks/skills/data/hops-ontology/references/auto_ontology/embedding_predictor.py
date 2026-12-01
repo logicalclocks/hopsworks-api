@@ -15,13 +15,14 @@
 #
 """Predictor of the ontology systems' CPU embedding deployment (`embedding.mode: deployment`).
 
-A Hopsworks Python predictor serving a sentence-transformers model of the e5 family, such as `intfloat/multilingual-e5-base`, from the deployment's model files.
+A Hopsworks Python predictor serving a sentence-transformers model, such as `intfloat/multilingual-e5-base`, from the deployment's model files.
 The KServe wrapper of the deployment's image creates `Predict` once and passes `predict` the `instances` of each request and nothing else of its body, so the input type rides on each instance:
 
     request:  {"instances": [{"text": "How many orders?", "input_type": "query"}, ...]}
     response: {"predictions": [[0.0123, ...], ...]}
 
 `input_type` is `query` for a search string and `passage` for a stored text.
+Each text is embedded behind its type's prefix: `EMBEDDING_QUERY_PREFIX` or `EMBEDDING_PASSAGE_PREFIX` of the deployment's environment, none when set empty, and e5's `query: ` or `passage: ` when unset.
 The answer has one L2-normalised vector per instance, in request order.
 A malformed instance is answered with HTTP 400.
 """
@@ -40,8 +41,12 @@ try:
 except ImportError:  # outside a serving image, where the script is only tried out
     InvalidInput = ValueError
 
-# The e5 models were trained with these prefixes and embed worse without them.
-PREFIXES = {"query": "query: ", "passage": "passage: "}
+# The e5 models were trained with these prefixes and embed worse without them;
+# a deployment created before the variables existed serves e5 and sets none.
+PREFIXES = {
+    "query": os.environ.get("EMBEDDING_QUERY_PREFIX", "query: "),
+    "passage": os.environ.get("EMBEDDING_PASSAGE_PREFIX", "passage: "),
+}
 # Most texts in a forward pass, sorted by length so that a pass pads little.
 BATCH = 32
 # Most padded bytes in a pass, its texts times its longest one. A chat question

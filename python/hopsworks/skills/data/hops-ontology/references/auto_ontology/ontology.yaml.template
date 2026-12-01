@@ -7,10 +7,10 @@ app: <slug>
 feature_store: null
 embedding:
   mode: <requirements.embedding_mode>        # gateway | external | local | deployment
-  deployment: nemotronembed                  # deployment: e5baseembed, or e5smallembed for e5-small
-  model: nvidia/Nemotron-3.5-Embed-1B-BF16   # gateway: requirements.embedding_gateway_model; external: null; deployment: requirements.embedding_deployment_model
-  dimension: <int(requirements.embedding_dim)>  # local: 2048, the only size the local deployment returns; deployment: 768 for e5-base, 384 for e5-small
-  request: v1-prefix                         # deployment: unused, the predictor writes the prefix
+  deployment: nemotronembed                  # deployment: e5baseembed, e5smallembed, or the registry model's, as the README names it
+  model: nvidia/Nemotron-3.5-Embed-1B-BF16   # gateway: requirements.embedding_gateway_model; external: null; deployment: requirements.embedding_deployment_model, or for registry requirements.embedding_registry_model
+  dimension: <int(requirements.embedding_dim)>  # local: 2048, the only size the local deployment returns; deployment: the size the deployment answers, which the models phase writes
+  request: v1-prefix                         # deployment: unused, the predictor writes the prefixes
 llm:                                         # the strong role; the README lists each step's role
   mode: <requirements.llm_mode>              # gateway | external | local
   deployment: nemotronllm
