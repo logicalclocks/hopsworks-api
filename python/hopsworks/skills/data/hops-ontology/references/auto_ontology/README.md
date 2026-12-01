@@ -322,7 +322,7 @@ serving:
     - {deployment: nemotronembed, role: embed, model: Nemotron_3_5_Embed_1B_BF16, model_version: <v>, shared: true}
 ```
 
-With neither `llm_mode` nor `llm_fast_mode` local leave out `model` and the `nemotronllm` entry; with `embedding_mode` not local leave out `embedding_model` and the `nemotronembed` entry.
+With neither `llm_mode` nor `llm_fast_mode` local leave out `model` and the `nemotronllm` entry; with `embedding_mode` not local leave out the `nemotronembed` entry, and `embedding_model` unless a block below records it.
 
 ### The embedding model on CPU
 
@@ -347,13 +347,13 @@ A registry model's files are a sentence-transformers model directory, with its `
 
 On 2 cores e5-base embeds about 5 texts per second and e5-small about 25: a first build of 36,000 objects takes 1.9 to 2.6 hours with e5-base on one job or one instance, less as a deployment adds instances, and 24 to 44 minutes with e5-small; one question takes about 35 ms with e5-base.
 A chat question asked during a build goes before the build's next pass, so each of its embedding calls waits at most for the pass in progress, which is sized to take under a second with e5-base on 2 cores.
-The CPU deployment's process holds e5-base in about 1.3 GB under load; in `cpu` mode the app's pod and each running job hold one copy each, within their 4 GB.
+The CPU deployment's process holds e5-base in about 1.3 GB under load; in `cpu` mode the app's pod and each running job, which have 4 GB each, hold a copy each.
 An import of the model from Hugging Face, 1.1 GB for e5-base, takes several minutes: say so before it starts.
 With any of these models entity resolution joins two spellings by its rules or by the LLM's decision, and never on their embeddings' similarity alone: no threshold was measured for them, and e5-base scores two different customers of one chain 0.97.
 
 #### In the app and the jobs
 
-With `embedding_mode: cpu` the app and the jobs load the model from the Model Registry in their own process, `$ENV`, whose image carries CPU torch and sentence-transformers: `python-feature-pipeline` from a Hopsworks release that ships the ontology app.
+With `embedding_mode: cpu` the app and the jobs load the model from the Model Registry in their own processes, in `$ENV`, whose image carries CPU torch and sentence-transformers: `python-feature-pipeline` from a Hopsworks release that ships the ontology app.
 They write each text's prefix from `embedding.query_prefix` and `embedding.passage_prefix`, and the vectors store is named after the model's registry name and version, so another version rebuilds the vectors.
 The block takes the model from the registry, or imports it, and runs [embedding_dimension.py](embedding_dimension.py) as a Python job in `$ENV`, which loads the model as the app does and prints the size of its vectors; it deploys nothing:
 
