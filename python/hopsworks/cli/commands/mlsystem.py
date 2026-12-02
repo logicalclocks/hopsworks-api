@@ -481,7 +481,15 @@ def system_delete(
             others = {slug: peer_doc for slug, (_, peer_doc) in peers.items()}
             deleter = teardown.Deleter(project, other_slugs=tuple(others))
             planned, kept = teardown.plan(doc, slug, others)
-            steps = [(str(a), lambda a=a: deleter.delete(a)) for a in planned]
+            code_path = (entry.get("pathToCode") or "").rstrip("/")
+            for asset in planned:
+                # The final code-directory step removes the manifest and lease together.
+                if (
+                    asset.kind == "directory"
+                    and code_path == f"/Projects/{project.name}/{asset.name}"
+                ):
+                    continue
+                steps.append((str(asset), lambda a=asset: deleter.delete(a)))
             if repo:
                 found = teardown.repo_of(doc)
                 label = f"repository {found[1]}/{found[2]}" if found else "repository"

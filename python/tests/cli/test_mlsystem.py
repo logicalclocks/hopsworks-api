@@ -1029,6 +1029,38 @@ def test_shared_repository_teardown_only_removes_branches_exclusive_to_the_selec
     assert peer.is_dir() and not selected.exists()
 
 
+def test_ml_code_in_its_resources_directory_is_deleted_once(
+    tmp_path, monkeypatch, logged_in
+):
+    from hopsworks.cli import teardown
+
+    directory = tmp_path / "Resources" / "orders"
+    directory.mkdir(parents=True)
+    manifest = directory / "system.yaml"
+    manifest.write_text("writes: {}\n")
+    entry = {"id": 7, "name": "orders", "pathToCode": "/Projects/demo/Resources/orders"}
+    monkeypatch.setenv("HOPSFS_USER_HOME_DIR", str(tmp_path / "Users" / "owner"))
+    monkeypatch.setattr(
+        session, "get_project", lambda ctx: SimpleNamespace(name="demo")
+    )
+    monkeypatch.setattr(ml_system_api, "_list", lambda: [entry])
+    removed = []
+    monkeypatch.setattr(ml_system_api, "_remove", removed.append)
+
+    def delete_asset(self, asset):
+        if asset.kind == "directory":
+            # HopsFS can still show the directory after the API removes its contents.
+            manifest.unlink()
+        return "deleted"
+
+    monkeypatch.setattr(teardown.Deleter, "delete", delete_asset)
+    result = CliRunner().invoke(
+        cli, ["factory", "system", "delete", "orders", "--assets", "--yes"]
+    )
+    assert result.exit_code == 0, result.output
+    assert not directory.exists() and removed == [7]
+
+
 def test_failed_ml_directory_cleanup_keeps_its_record_for_the_same_delete(
     monkeypatch, logged_in, system_dir
 ):
