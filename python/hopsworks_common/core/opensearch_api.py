@@ -143,7 +143,7 @@ class OpenSearchApi:
         client = OpenSearch(**opensearch_api.get_default_py_config())
         ```
 
-        Info: Keeps connections open for concurrent requests, ~=5.2.5
+        Info: Keeps connections open for concurrent requests, ~=5.2.6
             The client keeps up to 10 connections open per node, so that concurrent requests reuse them rather than each opening its own.
             Set the environment variable `HOPSWORKS_OPENSEARCH_POOL_MAXSIZE` to change the number.
             A value that is not a positive integer raises rather than falling back to the default.
