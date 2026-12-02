@@ -121,7 +121,17 @@ def test_multimembership_list_needs_no_active_project(
     from urllib.parse import urlsplit
 
     import requests
-    from hopsworks_common import client
+    from hopsworks_common import client, connection
+    from hsfs import engine
+    from hsfs.core import arrow_flight_client
+
+    # Connection.close() clears process-wide SDK state. Give this connection
+    # its own state so closing it cannot disconnect another test's engine.
+    monkeypatch.setattr(client, "_client", None)
+    monkeypatch.setattr(connection, "_hsfs_engine_type", None, raising=False)
+    monkeypatch.setattr(engine, "_engine", None)
+    monkeypatch.setattr(engine, "_engine_type", None)
+    monkeypatch.setattr(arrow_flight_client, "_arrow_flight_instance", None)
 
     sent = []
 
