@@ -7,6 +7,7 @@ import os
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
+import pytest
 from hopsworks.cli import health
 
 
@@ -206,3 +207,35 @@ def test_data_commit_without_writer_timestamp_uses_the_log_time(tmp_path):
     assert silver_status._last_delta_commit(tmp_path) == datetime.fromtimestamp(
         101, timezone.utc
     )
+
+
+@pytest.mark.parametrize("data_changed", [True, False])
+def test_semantic_freshness_requires_a_recent_data_commit(
+    tmp_path, monkeypatch, data_changed
+):
+    from hopsworks.cli import silver_status
+
+    table = tmp_path / "featurestore" / "demo_featurestore.db" / "orders_1"
+    log = table / "_delta_log"
+    log.mkdir(parents=True)
+    (log / "00000000000000000002.json").write_text(
+        json.dumps({"commitInfo": {"timestamp": 1000}})
+        + "\n"
+        + json.dumps({"add": {"dataChange": data_changed}})
+        + "\n"
+    )
+    monkeypatch.setenv("HOPSFS_MOUNT", str(tmp_path))
+    monkeypatch.setattr(silver_status, "_layout", lambda table: None)
+    doc = {"freshness": {"max_age_hours": {"daily": 26}}}
+    fact = silver_status._table(
+        SimpleNamespace(name="demo"),
+        None,
+        {"name": "orders", "version": 1, "kind": "semantic", "cadence": "daily"},
+        doc,
+        datetime.fromtimestamp(48 * 3600, timezone.utc),
+    )
+    assert fact["max_age_hours"] == 26
+    assert fact["problems"][0].startswith(
+        "stale:" if data_changed else "freshness unknown:"
+    )
+    assert (fact["last_write"] is not None) == data_changed

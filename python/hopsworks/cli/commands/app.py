@@ -50,7 +50,7 @@ def app_list(ctx: click.Context) -> None:
     for a in items or []:
         rows.append(
             [
-                getattr(a, "id", "?"),
+                _app_job_id(a),
                 getattr(a, "name", "?"),
                 getattr(a, "state", "-"),
                 "yes" if getattr(a, "serving", False) else "no",
@@ -76,7 +76,7 @@ def app_info(ctx: click.Context, name: str) -> None:
         return
 
     rows = [
-        ["ID", getattr(a, "id", "?")],
+        ["ID", _app_job_id(a)],
         ["Name", getattr(a, "name", "?")],
         ["Type", getattr(a, "app_kind", "-")],
         ["Source", _app_source(a)],
@@ -733,11 +733,16 @@ def _monitoring_routes_text(a: Any) -> str:
     return ", ".join(parts)
 
 
+def _app_job_id(app: Any) -> int | None:
+    """Return the ID of the backing job identified by the Apps API."""
+    return vars(app).get("_job_id") or getattr(app, "id", None)
+
+
 def _app_to_dict(a: Any) -> dict[str, Any]:
     source = _app_source(a)
     routes = _monitoring_routes(a)
     return {
-        "id": getattr(a, "id", None),
+        "id": _app_job_id(a),
         "name": getattr(a, "name", None),
         "app_kind": getattr(a, "app_kind", None),
         "source": source,

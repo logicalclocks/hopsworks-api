@@ -412,8 +412,7 @@ def factory_run(
                 f"{existing.name!r} is not a system slug (lowercase letters, digits and hyphens); "
                 "rename the directory to resume it"
             )
-        if not no_launch:
-            system_doc.check(existing)
+        system_doc.check(existing)
         if preset:
             raise click.UsageError(
                 f"{existing} is already recorded; its answers are in its system.yaml"
@@ -885,6 +884,7 @@ def create_system(
     ):
         target = Path.cwd() / slug
         if (target / "system.yaml").is_file():
+            system_doc.check(target)
             _resume(
                 ctx,
                 definition,
@@ -940,8 +940,7 @@ def _create_own(
     system_file = target / "system.yaml"
     if system_file.exists():
         output.info(f"{slug} already exists here; resuming it.")
-        if launch:
-            system_doc.check(target)
+        system_doc.check(target)
         _resume(ctx, definition, target, launch)
         return target
     target.mkdir(parents=True, exist_ok=True)

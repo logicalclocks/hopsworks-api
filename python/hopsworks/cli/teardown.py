@@ -27,6 +27,7 @@ import shutil
 import subprocess
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 
 if TYPE_CHECKING:
@@ -217,18 +218,27 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
     )
 
 
-def _references(doc: dict) -> set[tuple[str, str]]:
+def _references(doc: dict) -> set[Asset]:
     """The feature groups and feature views `doc` reads, including those it did not create."""
-    found: set[tuple[str, str]] = set()
+    found: set[Asset] = set()
     if doc.get("layer"):
         from hopsworks.cli.commands import analytics
 
-        found.update(("feature group", t["name"]) for t in analytics.layer_tables(doc))
-        found.update(("job", job["name"]) for job in analytics.layer_jobs(doc))
-        found.update(analytics.semantic_outputs(doc))
+        found.update(
+            Asset("feature group", t["name"], int(t.get("version", 1)))
+            for t in analytics.layer_tables(doc)
+        )
+        found.update(Asset("job", job["name"]) for job in analytics.layer_jobs(doc))
+        found.update(
+            Asset(kind, name) for kind, name in analytics.semantic_outputs(doc)
+        )
         for source in doc.get("sources") or []:
             if isinstance(source, dict) and isinstance(source.get("name"), str):
-                found.add(("feature group", source["name"]))
+                found.add(
+                    Asset(
+                        "feature group", source["name"], _version(source.get("version"))
+                    )
+                )
 
     def names(value: Any):
         if isinstance(value, str):
@@ -238,14 +248,16 @@ def _references(doc: dict) -> set[tuple[str, str]]:
 
     for _path, node in _walk(doc):
         for name in names(node.get("feature_group")):
-            found.add(("feature group", name))
+            found.add(Asset("feature group", name, _version(node.get("version"))))
         for key in ("reads", "parents"):
             for name in names(node.get(key)):
-                found.add(("feature group", name))
+                found.add(Asset("feature group", name))
         if isinstance(node.get("feature_view"), str):
-            found.add(("feature view", node["feature_view"]))
+            found.add(Asset("feature view", node["feature_view"]))
         if node.get("kind") == "feature_group" and isinstance(node.get("name"), str):
-            found.add(("feature group", node["name"]))
+            found.add(
+                Asset("feature group", node["name"], _version(node.get("version")))
+            )
     return found
 
 
@@ -288,7 +300,7 @@ def plan(
     assets: list[Asset] = []
     kept: list[str] = []
     for asset in inventory(doc, slug):
-        owner = claimed.get((asset.kind, asset.name))
+        owner = _claim_owner(claimed, asset.kind, asset.name, asset.version)
         if owner:
             kept.append(f"kept {asset}: {owner} names it too")
         elif asset.kind == "job" and asset.name.endswith("-*"):
@@ -337,8 +349,8 @@ def require_data_owner(project: Any) -> None:
         )
 
 
-def claims(others: dict[str, dict]) -> dict[tuple[str, str], str]:
-    """What other systems create or read, as `(kind, name)` mapped to the first system naming it.
+def claims(others: dict[str, dict]) -> dict[tuple[str, str], dict[int | None, str]]:
+    """Index the versions each system creates or reads.
 
     Args:
         others: Every other registered system's system.yaml, by slug.
@@ -346,13 +358,28 @@ def claims(others: dict[str, dict]) -> dict[tuple[str, str], str]:
     Returns:
         The claimed assets.
     """
-    claimed: dict[tuple[str, str], str] = {}
+    claimed: dict[tuple[str, str], dict[int | None, str]] = {}
     for other, other_doc in others.items():
-        for asset in inventory(other_doc, other):
-            claimed.setdefault((asset.kind, asset.name), other)
-        for key in _references(other_doc):
-            claimed.setdefault(key, other)
+        for asset in [*inventory(other_doc, other), *_references(other_doc)]:
+            # A description-based sweep is a cleanup rule, not a recorded version.
+            if asset.kind == "feature group" and asset.owned_by:
+                continue
+            versions = claimed.setdefault((asset.kind, asset.name), {})
+            versions.setdefault(asset.version, other)
     return claimed
+
+
+def _claim_owner(
+    claimed: dict[tuple[str, str], dict[int | None, str]],
+    kind: str,
+    name: str,
+    version: int | None = None,
+) -> str | None:
+    """Find a registered owner whose claim overlaps the requested deletion."""
+    versions = claimed.get((kind, name), {})
+    if version is None:
+        return next(iter(versions.values()), None)
+    return versions.get(version) or versions.get(None)
 
 
 def _names(slug: str):
@@ -579,6 +606,37 @@ def repo_of(doc: dict) -> tuple[str, str, str] | None:
     return git_repository(str(repo.get("url") or ""))
 
 
+def _ssh_authority(host: str, port: int | None, user: str | None) -> str:
+    """Resolve the checkout's SSH alias without connecting to the remote."""
+    import click
+
+    if shutil.which("ssh"):
+        destination = f"{user}@{host}" if user else host
+        args = ["ssh", "-G"]
+        if port is not None:
+            args.extend(["-p", str(port)])
+        try:
+            config = subprocess.run(
+                [*args, "--", destination],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise click.ClickException(
+                f"Cannot resolve the SSH configuration for {host}."
+            ) from exc
+        options = dict(
+            line.split(" ", 1) for line in config.stdout.splitlines() if " " in line
+        )
+        host = options.get("hostname", host).lower()
+        if port is None and options.get("port", "").isdecimal():
+            port = int(options["port"])
+    # An SSH service on a custom port does not determine an HTTPS API endpoint.
+    return host if port in (None, 22) else f"ssh://{host}:{port}"
+
+
 def git_repository(url: str) -> tuple[str, str, str] | None:
     """Parse the repository identity from an HTTPS or SSH Git remote.
 
@@ -588,11 +646,38 @@ def git_repository(url: str) -> tuple[str, str, str] | None:
     Returns:
         The host, owner and repository name, or None for an unsupported URL.
     """
-    found = re.match(
-        r"^(?:https://|ssh://(?:git@)?|git@)([^/:]+)[/:]([^/]+)/([^/]+?)(?:\.git)?/?$",
-        url,
-    )
-    return (found.group(1), found.group(2), found.group(3)) if found else None
+    scp = re.fullmatch(r"git@([\w.-]+):(.+)", url)
+    if scp:
+        url = f"ssh://git@{scp[1]}/{scp[2]}"
+    try:
+        parsed = urlsplit(url)
+        host, port = parsed.hostname, parsed.port
+    except ValueError:
+        return None
+    if (
+        parsed.scheme not in {"https", "ssh"}
+        or not host
+        or parsed.query
+        or parsed.fragment
+    ):
+        return None
+    parts = parsed.path.strip("/").removesuffix(".git").split("/")
+    if len(parts) != 2 or not all(
+        re.fullmatch(r"[\w.-]+", part) and part not in {".", ".."} for part in parts
+    ):
+        return None
+    owner, name = parts
+    if parsed.scheme == "ssh":
+        if not re.fullmatch(r"[\w][\w.-]*", host):
+            return None
+        if parsed.username and not re.fullmatch(r"[\w.-]+", parsed.username):
+            return None
+        host = _ssh_authority(host, port, parsed.username)
+    elif port not in (None, 443):
+        host = f"{host}:{port}"
+    if host == "github.com":
+        owner, name = owner.lower(), name.lower()
+    return host, owner, name
 
 
 def _github(host: str, method: str, route: str) -> tuple[int, Any]:
@@ -721,7 +806,11 @@ def delete_repo(
     if directory is not None:
         remote = _git(directory, "remote", "get-url", "origin").stdout.strip()
     if git_repository(remote) != found:
-        remote = f"https://{host}/{owner}/{name}.git"
+        remote = (
+            doc["system"]["repo"]["url"]
+            if host.startswith("ssh://")
+            else f"https://{host}/{owner}/{name}.git"
+        )
     listed = _git(directory, "ls-remote", "--heads", remote, host=host)
     if listed.returncode != 0:
         if re.search(r"not found|does not exist", listed.stderr, re.IGNORECASE):
@@ -766,6 +855,10 @@ def delete_repo(
             else f"is not named hops-{slug}"
         )
         return f"deleted {', '.join(mine)}; kept {owner}/{name}, which {why}"
+    if host.startswith("ssh://"):
+        raise RuntimeError(
+            "Cannot determine the GitHub API host from a nonstandard SSH port."
+        )
     status, _ = _github(host, "DELETE", f"repos/{owner}/{name}")
     if status == 404:
         return "gone"
@@ -791,7 +884,8 @@ def delete_code(directory: Path | None) -> str:
     if directory is None or not directory.exists():
         return "gone"
     # rmtree may already have unlinked system.yaml when it reaches an unreadable
-    # subdirectory. Keep the ownership record available to repeat the operation.
+    # subdirectory.
+    # Keep the ownership record available to repeat the operation.
     spec = directory / "system.yaml"
     recorded = spec.read_bytes()
     mode = spec.stat().st_mode & 0o777

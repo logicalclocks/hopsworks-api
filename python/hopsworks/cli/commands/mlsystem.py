@@ -33,7 +33,8 @@ def hopsfs_mount() -> Path | None:
     return home.parent.parent if home.parent.name == "Users" else None
 
 
-# The registry keeps repository URLs verbatim. A fragment identifies a directory
+# The registry keeps repository URLs verbatim.
+# A fragment identifies a directory
 # across clones and branches without assuming a particular Git hosting provider.
 _GIT_DIRECTORY = "#hopsworks-path=/"
 
@@ -135,13 +136,49 @@ def register(
     ):
         recorded = {}
     location = code_location(path, getattr(project, "name", None))
+    if _GIT_DIRECTORY in location:
+        name = path.resolve().name if name is None else name
+        location = _registered_git_location(location, name)
     return ml_system_api._register(
         location,
-        path.resolve().name if name is None and _GIT_DIRECTORY in location else name,
+        name,
         factory or recorded.get("name"),
         factory_version=recorded.get("version"),
         factory_digest=recorded.get("digest"),
     )
+
+
+def _same_origin(left: str, right: str) -> bool:
+    from hopsworks.cli import teardown
+
+    if left.rstrip("/") == right.rstrip("/"):
+        return True
+    identity = teardown.git_repository(left)
+    return identity is not None and identity == teardown.git_repository(right)
+
+
+def _registered_git_location(location: str, name: str) -> str:
+    """Reuse the stored clone URL and prevent ambiguous legacy registrations."""
+    from hopsworks_common.core import ml_system_api
+
+    origin, _, relative = location.partition(_GIT_DIRECTORY)
+    legacy = None
+    for entry in ml_system_api._list():
+        stored = str(entry.get("pathToCode") or "")
+        remote, marker, directory = stored.partition(_GIT_DIRECTORY)
+        if not _same_origin(origin, remote):
+            continue
+        if marker and directory == relative:
+            return stored
+        if not marker and entry.get("name") == name:
+            legacy = entry
+    if legacy is not None:
+        raise click.ClickException(
+            f"Registry entry {legacy['id']} already names {name!r} in this repository "
+            "without recording its subdirectory. Verify which system it represents "
+            "before removing the legacy entry or registering under another name."
+        )
+    return location
 
 
 def _when(value):
@@ -301,12 +338,23 @@ def _other_systems(
                     f"{removing} also holds the registered system {other.get('name') or slug} "
                     f"(id {other.get('id')}) at {other_directory}."
                 )
-            with contextlib.suppress(FileNotFoundError):
-                doc = yaml.safe_load(
-                    (other_directory / "system.yaml").read_text("utf-8")
-                )
+            manifest = other_directory / "system.yaml"
+            try:
+                doc = yaml.safe_load(manifest.read_text("utf-8"))
+                if not isinstance(doc, dict):
+                    raise click.ClickException(
+                        f"Cannot verify the assets of {slug} (id {other.get('id')}): "
+                        f"expected a mapping in {manifest}."
+                    )
+            except FileNotFoundError:
+                pass
+            except (OSError, UnicodeError, yaml.YAMLError) as exc:
+                raise click.ClickException(
+                    f"Cannot verify the assets of {slug} (id {other.get('id')}): "
+                    f"cannot read {manifest}: {exc}"
+                ) from exc
         key = slug if slug not in peers else f"{slug} (id {other.get('id')})"
-        peers[key] = other_origin, doc if isinstance(doc, dict) else {}
+        peers[key] = other_origin, doc
     return peers
 
 
@@ -385,7 +433,7 @@ def system_delete(
         yes: Skip confirmation when True.
     """
     import yaml
-    from hopsworks.cli import teardown
+    from hopsworks.cli import system_doc, teardown
     from hopsworks.cli.commands import analytics
     from hopsworks_common.core import ml_system_api
 
@@ -402,6 +450,8 @@ def system_delete(
     directory = path or _local_dir(entry)
     slug = directory.name if directory else str(entry.get("name"))
     if assets:
+        if directory is not None:
+            system_doc.check(directory)
         spec = directory / "system.yaml" if directory else None
         if directory is not None and not directory.exists():
             # An earlier run got as far as deleting the code; only the entry is left.
@@ -478,7 +528,19 @@ def system_delete(
                 else f"  {label}: {outcome}"
             )
 
-    failed = teardown.run(steps, report)
+    if assets and directory is not None and directory.is_dir():
+        token = system_doc.acquire(directory)["token"]
+        try:
+            if system_doc.read(directory)[0] != doc:
+                raise click.ClickException(
+                    "The system definition changed while planning cleanup. Run the command again."
+                )
+            failed = teardown.run(steps, report)
+        finally:
+            if token != os.environ.get(system_doc.TOKEN_ENV):
+                system_doc.release(directory, token)
+    else:
+        failed = teardown.run(steps, report)
     if output.JSON_MODE:
         output.print_json(
             {
@@ -842,18 +904,17 @@ def _check_path(path: Path, entry: dict, project: Any) -> None:
     """Refuse a --path that is not the directory of the registry entry `entry`."""
     location = code_location(path, getattr(project, "name", None))
     registered = str(entry.get("pathToCode") or "").rstrip("/")
-    if (
-        _GIT_DIRECTORY in location
-        and location.partition(_GIT_DIRECTORY)[0] == registered
-    ):
+    origin, marker, relative = location.partition(_GIT_DIRECTORY)
+    remote, stored_marker, stored_relative = registered.partition(_GIT_DIRECTORY)
+    same = _same_origin(origin, remote)
+    if same and marker and not stored_marker:
         raise click.ClickException(
             f"registry entry {entry.get('id')} identifies only the repository. "
-            f"Register {path} separately with `hops factory system register`, then use "
-            "the new entry's id. Remove the old entry with `hops factory system remove`."
+            "Verify the legacy entry before registering the subdirectory separately."
         )
-    if location.rstrip("/") != registered:
+    if not same or (marker, relative) != (stored_marker, stored_relative):
         raise click.ClickException(
-            f"{path} is {location}, not the directory of {entry.get('name')} ({entry.get('pathToCode')})"
+            f"{path} is not the directory of {entry.get('name')} (id {entry.get('id')})"
         )
 
 
@@ -874,8 +935,8 @@ def _owned_check(doc: dict, slug: str, others: dict[str, dict]):
         own = {(a.kind, a.name) for a in teardown.inventory(doc, slug)}
     claimed = teardown.claims(others)
 
-    def check(kind: str, name: str) -> None:
-        other = claimed.get((kind, name))
+    def check(kind: str, name: str, version: int | None = None) -> None:
+        other = teardown._claim_owner(claimed, kind, name, version)
         if other:
             raise click.ClickException(
                 f"{kind} {name} is named by the system {other}; nothing was deleted"

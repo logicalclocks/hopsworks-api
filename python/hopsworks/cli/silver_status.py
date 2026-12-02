@@ -137,12 +137,19 @@ def _table(project: Any, conn: Any, table: dict, doc: dict, now: datetime) -> di
     fact["layout"] = _layout(path)
     problems = []
     target = _freshness(doc, table)
-    if kind in ("bronze", "silver", "gold") and written and target:
-        age = (now - written) / timedelta(hours=1)
-        fact["age_hours"] = round(age, 1)
+    if kind in ("bronze", "silver", "gold", "semantic") and target:
         fact["max_age_hours"] = target
-        if age > target:
-            problems.append(f"stale: last written {age:.0f} h ago, target {target} h")
+        if written is None:
+            problems.append(
+                f"freshness unknown: no retained data-changing commit, target {target} h"
+            )
+        else:
+            age = (now - written) / timedelta(hours=1)
+            fact["age_hours"] = round(age, 1)
+            if age > target:
+                problems.append(
+                    f"stale: last written {age:.0f} h ago, target {target} h"
+                )
     layout = fact["layout"] or {}
     if (
         layout.get("active_files", 0) >= SMALL_FILES_MIN

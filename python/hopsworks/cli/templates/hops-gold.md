@@ -97,7 +97,7 @@ Apply `access` and `share`: share the feature groups with the projects named (`h
 Run one window of each job (`hops job run <job> --start-time <t0> --end-time <t1> --wait`), and prove each `refresh_checks` check with evidence from the runs: row counts and table versions before and after a rerun of the same window, the rows a refresh wrote against the window, a late row's effect on its period.
 Rerun the `example_queries` and `reconcile` checks after the refresh, record every result under `verification`, and run `hops factory system status <slug>`, fixing what it flags.
 A mart with a failing check is not `built`: fix it, or ask the user, and do not start its dashboards.
-**Semantic layer.** A mart with `semantic_models:` is registered and tested as a semantic project as references/gold-marts.md, Semantic layer, says.
+**Semantic layer.** A mart with `semantic_models:` is registered and tested as a semantic project as references/gold-marts.md, Semantic layer, says. Record the project ID from `hops --json semantic show <name>` in the mart’s `semantic_project.id`.
 
 ### dashboards
 

@@ -1265,3 +1265,20 @@ def test_ml_answers_retry_uses_the_same_fixed_slug_as_creation(
     again = runner.invoke(cli, args)
     assert again.exit_code == 0, again.output
     assert opened == ["official"]
+
+
+@pytest.mark.parametrize("launch", [True, False])
+def test_answer_file_resume_checks_lease_before_resuming(tmp_path, monkeypatch, launch):
+    from hopsworks.cli import system_doc
+
+    monkeypatch.chdir(tmp_path)
+    target = tmp_path / "churn"
+    target.mkdir()
+    (target / "system.yaml").write_text("system: {slug: churn}")
+    system_doc.acquire(target, token="other-build")
+    resume = mock.Mock()
+    monkeypatch.setattr(factory, "_resume", resume)
+    definition = {"spec": {"build": {"builtin": "mlsystem"}}}
+    with pytest.raises(system_doc.LeaseHeld):
+        factory.create_system(None, definition, {"slug": "churn"}, launch=launch)
+    resume.assert_not_called()

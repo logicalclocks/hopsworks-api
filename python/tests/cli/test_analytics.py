@@ -1241,6 +1241,8 @@ def test_semantic_teardown_deletes_deployed_outputs_and_retries_partial_failure(
     record = {"name": "sales"}
     if recorded_id:
         record["id"] = recorded_id
+    else:
+        record["build"] = 31
     target = _layer_dir(
         tmp_path,
         {
@@ -1249,7 +1251,7 @@ def test_semantic_teardown_deletes_deployed_outputs_and_retries_partial_failure(
             "semantic_project": {"name": "draft_sales"},
             "tables": [{"name": "draft_table"}],
             "outputs": {
-                "app": {"name": "sales-chat"},
+                "app": {"name": "sales-chat", "id": 17},
                 "semantic_project": record,
                 "jobs": [{"name": "refresh-sales"}],
                 "tables": [{"name": "sales_items", "version": 2}],
@@ -1267,11 +1269,13 @@ def test_semantic_teardown_deletes_deployed_outputs_and_retries_partial_failure(
     def send(method, path, **kwargs):
         assert path[:2] == ["project", 7]
         if method == "GET" and path[2:] == ["apps", "sales-chat"]:
-            return {"name": "sales-chat"} if "app" in remaining else None
+            return {"name": "sales-chat", "jobId": 17} if "app" in remaining else None
         if method == "GET" and path[2:] == ["semantic", "projects"]:
             return {
                 "items": [{"id": 9, "name": "sales"}] if "semantic" in remaining else []
             }
+        if method == "GET" and path[2:] == ["semantic", "projects", 9, "builds"]:
+            return {"items": [{"id": 31, "semanticProjectId": 9}]}
         if method == "DELETE" and path[2:] == ["jobs", "sales-chat"]:
             return delete("app")
         if method == "DELETE" and path[2:] == ["semantic", "projects", 9]:
@@ -1396,3 +1400,104 @@ def test_full_semantic_teardown_stops_before_removing_a_consumers_table(
     )
     assert done.exit_code != 0 and "named by the system reports" in done.output
     assert not events and (target / "system.yaml").exists()
+
+
+@pytest.mark.parametrize("stored_id", [None, 42])
+def test_semantic_cleanup_preserves_a_replacement_app(monkeypatch, stored_id):
+    from unittest.mock import Mock
+
+    import click
+    from hopsworks.cli.commands.app import _app_to_dict
+    from hopsworks_common.app import App
+
+    app = App(job_id=43, name="sales-chat")
+    assert _app_to_dict(app)["id"] == 43
+    app.delete = Mock()
+    project = Mock()
+    project.get_app_api.return_value.get_app.return_value = app
+    monkeypatch.setattr(session, "get_project", lambda ctx: project)
+    record = {"name": "sales-chat", "url": "https://example.test/sales-chat"}
+    if stored_id is not None:
+        record["id"] = stored_id
+    doc = {"layer": {"kind": "semantic"}, "outputs": {"app": record}}
+    with pytest.raises(click.ClickException, match="app sales-chat"):
+        analytics.delete_assets(None, doc, [], [], include_services=True)
+    app.delete.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "kind,answers", [("bronze", BRONZE_ANSWERS), ("semantic", SEMANTIC_ANSWERS)]
+)
+def test_retry_after_manifest_failure_reuses_generated_files(
+    tmp_path, monkeypatch, kind, answers
+):
+    monkeypatch.chdir(tmp_path)
+    answers_file = _answers_file(tmp_path, answers)
+    args = (kind, answers_file, "--no-launch")
+
+    def fail(*args):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as m:
+        m.setattr(analytics, "_write", fail)
+        failed = _create(m, *args)
+    assert failed.exit_code != 0
+    target = next(tmp_path.glob("hops-*/*/.gitignore")).parent
+    assert not (target / "system.yaml").exists()
+    existing = {p: p.stat().st_mtime_ns for p in target.rglob("*") if p.is_file()}
+    done = _create(monkeypatch, *args)
+    assert done.exit_code == 0, done.output
+    assert (target / "system.yaml").exists()
+    assert all(p.stat().st_mtime_ns == modified for p, modified in existing.items())
+
+
+@pytest.mark.parametrize("consumer", [{"shared": True}, {}])
+def test_partial_gold_cleanup_preserves_dimension_used_by_another_mart(
+    tmp_path, monkeypatch, consumer
+):
+    doc = {
+        "layer": {"kind": "gold"},
+        "marts": [
+            {"slug": "sales", "tables": [{"name": "dim_customer", "version": 2}]},
+            {
+                "slug": "churn",
+                "tables": [{"name": "dim_customer", "version": 2, **consumer}],
+            },
+        ],
+    }
+    target = _layer_dir(tmp_path, doc)
+    partial, events = _run(
+        monkeypatch, target, {}, ["delete-assets", "L", "--table", "dim_customer:2"]
+    )
+    assert partial.exit_code != 0 and "a source" in partial.output
+    assert events == []
+    done, events = _delete(monkeypatch, target, {}, ["--assets"])
+    assert done.exit_code == 0, done.output
+    assert events.count("fg dim_customer") == 1
+
+
+@pytest.mark.parametrize("kind", ["silver", "gold"])
+def test_full_cleanup_deletes_each_recorded_semantic_project(monkeypatch, kind):
+    from unittest.mock import Mock
+
+    from hopsworks_common import client
+
+    project = Mock()
+    monkeypatch.setattr(session, "get_project", lambda ctx: project)
+    api = project.get_semantic_layer_api.return_value
+    ids = {"sales": 9, "churn": 12}
+    api.get_project.side_effect = lambda name: SimpleNamespace(id=ids[name])
+    api._path.side_effect = lambda id: ["project", 7, "semantic", "projects", id]
+    transport = Mock()
+    monkeypatch.setattr(client, "_get_instance", lambda: transport)
+    doc = {"layer": {"kind": kind}, "semantic_project": {"name": "draft"}}
+    entries = [
+        {"semantic_project": {"name": name, "id": id}} for name, id in ids.items()
+    ]
+    if kind == "gold":
+        doc["marts"] = [*entries, entries[0]]
+    else:
+        doc["outputs"] = entries[0]
+    analytics.delete_assets(None, doc, [], [], include_services=True)
+    deleted = [c.args[1][-1] for c in transport._send_request.call_args_list]
+    assert deleted == ([9, 12] if kind == "gold" else [9])

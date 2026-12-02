@@ -1052,3 +1052,190 @@ def test_failed_ml_directory_cleanup_keeps_its_record_for_the_same_delete(
     assert not removed and spec.read_bytes() == original
     done = CliRunner().invoke(cli, args)
     assert done.exit_code == 0 and removed == [7] and not system_dir.exists()
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "https://github.com/Org/Hops-Churn.git",
+        "https://user@github.com/org/hops-churn.git",
+        "ssh://git@github.com:22/org/hops-churn.git",
+    ],
+)
+def test_equivalent_peer_repositories_are_kept_before_git_operations(
+    monkeypatch, origin
+):
+    from hopsworks.cli import teardown
+
+    doc = {
+        "system": {
+            "repo": {"url": "https://github.com/org/hops-churn", "branch": "hops/churn"}
+        }
+    }
+    remote = mock.Mock()
+    monkeypatch.setattr(teardown, "_git", remote)
+    message = teardown.delete_repo(doc, "churn", "p", peers=[(origin, {})])
+    assert "another registered system shares the repository" in message
+    remote.assert_not_called()
+
+
+def test_ssh_alias_preserves_checkout_transport_and_nondefault_port(
+    monkeypatch, tmp_path
+):
+    from hopsworks.cli import teardown
+
+    monkeypatch.setattr(teardown.shutil, "which", lambda name: "/usr/bin/ssh")
+    config = mock.Mock(
+        return_value=SimpleNamespace(
+            returncode=0, stdout="hostname github.com\nport 22\n"
+        )
+    )
+    monkeypatch.setattr(teardown.subprocess, "run", config)
+    alias = "git@work-account:Team/Shared.git"
+    https = "https://github.com/team/shared"
+    assert teardown.git_repository(alias) == teardown.git_repository(https)
+    assert teardown.git_repository(
+        "ssh://git@work-account:2222/Team/Shared"
+    ) != teardown.git_repository(https)
+    git = mock.Mock(
+        side_effect=[
+            SimpleNamespace(stdout=alias),
+            SimpleNamespace(stdout="", stderr="", returncode=0),
+        ]
+    )
+    monkeypatch.setattr(teardown, "_git", git)
+    doc = {"system": {"repo": {"url": https, "branch": "hops/churn"}}}
+    assert teardown.delete_repo(doc, "churn", "p", tmp_path) == "gone"
+    assert git.call_args.args[-1] == alias
+
+
+def test_nested_registration_refuses_ambiguous_legacy_entry_and_reuses_matching_directory(
+    monkeypatch,
+):
+    from hopsworks.cli.commands import mlsystem
+
+    requested = "git@github.com:org/demo.git#hopsworks-path=/layers/churn"
+    remote = "https://github.com/org/demo"
+    legacy = {"id": 13, "name": "Churn", "pathToCode": remote}
+    other = {
+        "id": 21,
+        "name": "Other",
+        "pathToCode": remote + "#hopsworks-path=/layers/other",
+    }
+    entries = [other, legacy]
+    monkeypatch.setattr(ml_system_api, "_list", lambda: entries)
+    with pytest.raises(click.ClickException, match="Registry entry 13"):
+        mlsystem._registered_git_location(requested, "Churn")
+    registered = remote + "#hopsworks-path=/layers/churn"
+    entries.append({"id": 16, "name": "Churn", "pathToCode": registered})
+    assert mlsystem._registered_git_location(requested, "Churn") == registered
+    monkeypatch.setattr(mlsystem, "code_location", lambda *args: requested)
+    mlsystem._check_path(
+        Path("layers/churn"), entries[-1], SimpleNamespace(name="demo")
+    )
+    with pytest.raises(click.ClickException, match="not the directory"):
+        mlsystem._check_path(Path("layers/churn"), other, SimpleNamespace(name="demo"))
+
+
+@pytest.mark.parametrize("version,protected", [(1, True), (2, False), (None, True)])
+def test_peer_ownership_checks_overlap_for_specific_or_all_versions(version, protected):
+    from hopsworks.cli import teardown
+    from hopsworks.cli.commands import mlsystem
+
+    peer = {"layer": {"kind": "silver"}, "sources": [{"name": "sales", "version": 1}]}
+    selected = {
+        "layer": {"kind": "gold"},
+        "marts": [{"tables": [{"name": "sales", "version": 2}]}],
+    }
+    check = mlsystem._owned_check(selected, "mart", {"reader": peer})
+    if protected:
+        with pytest.raises(click.ClickException, match="reader"):
+            check("feature group", "sales", version)
+    else:
+        check("feature group", "sales", version)
+    assets, _ = teardown.plan(
+        {"writes": {"feature_group": "sales", "version": 2}}, "sales", {"reader": peer}
+    )
+    assert [
+        a.version for a in assets if a.name == "sales" and a.kind == "feature group"
+    ] == [2]
+
+
+@pytest.mark.parametrize("contents", ["layer: [", "[]"])
+def test_invalid_peer_manifest_names_peer_and_preserves_registry(
+    tmp_path, monkeypatch, logged_in, contents
+):
+    from hopsworks.cli.commands import mlsystem
+
+    selected, peer = tmp_path / "selected", tmp_path / "peer"
+    selected.mkdir()
+    peer.mkdir()
+    (selected / "system.yaml").write_text("layer: {kind: gold}")
+    (peer / "system.yaml").write_text(contents)
+    entries = [
+        {"id": n, "name": name, "pathToCode": "/Projects/demo/" + name}
+        for n, name in [(1, "selected"), (2, "peer")]
+    ]
+    monkeypatch.setattr(ml_system_api, "_list", lambda: entries)
+    monkeypatch.setattr(mlsystem, "_local_dir", lambda e: tmp_path / e["name"])
+    remove = mock.Mock()
+    monkeypatch.setattr(ml_system_api, "_remove", remove)
+    done = CliRunner().invoke(
+        cli, ["factory", "system", "delete-assets", "selected", "--job", "example"]
+    )
+    assert done.exit_code == 1
+    assert "peer (id 2)" in done.output
+    assert str(peer / "system.yaml") in done.output
+    remove.assert_not_called()
+
+
+def test_full_teardown_refuses_another_builds_lease_before_deleting(
+    tmp_path, monkeypatch, logged_in
+):
+    from hopsworks.cli import system_doc
+    from hopsworks.cli.commands import mlsystem
+
+    target = tmp_path / "sales"
+    target.mkdir()
+    (target / "system.yaml").write_text("layer: {kind: gold}")
+    system_doc.acquire(target, token="other-build")
+    monkeypatch.setattr(mlsystem, "_local_dir", lambda e: target)
+    monkeypatch.setattr(
+        ml_system_api,
+        "_list",
+        lambda: [{"id": 3, "name": "sales", "pathToCode": "/Projects/demo/sales"}],
+    )
+    remove = mock.Mock()
+    monkeypatch.setattr(ml_system_api, "_remove", remove)
+    result = CliRunner().invoke(
+        cli, ["factory", "system", "delete", "sales", "--assets", "--yes"]
+    )
+    assert result.exit_code == 4, result.output
+    assert target.exists()
+    remove.assert_not_called()
+
+
+def test_full_teardown_holds_lease_until_failure_and_releases_it_for_retry(
+    tmp_path, monkeypatch, logged_in
+):
+    from hopsworks.cli import system_doc
+    from hopsworks.cli.commands import analytics, mlsystem
+
+    (tmp_path / "system.yaml").write_text("layer: {kind: gold}")
+    entry = {"id": 3, "name": "sales", "pathToCode": "/Projects/demo/sales"}
+    monkeypatch.setattr(mlsystem, "_local_dir", lambda e: tmp_path)
+    monkeypatch.setattr(ml_system_api, "_list", lambda: [entry])
+
+    def fail_cleanup(*args):
+        assert system_doc.lease(tmp_path) is not None
+        with pytest.raises(system_doc.LeaseHeld):
+            system_doc.acquire(tmp_path)
+        raise RuntimeError("job service unavailable")
+
+    monkeypatch.setattr(analytics, "delete_layer", fail_cleanup)
+    result = CliRunner().invoke(
+        cli, ["factory", "system", "delete", "sales", "--assets", "--yes"]
+    )
+    assert result.exit_code == 1
+    assert "job service unavailable" in result.output
+    assert system_doc.lease(tmp_path) is None
