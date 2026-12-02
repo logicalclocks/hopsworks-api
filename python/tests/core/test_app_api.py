@@ -242,12 +242,27 @@ class TestAppApiCreate:
             )
 
     def test_app_reads_the_llm_pick_from_the_response(self):
-        app = App.from_response_json(
-            {"name": "dash", "llm": {"source": "PROJECT", "id": "mymodel"}}
-        )
+        monitor = {
+            "jobId": 12,
+            "name": "dash",
+            "state": "RUNNING",
+            "serving": True,
+            "appUrl": "pythonapp/demo/dash/",
+            "appKind": "STREAMLIT",
+            "appPath": "Resources/dash.py",
+            "executionId": 3,
+            "creator": "meb10000",
+            "environmentName": "pandas-inference-pipeline",
+            "envVars": ["A=b"],
+            "kubeMonitor": {"podName": "dash-0"},
+            "llm": {"source": "PROJECT", "id": "mymodel"},
+        }
+
+        app = App.from_response_json(monitor)
 
         assert app.llm == {"source": "PROJECT", "id": "mymodel"}
-        assert App.from_response_json({"name": "dash", "llm": None}).llm is None
+        assert App.from_response_json({**monitor, "llm": None}).llm is None
+        assert App.from_response_json({"name": "dash"}).llm is None
 
     def test_create_app_with_idle_scale_to_zero_off_sends_it_off(
         self, mock_client, api

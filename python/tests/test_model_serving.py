@@ -1448,7 +1448,7 @@ class TestWorkloadLlmClient:
     def test_builds_the_client_from_the_environment(
         self, ms, mocker, stub_openai, main_client, workload_env
     ):
-        get_models = mocker.patch.object(ms._serving_api, "_get_llm_models")
+        get_models = mocker.patch.object(ms._serving_api, "_get_llm_gateway")
 
         llm_client, model = ms.get_workload_llm_client(timeout=3)
 
@@ -1469,7 +1469,9 @@ class TestWorkloadLlmClient:
         with pytest.raises(ModelServingException) as error:
             ms.get_workload_llm_client()
 
-        assert str(error.value).endswith(self.NO_LLM)
+        assert "HOPSWORKS_LLM_OPENAI_BASE_URL or HOPSWORKS_LLM_MODEL" in str(
+            error.value
+        )
 
     def test_refuses_without_the_serving_api_key(self, ms, monkeypatch, workload_env):
         monkeypatch.delenv("SERVING_API_KEY")
@@ -1483,7 +1485,7 @@ class TestWorkloadLlmClient:
         monkeypatch.setenv("HOPSWORKS_LLM_MODEL", "default")
         mocker.patch.object(
             ms._serving_api,
-            "_get_llm_models",
+            "_get_llm_gateway",
             return_value={"available": True, "items": [], "defaultRoutable": False},
         )
 
@@ -1498,7 +1500,7 @@ class TestWorkloadLlmClient:
         monkeypatch.setenv("HOPSWORKS_LLM_MODEL", "default")
         mocker.patch.object(
             ms._serving_api,
-            "_get_llm_models",
+            "_get_llm_gateway",
             return_value={"defaultRoutable": True},
         )
 

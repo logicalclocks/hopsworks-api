@@ -1879,6 +1879,22 @@ class TestPredictor:
         # Assert
         assert p.loading_strategy == "STREAM_V2"
 
+    def test_llm_this_client_does_not_know_is_read_as_it_is(
+        self, mocker, backend_fixtures
+    ):
+        self._mock_serving_variables(mocker, SERVING_NUM_INSTANCES_NO_LIMIT)
+        p_json = copy.deepcopy(
+            backend_fixtures["predictor"]["get_deployment_vllm_kserve_vllm_variant"][
+                "response"
+            ]
+        )
+        p_json["llm"] = {"source": "FUTURE", "id": "m"}
+
+        p = predictor.Predictor.from_response_json(copy.deepcopy(p_json))
+        assert p.llm == {"source": "FUTURE", "id": "m"}
+        p.update_from_response_json(copy.deepcopy(p_json))
+        assert p.llm == {"source": "FUTURE", "id": "m"}
+
     def test_loading_strategy_this_client_does_not_know_is_refused_when_set(
         self, mocker
     ):

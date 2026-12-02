@@ -1255,12 +1255,15 @@ class ModelServing:
         model = os.environ.get(_LLM_MODEL_ENV)
         api_key = os.environ.get("SERVING_API_KEY")
         if not base_url or not model:
-            raise ModelServingException(_NO_LLM_MESSAGE)
+            raise ModelServingException(
+                f"{_LLM_BASE_URL_ENV} or {_LLM_MODEL_ENV} is not set: this is not a Hopsworks workload, "
+                "the LLM gateway is not published on the cluster, or it is switched off for the project."
+            )
         if not api_key:
             raise ModelServingException(
                 "SERVING_API_KEY is not set, so the workload cannot authenticate to the LLM gateway."
             )
-        if model == _LLM_DEFAULT_MODEL and not self._serving_api._get_llm_models().get(
+        if model == _LLM_DEFAULT_MODEL and not self._serving_api._get_llm_gateway().get(
             "defaultRoutable"
         ):
             raise ModelServingException(_NO_LLM_MESSAGE)

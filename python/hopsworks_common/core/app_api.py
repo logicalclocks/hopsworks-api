@@ -219,7 +219,7 @@ class AppApi:
                 Off by default: an app without an agent gets neither.
                 For the ready-made chat page, use `Agent.create_chat_app()` instead.
             llm: Model of the project's LLM gateway that code in the app gets by default, as `{"source": "PROJECT" | "SHARED" | "EXTERNAL", "id": ...}` taken from the project's model list.
-                Code in the app reads it from the `HOPSWORKS_LLM_MODEL` environment variable, see `ModelServing.get_workload_llm_client`.
+                Code in the app reads it from the `HOPSWORKS_LLM_MODEL` environment variable, see [`ModelServing.get_workload_llm_client`][hsml.model_serving.ModelServing.get_workload_llm_client].
                 Unset, or `{"source": "DEFAULT"}`, follows the project default model.
                 The backend refuses a model the project cannot use.
 
