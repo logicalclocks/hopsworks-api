@@ -650,6 +650,26 @@ class TestClientLifecycle:
         failed.close.assert_called_once()
         replacement.search.assert_called_once()
 
+    @pytest.mark.parametrize(
+        "method, kwargs",
+        [
+            ("_search", {"index": "index", "body": {}}),
+            ("_count", {"index": "index"}),
+            ("_multi_search_request", {"index": "index", "body": []}),
+            ("_get_field_mapping", {"index": "index", "field": "f"}),
+        ],
+    )
+    def test_request_sends_with_the_client_it_looked_up(
+        self, mocker, instance, method, kwargs
+    ):
+        """A second lookup could return a replacement, which a refresh after its failure would not name."""
+        target = self._federated()
+        get_client = mocker.spy(target, "_get_opensearch_client")
+
+        getattr(target, method)(**kwargs)
+
+        assert get_client.call_count == 1
+
     def test_close_all_closes_federated_and_cluster_clients(self, mocker, instance):
         mocker.patch.object(OpenSearchApi, "get_default_py_config", return_value={})
         cluster_client = instance._get_or_create_cluster_client()

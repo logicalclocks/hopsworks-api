@@ -78,23 +78,26 @@ def _request_error_exception(
 
 
 def _handle_opensearch_exception(func):
+    """Decorate a `ProjectOpenSearchClient` request method, which takes the OpenSearch client to send the request with after `self`.
+
+    A refresh after a failed connection or authentication then replaces exactly the client that failed, even when another thread replaced the current client meanwhile.
+    """
+
     @wraps(func)
-    def error_handler_wrapper(*args, **kw):
-        # args[0] is 'self' - the ProjectOpenSearchClient instance
-        client_wrapper = args[0] if args else None
-        used_client = None
+    def error_handler_wrapper(client_wrapper, *args, **kw):
+        opensearch_client = None
         try:
-            if isinstance(client_wrapper, ProjectOpenSearchClient):
-                used_client = client_wrapper._get_opensearch_client()
-            return func(*args, **kw)
+            opensearch_client = client_wrapper._get_opensearch_client()
+            return func(client_wrapper, opensearch_client, *args, **kw)
         except (ConnectionError, AuthenticationException):
             # OpenSearchConnectionError occurs when connection is closed.
             # OpenSearchAuthenticationException occurs when jwt is expired
-            if client_wrapper and isinstance(client_wrapper, ProjectOpenSearchClient):
-                client_wrapper._refresh_opensearch_connection(used_client)
+            client_wrapper._refresh_opensearch_connection(opensearch_client)
             # A RequestError raised in this handler skips the sibling clause below, so the retried request converts its own.
             try:
-                return func(*args, **kw)
+                return func(
+                    client_wrapper, client_wrapper._get_opensearch_client(), *args, **kw
+                )
             except RequestError as e:
                 raise _request_error_exception(e, client_wrapper) from e
         except RequestError as e:
@@ -109,11 +112,7 @@ def _handle_opensearch_exception(func):
             if isinstance(e, TransportError) and isinstance(e.status_code, int):
                 raise e
             # Any other error may come from a broken client, so a federated one is dropped rather than reused.
-            if (
-                client_wrapper
-                and isinstance(client_wrapper, ProjectOpenSearchClient)
-                and not client_wrapper.is_cluster_client
-            ):
+            if not client_wrapper.is_cluster_client:
                 OpenSearchClientSingleton._invalidate_cache(
                     client_wrapper.feature_store_id, close_opensearch_client=True
                 )
@@ -212,8 +211,8 @@ class ProjectOpenSearchClient:
         retry_on_exception=_is_timeout,
     )
     @_handle_opensearch_exception
-    def _search(self, index=None, body=None, options=None):
-        return self._get_opensearch_client().search(
+    def _search(self, opensearch_client, index=None, body=None, options=None):
+        return opensearch_client.search(
             body=body, index=index, params=OpensearchRequestOption.get_options(options)
         )
 
@@ -260,12 +259,14 @@ class ProjectOpenSearchClient:
         retry_on_exception=_is_timeout,
     )
     @_handle_opensearch_exception
-    def _get_field_mapping(self, index: str, field: str) -> dict | None:
+    def _get_field_mapping(
+        self, opensearch_client: OpenSearch, index: str, field: str
+    ) -> dict | None:
         """The mapping of `field` in `index`, or None when this client may not read it or the index does not exist."""
         # Not GET <index>/_mapping, which the read role of a shared feature group does not allow.
         # No request options: opensearch-py before 2.3 sends the timeout as a query parameter, which this endpoint rejects.
         try:
-            return self._get_opensearch_client().indices.get_field_mapping(
+            return opensearch_client.indices.get_field_mapping(
                 fields=field, index=index
             )
         except (AuthorizationException, NotFoundError):
@@ -277,9 +278,11 @@ class ProjectOpenSearchClient:
         retry_on_exception=_is_timeout,
     )
     @_handle_opensearch_exception
-    def _multi_search_request(self, index=None, body=None, options=None):
+    def _multi_search_request(
+        self, opensearch_client, index=None, body=None, options=None
+    ):
         """Send the batch. Transport failures are the decorated concern; entries are not."""
-        return self._get_opensearch_client().msearch(
+        return opensearch_client.msearch(
             body=body, index=index, params=OpensearchRequestOption.get_options(options)
         )
 
@@ -330,8 +333,8 @@ class ProjectOpenSearchClient:
         retry_on_exception=_is_timeout,
     )
     @_handle_opensearch_exception
-    def _count(self, index, body=None, options=None):
-        result = self._get_opensearch_client().count(
+    def _count(self, opensearch_client, index, body=None, options=None):
+        result = opensearch_client.count(
             index=index, body=body, params=OpensearchRequestOption.get_options(options)
         )
         return result["count"]
