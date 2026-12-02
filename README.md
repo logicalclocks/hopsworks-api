@@ -178,12 +178,12 @@
 | python/hopsworks\_common/client/external.py                                      |      206 |       74 |     64% |63-106, 121, 127-139, 144-189, 192-196, 271-294, 392-393, 401-405, 432, 435, 439, 443 |
 | python/hopsworks\_common/client/hopsworks.py                                     |      102 |       63 |     38% |56-82, 86-92, 96, 99, 102, 105, 113-118, 126-131, 134-142, 145-149, 157-164, 175, 178, 182 |
 | python/hopsworks\_common/client/istio/\_\_init\_\_.py                            |       14 |        5 |     64% |     29-34 |
-| python/hopsworks\_common/client/istio/base.py                                    |       30 |       13 |     57% |52-57, 65-70, 74, 77 |
-| python/hopsworks\_common/client/istio/external.py                                |       27 |       13 |     52% |44-55, 59, 70, 73, 77 |
+| python/hopsworks\_common/client/istio/base.py                                    |       35 |       11 |     69% |53-55, 65-70, 74, 80 |
+| python/hopsworks\_common/client/istio/external.py                                |       30 |        4 |     87% |69, 80, 83, 87 |
 | python/hopsworks\_common/client/istio/grpc/\_\_init\_\_.py                       |        0 |        0 |    100% |           |
 | python/hopsworks\_common/client/istio/grpc/errors.py                             |        7 |        2 |     71% |    30, 33 |
 | python/hopsworks\_common/client/istio/grpc/exceptions.py                         |       58 |       58 |      0% |    19-131 |
-| python/hopsworks\_common/client/istio/grpc/inference\_client.py                  |       48 |       29 |     40% |29, 32-41, 53-58, 69-84, 87, 90, 94, 98, 101-117 |
+| python/hopsworks\_common/client/istio/grpc/inference\_client.py                  |       81 |       22 |     73% |29, 32-41, 53-58, 148, 156, 159, 170-186 |
 | python/hopsworks\_common/client/istio/grpc/proto/\_\_init\_\_.py                 |        0 |        0 |    100% |           |
 | python/hopsworks\_common/client/istio/grpc/proto/grpc\_predict\_v2\_pb2.py       |      148 |       67 |     55% |   382-450 |
 | python/hopsworks\_common/client/istio/grpc/proto/grpc\_predict\_v2\_pb2\_grpc.py |       76 |       43 |     43% |39-74, 91-93, 102-104, 113-115, 127-129, 141-143, 155-157, 166-168, 177-179, 183-228, 248, 277, 306, 335, 364, 393, 422, 451 |
@@ -481,7 +481,7 @@
 | python/hsml/core/huggingface\_api.py                                             |       30 |        9 |     70% |79, 81, 83, 85, 107-108, 123-125 |
 | python/hsml/core/model\_api.py                                                   |       87 |       57 |     34% |40-50, 70-80, 108-124, 146-174, 182-191, 204-217, 228-239, 322-346, 365-389 |
 | python/hsml/core/model\_registry\_api.py                                         |       24 |       16 |     33% | 27, 38-62 |
-| python/hsml/core/model\_serving\_api.py                                          |       54 |       17 |     69% |47, 60-72, 81-82, 129-136 |
+| python/hsml/core/model\_serving\_api.py                                          |       56 |       17 |     70% |47, 60-72, 81-82, 136-143 |
 | python/hsml/core/openai\_client.py                                               |       23 |        0 |    100% |           |
 | python/hsml/core/serving\_api.py                                                 |      314 |       93 |     70% |64-79, 91-101, 115-130, 146-157, 170-179, 242-245, 396-405, 502, 564, 602-610, 618-625, 638-646, 659-669, 765, 847-850, 861-869, 880-885, 924-947 |
 | python/hsml/decorators/\_\_init\_\_.py                                           |        8 |        0 |    100% |           |
@@ -499,7 +499,7 @@
 | python/hsml/engine/model\_engine.py                                              |      402 |      220 |     45% |82-102, 108-135, 145, 157-158, 168, 174-185, 203-232, 238-245, 258-278, 319-403, 416-539, 592-594, 612, 617, 663-664, 669, 681, 684-685, 717-724, 735-738, 740, 746, 753-754, 770-771, 781-782, 814-816, 840-865, 868-885, 898, 907, 917, 926, 935, 943, 960, 977 |
 | python/hsml/engine/serving\_engine.py                                            |      799 |      226 |     72% |54-55, 121-123, 170, 179, 188, 196, 208, 210, 215-232, 250, 267, 284-286, 295, 297, 302-340, 383-422, 425-445, 448-479, 492-497, 500-501, 512-541, 547-554, 557-612, 634, 636, 638, 686-713, 729-742, 768, 820, 1046, 1053, 1064-1071, 1074-1101, 1295, 1455, 1465-1467, 1588, 1682, 1707, 1711, 1720, 1725-1760, 1774, 1779, 1787, 1793, 1931-1933 |
 | python/hsml/inference\_batcher.py                                                |       77 |       10 |     87% |52, 83-85, 88, 108, 118, 128, 138, 141 |
-| python/hsml/inference\_endpoint.py                                               |       84 |        7 |     92% |54, 67, 109-111, 133, 155 |
+| python/hsml/inference\_endpoint.py                                               |      103 |        5 |     95% |68, 138-140, 198 |
 | python/hsml/inference\_logger.py                                                 |       66 |        8 |     88% |51, 93-95, 98, 114, 124, 127 |
 | python/hsml/kafka\_topic/\_\_init\_\_.py                                         |        2 |        0 |    100% |           |
 | python/hsml/llm/\_\_init\_\_.py                                                  |        0 |        0 |    100% |           |
@@ -549,7 +549,7 @@
 | python/hsml/utils/schema/tensor.py                                               |        8 |        0 |    100% |           |
 | python/hsml/utils/schema/tensor\_schema.py                                       |       34 |        0 |    100% |           |
 | python/hsml/version.py                                                           |        2 |        2 |      0% |     17-22 |
-| **TOTAL**                                                                        | **63102** | **13453** | **79%** |           |
+| **TOTAL**                                                                        | **63164** | **13433** | **79%** |           |
 
 
 ## Setup coverage badge
