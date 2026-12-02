@@ -114,7 +114,12 @@ def test_agent_query_preserves_model_inference_payload(mock_project, monkeypatch
             id=3,
             name="legacy",
             model_server="PYTHON",
-            chat_config={"protocol": "hopsworks"},
+            chat_config={
+                "protocol": "simple",
+                "path": "/ask",
+                "message_field_in": "body",
+                "message_field_name": key,
+            },
         )
     )
     mock_project.get_model_serving.return_value.get_deployment.return_value = deployment
@@ -441,13 +446,30 @@ def test_feature_view_endpoint_is_excluded_from_agent_operations(
         (
             None,
             {"prompt": "hello"},
-            "/v1/chat",
+            "/custom/v1/chat/completions/",
+            {"model": "helpdesk", "messages": [{"role": "user", "content": "hello"}]},
+        ),
+        (
             {
-                "message": {
-                    "role": "user",
-                    "content": [{"type": "text", "text": "hello"}],
-                }
+                "protocol": "generic",
+                "path": "/ask/",
+                "message_field_in": "query",
+                "message_field_name": "inputs",
             },
+            {"inputs": "hello"},
+            "/ask/?inputs=hello",
+            None,
+        ),
+        (
+            {
+                "protocol": "simple",
+                "path": "/ask/",
+                "message_field_in": "body",
+                "message_field_name": "instances",
+            },
+            {"instances": "hello"},
+            "/ask/",
+            {"instances": "hello"},
         ),
         (
             {"protocol": "hopsworks"},
@@ -548,7 +570,12 @@ def test_chat_protocol_posts_to_authenticated_agent_gateway(
         requests_sent.append((prepared, options))
         response = requests.Response()
         response.status_code = 200
-        if prepared.method == "GET":
+        if prepared.method == "GET" and prepared.url.endswith("openapi.json"):
+            response._content = (
+                b'{"paths":{"/custom/v1/chat/completions/":{"post":{}}}}'
+            )
+        elif prepared.method == "GET":
+            response.status_code = 200 if contract else 404
             response._content = json.dumps(
                 {"endpoints": {"chat": "/custom/chat"}} if contract else {}
             ).encode()

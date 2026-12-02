@@ -216,3 +216,29 @@ def test_materialization_json_submission_result(mock_project, command, active):
         assert result.exit_code == 0, (result.exception, result.output)
         assert json.loads(result.stdout)["id"] == 16
         assert "Launching job" in result.stderr
+
+
+def test_deploy_run_returns_one_json_execution(mock_project):
+    job_api = mock_project.get_job_api.return_value
+    job_api.get_configuration.return_value = {"type": "pythonJobConfiguration"}
+    job = mock.Mock(id=3)
+    job.name = "daily"
+
+    def create(**kwargs):
+        print("Job created successfully")
+        return job
+
+    job_api.create_job.side_effect = create
+
+    def run(**kwargs):
+        print("Job started successfully")
+        return SimpleNamespace(id=9, state="RUNNING")
+
+    job.run.side_effect = run
+    result = CliRunner().invoke(
+        cli, ["--json", "job", "deploy", "daily", "Resources/daily.py", "--run"]
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["id"] == 9
+    assert "Job created" in result.stderr and "Job started" in result.stderr
+    job.run.assert_called_once()

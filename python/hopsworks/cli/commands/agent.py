@@ -281,12 +281,21 @@ def agent_query(
 
     agent = _get_agent(ctx, name)
     try:
-        if isinstance(payload, dict) and (
-            "instances" in payload or "inputs" in payload
+        config = _predictor_attr(agent, "chat_config", None) or {}
+        field = config.get("message_field_name")
+        mapped = (
+            config.get("protocol") in {"simple", "generic"}
+            and isinstance(payload, dict)
+            and isinstance(payload.get(field), str)
+        )
+        if (
+            isinstance(payload, dict)
+            and not mapped
+            and ("instances" in payload or "inputs" in payload)
         ):
             response = agent.predict(data=payload)
         else:
-            response = _query_chat(session.get_project(ctx), agent, payload)
+            response = _query_chat(session.get_project(ctx), agent, payload, config)
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Query failed: {exc}") from exc
 
@@ -296,7 +305,35 @@ def agent_query(
     click.echo(json.dumps(response, indent=2, default=str))
 
 
-def _query_chat(project: Any, deployment: Any, payload: Any) -> Any:
+def _discover_chat(agent: Any) -> dict[str, str]:
+    from hopsworks_agents.eval.sdk._transport import AgentServingError
+    from requests.exceptions import JSONDecodeError
+
+    def read(path: str) -> dict:
+        try:
+            value = agent._agent_get(path)
+        except AgentServingError as exc:
+            if exc.status not in (404, 405):
+                raise
+            return {}
+        except JSONDecodeError:
+            return {}
+        return value if isinstance(value, dict) else {}
+
+    manifest = read(".well-known/hopsworks-agent.json")
+    routes = manifest.get("endpoints") or {}
+    if routes.get("chat") or manifest.get("protocol_version"):
+        return {"protocol": "hopsworks", "path": routes.get("chat") or "/v1/chat"}
+    paths = read("openapi.json").get("paths") or {}
+    for path, methods in paths.items():
+        if path.rstrip("/").endswith("/v1/chat/completions") and isinstance(
+            methods.get("post"), dict
+        ):
+            return {"protocol": "openai", "path": path}
+    return {"protocol": "hopsworks", "path": "/v1/chat"}
+
+
+def _query_chat(project: Any, deployment: Any, payload: Any, config: dict) -> Any:
     from hopsworks_agents.eval.sdk.agent import DEFAULT_CHAT_PATH, Agent
     from requests.exceptions import JSONDecodeError as ResponseJSONDecodeError
 
@@ -313,15 +350,16 @@ def _query_chat(project: Any, deployment: Any, payload: Any) -> Any:
     )
     body = dict(payload)
     params = None
-    config = _predictor_attr(deployment, "chat_config", None) or {}
-    protocol = config.get("protocol") or "hopsworks"
+    if not config.get("protocol"):
+        config = _discover_chat(agent)
+    protocol = config["protocol"]
     if protocol == "hopsworks":
         if "message" not in body and "prompt" in body:
             body["message"] = {
                 "role": "user",
                 "content": [{"type": "text", "text": body.pop("prompt")}],
             }
-        path = agent._endpoint("chat", DEFAULT_CHAT_PATH)
+        path = config.get("path") or agent._endpoint("chat", DEFAULT_CHAT_PATH)
     elif protocol == "openai":
         if "messages" not in body and "prompt" in body:
             body["messages"] = [{"role": "user", "content": body.pop("prompt")}]
@@ -353,11 +391,15 @@ def _query_chat(project: Any, deployment: Any, payload: Any) -> Any:
     else:
         raise ValueError(f"Unsupported agent chat protocol '{protocol}'.")
     try:
+        segments = agent._segments(path)
+        if path.endswith("/"):
+            segments.append("")
         return client.http.agent_request(
-            "POST", agent._segments(path), json=body, params=params, timeout=120
+            "POST", segments, json=body, params=params, timeout=120
         )
     except ResponseJSONDecodeError as exc:
-        # The SDK decodes every nonempty successful response as JSON. Mapped
+        # The SDK decodes every nonempty successful response as JSON.
+        # Mapped
         # handlers may return text, and OpenAI can return server-sent events.
         # Requests keeps that exact response text on its decoding exception.
         if protocol in {"simple", "generic"} or (

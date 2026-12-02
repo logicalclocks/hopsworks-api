@@ -187,7 +187,8 @@ def _job_config(
         "",
         "org.apache.spark.deploy.PythonRunner",
     }:
-        # The backend classifies the job by mainClass. A project default for
+        # The backend classifies the job by mainClass.
+        # A project default for
         # Python would make the backend validate the JAR as a Python script.
         raise click.UsageError(
             "Set --main-class to the JVM entry class of the Spark JAR."
@@ -342,9 +343,10 @@ def job_deploy(
         with contextlib.suppress(Exception):  # directory may already exist
             dataset.mkdir(dest_dir)
         try:
-            uploaded = dataset.upload(
-                local_path=script, upload_path=dest_dir, overwrite=overwrite
-            )
+            with output.sdk_progress():
+                uploaded = dataset.upload(
+                    local_path=script, upload_path=dest_dir, overwrite=overwrite
+                )
         except Exception as exc:  # noqa: BLE001
             raise click.ClickException(f"Could not upload script: {exc}") from exc
         config["appPath"] = uploaded or f"{dest_dir}/{os.path.basename(script)}"
@@ -354,7 +356,8 @@ def job_deploy(
 
     # Create or update the job.
     try:
-        job = api.create_job(name=name, config=config)
+        with output.sdk_progress():
+            job = api.create_job(name=name, config=config)
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Could not deploy job: {exc}") from exc
     output.success("✓ Deployed job %s (env=%s)", name, environment or "default")
@@ -363,7 +366,8 @@ def job_deploy(
     if cron:
         cron_expr = _expand_cron_alias(cron)
         try:
-            job.schedule(cron_expression=cron_expr)
+            with output.sdk_progress():
+                job.schedule(cron_expression=cron_expr)
         except Exception as exc:  # noqa: BLE001
             raise click.ClickException(f"Schedule failed: {exc}") from exc
         output.success("✓ Scheduled %s (%s)", name, cron_expr)
@@ -377,6 +381,10 @@ def job_deploy(
             getattr(execution, "id", "?"),
             getattr(execution, "state", "?"),
         )
+        if output.JSON_MODE:
+            output.print_json(_execution_to_dict(execution))
+    elif output.JSON_MODE:
+        output.print_json({"id": job.id, "name": job.name})
 
 
 _DT_FORMATS = ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%d"]

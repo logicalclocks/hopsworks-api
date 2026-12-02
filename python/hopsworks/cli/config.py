@@ -298,9 +298,9 @@ def save(cfg: HopsConfig, profile: str = "default") -> None:
             "project": cfg.project,
             "project_id": cfg.project_id,
             "feature_store_id": cfg.feature_store_id,
-            # Written only when enabled: off is the default, so persisting it
-            # would add a line to every existing user's config on resave.
-            "hostname_verification": cfg.hostname_verification or None,
+            "hostname_verification": cfg.hostname_verification
+            if cfg.hostname_verification_explicit or cfg.hostname_verification
+            else None,
         }.items()
         if v is not None
     }

@@ -314,8 +314,7 @@ class LazyGroup(click.Group):
         "Verify the Hopsworks TLS certificate (hostname verification). Use "
         "--no-verify to skip verification when a cluster serves a self-signed "
         "or IP-SAN-mismatched certificate. Maps to the SDK's "
-        "hopsworks.login(hostname_verification=...); overridden by "
-        "HOPSWORKS_HOSTNAME_VERIFICATION when that env var is set."
+        "hostname verification setting and overrides HOPSWORKS_HOSTNAME_VERIFICATION."
     ),
 )
 @click.option("--json", "json_flag", is_flag=True, help="Output as JSON (for LLMs).")

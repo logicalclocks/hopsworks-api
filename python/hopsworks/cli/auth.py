@@ -17,6 +17,8 @@ import threading
 import urllib.parse
 from typing import TYPE_CHECKING, Any
 
+from hopsworks.cli.config import _env_truthy
+
 
 if TYPE_CHECKING:  # pragma: no cover - import only for type hints
     from hopsworks.cli.config import HopsConfig
@@ -104,13 +106,27 @@ def login(
         "engine": engine or "python",
         "hostname_verification": hostname_verification,
     }
+    _check_mounted_credentials(internal, host, api_key_value)
     if not internal:
         kwargs.update(_endpoint(host))
         if api_key_value:
             kwargs["api_key_value"] = api_key_value
     if project:
         kwargs["project"] = project
-    connected = _quiet_login(hopsworks, kwargs)
+    tls_env = os.environ.get("HOPSWORKS_HOSTNAME_VERIFICATION")
+    if (
+        not internal
+        and tls_env is not None
+        and _env_truthy(tls_env) != hostname_verification
+    ):
+        # login() rereads this environment variable after it receives our explicit
+        # option.
+        # Connection accepts the resolved TLS choice directly.
+        connected = _external_login(
+            host, api_key_value, project, kwargs["engine"], hostname_verification
+        )
+    else:
+        connected = _quiet_login(hopsworks, kwargs)
     if project and getattr(connected, "name", None) != project:
         raise ValueError(
             f"Requested project '{project}', but the SDK connected to '{getattr(connected, 'name', None)}'."
@@ -124,6 +140,73 @@ def _endpoint(host: str) -> dict[str, Any]:
         "host": parsed.hostname,
         "port": parsed.port or (80 if parsed.scheme == "http" else 443),
     }
+
+
+def _check_mounted_credentials(
+    internal: bool, host: str | None, api_key: str | None
+) -> None:
+    mounted = os.environ.get("REST_ENDPOINT")
+    if mounted is None:
+        return
+    if not internal or api_key:
+        raise ValueError(
+            "This process uses mounted Hopsworks credentials. Run external API-key login outside the pod."
+        )
+    if host and (
+        _endpoint(host) != _endpoint(mounted)
+        or urllib.parse.urlsplit(normalize_host(host)).scheme
+        != urllib.parse.urlsplit(normalize_host(mounted)).scheme
+    ):
+        raise ValueError(f"Requested host {host!r} differs from the mounted endpoint.")
+
+
+def _external_options(host: str, api_key: str | None) -> dict[str, Any]:
+    options = _endpoint(host)
+    options["api_key_value"] = api_key
+    if options["port"] == 443 and "HOPSWORKS_PORT" in os.environ:
+        options["port"] = int(os.environ["HOPSWORKS_PORT"])
+    options["trust_store_path"] = os.environ.get("HOPSWORKS_TRUST_STORE_PATH")
+    if "HOPSWORKS_CERT_FOLDER" in os.environ:
+        options["cert_folder"] = os.environ["HOPSWORKS_CERT_FOLDER"]
+    return options
+
+
+def _external_login(
+    host: str, key: str | None, project: str | None, engine: str, verify_tls: bool
+) -> Project:
+    import hopsworks
+
+    hopsworks.logout()
+    hopsworks._connected_project = None
+    try:
+        connection = hopsworks._make_connection(
+            **_external_options(host, key),
+            engine=engine,
+            hostname_verification=verify_tls,
+        )
+        hopsworks._hw_connection = connection
+        if project or sys.stdin.isatty():
+            connected = hopsworks._prompt_project(connection, project, False)
+        else:
+            projects = connection._project_api._get_projects()
+            if len(projects) > 1:
+                raise ValueError(
+                    "Multiple projects available. Pass --project NAME. Choices: "
+                    + ", ".join(p.name for p in projects)
+                )
+            connected = next(iter(projects), None)
+        if connected is None:
+            raise ValueError(
+                "No accessible Hopsworks project is available for this account."
+            )
+        hopsworks._set_active_project(connected)
+        hopsworks._connected_project = connected
+        hopsworks._initialize_module_apis()
+        return connected
+    except BaseException:
+        hopsworks.logout()
+        hopsworks._connected_project = None
+        raise
 
 
 def project_teams(cfg: HopsConfig) -> list[dict[str, Any]]:
@@ -141,14 +224,11 @@ def project_teams(cfg: HopsConfig) -> list[dict[str, Any]]:
         "engine": "python",
         "hostname_verification": cfg.hostname_verification,
     }
+    _check_mounted_credentials(cfg.internal, cfg.host, cfg.api_key)
     if not cfg.internal:
-        options.update(_endpoint(cfg.host or ""), api_key_value=cfg.api_key)
-        if options["port"] == 443 and "HOPSWORKS_PORT" in os.environ:
-            options["port"] = int(os.environ["HOPSWORKS_PORT"])
-        options["trust_store_path"] = os.environ.get("HOPSWORKS_TRUST_STORE_PATH")
-        if "HOPSWORKS_CERT_FOLDER" in os.environ:
-            options["cert_folder"] = os.environ["HOPSWORKS_CERT_FOLDER"]
-    # Construction connects immediately. Entering the SDK context manager
+        options.update(_external_options(cfg.host or "", cfg.api_key))
+    # Construction connects immediately.
+    # Entering the SDK context manager
     # would try to connect the same instance a second time.
     connection = Connection(**options)
     try:
@@ -219,6 +299,10 @@ def verify(
     Returns:
         The authenticated SDK ``Project`` object.
     """
+    if not project and not sys.stdin.isatty() and "REST_ENDPOINT" not in os.environ:
+        return _external_login(
+            host, api_key_value, None, "python", hostname_verification
+        )
     return login(
         host=host,
         api_key_value=api_key_value,

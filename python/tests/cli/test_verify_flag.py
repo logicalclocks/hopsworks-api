@@ -161,9 +161,15 @@ def test_auth_login_internal_forwards_to_sdk(monkeypatch):
 
 def test_auth_verify_forwards_to_sdk(monkeypatch):
     fake_hopsworks = mock.MagicMock()
+    fake_hopsworks.login.return_value.name = "example"
     monkeypatch.setitem(sys.modules, "hopsworks", fake_hopsworks)
 
-    auth.verify(host="https://h", api_key_value="k", hostname_verification=False)
+    auth.verify(
+        host="https://h",
+        api_key_value="k",
+        project="example",
+        hostname_verification=False,
+    )
     assert fake_hopsworks.login.call_args.kwargs["hostname_verification"] is False
 
 
