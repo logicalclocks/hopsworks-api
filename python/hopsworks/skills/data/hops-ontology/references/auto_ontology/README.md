@@ -247,6 +247,7 @@ Record `reqs: {status: met, data_sources: [{name, type, credentials: SHARED, cat
 
 The app and the jobs run in `python-feature-pipeline` itself when its image already ships the ontology app at `$AO_COMMIT`, and otherwise in `ontology-<first 8 characters of $AO_COMMIT>`, a clone of `python-feature-pipeline` with the app installed from the commit `$REF/requirements.txt` pins.
 The clone is shared by the project's ontology systems: reuse it when another system already made it, and a newer pin makes a new one.
+Move a system to a pin whose `relate-db` is newer than the image's only once the images ship that relate (`hops env libraries python-feature-pipeline --json` lists `relate-db`): the `relate` CLI stays at the image's release, and an older relate cannot open what a newer one writes.
 The repository commits the built web UI, so the install needs no Node.
 With `embedding_mode: cpu` the app and the jobs also need the CPU torch and sentence-transformers of the image, which a Hopsworks release that ships the ontology app carries; the models phase checks them.
 

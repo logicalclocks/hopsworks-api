@@ -89,6 +89,8 @@ llm: {mode: gateway, model: openai/gpt-5.4, vision_model: null}   # null scans w
 
 A system built before schema version 2, whose sources were the ontology's own connections, is not upgraded: its app refuses to start.
 Delete it with `hops factory system delete <slug> --assets` and build it again.
+A system built on relate 1.4.0 is upgraded in place when its app and jobs move to an app on relate 1.5.0: the app as it starts, or a job as it checks the store out, publishes the graph's head and the vectors again as generations relate 1.5.0 opens read-only, and the project's copy is built from them.
+Move it while none of its jobs runs: the app waits 30 s for a job's lease and then does not start.
 
 ## Use one
 
@@ -173,6 +175,8 @@ db.close()
 ```
 
 - **Always `--read-only` / `read_only=True`.** A writable open writes a log into the checkpoint, which then no longer matches its `publication.json`, and the app and the jobs refuse it; nothing written there is ever accepted.
+- **relate 1.5.0 refuses a checkpoint or a project copy that relate 1.4.0 wrote** until the app or a job has published the graph again; relate's message names a writable open as the repair, which is the open the bullet above forbids.
+  Run `hops ontology checkpoint` again once the app serves on relate 1.5.0.
 - **A read-only handle keeps the generation it loaded.** For a newer one, run `hops ontology checkpoint` again and open what it names; a checkpoint's directory is never reused, and an old one is deleted once it is past retention.
 - Each checkpoint has `publication.json` beside the store: its generation, publication time, graph model and counts.
 - The labels, properties and relationships, and more queries: [references/graph.md](references/graph.md).
