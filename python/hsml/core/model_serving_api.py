@@ -106,17 +106,24 @@ class ModelServingApi:
 
                 if endpoint is not None:
                     # if load balancer (external ip) available
-                    https_port = endpoint._get_port(INFERENCE_ENDPOINTS.PORT_NAME_HTTPS)
-                    port = https_port or endpoint._get_port(
-                        INFERENCE_ENDPOINTS.PORT_NAME_HTTP
-                    )
+                    # the protocol is the one Hopsworks states for the endpoint,
+                    # and its port the one named after it
+                    scheme = endpoint._get_scheme()
+                    port = endpoint._get_scheme_port()
+                    if port is None:
+                        raise ValueError(
+                            f"The inference endpoint {endpoint.type} at "
+                            f"{endpoint.hosts} has no {scheme} port"
+                        )
                     _client = client._get_instance()
                     client.istio.init(
                         endpoint._get_any_host(),
                         port.number,
                         _client._project_name,
                         _client._auth._token,  # reuse hopsworks client token
-                        scheme="https" if https_port else "http",
+                        scheme=scheme,
+                        # the base URL as Hopsworks states it, when it does
+                        url=endpoint.url,
                     )
                     return
 
