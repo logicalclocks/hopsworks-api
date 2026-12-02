@@ -33,9 +33,7 @@ def hopsfs_mount() -> Path | None:
     return home.parent.parent if home.parent.name == "Users" else None
 
 
-# The registry keeps repository URLs verbatim.
-# A fragment identifies a directory
-# across clones and branches without assuming a particular Git hosting provider.
+# The registry stores the origin URL with a fragment identifying the system's subdirectory.
 _GIT_DIRECTORY = "#hopsworks-path=/"
 
 

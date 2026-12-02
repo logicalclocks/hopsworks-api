@@ -830,12 +830,11 @@ def _resume(
     definition: dict,
     target: Path,
     launch: bool,
-    message: str | None = None,
 ) -> None:
     """Start or resume the build of the system recorded in `target`, with the factory version it was built with."""
     _, definition = _built_with(definition, target)
     name = definition["name"]
-    output.info(message or f"Resuming {target.name} from {target / 'system.yaml'}.")
+    output.info(f"Resuming {target.name} from {target / 'system.yaml'}.")
     builtin = (definition["spec"].get("build") or {}).get("builtin")
     if builtin == "mlsystem":
         build.resume(ctx, target, launch)
@@ -885,13 +884,7 @@ def create_system(
         target = Path.cwd() / slug
         if (target / "system.yaml").is_file():
             system_doc.check(target)
-            _resume(
-                ctx,
-                definition,
-                target,
-                launch,
-                f"{slug} already exists here; resuming it.",
-            )
+            _resume(ctx, definition, target, launch)
             return target
     found = factory_spec.answer_problems(spec, answers)
     if found:
@@ -939,7 +932,6 @@ def _create_own(
     target = Path.cwd() / slug
     system_file = target / "system.yaml"
     if system_file.exists():
-        output.info(f"{slug} already exists here; resuming it.")
         system_doc.check(target)
         _resume(ctx, definition, target, launch)
         return target

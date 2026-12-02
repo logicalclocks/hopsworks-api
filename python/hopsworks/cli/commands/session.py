@@ -335,13 +335,15 @@ def _read_baton(
     if baton is None:
         return None
     holder = baton.get("holder")
-    if not isinstance(holder, str) or not holder.startswith(("pod:", "laptop:")):
-        if allow_unknown_holder and isinstance(holder, str) and holder:
-            return baton
-        raise click.ClickException(
-            f"The baton for {sid} has no recognized holder. Inspect {remote}."
-        )
-    return baton
+    if (
+        isinstance(holder, str)
+        and holder
+        and (allow_unknown_holder or holder.startswith(("pod:", "laptop:")))
+    ):
+        return baton
+    raise click.ClickException(
+        f"The baton for {sid} has no recognized holder. Inspect {remote}."
+    )
 
 
 def _staged_lines_ahead(
@@ -555,15 +557,14 @@ def _landed(
     ack = _read_remote_json(
         dataset_api, f"{dest_dir}/{session_id}.landed.json", strict=strict
     )
-    if (
-        strict
-        and ack is not None
-        and (not isinstance(ack.get("pushed_at"), str) or not ack["pushed_at"])
-    ):
+    if ack is None:
+        return False
+    stamp = ack.get("pushed_at")
+    if strict and (not isinstance(stamp, str) or not stamp):
         raise click.ClickException(
             f"Cannot verify the landing acknowledgement for {session_id}."
         )
-    return bool(ack) and ack.get("pushed_at") == pushed_at
+    return stamp == pushed_at
 
 
 def _await_landing(dataset_api, dest_dir: str, session_id: str, pushed_at: str) -> bool:
@@ -602,9 +603,7 @@ def _pod_holds(
     try:
         return _landed(dataset_api, dest_dir, session_id, stamp, strict=True)
     except click.ClickException as exc:
-        # Ownership is uncertain.
-        # Keep the same gate (and explicit force
-        # override) as a live holder, including protection of its FUSE marker.
+        # An unreadable acknowledgement leaves the pod's copy protected until an explicit --force.
         output.warn("%s", exc.format_message())
         return True
 

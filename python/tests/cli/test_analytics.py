@@ -1369,7 +1369,7 @@ def test_semantic_project_recreated_under_same_name_stops_before_app_delete(
         },
     }
     with pytest.raises(click.ClickException, match="has id 12"):
-        analytics.delete_assets(None, doc, [], [], include_services=True)
+        analytics.delete_assets(None, doc, [], [], whole_layer=True)
     project.get_app_api.return_value.get_app.return_value.delete.assert_not_called()
 
 
@@ -1421,7 +1421,7 @@ def test_semantic_cleanup_preserves_a_replacement_app(monkeypatch, stored_id):
         record["id"] = stored_id
     doc = {"layer": {"kind": "semantic"}, "outputs": {"app": record}}
     with pytest.raises(click.ClickException, match="app sales-chat"):
-        analytics.delete_assets(None, doc, [], [], include_services=True)
+        analytics.delete_assets(None, doc, [], [], whole_layer=True)
     app.delete.assert_not_called()
 
 
@@ -1498,6 +1498,6 @@ def test_full_cleanup_deletes_each_recorded_semantic_project(monkeypatch, kind):
         doc["marts"] = [*entries, entries[0]]
     else:
         doc["outputs"] = entries[0]
-    analytics.delete_assets(None, doc, [], [], include_services=True)
+    analytics.delete_assets(None, doc, [], [], whole_layer=True)
     deleted = [c.args[1][-1] for c in transport._send_request.call_args_list]
     assert deleted == ([9, 12] if kind == "gold" else [9])

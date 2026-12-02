@@ -359,17 +359,16 @@ def _copy_template(
             if rendered and relative in rendered
             else source.read_bytes()
         )
-        if dest.is_symlink() or (
-            dest.exists()
-            and not (
-                dest.is_file()
+        if dest.exists() or dest.is_symlink():
+            if (
+                not dest.is_symlink()
+                and dest.is_file()
                 and dest.stat().st_size == len(payload)
                 and dest.read_bytes() == payload
-            )
-        ):
+            ):
+                continue
             raise click.ClickException(f"Cannot create layer: {dest} already exists.")
-        if not dest.exists():
-            prepared[dest] = (source, payload)
+        prepared[dest] = (source, payload)
     target.mkdir(parents=True, exist_ok=True)
     if shutil.which("git") and not (repo / ".git").exists():
         subprocess.run(["git", "init", "-q", str(repo)], check=False)
@@ -1019,39 +1018,82 @@ def _check_service_id(kind: str, record: dict, current_id: int | None) -> None:
         )
 
 
+def _check_semantic_project_id(record: dict, semantic: Any) -> None:
+    # Older manifests sometimes recorded only the immutable build ID.
+    build_id = record.get("build")
+    if record.get("id") is None and build_id is not None:
+        for build in semantic.get_builds():
+            if (
+                str(build.id) == str(build_id)
+                and build.semantic_project_id == semantic.id
+            ):
+                return
+    _check_service_id("semantic project", record, semantic.id)
+
+
 def _delete_semantic_outputs(project: Any, services: dict) -> None:
     from hopsworks.cli.commands.app import _app_job_id
     from hopsworks_common import client
 
-    # Resolve every semantic project before deleting anything.
-    # Address project
-    # deletes by ID so reuse of a name after that lookup cannot change the target.
+    # Verify all project IDs before removing the app that serves them.
     paths = []
     for (kind, name), record in services.items():
-        if kind == "semantic project":
-            api = project.get_semantic_layer_api()
-            semantic = api.get_project(name)
-            if semantic is not None:
-                # Older silver and gold manifests stored the immutable build ID.
-                build_id = record.get("build") if record.get("id") is None else None
-                if not (
-                    build_id is not None
-                    and any(
-                        str(build.id) == str(build_id)
-                        and build.semantic_project_id == semantic.id
-                        for build in semantic.get_builds()
-                    )
-                ):
-                    _check_service_id(kind, record, semantic.id)
-                paths.append(api._path(semantic.id))
+        if kind != "semantic project":
+            continue
+        api = project.get_semantic_layer_api()
+        semantic = api.get_project(name)
+        if semantic is None:
+            continue
+        _check_semantic_project_id(record, semantic)
+        paths.append(api._path(semantic.id))
+
     for (kind, name), record in services.items():
-        if kind == "app":
-            app = project.get_app_api().get_app(name)
-            if app is not None:
-                _check_service_id(kind, record, _app_job_id(app))
-                app.delete()
+        if kind != "app":
+            continue
+        app = project.get_app_api().get_app(name)
+        if app is not None:
+            _check_service_id(kind, record, _app_job_id(app))
+            app.delete()
+
     for path in paths:
         client._get_instance()._send_request("DELETE", path)
+
+
+def _source_tables(doc: dict, *, whole_layer: bool) -> set[tuple[str, int]]:
+    """Collect tables that a cleanup must leave for this system or its remaining marts."""
+    inputs = list(doc.get("sources") or [])
+    requirements = doc.get("requirements") or {}
+    inputs.extend(
+        source
+        for source in requirements.get("data_sources") or []
+        if isinstance(source, dict) and source.get("kind") == "feature_group"
+    )
+    protected = {
+        (source.get("name"), int(source.get("version", 1)))
+        for source in inputs
+        if isinstance(source, dict)
+    }
+    if (doc.get("layer") or {}).get("kind") != "gold":
+        return protected
+    protected.update(
+        (table["name"], int(table.get("version", 1)))
+        for table in layer_tables(doc)
+        if table.get("shared")
+    )
+    if whole_layer:
+        return protected
+
+    # Older gold manifests can list the same dimension in several marts without a shared flag.
+    seen = set()
+    for mart in doc.get("marts") or []:
+        tables = {
+            (table["name"], int(table.get("version", 1)))
+            for table in mart.get("tables") or []
+            if table.get("name")
+        }
+        protected.update(tables & seen)
+        seen.update(tables)
+    return protected
 
 
 def delete_assets(
@@ -1061,7 +1103,7 @@ def delete_assets(
     tables: list[dict],
     check: _OwnershipCheck | None = None,
     *,
-    include_services: bool = False,
+    whole_layer: bool = False,
 ) -> None:
     """Delete some of what a system built: jobs, then feature groups; what is gone is skipped.
 
@@ -1077,42 +1119,11 @@ def delete_assets(
         tables: The feature groups to delete, each `{name, version}`.
         check: Checks service and job names, and feature group names and versions,
             before deletion.
-        include_services: Delete the entire layer, including its recorded services and owned tables shared between its marts.
+        whole_layer: Delete the entire layer, including its recorded services and owned tables shared between its marts.
     """
     project = session.get_project(ctx)
     kind = (doc.get("layer") or {}).get("kind")
-    sources = {
-        (s.get("name"), int(s.get("version", 1)))
-        for s in [
-            *(doc.get("sources") or []),
-            *(
-                d
-                for d in (doc.get("requirements") or {}).get("data_sources") or []
-                if isinstance(d, dict) and d.get("kind") == "feature_group"
-            ),
-        ]
-        if isinstance(s, dict)
-    }
-    if kind == "gold":
-        sources.update(
-            (table["name"], int(table.get("version", 1)))
-            for table in layer_tables(doc)
-            if table.get("shared")
-        )
-        if not include_services:
-            # A partial cleanup leaves the other marts in place.
-            # A dimension
-            # appearing in two marts must survive even in older manifests that
-            # do not mark the consumer's copy as shared.
-            seen = set()
-            for mart in doc.get("marts") or []:
-                keys = {
-                    (t["name"], int(t.get("version", 1)))
-                    for t in mart.get("tables") or []
-                    if t.get("name")
-                }
-                sources.update(keys & seen)
-                seen.update(keys)
+    sources = _source_tables(doc, whole_layer=whole_layer)
     semantic_tables = (
         {
             (t["name"], int(t.get("version", 1)))
@@ -1147,7 +1158,7 @@ def delete_assets(
                 f"{name} v{version} is {why}; a system never deletes it"
             )
         found.append(fg)
-    services = semantic_outputs(doc) if include_services else {}
+    services = semantic_outputs(doc) if whole_layer else {}
     if check is not None:
         for service_kind, name in services:
             check(service_kind, name)
@@ -1199,7 +1210,7 @@ def delete_layer(
         [j["name"] for j in layer_jobs(doc)],
         owned_tables,
         check,
-        include_services=True,
+        whole_layer=True,
     )
     teardown.delete_code(directory)
     repo = directory.parent

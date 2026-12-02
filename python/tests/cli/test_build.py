@@ -333,7 +333,7 @@ def test_the_uis_answers_override_an_example(tmp_path, monkeypatch, quiet):
     assert doc["data"]["user_events"]["writes"]["feature_group"] == "user_events"
     # A second Create resumes the system rather than failing on it.
     again = _run(tmp_path, monkeypatch, [], "--answers", path)
-    assert again.exit_code == 0 and "resuming" in again.output
+    assert again.exit_code == 0 and "Resuming my-helpdesk" in again.output
 
 
 def test_answers_are_checked(tmp_path, monkeypatch, quiet):
