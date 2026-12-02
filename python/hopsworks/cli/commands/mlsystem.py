@@ -20,7 +20,7 @@ from typing import Any
 from urllib.parse import quote, unquote
 
 import click
-from hopsworks.cli import output, session, versions
+from hopsworks.cli import output, session
 
 
 def hopsfs_mount() -> Path | None:
@@ -821,12 +821,24 @@ def lease_release(slug_or_dir: str, token: str | None) -> None:
         output.info("No lease held with that token")
 
 
+def _table_ref(value: str) -> tuple[str, int | None]:
+    """Parse a --table argument before looking up the system or its assets."""
+    name, separator, version = value.partition(":")
+    if not name:
+        raise click.BadParameter("expected a feature group name")
+    if separator:
+        return name, click.IntRange(min=1).convert(version, param=None, ctx=None)
+    return name, None
+
+
 @system_group.command("delete-assets")
 @click.argument("system")
 @click.option("--job", "jobs", multiple=True, help="A job to delete; repeatable.")
 @click.option(
     "--table",
     "tables",
+    type=_table_ref,
+    metavar="NAME[:VERSION]",
     multiple=True,
     help="A feature group to delete, as NAME or NAME:VERSION; repeatable.",
 )
@@ -840,7 +852,7 @@ def system_delete_assets(
     ctx: click.Context,
     system: str,
     jobs: tuple[str, ...],
-    tables: tuple[str, ...],
+    tables: tuple[tuple[str, int | None], ...],
     path: Path | None,
 ) -> None:
     """Delete some of what SYSTEM (an id, name or slug) built: the jobs, then the feature groups.
@@ -874,26 +886,11 @@ def system_delete_assets(
             f"cannot read the system.yaml of {entry.get('name')}; pass its directory with --path"
         )
     doc = yaml.safe_load(spec.read_text(encoding="utf-8")) or {}
-    requested = [
-        (name, version) for name, _, version in (t.partition(":") for t in tables)
-    ]
-    fs = project.get_feature_store() if requested else None
-    resolved = []
-    for name, version in requested:
-        if version:
-            resolved.append({"name": name, "version": int(version)})
-            continue
-        # Never a silent v1: one version is that one, several need NAME:VERSION.
-        fg = versions.feature_group(fs, name, None, exact=True)
-        if fg is None:
-            output.info(f"feature group {name}: gone")
-        else:
-            resolved.append({"name": name, "version": int(fg.version)})
     analytics.delete_assets(
         ctx,
         doc,
         list(jobs),
-        resolved,
+        list(tables),
         _owned_check(doc, directory.name, _other_docs(entry, directory)),
     )
 
@@ -919,18 +916,21 @@ def _check_path(path: Path, entry: dict, project: Any) -> None:
 def _owned_check(doc: dict, slug: str, others: dict[str, dict]):
     """A check refusing a job or feature group that is not this system's.
 
-    One is the system's when its system.yaml records it or its name carries the slug,
-    and no other registered system's system.yaml names it.
+    Recorded versions take precedence over the slug naming convention.
+    A claim by another system always prevents deletion.
     """
     from hopsworks.cli import teardown
-    from hopsworks.cli.commands import analytics
 
-    if "layer" in doc:
-        own = {("job", j["name"]) for j in analytics.layer_jobs(doc)}
-        own |= {("feature group", t["name"]) for t in analytics.layer_tables(doc)}
-        own.update(analytics.semantic_outputs(doc))
-    else:
-        own = {(a.kind, a.name) for a in teardown.inventory(doc, slug)}
+    assets = (
+        teardown.layer_outputs(doc) if "layer" in doc else teardown.inventory(doc, slug)
+    )
+    owned_versions: dict[tuple[str, str], set[int | None]] = {}
+    for asset in assets:
+        # A description-based sweep in a full teardown does not establish ownership here.
+        if not asset.owned_by:
+            owned_versions.setdefault((asset.kind, asset.name), set()).add(
+                asset.version
+            )
     claimed = teardown.claims(others)
 
     def check(kind: str, name: str, version: int | None = None) -> None:
@@ -939,7 +939,13 @@ def _owned_check(doc: dict, slug: str, others: dict[str, dict]):
             raise click.ClickException(
                 f"{kind} {name} is named by the system {other}; nothing was deleted"
             )
-        if (kind, name) not in own and not teardown.derives(name, slug):
+        versions = owned_versions.get((kind, name))
+        if versions is not None:
+            if None not in versions and version not in versions:
+                raise click.ClickException(
+                    f"{kind} {name} v{version} is not recorded in {slug}'s system.yaml; nothing was deleted"
+                )
+        elif not teardown.derives(name, slug):
             raise click.ClickException(
                 f"{kind} {name} is not in {slug}'s system.yaml and does not carry its name; nothing was deleted"
             )

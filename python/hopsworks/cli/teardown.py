@@ -218,20 +218,31 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
     )
 
 
+def layer_outputs(doc: dict) -> set[Asset]:
+    """Collect the jobs, versioned tables and services recorded in an analytics layer.
+
+    Args:
+        doc: The layer's parsed system.yaml.
+
+    Returns:
+        The assets named by the layer.
+    """
+    from hopsworks.cli.commands import analytics
+
+    assets = {Asset("job", job["name"]) for job in analytics.layer_jobs(doc)}
+    assets.update(
+        Asset("feature group", table["name"], int(table.get("version", 1)))
+        for table in analytics.layer_tables(doc)
+    )
+    assets.update(Asset(kind, name) for kind, name in analytics.semantic_outputs(doc))
+    return assets
+
+
 def _references(doc: dict) -> set[Asset]:
-    """The feature groups and feature views `doc` reads, including those it did not create."""
+    """The assets the system names, including feature groups and views it consumes."""
     found: set[Asset] = set()
     if doc.get("layer"):
-        from hopsworks.cli.commands import analytics
-
-        found.update(
-            Asset("feature group", t["name"], int(t.get("version", 1)))
-            for t in analytics.layer_tables(doc)
-        )
-        found.update(Asset("job", job["name"]) for job in analytics.layer_jobs(doc))
-        found.update(
-            Asset(kind, name) for kind, name in analytics.semantic_outputs(doc)
-        )
+        found.update(layer_outputs(doc))
         for source in doc.get("sources") or []:
             if isinstance(source, dict) and isinstance(source.get("name"), str):
                 found.add(

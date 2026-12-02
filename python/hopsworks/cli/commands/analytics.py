@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import click
-from hopsworks.cli import output, session
+from hopsworks.cli import output, session, versions
 from hopsworks.cli.factory_spec import repo_record, repository_problems
 
 
@@ -1100,7 +1100,7 @@ def delete_assets(
     ctx: click.Context,
     doc: dict,
     job_names: list[str],
-    tables: list[dict],
+    tables: list[tuple[str, int | None]],
     check: _OwnershipCheck | None = None,
     *,
     whole_layer: bool = False,
@@ -1116,7 +1116,7 @@ def delete_assets(
         ctx: Click context.
         doc: The system's system.yaml.
         job_names: The jobs to delete.
-        tables: The feature groups to delete, each `{name, version}`.
+        tables: Feature group names and versions. An omitted version must resolve uniquely.
         check: Checks service and job names, and feature group names and versions,
             before deletion.
         whole_layer: Delete the entire layer, including its recorded services and owned tables shared between its marts.
@@ -1135,15 +1135,13 @@ def delete_assets(
     written = _ingested(doc) - sources
     fs = project.get_feature_store() if tables else None
     found = []
-    for table in tables:
-        name, version = table.get("name"), int(table.get("version", 1))
-        if not name:
-            continue
-        # None means it does not exist; any other failure raises and stops the
-        # delete, which leaves the system as it was, to be deleted again.
-        fg = fs.get_feature_group(name, version=version)
+    for name, version in tables:
+        fg = versions.feature_group(
+            fs, name, version, exact=True, version_hint=f"--table {name}:VERSION"
+        )
         if fg is None:
-            output.info(f"feature group {name} v{version}: gone")
+            label = name if version is None else f"{name} v{version}"
+            output.info(f"feature group {label}: gone")
             continue
         key = (fg.name, int(fg.version))
         table_layer = kind
@@ -1155,7 +1153,7 @@ def delete_assets(
         why = _protected(fg, sources, table_layer)
         if why:
             raise click.ClickException(
-                f"{name} v{version} is {why}; a system never deletes it"
+                f"{fg.name} v{fg.version} is {why}; a system never deletes it"
             )
         found.append(fg)
     services = semantic_outputs(doc) if whole_layer else {}
@@ -1203,7 +1201,11 @@ def delete_layer(
     """
     from hopsworks.cli import teardown
 
-    owned_tables = [table for table in layer_tables(doc) if not table.get("shared")]
+    owned_tables = [
+        (table["name"], int(table.get("version", 1)))
+        for table in layer_tables(doc)
+        if not table.get("shared")
+    ]
     delete_assets(
         ctx,
         doc,

@@ -434,16 +434,18 @@ def _run(monkeypatch, target, tags, argv, versions=(1,)):
     from hopsworks_common.core import ml_system_api
 
     events = []
-    fs = SimpleNamespace(
-        get_feature_group=lambda name, version: SimpleNamespace(
+
+    def feature_group(name, version):
+        return SimpleNamespace(
             name=name,
             version=version,
             get_tags=lambda: tags.get(name, {}),
             delete=lambda: events.append(f"fg {name}"),
-        ),
-        get_feature_groups=lambda name: [
-            SimpleNamespace(name=name, version=v) for v in versions
-        ],
+        )
+
+    fs = SimpleNamespace(
+        get_feature_group=feature_group,
+        get_feature_groups=lambda name: [feature_group(name, v) for v in versions],
     )
     monkeypatch.setattr(
         session,
@@ -1134,7 +1136,62 @@ def test_delete_assets_needs_a_table_version_when_several_exist(tmp_path, monkey
     assert one.exit_code == 0, one.output
     assert events == ["fg fct_churn"]
     two, events = _run(monkeypatch, target, {}, argv, versions=(1, 2))
-    assert two.exit_code != 0 and "has versions 1, 2" in two.output
+    assert two.exit_code != 0
+    assert "has versions 1, 2; pass --table fct_churn:VERSION" in two.output
+    assert events == []
+
+
+@pytest.mark.parametrize("system", ["gold", "ml"])
+def test_partial_cleanup_respects_the_recorded_table_version(
+    tmp_path, monkeypatch, system
+):
+    table = "customers_silver_sales"
+    if system == "gold":
+        doc = {
+            "layer": {"kind": "gold"},
+            "marts": [{"tables": [{"name": table, "version": 1}]}],
+        }
+    else:
+        doc = {"writes": {"feature_group": table, "version": 1}}
+    target = _layer_dir(tmp_path, doc)
+    args = ["delete-assets", "L", "--job", "customers-silver-refresh", "--table"]
+
+    refused, events = _run(
+        monkeypatch, target, {}, [*args, f"{table}:2"], versions=(1, 2)
+    )
+    assert refused.exit_code == 1, refused.output
+    assert f"{table} v2" in refused.output
+    assert events == []
+
+    deleted, events = _run(monkeypatch, target, {}, [*args, f"{table}:1"])
+    assert deleted.exit_code == 0, deleted.output
+    assert events == ["job customers-silver-refresh", f"fg {table}"]
+
+
+def test_partial_cleanup_accepts_a_legacy_unversioned_output(tmp_path, monkeypatch):
+    target = _layer_dir(tmp_path, {"writes": {"feature_group": "orders"}})
+    done, events = _run(
+        monkeypatch,
+        target,
+        {},
+        ["delete-assets", "L", "--table", "orders"],
+        versions=(3,),
+    )
+    assert done.exit_code == 0, done.output
+    assert "orders v3" in done.output
+    assert events == ["fg orders"]
+
+
+@pytest.mark.parametrize("table", ["fct_churn:0", "fct_churn:abc", "fct_churn:", ":2"])
+def test_partial_cleanup_rejects_an_invalid_table_version(tmp_path, monkeypatch, table):
+    target = _layer_dir(tmp_path, GOLD)
+    done, events = _run(
+        monkeypatch,
+        target,
+        {},
+        ["delete-assets", "L", "--job", "g-churn-weekly", "--table", table],
+    )
+    assert done.exit_code == 2 and "--table" in done.output
     assert events == []
 
 
