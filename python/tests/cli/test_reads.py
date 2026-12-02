@@ -198,6 +198,20 @@ def test_fg_preview_bad_column_errors(mock_project):
     fg.select.assert_not_called()
 
 
+def test_fg_preview_rejects_repeated_columns_before_reading(mock_project):
+    fg = _feature_group("transactions", features=[_feature("id", "bigint")])
+    mock_project.get_feature_store.return_value.get_feature_group.return_value = fg
+
+    result = CliRunner().invoke(
+        cli, ["--json", "fg", "preview", "transactions", "--columns", "id, id"]
+    )
+
+    assert result.exit_code == 2
+    assert "--columns" in result.stderr and "unique" in result.stderr
+    assert result.stdout == ""
+    fg.select.assert_not_called()
+
+
 # --- fv --------------------------------------------------------------------
 
 

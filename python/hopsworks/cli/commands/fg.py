@@ -211,6 +211,11 @@ def fg_preview(
     wanted = None
     if columns:
         wanted = [c.strip() for c in columns.split(",") if c.strip()]
+        if len(set(wanted)) != len(wanted):
+            raise click.BadParameter(
+                "Preview column names must be unique.",
+                param_hint="--columns",
+            )
         known = {f.name for f in fg.features}
         missing = [c for c in wanted if c not in known]
         if missing:
