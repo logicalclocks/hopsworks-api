@@ -215,6 +215,52 @@ def test_fg_preview_rejects_repeated_columns_before_reading(mock_project):
 # --- fv --------------------------------------------------------------------
 
 
+def test_fv_deploy_uses_model_serving_and_keeps_stdout_machine_readable(mock_project):
+    view = mock_project.get_feature_store.return_value.get_feature_view.return_value
+    serving = mock_project.get_model_serving.return_value
+    predictor = serving.create_feature_view_predictor.return_value
+    deployment = mock.Mock(schema=None, schema_id=17)
+    deployment.name = "transactions-endpoint"
+
+    def deploy():
+        print("Deployment created")
+        return deployment
+
+    predictor.deploy.side_effect = deploy
+    result = CliRunner().invoke(
+        cli,
+        [
+            "--json",
+            "fv",
+            "deploy",
+            "transactions",
+            "--version",
+            "1",
+            "--deployment-name",
+            "transactions-endpoint",
+            "--passed-feature",
+            "amount",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {
+        "name": "transactions-endpoint",
+        "schema_id": 17,
+        "unresolved": [],
+    }
+    assert "Deployment created" in result.stderr
+    serving.create_feature_view_predictor.assert_called_once_with(
+        view,
+        name="transactions-endpoint",
+        description=None,
+        training_dataset_version=None,
+        passed_features=["amount"],
+        script_file=None,
+        environment=None,
+    )
+
+
 def test_fv_list_hits_rest_endpoint(mock_project):
     fake_items = [
         {

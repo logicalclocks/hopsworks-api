@@ -392,14 +392,18 @@ def fv_deploy(
     """
     fv = _get_fv(ctx, name, version)
     try:
-        deployment = fv.deploy(
-            name=deployment_name,
-            description=description,
-            training_dataset_version=training_dataset_version,
-            passed_features=list(passed_features) or None,
-            script_file=script_file,
-            environment=environment,
-        )
+        with output.sdk_progress():
+            serving = session.get_project(ctx).get_model_serving()
+            predictor = serving.create_feature_view_predictor(
+                fv,
+                name=deployment_name,
+                description=description,
+                training_dataset_version=training_dataset_version,
+                passed_features=list(passed_features) or None,
+                script_file=script_file,
+                environment=environment,
+            )
+            deployment = predictor.deploy()
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Deployment creation failed: {exc}") from exc
 
