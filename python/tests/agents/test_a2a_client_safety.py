@@ -36,6 +36,7 @@ pytest.importorskip("fastapi")
 pytest.importorskip("a2a")
 
 from a2a.types import Role, Task, TaskState, TaskStatus
+from fastapi import Request  # noqa: TC002 -- FastAPI resolves the annotation at runtime
 from fastapi.testclient import TestClient
 from google.protobuf.json_format import MessageToDict
 from hopsworks_agents.protocol import (
@@ -1670,3 +1671,110 @@ class TestSmallerThings:
         )
         assert _delegator_of(trial, "8", keys) is None
         assert calls == ["cached", "fresh"]
+
+
+class TestAnAuthorsOwnNotificationRoute:
+    """The notification path is the one a callback key opens: an author who receives pushes of their own keeps their route."""
+
+    def _receiver(self):
+        async def chat(request, ctx):
+            return "ok"
+
+        app = outer_app(chat, public_url="http://outer.test")
+        app.received = []
+
+        @app.post(a2a.NOTIFICATIONS_PATH)
+        async def mine(request: Request):
+            app.received.append(
+                {
+                    "token": request.headers.get(a2a.NOTIFICATION_TOKEN_HEADER),
+                    "body": await request.json(),
+                }
+            )
+            return {"taken": True}
+
+        return app
+
+    def test_a_notification_this_agent_did_not_ask_for_reaches_the_authors_route(self):
+        app = self._receiver()
+        with TestClient(app) as client:
+            answered = client.post(
+                a2a.NOTIFICATIONS_PATH,
+                json={"statusUpdate": {"taskId": "t1"}},
+                headers={a2a.NOTIFICATION_TOKEN_HEADER: "someone-elses"},
+            )
+            assert answered.status_code == 200, answered.text
+            assert answered.json() == {"taken": True}
+            # with no token at all, too
+            assert client.post(a2a.NOTIFICATIONS_PATH, json={}).status_code == 200
+        assert app.received == [
+            {"token": "someone-elses", "body": {"statusUpdate": {"taskId": "t1"}}},
+            {"token": None, "body": {}},
+        ]
+
+    def test_a_notification_of_a_task_this_agent_opened_is_still_the_sdks(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(a2a_client, "POLL_FIRST_SECONDS", 30.0)
+        monkeypatch.setattr(a2a_client.secrets, "token_urlsafe", lambda n: "the-token")
+        monkeypatch.setattr(a2a, "_resolve", lambda host, port: ["127.0.0.1"])
+
+        async def scenario():
+            inner = inner_app()
+            inner.release = asyncio.Event()
+            agent = remote(inner, streaming=False)
+
+            async def chat(request, ctx):
+                return await agent.ask("wait for it")
+
+            outer = outer_app(chat, public_url="http://outer.test")
+            outer.received = []
+
+            @outer.post(a2a.NOTIFICATIONS_PATH)
+            async def mine(request: Request):
+                outer.received.append(await request.json())
+                return {"taken": True}
+
+            asking = asyncio.create_task(answer_of(outer, "go", context_id="c1"))
+            await until(
+                lambda: asyncio.sleep(0, dict(outer._a2a.wakeups._events)), bool
+            )
+            http = httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=outer), base_url="http://outer.test"
+            )
+            inner.release.set()
+            await asyncio.sleep(0.05)
+            posted = await http.post(
+                a2a.NOTIFICATIONS_PATH,
+                json={"mine": False},
+                headers={a2a.NOTIFICATION_TOKEN_HEADER: "the-token"},
+            )
+            # taken by the SDK, which wakes the call; the author's route never saw it
+            assert posted.status_code == 204
+            done = await asyncio.wait_for(asking, 5)
+            assert reply_text(done) == "inner says wait for it"
+            assert outer.received == []
+            other = await http.post(
+                a2a.NOTIFICATIONS_PATH,
+                json={"mine": True},
+                headers={a2a.NOTIFICATION_TOKEN_HEADER: "another"},
+            )
+            assert other.status_code == 200
+            assert outer.received == [{"mine": True}]
+
+        run(scenario())
+
+    def test_without_a_route_of_the_authors_an_unknown_notification_is_refused(self):
+        async def chat(request, ctx):
+            return "ok"
+
+        with TestClient(outer_app(chat)) as client:
+            refused = client.post(
+                a2a.NOTIFICATIONS_PATH,
+                json={},
+                headers={a2a.NOTIFICATION_TOKEN_HEADER: "guess"},
+            )
+            assert refused.status_code == 401
+            assert refused.json()["detail"]["code"] == "unknown_notification"
+            # another method on the path is not the route
+            assert client.get(a2a.NOTIFICATIONS_PATH).status_code == 405

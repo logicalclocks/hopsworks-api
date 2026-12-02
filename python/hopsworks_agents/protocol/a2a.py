@@ -592,41 +592,12 @@ class A2AServer:
         # it is about a task this deployment opened, and whoever waits on the
         # task reads the task itself. What the body says is not applied, since
         # an event carries no version to order it by.
-        @app.post(NOTIFICATIONS_PATH)
-        async def a2a_notification(request: Request) -> Response:
-            token = request.headers.get(NOTIFICATION_TOKEN_HEADER) or ""
-            known = False
-            if token:
-                token_hash = _delegations._token_hash(token)
-                known = self.wakeups._wake(token_hash)
-                if not known:
-                    try:
-                        # a task another replica waits on: its next read finds the change
-                        known = await self.delegations._token_known(token_hash)
-                    except Exception:  # noqa: BLE001 -- the sender tries again
-                        _logger.debug(
-                            "could not look a notification's token up", exc_info=True
-                        )
-                        return JSONResponse(
-                            {
-                                "detail": {
-                                    "code": "unavailable",
-                                    "message": "Try again.",
-                                }
-                            },
-                            status_code=503,
-                        )
-            if not known:
-                return JSONResponse(
-                    {
-                        "detail": {
-                            "code": "unknown_notification",
-                            "message": "This agent waits on no such task.",
-                        }
-                    },
-                    status_code=401,
-                )
-            return Response(status_code=204)
+        #
+        # The path is the one route a callback key opens on a deployment, so
+        # an author who receives pushes of their own has a route there too.
+        # Theirs keeps every notification this agent did not ask for: only a
+        # token of a task this agent opened is taken here (`_NotificationRoute`).
+        app.router.routes.append(_notification_route(self, app))
 
         # The card is served by the app, not by the SDK's route: its interface
         # URLs are the request's when the platform set no public URL, and the
@@ -1367,6 +1338,79 @@ def _grpc_url() -> str | None:
         )
         return None
     return url
+
+
+def _notification_route(server: Any, app: Any) -> Any:
+    """The route push notifications arrive at, as one the author's own route at the same path is not shadowed by.
+
+    Registered when the app is built, so it is matched before any route the
+    author adds. A notification whose token names a task this agent opened is
+    answered here. Any other is handed to the author's route for the same
+    path and method, when there is one, untouched: the body has not been read.
+    Without one it is refused, as a notification nobody waits on.
+    """
+    from starlette.routing import Match, Route
+
+    class _NotificationRoute:
+        async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+            token = ""
+            for name, value in scope.get("headers") or []:
+                if name.decode("latin-1").lower() == NOTIFICATION_TOKEN_HEADER:
+                    token = value.decode("latin-1")
+            known = False
+            if token:
+                token_hash = _delegations._token_hash(token)
+                known = server.wakeups._wake(token_hash)
+                if not known:
+                    try:
+                        # a task another replica waits on: its next read finds the change
+                        known = await server.delegations._token_known(token_hash)
+                    except Exception:  # noqa: BLE001 -- the sender tries again
+                        _logger.debug(
+                            "could not look a notification's token up", exc_info=True
+                        )
+                        unavailable = JSONResponse(
+                            {
+                                "detail": {
+                                    "code": "unavailable",
+                                    "message": "Try again.",
+                                }
+                            },
+                            status_code=503,
+                        )
+                        await unavailable(scope, receive, send)
+                        return
+            if known:
+                await Response(status_code=204)(scope, receive, send)
+                return
+            for other in app.router.routes:
+                if other is route:
+                    continue
+                match, child = other.matches(scope)
+                if match == Match.FULL:
+                    # the author's own receiver: the request is theirs as it came
+                    scope.update(child)
+                    await other.handle(scope, receive, send)
+                    return
+            refused = JSONResponse(
+                {
+                    "detail": {
+                        "code": "unknown_notification",
+                        "message": "This agent waits on no such task.",
+                    }
+                },
+                status_code=401,
+            )
+            await refused(scope, receive, send)
+
+    route = Route(
+        NOTIFICATIONS_PATH,
+        endpoint=_NotificationRoute(),
+        methods=["POST"],
+        name="a2a_notification",
+        include_in_schema=False,
+    )
+    return route
 
 
 def _public_card() -> bool:

@@ -420,6 +420,36 @@ class TestAppApiCreate:
         body = json.loads(mock_client._send_request.call_args.kwargs["data"])
         assert body == {"name": "app_my_app__notes"}
 
+    def test_create_on_disk_sends_no_storage(self, mock_client):
+        AppApi()._register_table("my_app", "app_my_app__notes", "id INT PRIMARY KEY")
+
+        body = json.loads(mock_client._send_request.call_args.kwargs["data"])
+        assert body == {"name": "app_my_app__notes", "definition": "id INT PRIMARY KEY"}
+
+    def test_create_in_memory_sends_the_flag_beside_the_definition(self, mock_client):
+        definition = "id INT PRIMARY KEY, note TEXT"
+        AppApi()._register_table(
+            "my_app", "app_my_app__notes", definition, in_memory=True
+        )
+
+        assert mock_client._send_request.call_args.args == (
+            "POST",
+            ["project", 119, "apps", "my_app", "tables"],
+        )
+        body = json.loads(mock_client._send_request.call_args.kwargs["data"])
+        # The storage is a field of its own: the definition travels as it was given.
+        assert body == {
+            "name": "app_my_app__notes",
+            "definition": definition,
+            "inMemory": True,
+        }
+
+    def test_registering_without_a_definition_sends_no_storage(self, mock_client):
+        AppApi()._register_table("my_app", "app_my_app__notes", in_memory=True)
+
+        body = json.loads(mock_client._send_request.call_args.kwargs["data"])
+        assert body == {"name": "app_my_app__notes"}
+
     def test_get_table_gets_the_table_path(self, mock_client):
         AppApi()._get_table("my_app", "app_my_app__notes")
 

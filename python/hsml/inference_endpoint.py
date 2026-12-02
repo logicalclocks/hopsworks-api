@@ -18,6 +18,7 @@ import random
 
 import humps
 from hopsworks_common import util
+from hopsworks_common.constants import INFERENCE_ENDPOINTS
 
 
 class InferenceEndpointPort:
@@ -67,6 +68,13 @@ class InferenceEndpointPort:
         return f"InferenceEndpointPort(name: {self._name!r})"
 
 
+#: The name of the port each protocol is served on.
+_PORT_OF_SCHEME = {
+    "http": INFERENCE_ENDPOINTS.PORT_NAME_HTTP,
+    "https": INFERENCE_ENDPOINTS.PORT_NAME_HTTPS,
+}
+
+
 class InferenceEndpoint:
     """Inference endpoint available in the current project for model inference.
 
@@ -74,6 +82,8 @@ class InferenceEndpoint:
         type: Type of inference endpoint (e.g., NODE, KUBE_CLUSTER, LOAD_BALANCER).
         hosts: List of hosts of the inference endpoint.
         ports: List of ports of the inference endpoint.
+        scheme: The protocol the endpoint is reached over, `http` or `https`, as Hopsworks states it.
+        url: The base URL of the endpoint, as Hopsworks states it.
     """
 
     def __init__(
@@ -81,10 +91,29 @@ class InferenceEndpoint:
         type: str,
         hosts: list[str],
         ports: list[InferenceEndpointPort] | None,
+        scheme: str | None = None,
+        url: str | None = None,
+        **kwargs,
     ):
         self._type = type
         self._hosts = hosts
         self._ports = ports
+        self._scheme = scheme
+        self._url = url
+
+    def _get_scheme(self) -> str:
+        """The protocol to reach the endpoint over.
+
+        Hopsworks says which since 5.3; for an older one it is worked out from the ports, as before: `https` when the endpoint has a port by that name, else `http`.
+        """
+        if self._scheme in _PORT_OF_SCHEME:
+            return self._scheme
+        https = self._get_port(INFERENCE_ENDPOINTS.PORT_NAME_HTTPS)
+        return "https" if https is not None else "http"
+
+    def _get_scheme_port(self) -> InferenceEndpointPort | None:
+        """The port of the protocol the endpoint is reached over."""
+        return self._get_port(_PORT_OF_SCHEME[self._get_scheme()])
 
     def _get_any_host(self):
         """Get any host available."""
@@ -127,13 +156,17 @@ class InferenceEndpoint:
         kwargs["ports"] = util._extract_field_from_json(
             obj=json_decamelized, fields="ports", as_instance_of=InferenceEndpointPort
         )
+        kwargs["scheme"] = util._extract_field_from_json(json_decamelized, "scheme")
+        kwargs["url"] = util._extract_field_from_json(json_decamelized, "url")
         return kwargs
 
     def to_dict(self):
         return {
             "type": self._type,
             "hosts": self._hosts,
-            "ports": [port.to_dict() for port in self._ports],
+            "ports": [port.to_dict() for port in self._ports or []],
+            "scheme": self._scheme,
+            "url": self._url,
         }
 
     @property
@@ -150,6 +183,16 @@ class InferenceEndpoint:
     def ports(self):
         """Ports of the inference endpoint."""
         return self._ports
+
+    @property
+    def scheme(self) -> str | None:
+        """The protocol the endpoint is reached over, `http` or `https`; `None` from a Hopsworks that does not state it."""
+        return self._scheme
+
+    @property
+    def url(self) -> str | None:
+        """The base URL of the endpoint, such as `https://inference.example.com`; `None` from a Hopsworks that does not state it."""
+        return self._url
 
     def __repr__(self):
         return f"InferenceEndpoint(type: {self._type!r})"

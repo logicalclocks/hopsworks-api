@@ -111,6 +111,8 @@ dev-no-opt = [
     "aiosqlite>=0.20,<0.22",
     "ruff==0.15.6",
     "docsig==0.79.0",
+    # astroid 4.4.0 breaks docsig 0.79.0.
+    "astroid<4.4",
     "pyspark==4.1.1",
     "moto[s3]==5.0.0",
     "pandas>=2.2.0",
@@ -129,6 +131,8 @@ dev-pandas1 = [
     "aiosqlite>=0.20,<0.22",
     "ruff==0.15.6",
     "docsig==0.79.0",
+    # astroid 4.4.0 breaks docsig 0.79.0.
+    "astroid<4.4",
     "pyspark==4.1.1",
     "moto[s3]==5.0.0",
     "pandas<=1.5.3; python_version < '3.12'",

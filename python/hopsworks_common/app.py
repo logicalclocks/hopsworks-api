@@ -513,35 +513,48 @@ class App:
 
     @public
     @usage._method_logger
-    def create_table(self, name: str, definition: str) -> str:
-        """Create a table of the app in the project's online database, stored on disk in RonDB.
+    def create_table(self, name: str, definition: str, in_memory: bool = False) -> str:
+        """Create a table of the app in the project's online database, stored on disk in RonDB or, with `in_memory`, in memory.
 
         The app's database user cannot create or alter tables, so Hopsworks runs the `CREATE TABLE`, registering the table first.
-        Hopsworks sets the engine, tablespace and `STORAGE DISK`; RonDB keeps primary-key and other indexed columns in memory.
+        Hopsworks sets the engine and the storage of the table, and `in_memory` is the only way to choose between the two storages.
+        An on-disk table keeps its primary-key and other indexed columns in memory and its other columns in the RonDB tablespace, of which it holds a whole extent (16 MiB in a default installation) for every partition that has a row, so it fits a table that grows.
+        An in-memory table keeps every column in RonDB memory, which all projects share and the project's RonDB quota bounds, so it fits a small operational table.
         Creating a table that exists does nothing, so it is safe on every start.
+        Such a table keeps the storage it was created with, whatever `in_memory` says.
 
         ```python
         notes = app.create_table("notes", "id BIGINT AUTO_INCREMENT PRIMARY KEY, note TEXT")
+        settings = app.create_table(
+            "settings", "name VARCHAR(100) PRIMARY KEY, value TEXT", in_memory=True
+        )
         ```
+
+        Note: Hopsworks versions without in-memory app tables
+            A Hopsworks version before 5.3 ignores `in_memory` and creates the table on disk.
+            Read where a table is stored from `in_memory` of [`get_table`][hopsworks_common.app.App.get_table], which such a version leaves out.
 
         Parameters:
             name: The table name, with or without the app's `table_prefix`; the prefix is added when missing.
             definition: The columns and indexes, as written inside the parentheses of `CREATE TABLE`.
+            in_memory: Whether to keep every column of the table in RonDB memory instead of the non-indexed ones on disk.
 
         Returns:
             The full table name to use in SQL.
 
         Raises:
-            hopsworks.client.exceptions.RestAPIError: If the name is refused as by [`register_table`][hopsworks_common.app.App.register_table], if the definition sets an engine, tablespace or storage, or if the database refuses the definition.
+            hopsworks.client.exceptions.RestAPIError: If the name is refused as by [`register_table`][hopsworks_common.app.App.register_table], if the definition sets an engine, tablespace or storage, if the database refuses the definition, or if an on-disk table is asked for and RonDB has no tablespace.
         """
         table_name = self._full_table_name(name)
-        created = self._app_api._register_table(self._name, table_name, definition)
+        created = self._app_api._register_table(
+            self._name, table_name, definition, in_memory=in_memory
+        )
         return created["name"]
 
     @public
     @usage._method_logger
     def alter_table(self, name: str, alteration: str) -> None:
-        """Change a table of the app, for example to add a column; the table stays on disk.
+        """Change a table of the app, for example to add a column; the table keeps its storage, on disk or in memory.
 
         ```python
         app.alter_table("notes", "ADD COLUMN score DOUBLE")
@@ -562,9 +575,14 @@ class App:
         """List the tables the app registered.
 
         Returns:
-            One dict per table with `name`, `registered`, `created` (False until the app runs its `CREATE TABLE`) and `rows` (an estimate).
+            One dict per table with `name`, `registered`, `created` (False until the table is created), `rows` (an estimate) and, for a created table, where it is stored: `on_disk` is True for a table with its non-indexed columns on disk, `in_memory` for one with every column in RonDB memory.
+            `onDisk` repeats `on_disk` under the name earlier versions of this method returned it.
         """
-        return self._app_api._get_tables(self._name)
+        tables = humps.decamelize(self._app_api._get_tables(self._name))
+        for table in tables:
+            if "on_disk" in table:
+                table["onDisk"] = table["on_disk"]
+        return tables
 
     @public
     @usage._method_logger
@@ -575,7 +593,7 @@ class App:
             name: The full table name.
 
         Returns:
-            The table dict of `get_tables` plus `columns`, each with `name`, `type`, `nullable`, `primary` and `default_value`.
+            The table dict of `get_tables` plus `columns`, each with `name`, `type`, `nullable`, `primary`, `default_value` and `on_disk`, which is False for the indexed columns of an on-disk table and for every column of an in-memory one.
         """
         return humps.decamelize(self._app_api._get_table(self._name, name))
 
