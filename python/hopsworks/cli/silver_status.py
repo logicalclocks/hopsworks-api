@@ -66,12 +66,18 @@ def _last_delta_commit(table: Path) -> datetime | None:
                     continue
                 action = json.loads(line)
                 if "commitInfo" in action:
-                    timestamp = action["commitInfo"].get("timestamp")
+                    info = action["commitInfo"]
+                    timestamp = info.get("inCommitTimestamp", info.get("timestamp"))
                 for key in ("add", "remove"):
                     if key in action and action[key].get("dataChange", True):
                         changed = True
                 if timestamp is not None and changed:
                     return datetime.fromtimestamp(timestamp / 1000, timezone.utc)
+            if changed:
+                # commitInfo is optional in older Delta logs.
+                return datetime.fromtimestamp(
+                    os.fstat(stream.fileno()).st_mtime, timezone.utc
+                )
     return None
 
 

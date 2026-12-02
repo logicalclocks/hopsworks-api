@@ -331,3 +331,106 @@ def test_json_binding_preserves_commas_spaces_and_exact_decimals(mock_project):
     raw = '{"amount":9007199254740993.01,"customer":" 0007,9 "}'
     result = json.loads(run("fv", "get", "view", "--entry", raw, "--json"))
     assert result["entry"] == {"amount": "9007199254740993.01", "customer": " 0007,9 "}
+
+
+def test_split_materialization_progress_keeps_json_parseable(mock_project, monkeypatch):
+    from hsfs import engine
+    from hsfs.core.feature_view_api import FeatureViewApi
+    from hsfs.engine.python import Engine
+
+    fv = mock_project.get_feature_store.return_value.get_feature_view.return_value
+    python_engine = Engine()
+    job = Mock(href="https://cluster.example/hopsworks-api/api/project/7/jobs/td")
+    monkeypatch.setattr(FeatureViewApi, "_compute_training_dataset", lambda *args: job)
+    monkeypatch.setattr(engine, "_get_type", lambda: "python")
+    monkeypatch.setattr(client, "_get_instance", lambda: Mock(_project_id=7))
+    monkeypatch.setattr(arrow_flight_client, "_is_query_supported", lambda *args: False)
+    training_dataset = Mock(version=1, splits=["train", "test"], data_source=None)
+    fv.featurestore_id = 1
+
+    def create(**kwargs):
+        python_engine._write_training_dataset(
+            training_dataset, Mock(), {}, "overwrite", feature_view_obj=fv
+        )
+        return training_dataset.version, job
+
+    fv.create_train_test_split.side_effect = create
+    result = CliRunner().invoke(
+        cli, ["--json", "td", "compute", "view", "1", "--split", "test:0.2"]
+    )
+    assert result.exit_code == 0, (result.exception, result.output)
+    assert json.loads(result.stdout)["td_version"] == 1
+    assert "Training dataset job started" in result.stderr
+
+
+def test_nested_temporal_arrays_match_scalar_units(tmp_path, capsys):
+    import pyarrow as pa
+
+    moment = pd.Timestamp("2026-03-01 01:02:03.123456789")
+    elapsed = pd.Timedelta("123456789ns")
+    table = pa.table(
+        {
+            "time": pa.array([moment], type=pa.timestamp("ns")),
+            "times": pa.array([[moment, None]], type=pa.list_(pa.timestamp("ns"))),
+            "delta": pa.array([elapsed], type=pa.duration("ns")),
+            "deltas": pa.array([[elapsed, None]], type=pa.list_(pa.duration("ns"))),
+        }
+    )
+    frame = table.to_pandas()
+    output.print_frame_json(frame)
+    destination = tmp_path / "nested.jsonl"
+    output.write_dataframe(frame, str(destination))
+    for raw in (capsys.readouterr().out, destination.read_text()):
+        record = json.loads(raw, parse_float=Decimal)
+        if isinstance(record, list):
+            record = record[0]
+        assert record["times"] == [record["time"], None]
+        assert record["deltas"] == [record["delta"], None]
+
+
+def test_fv_json_refuses_duplicate_projected_column_names(mock_project, monkeypatch):
+    from hopsworks.cli.commands import fv as fv_command
+
+    frame = pd.DataFrame([[1, 2]], columns=["id", "id"])
+    monkeypatch.setattr(fv_command, "_read_bounded_batch", lambda *args: frame)
+    result = CliRunner().invoke(cli, ["--json", "fv", "read", "v", "--version", "1"])
+    assert result.exit_code != 0
+    assert "unique column names" in result.output
+    assert result.stdout == ""
+
+
+def test_zero_row_parquet_keeps_value_types_from_the_bounded_query(
+    mock_project, tmp_path
+):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    fv = mock_project.get_feature_store.return_value.get_feature_view.return_value
+    source = fv._feature_view_engine._get_batch_query.return_value
+    source._limit = None
+    sample = pa.table(
+        {
+            "amount": [Decimal("12.34")],
+            "tags": [["blue", "green"]],
+            "note": ["user event"],
+        }
+    ).to_pandas()
+    source.limit.return_value.read.return_value = sample
+    fv._batch_scoring_server._model_dependent_transformation_functions_execution_graph = None
+    path = tmp_path / "empty.parquet"
+    run("fv", "read", "v", "--version", "1", "--n", "0", "--output", str(path))
+    source.limit.assert_called_once_with(1)
+    exported = pq.read_table(path)
+    assert exported.num_rows == 0
+    assert exported.schema.equals(
+        pa.Table.from_pandas(sample, preserve_index=False).schema
+    )
+
+
+def test_td_negative_preview_size_is_rejected_before_fetching(mock_project):
+    result = CliRunner().invoke(
+        cli, ["td", "read", "v", "1", "--td-version", "1", "--n", "-1"]
+    )
+    assert result.exit_code == 2
+    assert "--n" in result.output
+    mock_project.get_feature_store.assert_not_called()

@@ -141,8 +141,13 @@ def project_teams(cfg: HopsConfig) -> list[dict[str, Any]]:
         options["trust_store_path"] = os.environ.get("HOPSWORKS_TRUST_STORE_PATH")
         if "HOPSWORKS_CERT_FOLDER" in os.environ:
             options["cert_folder"] = os.environ["HOPSWORKS_CERT_FOLDER"]
-    with Connection(**options) as connection:
+    # Construction connects immediately. Entering the SDK context manager
+    # would try to connect the same instance a second time.
+    connection = Connection(**options)
+    try:
         return connection._project_api._get_project_teams() or []
+    finally:
+        connection._close()
 
 
 class _ThreadSilencedStdout(io.TextIOBase):

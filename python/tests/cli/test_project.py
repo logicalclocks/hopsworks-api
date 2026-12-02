@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from unittest import mock
 
+import pytest
 from click.testing import CliRunner
 from hopsworks.cli import auth, config
 from hopsworks.cli.main import cli
@@ -26,12 +27,13 @@ def _run_list(teams, *options):
     with mock.patch(
         "hopsworks_common.connection.Connection", autospec=True
     ) as connection:
-        api = connection.return_value.__enter__.return_value._project_api
+        api = mock.Mock()
+        connection.return_value._project_api = api
         api._get_project_teams.return_value = teams
         result = CliRunner().invoke(cli, [*options, "project", "list"])
         api._get_project_teams.assert_called_once_with()
         api._get_project.assert_not_called()
-        connection.return_value.__exit__.assert_called_once()
+        connection.return_value._close.assert_called_once_with()
     return result
 
 
@@ -109,40 +111,60 @@ def test_project_use_survives_a_project_without_a_feature_store(authed_config):
     assert config.load().project == "demo"
 
 
-def test_multimembership_list_needs_no_active_project(tmp_home, monkeypatch):
+@pytest.mark.parametrize("membership_status", [200, 503])
+def test_multimembership_list_needs_no_active_project(
+    tmp_home, monkeypatch, membership_status
+):
     cfg = config.HopsConfig(host="https://cluster.example:8443", api_key="fixture")
     config.save(cfg)
     monkeypatch.setenv("HOPSWORKS_TRUST_STORE_PATH", "/fixture/ca.pem")
-    # Keep the actual SDK account API, but substitute its wire call and connection setup.
+    from urllib.parse import urlsplit
+
+    import requests
     from hopsworks_common import client
-    from hopsworks_common.connection import Connection
-    from hopsworks_common.core.project_api import ProjectApi
 
-    def connect(conn):
-        assert conn._project is None
-        assert (conn._host, conn._port, conn._api_key_value) == (
-            "cluster.example",
-            8443,
-            "fixture",
+    sent = []
+
+    def respond(session, prepared, **options):
+        assert options["verify"] == "/fixture/ca.pem"
+        assert prepared.headers["Authorization"] == "ApiKey fixture"
+        url = urlsplit(prepared.url)
+        assert url.netloc == "cluster.example:8443"
+        sent.append((prepared.method, url.path))
+        if url.path.endswith("/variables/versions"):
+            body = [{"software": "hopsworks", "version": "5.3.0"}]
+        else:
+            assert url.path.endswith("/api/project")
+            body = (
+                TEAMS
+                if membership_status == 200
+                else {"errorMsg": "membership lookup failed"}
+            )
+        response = requests.Response()
+        response.status_code = (
+            membership_status if url.path.endswith("/api/project") else 200
         )
-        assert conn._hostname_verification is True
-        assert conn._trust_store_path == "/fixture/ca.pem"
-        conn._project_api = ProjectApi()
+        response._content = json.dumps(body).encode()
+        return response
 
-    monkeypatch.setattr(Connection, "_connect", connect)
-    transport = mock.Mock()
-    transport._send_request.return_value = TEAMS
-    monkeypatch.setattr(client, "_get_instance", lambda: transport)
+    monkeypatch.setattr(requests.Session, "send", respond)
     result = CliRunner().invoke(
         cli, ["--verify", "--json", "project", "list"], input=""
     )
-    assert result.exit_code == 0, result.output
-    assert [row["NAME"] for row in json.loads(result.stdout)] == [
-        "demo",
-        "linda",
-        "Shared",
+    if membership_status == 200:
+        assert result.exit_code == 0, result.output
+        assert [row["NAME"] for row in json.loads(result.stdout)] == [
+            "demo",
+            "linda",
+            "Shared",
+        ]
+    else:
+        assert result.exit_code != 0 and "membership lookup failed" in result.output
+    assert sent == [
+        ("GET", "/hopsworks-api/api/variables/versions"),
+        ("GET", "/hopsworks-api/api/project"),
     ]
-    transport._send_request.assert_called_once_with("GET", ["project"])
+    assert client._client is None
     assert config.load().project is None
 
 

@@ -173,15 +173,15 @@ def _session_id_of(transcript: Path) -> str:
     return transcript.name.split(".", 1)[0]
 
 
-def _is_missing_path(exc: RestAPIError) -> bool:
-    """Whether a dataset-API failure means "that path does not exist".
-
-    A never-pushed slug has no teleport directory, which the backend reports as
-    a client error (400/404); callers treat that as an empty listing. Anything
-    else (auth, network, server error) is a real failure and must surface.
-    """
+def _is_missing_path(exc: RestAPIError, *, listing: bool = False) -> bool:
+    """Accept legacy directory-listing 400s, but require evidence for ownership reads."""
     status = getattr(getattr(exc, "response", None), "status_code", None)
-    return status in (400, 404)
+    # Dataset DATASET_NOT_FOUND / PATH_NOT_FOUND and project FILE_NOT_FOUND
+    # are HTTP 400. An unrelated bad request cannot establish that a file is absent.
+    return status == 404 or (
+        status == 400
+        and (listing or getattr(exc, "error_code", None) in (110011, 110018, 150020))
+    )
 
 
 def _remote_session_ids(dataset_api, slug: str) -> list[str]:
@@ -201,7 +201,7 @@ def _remote_session_ids(dataset_api, slug: str) -> list[str]:
     try:
         entries = dataset_api.list(remote_dir)
     except RestAPIError as exc:
-        if _is_missing_path(exc):
+        if _is_missing_path(exc, listing=True):
             return []
         raise
     return [Path(p).stem for p in entries if str(p).endswith(".jsonl")]
@@ -314,7 +314,7 @@ def _read_remote_json(
         except Exception as exc:  # noqa: BLE001
             if strict and not (isinstance(exc, RestAPIError) and _is_missing_path(exc)):
                 raise click.ClickException(
-                    f"Could not verify session sidecar {remote_path}: {exc}"
+                    f"Session sidecar {remote_path} is unreadable: {exc}"
                 ) from exc
     return None
 
@@ -328,27 +328,13 @@ def _read_baton(dataset_api, dest_dir: str, sid: str) -> dict | None:
     would silently bypass the ownership gate that the baton exists to enforce.
     """
     remote = f"{dest_dir}/{sid}.baton.json"
-    with tempfile.TemporaryDirectory() as tmp:
-        local = Path(tmp) / "baton.json"
-        try:
-            dataset_api.download(remote, local_path=str(local), overwrite=True)
-        except RestAPIError as exc:
-            if _is_missing_path(exc):
-                return None
-            raise click.ClickException(
-                f"Could not read the session baton: {exc}"
-            ) from exc
-        except Exception as exc:  # noqa: BLE001
-            raise click.ClickException(
-                f"Could not read the session baton: {exc}"
-            ) from exc
-        try:
-            return json.loads(local.read_text())
-        except ValueError as exc:
-            raise click.ClickException(
-                f"The baton for {sid} is unreadable; refusing to guess ownership. "
-                f"Inspect or remove {remote} in the teleport store."
-            ) from exc
+    baton = _read_remote_json(dataset_api, remote, strict=True)
+    if baton is None:
+        return None
+    holder = baton.get("holder")
+    if not isinstance(holder, str) or not holder.startswith(("pod:", "laptop:")):
+        raise click.ClickException(f"The baton for {sid} has no recognized holder.")
+    return baton
 
 
 def _staged_lines_ahead(
@@ -562,7 +548,11 @@ def _landed(
     ack = _read_remote_json(
         dataset_api, f"{dest_dir}/{session_id}.landed.json", strict=strict
     )
-    if strict and ack is not None and not isinstance(ack.get("pushed_at"), str):
+    if (
+        strict
+        and ack is not None
+        and (not isinstance(ack.get("pushed_at"), str) or not ack["pushed_at"])
+    ):
         raise click.ClickException(
             f"Cannot verify the landing acknowledgement for {session_id}."
         )
@@ -599,11 +589,16 @@ def _pod_holds(
     if not holder.startswith("pod:") or not _pod_alive(project_id):
         return False
     manifest = _read_remote_json(dataset_api, f"{dest_dir}/{session_id}.teleport.json")
-    if not manifest or not manifest.get("pushed_at"):
+    stamp = (manifest or {}).get("pushed_at")
+    if not isinstance(stamp, str) or not stamp:
         return True
-    return _landed(
-        dataset_api, dest_dir, session_id, manifest["pushed_at"], strict=True
-    )
+    try:
+        return _landed(dataset_api, dest_dir, session_id, stamp, strict=True)
+    except click.ClickException as exc:
+        # Ownership is uncertain. Keep the same gate (and explicit force
+        # override) as a live holder, including protection of its FUSE marker.
+        output.warn("%s", exc.format_message())
+        return True
 
 
 # Hours a terminal started from the CLI asks for. The web terminal's default
@@ -662,7 +657,7 @@ def _scan_slugs(dataset_api) -> list[str]:
     except RestAPIError as exc:
         # No teleport root yet just means nothing was ever staged; any other
         # failure (auth, network) surfaces instead of reading as "no sessions".
-        if _is_missing_path(exc):
+        if _is_missing_path(exc, listing=True):
             return []
         raise
     return [Path(p.rstrip("/")).name for p in entries]

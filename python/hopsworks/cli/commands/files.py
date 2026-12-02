@@ -28,9 +28,8 @@ def files_group() -> None:
 def dataset_list(ctx: click.Context, path: str) -> None:
     """List files under ``path`` in the project's HopsFS.
 
-    An empty path lists the project root. The SDK returns string paths for the
-    root and Inode objects for nested directories; we normalize both shapes to
-    a simple NAME/KIND/SIZE table.
+    An empty path lists the project root. The SDK accepts a slash for that
+    listing and a dataset path for entries inside a dataset.
 
     Args:
         ctx: Click context.
@@ -42,7 +41,7 @@ def dataset_list(ctx: click.Context, path: str) -> None:
         page_size = 1000
         entries = []
         while True:
-            page = api.list(path or "", offset=len(entries), limit=page_size) or []
+            page = api.list(path or "/", offset=len(entries), limit=page_size) or []
             entries.extend(page)
             if len(page) < page_size:
                 break

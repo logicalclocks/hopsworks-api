@@ -876,7 +876,8 @@ def create_system(
     spec = definition["spec"]
     build_spec = spec.get("build") or {}
     builtin = build_spec.get("builtin")
-    slug = answers.get("slug")
+    merged = {**answers, **(build_spec.get("answers") or {})}
+    slug = merged.get("slug")
     if (
         builtin == "mlsystem"
         and isinstance(slug, str)
@@ -898,7 +899,6 @@ def create_system(
     if not builtin:
         return _create_own(ctx, definition, spec, answers, launch)
     known = BUILTIN_KEYS[builtin]
-    merged = {**answers, **(build_spec.get("answers") or {})}
     ctx.meta[factory_spec.META] = {
         "name": definition["name"],
         "version": definition["version"],

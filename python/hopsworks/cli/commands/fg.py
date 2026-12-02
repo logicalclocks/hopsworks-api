@@ -160,7 +160,13 @@ def fg_test_access(
 @fg_group.command("preview")
 @click.argument("name")
 @click.option("--version", type=int, help="Feature group version; defaults to latest.")
-@click.option("--n", type=int, default=10, show_default=True, help="Number of rows.")
+@click.option(
+    "--n",
+    type=click.IntRange(min=0),
+    default=10,
+    show_default=True,
+    help="Number of rows.",
+)
 @click.option(
     "--online", is_flag=True, help="Read from the online store (default: offline)."
 )
@@ -215,7 +221,11 @@ def fg_preview(
     try:
         # show() pushes the limit into the query, so a ten-row preview of a
         # large table reads ten rows rather than the whole group.
-        shown = query.show(n, online=online)
+        if n == 0:
+            output.print_table(wanted or [f.name for f in fg.features], [])
+            return
+        with output.sdk_progress():
+            shown = query.show(n, online=online)
         # The Python engine returns a DataFrame; the online vector-index path
         # returns plain rows, which take the selected features' names.
         df = (
@@ -236,7 +246,10 @@ def fg_preview(
         return
 
     cols = list(df.columns)
-    rows = [[_truncate_cell(row[c]) for c in cols] for _, row in df.iterrows()]
+    rows = [
+        [_truncate_cell(value) for value in row]
+        for row in df.itertuples(index=False, name=None)
+    ]
     output.print_table(cols, rows)
 
 
@@ -763,15 +776,16 @@ def fg_insert(
             )
         df = pd.DataFrame(json.loads(data))
 
-    write_options = {"start_offline_materialization": False} if online else None
-
+    options: dict[str, Any] = {
+        "write_options": {"start_offline_materialization": False} if online else None
+    }
     try:
         if online and _fg_type_label(fg) != "external":
             if not fg.online_enabled:
                 raise ValueError(f"Feature group '{name}' is not online-enabled.")
-            job, _ = fg.insert(df, storage="online", write_options=write_options)
-        else:
-            job, _ = fg.insert(df, write_options=write_options)
+            options["storage"] = "online"
+        with output.sdk_progress():
+            job, _ = fg.insert(df, **options)
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Insert failed: {exc}") from exc
 

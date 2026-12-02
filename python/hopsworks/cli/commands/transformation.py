@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
-import linecache
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -105,7 +105,15 @@ def transformation_create(
         raise click.ClickException(f"Invalid Python source: {exc}") from exc
 
     fn_name = _single_udf_name(tree)
-    udf = _load_udf(source, fn_name, origin=file_path or "<inline>")
+    if file_path:
+        udf = _load_udf(source, fn_name, file_path)
+    else:
+        # The SDK reads the source file to include module-level imports in the
+        # registered UDF, including imports used only on a remote worker.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "transformation.py"
+            path.write_text(source, encoding="utf-8")
+            udf = _load_udf(source, fn_name, str(path))
 
     fs = session.get_feature_store(ctx)
     try:
@@ -164,7 +172,7 @@ def _load_udf(source: str, fn_name: str, origin: str) -> Any:
     Args:
         source: Python source text.
         fn_name: Function to pull out of the namespace post-execution.
-        origin: File path or ``"<inline>"`` used in error messages.
+        origin: Path from which the SDK can recover the source and imports.
 
     Returns:
         The decorated callable.
@@ -176,22 +184,10 @@ def _load_udf(source: str, fn_name: str, origin: str) -> Any:
     from hsfs.hopsworks_udf import udf  # noqa: PLC0415
 
     module.__dict__["udf"] = udf
-    inline = origin == "<inline>"
-    if inline:
-        origin = f"<hops udf {fn_name} {id(module)}>"
-        linecache.cache[origin] = (
-            len(source),
-            None,
-            source.splitlines(keepends=True),
-            origin,
-        )
     try:
         exec(compile(source, origin, "exec"), module.__dict__)  # noqa: S102
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"UDF import failed: {exc}") from exc
-    finally:
-        if inline:
-            linecache.cache.pop(origin, None)
     fn = module.__dict__.get(fn_name)
     if fn is None:
         raise click.ClickException(f"Function '{fn_name}' disappeared after import.")

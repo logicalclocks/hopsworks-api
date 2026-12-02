@@ -11,7 +11,6 @@ import contextlib
 import json
 import os
 import shutil
-import sys
 import tempfile
 from datetime import timezone
 from typing import TYPE_CHECKING, Any
@@ -176,18 +175,26 @@ def _job_config(
         config["environmentName"] = environment
     if app_args:
         config["defaultArgs"] = app_args
-    jvm = job_type.upper() in {"SPARK", "PYSPARK"} and not app_path.endswith(
-        (".py", ".ipynb")
-    )
+    spark = job_type.upper() in {"SPARK", "PYSPARK"}
+    jar = spark and app_path.endswith(".jar")
     if main_class is not None:
-        if not jvm or not main_class.strip():
+        if not jar or not main_class.strip():
             raise click.BadParameter(
                 "Specify a JVM entry class for a Spark JAR.", param_hint="--main-class"
             )
         config["mainClass"] = main_class.strip()
-    if jvm and not (config.get("mainClass") or "").strip():
+    if jar and (config.get("mainClass") or "").strip() in {
+        "",
+        "org.apache.spark.deploy.PythonRunner",
+    }:
+        # The backend classifies the job by mainClass. A project default for
+        # Python would make the backend validate the JAR as a Python script.
         raise click.UsageError(
             "Set --main-class to the JVM entry class of the Spark JAR."
+        )
+    if spark and not jar and not app_path.endswith((".py", ".ipynb")):
+        raise click.UsageError(
+            "A Spark application must be a .jar, .py or .ipynb file."
         )
     return config
 
@@ -537,11 +544,7 @@ def job_backfill(
 
 def _submit(job: Any, action: str, **kwargs: Any) -> Any:
     try:
-        with (
-            contextlib.redirect_stdout(sys.stderr)
-            if output.JSON_MODE
-            else contextlib.nullcontext()
-        ):
+        with output.sdk_progress():
             execution = job.run(**kwargs)
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"{action} failed: {exc}") from exc

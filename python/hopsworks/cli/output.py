@@ -182,6 +182,15 @@ def sdk_progress():
     )
 
 
+def _record_columns(frame: Any) -> list[str]:
+    import click
+
+    names = [str(column) for column in frame.columns]
+    if len(set(names)) != len(names):
+        raise click.ClickException("JSON records require unique column names.")
+    return names
+
+
 def print_frame_json(frame: Any) -> None:
     """Render a pandas frame, preserving arrays and emitting JSON null for missing cells."""
     import numpy as np
@@ -189,23 +198,28 @@ def print_frame_json(frame: Any) -> None:
 
     def cell(value: Any) -> Any:
         if isinstance(value, np.ndarray):
-            return cell(value.tolist())
+            return cell(list(value) if value.ndim else value[()])
         if isinstance(value, (list, tuple)):
             return [cell(item) for item in value]
         if isinstance(value, dict):
             return {key: cell(item) for key, item in value.items()}
         if pd.api.types.is_scalar(value) and pd.isna(value):
             return None
+        if isinstance(value, np.datetime64):
+            return pd.Timestamp(value)
+        if isinstance(value, np.timedelta64):
+            return pd.Timedelta(value)
         if isinstance(value, np.generic):
             value = value.item()
         if isinstance(value, float) and not math.isfinite(value):
             return None
         return value
 
+    names = _record_columns(frame)
     print_json(
         [
-            {key: cell(value) for key, value in row.items()}
-            for row in frame.to_dict(orient="records")
+            {key: cell(value) for key, value in zip(names, row, strict=True)}
+            for row in frame.itertuples(index=False, name=None)
         ]
     )
 
@@ -222,7 +236,7 @@ def _write_frame_json(frame: Any, path: Path, *, lines: bool) -> None:
         if isinstance(value, Decimal):
             return str(value) if value.is_finite() else "null"
         if isinstance(value, np.ndarray):
-            return encode(value.tolist())
+            return encode(list(value) if value.ndim else value[()])
         if isinstance(value, (list, tuple)):
             return "[" + ",".join(encode(item) for item in value) + "]"
         if isinstance(value, dict):
@@ -254,10 +268,7 @@ def _write_frame_json(frame: Any, path: Path, *, lines: bool) -> None:
             value = value.decode("utf-8")
         return json.dumps(value, default=str, allow_nan=False)
 
-    names = [str(column) for column in frame.columns]
-    if len(set(names)) != len(names):
-        raise ValueError("JSON records require unique column names.")
-    keys = [json.dumps(name) + ":" for name in names]
+    keys = [json.dumps(name) + ":" for name in _record_columns(frame)]
     records = (
         "{"
         + ",".join(key + encode(value) for key, value in zip(keys, row, strict=True))
@@ -277,8 +288,8 @@ def _write_frame_json(frame: Any, path: Path, *, lines: bool) -> None:
             stream.write("]")
 
 
-def write_dataframe(frame: Any, path: str) -> None:
-    """Replace the destination only after a complete export to the same filesystem."""
+def write_dataframe(frame: Any, path: str, *, empty: bool = False) -> None:
+    """Atomically export a frame; an empty export uses its sample for Parquet type inference."""
     import click
 
     suffix = Path(path).suffix.lower()
@@ -291,10 +302,25 @@ def write_dataframe(frame: Any, path: str) -> None:
     try:
         with tempfile.TemporaryDirectory(dir=destination.parent) as directory:
             staged = Path(directory) / destination.name
+            parquet_options = {}
+            if empty:
+                # Empty pandas object columns lose their types. Infer them from
+                # the bounded query result before dropping the sample row.
+                if suffix == ".parquet" and len(frame):
+                    import pandas as pd
+
+                    if pd.get_option("io.parquet.engine") != "fastparquet":
+                        with contextlib.suppress(ImportError):
+                            import pyarrow as pa
+
+                            parquet_options["schema"] = pa.Schema.from_pandas(
+                                frame, preserve_index=False
+                            )
+                frame = frame.head(0)
             if suffix == ".csv":
                 frame.to_csv(staged, index=False)
             elif suffix == ".parquet":
-                frame.to_parquet(staged, index=False)
+                frame.to_parquet(staged, index=False, **parquet_options)
             else:
                 _write_frame_json(frame, staged, lines=suffix == ".jsonl")
             if destination.exists():

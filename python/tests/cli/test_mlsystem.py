@@ -841,3 +841,214 @@ def test_ingestion_teardown_keeps_table_read_by_an_analytics_layer():
     planned, kept = teardown.plan(doc, "crm", {"silver": other})
     assert all(a.name != "crm_orders" for a in planned)
     assert any("crm_orders" in reason and "silver" in reason for reason in kept)
+
+
+@pytest.mark.parametrize("storage", ["git", "git-ssh", "hopsfs"])
+def test_parent_teardown_preserves_a_registered_child(
+    tmp_path, monkeypatch, logged_in, storage
+):
+    import subprocess
+
+    from hopsworks.cli import teardown
+    from hopsworks.cli.commands import mlsystem
+
+    project = SimpleNamespace(name="demo")
+    monkeypatch.setattr(session, "get_project", lambda ctx: project)
+    home = tmp_path / "Users" / "tester"
+    parent = home / "pipeline"
+    child = parent / "nested" / "reports"
+    child.mkdir(parents=True)
+    if storage != "hopsfs":
+        monkeypatch.delenv("HOPSFS_USER_HOME_DIR", raising=False)
+        subprocess.run(["git", "init", "-q", str(parent)], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(parent),
+                "remote",
+                "add",
+                "origin",
+                "https://example.invalid/team/pipeline.git",
+            ],
+            check=True,
+        )
+    else:
+        monkeypatch.setenv("HOPSFS_USER_HOME_DIR", str(home))
+    rows = []
+    for number, directory in enumerate([parent, child], start=1):
+        (directory / "system.yaml").write_text("system: {}\n")
+        rows.append(
+            {
+                "id": number,
+                "name": directory.name,
+                "pathToCode": mlsystem.code_location(directory, project.name),
+            }
+        )
+    if storage == "git-ssh":
+        rows[1]["pathToCode"] = rows[1]["pathToCode"].replace(
+            "https://example.invalid/", "ssh://git@example.invalid/"
+        )
+    monkeypatch.setattr(ml_system_api, "_list", lambda: rows)
+    deleted = []
+    monkeypatch.setattr(ml_system_api, "_remove", deleted.append)
+    monkeypatch.setattr(
+        teardown.Deleter, "delete", lambda self, a: deleted.append(str(a)) or "deleted"
+    )
+    args = ["factory", "system", "delete", "pipeline", "--assets", "--yes"]
+    if storage != "hopsfs":
+        args += ["--path", str(parent)]
+    refused = CliRunner().invoke(cli, args)
+    assert refused.exit_code != 0 and "reports" in refused.output, refused.output
+    assert not deleted and (child / "system.yaml").is_file()
+    rows.pop()
+    done = CliRunner().invoke(cli, args)
+    assert done.exit_code == 0, done.output
+    assert deleted[-1] == 1 and not parent.exists()
+
+
+def test_job_prefix_sweep_keeps_a_job_registered_by_another_layer(
+    monkeypatch, logged_in, system_dir
+):
+    import yaml
+
+    peer = system_dir.parent / "reports"
+    peer.mkdir()
+    shared = "churn-example-refresh"
+    (peer / "system.yaml").write_text(
+        yaml.safe_dump(
+            {"layer": {"kind": "silver"}, "outputs": {"jobs": [{"name": shared}]}}
+        )
+    )
+    (system_dir / "system.yaml").write_text("system: {}\n")
+    rows = [
+        SYSTEMS[0],
+        {
+            "id": 80,
+            "name": "reports",
+            "pathToCode": "/Projects/churndemo/Users/meb10000/reports",
+        },
+    ]
+    monkeypatch.setattr(ml_system_api, "_list", lambda: rows)
+    monkeypatch.setattr(ml_system_api, "_remove", lambda ident: None)
+    deleted = []
+    jobs = [
+        SimpleNamespace(
+            name=name,
+            unschedule=lambda: None,
+            delete=lambda name=name: deleted.append(name),
+        )
+        for name in [shared, "churn-example-eda"]
+    ]
+    project = mock.Mock()
+    project.get_job_api.return_value.get_jobs.return_value = jobs
+    project.get_dataset_api.return_value.exists.return_value = False
+    monkeypatch.setattr(session, "get_project", lambda ctx: project)
+    done = CliRunner().invoke(
+        cli, ["factory", "system", "delete", "Churn next month", "--assets", "--yes"]
+    )
+    assert done.exit_code == 0, done.output
+    assert deleted == ["churn-example-eda"]
+
+
+@pytest.mark.parametrize("branch", ["hops/crm", "main", None])
+def test_shared_repository_teardown_only_removes_branches_exclusive_to_the_selected_system(
+    tmp_path, monkeypatch, logged_in, branch
+):
+    import subprocess
+
+    import yaml
+    from hopsworks.cli import teardown
+    from hopsworks.cli.commands import mlsystem
+
+    monkeypatch.setattr(
+        session, "get_project", lambda ctx: SimpleNamespace(name="demo")
+    )
+    repo = tmp_path / "worktree"
+    selected, peer = repo / "crm", repo / "reports"
+    selected.mkdir(parents=True)
+    peer.mkdir()
+    remote = "https://github.com/example/hops-crm.git"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "remote", "add", "origin", remote], check=True
+    )
+    monkeypatch.delenv("HOPSFS_USER_HOME_DIR", raising=False)
+    rows = []
+    for ordinal, path, head in [(1, selected, "hops/crm"), (2, peer, branch)]:
+        rows.append(
+            {
+                "id": ordinal,
+                "name": path.name,
+                "pathToCode": mlsystem.code_location(path),
+            }
+        )
+        if head:
+            (path / "system.yaml").write_text(
+                yaml.safe_dump({"system": {"repo": {"url": remote, "branch": head}}})
+            )
+    monkeypatch.setattr(ml_system_api, "_list", lambda: rows)
+    monkeypatch.setattr(ml_system_api, "_remove", lambda ident: None)
+    monkeypatch.setattr(teardown.Deleter, "delete", lambda self, asset: "gone")
+    writes = []
+
+    def git(directory, *args, **kwargs):
+        if args[0] == "remote":
+            # A renamed local origin must not redirect deletion of the recorded branch.
+            value = "https://github.com/example/scratch.git"
+        elif args[0] == "ls-remote":
+            assert args[-1] == remote
+            value = "a\trefs/heads/main\nb\trefs/heads/hops/crm\n"
+        else:
+            assert args[0] == "push"
+            writes.append(args)
+            value = ""
+        return SimpleNamespace(returncode=0, stdout=value, stderr="")
+
+    monkeypatch.setattr(teardown, "_git", git)
+    monkeypatch.setattr(
+        teardown, "_github", lambda *args: (writes.append(args) or 204, None)
+    )
+    done = CliRunner().invoke(
+        cli,
+        [
+            "factory",
+            "system",
+            "delete",
+            "crm",
+            "--repo",
+            "--yes",
+            "--path",
+            str(selected),
+        ],
+    )
+    assert done.exit_code == 0, done.output
+    assert writes == (
+        [("push", remote, "--delete", "hops/crm")] if branch == "main" else []
+    )
+    assert peer.is_dir() and not selected.exists()
+
+
+def test_failed_ml_directory_cleanup_keeps_its_record_for_the_same_delete(
+    monkeypatch, logged_in, system_dir
+):
+    from hopsworks.cli import teardown
+
+    spec = system_dir / "system.yaml"
+    original = spec.read_bytes()
+    removed = []
+    monkeypatch.setattr(ml_system_api, "_remove", removed.append)
+    monkeypatch.setattr(teardown.Deleter, "delete", lambda self, asset: "gone")
+    args = ["factory", "system", "delete", "Churn next month", "--assets", "--yes"]
+    with monkeypatch.context() as patch:
+
+        def partly_remove(path):
+            spec.unlink()
+            raise PermissionError("directory busy")
+
+        patch.setattr(teardown.shutil, "rmtree", partly_remove)
+        failed = CliRunner().invoke(cli, args)
+    assert failed.exit_code != 0 and "directory busy" in failed.output
+    assert not removed and spec.read_bytes() == original
+    done = CliRunner().invoke(cli, args)
+    assert done.exit_code == 0 and removed == [7] and not system_dir.exists()

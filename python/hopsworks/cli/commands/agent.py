@@ -298,6 +298,7 @@ def agent_query(
 
 def _query_chat(project: Any, deployment: Any, payload: Any) -> Any:
     from hopsworks_agents.eval.sdk.agent import DEFAULT_CHAT_PATH, Agent
+    from requests.exceptions import JSONDecodeError as ResponseJSONDecodeError
 
     if not isinstance(payload, dict):
         raise ValueError("An agent chat request must be a JSON object.")
@@ -351,9 +352,19 @@ def _query_chat(project: Any, deployment: Any, payload: Any) -> Any:
             body = None
     else:
         raise ValueError(f"Unsupported agent chat protocol '{protocol}'.")
-    return client.http.agent_request(
-        "POST", agent._segments(path), json=body, params=params, timeout=120
-    )
+    try:
+        return client.http.agent_request(
+            "POST", agent._segments(path), json=body, params=params, timeout=120
+        )
+    except ResponseJSONDecodeError as exc:
+        # The SDK decodes every nonempty successful response as JSON. Mapped
+        # handlers may return text, and OpenAI can return server-sent events.
+        # Requests keeps that exact response text on its decoding exception.
+        if protocol in {"simple", "generic"} or (
+            protocol == "openai" and body.get("stream") is True
+        ):
+            return exc.doc
+        raise
 
 
 @agent_group.command("logs")

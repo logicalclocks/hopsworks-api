@@ -514,10 +514,14 @@ def fv_read(
         raise click.ClickException(f"Batch read failed: {exc}") from exc
 
     if output_file:
-        output.write_dataframe(df, output_file)
-        output.success("✓ Wrote %d rows to %s", len(df), output_file)
+        output.write_dataframe(df, output_file, empty=limit == 0)
+        output.success(
+            "✓ Wrote %d rows to %s", 0 if limit == 0 else len(df), output_file
+        )
         return
 
+    if limit == 0:
+        df = df.head(0)
     if output.JSON_MODE:
         output.print_frame_json(df)
         return
@@ -753,7 +757,7 @@ def _read_bounded_batch(
         frame = engine._apply_transformations(
             graph, frame, online=False, n_processes=fv._transformation_n_processes
         )
-    return frame.head(limit)
+    return frame.head(source_limit)
 
 
 def _parse_entry(entry: str, fv: Any) -> dict[str, Any]:

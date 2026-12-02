@@ -183,3 +183,26 @@ def test_silver_freshness_uses_the_last_data_changing_commit(tmp_path):
     assert silver_status._last_delta_commit(tmp_path) == datetime.fromtimestamp(
         8, timezone.utc
     )
+
+
+def test_data_commit_without_writer_timestamp_uses_the_log_time(tmp_path):
+    import os
+    from datetime import datetime, timezone
+
+    from hopsworks.cli import silver_status
+
+    log = tmp_path / "_delta_log"
+    log.mkdir()
+    path = log / "00000000000000000002.json"
+    path.write_text('{"add":{"dataChange":true}}\n')
+    os.utime(path, (100, 100))
+    assert silver_status._last_delta_commit(tmp_path) == datetime.fromtimestamp(
+        100, timezone.utc
+    )
+
+    path.write_text(
+        '{"commitInfo":{"timestamp":100000,"inCommitTimestamp":101000}}\n{"remove":{"dataChange":true}}\n'
+    )
+    assert silver_status._last_delta_commit(tmp_path) == datetime.fromtimestamp(
+        101, timezone.utc
+    )

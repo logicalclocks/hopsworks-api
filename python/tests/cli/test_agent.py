@@ -609,3 +609,62 @@ def discovered_gateway(monkeypatch, request):
     )
     monkeypatch.setattr(client.istio, "_get_instance", lambda: gateway)
     return gateway, expected
+
+
+@pytest.mark.parametrize(
+    ("protocol", "reply", "expected"),
+    [
+        ("simple", "Accepted\r\nNext step\n", "Accepted\r\nNext step\n"),
+        ("generic", '{"answer": "accepted"}', {"answer": "accepted"}),
+        (
+            "openai",
+            'data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n',
+            'data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n',
+        ),
+    ],
+)
+def test_query_returns_mapped_text_and_openai_event_streams(
+    mock_project, monkeypatch, protocol, reply, expected, discovered_gateway
+):
+    import requests
+    from hopsworks_common import client
+    from hopsworks_common.project import Project
+    from hsml.deployment import Deployment
+    from hsml.predictor import Predictor
+
+    monkeypatch.setattr(client, "_is_kserve_installed", lambda: True)
+    contract = {"protocol": protocol, "path": "/ask"}
+    if protocol != "openai":
+        contract.update(message_field_name="q", message_field_in="body")
+    deployment = Deployment(
+        Predictor(
+            id=19,
+            name="helpdesk",
+            model_server="PYTHON",
+            project_namespace="demo",
+            chat_config=contract,
+        )
+    )
+    mock_project.get_model_serving.return_value.get_deployment.return_value = deployment
+    mock_project.get_agent_serving.side_effect = lambda: Project.get_agent_serving(
+        mock_project
+    )
+    gateway, _ = discovered_gateway
+    sent = []
+
+    def respond(prepared, **options):
+        sent.append(prepared)
+        response = requests.Response()
+        response.status_code = 200
+        response._content = reply.encode()
+        response._content_consumed = True
+        return response
+
+    monkeypatch.setattr(gateway._session, "send", respond)
+    payload = {"prompt": "hello", **({"stream": True} if protocol == "openai" else {})}
+    result = CliRunner().invoke(
+        cli, ["agent", "query", "helpdesk", "--data", json.dumps(payload), "--json"]
+    )
+    assert result.exit_code == 0, result.output
+    assert len(sent) == 1
+    assert json.loads(result.stdout) == expected

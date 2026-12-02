@@ -121,26 +121,27 @@ def td_compute(
     fv = _get_fv(ctx, feature_view, fv_version)
 
     try:
-        if "validation" in splits:
-            td_version, _ = fv.create_train_validation_test_split(
-                validation_size=splits["validation"],
-                test_size=splits["test"],
-                description=description,
-                data_format=data_format,
-            )
-        elif splits:
-            td_version, _ = fv.create_train_test_split(
-                test_size=splits["test"],
-                description=description,
-                data_format=data_format,
-            )
-        else:
-            td_version, _ = fv.create_training_data(
-                description=description,
-                data_format=data_format,
-                start_time=start_time or "",
-                end_time=end_time or "",
-            )
+        with output.sdk_progress():
+            if "validation" in splits:
+                td_version, _ = fv.create_train_validation_test_split(
+                    validation_size=splits["validation"],
+                    test_size=splits["test"],
+                    description=description,
+                    data_format=data_format,
+                )
+            elif splits:
+                td_version, _ = fv.create_train_test_split(
+                    test_size=splits["test"],
+                    description=description,
+                    data_format=data_format,
+                )
+            else:
+                td_version, _ = fv.create_training_data(
+                    description=description,
+                    data_format=data_format,
+                    start_time=start_time or "",
+                    end_time=end_time or "",
+                )
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(
             f"Could not materialize training data: {exc}"
@@ -170,7 +171,11 @@ def td_compute(
 )
 @click.option("--output", "output_file", type=click.Path(), help="Write to a file.")
 @click.option(
-    "--n", type=int, default=100, show_default=True, help="Max rows to render."
+    "--n",
+    type=click.IntRange(min=0),
+    default=100,
+    show_default=True,
+    help="Max rows to render.",
 )
 @click.pass_context
 def td_read(

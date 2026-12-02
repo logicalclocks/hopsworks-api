@@ -492,6 +492,9 @@ def test_files_list_strings(mock_project):
     api.list.return_value = ["Resources", "Jupyter"]
     mock_project.get_dataset_api.return_value = api
     result = CliRunner().invoke(cli, ["files", "list"])
+    mock_project.get_dataset_api.return_value.list.assert_called_once_with(
+        "/", offset=0, limit=1000
+    )
     assert result.exit_code == 0, result.output
     assert "Resources" in result.output
 

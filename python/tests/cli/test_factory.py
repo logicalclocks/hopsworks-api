@@ -1223,3 +1223,45 @@ def test_ml_answers_retry_preserves_original_factory_version_and_rejects_reassig
         == [("fraud-ml", {"factory_version": 1, "factory_digest": original["digest"]})]
         * 2
     )
+
+
+def test_ml_answers_retry_uses_the_same_fixed_slug_as_creation(
+    tmp_path, monkeypatch, logged_in
+):
+    monkeypatch.chdir(tmp_path)
+    text = CLONE.replace(
+        "answers: {system_type:", "answers: {slug: official, system_type:"
+    )
+    monkeypatch.setattr(
+        factory_api, "_get", lambda name, version=None: _definition(text, 1)
+    )
+    answers = tmp_path / "answers.json"
+    answers.write_text(json.dumps({"slug": "sandbox", "description": "Predict risk"}))
+    opened = []
+
+    def create(ctx, data, launch):
+        target = tmp_path / data["slug"]
+        target.mkdir()
+        (target / "system.yaml").write_text(
+            "system: {}\nfactory: {name: fraud-ml, version: 1}\n"
+        )
+        return target
+
+    monkeypatch.setattr(factory.build, "create", create)
+    monkeypatch.setattr(
+        factory.build, "resume", lambda ctx, target, launch: opened.append(target.name)
+    )
+    args = ["factory", "run", "fraud-ml", "--answers", str(answers), "--no-launch"]
+    runner = CliRunner()
+    first = runner.invoke(cli, args)
+    assert first.exit_code == 0 and (tmp_path / "official" / "system.yaml").exists(), (
+        first.output
+    )
+    sandbox = tmp_path / "sandbox"
+    sandbox.mkdir()
+    (sandbox / "system.yaml").write_text(
+        "system: {}\nfactory: {name: fraud-ml, version: 1}\n"
+    )
+    again = runner.invoke(cli, args)
+    assert again.exit_code == 0, again.output
+    assert opened == ["official"]

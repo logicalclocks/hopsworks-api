@@ -261,14 +261,23 @@ def _local_dir(entry: dict) -> Path | None:
     return mount / found[3]
 
 
-def _other_docs(entry: dict, directory: Path | None = None) -> dict[str, dict]:
-    """Read the other registered systems on HopsFS or in the selected system's work tree."""
+def _other_systems(
+    entry: dict, directory: Path | None = None, *, removing_code: bool = False
+) -> dict[str, tuple[str, dict]]:
+    """The registered origin and available system.yaml of each other system."""
     import yaml
+    from hopsworks.cli import teardown
     from hopsworks_common.core import ml_system_api
 
     origin = str(entry.get("pathToCode") or "").partition(_GIT_DIRECTORY)[0]
-    root = _git_root(directory) if directory and not origin.startswith("/") else None
-    docs: dict[str, dict] = {}
+    root = (
+        _git_root(directory)
+        if directory and not origin.startswith("/Projects/")
+        else None
+    )
+    repository = teardown.git_repository(origin) if root else None
+    removing = directory.resolve() if directory and removing_code else None
+    peers: dict[str, tuple[str, dict]] = {}
     for other in ml_system_api._list():
         if other.get("id") == entry.get("id"):
             continue
@@ -276,19 +285,36 @@ def _other_docs(entry: dict, directory: Path | None = None) -> dict[str, dict]:
         other_directory = _local_dir(other)
         location = str(other.get("pathToCode") or "")
         other_origin, marker, relative = location.partition(_GIT_DIRECTORY)
-        if root and other_origin.rstrip("/") == origin.rstrip("/"):
+        if root and (
+            other_origin.rstrip("/") == origin.rstrip("/")
+            or (repository and teardown.git_repository(other_origin) == repository)
+        ):
             candidate = (root / unquote(relative)).resolve() if marker else root
             if candidate == root or root in candidate.parents:
                 other_directory = candidate
         doc: dict = {}
         if other_directory is not None:
+            if removing is not None and other_directory.resolve().is_relative_to(
+                removing
+            ):
+                raise click.ClickException(
+                    f"{removing} also holds the registered system {other.get('name') or slug} "
+                    f"(id {other.get('id')}) at {other_directory}."
+                )
             with contextlib.suppress(FileNotFoundError):
                 doc = yaml.safe_load(
                     (other_directory / "system.yaml").read_text("utf-8")
                 )
-        key = slug if slug not in docs else f"{slug} (id {other.get('id')})"
-        docs[key] = doc if isinstance(doc, dict) else {}
-    return docs
+        key = slug if slug not in peers else f"{slug} (id {other.get('id')})"
+        peers[key] = other_origin, doc if isinstance(doc, dict) else {}
+    return peers
+
+
+def _other_docs(
+    entry: dict, directory: Path | None = None, *, removing_code: bool = False
+) -> dict[str, dict]:
+    peers = _other_systems(entry, directory, removing_code=removing_code)
+    return {slug: doc for slug, (_, doc) in peers.items()}
 
 
 @system_group.command("remove")
@@ -396,12 +422,15 @@ def system_delete(
                         ctx,
                         directory,
                         doc,
-                        _owned_check(doc, slug, _other_docs(entry, directory)),
+                        _owned_check(
+                            doc, slug, _other_docs(entry, directory, removing_code=True)
+                        ),
                     ),
                 )
             ]
         else:
-            others = _other_docs(entry, directory)
+            peers = _other_systems(entry, directory, removing_code=True)
+            others = {slug: peer_doc for slug, (_, peer_doc) in peers.items()}
             deleter = teardown.Deleter(project, other_slugs=tuple(others))
             planned, kept = teardown.plan(doc, slug, others)
             steps = [(str(a), lambda a=a: deleter.delete(a)) for a in planned]
@@ -412,7 +441,11 @@ def system_delete(
                     (
                         label,
                         lambda: teardown.delete_repo(
-                            doc, slug, getattr(project, "name", ""), directory
+                            doc,
+                            slug,
+                            getattr(project, "name", ""),
+                            directory,
+                            peers=peers.values(),
                         ),
                     )
                 )

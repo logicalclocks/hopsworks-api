@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Any
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
     from pathlib import Path
 
 
@@ -51,13 +51,14 @@ class Asset:
     `version` None means every version; with `owned_by`, only what the
     description names that system in (for a feature group without a version,
     every version whose description does). A job named `<slug>-*` means every
-    job with that prefix.
+    job with that prefix except the names in `excluded_jobs`.
     """
 
     kind: str
     name: str
     version: int | None = None
     owned_by: str | None = None
+    excluded_jobs: frozenset[str] = frozenset()
 
     def __str__(self) -> str:
         if self.kind == "job" and self.name.endswith("-*"):
@@ -290,6 +291,14 @@ def plan(
         owner = claimed.get((asset.kind, asset.name))
         if owner:
             kept.append(f"kept {asset}: {owner} names it too")
+        elif asset.kind == "job" and asset.name.endswith("-*"):
+            prefix = asset.name[:-1]
+            excluded = frozenset(
+                name
+                for kind, name in claimed
+                if kind == "job" and name.startswith(prefix)
+            )
+            assets.append(replace(asset, excluded_jobs=excluded))
         elif asset.owned_by or derives(asset.name, slug):
             assets.append(asset)
         else:
@@ -415,7 +424,7 @@ class Deleter:
 
     def _job(self, asset: Asset) -> str:
         if asset.name.endswith("-*"):
-            return self._jobs_named(asset.name[:-1])
+            return self._jobs_named(asset.name[:-1], asset.excluded_jobs)
         job = self._job_named(asset.name)
         if job is None:
             return "gone"
@@ -478,11 +487,12 @@ class Deleter:
                 return found
         return None
 
-    def _jobs_named(self, prefix: str) -> str:
+    def _jobs_named(self, prefix: str, excluded: frozenset[str]) -> str:
         jobs = [
             j
             for j in self.project.get_job_api().get_jobs() or []
             if j.name.startswith(prefix)
+            and j.name not in excluded
             # `churn-example-v2-train` is churn-example-v2's, not churn-example's.
             and not any(
                 j.name.startswith(f"{o}-")
@@ -566,9 +576,14 @@ def repo_of(doc: dict) -> tuple[str, str, str] | None:
         The repository.
     """
     repo = (doc.get("system") or {}).get("repo") or {}
-    url = str(repo.get("url") or "")
+    return git_repository(str(repo.get("url") or ""))
+
+
+def git_repository(url: str) -> tuple[str, str, str] | None:
+    """The host, owner and repository in an HTTPS or SSH Git remote."""
     found = re.match(
-        r"^(?:https://|git@)([^/:]+)[/:]([^/]+)/([^/]+?)(?:\.git)?/?$", url
+        r"^(?:https://|ssh://(?:git@)?|git@)([^/:]+)[/:]([^/]+)/([^/]+?)(?:\.git)?/?$",
+        url,
     )
     return (found.group(1), found.group(2), found.group(3)) if found else None
 
@@ -648,7 +663,12 @@ def _git(
 
 
 def delete_repo(
-    doc: dict, slug: str, project: str, directory: Path | None = None
+    doc: dict,
+    slug: str,
+    project: str,
+    directory: Path | None = None,
+    *,
+    peers: Iterable[tuple[str, dict]] = (),
 ) -> str:
     """Delete the system's GitHub repository, or only its branch when the repository holds more.
 
@@ -667,6 +687,7 @@ def delete_repo(
         slug: The system.
         project: The project's name.
         directory: The system's directory, for its git remote.
+        peers: The registered origins and system.yaml files of other systems in the project.
 
     Returns:
         The outcome.
@@ -678,10 +699,22 @@ def delete_repo(
     if found is None:
         return "gone"
     host, owner, name = found
+    peer_branches = set()
+    for origin, peer in peers:
+        record = (peer.get("system") or peer.get("layer") or {}).get("repo") or {}
+        recorded_repo = git_repository(str(record.get("url") or ""))
+        if found == recorded_repo or found == git_repository(origin):
+            peer_branches.add(
+                (record.get("branch") or None) if recorded_repo == found else None
+            )
+    own = str(((doc.get("system") or {}).get("repo") or {}).get("branch") or "")
+    if None in peer_branches or own in peer_branches:
+        return f"kept {owner}/{name}; another registered system shares the repository and may use its branches"
     remote = ""
     if directory is not None:
         remote = _git(directory, "remote", "get-url", "origin").stdout.strip()
-    remote = remote or f"https://{host}/{owner}/{name}.git"
+    if git_repository(remote) != found:
+        remote = f"https://{host}/{owner}/{name}.git"
     listed = _git(directory, "ls-remote", "--heads", remote, host=host)
     if listed.returncode != 0:
         if re.search(r"not found|does not exist", listed.stderr, re.IGNORECASE):
@@ -692,19 +725,23 @@ def delete_repo(
         for line in listed.stdout.splitlines()
         if "refs/heads/" in line
     ]
-    own = str(((doc.get("system") or {}).get("repo") or {}).get("branch") or "")
     # Only branches the build cut are ever deleted: an example that works on
     # the default branch deletes its repository or nothing.
     mine = [
         b
         for b in branches
-        if b.startswith("hops/") and own and (b == own or b.startswith(f"{own}/"))
+        if b.startswith("hops/")
+        and own
+        and (b == own or b.startswith(f"{own}/"))
+        and not any(
+            b == parent or b.startswith(f"{parent}/") for parent in peer_branches
+        )
     ]
     others = [b for b in branches if b.startswith("hops/") and b not in mine]
     alone = re.fullmatch(
         rf"hops-{re.escape(slug)}(-{re.escape(project)}(-\d+)?)?", name
     )
-    if others or not alone:
+    if peer_branches or others or not alone:
         if not mine:
             if own in branches:
                 return (
@@ -716,7 +753,11 @@ def delete_repo(
             raise RuntimeError(
                 f"could not delete {', '.join(mine)}: {pushed.stderr.strip()}"
             )
-        why = "holds other builds" if others else f"is not named hops-{slug}"
+        why = (
+            "holds other builds"
+            if others or peer_branches
+            else f"is not named hops-{slug}"
+        )
         return f"deleted {', '.join(mine)}; kept {owner}/{name}, which {why}"
     status, _ = _github(host, "DELETE", f"repos/{owner}/{name}")
     if status == 404:
@@ -742,7 +783,19 @@ def delete_code(directory: Path | None) -> str:
     """
     if directory is None or not directory.exists():
         return "gone"
-    shutil.rmtree(directory)
+    # rmtree may already have unlinked system.yaml when it reaches an unreadable
+    # subdirectory. Keep the ownership record available to repeat the operation.
+    spec = directory / "system.yaml"
+    recorded = spec.read_bytes()
+    mode = spec.stat().st_mode & 0o777
+    try:
+        shutil.rmtree(directory)
+    except OSError:
+        if directory.is_dir() and not spec.exists():
+            fd = os.open(spec, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode)
+            with os.fdopen(fd, "wb") as document:
+                document.write(recorded)
+        raise
     return "deleted"
 
 

@@ -1111,6 +1111,8 @@ def delete_layer(
     Returns:
         What was deleted.
     """
+    from hopsworks.cli import teardown
+
     owned_tables = [table for table in layer_tables(doc) if not table.get("shared")]
     delete_assets(
         ctx,
@@ -1120,19 +1122,7 @@ def delete_layer(
         check,
         include_services=True,
     )
-    # rmtree may already have unlinked system.yaml when it reaches an unreadable
-    # subdirectory. Keep the ownership record available to repeat the operation.
-    spec = directory / "system.yaml"
-    recorded = spec.read_bytes()
-    mode = spec.stat().st_mode & 0o777
-    try:
-        shutil.rmtree(directory)
-    except OSError:
-        if directory.is_dir() and not spec.exists():
-            fd = os.open(spec, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode)
-            with os.fdopen(fd, "wb") as document:
-                document.write(recorded)
-        raise
+    teardown.delete_code(directory)
     repo = directory.parent
     # In an analytics repository the other layers stay; record that this one went.
     if (repo / ".git").exists() and shutil.which("git"):

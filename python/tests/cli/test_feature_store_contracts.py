@@ -56,7 +56,7 @@ def test_online_insert_never_writes_delta(monkeypatch, online_enabled):
     monkeypatch.setattr(
         python_engine.delta_engine, "DeltaEngine", lambda **kwargs: delta
     )
-    online_write = mock.Mock()
+    online_write = mock.Mock(side_effect=lambda *args, **kwargs: print("Writing batch"))
     monkeypatch.setattr(executor, "_write_dataframe_kafka", online_write)
     result = CliRunner().invoke(
         cli,
@@ -66,6 +66,9 @@ def test_online_insert_never_writes_delta(monkeypatch, online_enabled):
     assert result.exit_code == (0 if online_enabled else 1), result.output
     assert online_write.call_count == int(online_enabled)
     delta._save_delta_fg.assert_not_called()
+    if online_enabled:
+        assert json.loads(result.stdout)["rows"] == 1
+        assert "Writing batch" in result.stderr
 
 
 def test_fg_preview_preserves_vectors_and_missing_numbers(monkeypatch):
@@ -103,12 +106,58 @@ def test_context_reports_labels_from_feature_metadata(
     assert "labels" not in view
 
 
-def test_inline_transformation_can_capture_its_source(mock_project):
+@pytest.mark.parametrize("use_file", [False, True])
+def test_inline_transformation_can_capture_its_source(mock_project, tmp_path, use_file):
     fs = mock_project.get_feature_store.return_value
-    source = "@udf(float)\ndef double_value(x):\n    return x * 2\n"
-    result = CliRunner().invoke(cli, ["transformation", "create", "--code", source])
+    source = "import math\n\n@udf(float)\ndef root_value(x):\n    return math.sqrt(x)\n"
+    if use_file:
+        path = tmp_path / "transform.py"
+        path.write_text(source)
+        args = ["--file", str(path)]
+    else:
+        args = ["--code", source]
+    result = CliRunner().invoke(cli, ["transformation", "create", *args])
     assert result.exit_code == 0, result.output
     udf = fs.create_transformation_function.call_args.kwargs["transformation_function"]
-    assert udf.function_name == "double_value"
-    assert "return x * 2" in udf.to_dict()["sourceCode"]
+    assert udf.function_name == "root_value"
+    # Run the registered source in a fresh namespace, as a worker acquiring it would.
+    namespace = {"udf": lambda *args: lambda f: f}
+    exec(udf.to_dict()["sourceCode"], namespace)
+    assert namespace["root_value"](9) == 3.0
     fs.create_transformation_function.return_value.save.assert_called_once_with()
+
+
+@pytest.mark.parametrize("options", [[], ["--json"]])
+def test_fg_preview_preserves_large_ids_and_separates_progress(monkeypatch, options):
+    import pandas as pd
+
+    ids = [2**53, 2**53 + 1]
+    group = mock.Mock()
+
+    def show(n, online=False):
+        print("Reading feature group")
+        return pd.DataFrame({"id": ids, "score": [0.2, 0.3]})
+
+    group.select_all.return_value.show.side_effect = show
+    monkeypatch.setattr(fg, "_get_fg", lambda *args: group)
+    result = CliRunner().invoke(cli, [*options, "fg", "preview", "events"])
+    assert result.exit_code == 0, result.output
+    if options:
+        assert [row["id"] for row in json.loads(result.stdout)] == ids
+        assert "Reading feature group" in result.stderr
+    else:
+        assert str(ids[1]) in result.stdout
+
+
+@pytest.mark.parametrize("n", ["0", "-1"])
+def test_empty_or_invalid_fg_preview_never_reads_data(monkeypatch, n):
+    group = mock.Mock()
+    group.features = [SimpleNamespace(name="id")]
+    monkeypatch.setattr(fg, "_get_fg", lambda *args: group)
+    result = CliRunner().invoke(cli, ["--json", "fg", "preview", "events", "--n", n])
+    if n == "0":
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout) == []
+    else:
+        assert result.exit_code == 2, result.output
+    group.select_all.return_value.show.assert_not_called()

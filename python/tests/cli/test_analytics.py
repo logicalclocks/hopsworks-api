@@ -1384,7 +1384,9 @@ def test_full_semantic_teardown_stops_before_removing_a_consumers_table(
     target = _layer_dir(tmp_path, doc)
     consumer = {"layer": {"kind": "gold"}, "sources": [{"name": "sales", "version": 2}]}
     monkeypatch.setattr(
-        mlsystem, "_other_docs", lambda entry, directory: {"reports": consumer}
+        mlsystem,
+        "_other_docs",
+        lambda entry, directory, **kwargs: {"reports": consumer},
     )
     done, events = _delete(
         monkeypatch,
