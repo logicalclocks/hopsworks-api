@@ -76,3 +76,8 @@ hops agent start minimal_agent
 ```
 
 `deploy_agent(..., memory=False)` deploys the same file stateless, since nothing in it builds a store of its own.
+`hops agent create` has no option for that or for naming a summarizer (its `--memory` is the pod's memory limit in MB), so use the SDK or the deployment form:
+
+```python
+agents.deploy_agent("minimal_agent.py", name="minimal_agent", memory=False)
+```

@@ -20,6 +20,7 @@ import os
 import posixpath
 import re
 import tempfile
+import tokenize
 import zipfile
 from typing import TYPE_CHECKING, Any
 
@@ -840,7 +841,7 @@ class ModelServing:
 
         uses_agent_app = False
         # A git source is not read, so nothing says where its model calls go.
-        summarizer_provider = None
+        local_entry = None
         if git_backed:
             _validate_git_agent_source(entry, git_url, git_provider, git_branch)
             is_script = True
@@ -860,10 +861,10 @@ class ModelServing:
             script_file = None
             # The deployment records what the code says, so an agent deployed from the SDK is
             # labelled like one created in the UI without the caller repeating it.
+            local_entry = entry_abs
             uses_agent_app, detected_framework = _detect_agent_app(entry_abs)
             if framework is None:
                 framework = detected_framework
-            summarizer_provider = _detect_summarizer_provider(entry_abs, framework)
 
         if name is None:
             default_name_source = entry
@@ -951,6 +952,16 @@ class ModelServing:
             memory is None and stored_memory is None and is_agent_app
         )
         if applies_default_memory:
+            # The framework the deployment ends up with: the call's or the
+            # code's, else the one stored, which is what it is saved as below.
+            effective_framework = framework or (
+                existing.predictor.agent_framework if existing is not None else None
+            )
+            summarizer_provider = (
+                _detect_summarizer_provider(local_entry, effective_framework)
+                if local_entry is not None
+                else None
+            )
             predictor._memory = _default_agent_memory(summarizer_provider)
         if existing is not None:
             # Preserve identity and server-assigned version so save() updates the
@@ -1473,17 +1484,24 @@ def _detect_agent_app(entry_abs: str) -> tuple[bool, str | None]:
     """Whether a local agent source builds an `AgentApp`, and the framework it names.
 
     Reads the source without importing it.
+    `AgentApp` imported under another name (`import AgentApp as App`) counts as well.
     The framework is found only when it is a string literal in an `AgentApp(...)` call; a name the backend does not accept is recorded as `custom`, which is what the agent SDK runs it as.
     When the calls name different frameworks, none is detected rather than one picked.
     """
     uses_agent_app = False
     frameworks = set()
     for path in _agent_source_files(entry_abs):
-        try:
-            with open(path, encoding="utf-8") as f:
-                tree = ast.parse(f.read(), filename=path)
-        except (OSError, SyntaxError, ValueError):
+        tree = _parse_source(path)
+        if tree is None:
             continue
+        names = {"AgentApp"}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                names.update(
+                    alias.asname
+                    for alias in node.names
+                    if alias.name == "AgentApp" and alias.asname
+                )
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
@@ -1495,7 +1513,7 @@ def _detect_agent_app(entry_abs: str) -> tuple[bool, str | None]:
                 if isinstance(func, ast.Attribute)
                 else None
             )
-            if func_name != "AgentApp":
+            if func_name not in names:
                 continue
             uses_agent_app = True
             for keyword in node.keywords:
@@ -1514,6 +1532,15 @@ def _detect_agent_app(entry_abs: str) -> tuple[bool, str | None]:
     return uses_agent_app, None
 
 
+def _parse_source(path: str) -> ast.Module | None:
+    """A module's syntax tree, read with the encoding it declares; None when it cannot be read."""
+    try:
+        with tokenize.open(path) as f:
+            return ast.parse(f.read(), filename=path)
+    except (OSError, SyntaxError, ValueError):
+        return None
+
+
 #: The provider a framework is tied to, whatever else the agent imports.
 _AGENT_FRAMEWORK_PROVIDERS = {
     "openai_agents": "openai",
@@ -1528,7 +1555,7 @@ _LLM_PROVIDER_IMPORTS = {
     "langchain_anthropic": "anthropic",
     "llama_index.llms.anthropic": "anthropic",
 }
-#: Keyword arguments that point a model client at an endpoint of the agent's own.
+#: Keyword arguments, dict keys and attributes that point a model client at an endpoint of the agent's own.
 _LLM_ENDPOINT_KEYWORDS = frozenset(
     {
         "base_url",
@@ -1549,8 +1576,57 @@ _LLM_ENDPOINT_VARIABLES = frozenset(
         "CLAUDE_CODE_USE_VERTEX",
     }
 )
-#: Client classes of a provider's models served by someone else.
-_LLM_HOSTED_ELSEWHERE = ("azure", "bedrock", "vertex")
+#: Call names that build a model client, whose unpacked arguments may hold an endpoint.
+_LLM_CLIENT_MARKERS = ("openai", "anthropic", "chat", "llm", "model")
+#: Names that say a provider's models are reached through someone else.
+_LLM_ROUTED_ELSEWHERE = ("azure", "bedrock", "vertex", "litellm")
+
+
+def _routes_elsewhere(node: ast.AST) -> bool:
+    """Whether one syntax node can send the agent's model calls anywhere but a provider's public API."""
+    if isinstance(node, ast.keyword):
+        # OpenAI(base_url=...)
+        return node.arg in _LLM_ENDPOINT_KEYWORDS
+    if isinstance(node, ast.Call) and any(k.arg is None for k in node.keywords):
+        # OpenAI(**config): a model client's arguments that cannot be seen
+        func = node.func
+        name = (
+            func.id
+            if isinstance(func, ast.Name)
+            else func.attr
+            if isinstance(func, ast.Attribute)
+            else ""
+        ).lower()
+        return any(marker in name for marker in _LLM_CLIENT_MARKERS)
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        # {"base_url": ...} and os.environ["OPENAI_BASE_URL"]
+        return node.value in _LLM_ENDPOINT_KEYWORDS | _LLM_ENDPOINT_VARIABLES
+    if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        # openai.base_url = ...
+        return any(
+            isinstance(target, ast.Attribute) and target.attr in _LLM_ENDPOINT_KEYWORDS
+            for target in targets
+        )
+    names: list[str] = []
+    if isinstance(node, ast.Import):
+        names = [alias.name for alias in node.names]
+    elif isinstance(node, ast.ImportFrom):
+        names = [node.module or "", *(alias.name for alias in node.names)]
+    elif isinstance(node, (ast.Attribute, ast.Name)):
+        names = [node.attr if isinstance(node, ast.Attribute) else node.id]
+    return any(
+        marker in name.lower() for name in names for marker in _LLM_ROUTED_ELSEWHERE
+    )
+
+
+def _imported_modules(node: ast.AST) -> list[str]:
+    """The modules an import names, `from a import b` counting as both `a` and `a.b`."""
+    if isinstance(node, ast.Import):
+        return [alias.name for alias in node.names]
+    if isinstance(node, ast.ImportFrom) and node.module and not node.level:
+        return [node.module, *(f"{node.module}.{alias.name}" for alias in node.names)]
+    return []
 
 
 def _detect_summarizer_provider(entry_abs: str, framework: str | None) -> str | None:
@@ -1558,40 +1634,18 @@ def _detect_summarizer_provider(entry_abs: str, framework: str | None) -> str | 
 
     Reads the source without importing it.
     The provider is the one the framework is tied to, or else the single one of OpenAI and Anthropic the source imports; two detect none rather than one picked.
-    A summarizer builds a client of its own for that provider's public API, so a source that points its client anywhere else detects none: the summary would carry the conversation to a service the agent itself does not use, or fail for want of a key.
+    A summarizer builds a client of its own for that provider's public API, so this fails closed: a source that points a client anywhere else, unpacks a client's arguments where they cannot be read, routes through a proxy library, or has a module that cannot be read detects none.
+    A missing summarizer only keeps turns verbatim; a wrong one sends the conversation to a service the agent itself does not use.
     """
     providers = set()
     for path in _agent_source_files(entry_abs):
-        try:
-            with open(path, encoding="utf-8") as f:
-                tree = ast.parse(f.read(), filename=path)
-        except (OSError, SyntaxError, ValueError):
-            continue
+        tree = _parse_source(path)
+        if tree is None:
+            return None
         for node in ast.walk(tree):
-            if isinstance(node, ast.keyword) and node.arg in _LLM_ENDPOINT_KEYWORDS:
+            if _routes_elsewhere(node):
                 return None
-            if (
-                isinstance(node, ast.Constant)
-                and isinstance(node.value, str)
-                and node.value in _LLM_ENDPOINT_VARIABLES
-            ):
-                return None
-            names = []
-            modules = []
-            if isinstance(node, ast.Import):
-                modules = [alias.name for alias in node.names]
-            elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
-                modules = [node.module]
-                names = [alias.name for alias in node.names]
-            elif isinstance(node, ast.Attribute):
-                names = [node.attr]
-            if any(
-                marker in name.lower()
-                for name in (*names, *modules)
-                for marker in _LLM_HOSTED_ELSEWHERE
-            ):
-                return None
-            for module in modules:
+            for module in _imported_modules(node):
                 for prefix, provider in _LLM_PROVIDER_IMPORTS.items():
                     if module == prefix or module.startswith(prefix + "."):
                         providers.add(provider)

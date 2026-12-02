@@ -55,6 +55,7 @@ An agent you write has all three tiers unless the user asks for a stateless one:
 
 **Configure memory on the deployment, not in the code.** Leave `memory=` off `AgentApp`: `AgentApp` then applies the deployment's policy, and `deploy_agent` gives an agent with no stored policy one with every tier on.
 That keeps one switch for it: the deployment form, `deploy_agent(memory=DeploymentMemoryConfig(...))`, or `deploy_agent(memory=False)` for a stateless agent.
+`hops agent create` has no memory option (its `--memory` is the pod's memory limit in MB): use the SDK or the form to name a summarizer or switch memory off.
 A store built in code wins over all three, so `memory=False` would not stop it recording; build one only for an option the policy has no field for (a custom embedder or vector store, state caps), and then `memory=None` on `AgentApp` is what makes it stateless.
 
 **Name the summarizer when the agent's model is not the provider's public API.**
@@ -94,6 +95,8 @@ agent_app = AgentApp(
     suggested_prompts=["What albums do you have by Prince?"],
     tool_events=True,                      # tool calls show as progress chips in the chat
 )
+
+my_tools = []                              # the agent's own tools
 
 # Built once. No checkpointer: the conversation is read from memory each turn.
 graph = create_react_agent(
