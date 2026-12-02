@@ -127,7 +127,14 @@ def _endpoint(host: str) -> dict[str, Any]:
 
 
 def project_teams(cfg: HopsConfig) -> list[dict[str, Any]]:
-    """Read account memberships without selecting a project or prompting for one."""
+    """Read account memberships without selecting a project or prompting for one.
+
+    Args:
+        cfg: Connection settings for the account.
+
+    Returns:
+        Project membership records returned by the account API.
+    """
     from hopsworks_common.connection import Connection
 
     options: dict[str, Any] = {

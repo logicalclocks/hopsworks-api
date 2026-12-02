@@ -580,7 +580,14 @@ def repo_of(doc: dict) -> tuple[str, str, str] | None:
 
 
 def git_repository(url: str) -> tuple[str, str, str] | None:
-    """The host, owner and repository in an HTTPS or SSH Git remote."""
+    """Parse the repository identity from an HTTPS or SSH Git remote.
+
+    Args:
+        url: The Git remote URL.
+
+    Returns:
+        The host, owner and repository name, or None for an unsupported URL.
+    """
     found = re.match(
         r"^(?:https://|ssh://(?:git@)?|git@)([^/:]+)[/:]([^/]+)/([^/]+?)(?:\.git)?/?$",
         url,

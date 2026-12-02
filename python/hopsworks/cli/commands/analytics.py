@@ -950,7 +950,14 @@ def _ingested(doc: dict) -> set[tuple[str, int]]:
 
 
 def semantic_outputs(doc: dict) -> dict[tuple[str, str], dict]:
-    """The deployed services recorded by a semantic build, excluding its planned services."""
+    """Find the deployed services recorded by a semantic build.
+
+    Args:
+        doc: The registered Factory build definition and its outputs.
+
+    Returns:
+        The recorded outputs keyed by service kind and name.
+    """
     if _kind(doc) != "semantic":
         return {}
     outputs = doc.get("outputs") or {}

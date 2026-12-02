@@ -192,7 +192,11 @@ def _record_columns(frame: Any) -> list[str]:
 
 
 def print_frame_json(frame: Any) -> None:
-    """Render a pandas frame, preserving arrays and emitting JSON null for missing cells."""
+    """Render a pandas frame as JSON records, preserving arrays and missing cells.
+
+    Args:
+        frame: The dataframe to render.
+    """
     import numpy as np
     import pandas as pd
 
@@ -289,7 +293,13 @@ def _write_frame_json(frame: Any, path: Path, *, lines: bool) -> None:
 
 
 def write_dataframe(frame: Any, path: str, *, empty: bool = False) -> None:
-    """Atomically export a frame; an empty export uses its sample for Parquet type inference."""
+    """Write a dataframe to a file and atomically replace the destination.
+
+    Args:
+        frame: The dataframe to export or use for schema inference.
+        path: Destination path whose extension selects the file format.
+        empty: Write zero rows while preserving the schema inferred from the frame.
+    """
     import click
 
     suffix = Path(path).suffix.lower()
