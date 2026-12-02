@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from furl import furl
@@ -48,6 +49,44 @@ class OPENSEARCH_CONFIG:
     SSL_ASSERT_HOSTNAME = "ssl_assert_hostname"
     CA_CERTS = "ca_certs"
     HTTP_AUTH = "http_auth"
+    POOL_MAXSIZE = "pool_maxsize"
+    POOL_MAXSIZE_ENV_VAR = "HOPSWORKS_OPENSEARCH_POOL_MAXSIZE"
+    # opensearch-py's own default before 2.4.0, which dropped it to a single connection.
+    DEFAULT_POOL_MAXSIZE = 10
+
+
+def _pool_maxsize(configured: Any = None) -> int:
+    """The number of connections an OpenSearch client keeps open per node, for concurrent requests to reuse.
+
+    Connections are opened on demand, so a size above the number of concurrent requests costs nothing.
+
+    Parameters:
+        configured: The size a storage connector sets, which takes precedence over the environment variable `HOPSWORKS_OPENSEARCH_POOL_MAXSIZE`.
+
+    Returns:
+        The configured size, or 10 when neither sets one.
+
+    Raises:
+        hopsworks.client.exceptions.FeatureStoreException: If the size is not a positive integer.
+    """
+    if configured is not None:
+        value = configured
+        source = f"The OpenSearch connector option opensearchpy.{OPENSEARCH_CONFIG.POOL_MAXSIZE}"
+    else:
+        value = os.environ.get(OPENSEARCH_CONFIG.POOL_MAXSIZE_ENV_VAR, "").strip()
+        if not value:
+            return OPENSEARCH_CONFIG.DEFAULT_POOL_MAXSIZE
+        source = OPENSEARCH_CONFIG.POOL_MAXSIZE_ENV_VAR
+    # Connector options arrive as strings, and opensearch-py ignores a size that is not an int.
+    try:
+        size = int(str(value).strip())
+    except ValueError:
+        size = 0
+    if size < 1:
+        raise FeatureStoreException(
+            f"{source} must be a positive integer, got '{value}'."
+        )
+    return size
 
 
 @public(
@@ -104,11 +143,19 @@ class OpenSearchApi:
         client = OpenSearch(**opensearch_api.get_default_py_config())
         ```
 
+        Info: Keeps connections open for concurrent requests, ~=5.2.5
+            The client keeps up to 10 connections open per node, so that concurrent requests reuse them rather than each opening its own.
+            Set the environment variable `HOPSWORKS_OPENSEARCH_POOL_MAXSIZE` to change the number.
+            A value that is not a positive integer raises rather than falling back to the default.
+
         Parameters:
             feature_store_id: The id of the feature store to get the configuration for.
 
         Returns:
             A dictionary with required configuration.
+
+        Raises:
+            hopsworks.client.exceptions.FeatureStoreException: If `HOPSWORKS_OPENSEARCH_POOL_MAXSIZE` is set but is not a positive integer.
         """
         url = furl(self._get_opensearch_url())
         return {
@@ -121,6 +168,7 @@ class OpenSearchApi:
             OPENSEARCH_CONFIG.VERIFY_CERTS: True,
             OPENSEARCH_CONFIG.SSL_ASSERT_HOSTNAME: False,
             OPENSEARCH_CONFIG.CA_CERTS: client._get_instance()._get_ca_chain_path(),
+            OPENSEARCH_CONFIG.POOL_MAXSIZE: _pool_maxsize(),
         }
 
     def _get_authorization_token(self, feature_store_id: int | None = None) -> str:

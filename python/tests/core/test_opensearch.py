@@ -13,10 +13,18 @@
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
 #
+import threading
+import time
 from unittest.mock import MagicMock
 
 import pytest
+from hopsworks_common.client.exceptions import FeatureStoreException
 from hopsworks_common.core.opensearch import ProjectOpenSearchClient
+from hopsworks_common.core.opensearch_api import (
+    OPENSEARCH_CONFIG,
+    OpenSearchApi,
+    _pool_maxsize,
+)
 from hsfs.client.exceptions import VectorDatabaseException
 from hsfs.core.opensearch import OpenSearchClientSingleton, OpensearchRequestOption
 from opensearchpy import OpenSearch
@@ -27,6 +35,7 @@ from opensearchpy.exceptions import (
     ConnectionTimeout,
     NotFoundError,
     RequestError,
+    SerializationError,
     TransportError,
 )
 
@@ -486,6 +495,260 @@ class TestOpenSearchClientSingleton:
         assert federated_client_v1.close.call_count == 1
         assert client1 is not client2
         assert mock_get_federated.call_count == 2
+
+
+class TestPoolMaxsize:
+    ENV_VAR = OPENSEARCH_CONFIG.POOL_MAXSIZE_ENV_VAR
+
+    def test_default(self, monkeypatch):
+        monkeypatch.delenv(self.ENV_VAR, raising=False)
+        assert _pool_maxsize() == 10
+
+    def test_environment_variable(self, monkeypatch):
+        monkeypatch.setenv(self.ENV_VAR, " 25 ")
+        assert _pool_maxsize() == 25
+
+    @pytest.mark.parametrize("value", ["0", "-1", "ten", "2.5"])
+    def test_invalid_environment_variable(self, monkeypatch, value):
+        monkeypatch.setenv(self.ENV_VAR, value)
+        with pytest.raises(FeatureStoreException, match=self.ENV_VAR):
+            _pool_maxsize()
+
+    @pytest.mark.parametrize("configured", ["20", 20])
+    def test_connector_value_wins_and_becomes_an_int(self, monkeypatch, configured):
+        monkeypatch.setenv(self.ENV_VAR, "5")
+        assert _pool_maxsize(configured) == 20
+
+    def test_invalid_connector_value(self):
+        with pytest.raises(FeatureStoreException, match="opensearchpy.pool_maxsize"):
+            _pool_maxsize("many")
+
+    def test_opensearch_client_keeps_the_connections(self, monkeypatch):
+        """No connection is opened: opensearch-py creates its pools lazily."""
+        monkeypatch.delenv(self.ENV_VAR, raising=False)
+        opensearch_client = OpenSearch(
+            hosts=[{"host": "localhost", "port": 9200}],
+            pool_maxsize=_pool_maxsize(),
+        )
+        connection = opensearch_client.transport.connection_pool.connections[0]
+        assert connection.pool.pool.maxsize == 10
+
+    def test_default_py_config(self, mocker, monkeypatch):
+        monkeypatch.delenv(self.ENV_VAR, raising=False)
+        mocker.patch("hopsworks_common.core.opensearch_api.client._get_instance")
+        mocker.patch.object(
+            OpenSearchApi, "_get_opensearch_url", return_value="https://os:9200"
+        )
+        mocker.patch.object(OpenSearchApi, "_get_authorization_token")
+
+        config = OpenSearchApi().get_default_py_config()
+
+        assert config[OPENSEARCH_CONFIG.POOL_MAXSIZE] == 10
+
+
+class TestClientLifecycle:
+    @pytest.fixture(autouse=True)
+    def instance(self, mocker):
+        OpenSearchClientSingleton._instance = None
+        OpenSearchClientSingleton._wrapper_cache.clear()
+        instance = object.__new__(OpenSearchClientSingleton)
+        instance._cache_lock = threading.RLock()
+        instance._default_opensearch_client = None
+        instance._federated_connector_cache = {}
+        instance._opensearch_api = MagicMock()
+        OpenSearchClientSingleton._instance = instance
+        mocker.patch.object(OpenSearchApi, "_get_authorization_token")
+        self.opensearch_cls = mocker.patch(
+            "hopsworks_common.core.opensearch.OpenSearch",
+            side_effect=lambda **kwargs: MagicMock(name="opensearch_client"),
+        )
+        yield instance
+        OpenSearchClientSingleton._instance = None
+        OpenSearchClientSingleton._wrapper_cache.clear()
+
+    def _federated(self, feature_store_id=7):
+        target = ProjectOpenSearchClient(
+            opensearch_client=MagicMock(name="federated_client"),
+            feature_store_id=feature_store_id,
+            is_cluster_client=False,
+        )
+        OpenSearchClientSingleton._wrapper_cache[f"fs_{feature_store_id}"] = target
+        return target
+
+    def test_concurrent_first_use_creates_one_cluster_client(self, mocker, instance):
+        mocker.patch.object(OpenSearchApi, "get_default_py_config", return_value={})
+
+        def slow_client(**kwargs):
+            time.sleep(0.05)
+            return MagicMock(name="cluster_client")
+
+        self.opensearch_cls.side_effect = slow_client
+        start = threading.Barrier(8)
+        clients = []
+
+        def first_use():
+            start.wait()
+            clients.append(instance._get_or_create_cluster_client())
+
+        threads = [threading.Thread(target=first_use) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        assert self.opensearch_cls.call_count == 1
+        assert all(client is clients[0] for client in clients)
+
+    def test_second_refresh_of_the_cluster_client_keeps_its_replacement(
+        self, mocker, instance
+    ):
+        mocker.patch.object(OpenSearchApi, "get_default_py_config", return_value={})
+        target = ProjectOpenSearchClient(opensearch_client=None)
+        failed = target._get_opensearch_client()
+
+        target._refresh_opensearch_connection(failed)
+        replacement = target._get_opensearch_client()
+        # a request that failed on the same client, finishing later
+        target._refresh_opensearch_connection(failed)
+
+        failed.close.assert_called_once()
+        replacement.close.assert_not_called()
+        assert target._get_opensearch_client() is replacement
+
+    def test_second_refresh_of_a_federated_client_keeps_its_replacement(
+        self, mocker, instance
+    ):
+        target = self._federated()
+        failed = target._opensearch_client
+        replacement = MagicMock(name="replacement")
+        mocker.patch.object(
+            instance,
+            "_get_or_create_opensearch_client",
+            return_value=(False, replacement),
+        )
+
+        target._refresh_opensearch_connection(failed)
+        target._refresh_opensearch_connection(failed)
+
+        failed.close.assert_called_once()
+        replacement.close.assert_not_called()
+        assert target._opensearch_client is replacement
+
+    def test_search_refreshes_the_client_it_used(self, mocker, instance):
+        target = self._federated()
+        failed = target._opensearch_client
+        failed.search.side_effect = AuthenticationException(401, "expired", {})
+        replacement = MagicMock(name="replacement")
+        mocker.patch.object(
+            instance,
+            "_get_or_create_opensearch_client",
+            return_value=(False, replacement),
+        )
+
+        target._search(index="index", body={})
+
+        failed.close.assert_called_once()
+        replacement.search.assert_called_once()
+
+    def test_close_all_closes_federated_and_cluster_clients(self, mocker, instance):
+        mocker.patch.object(OpenSearchApi, "get_default_py_config", return_value={})
+        cluster_client = instance._get_or_create_cluster_client()
+        OpenSearchClientSingleton._wrapper_cache["default"] = ProjectOpenSearchClient(
+            opensearch_client=cluster_client
+        )
+        OpenSearchClientSingleton._wrapper_cache["fs_3"] = ProjectOpenSearchClient(
+            opensearch_client=cluster_client, feature_store_id=3
+        )
+        federated = self._federated()
+        federated_client = federated._opensearch_client
+
+        OpenSearchClientSingleton._close_all()
+
+        federated_client.close.assert_called_once()
+        cluster_client.close.assert_called_once()
+        assert OpenSearchClientSingleton._wrapper_cache == {}
+        assert OpenSearchClientSingleton._instance is None
+
+    def test_invalidating_a_wrapper_without_client_creates_none(self, mocker, instance):
+        target = self._federated()
+        target._opensearch_client = None
+        create = mocker.patch.object(instance, "_get_or_create_opensearch_client")
+
+        OpenSearchClientSingleton._invalidate_cache(7, close_opensearch_client=True)
+
+        create.assert_not_called()
+        assert "fs_7" not in OpenSearchClientSingleton._wrapper_cache
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            NotFoundError(404, "index_not_found_exception", {}),
+            AuthorizationException(403, "security_exception", {}),
+            TransportError(500, "internal_server_error", {}),
+        ],
+        ids=["missing", "refused", "server_error"],
+    )
+    def test_http_error_keeps_federated_client(self, mocker, error):
+        target = self._federated()
+        opensearch_client = target._opensearch_client
+        opensearch_client.search.side_effect = error
+        invalidate = mocker.patch.object(OpenSearchClientSingleton, "_invalidate_cache")
+
+        with pytest.raises(type(error)):
+            target._search(index="index", body={})
+
+        invalidate.assert_not_called()
+        opensearch_client.close.assert_not_called()
+
+    def test_error_without_http_status_replaces_federated_client(self, mocker):
+        target = self._federated()
+        opensearch_client = target._opensearch_client
+        opensearch_client.search.side_effect = SerializationError("unreadable")
+
+        with pytest.raises(SerializationError):
+            target._search(index="index", body={})
+
+        opensearch_client.close.assert_called_once()
+        assert "fs_7" not in OpenSearchClientSingleton._wrapper_cache
+
+    @pytest.mark.parametrize(
+        "connector_pool_maxsize, expected", [(None, 10), ("20", 20)]
+    )
+    def test_federated_client_pool_maxsize(
+        self, mocker, monkeypatch, instance, connector_pool_maxsize, expected
+    ):
+        monkeypatch.delenv(OPENSEARCH_CONFIG.POOL_MAXSIZE_ENV_VAR, raising=False)
+        config = {"hosts": [{"host": "federated", "port": 9200}]}
+        if connector_pool_maxsize is not None:
+            config[OPENSEARCH_CONFIG.POOL_MAXSIZE] = connector_pool_maxsize
+        mocker.patch.object(
+            instance, "_get_federated_opensearch_config", return_value=config
+        )
+
+        instance._get_or_create_opensearch_client(7)
+
+        assert (
+            self.opensearch_cls.call_args.kwargs[OPENSEARCH_CONFIG.POOL_MAXSIZE]
+            == expected
+        )
+
+    def test_feature_store_without_connector_keeps_its_own_client(
+        self, mocker, instance
+    ):
+        mocker.patch(
+            "hsfs.core.storage_connector_api.StorageConnectorApi._get",
+            return_value=None,
+        )
+        default_config = {"hosts": [{"host": "cluster", "port": 9200}]}
+        instance._opensearch_api.get_default_py_config.return_value = default_config
+
+        is_cluster_client, opensearch_client = (
+            instance._get_or_create_opensearch_client(7)
+        )
+
+        assert is_cluster_client is False
+        assert opensearch_client is not instance._default_opensearch_client
+        assert self.opensearch_cls.call_args.kwargs["hosts"] == default_config["hosts"]
 
 
 class TestOpensearchRequestOption:
