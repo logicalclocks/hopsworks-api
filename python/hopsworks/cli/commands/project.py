@@ -22,12 +22,10 @@ def project_list(ctx: click.Context) -> None:
         ctx: Click context carrying the resolved ``HopsConfig``.
     """
     cfg = _require_auth(ctx)
-    auth.login(host=cfg.host or "", api_key_value=cfg.api_key, project=cfg.project)
-    from hopsworks_common.core import project_api  # noqa: PLC0415
-
-    # One request: the team list already carries each project's id and name,
-    # where the SDK's _get_projects() would fetch every project again by name.
-    teams = project_api.ProjectApi()._get_project_teams() or []
+    try:
+        teams = auth.project_teams(cfg)
+    except Exception as exc:  # noqa: BLE001 - the SDK raises different connection errors
+        raise click.ClickException(f"Could not list projects: {exc}") from exc
     rows = []
     for team in sorted(
         teams, key=lambda t: t.get("project", {}).get("name", "").lower()
@@ -58,7 +56,11 @@ def project_use(ctx: click.Context, name: str) -> None:
     cfg = _require_auth(ctx)
     try:
         project = auth.login(
-            host=cfg.host or "", api_key_value=cfg.api_key, project=name
+            host=cfg.host or "",
+            api_key_value=cfg.api_key,
+            project=name,
+            internal=cfg.internal,
+            hostname_verification=cfg.hostname_verification,
         )
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(
@@ -105,9 +107,7 @@ def project_info(ctx: click.Context) -> None:
         ctx: Click context carrying the resolved ``HopsConfig``.
     """
     cfg = _require_auth(ctx)
-    project = auth.login(
-        host=cfg.host or "", api_key_value=cfg.api_key, project=cfg.project
-    )
+    project = session.get_project(ctx)
     rows = [
         ["Host", cfg.host or "?"],
         ["Project", getattr(project, "name", cfg.project or "?")],

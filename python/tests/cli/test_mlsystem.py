@@ -697,3 +697,147 @@ def test_a_logging_job_goes_with_its_feature_view():
     views.clear()
     assert deleter.delete(asset) == "deleted"
     assert deleted == ["job", "job"]
+
+
+def test_external_layer_registrations_refresh_and_delete_only_the_selected_directory(
+    tmp_path, monkeypatch, logged_in
+):
+    import subprocess
+
+    import yaml
+    from hopsworks.cli.commands import mlsystem
+
+    repo = tmp_path / "retail"
+    silver, gold = repo / "layers" / "silver", repo / "layers" / "gold"
+    origin = "git@github.com:example/retail.git"
+    monkeypatch.delenv("HOPSFS_USER_HOME_DIR", raising=False)
+    silver.mkdir(parents=True)
+    gold.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "remote", "add", "origin", origin], check=True
+    )
+    for path in (silver, gold):
+        doc = {
+            "layer": {"kind": path.name},
+            "sources": [{"name": "sales"}] if path == gold else [],
+        }
+        (path / "system.yaml").write_text(yaml.safe_dump(doc))
+
+    registry = {}
+
+    def register(location, name, factory, **kwargs):
+        ident = registry.get(location, {}).get("id", len(registry) + 1)
+        row = {"id": ident, "name": name, "factory": factory, "pathToCode": location}
+        registry[location] = row
+        return row
+
+    def send(method, path, **kwargs):
+        assert path[:3] == ["project", 7, "mlsystems"]
+        if method == "POST":
+            body = json.loads(kwargs["data"])
+            return register(body["pathToCode"], body["name"], body.get("factory"))
+        if len(path) == 3:
+            assert method == "GET"
+            return {"count": len(registry), "items": list(registry.values())}
+        row = next(row for row in registry.values() if row["id"] == path[3])
+        if method == "DELETE":
+            del registry[row["pathToCode"]]
+            return None
+        assert method == "GET"
+        return row
+
+    monkeypatch.setattr(
+        ml_system_api.client,
+        "_get_instance",
+        lambda: SimpleNamespace(_project_id=7, _send_request=send),
+    )
+    runner = CliRunner()
+    for path in [silver, gold, silver]:
+        done = runner.invoke(
+            cli,
+            [
+                "factory",
+                "system",
+                "register",
+                str(path),
+                "--name",
+                f"Retail {path.name}",
+            ],
+        )
+        assert done.exit_code == 0, done.output
+    assert len(registry) == 2
+    assert mlsystem._find("silver")["id"] == 1
+    assert mlsystem._find("gold")["id"] == 2
+    assert mlsystem._other_docs(mlsystem._find("silver"), silver)["gold"][
+        "sources"
+    ] == [{"name": "sales"}]
+    for entry, directory in [("1", gold), ("2", silver)]:
+        for command, options in [
+            ("delete", ["--assets", "--yes"]),
+            ("delete-assets", ["--table", "sales:1"]),
+            ("status", ["--no-summary"]),
+        ]:
+            refused = runner.invoke(
+                cli,
+                [
+                    "factory",
+                    "system",
+                    command,
+                    entry,
+                    "--path",
+                    str(directory),
+                    *options,
+                ],
+            )
+            assert refused.exit_code != 0 and "not the directory" in refused.output
+    legacy = register(origin, "Retail gold", "analytics-gold")
+    refused = runner.invoke(
+        cli,
+        [
+            "factory",
+            "system",
+            "delete",
+            str(legacy["id"]),
+            "--assets",
+            "--yes",
+            "--path",
+            str(gold),
+        ],
+    )
+    assert refused.exit_code != 0 and "identifies only the repository" in refused.output
+    assert len(registry) == 3 and gold.exists() and silver.exists()
+    done = runner.invoke(
+        cli,
+        ["factory", "system", "delete", "2", "--assets", "--yes", "--path", str(gold)],
+    )
+    assert done.exit_code == 0, done.output
+    assert {row["id"] for row in registry.values()} == {1, 3}
+    assert silver.exists() and not gold.exists()
+
+
+def test_ingestion_teardown_keeps_table_read_by_an_analytics_layer():
+    from hopsworks.cli import teardown
+
+    doc = {
+        "ingestion": {
+            "sources": [
+                {
+                    "tables": [
+                        {"ingested": {"feature_group": "crm_orders", "version": 1}}
+                    ]
+                }
+            ]
+        }
+    }
+    other = {
+        "layer": {"kind": "silver"},
+        "sources": [{"name": "crm_orders", "version": 1}],
+    }
+    independent, _ = teardown.plan(doc, "crm", {})
+    assert any(
+        a.kind == "feature group" and a.name == "crm_orders" for a in independent
+    )
+    planned, kept = teardown.plan(doc, "crm", {"silver": other})
+    assert all(a.name != "crm_orders" for a in planned)
+    assert any("crm_orders" in reason and "silver" in reason for reason in kept)

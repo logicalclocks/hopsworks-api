@@ -15,6 +15,7 @@ per-command, e.g. ``--catalog iceberg`` for Iceberg feature groups, or
 from __future__ import annotations
 
 import contextlib
+import math
 from typing import TYPE_CHECKING, Any
 
 import click
@@ -90,6 +91,10 @@ def _iter_rows(cursor: Any, limit: int) -> Iterator[tuple[Any, ...]]:
 def _render_rows(headers: list[str], rows: list[tuple[Any, ...]]) -> None:
     """Print rows as a table, or a list-of-dicts when in JSON mode."""
     if output.JSON_MODE:
+        if len(set(headers)) != len(headers):
+            raise click.ClickException(
+                "Duplicate result column names. Give each column a unique SQL alias for JSON output."
+            )
         output.print_json(
             [dict(zip(headers, [_jsonable(v) for v in r], strict=False)) for r in rows]
         )
@@ -109,6 +114,19 @@ def _jsonable(value: Any) -> Any:
     """
     if isinstance(value, (bytes, bytearray)):
         return value.hex()
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        result = {}
+        for key, item in value.items():
+            if isinstance(key, bool):
+                key = str(key).lower()
+            elif isinstance(key, (bytes, bytearray)):
+                key = key.hex()
+            result[str(key)] = _jsonable(item)
+        return result
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(item) for item in value]
     return value
 
 

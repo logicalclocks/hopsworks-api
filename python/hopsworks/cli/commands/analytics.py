@@ -305,13 +305,45 @@ def _layer_repo(repo: Path, answers: dict) -> dict:
     return record
 
 
-def _copy_template(repo: Path, slug: str, template: Path) -> tuple[Path, dict]:
+def _copy_new_file(source: Path, destination: Path) -> str:
+    with source.open("rb") as src, destination.open("xb") as dst:
+        shutil.copyfileobj(src, dst)
+    shutil.copymode(source, destination)
+    return str(destination)
+
+
+def _copy_template(
+    repo: Path, slug: str, template: Path, reference: Path | None = None
+) -> tuple[Path, dict]:
     """Copy a layer template into ``repo/<slug>``, a git work tree; returns the directory and its system.yaml."""
     import yaml
 
     target = repo / slug
     if (target / "system.yaml").exists():
         raise click.ClickException(f"{target} already holds a system.yaml")
+    if target.exists():
+        destinations = {
+            Path(".gitignore" if item.name == "gitignore" else item.name): item
+            for item in template.iterdir()
+        }
+        if reference is not None:
+            ignored = {
+                "__pycache__",
+                ".pytest_cache",
+                f"{template.name.removesuffix('_template')}.yaml",
+            }
+            for item in reference.rglob("*"):
+                relative = item.relative_to(reference)
+                if ignored.isdisjoint(relative.parts):
+                    destinations[relative] = item
+        for relative, item in destinations.items():
+            dest = target / relative
+            if dest.is_symlink() or (
+                dest.exists() and not (item.is_dir() and dest.is_dir())
+            ):
+                raise click.ClickException(
+                    f"Cannot create layer: {dest} already exists."
+                )
     target.mkdir(parents=True, exist_ok=True)
     # One work tree for the analytics pipeline's layers, pushed as one GitHub repository.
     if shutil.which("git") and not (repo / ".git").exists():
@@ -320,7 +352,7 @@ def _copy_template(repo: Path, slug: str, template: Path) -> tuple[Path, dict]:
         if item.name == "system.yaml":
             continue
         name = ".gitignore" if item.name == "gitignore" else item.name
-        shutil.copy(item, target / name)
+        _copy_new_file(item, target / name)
     return target, yaml.safe_load(
         (template / "system.yaml").read_text(encoding="utf-8")
     )
@@ -526,14 +558,15 @@ def _create_bronze(cwd: Path, answers: dict) -> Path:
 
     repo = _repo_dir(cwd, answers, "bronze")
     fresh = not repo.exists()
-    target, doc = _copy_template(repo, answers["slug"], BRONZE_TEMPLATE)
     source = REFERENCES / answers["reference_code"]
+    target, doc = _copy_template(repo, answers["slug"], BRONZE_TEMPLATE, source)
     generator = yaml.safe_load((source / "bronze.yaml").read_text(encoding="utf-8"))
     shutil.copytree(
         source,
         target,
         dirs_exist_ok=True,
         ignore=shutil.ignore_patterns("bronze.yaml", "__pycache__", ".pytest_cache"),
+        copy_function=lambda src, dst: _copy_new_file(Path(src), Path(dst)),
     )
     doc["layer"]["repo"] = _layer_repo(repo, answers)
     _trust_new(repo, answers, fresh)
@@ -741,14 +774,15 @@ def _create_semantic(cwd: Path, answers: dict) -> Path:
     repo = _repo_dir(cwd, answers, "semantic")
     fresh = not repo.exists()
     slug = answers["slug"]
-    target, doc = _copy_template(repo, slug, SEMANTIC_TEMPLATE)
     source = REFERENCES / answers["reference_code"]
+    target, doc = _copy_template(repo, slug, SEMANTIC_TEMPLATE, source)
     blueprint = yaml.safe_load((source / "semantic.yaml").read_text(encoding="utf-8"))
     shutil.copytree(
         source,
         target,
         dirs_exist_ok=True,
         ignore=shutil.ignore_patterns("semantic.yaml", "__pycache__", ".pytest_cache"),
+        copy_function=lambda src, dst: _copy_new_file(Path(src), Path(dst)),
     )
     name = slug.replace("-", "_")
     # The app reads the semantic project's name from its app.json.
@@ -885,10 +919,7 @@ def _protected(fg: Any, sources: set[tuple[str, int]], kind: str | None) -> str 
     """Why a feature group may not be deleted by a system: a layer of `kind`, or an ML system when None."""
     if (fg.name, int(fg.version)) in sources:
         return "a source of this system"
-    try:
-        tags = fg.get_tags() or {}
-    except Exception:  # noqa: BLE001 - a table whose tags cannot be read is judged by the sources alone
-        return None
+    tags = fg.get_tags() or {}
     tag = tags.get("analytics_table")
     value = getattr(tag, "value", tag)
     if isinstance(value, str):
@@ -918,12 +949,54 @@ def _ingested(doc: dict) -> set[tuple[str, int]]:
     return written
 
 
+def semantic_outputs(doc: dict) -> dict[tuple[str, str], dict]:
+    """The deployed services recorded by a semantic build, excluding its planned services."""
+    if _kind(doc) != "semantic":
+        return {}
+    outputs = doc.get("outputs") or {}
+    return {
+        (kind, record["name"]): record
+        for kind, field in (("app", "app"), ("semantic project", "semantic_project"))
+        if (record := outputs.get(field)) and record.get("name")
+    }
+
+
+def _delete_semantic_outputs(project: Any, services: dict) -> None:
+    from hopsworks_common import client
+
+    # Resolve both before deleting either. The public delete_project(name) would
+    # resolve the name again and could delete a newly created project of that name.
+    app = None
+    semantic_path = None
+    for (kind, name), record in services.items():
+        if kind == "app":
+            app = project.get_app_api().get_app(name)
+        else:
+            api = project.get_semantic_layer_api()
+            semantic = api.get_project(name)
+            if semantic is not None:
+                if record.get("id") is not None and str(semantic.id) != str(
+                    record["id"]
+                ):
+                    raise click.ClickException(
+                        f"semantic project {name} has id {semantic.id}. "
+                        f"The layer recorded {record['id']}. Nothing was deleted."
+                    )
+                semantic_path = api._path(semantic.id)
+    if app is not None:
+        app.delete()
+    if semantic_path is not None:
+        client._get_instance()._send_request("DELETE", semantic_path)
+
+
 def delete_assets(
     ctx: click.Context,
     doc: dict,
     job_names: list[str],
     tables: list[dict],
     check: Callable[[str, str], None] | None = None,
+    *,
+    include_services: bool = False,
 ) -> None:
     """Delete some of what a system built: jobs, then feature groups; what is gone is skipped.
 
@@ -939,6 +1012,7 @@ def delete_assets(
         tables: The feature groups to delete, each `{name, version}`.
         check: Called with each job's and feature group's kind and name before anything
             is deleted; raises to refuse one.
+        include_services: Also delete the semantic layer's deployed app and project.
     """
     project = session.get_project(ctx)
     kind = (doc.get("layer") or {}).get("kind")
@@ -954,6 +1028,20 @@ def delete_assets(
         ]
         if isinstance(s, dict)
     }
+    if kind == "gold":
+        sources.update(
+            (table["name"], int(table.get("version", 1)))
+            for table in layer_tables(doc)
+            if table.get("shared")
+        )
+    semantic_tables = (
+        {
+            (t["name"], int(t.get("version", 1)))
+            for t in (doc.get("outputs") or {}).get("tables") or []
+        }
+        if kind == "semantic"
+        else set()
+    )
     written = _ingested(doc) - sources
     fs = project.get_feature_store() if tables else None
     found = []
@@ -967,18 +1055,29 @@ def delete_assets(
         if fg is None:
             output.info(f"feature group {name} v{version}: gone")
             continue
-        own = (fg.name, int(fg.version)) in written
-        why = _protected(fg, sources, "bronze" if own else kind)
+        key = (fg.name, int(fg.version))
+        table_layer = kind
+        if key in written:
+            table_layer = "bronze"
+        elif key in semantic_tables:
+            # The semantic blueprint tags its generated outputs as gold.
+            table_layer = "gold"
+        why = _protected(fg, sources, table_layer)
         if why:
             raise click.ClickException(
                 f"{name} v{version} is {why}; a system never deletes it"
             )
         found.append(fg)
+    services = semantic_outputs(doc) if include_services else {}
     if check is not None:
+        for service_kind, name in services:
+            check(service_kind, name)
         for job_name in job_names:
             check("job", job_name)
         for fg in found:
             check("feature group", fg.name)
+    if services:
+        _delete_semantic_outputs(project, services)
     for job_name in job_names:
         job = project.get_job_api().get_job(job_name)
         if job is None:
@@ -991,7 +1090,12 @@ def delete_assets(
         output.success(f"✓ Deleted feature group {fg.name} v{fg.version}")
 
 
-def delete_layer(ctx: click.Context, directory: Path, doc: dict) -> str:
+def delete_layer(
+    ctx: click.Context,
+    directory: Path,
+    doc: dict,
+    check: Callable[[str, str], None] | None = None,
+) -> str:
     """Delete a layer's jobs and feature groups (in gold, every data mart's), then its directory.
 
     A layer never deletes the tables it reads: a feature group that is one of
@@ -1002,12 +1106,33 @@ def delete_layer(ctx: click.Context, directory: Path, doc: dict) -> str:
         ctx: Click context.
         directory: The layer's directory.
         doc: The layer's system.yaml.
+        check: Ownership checks to apply before deleting the layer's assets.
 
     Returns:
         What was deleted.
     """
-    delete_assets(ctx, doc, [j["name"] for j in layer_jobs(doc)], layer_tables(doc))
-    shutil.rmtree(directory, ignore_errors=True)
+    owned_tables = [table for table in layer_tables(doc) if not table.get("shared")]
+    delete_assets(
+        ctx,
+        doc,
+        [j["name"] for j in layer_jobs(doc)],
+        owned_tables,
+        check,
+        include_services=True,
+    )
+    # rmtree may already have unlinked system.yaml when it reaches an unreadable
+    # subdirectory. Keep the ownership record available to repeat the operation.
+    spec = directory / "system.yaml"
+    recorded = spec.read_bytes()
+    mode = spec.stat().st_mode & 0o777
+    try:
+        shutil.rmtree(directory)
+    except OSError:
+        if directory.is_dir() and not spec.exists():
+            fd = os.open(spec, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode)
+            with os.fdopen(fd, "wb") as document:
+                document.write(recorded)
+        raise
     repo = directory.parent
     # In an analytics repository the other layers stay; record that this one went.
     if (repo / ".git").exists() and shutil.which("git"):

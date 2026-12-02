@@ -10,8 +10,14 @@ from __future__ import annotations
 from unittest import mock
 
 import pytest
-from hopsworks.cli import config, session
+from hopsworks.cli import config, output, session
 from hopsworks.cli.commands import factory
+
+
+@pytest.fixture(autouse=True)
+def reset_output_mode(monkeypatch):
+    """CliRunner shares one process across commands and tests."""
+    monkeypatch.setattr(output, "JSON_MODE", False)
 
 
 @pytest.fixture(autouse=True)

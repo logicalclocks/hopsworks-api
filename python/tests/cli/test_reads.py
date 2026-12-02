@@ -577,7 +577,9 @@ def test_login_banner_does_not_pollute_stdout(authed_config, capsys):
 
     def fake_login(**kwargs):
         print("Logged in to project, explore it here http://x")
-        return mock.MagicMock(name="Project")
+        project = mock.MagicMock()
+        project.name = kwargs["project"]
+        return project
 
     ctx = click.Context(click.Command("x"))
     with mock.patch.object(hopsworks, "login", side_effect=fake_login):

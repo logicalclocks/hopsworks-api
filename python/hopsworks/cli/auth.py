@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import io
 import logging
+import os
 import sys
 import threading
 import urllib.parse
@@ -18,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 
 if TYPE_CHECKING:  # pragma: no cover - import only for type hints
+    from hopsworks.cli.config import HopsConfig
     from hopsworks.project import Project
 
 
@@ -98,35 +100,49 @@ def login(
     """
     import hopsworks  # noqa: PLC0415 - intentionally lazy
 
-    engine = engine or "python"
-    if internal:
-        # Let the SDK use the pod endpoint and its mounted JWT or API key.
-        kwargs: dict[str, Any] = {"hostname_verification": hostname_verification}
-        if project:
-            kwargs["project"] = project
-        if engine:
-            kwargs["engine"] = engine
-        return _quiet_login(hopsworks, kwargs)
-
-    parsed = urllib.parse.urlparse(host if "://" in host else "https://" + host)
-    scheme = (parsed.scheme or "https").lower()
-    netloc = parsed.netloc or parsed.path
-    default_port = 80 if scheme == "http" else 443
-    port = parsed.port or default_port
-    hostname = netloc.split(":")[0]
-
-    kwargs = {
-        "host": hostname,
-        "port": port,
+    kwargs: dict[str, Any] = {
+        "engine": engine or "python",
         "hostname_verification": hostname_verification,
     }
-    if api_key_value:
-        kwargs["api_key_value"] = api_key_value
+    if not internal:
+        kwargs.update(_endpoint(host))
+        if api_key_value:
+            kwargs["api_key_value"] = api_key_value
     if project:
         kwargs["project"] = project
-    if engine:
-        kwargs["engine"] = engine
-    return _quiet_login(hopsworks, kwargs)
+    connected = _quiet_login(hopsworks, kwargs)
+    if project and getattr(connected, "name", None) != project:
+        raise ValueError(
+            f"Requested project '{project}', but the SDK connected to '{getattr(connected, 'name', None)}'."
+        )
+    return connected
+
+
+def _endpoint(host: str) -> dict[str, Any]:
+    parsed = urllib.parse.urlsplit(normalize_host(host))
+    return {
+        "host": parsed.hostname,
+        "port": parsed.port or (80 if parsed.scheme == "http" else 443),
+    }
+
+
+def project_teams(cfg: HopsConfig) -> list[dict[str, Any]]:
+    """Read account memberships without selecting a project or prompting for one."""
+    from hopsworks_common.connection import Connection
+
+    options: dict[str, Any] = {
+        "engine": "python",
+        "hostname_verification": cfg.hostname_verification,
+    }
+    if not cfg.internal:
+        options.update(_endpoint(cfg.host or ""), api_key_value=cfg.api_key)
+        if options["port"] == 443 and "HOPSWORKS_PORT" in os.environ:
+            options["port"] = int(os.environ["HOPSWORKS_PORT"])
+        options["trust_store_path"] = os.environ.get("HOPSWORKS_TRUST_STORE_PATH")
+        if "HOPSWORKS_CERT_FOLDER" in os.environ:
+            options["cert_folder"] = os.environ["HOPSWORKS_CERT_FOLDER"]
+    with Connection(**options) as connection:
+        return connection._project_api._get_project_teams() or []
 
 
 class _ThreadSilencedStdout(io.TextIOBase):

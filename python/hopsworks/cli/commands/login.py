@@ -8,7 +8,7 @@ without a browser). For an interactive first-time install, prefer
 from __future__ import annotations
 
 import click
-from hopsworks.cli import auth, config, output
+from hopsworks.cli import auth, config, output, session
 
 
 @click.command("login")
@@ -31,7 +31,9 @@ from hopsworks.cli import auth, config, output
     default=True,
     help="Persist the API key to ~/.hops.toml. On by default; use --no-save-key to skip.",
 )
+@click.pass_context
 def login_cmd(
+    ctx: click.Context,
     host_flag: str | None,
     api_key_flag: str | None,
     project_flag: str | None,
@@ -44,18 +46,23 @@ def login_cmd(
     fails, the config file is left untouched so the user can retry.
 
     Args:
+        ctx: Click context with the root connection options.
         host_flag: Value of ``--host``; prompted if neither flag, env, nor config has it.
         api_key_flag: Value of ``--api-key``; prompted with hidden input if absent.
         project_flag: Value of ``--project``; may be None.
         verify_flag: True for ``--verify``, False for ``--no-verify``, None if neither was passed.
         save_key: When True, persist the validated key to ``~/.hops.toml``.
     """
-    cfg = config.load(
-        flag_host=host_flag,
-        flag_api_key=api_key_flag,
-        flag_project=project_flag,
-        flag_hostname_verification=verify_flag,
-    )
+    cfg = session.get_config(ctx)
+    if host_flag is not None:
+        cfg.host = host_flag
+    if api_key_flag is not None:
+        cfg.api_key = api_key_flag
+    if project_flag is not None:
+        cfg.project = project_flag
+    if verify_flag is not None:
+        cfg.hostname_verification = verify_flag
+        cfg.hostname_verification_explicit = True
 
     host = cfg.host or click.prompt("Hopsworks host", default=config.DEFAULT_HOST)
     host = auth.normalize_host(host)

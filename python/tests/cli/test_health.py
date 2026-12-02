@@ -155,3 +155,31 @@ def test_the_summary_keeps_only_the_tags_it_asked_for(monkeypatch):
     summary = health.summarize({"counts": {}})
     assert summary.startswith("<p>All <strong>good</strong>.</p>")
     assert "<script>" not in summary and "<img" not in summary
+
+
+def test_silver_freshness_uses_the_last_data_changing_commit(tmp_path):
+    from datetime import datetime, timezone
+
+    from hopsworks.cli import silver_status
+
+    log = tmp_path / "_delta_log"
+    log.mkdir()
+
+    def commit(number, actions):
+        (log / f"{number:020d}.json").write_text(
+            "".join(json.dumps(action) + "\n" for action in actions)
+        )
+
+    commit(0, [{"add": {"dataChange": True}}, {"commitInfo": {"timestamp": 1000}}])
+    commit(1, [{"commitInfo": {"timestamp": 2000}}, {"add": {"dataChange": False}}])
+    for version in range(2, 8):
+        commit(
+            version, [{"commitInfo": {"timestamp": version * 1000}}, {"metaData": {}}]
+        )
+    assert silver_status._last_delta_commit(tmp_path) == datetime.fromtimestamp(
+        1, timezone.utc
+    )
+    commit(8, [{"commitInfo": {"timestamp": 8000}}, {"remove": {"dataChange": True}}])
+    assert silver_status._last_delta_commit(tmp_path) == datetime.fromtimestamp(
+        8, timezone.utc
+    )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from unittest import mock
 
 import hopsworks
 from click.testing import CliRunner
@@ -37,3 +38,30 @@ def test_cli_quiets_sdk_info_logging(tmp_home):
     logging.getLogger().setLevel(logging.INFO)
     CliRunner().invoke(cli, ["project", "list"])
     assert logging.getLogger().level == logging.WARNING
+
+
+def test_headless_login_uses_root_options_and_stdin(tmp_home, monkeypatch):
+    verify = mock.Mock(return_value=mock.Mock())
+    monkeypatch.setattr(auth, "verify", verify)
+    result = CliRunner().invoke(
+        cli,
+        [
+            "--host",
+            "https://cluster.example",
+            "--project",
+            "reports",
+            "--verify",
+            "--api-key-stdin",
+            "login",
+            "--no-save-key",
+        ],
+        input="fixture-key\n",
+    )
+    assert result.exit_code == 0, result.output
+    verify.assert_called_once_with(
+        host="https://cluster.example",
+        api_key_value="fixture-key",
+        project="reports",
+        hostname_verification=True,
+    )
+    assert "fixture-key" not in result.output

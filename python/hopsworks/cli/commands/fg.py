@@ -232,7 +232,7 @@ def fg_preview(
         df = df[wanted]
 
     if output.JSON_MODE:
-        output.print_json(df.to_dict(orient="records"))
+        output.print_frame_json(df)
         return
 
     cols = list(df.columns)
@@ -766,7 +766,12 @@ def fg_insert(
     write_options = {"start_offline_materialization": False} if online else None
 
     try:
-        job, _ = fg.insert(df, write_options=write_options)
+        if online and _fg_type_label(fg) != "external":
+            if not fg.online_enabled:
+                raise ValueError(f"Feature group '{name}' is not online-enabled.")
+            job, _ = fg.insert(df, storage="online", write_options=write_options)
+        else:
+            job, _ = fg.insert(df, write_options=write_options)
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Insert failed: {exc}") from exc
 

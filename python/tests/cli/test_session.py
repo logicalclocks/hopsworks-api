@@ -622,12 +622,13 @@ def _with_pod_baton(ds, slug, alive, monkeypatch, landed=True):
     monkeypatch.setattr(session, "_pod_alive", lambda pid: alive)
 
 
-def test_push_refuses_when_a_live_pod_holds_the_baton(tmp_path, monkeypatch):
+@pytest.mark.parametrize("flags", [[], ["--fork"]])
+def test_push_refuses_when_a_live_pod_holds_the_baton(tmp_path, monkeypatch, flags):
     # The pod's copy is canonical and may hold un-pulled work; a re-push would
     # overwrite the transport and, on land, the pod's live transcript.
     runner, ds, slug = _push_setup(tmp_path, monkeypatch, landed=True)
     _with_pod_baton(ds, slug, alive=True, monkeypatch=monkeypatch)
-    result = runner.invoke(session.session_group, ["push"])
+    result = runner.invoke(session.session_group, ["push", *flags])
     assert result.exit_code != 0
     assert "live pod holds this session" in _all_output(result)
     assert "sid1.jsonl" not in ds.uploads  # nothing was overwritten
@@ -764,6 +765,30 @@ def test_pull_refuses_while_a_live_pod_has_landed_the_session(tmp_path, monkeypa
     assert result.exit_code != 0
     assert "has landed this session" in _all_output(result)
     assert "sid1.baton.json" not in ds.uploads
+
+
+@pytest.mark.parametrize("failure", ["unavailable", "invalid"])
+def test_pull_keeps_ownership_when_the_landing_ack_is_unreadable(
+    tmp_path, monkeypatch, failure
+):
+    runner, ds, slug, _ = _pull_setup(tmp_path, monkeypatch, alive=True, landed=True)
+    ack = f"{_ROOT}/{slug}/sid1.landed.json"
+    if failure == "invalid":
+        ds._files[ack] = "{}"
+    else:
+        download = ds.download
+
+        def transient(path, **kwargs):
+            if path == ack:
+                raise _rest_error(503)
+            return download(path, **kwargs)
+
+        monkeypatch.setattr(ds, "download", transient)
+    before = ds._files.copy()
+    result = runner.invoke(session.session_group, ["pull"])
+    assert result.exit_code != 0
+    assert ds._files == before
+    assert not ds.uploads
 
 
 def test_pull_reclaims_a_push_the_live_pod_never_landed(tmp_path, monkeypatch):

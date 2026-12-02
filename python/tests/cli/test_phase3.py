@@ -680,3 +680,16 @@ def test_superset_chart_delete(mock_project):
     result = CliRunner().invoke(cli, ["superset", "chart", "delete", "7", "--yes"])
     assert result.exit_code == 0, result.output
     api.delete_chart.assert_called_with(7)
+
+
+@pytest.mark.parametrize("count", [0, 1000, 1001])
+def test_files_list_reads_every_page(mock_project, count):
+    api = mock_project.get_dataset_api.return_value
+    names = [f"Resources/{n}.json" for n in range(count)]
+    api.list.side_effect = lambda path, offset, limit: names[offset : offset + limit]
+    result = CliRunner().invoke(cli, ["--json", "files", "list", "Resources"])
+    assert result.exit_code == 0, result.output
+    assert [row["NAME"] for row in json.loads(result.stdout)] == names
+    assert [call.kwargs["offset"] for call in api.list.call_args_list] == (
+        [0, 1000] if count >= 1000 else [0]
+    )

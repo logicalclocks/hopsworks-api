@@ -54,14 +54,24 @@ def _table_dir(project_name: str, name: str, version: int) -> Path:
 
 
 def _last_delta_commit(table: Path) -> datetime | None:
-    """The time of the latest commit in a Delta table's log, or None."""
+    """The time of the latest retained commit that changed the table's rows."""
     log = table / "_delta_log"
-    commits = sorted(log.glob("*.json")) if log.is_dir() else []
-    for path in reversed(commits[-5:]):
-        for line in path.read_text(encoding="utf-8").splitlines():
-            info = json.loads(line).get("commitInfo") if line.strip() else None
-            if info and info.get("timestamp"):
-                return datetime.fromtimestamp(info["timestamp"] / 1000, timezone.utc)
+    commits = sorted(path for path in log.glob("*.json") if path.stem.isdigit())
+    for path in reversed(commits):
+        timestamp = None
+        changed = False
+        with path.open(encoding="utf-8") as stream:
+            for line in stream:
+                if not line.strip():
+                    continue
+                action = json.loads(line)
+                if "commitInfo" in action:
+                    timestamp = action["commitInfo"].get("timestamp")
+                for key in ("add", "remove"):
+                    if key in action and action[key].get("dataChange", True):
+                        changed = True
+                if timestamp is not None and changed:
+                    return datetime.fromtimestamp(timestamp / 1000, timezone.utc)
     return None
 
 

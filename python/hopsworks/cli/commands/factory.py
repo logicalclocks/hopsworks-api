@@ -826,11 +826,17 @@ def _in_git(target: Path) -> bool:
     return done.returncode == 0
 
 
-def _resume(ctx: click.Context, definition: dict, target: Path, launch: bool) -> None:
+def _resume(
+    ctx: click.Context,
+    definition: dict,
+    target: Path,
+    launch: bool,
+    message: str | None = None,
+) -> None:
     """Start or resume the build of the system recorded in `target`, with the factory version it was built with."""
     _, definition = _built_with(definition, target)
     name = definition["name"]
-    output.info(f"Resuming {target.name} from {target / 'system.yaml'}.")
+    output.info(message or f"Resuming {target.name} from {target / 'system.yaml'}.")
     builtin = (definition["spec"].get("build") or {}).get("builtin")
     if builtin == "mlsystem":
         build.resume(ctx, target, launch)
@@ -868,11 +874,27 @@ def create_system(
         The system's directory.
     """
     spec = definition["spec"]
+    build_spec = spec.get("build") or {}
+    builtin = build_spec.get("builtin")
+    slug = answers.get("slug")
+    if (
+        builtin == "mlsystem"
+        and isinstance(slug, str)
+        and factory_spec.SLUG.fullmatch(slug)
+    ):
+        target = Path.cwd() / slug
+        if (target / "system.yaml").is_file():
+            _resume(
+                ctx,
+                definition,
+                target,
+                launch,
+                f"{slug} already exists here; resuming it.",
+            )
+            return target
     found = factory_spec.answer_problems(spec, answers)
     if found:
         raise click.ClickException("\n  ".join(["invalid answers:", *found]))
-    build_spec = spec.get("build") or {}
-    builtin = build_spec.get("builtin")
     if not builtin:
         return _create_own(ctx, definition, spec, answers, launch)
     known = BUILTIN_KEYS[builtin]

@@ -52,7 +52,7 @@ def context_cmd(ctx: click.Context) -> None:
                         "id": item.get("id"),
                         "name": item.get("name"),
                         "version": item.get("version"),
-                        "labels": item.get("labels"),
+                        "labels": _view_labels(item),
                         "description": item.get("description"),
                     }
                     for item in fvs
@@ -85,6 +85,14 @@ def context_cmd(ctx: click.Context) -> None:
         return
 
     _render_markdown(project, fs, fgs, fvs, jobs, models, deployments)
+
+
+def _view_labels(view: dict[str, Any]) -> list[str]:
+    return view.get("labels") or [
+        feature["name"]
+        for feature in view.get("features") or []
+        if feature.get("label") and feature.get("name")
+    ]
 
 
 def _render_markdown(
@@ -126,7 +134,7 @@ def _render_markdown(
         desc = item.get("description") or ""
         if desc:
             out(f"{desc}\n")
-        labels = item.get("labels") or []
+        labels = _view_labels(item)
         if labels:
             out("Labels: " + ", ".join(labels) + "\n")
         out("\n")

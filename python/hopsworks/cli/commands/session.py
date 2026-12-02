@@ -295,17 +295,27 @@ def _write_baton(
     return True
 
 
-def _read_remote_json(dataset_api, remote_path: str) -> dict | None:
+def _read_remote_json(
+    dataset_api, remote_path: str, *, strict: bool = False
+) -> dict | None:
     """Download a small JSON sidecar from HopsFS and parse it, or None.
 
-    None means the file is absent or unreadable; callers treat that as "no such
-    sidecar", not an error.
+    Ownership checks use strict mode to distinguish a missing sidecar from a
+    failed read. Informational reads can treat either as unavailable.
     """
     with tempfile.TemporaryDirectory() as tmp:
         local = Path(tmp) / "sidecar.json"
-        with contextlib.suppress(Exception):
+        try:
             dataset_api.download(remote_path, local_path=str(local), overwrite=True)
-            return json.loads(local.read_text())
+            record = json.loads(local.read_text())
+            if not isinstance(record, dict):
+                raise ValueError("Expected a JSON object")
+            return record
+        except Exception as exc:  # noqa: BLE001
+            if strict and not (isinstance(exc, RestAPIError) and _is_missing_path(exc)):
+                raise click.ClickException(
+                    f"Could not verify session sidecar {remote_path}: {exc}"
+                ) from exc
     return None
 
 
@@ -540,14 +550,22 @@ _LANDING_POLLS = 8
 _LANDING_POLL_SECONDS = 2.0
 
 
-def _landed(dataset_api, dest_dir: str, session_id: str, pushed_at: str) -> bool:
+def _landed(
+    dataset_api, dest_dir: str, session_id: str, pushed_at: str, *, strict: bool = False
+) -> bool:
     """Whether the pod has acked THIS push's landing.
 
     The ack must echo this manifest's ``pushed_at``: acks are never deleted, so
     a leftover from an earlier land of the same session id would otherwise read
     as an instant (false) landing on a re-push.
     """
-    ack = _read_remote_json(dataset_api, f"{dest_dir}/{session_id}.landed.json")
+    ack = _read_remote_json(
+        dataset_api, f"{dest_dir}/{session_id}.landed.json", strict=strict
+    )
+    if strict and ack is not None and not isinstance(ack.get("pushed_at"), str):
+        raise click.ClickException(
+            f"Cannot verify the landing acknowledgement for {session_id}."
+        )
     return bool(ack) and ack.get("pushed_at") == pushed_at
 
 
@@ -581,9 +599,11 @@ def _pod_holds(
     if not holder.startswith("pod:") or not _pod_alive(project_id):
         return False
     manifest = _read_remote_json(dataset_api, f"{dest_dir}/{session_id}.teleport.json")
-    if not manifest:
+    if not manifest or not manifest.get("pushed_at"):
         return True
-    return _landed(dataset_api, dest_dir, session_id, manifest.get("pushed_at"))
+    return _landed(
+        dataset_api, dest_dir, session_id, manifest["pushed_at"], strict=True
+    )
 
 
 # Hours a terminal started from the CLI asks for. The web terminal's default
@@ -752,9 +772,8 @@ def push(
     # holds the canonical copy and may carry appends never pulled. Re-pushing
     # the laptop's copy would overwrite the transport and, when the pod lands
     # it, `cp -f` the pod's live transcript too -- silently destroying that
-    # work. A dead pod, a staged push the pod never landed, a laptop-held baton,
-    # or a --fork push is not gated.
-    if not fork and not force:
+    # work. A fork writes to the same staging paths and needs the same check.
+    if not force:
         holder = (_read_baton(dataset_api, dest_dir, resolved_id) or {}).get(
             "holder", ""
         )

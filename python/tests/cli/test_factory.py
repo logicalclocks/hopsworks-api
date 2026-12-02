@@ -1157,3 +1157,69 @@ def test_the_repository_prompt_keeps_code_in_hopsworks_on_local(
     monkeypatch.setattr(factory.click, "prompt", lambda *a, **k: typed)
     field = {"id": "repo", "type": "repository"}
     assert factory._prompt(field, {"create": False, "local": True}, "Repo") == expected
+
+
+def test_ml_answers_retry_preserves_original_factory_version_and_rejects_reassignment(
+    tmp_path, monkeypatch, logged_in
+):
+    from hopsworks_common.core import ml_system_api
+
+    home = tmp_path / "Users" / "owner"
+    home.mkdir(parents=True)
+    monkeypatch.chdir(home)
+    monkeypatch.setenv("HOPSFS_USER_HOME_DIR", str(home))
+    monkeypatch.setenv("HOPS_NO_INPUT", "1")
+    project = mock.Mock()
+    project.name = "demo"
+    monkeypatch.setattr(session, "get_project", lambda ctx: project)
+    registrations = []
+
+    def register(location, name, factory_name, **metadata):
+        registrations.append((factory_name, metadata))
+        return {}
+
+    monkeypatch.setattr(ml_system_api, "_register", register)
+    published = 1
+
+    def get(name, version=None):
+        revision = version or published
+        text = (
+            CLONE.replace("name: fraud-ml", f"name: {name}")
+            + f"\n# revision {revision}\n"
+        )
+        return _definition(text, revision)
+
+    monkeypatch.setattr(factory_api, "_get", get)
+    answers = home / "answers.json"
+    answers.write_text(
+        json.dumps(
+            {
+                "slug": "fraud",
+                "description": "Predict daily risk",
+                "repo": {"create": True},
+            }
+        )
+    )
+
+    def run(name):
+        return CliRunner().invoke(
+            cli, ["factory", "run", name, "--answers", str(answers), "--no-launch"]
+        )
+
+    first = run("fraud-ml")
+    assert first.exit_code == 0, first.output
+    target = home / "fraud" / "system.yaml"
+    original = yaml.safe_load(target.read_text())["factory"]
+    published = 2
+    again = run("fraud-ml")
+    assert again.exit_code == 0, again.output
+    refused = run("other-ml")
+    assert (
+        refused.exit_code != 0 and "was built by the factory fraud-ml" in refused.output
+    )
+    assert yaml.safe_load(target.read_text())["factory"] == original
+    assert (
+        registrations
+        == [("fraud-ml", {"factory_version": 1, "factory_digest": original["digest"]})]
+        * 2
+    )

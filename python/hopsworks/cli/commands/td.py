@@ -7,7 +7,7 @@ The underlying SDK API produces two-sided tuples for labelled views
 
 from __future__ import annotations
 
-from pathlib import Path
+import math
 from typing import Any
 
 import click
@@ -121,9 +121,16 @@ def td_compute(
     fv = _get_fv(ctx, feature_view, fv_version)
 
     try:
-        if splits:
+        if "validation" in splits:
+            td_version, _ = fv.create_train_validation_test_split(
+                validation_size=splits["validation"],
+                test_size=splits["test"],
+                description=description,
+                data_format=data_format,
+            )
+        elif splits:
             td_version, _ = fv.create_train_test_split(
-                test_size=splits.get("test") or splits.get("validation") or 0.2,
+                test_size=splits["test"],
                 description=description,
                 data_format=data_format,
             )
@@ -159,7 +166,7 @@ def td_compute(
     help="Training dataset version to retrieve.",
 )
 @click.option(
-    "--split", help='Split to read when the TD was created with a split, e.g. "train".'
+    "--split", type=click.Choice(["train", "validation", "test"]), help="Split to read."
 )
 @click.option("--output", "output_file", type=click.Path(), help="Write to a file.")
 @click.option(
@@ -188,32 +195,32 @@ def td_read(
     """
     fv = _get_fv(ctx, feature_view, fv_version)
     try:
-        if split:
-            features, labels = fv.get_train_test_split(
-                training_dataset_version=td_version
-            )
-            df = (
-                features.get(split) or labels.get(split)
-                if isinstance(features, dict)
-                else features
-            )
-        else:
-            features, labels = fv.get_training_data(training_dataset_version=td_version)
+        with output.sdk_progress():
+            if split:
+                features, labels = _read_split(fv, td_version, split)
+            else:
+                features, labels = fv.get_training_data(
+                    training_dataset_version=td_version, dataframe_type="pandas"
+                )
             df = features
+            if labels is not None:
+                import pandas as pd
+
+                df = pd.concat([features, labels], axis=1)
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Could not read training data: {exc}") from exc
 
     if output_file:
-        _write_dataframe(df, output_file)
+        output.write_dataframe(df, output_file)
         output.success("✓ Wrote %d rows to %s", len(df), output_file)
         return
 
     df = df.head(n)
     if output.JSON_MODE:
-        output.print_json(df.to_dict(orient="records"))
+        output.print_frame_json(df)
         return
     columns = list(df.columns)
-    rows = [[row[c] for c in columns] for _, row in df.iterrows()]
+    rows = list(df.itertuples(index=False, name=None))
     output.print_table(columns, rows)
 
 
@@ -450,34 +457,56 @@ def _format_splits(td: Any) -> str:
     return "/".join(parts)
 
 
+def _read_split(fv: Any, version: int, split: str) -> tuple[Any, Any]:
+    if split != "validation":
+        try:
+            train, test, y_train, y_test = fv.get_train_test_split(
+                training_dataset_version=version, dataframe_type="pandas"
+            )
+        except ValueError as exc:
+            # The SDK rejects a three-way dataset before reading any rows and
+            # identifies the appropriate reader in its diagnostic.
+            if "feature_view.get_train_validation_test_split" not in str(exc):
+                raise
+        else:
+            return (train, y_train) if split == "train" else (test, y_test)
+
+    frames = fv.get_train_validation_test_split(
+        training_dataset_version=version, dataframe_type="pandas"
+    )
+    index = ("train", "validation", "test").index(split)
+    return frames[index], frames[index + 3]
+
+
 def _parse_splits(spec: str | None) -> dict[str, float]:
     if not spec:
         return {}
     out: dict[str, float] = {}
     for item in spec.split(","):
         item = item.strip()
-        if not item or ":" not in item:
-            continue
         name, _, ratio = item.partition(":")
+        name = name.strip()
+        if name in out or name not in ("train", "validation", "test"):
+            raise click.BadParameter(
+                f"Invalid or duplicate split '{name}'.", param_hint="--split"
+            )
         try:
-            out[name.strip()] = float(ratio)
+            out[name] = float(ratio)
         except ValueError as exc:
             raise click.BadParameter(
                 f"Invalid split ratio '{ratio}': {exc}", param_hint="--split"
             ) from exc
-    return out
-
-
-def _write_dataframe(df: Any, path: str) -> None:
-    suffix = Path(path).suffix.lower()
-    if suffix == ".parquet":
-        df.to_parquet(path, index=False)
-    elif suffix == ".csv":
-        df.to_csv(path, index=False)
-    elif suffix in (".json", ".jsonl"):
-        df.to_json(path, orient="records", lines=(suffix == ".jsonl"))
-    else:
+    if "train" in out and "test" not in out:
+        out["test"] = 1 - sum(out.values())
+    if "train" not in out:
+        out["train"] = 1 - sum(out.values())
+    if (
+        "test" not in out
+        or not all(0 < ratio < 1 for ratio in out.values())
+        or not math.isclose(sum(out.values()), 1)
+    ):
         raise click.BadParameter(
-            f"Unsupported output format: {suffix}. Use .parquet, .csv, or .json.",
-            param_hint="--output",
+            "Use train and test splits, optionally validation, with positive ratios totaling 1.",
+            param_hint="--split",
         )
+    return out

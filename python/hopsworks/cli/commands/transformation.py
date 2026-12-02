@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import linecache
 from pathlib import Path
 from typing import Any
 
@@ -175,10 +176,22 @@ def _load_udf(source: str, fn_name: str, origin: str) -> Any:
     from hsfs.hopsworks_udf import udf  # noqa: PLC0415
 
     module.__dict__["udf"] = udf
+    inline = origin == "<inline>"
+    if inline:
+        origin = f"<hops udf {fn_name} {id(module)}>"
+        linecache.cache[origin] = (
+            len(source),
+            None,
+            source.splitlines(keepends=True),
+            origin,
+        )
     try:
         exec(compile(source, origin, "exec"), module.__dict__)  # noqa: S102
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"UDF import failed: {exc}") from exc
+    finally:
+        if inline:
+            linecache.cache.pop(origin, None)
     fn = module.__dict__.get(fn_name)
     if fn is None:
         raise click.ClickException(f"Function '{fn_name}' disappeared after import.")

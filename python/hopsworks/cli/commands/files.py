@@ -39,7 +39,13 @@ def dataset_list(ctx: click.Context, path: str) -> None:
     project = session.get_project(ctx)
     api = project.get_dataset_api()
     try:
-        entries = api.list(path or "")
+        page_size = 1000
+        entries = []
+        while True:
+            page = api.list(path or "", offset=len(entries), limit=page_size) or []
+            entries.extend(page)
+            if len(page) < page_size:
+                break
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Could not list '{path}': {exc}") from exc
 

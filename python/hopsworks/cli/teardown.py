@@ -219,6 +219,15 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
 def _references(doc: dict) -> set[tuple[str, str]]:
     """The feature groups and feature views `doc` reads, including those it did not create."""
     found: set[tuple[str, str]] = set()
+    if doc.get("layer"):
+        from hopsworks.cli.commands import analytics
+
+        found.update(("feature group", t["name"]) for t in analytics.layer_tables(doc))
+        found.update(("job", job["name"]) for job in analytics.layer_jobs(doc))
+        found.update(analytics.semantic_outputs(doc))
+        for source in doc.get("sources") or []:
+            if isinstance(source, dict) and isinstance(source.get("name"), str):
+                found.add(("feature group", source["name"]))
 
     def names(value: Any):
         if isinstance(value, str):

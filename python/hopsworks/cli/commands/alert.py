@@ -30,14 +30,19 @@ from hopsworks.cli import output, session, versions
 _SEVERITY = ["warning", "critical", "info"]
 _SERVICES = ["Featurestore", "Jobs"]
 _JOB_STATUS = ["finished", "failed", "killed", "long_running"]
+_FV_STATUS = [
+    "feature_monitor_shift_undetected",
+    "feature_monitor_shift_detected",
+    "monitoring_shift_undetected",
+    "monitoring_shift_detected",
+    "monitoring_empty_detection_window",
+]
 _FG_STATUS = [
     "feature_validation_success",
     "feature_validation_warning",
     "feature_validation_failure",
-    "feature_monitor_shift_undetected",
-    "feature_monitor_shift_detected",
+    *_FV_STATUS,
 ]
-_FV_STATUS = ["feature_monitor_shift_undetected", "feature_monitor_shift_detected"]
 # Union of the per-service project alert statuses; the SDK enforces the
 # service↔status pairing, so we accept any and let it validate.
 _PROJECT_STATUS = [
@@ -45,11 +50,7 @@ _PROJECT_STATUS = [
     "job_failed",
     "job_killed",
     "job_long_running",
-    "feature_validation_success",
-    "feature_validation_warning",
-    "feature_validation_failure",
-    "feature_monitor_shift_undetected",
-    "feature_monitor_shift_detected",
+    *_FG_STATUS,
 ]
 
 

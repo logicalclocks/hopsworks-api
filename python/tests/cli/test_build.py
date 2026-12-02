@@ -413,8 +413,10 @@ def test_code_outside_hopsfs_is_registered_by_its_repository(tmp_path, monkeypat
         check=True,
     )
     assert (
-        mlsystem.code_location(repo / "churn-example") == "git@github.com:o/churn.git"
+        mlsystem.code_location(repo / "churn-example")
+        == "git@github.com:o/churn.git#hopsworks-path=/churn-example"
     )
+    assert mlsystem.code_location(repo) == "git@github.com:o/churn.git"
     (tmp_path / "loose").mkdir()
     with pytest.raises(click.ClickException):
         mlsystem.code_location(tmp_path / "loose")

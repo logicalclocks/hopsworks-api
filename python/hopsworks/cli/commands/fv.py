@@ -8,7 +8,8 @@ built-in or custom transformation functions by name.
 
 from __future__ import annotations
 
-from pathlib import Path
+import json
+import math
 from typing import Any
 
 import click
@@ -433,7 +434,7 @@ def fv_deploy(
 @click.option(
     "--entry",
     required=True,
-    help='Comma-separated primary-key bindings, e.g. "id=42,region=eu".',
+    help='Primary-key bindings, e.g. "id=42,region=eu", or a JSON object for literal strings containing commas.',
 )
 @click.pass_context
 def fv_get(ctx: click.Context, name: str, version: int | None, entry: str) -> None:
@@ -447,9 +448,11 @@ def fv_get(ctx: click.Context, name: str, version: int | None, entry: str) -> No
     """
     fv = _get_fv(ctx, name, version)
 
-    entry_dict = _parse_entry(entry)
     try:
-        vector = fv.get_feature_vector(entry=entry_dict, return_type="list")
+        entry_dict = _parse_entry(entry, fv)
+        vector = fv.get_feature_vector(serving_keys=entry_dict, return_type="list")
+    except click.BadParameter:
+        raise
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Lookup failed: {exc}") from exc
 
@@ -463,7 +466,9 @@ def fv_get(ctx: click.Context, name: str, version: int | None, entry: str) -> No
 @click.argument("name")
 @click.option("--version", type=int, help="Feature view version.")
 @click.option(
-    "--n", type=int, default=100, show_default=True, help="Max rows to fetch."
+    "--n",
+    type=click.IntRange(min=0),
+    help="Max rows to fetch. Defaults to 100 for display and all rows for file export.",
 )
 @click.option(
     "--output",
@@ -478,7 +483,7 @@ def fv_read(
     ctx: click.Context,
     name: str,
     version: int | None,
-    n: int,
+    n: int | None,
     output_file: str | None,
     start_time: str | None,
     end_time: str | None,
@@ -489,33 +494,35 @@ def fv_read(
         ctx: Click context.
         name: Feature view name.
         version: Feature view version.
-        n: Max rows rendered when no ``--output`` file is given.
+        n: Optional maximum number of rows to fetch or export.
         output_file: Optional destination path (parquet/csv/json).
         start_time: ISO timestamp lower bound.
         end_time: ISO timestamp upper bound.
     """
     fv = _get_fv(ctx, name, version)
 
+    limit = n if n is not None or output_file else 100
     try:
-        df = fv.get_batch_data(
-            start_time=start_time,
-            end_time=end_time,
-            dataframe_type="pandas",
-        )
+        with output.sdk_progress():
+            if limit is None:
+                df = fv.get_batch_data(
+                    start_time=start_time, end_time=end_time, dataframe_type="pandas"
+                )
+            else:
+                df = _read_bounded_batch(fv, start_time, end_time, limit)
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Batch read failed: {exc}") from exc
 
     if output_file:
-        _write_dataframe(df, output_file)
+        output.write_dataframe(df, output_file)
         output.success("✓ Wrote %d rows to %s", len(df), output_file)
         return
 
-    df = df.head(n)
     if output.JSON_MODE:
-        output.print_json(df.to_dict(orient="records"))
+        output.print_frame_json(df)
         return
     columns = list(df.columns)
-    rows = [[row[c] for c in columns] for _, row in df.iterrows()]
+    rows = list(df.itertuples(index=False, name=None))
     output.print_table(columns, rows)
 
 
@@ -719,25 +726,104 @@ def _split_name_version(spec: str) -> tuple[str, int | None]:
         ) from exc
 
 
-def _parse_entry(entry: str) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for item in entry.split(","):
-        item = item.strip()
-        if not item or "=" not in item:
-            continue
-        key, _, value = item.partition("=")
-        # Try to coerce to int or float; leave as string otherwise.
-        key, value = key.strip(), value.strip()
+def _read_bounded_batch(
+    fv: Any, start_time: str | None, end_time: str | None, limit: int
+) -> Any:
+    # FeatureView.get_batch_data does not expose Query.limit. Use the same
+    # inference projection and trained transformation graph as the full read.
+    server = fv._batch_scoring_server
+    if not server._serving_initialized:
+        fv.init_batch_scoring()
+    engine = fv._feature_view_engine
+    engine._check_feature_group_accessibility(fv)
+    query = engine._get_batch_query(
+        fv,
+        start_time,
+        end_time,
+        training_dataset_version=server.training_dataset_version,
+    )
+    # The query service treats a zero limit as unlimited. One row supplies
+    # the output schema for an empty export. Keep a narrower saved view limit.
+    source_limit = max(limit, 1)
+    if query._limit is not None and query._limit > 0:
+        source_limit = min(source_limit, query._limit)
+    frame = query.limit(source_limit).read(dataframe_type="pandas")
+    graph = server._model_dependent_transformation_functions_execution_graph
+    if graph is not None and graph.nodes:
+        frame = engine._apply_transformations(
+            graph, frame, online=False, n_processes=fv._transformation_n_processes
+        )
+    return frame.head(limit)
+
+
+def _parse_entry(entry: str, fv: Any) -> dict[str, Any]:
+    """Parse numeric and boolean bindings only when their serving key declares that type."""
+    types = {}
+    if fv.query is not None:
+        groups = {fg.id: fg for fg in fv.query.featuregroups}
+        for key in fv.serving_keys:
+            fg = key.feature_group
+            if fg is None:
+                continue
+            # The serving-key DTO can contain just the group identity. The
+            # expanded query holds its columns, including unselected keys.
+            group = groups.get(fg.id, fg)
+            feature = group.get_feature(key.feature_name)
+            if feature is None and group is not fg:
+                feature = fg.get_feature(key.feature_name)
+            if (
+                key.required
+                and feature is not None
+                and isinstance(key.required_serving_key, str)
+            ):
+                types.setdefault(key.required_serving_key, (feature.type or "").lower())
+
+    if entry.lstrip().startswith("{"):
         try:
-            out[key] = int(value)
-            continue
-        except ValueError:
-            pass
+            # Keep decimal tokens exact until the declared feature type is known.
+            # Pairs retain duplicate names so they can be rejected consistently.
+            pairs = json.loads(entry, parse_float=str, object_pairs_hook=list)
+        except ValueError as exc:
+            raise click.BadParameter(
+                f"Invalid JSON object: {exc}", param_hint="--entry"
+            ) from exc
+    else:
+        pairs = []
+        for item in entry.split(","):
+            key, sep, value = item.partition("=")
+            if not sep:
+                raise click.BadParameter(
+                    f"Expected key=value, got {item!r}.", param_hint="--entry"
+                )
+            pairs.append((key.strip(), value))
+
+    out = {}
+    for key, value in pairs:
+        if not key or key in out:
+            raise click.BadParameter(
+                f"Empty or duplicate key {key!r}.", param_hint="--entry"
+            )
+        if not isinstance(value, (str, bool, int)):
+            raise click.BadParameter(
+                f"{key} requires a scalar key.", param_hint="--entry"
+            )
+        raw = str(value)
+        kind = types.get(key)
         try:
-            out[key] = float(value)
-            continue
-        except ValueError:
-            out[key] = value
+            if kind in {"tinyint", "smallint", "int", "integer", "bigint", "long"}:
+                out[key] = int(raw)
+            elif kind in {"float", "double", "real"}:
+                out[key] = float(raw)
+                if not math.isfinite(out[key]):
+                    raise ValueError
+            elif kind in {"boolean", "bool"}:
+                out[key] = {"true": True, "false": False}[raw.strip().lower()]
+            else:
+                out[key] = raw if kind else value
+        except (ValueError, KeyError) as exc:
+            raise click.BadParameter(
+                f"{key} requires a {kind} value.", param_hint="--entry"
+            ) from exc
     return out
 
 
@@ -765,18 +851,3 @@ def _resolve_transforms(fs: Any, transforms: tuple[str, ...]) -> list[Any]:
         except TypeError:
             resolved.append(fn)
     return resolved
-
-
-def _write_dataframe(df: Any, path: str) -> None:
-    suffix = Path(path).suffix.lower()
-    if suffix == ".parquet":
-        df.to_parquet(path, index=False)
-    elif suffix == ".csv":
-        df.to_csv(path, index=False)
-    elif suffix in (".json", ".jsonl"):
-        df.to_json(path, orient="records", lines=(suffix == ".jsonl"))
-    else:
-        raise click.BadParameter(
-            f"Unsupported output format: {suffix}. Use .parquet, .csv, or .json.",
-            param_hint="--output",
-        )

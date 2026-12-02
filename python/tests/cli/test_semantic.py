@@ -683,6 +683,9 @@ class TestExplainAndTest:
             ["revenue"],
             ["bookings"],
         ]
+        assert all(
+            call.kwargs["read_cache"] is False for call in sales.query.call_args_list
+        )
         assert "2 of 2 metrics ran" in result.output
 
     def test_test_exits_one_when_there_is_no_metric_to_run(self, sales):

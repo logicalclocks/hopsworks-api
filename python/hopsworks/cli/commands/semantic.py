@@ -1675,7 +1675,11 @@ def test_cmd(
         group_by = ["metric_time"] if metric in by_time else None
         try:
             rows = sp.query(
-                [metric], group_by=group_by, limit=1, dataframe_type="python"
+                [metric],
+                group_by=group_by,
+                limit=1,
+                dataframe_type="python",
+                read_cache=False,
             )
             results.append({"metric": metric, "status": "PASS", "rows": len(rows)})
         except SemanticLayerException as exc:

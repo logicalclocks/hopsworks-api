@@ -1,0 +1,333 @@
+"""Read and export behavior of the feature-view and training-data commands."""
+
+import json
+from decimal import Decimal
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pandas as pd
+import pytest
+from click.testing import CliRunner
+from hopsworks.cli import output
+from hopsworks.cli.main import cli
+from hopsworks_common import client
+from hsfs import engine
+from hsfs.constructor.lookback import Lookback
+from hsfs.constructor.query import Query
+from hsfs.core import arrow_flight_client
+from hsfs.core.feature_view_engine import FeatureViewEngine
+from hsfs.core.transformation_execution_dag import TransformationExecutionDAG
+from hsfs.engine.python import Engine
+from hsfs.feature import Feature
+from hsfs.feature_group import FeatureGroup
+from hsfs.feature_view import FeatureView
+from hsfs.hopsworks_udf import udf
+from hsfs.serving_key import ServingKey
+from hsfs.transformation_function import TransformationFunction, TransformationType
+
+
+def run(*args):
+    result = CliRunner().invoke(cli, list(args))
+    assert result.exit_code == 0, (result.exception, result.output)
+    return result.stdout
+
+
+@pytest.mark.parametrize(
+    ("explicit", "existing_limit", "expected"),
+    [(2, None, 2), (None, None, 100), (5, 1, 1), (0, None, 1)],
+)
+def test_feature_view_query_limit_reaches_reader(
+    mock_project, monkeypatch, tmp_path, explicit, existing_limit, expected
+):
+    """Use the SDK query builder, Python engine and MDT graph. Fake the transport."""
+    monkeypatch.setattr(engine, "_get_type", lambda: "python")
+    reader = Engine()
+    monkeypatch.setattr(engine, "_get_instance", lambda: reader)
+    monkeypatch.setattr(reader, "_is_flyingduck_query_supported", lambda *args: True)
+    api = Mock(_project_id=7)
+    monkeypatch.setattr(client, "_get_instance", lambda: api)
+    root = FeatureGroup("events", 1, 1, id=7, features=[Feature("id", type="int")])
+    other = FeatureGroup("scores", 1, 1, id=8, features=[Feature("score", type="int")])
+    query = Query(root, root.columns, "store", 1, limit=existing_limit)
+    query.join(Query(other, other.columns, "store", 1), on=["id"], prefix="right_")
+    query.lookback = Lookback.from_user_input(
+        {"key": "PARTITION_KEY", "start": "2026-03-01"}
+    )
+    planned = []
+
+    def build(method, path, *, headers, query_params, data):
+        assert method == "PUT" and query_params["hqs"]
+        payload = json.loads(data)
+        planned.append(payload)
+        return {
+            "query": "bounded fixture",
+            "hqsPayload": str(payload["limit"]),
+            "onDemandFeatureGroups": [],
+            "hudiCachedFeatureGroups": [],
+        }
+
+    api._send_request.side_effect = build
+    flight = Mock()
+    monkeypatch.setattr(arrow_flight_client, "_get_instance", lambda: flight)
+    flight._read_query.side_effect = lambda plan, config, kind: pd.DataFrame(
+        {"right_score": range(int(plan.hqs_payload))}
+    )
+    fv_engine = object.__new__(FeatureViewEngine)
+    fv_engine._feature_view_api = Mock()
+    fv_engine._feature_view_api._get_batch_query.return_value = query
+
+    @udf(int)
+    def increment(right_score):
+        return right_score + 1
+
+    tf = TransformationFunction(
+        featurestore_id=1,
+        hopsworks_udf=increment,
+        transformation_type=TransformationType.MODEL_DEPENDENT,
+    )
+    fv = object.__new__(FeatureView)
+    fv._name, fv._version, fv._query = "events_fv", 1, query
+    fv._feature_view_engine = fv_engine
+    fv._transformation_n_processes = 1
+    fv._FeatureView__batch_scoring_server = SimpleNamespace(
+        _serving_initialized=True,
+        training_dataset_version=3,
+        _model_dependent_transformation_functions_execution_graph=TransformationExecutionDAG(
+            [tf]
+        ),
+    )
+    mock_project.get_feature_store.return_value.get_feature_view.return_value = fv
+    args = [
+        "fv",
+        "read",
+        "events_fv",
+        "--version",
+        "1",
+        "--start-time",
+        "2026-03-02",
+        "--json",
+    ]
+    if explicit is None:
+        rows = json.loads(run(*args))
+    else:
+        dest = tmp_path / "sample.json"
+        run(*args, "--n", str(explicit), "--output", str(dest))
+        rows = json.loads(dest.read_text())
+    assert len(planned) == 1
+    assert planned[0]["limit"] == expected
+    assert (
+        len(planned[0]["joins"]) == 1
+        and planned[0]["lookback"] == query.lookback.to_dict()
+    )
+    call = fv_engine._feature_view_api._get_batch_query.call_args
+    assert call.args[:4] == ("events_fv", 1, 1772409600000, None)
+    assert call.kwargs["training_dataset_version"] == 3
+    assert not any(
+        call.kwargs[k]
+        for k in (
+            "with_label",
+            "primary_keys",
+            "event_time",
+            "inference_helper_columns",
+        )
+    )
+    assert [r[tf.output_column_names[0]] for r in rows] == list(
+        range(1, (0 if explicit == 0 else expected) + 1)
+    )
+
+
+@pytest.mark.parametrize("ext", ["json", "jsonl", "csv", "parquet"])
+@pytest.mark.parametrize("source", ["fv", "td"])
+def test_full_frame_export_preserves_rows_and_values(
+    mock_project, tmp_path, ext, source
+):
+    times = pd.to_datetime(["2026-03-01 01:02:03.123111", "2026-03-01 01:02:03.123999"])
+    amounts = [Decimal("9007199254740993.01"), Decimal("9007199254740993.02")]
+    scores = [1.1e-11, 4e-11]
+    df = pd.DataFrame(
+        {
+            "amount": amounts,
+            "score": scores,
+            "ts": times.astype("datetime64[us]"),
+            "ns": times.astype("datetime64[ns]"),
+        }
+    )
+    df = pd.concat([df] * 51, ignore_index=True)
+    view = mock_project.get_feature_store.return_value.get_feature_view.return_value
+    view.get_batch_data.return_value = df
+    view.get_training_data.return_value = (
+        df,
+        pd.DataFrame({"target": [True] * len(df)}),
+    )
+    dest = tmp_path / f"rows.{ext}"
+    args = (
+        ["fv", "read", "events", "--version", "1"]
+        if source == "fv"
+        else ["td", "read", "events", "1", "--td-version", "1"]
+    )
+    run(*args, "--output", str(dest))
+    if ext == "parquet":
+        data = pd.read_parquet(dest).to_dict("records")
+    elif ext == "csv":
+        data = pd.read_csv(dest, dtype=str).to_dict("records")
+    else:
+        text = dest.read_text()
+        data = (
+            [json.loads(line, parse_float=Decimal) for line in text.splitlines()]
+            if ext == "jsonl"
+            else json.loads(text, parse_float=Decimal)
+        )
+    assert len(data) == 102
+    assert [Decimal(str(r["amount"])) for r in data[:2]] == amounts
+    assert [float(r["score"]) for r in data[:2]] == scores
+    assert [r["ts"] for r in data[:2]] == [r["ns"] for r in data[:2]]
+    assert data[0]["ts"] != data[1]["ts"]
+    if source == "td":
+        assert str(data[0]["target"]).lower() == "true"
+
+
+@pytest.mark.parametrize("ext", ["json", "jsonl", "csv", "parquet"])
+def test_failed_export_preserves_previous_file(tmp_path, monkeypatch, ext):
+    destination = tmp_path / f"previous.{ext}"
+    destination.write_bytes(b"previous bytes")
+    frame = pd.DataFrame({"score": [10]})
+
+    def fail_after_write(staged, *args, **kwargs):
+        staged.write_bytes(b"partial output")
+        raise OSError("interrupted")
+
+    if ext in ("json", "jsonl"):
+        monkeypatch.setattr(
+            output,
+            "_write_frame_json",
+            lambda frame, path, **kw: fail_after_write(path),
+        )
+    else:
+        monkeypatch.setattr(frame, f"to_{ext}", fail_after_write)
+    import click
+
+    with pytest.raises(click.ClickException, match="interrupted"):
+        output.write_dataframe(frame, str(destination))
+    assert destination.read_bytes() == b"previous bytes"
+    assert list(tmp_path.iterdir()) == [destination]
+
+
+@pytest.mark.parametrize("split", ["train", "validation", "test"])
+def test_three_way_split_reads_corresponding_labels(mock_project, split):
+    fv = mock_project.get_feature_store.return_value.get_feature_view.return_value
+    fv.get_train_test_split.side_effect = ValueError(
+        "Use feature_view.get_train_validation_test_split"
+    )
+    fv.get_train_validation_test_split.return_value = tuple(
+        pd.DataFrame({name: [i]}) for name in ("feature", "target") for i in range(3)
+    )
+    i = ("train", "validation", "test").index(split)
+    rows = json.loads(
+        run("td", "read", "view", "1", "--td-version", "1", "--split", split, "--json")
+    )
+    assert rows == [{"feature": i, "target": i}]
+
+
+@pytest.mark.parametrize("split,i", [("train", 0), ("test", 1)])
+def test_two_way_split_reads_corresponding_labels(mock_project, split, i):
+    fv = mock_project.get_feature_store.return_value.get_feature_view.return_value
+    fv.get_train_test_split.return_value = tuple(
+        pd.DataFrame({name: [i]}) for name in ("feature", "target") for i in range(2)
+    )
+    rows = json.loads(
+        run("td", "read", "view", "1", "--td-version", "1", "--split", split, "--json")
+    )
+    assert rows == [{"feature": i, "target": i}]
+
+
+def test_three_way_split_creation(mock_project):
+    fv = mock_project.get_feature_store.return_value.get_feature_view.return_value
+    fv.create_train_validation_test_split.return_value = (3, None)
+    result = json.loads(
+        run(
+            "td",
+            "compute",
+            "view",
+            "1",
+            "--split",
+            "train:0.6,validation:0.25,test:0.15",
+            "--json",
+        )
+    )
+    fv.create_train_validation_test_split.assert_called_once_with(
+        validation_size=0.25, test_size=0.15, description="", data_format="parquet"
+    )
+    assert result["splits"] == {"train": 0.6, "validation": 0.25, "test": 0.15}
+
+
+def test_key_schema_preserves_joined_text_and_numeric_keys(mock_project):
+    view = mock_project.get_feature_store.return_value.get_feature_view.return_value
+    first = Mock(id=8)
+    second = Mock(id=9)
+    first.get_feature.return_value = Feature("id", type="bigint")
+    second.get_feature.return_value = Feature("id", type="string")
+    view.query.featuregroups = [first, second]
+    view.serving_keys = [
+        ServingKey("id", 0, feature_group=Mock(id=8)),
+        ServingKey("id", 1, prefix="card_", feature_group=Mock(id=9)),
+    ]
+    view.get_feature_vector.return_value = [17]
+    result = json.loads(
+        run(
+            "fv", "get", "view", "--entry", "id=9007199254740993,card_id=0007", "--json"
+        )
+    )
+    assert result["entry"] == {"id": 9007199254740993, "card_id": "0007"}
+    view.get_feature_vector.assert_called_once_with(
+        serving_keys=result["entry"], return_type="list"
+    )
+
+
+@pytest.mark.parametrize("source", ["fv", "td"])
+def test_console_preserves_bigint_next_to_double(mock_project, monkeypatch, source):
+    from hopsworks.cli.commands import fv as fv_command
+
+    ids = [2**53, 2**53 + 1]
+    frame = pd.DataFrame({"customer_id": ids, "score": [0.25, 0.75]})
+    view = mock_project.get_feature_store.return_value.get_feature_view.return_value
+    view.get_training_data.return_value = (frame, None)
+    monkeypatch.setattr(fv_command, "_read_bounded_batch", lambda *args: frame)
+    args = (
+        ["fv", "read", "v"]
+        if source == "fv"
+        else ["td", "read", "v", "1", "--td-version", "1"]
+    )
+    assert [int(line.split()[0]) for line in run(*args).splitlines()[2:]] == ids
+
+
+def test_frame_json_with_nonfinite_missing_and_array_values(capsys):
+    import numpy as np
+
+    frame = pd.DataFrame(
+        {
+            "score": [np.inf, np.nan],
+            "time": [pd.NaT, pd.NaT],
+            "v": [np.array([1.0, np.nan]), None],
+        }
+    )
+    output.print_frame_json(frame)
+    assert json.loads(capsys.readouterr().out, parse_constant=pytest.fail) == [
+        {"score": None, "time": None, "v": [1.0, None]},
+        {"score": None, "time": None, "v": None},
+    ]
+
+
+def test_json_binding_preserves_commas_spaces_and_exact_decimals(mock_project):
+    fv = mock_project.get_feature_store.return_value.get_feature_view.return_value
+    fg = Mock(id=8)
+    fg.get_feature.side_effect = lambda name: Feature(
+        name, type={"amount": "decimal(18,2)", "customer": "string"}[name]
+    )
+    fv.query.featuregroups = [fg]
+    fv.serving_keys = [
+        ServingKey(name, 0, feature_group=fg) for name in ("amount", "customer")
+    ]
+    fv.get_feature_vector.return_value = [17]
+    raw = '{"amount":9007199254740993.01,"customer":" 0007,9 "}'
+    result = json.loads(run("fv", "get", "view", "--entry", raw, "--json"))
+    assert result["entry"] == {"amount": "9007199254740993.01", "customer": " 0007,9 "}

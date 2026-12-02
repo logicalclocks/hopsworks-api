@@ -8,8 +8,14 @@ so that stdout contains only the machine-readable payload.
 
 from __future__ import annotations
 
+import contextlib
 import json
+import math
+import os
+import stat
 import sys
+import tempfile
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 
@@ -165,6 +171,137 @@ def set_json_mode(enabled: bool) -> None:
     """
     global JSON_MODE
     JSON_MODE = enabled
+
+
+def sdk_progress():
+    """Keep the SDK's query progress on stderr while producing machine-readable output."""
+    return (
+        contextlib.redirect_stdout(sys.stderr)
+        if JSON_MODE
+        else contextlib.nullcontext()
+    )
+
+
+def print_frame_json(frame: Any) -> None:
+    """Render a pandas frame, preserving arrays and emitting JSON null for missing cells."""
+    import numpy as np
+    import pandas as pd
+
+    def cell(value: Any) -> Any:
+        if isinstance(value, np.ndarray):
+            return cell(value.tolist())
+        if isinstance(value, (list, tuple)):
+            return [cell(item) for item in value]
+        if isinstance(value, dict):
+            return {key: cell(item) for key, item in value.items()}
+        if pd.api.types.is_scalar(value) and pd.isna(value):
+            return None
+        if isinstance(value, np.generic):
+            value = value.item()
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
+        return value
+
+    print_json(
+        [
+            {key: cell(value) for key, value in row.items()}
+            for row in frame.to_dict(orient="records")
+        ]
+    )
+
+
+def _write_frame_json(frame: Any, path: Path, *, lines: bool) -> None:
+    """Write records with exact decimal tokens and timestamps in epoch milliseconds."""
+    from datetime import date, timedelta
+    from decimal import Decimal
+
+    import numpy as np
+    import pandas as pd
+
+    def encode(value: Any) -> str:
+        if isinstance(value, Decimal):
+            return str(value) if value.is_finite() else "null"
+        if isinstance(value, np.ndarray):
+            return encode(value.tolist())
+        if isinstance(value, (list, tuple)):
+            return "[" + ",".join(encode(item) for item in value) + "]"
+        if isinstance(value, dict):
+            return (
+                "{"
+                + ",".join(
+                    json.dumps(str(k)) + ":" + encode(v) for k, v in value.items()
+                )
+                + "}"
+            )
+        if value is None or pd.isna(value):
+            return "null"
+        if isinstance(value, (date, np.datetime64, timedelta, np.timedelta64)):
+            instant = (
+                pd.Timedelta(value)
+                if isinstance(value, (timedelta, np.timedelta64))
+                else pd.Timestamp(value)
+            )
+            native = instant.asm8
+            power = {"s": 3, "ms": 0, "us": -3, "ns": -6}[
+                np.datetime_data(native.dtype)[0]
+            ]
+            return format(Decimal(int(native.astype("int64"))).scaleb(power), "f")
+        if isinstance(value, np.generic):
+            value = value.item()
+        if isinstance(value, float) and not np.isfinite(value):
+            return "null"
+        if isinstance(value, bytes):
+            value = value.decode("utf-8")
+        return json.dumps(value, default=str, allow_nan=False)
+
+    names = [str(column) for column in frame.columns]
+    if len(set(names)) != len(names):
+        raise ValueError("JSON records require unique column names.")
+    keys = [json.dumps(name) + ":" for name in names]
+    records = (
+        "{"
+        + ",".join(key + encode(value) for key, value in zip(keys, row, strict=True))
+        + "}"
+        for row in frame.itertuples(index=False, name=None)
+    )
+    with path.open("w", encoding="utf-8") as stream:
+        if not lines:
+            stream.write("[")
+        for index, record in enumerate(records):
+            if index and not lines:
+                stream.write(",")
+            stream.write(record)
+            if lines:
+                stream.write("\n")
+        if not lines:
+            stream.write("]")
+
+
+def write_dataframe(frame: Any, path: str) -> None:
+    """Replace the destination only after a complete export to the same filesystem."""
+    import click
+
+    suffix = Path(path).suffix.lower()
+    if suffix not in {".json", ".jsonl", ".csv", ".parquet"}:
+        raise click.BadParameter(
+            f"Unsupported output format: {suffix}. Use .parquet, .csv, .json, or .jsonl.",
+            param_hint="--output",
+        )
+    destination = Path(path).resolve()
+    try:
+        with tempfile.TemporaryDirectory(dir=destination.parent) as directory:
+            staged = Path(directory) / destination.name
+            if suffix == ".csv":
+                frame.to_csv(staged, index=False)
+            elif suffix == ".parquet":
+                frame.to_parquet(staged, index=False)
+            else:
+                _write_frame_json(frame, staged, lines=suffix == ".jsonl")
+            if destination.exists():
+                staged.chmod(stat.S_IMODE(destination.stat().st_mode))
+            os.replace(staged, destination)
+    except Exception as exc:
+        raise click.ClickException(f"Could not export to {path}: {exc}") from exc
 
 
 def print_json(obj: Any) -> None:

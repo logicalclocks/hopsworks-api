@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -280,7 +281,12 @@ def agent_query(
 
     agent = _get_agent(ctx, name)
     try:
-        response = agent.predict(data=payload)
+        if isinstance(payload, dict) and (
+            "instances" in payload or "inputs" in payload
+        ):
+            response = agent.predict(data=payload)
+        else:
+            response = _query_chat(session.get_project(ctx), agent, payload)
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Query failed: {exc}") from exc
 
@@ -288,6 +294,66 @@ def agent_query(
         output.print_json(response)
         return
     click.echo(json.dumps(response, indent=2, default=str))
+
+
+def _query_chat(project: Any, deployment: Any, payload: Any) -> Any:
+    from hopsworks_agents.eval.sdk.agent import DEFAULT_CHAT_PATH, Agent
+
+    if not isinstance(payload, dict):
+        raise ValueError("An agent chat request must be a JSON object.")
+    client = project.get_agent_serving()
+    agent = Agent(
+        client,
+        deployment.id,
+        serving={
+            "name": deployment.name,
+            "projectNamespace": deployment.project_namespace,
+        },
+    )
+    body = dict(payload)
+    params = None
+    config = _predictor_attr(deployment, "chat_config", None) or {}
+    protocol = config.get("protocol") or "hopsworks"
+    if protocol == "hopsworks":
+        if "message" not in body and "prompt" in body:
+            body["message"] = {
+                "role": "user",
+                "content": [{"type": "text", "text": body.pop("prompt")}],
+            }
+        path = agent._endpoint("chat", DEFAULT_CHAT_PATH)
+    elif protocol == "openai":
+        if "messages" not in body and "prompt" in body:
+            body["messages"] = [{"role": "user", "content": body.pop("prompt")}]
+        body.setdefault("model", agent.name)
+        path = config.get("path") or "/v1/chat/completions"
+    elif protocol in {"simple", "generic"}:
+        path = config.get("path")
+        field = config.get("message_field_name")
+        location = config.get("message_field_in")
+        if not path or not field or location not in {"body", "query"}:
+            raise ValueError(
+                "The agent chat mapping requires a path, message field name and location."
+            )
+        if field not in body and "prompt" in body:
+            body[field] = body.pop("prompt")
+        extra_body = config.get("extra_body") or {}
+        extra_query = config.get("extra_query") or {}
+        session_id = str(uuid.uuid4())
+        params = {
+            key: body.pop(key, session_id if value == "$SESSION" else value)
+            for key, value in extra_query.items()
+        }
+        if location == "query" and field in body:
+            params[field] = body.pop(field)
+        for key, value in extra_body.items():
+            body.setdefault(key, session_id if value == "$SESSION" else value)
+        if location == "query" and not body:
+            body = None
+    else:
+        raise ValueError(f"Unsupported agent chat protocol '{protocol}'.")
+    return client.http.agent_request(
+        "POST", agent._segments(path), json=body, params=params, timeout=120
+    )
 
 
 @agent_group.command("logs")
@@ -491,6 +557,8 @@ def _is_agent(d: Any) -> bool:
     accounts for the full deployment model attachment state.
     Fall back to the legacy ``model_name`` heuristic for non-SDK objects.
     """
+    if getattr(d, "has_feature_view", False) is True:
+        return False
     has_model = getattr(d, "has_model", None)
     if has_model is not None:
         return not bool(has_model)
