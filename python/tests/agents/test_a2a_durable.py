@@ -411,6 +411,9 @@ class TestAnyReplicaServesATask:
                 return seen.get("started")
 
             await wait_for(started)
+            # A cancel that lands before WORKING is stored stops the handler through
+            # the SDK's consumer instead, and that leaves the lease to a reaper.
+            await stored_as_working(a, task.id)
             cancelled = await b.cancel_task(CancelTaskRequest(id=task.id))
             assert state_name(cancelled) == "TASK_STATE_CANCELED"
 
