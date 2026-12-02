@@ -352,3 +352,78 @@ class TestTheStatedAddressReachesEveryClient:
         )
         presented.assert_not_called()
         credentials.assert_called_once_with(root_certificates=None)
+
+    def test_an_unverified_channel_checks_the_certificate_against_a_name_it_carries(
+        self, mocker
+    ):
+        grpc = pytest.importorskip("grpc")
+        import datetime
+        import ipaddress
+
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.x509.oid import NameOID
+        from hopsworks_common.client.istio.grpc import inference_client
+
+        def certificate(names, common="gateway"):
+            key = ec.generate_private_key(ec.SECP256R1())
+            subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common)])
+            now = datetime.datetime.now(datetime.timezone.utc)
+            builder = (
+                x509.CertificateBuilder()
+                .subject_name(subject)
+                .issuer_name(subject)
+                .public_key(key.public_key())
+                .serial_number(x509.random_serial_number())
+                .not_valid_before(now)
+                .not_valid_after(now + datetime.timedelta(days=1))
+            )
+            if names:
+                builder = builder.add_extension(
+                    x509.SubjectAlternativeName(names), critical=False
+                )
+            return builder.sign(key, hashes.SHA256()).public_bytes(
+                serialization.Encoding.PEM
+            )
+
+        named = certificate([x509.DNSName("inference.example.com")])
+        assert inference_client._certificate_name(named) == "inference.example.com"
+        wildcard = certificate([x509.DNSName("*.example.com")])
+        assert inference_client._certificate_name(wildcard) == "gateway.example.com"
+        address = certificate([x509.IPAddress(ipaddress.ip_address("10.0.0.120"))])
+        assert inference_client._certificate_name(address) == "10.0.0.120"
+        assert inference_client._certificate_name(certificate([])) == "gateway"
+        assert inference_client._certificate_name(b"not a certificate") is None
+
+        # the client was given the load balancer's address; the certificate names a DNS name
+        mocker.patch.object(
+            inference_client, "_presented_certificate", return_value=named
+        )
+        channel = mocker.patch.object(grpc, "secure_channel")
+        mocker.patch.object(grpc, "ssl_channel_credentials")
+        mocker.patch.object(inference_client, "GRPCInferenceServiceStub")
+        inference_client.GRPCInferenceServerClient(
+            url="10.0.0.120:443", serving_api_key="tok", secure=True, verify=False
+        )
+        options = dict(channel.call_args.kwargs["options"])
+        assert options["grpc.ssl_target_name_override"] == "inference.example.com"
+        # a verified channel checks the name it was given
+        inference_client.GRPCInferenceServerClient(
+            url="inference.example.com:443", serving_api_key="tok", secure=True
+        )
+        options = dict(channel.call_args.kwargs["options"])
+        assert "grpc.ssl_target_name_override" not in options
+
+    def test_the_gateway_is_given_a_bounded_time_to_present_its_certificate(
+        self, mocker
+    ):
+        import ssl
+
+        from hopsworks_common.client.istio.grpc import inference_client
+
+        fetch = mocker.patch.object(ssl, "get_server_certificate", return_value="PEM")
+        assert inference_client._presented_certificate("[fd00::120]:443") == b"PEM"
+        fetch.assert_called_once_with(
+            ("fd00::120", 443), timeout=inference_client.CERTIFICATE_TIMEOUT_S
+        )
