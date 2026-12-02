@@ -352,7 +352,6 @@ class FeatureGroupApi:
         if not delete_data:
             backend_version = client._backend_before_5_3()
             if backend_version:
-                # An older backend ignores the deleteData parameter, so it would delete the data.
                 raise FeatureStoreException(
                     f"Hopsworks {backend_version} cannot keep the data of a deleted feature group; "
                     "it needs Hopsworks 5.3 or later."
@@ -366,13 +365,14 @@ class FeatureGroupApi:
             "featuregroups",
             feature_group_instance.id,
         ]
+        if not delete_data:
+            # A path of its own, so that a backend without this option answers 404 instead of deleting the data.
+            path_params.append("keepdata")
         query_params = {}
         if force:
             query_params["force"] = True
         if delete_feature_views:
             query_params["deleteFeatureViews"] = True
-        if not delete_data:
-            query_params["deleteData"] = False
         _client._send_request("DELETE", path_params, query_params=query_params or None)
 
     def _update_metadata(

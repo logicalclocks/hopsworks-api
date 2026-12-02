@@ -2281,7 +2281,6 @@ def connector_delete(ctx: click.Context, name: str, yes: bool, keep_data: bool) 
 
         backend_version = client._backend_before_5_3()
         if backend_version:
-            # An older backend ignores deleteData, so it would delete the data.
             raise click.ClickException(
                 f"Hopsworks {backend_version} cannot keep the data of the feature "
                 "groups of a deleted data source; it needs Hopsworks 5.3 or later."
@@ -2295,14 +2294,12 @@ def connector_delete(ctx: click.Context, name: str, yes: bool, keep_data: bool) 
 
     from hopsworks_common.core import rest
 
+    path = ["featurestores", getattr(fs, "id", None), "storageconnectors", name]
+    if keep_data:
+        # A path of its own, so that a backend without this option answers 404 instead of deleting the data.
+        path.append("keepdata")
     try:
-        rest._send_request(
-            "DELETE",
-            rest._project_path(
-                "featurestores", getattr(fs, "id", None), "storageconnectors", name
-            ),
-            query_params={"deleteData": False} if keep_data else None,
-        )
+        rest._send_request("DELETE", rest._project_path(*path))
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Delete failed: {exc}") from exc
     output.success("✓ Deleted connector %s", name)

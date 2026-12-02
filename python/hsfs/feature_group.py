@@ -596,8 +596,10 @@ class FeatureGroupBase:
 
         Note: Recreating a feature group whose data was kept
             A feature group created later at the same table location, with the original table format, schema, primary key, event time and partition key, reads and writes the kept table; an upsert matches kept rows on those keys.
+            A Hudi table also needs the original name, version and `hudi_precombine_key`, since Hudi refuses a write whose table name or precombine field differs from the ones the table was created with.
             On S3 or GCS the same name and version reach that location only when the original feature group used the default path; otherwise pass the original `path`.
-            On Glue the location of an existing catalog table wins over the path, so the same database and table name reach it, and another table name starts empty.
+            On Glue the location of an existing catalog table wins over the path, so the same database and table name reach it.
+            Another table name starts empty only with no `path` or an unused one, since a `path` you pass is used when the catalog has no table of that name.
             Hopsworks commit history, statistics and online data are not restored: `commit_details()` starts empty, and `as_of` and incremental reads fail until an insert registers a commit.
             `insert()` upserts into the kept table, and `insert(overwrite=True)` deletes it with its history.
 
@@ -611,7 +613,7 @@ class FeatureGroupBase:
 
         Raises:
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request, including `delete_data=False` on a feature group whose offline data is in Hopsworks.
-            hopsworks.client.exceptions.FeatureStoreException: If `delete_data` is False and the backend predates Hopsworks 5.3, which would delete the data.
+            hopsworks.client.exceptions.FeatureStoreException: If `delete_data` is False and the backend predates Hopsworks 5.3.
         """
         warnings.warn(
             f"All jobs associated to feature group `{self._name}`, version `{self._version}` will be removed.",

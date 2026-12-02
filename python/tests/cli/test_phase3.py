@@ -539,10 +539,11 @@ def test_datasource_delete_calls_rest(mock_project):
     assert result.exit_code == 0, result.output
     call = fake_client._send_request.call_args
     assert call.args[0] == "DELETE"
-    assert "mydb" in call.args[1]
+    assert call.args[1][-2:] == ["storageconnectors", "mydb"]
 
 
-def test_datasource_delete_keeps_data(mock_project):
+@pytest.mark.parametrize("backend_version", ["5.3.0", None])
+def test_datasource_delete_keeps_data(mock_project, backend_version):
     fs = mock_project.get_feature_store.return_value
     fs.id = 67
     fake_client = mock.MagicMock()
@@ -551,19 +552,22 @@ def test_datasource_delete_keeps_data(mock_project):
         mock.patch("hopsworks_common.client._get_instance", return_value=fake_client),
         mock.patch(
             "hopsworks_common.client._get_connection",
-            return_value=mock.MagicMock(backend_version="5.3.0"),
+            return_value=mock.MagicMock(backend_version=backend_version),
         ),
     ):
         result = CliRunner().invoke(
             cli, ["datasource", "delete", "mydb", "--yes", "--keep-data"]
         )
     assert result.exit_code == 0, result.output
-    assert fake_client._send_request.call_args.kwargs["query_params"] == {
-        "deleteData": False
-    }
+    call = fake_client._send_request.call_args
+    assert call.args[1][-3:] == ["storageconnectors", "mydb", "keepdata"]
+    assert call.kwargs["query_params"] is None
 
 
-def test_datasource_delete_keeping_data_refuses_an_older_backend(mock_project):
+@pytest.mark.parametrize("backend_version", ["5.2.4", "v5.2.4"])
+def test_datasource_delete_keeping_data_refuses_an_older_backend(
+    mock_project, backend_version
+):
     fs = mock_project.get_feature_store.return_value
     fs.id = 67
     fake_client = mock.MagicMock()
@@ -572,14 +576,14 @@ def test_datasource_delete_keeping_data_refuses_an_older_backend(mock_project):
         mock.patch("hopsworks_common.client._get_instance", return_value=fake_client),
         mock.patch(
             "hopsworks_common.client._get_connection",
-            return_value=mock.MagicMock(backend_version="5.2.4"),
+            return_value=mock.MagicMock(backend_version=backend_version),
         ),
     ):
         result = CliRunner().invoke(
             cli, ["datasource", "delete", "mydb", "--yes", "--keep-data"]
         )
     assert result.exit_code != 0
-    assert "5.2.4" in result.output
+    assert backend_version in result.output
     fake_client._send_request.assert_not_called()
 
 
