@@ -157,6 +157,12 @@ A deployment can carry the policy instead, set in its form and injected as
 an explicit `memory=None` stays off however the deployment is configured. The
 manifest reports which it was, under `capabilities.custom.hopsworks.memory.source`.
 
+`deploy_agent` gives a new `AgentApp` agent a policy when the call names none:
+every tier on, the summary folded by the provider the code uses (`openai_agents`
+and `claude_agents` by their own, another agent by the single one of OpenAI and
+Anthropic it imports, and nothing folded when that is not clear). A redeploy
+keeps the stored policy, and `deploy_agent(..., memory=False)` deploys without.
+
 A policy switches on every tier it does not mention, so `{"enabled": true}` gives
 semantic and episodic memory as well as the conversation itself; `"long_term":
 false` or `"search": false` leaves one out. The summarizer is the exception,

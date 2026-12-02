@@ -707,7 +707,7 @@ class ModelServing:
         git_auto_redeploy: bool = False,
         knative_mode: bool | None = None,
         # Appended rather than inserted, for the reason create_endpoint gives.
-        memory: DeploymentMemoryConfig | dict | None = None,
+        memory: DeploymentMemoryConfig | dict | bool | None = None,
         framework: str | None = None,
         chat_config: dict[str, Any] | str | None = None,
         public_card: bool | None = None,
@@ -774,6 +774,10 @@ class ModelServing:
                 its own code; see [`DeploymentMemoryConfig`][hsml.deployment_memory_config.DeploymentMemoryConfig].
                 The agent SDK applies it only when the agent passed no memory store of its
                 own, so code always wins over it.
+                When omitted, a new agent that builds an `AgentApp` gets a policy with every tier on: working memory, long-term memory with search, and short-term memory folded by the model provider its code uses (OpenAI or Anthropic), when exactly one is found.
+                `openai_agents` and `claude_agents` fold with their own provider.
+                A redeploy that omits it keeps the stored policy, and an agent deployed without one stays without.
+                Pass `False` to deploy without memory.
             framework:
                 Framework the agent is built with: `langgraph`, `llamaindex`, `openai_agents`, `claude_agents` or `custom`.
                 It picks the tracing instrumentation, the model provider of the agent's failure analysis, and whether the agent may receive the Claude login.
@@ -816,12 +820,21 @@ class ModelServing:
             framework = _normalize_agent_framework(framework)
         if isinstance(chat_config, str):
             chat_config = {"protocol": chat_config.strip()}
+        if isinstance(memory, bool):
+            # False is "no memory"; True is the default policy, spelled out.
+            if memory:
+                memory = None
+            else:
+                from hsml.deployment_memory_config import DeploymentMemoryConfig
+
+                memory = DeploymentMemoryConfig(enabled=False)
 
         if not git_backed and git_auto_redeploy:
             # Mirrors ServingUtil: the backend rejects the flag without a git source.
             raise ValueError("git_auto_redeploy requires git_url.")
 
         uses_agent_app = False
+        llm_provider = None
         if git_backed:
             _validate_git_agent_source(entry, git_url, git_provider, git_branch)
             is_script = True
@@ -844,6 +857,7 @@ class ModelServing:
             uses_agent_app, detected_framework = _detect_agent_app(entry_abs)
             if framework is None:
                 framework = detected_framework
+            llm_provider = _detect_llm_provider(entry_abs)
 
         if name is None:
             default_name_source = entry
@@ -918,6 +932,15 @@ class ModelServing:
         predictor._agent_framework = framework
         predictor._chat_config = chat_config
         predictor._a2a_public_card = public_card
+        if (
+            memory is None
+            and existing is None
+            and (chat_config or {}).get("protocol") == "hopsworks"
+        ):
+            # An agent that says nothing about memory gets all of it. Only a new
+            # AgentApp agent: the policy is read by AgentApp, and a redeploy must
+            # not switch memory on for an agent that was deployed without.
+            predictor._memory = _default_agent_memory(framework, llm_provider)
         if existing is not None:
             # Preserve identity and server-assigned version so save() updates the
             # existing record instead of creating a new one.
@@ -1474,6 +1497,64 @@ def _detect_agent_app(entry_abs: str) -> tuple[bool, str | None]:
     if len(frameworks) == 1:
         return uses_agent_app, frameworks.pop()
     return uses_agent_app, None
+
+
+#: The provider a framework is tied to, whatever else the agent imports.
+_AGENT_FRAMEWORK_PROVIDERS = {
+    "openai_agents": "openai",
+    "claude_agents": "anthropic",
+}
+#: Top-level imports that say which provider's key the agent already holds.
+_LLM_PROVIDER_IMPORTS = {
+    "openai": "openai",
+    "langchain_openai": "openai",
+    "llama_index.llms.openai": "openai",
+    "anthropic": "anthropic",
+    "langchain_anthropic": "anthropic",
+    "llama_index.llms.anthropic": "anthropic",
+}
+
+
+def _detect_llm_provider(entry_abs: str) -> str | None:
+    """The model provider a local agent source imports, when it imports exactly one.
+
+    Reads the source without importing it.
+    It decides which model folds the conversation summary by default, so two providers in one agent detect none rather than one picked.
+    """
+    providers = set()
+    for path in _agent_source_files(entry_abs):
+        try:
+            with open(path, encoding="utf-8") as f:
+                tree = ast.parse(f.read(), filename=path)
+        except (OSError, SyntaxError, ValueError):
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                modules = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                modules = [node.module]
+            else:
+                continue
+            for module in modules:
+                for prefix, provider in _LLM_PROVIDER_IMPORTS.items():
+                    if module == prefix or module.startswith(prefix + "."):
+                        providers.add(provider)
+    return providers.pop() if len(providers) == 1 else None
+
+
+def _default_agent_memory(
+    framework: str | None, llm_provider: str | None
+) -> DeploymentMemoryConfig:
+    """The memory policy of a new agent that asked for none.
+
+    Every tier is on: working memory is the recorded conversation, long-term memory comes with search, and short-term memory is folded by the provider the agent already uses.
+    A framework tied to one provider names it; otherwise it is the single provider the source imports.
+    Without a provider the turns stay verbatim, since there is no model to fold with.
+    """
+    from hsml.deployment_memory_config import DeploymentMemoryConfig
+
+    summarize = _AGENT_FRAMEWORK_PROVIDERS.get(framework, llm_provider)
+    return DeploymentMemoryConfig(summarize=summarize, long_term=True, search=True)
 
 
 def _trim_to_none(value: str | None) -> str | None:

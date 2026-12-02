@@ -1175,6 +1175,13 @@ class TestDeployAgentFrameworkAndChatConfig:
         ms.deploy_agent(entry=str(entry), name="my_agent", **kwargs)
         return predictor
 
+    def _deploy_prepared(self, ms, mocker, entry, existing):
+        """Deploy with a `Predictor.for_server` the test has already patched."""
+        mocker.patch.object(ms, "get_deployment", return_value=existing)
+        predictor = model_serving.Predictor.for_server.return_value
+        ms.deploy_agent(entry=str(entry), name="my_agent")
+        return predictor
+
     def test_reads_framework_and_contract_from_agent_app(
         self, ms, mocker, stub_apis, tmp_path
     ):
@@ -1257,6 +1264,125 @@ class TestDeployAgentFrameworkAndChatConfig:
         assert predictor._agent_framework == "llamaindex"
         assert predictor._chat_config is None
         existing.save.assert_called_once()
+
+    def test_new_agent_gets_every_memory_tier(self, ms, mocker, stub_apis, tmp_path):
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text(
+            "from langchain_openai import ChatOpenAI\n"
+            + self.AGENT_APP.format(framework="langgraph")
+        )
+
+        # Act
+        predictor = self._deploy(ms, mocker, script)
+
+        # Assert
+        policy = predictor._memory.to_dict()
+        assert policy["enabled"] is True
+        assert policy["long_term"] is True
+        assert policy["search"] == {}
+        assert policy["summarize"] == {"provider": "openai"}
+
+    def test_new_agent_without_one_provider_keeps_turns_verbatim(
+        self, ms, mocker, stub_apis, tmp_path
+    ):
+        # Two providers in one agent: none is picked to fold with.
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text(
+            "import openai\nimport anthropic.types\n"
+            + self.AGENT_APP.format(framework="langgraph")
+        )
+
+        # Act
+        predictor = self._deploy(ms, mocker, script)
+
+        # Assert
+        policy = predictor._memory.to_dict()
+        assert policy["long_term"] is True
+        assert policy.get("summarize") is None
+
+    def test_claude_agents_folds_with_anthropic(self, ms, mocker, stub_apis, tmp_path):
+        # The framework names the provider, whatever else the agent imports.
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text(
+            "import openai\n" + self.AGENT_APP.format(framework="claude_agents")
+        )
+
+        # Act
+        predictor = self._deploy(ms, mocker, script)
+
+        # Assert
+        policy = predictor._memory.to_dict()
+        assert policy["long_term"] is True
+        assert policy["summarize"] == {"provider": "anthropic"}
+
+    def test_openai_agents_folds_with_openai(self, ms, mocker, stub_apis, tmp_path):
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text(self.AGENT_APP.format(framework="openai_agents"))
+
+        # Act
+        predictor = self._deploy(ms, mocker, script)
+
+        # Assert
+        assert predictor._memory.to_dict()["summarize"] == {"provider": "openai"}
+
+    def test_memory_false_deploys_without_memory(self, ms, mocker, stub_apis, tmp_path):
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text(self.AGENT_APP.format(framework="langgraph"))
+
+        # Act
+        self._deploy(ms, mocker, script, memory=False)
+
+        # Assert
+        sent = model_serving.Predictor.for_server.call_args.kwargs["memory"]
+        assert sent.to_dict()["enabled"] is False
+
+    def test_explicit_memory_is_not_replaced(self, ms, mocker, stub_apis, tmp_path):
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text(self.AGENT_APP.format(framework="langgraph"))
+        policy = {"enabled": True, "long_term": False}
+
+        # Act
+        self._deploy(ms, mocker, script, memory=policy)
+
+        # Assert
+        assert model_serving.Predictor.for_server.call_args.kwargs["memory"] is policy
+
+    def test_redeploy_does_not_switch_memory_on(self, ms, mocker, stub_apis, tmp_path):
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text(self.AGENT_APP.format(framework="langgraph"))
+        existing = mocker.MagicMock()
+        existing.predictor.memory = None
+        predictor_memory = object()
+        mocker.patch("hsml.model_serving.Predictor.for_server")
+        model_serving.Predictor.for_server.return_value._memory = predictor_memory
+
+        # Act
+        predictor = self._deploy_prepared(ms, mocker, script, existing)
+
+        # Assert
+        assert predictor._memory is predictor_memory
+
+    def test_plain_script_gets_no_memory_policy(self, ms, mocker, stub_apis, tmp_path):
+        # The policy is read by AgentApp, so an agent without one is sent none.
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text("class Predict:\n    pass\n")
+        untouched = object()
+        mocker.patch("hsml.model_serving.Predictor.for_server")
+        model_serving.Predictor.for_server.return_value._memory = untouched
+
+        # Act
+        predictor = self._deploy_prepared(ms, mocker, script, None)
+
+        # Assert
+        assert predictor._memory is untouched
 
     def test_public_card_is_sent(self, ms, mocker, stub_apis, tmp_path):
         # Arrange
