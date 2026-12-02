@@ -225,12 +225,7 @@ def td_read(
         return
 
     df = df.head(n)
-    if output.JSON_MODE:
-        output.print_frame_json(df)
-        return
-    columns = list(df.columns)
-    rows = list(df.itertuples(index=False, name=None))
-    output.print_table(columns, rows)
+    output.print_frame(df)
 
 
 @td_group.command("delete")

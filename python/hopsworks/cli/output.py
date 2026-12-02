@@ -192,12 +192,20 @@ def _record_columns(frame: Any) -> list[str]:
     return names
 
 
-def print_frame_json(frame: Any) -> None:
-    """Render a pandas frame as JSON records, preserving arrays and missing cells.
+def print_frame(frame: Any, *, format_cell: Callable[[Any], Any] | None = None) -> None:
+    """Render a dataframe as a table or as JSON records.
 
     Args:
         frame: The dataframe to render.
+        format_cell: Optional display formatter for cells in the text table.
     """
+    rows = frame.itertuples(index=False, name=None)
+    if not JSON_MODE:
+        if format_cell is not None:
+            rows = ([format_cell(value) for value in row] for row in rows)
+        print_table(list(frame.columns), rows)
+        return
+
     import numpy as np
     import pandas as pd
 
@@ -224,32 +232,18 @@ def print_frame_json(frame: Any) -> None:
     print_json(
         [
             {key: cell(value) for key, value in zip(names, row, strict=True)}
-            for row in frame.itertuples(index=False, name=None)
+            for row in rows
         ]
     )
 
 
-def _write_frame_json(frame: Any, path: Path | TextIO, *, lines: bool) -> None:
-    """Write records with exact decimal tokens and timestamps in epoch milliseconds."""
+def _exact_json_records(frame: Any, names: list[str], separator: str) -> str:
+    """Encode records whose decimals, timestamps or nested values need special handling."""
     from datetime import date, timedelta
     from decimal import Decimal
 
     import numpy as np
     import pandas as pd
-
-    names = _record_columns(frame)
-    # Pandas' native writer is lossless for strings, integers and booleans.
-    # Use Python's round-trip float encoding because pandas caps precision at 15 digits.
-    kinds = [
-        pd.api.types.infer_dtype(series, skipna=True)
-        if series.dtype.kind == "O"
-        else series.dtype.kind
-        for _, series in frame.items()
-    ]
-    ordinary = {"i", "u", "b", "U", "string", "empty", "boolean"}
-    native = all(kind in ordinary for kind in kinds)
-    ordinary.add("f")
-    primitive = all(kind in ordinary for kind in kinds)
 
     def encode(value: Any) -> str:
         if isinstance(value, Decimal):
@@ -275,16 +269,17 @@ def _write_frame_json(frame: Any, path: Path | TextIO, *, lines: bool) -> None:
                 else pd.Timestamp(value)
             )
             native = instant.asm8
-            power = {"s": 3, "ms": 0, "us": -3, "ns": -6}[
-                np.datetime_data(native.dtype)[0]
-            ]
+            unit = np.datetime_data(native.dtype)[0]
             ticks = int(native.astype("int64"))
-            if power >= 0:
-                return str(ticks * 10**power)
-            scale = 10**-power
-            if ticks % scale == 0:
-                return str(ticks // scale)
-            return format(Decimal(ticks).scaleb(power), "f")
+            if unit == "s":
+                return str(ticks * 1000)
+            digits = {"ms": 0, "us": 3, "ns": 6}[unit]
+            whole, fraction = divmod(abs(ticks), 10**digits)
+            sign = "-" if ticks < 0 else ""
+            result = f"{sign}{whole}"
+            if fraction:
+                result += f".{fraction:0{digits}d}"
+            return result
         if isinstance(value, np.generic):
             value = value.item()
         if isinstance(value, float) and not np.isfinite(value):
@@ -294,45 +289,60 @@ def _write_frame_json(frame: Any, path: Path | TextIO, *, lines: bool) -> None:
         return json.dumps(value, default=str, allow_nan=False)
 
     keys = [json.dumps(name) + ":" for name in names]
+    records = (
+        "{"
+        + ",".join(key + encode(value) for key, value in zip(keys, row, strict=True))
+        + "}"
+        for row in frame.itertuples(index=False, name=None)
+    )
+    return separator.join(records)
+
+
+def _write_frame_json(frame: Any, path: Path | TextIO, *, lines: bool) -> None:
+    """Write JSON in batches, preserving exact numbers and fractional milliseconds."""
+    import numpy as np
+    import pandas as pd
+
+    names = _record_columns(frame)
+    kinds = {
+        pd.api.types.infer_dtype(series, skipna=True)
+        if series.dtype.kind == "O"
+        else series.dtype.kind
+        for _, series in frame.items()
+    }
+    # Pandas writes these types exactly but caps floats at 15 digits.
+    pandas_types = {"i", "u", "b", "U", "string", "empty", "boolean"}
     separator = "\n" if lines else ","
     encoder = json.JSONEncoder(separators=(",", ":"), allow_nan=False)
-    with (
+    destination = (
         path.open("w", encoding="utf-8")
         if isinstance(path, Path)
-        else contextlib.nullcontext(path) as stream
-    ):
+        else contextlib.nullcontext(path)
+    )
+    with destination as stream:
         if not lines:
             stream.write("[")
-        # Keep at most one batch of intermediate text and Python objects in memory.
         for offset in range(0, len(frame), 8192):
             chunk = frame.iloc[offset : offset + 8192]
-            if native:
+            if kinds <= pandas_types:
                 text = chunk.to_json(orient="records", lines=lines)
                 text = text.removesuffix("\n") if lines else text[1:-1]
-            elif primitive:
-                chunk = chunk.copy(deep=False)
-                for name, series in chunk.items():
-                    missing = series.isna()
-                    if series.dtype.kind == "f":
-                        missing |= ~np.isfinite(series)
-                    if missing.any():
-                        chunk[name] = series.astype(object).where(~missing, None)
-                records = chunk.to_dict("records")
+            elif kinds <= pandas_types | {"f"}:
+                missing = chunk.isna() | chunk.isin([np.inf, -np.inf])
+                values = chunk.copy(deep=False)
+                for column in chunk.columns[missing.any()]:
+                    values[column] = (
+                        chunk[column].astype(object).mask(missing[column], None)
+                    )
+                values.columns = names
+                records = values.to_dict("records")
                 text = (
                     separator.join(map(encoder.encode, records))
                     if lines
                     else encoder.encode(records)[1:-1]
                 )
             else:
-                text = separator.join(
-                    "{"
-                    + ",".join(
-                        key + encode(value)
-                        for key, value in zip(keys, row, strict=True)
-                    )
-                    + "}"
-                    for row in chunk.itertuples(index=False, name=None)
-                )
+                text = _exact_json_records(chunk, names, separator)
             if offset:
                 stream.write(separator)
             stream.write(text)

@@ -1,7 +1,7 @@
 """Read and export behavior of the feature-view and training-data commands."""
 
 import json
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -300,7 +300,7 @@ def test_console_preserves_bigint_next_to_double(mock_project, monkeypatch, sour
     assert [int(line.split()[0]) for line in run(*args).splitlines()[2:]] == ids
 
 
-def test_frame_json_with_nonfinite_missing_and_array_values(capsys):
+def test_frame_json_with_nonfinite_missing_and_array_values(capsys, monkeypatch):
     import numpy as np
 
     frame = pd.DataFrame(
@@ -310,7 +310,8 @@ def test_frame_json_with_nonfinite_missing_and_array_values(capsys):
             "v": [np.array([1.0, np.nan]), None],
         }
     )
-    output.print_frame_json(frame)
+    monkeypatch.setattr(output, "JSON_MODE", True)
+    output.print_frame(frame)
     assert json.loads(capsys.readouterr().out, parse_constant=pytest.fail) == [
         {"score": None, "time": None, "v": [1.0, None]},
         {"score": None, "time": None, "v": None},
@@ -363,7 +364,7 @@ def test_split_materialization_progress_keeps_json_parseable(mock_project, monke
     assert "Training dataset job started" in result.stderr
 
 
-def test_nested_temporal_arrays_match_scalar_units(tmp_path, capsys):
+def test_nested_temporal_arrays_match_scalar_units(tmp_path, capsys, monkeypatch):
     import pyarrow as pa
 
     moment = pd.Timestamp("2026-03-01 01:02:03.123456789")
@@ -377,7 +378,8 @@ def test_nested_temporal_arrays_match_scalar_units(tmp_path, capsys):
         }
     )
     frame = table.to_pandas()
-    output.print_frame_json(frame)
+    monkeypatch.setattr(output, "JSON_MODE", True)
+    output.print_frame(frame)
     destination = tmp_path / "nested.jsonl"
     output.write_dataframe(frame, str(destination))
     for raw in (capsys.readouterr().out, destination.read_text()):
@@ -556,13 +558,23 @@ def test_exports_support_storage_urls(mock_project, tmp_path, source, extension)
 
 
 def test_integral_epoch_tokens_and_fractional_milliseconds(tmp_path):
-    moments = pd.to_datetime([1700000000000000000, -1000000, -1000050], unit="ns")
+    moments = pd.to_datetime(
+        [1700000000000000000, -1000000, -1000050, -50, 1700000000000000050], unit="ns"
+    )
     df = pd.DataFrame({"t": moments})
     path = tmp_path / "time.json"
-    output.write_dataframe(df, str(path))
+    with localcontext() as context:
+        context.prec = 6
+        output.write_dataframe(df, str(path))
     values = [row["t"] for row in json.loads(path.read_text(), parse_float=Decimal)]
-    assert values == [1700000000000, -1, Decimal("-1.00005")]
-    assert [type(value) for value in values] == [int, int, Decimal]
+    assert values == [
+        1700000000000,
+        -1,
+        Decimal("-1.00005"),
+        Decimal("-0.00005"),
+        Decimal("1700000000000.00005"),
+    ]
+    assert [type(value) for value in values] == [int, int, Decimal, Decimal, Decimal]
 
 
 def test_storage_url_keeps_previous_file_on_encoding_failure(monkeypatch, tmp_path):

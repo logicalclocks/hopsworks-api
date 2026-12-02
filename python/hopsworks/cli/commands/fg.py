@@ -254,16 +254,7 @@ def fg_preview(
     if wanted:
         df = df[wanted]
 
-    if output.JSON_MODE:
-        output.print_frame_json(df)
-        return
-
-    cols = list(df.columns)
-    rows = [
-        [_truncate_cell(value) for value in row]
-        for row in df.itertuples(index=False, name=None)
-    ]
-    output.print_table(cols, rows)
+    output.print_frame(df, format_cell=_truncate_cell)
 
 
 @fg_group.command("features")

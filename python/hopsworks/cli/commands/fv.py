@@ -534,12 +534,7 @@ def fv_read(
 
     if limit == 0:
         df = df.head(0)
-    if output.JSON_MODE:
-        output.print_frame_json(df)
-        return
-    columns = list(df.columns)
-    rows = list(df.itertuples(index=False, name=None))
-    output.print_table(columns, rows)
+    output.print_frame(df)
 
 
 @fv_group.command("delete")
@@ -778,29 +773,36 @@ def _read_bounded_batch(
     return frame.head(source_limit)
 
 
+def _serving_key_types(fv: Any) -> dict[str, str]:
+    """Resolve the declared feature type for each key accepted by the online lookup."""
+    types = {}
+    if fv.query is None:
+        return types
+    groups = {fg.id: fg for fg in fv.query.featuregroups}
+    for key in fv.serving_keys:
+        fg = key.feature_group
+        if fg is None:
+            continue
+        # The serving-key DTO can contain just the group identity.
+        # The expanded query holds its columns, including unselected keys.
+        group = groups.get(fg.id, fg)
+        feature = group.get_feature(key.feature_name)
+        if feature is None and group is not fg:
+            feature = fg.get_feature(key.feature_name)
+        if feature is not None and isinstance(key.required_serving_key, str):
+            # An optional joined key can reference a required key of the same name.
+            # The required key defines the lookup type.
+            kind = (feature.type or "").lower()
+            if key.required:
+                types[key.required_serving_key] = kind
+            else:
+                types.setdefault(key.required_serving_key, kind)
+    return types
+
+
 def _parse_entry(entry: str, fv: Any) -> dict[str, Any]:
     """Parse numeric and boolean bindings only when their serving key declares that type."""
-    types = {}
-    if fv.query is not None:
-        groups = {fg.id: fg for fg in fv.query.featuregroups}
-        for key in fv.serving_keys:
-            fg = key.feature_group
-            if fg is None:
-                continue
-            # The serving-key DTO can contain just the group identity.
-            # The expanded query holds its columns, including unselected keys.
-            group = groups.get(fg.id, fg)
-            feature = group.get_feature(key.feature_name)
-            if feature is None and group is not fg:
-                feature = fg.get_feature(key.feature_name)
-            if feature is not None and isinstance(key.required_serving_key, str):
-                # An optional joined key can reference a required key of the same name.
-                # The required key defines the lookup type.
-                kind = (feature.type or "").lower()
-                if key.required:
-                    types[key.required_serving_key] = kind
-                else:
-                    types.setdefault(key.required_serving_key, kind)
+    types = _serving_key_types(fv)
 
     if entry.lstrip().startswith("{"):
         try:
