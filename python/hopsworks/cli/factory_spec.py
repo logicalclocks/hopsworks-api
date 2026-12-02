@@ -34,6 +34,7 @@ BUILTINS = (
     "analytics-pipeline",
     "analytics-ingestion",
     "analytics-semantic",
+    "ontology",
     "custom-factory",
 )
 # The builds a factory can hand its answers to instead of writing its own instructions.

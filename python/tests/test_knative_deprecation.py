@@ -187,7 +187,7 @@ class TestEntryPoints:
         assert _knative_warnings(record) == []
 
     def test_model_deploy_warns_once(self, mocker):
-        mocker.patch("hsml.model.Predictor.for_model")
+        mocker.patch("hsml.predictor.Predictor.for_model")
         m = model.Model(id="1", name="my_model", version=1)
 
         with warnings.catch_warnings(record=True) as record:
@@ -198,7 +198,7 @@ class TestEntryPoints:
         assert w.filename == __file__
 
     def test_model_deploy_no_warning(self, mocker):
-        mocker.patch("hsml.model.Predictor.for_model")
+        mocker.patch("hsml.predictor.Predictor.for_model")
         m = model.Model(id="1", name="my_model", version=1)
 
         with warnings.catch_warnings(record=True) as record:

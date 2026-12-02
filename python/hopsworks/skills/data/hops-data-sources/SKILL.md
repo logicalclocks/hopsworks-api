@@ -42,6 +42,7 @@ hops datasource infer-metadata <connector-name> <table> [--database <db>]
 ```
 
 If platform intelligence is not configured on the cluster, the command exits with a clear error. Ask the cluster admin to set `PLATFORM_INTELLIGENCE_LLM_API_KEY` rather than guessing the metadata by hand.
+To find out first without calling the model, `hops datasource platform-intelligence` prints `enabled` or `disabled`.
 
 Programmatic equivalent: `data_source.infer_metadata()` on a `DataSource` returned by `data_source.get_tables()`; it raises `hopsworks.client.exceptions.PlatformIntelligenceException` (with `.reason` of `NOT_CONFIGURED` or `INFERENCE_FAILED`) on the same failure modes.
 
