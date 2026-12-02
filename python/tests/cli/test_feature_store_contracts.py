@@ -161,3 +161,33 @@ def test_empty_or_invalid_fg_preview_never_reads_data(monkeypatch, n):
     else:
         assert result.exit_code == 2, result.output
     group.select_all.return_value.show.assert_not_called()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_ambiguous_shared_feature_group_writes_require_a_store(
+    mock_project, monkeypatch, reverse
+):
+    own = mock_project.get_feature_store.return_value
+    own.get_feature_group.return_value = None
+    stores = [mock.Mock(id=n) for n in (71, 72)]
+    for store, name in zip(stores, ("sales_store", "billing_store"), strict=True):
+        store.name = name
+        store.get_feature_group.return_value = mock.Mock(version=1)
+        store.get_feature_groups.return_value = [store.get_feature_group.return_value]
+    monkeypatch.setattr(
+        FeatureStoreApi,
+        "_get_all",
+        lambda self: list(reversed(stores)) if reverse else stores,
+    )
+    command = ["delete", "orders", "--version", "1", "--yes"]
+    runner = CliRunner()
+    result = runner.invoke(cli, ["fg", *command])
+    assert result.exit_code == 1
+    assert "billing_store, sales_store" in result.output
+    for store in stores:
+        store.get_feature_group.return_value.delete.assert_not_called()
+
+    result = runner.invoke(cli, ["fg", "--featurestore", "sales_store", *command])
+    assert result.exit_code == 0, result.output
+    stores[0].get_feature_group.return_value.delete.assert_called_once()
+    stores[1].get_feature_group.return_value.delete.assert_not_called()

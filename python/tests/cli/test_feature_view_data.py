@@ -76,7 +76,7 @@ def test_feature_view_query_limit_reaches_reader(
     fv_engine._feature_view_api = Mock()
     fv_engine._feature_view_api._get_batch_query.return_value = query
 
-    @udf(int)
+    @udf(int, mode="python")
     def increment(right_score):
         return right_score + 1
 
@@ -434,3 +434,203 @@ def test_td_negative_preview_size_is_rejected_before_fetching(mock_project):
     assert result.exit_code == 2
     assert "--n" in result.output
     mock_project.get_feature_store.assert_not_called()
+
+
+@pytest.mark.parametrize("limit", [0, 1])
+def test_bounded_batch_preserves_batch_dependent_features(
+    mock_project, monkeypatch, limit
+):
+    @udf(float, mode="pandas")
+    def center(value):
+        return value - value.iloc[1]
+
+    transformation = TransformationFunction(
+        featurestore_id=1,
+        hopsworks_udf=center,
+        transformation_type=TransformationType.MODEL_DEPENDENT,
+    )
+    query = Mock(_limit=None)
+    population = pd.DataFrame({"value": [10.0, 20.0, 30.0]})
+    query.read.return_value = population
+    query.limit.side_effect = lambda n: Mock(read=Mock(return_value=population.head(n)))
+    fv_engine = object.__new__(FeatureViewEngine)
+    monkeypatch.setattr(
+        fv_engine, "_check_feature_group_accessibility", lambda *args: None
+    )
+    monkeypatch.setattr(fv_engine, "_get_batch_query", lambda *args, **kw: query)
+    monkeypatch.setattr(engine, "_get_type", lambda: "python")
+    monkeypatch.setattr(engine, "_get_instance", lambda: Engine())
+    fv = SimpleNamespace(
+        _feature_view_engine=fv_engine,
+        _transformation_n_processes=1,
+        _batch_scoring_server=SimpleNamespace(
+            _serving_initialized=True,
+            training_dataset_version=3,
+            _model_dependent_transformation_functions_execution_graph=TransformationExecutionDAG(
+                [transformation]
+            ),
+        ),
+    )
+    mock_project.get_feature_store.return_value.get_feature_view.return_value = fv
+    rows = json.loads(
+        run("fv", "read", "v", "--version", "1", "--n", str(limit), "--json")
+    )
+    query.limit.assert_not_called()
+    assert [row[transformation.output_column_names[0]] for row in rows] == [-10.0][
+        :limit
+    ]
+
+
+@pytest.mark.parametrize("size", [0, 1, 2])
+@pytest.mark.parametrize("entirely_empty", [True, False])
+def test_sparse_parquet_preserves_declared_types(
+    mock_project, tmp_path, size, entirely_empty
+):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    view = mock_project.get_feature_store.return_value.get_feature_view.return_value
+    source = view._feature_view_engine._get_batch_query.return_value
+    source._limit = None
+    schema = pa.schema(
+        [
+            ("price", pa.decimal128(18, 2)),
+            ("tags", pa.list_(pa.string())),
+            ("note", pa.string()),
+            ("age", pa.int32()),
+        ]
+    )
+    sample = pa.Table.from_pylist(
+        []
+        if entirely_empty
+        else [
+            dict.fromkeys(schema.names),
+            {"price": Decimal("12.34"), "tags": ["blue"], "note": "active", "age": 17},
+        ],
+        schema=schema,
+    )
+    source.limit.return_value.read.return_value = sample.slice(
+        0, max(size, 1)
+    ).to_pandas()
+    view._batch_scoring_server._model_dependent_transformation_functions_execution_graph = None
+    view.get_training_dataset_schema.return_value = [
+        Feature(name, type=kind)
+        for name, kind in zip(
+            schema.names,
+            ["decimal(18,2)", "array<string>", "string", "int"],
+            strict=True,
+        )
+    ]
+    path = tmp_path / "sparse.parquet"
+    run("fv", "read", "v", "--version", "1", "--n", str(size), "--output", str(path))
+    data = pq.read_table(path)
+    assert data.equals(sample.slice(0, size))
+
+
+@pytest.mark.parametrize("source", ["fv", "td"])
+@pytest.mark.parametrize("extension", ["csv", "json", "jsonl", "parquet"])
+def test_exports_support_storage_urls(mock_project, tmp_path, source, extension):
+    import fsspec
+
+    fs = fsspec.filesystem("memory")
+    view = mock_project.get_feature_store.return_value.get_feature_view.return_value
+    df = pd.DataFrame({"id": [17]})
+    view.get_batch_data.return_value = df
+    view.get_training_data.return_value = (df, None)
+    url = f"memory://{tmp_path.name}/rows.{extension}"
+    args = (
+        ["fv", "read", "v", "--version", "1"]
+        if source == "fv"
+        else ["td", "read", "v", "1", "--td-version", "1"]
+    )
+    run(*args, "--output", url)
+    with fs.open(url, "rb") as stream:
+        if extension == "parquet":
+            assert pd.read_parquet(stream)["id"].tolist() == [17]
+        elif extension == "csv":
+            assert pd.read_csv(stream)["id"].tolist() == [17]
+        else:
+            assert json.load(stream) == (
+                {"id": 17} if extension == "jsonl" else [{"id": 17}]
+            )
+
+
+def test_integral_epoch_tokens_and_fractional_milliseconds(tmp_path):
+    moments = pd.to_datetime([1700000000000000000, -1000000, -1000050], unit="ns")
+    df = pd.DataFrame({"t": moments})
+    path = tmp_path / "time.json"
+    output.write_dataframe(df, str(path))
+    values = [row["t"] for row in json.loads(path.read_text(), parse_float=Decimal)]
+    assert values == [1700000000000, -1, Decimal("-1.00005")]
+    assert [type(value) for value in values] == [int, int, Decimal]
+
+
+def test_storage_url_keeps_previous_file_on_encoding_failure(monkeypatch, tmp_path):
+    import click
+    import fsspec
+
+    url = f"memory://{tmp_path.name}/rows.csv"
+    fs = fsspec.filesystem("memory")
+    fs.pipe(url, b"id\n7\n")
+    frame = pd.DataFrame({"id": [3]})
+
+    def fail(stream, **kwargs):
+        stream.write("partial")
+        raise ValueError("fixture encoding error")
+
+    monkeypatch.setattr(frame, "to_csv", fail)
+    with pytest.raises(click.ClickException, match="fixture encoding error"):
+        output.write_dataframe(frame, url)
+    assert fs.cat(url) == b"id\n7\n"
+
+
+def test_optional_serving_key_preserves_its_declared_type(mock_project):
+    view = mock_project.get_feature_store.return_value.get_feature_view.return_value
+    group = Mock(id=8)
+    group.get_feature.side_effect = lambda name: Feature(
+        name, type="bigint" if name == "id" else "string"
+    )
+    view.query.featuregroups = [group]
+    view.serving_keys = [
+        ServingKey("id", 1, feature_group=group, required=False, join_on="store_id"),
+        ServingKey("region", 0, feature_group=group),
+    ]
+    view.get_feature_vector.return_value = [17]
+    result = json.loads(
+        run("fv", "get", "view", "--entry", " store_id = 7 , region = eu , ", "--json")
+    )
+    assert result["entry"] == {"store_id": 7, "region": "eu"}
+
+
+def test_split_shorthand_accepts_final_comma():
+    from hopsworks.cli.commands.td import _parse_splits
+
+    assert _parse_splits("train:0.8,test:0.2, ") == {"train": 0.8, "test": 0.2}
+
+
+@pytest.mark.parametrize("extension", ["json", "jsonl"])
+def test_bulk_float_json_preserves_precision_and_boundaries(tmp_path, extension):
+    import numpy as np
+
+    count = 8200
+    values = [np.nextafter(1.0, 2.0), float("inf"), -0.0, None]
+    df = pd.DataFrame(
+        {
+            "id": np.arange(count, dtype=np.int64) + 2**53,
+            "score": values * (count // 4),
+            "name": ["x"] * count,
+        }
+    )
+    path = tmp_path / f"numeric.{extension}"
+    output.write_dataframe(df, str(path))
+    text = path.read_text()
+    rows = (
+        json.loads(text, parse_constant=pytest.fail)
+        if extension == "json"
+        else [
+            json.loads(line, parse_constant=pytest.fail) for line in text.splitlines()
+        ]
+    )
+    assert len(rows) == count
+    assert [r["score"] for r in rows[:4]] == [values[0], None, -0.0, None]
+    assert [r["id"] for r in rows] == list(range(2**53, 2**53 + count))

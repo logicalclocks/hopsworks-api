@@ -472,7 +472,8 @@ def fv_get(ctx: click.Context, name: str, version: int | None, entry: str) -> No
 @click.option(
     "--n",
     type=click.IntRange(min=0),
-    help="Max rows to fetch. Defaults to 100 for display and all rows for file export.",
+    help="Max rows to return. Defaults to 100 for display and all rows for file export. "
+    "Pandas transformations run on the full input batch before applying the row limit.",
 )
 @click.option(
     "--output",
@@ -498,7 +499,7 @@ def fv_read(
         ctx: Click context.
         name: Feature view name.
         version: Feature view version.
-        n: Optional maximum number of rows to fetch or export.
+        n: Optional maximum number of rows to display or export.
         output_file: Optional destination path (parquet/csv/json).
         start_time: ISO timestamp lower bound.
         end_time: ISO timestamp upper bound.
@@ -518,7 +519,14 @@ def fv_read(
         raise click.ClickException(f"Batch read failed: {exc}") from exc
 
     if output_file:
-        output.write_dataframe(df, output_file, empty=limit == 0)
+        output.write_dataframe(
+            df,
+            output_file,
+            empty=limit == 0,
+            parquet_features=lambda: fv.get_training_dataset_schema(
+                fv._batch_scoring_server.training_dataset_version
+            ),
+        )
         output.success(
             "✓ Wrote %d rows to %s", 0 if limit == 0 else len(df), output_file
         )
@@ -737,8 +745,9 @@ def _split_name_version(spec: str) -> tuple[str, int | None]:
 def _read_bounded_batch(
     fv: Any, start_time: str | None, end_time: str | None, limit: int
 ) -> Any:
-    # FeatureView.get_batch_data does not expose Query.limit. Use the same
-    # inference projection and trained transformation graph as the full read.
+    from hsfs.hopsworks_udf import UDFExecutionMode
+
+    # Use the full read's inference projection and trained transformation graph.
     server = fv._batch_scoring_server
     if not server._serving_initialized:
         fv.init_batch_scoring()
@@ -750,13 +759,18 @@ def _read_bounded_batch(
         end_time,
         training_dataset_version=server.training_dataset_version,
     )
-    # The query service treats a zero limit as unlimited. One row supplies
-    # the output schema for an empty export. Keep a narrower saved view limit.
+    # The query service treats a zero limit as unlimited.
+    # A row still supplies the schema for a zero-row export.
     source_limit = max(limit, 1)
     if query._limit is not None and query._limit > 0:
         source_limit = min(source_limit, query._limit)
-    frame = query.limit(source_limit).read(dataframe_type="pandas")
     graph = server._model_dependent_transformation_functions_execution_graph
+    # A pandas UDF can use other rows even when the caller requests only the schema.
+    if graph is None or all(
+        tf.hopsworks_udf.execution_mode == UDFExecutionMode.PYTHON for tf in graph.nodes
+    ):
+        query = query.limit(source_limit)
+    frame = query.read(dataframe_type="pandas")
     if graph is not None and graph.nodes:
         frame = engine._apply_transformations(
             graph, frame, online=False, n_processes=fv._transformation_n_processes
@@ -773,18 +787,20 @@ def _parse_entry(entry: str, fv: Any) -> dict[str, Any]:
             fg = key.feature_group
             if fg is None:
                 continue
-            # The serving-key DTO can contain just the group identity. The
-            # expanded query holds its columns, including unselected keys.
+            # The serving-key DTO can contain just the group identity.
+            # The expanded query holds its columns, including unselected keys.
             group = groups.get(fg.id, fg)
             feature = group.get_feature(key.feature_name)
             if feature is None and group is not fg:
                 feature = fg.get_feature(key.feature_name)
-            if (
-                key.required
-                and feature is not None
-                and isinstance(key.required_serving_key, str)
-            ):
-                types.setdefault(key.required_serving_key, (feature.type or "").lower())
+            if feature is not None and isinstance(key.required_serving_key, str):
+                # An optional joined key can reference a required key of the same name.
+                # The required key defines the lookup type.
+                kind = (feature.type or "").lower()
+                if key.required:
+                    types[key.required_serving_key] = kind
+                else:
+                    types.setdefault(key.required_serving_key, kind)
 
     if entry.lstrip().startswith("{"):
         try:
@@ -797,13 +813,13 @@ def _parse_entry(entry: str, fv: Any) -> dict[str, Any]:
             ) from exc
     else:
         pairs = []
-        for item in entry.split(","):
+        for item in entry.rstrip().removesuffix(",").split(","):
             key, sep, value = item.partition("=")
             if not sep:
                 raise click.BadParameter(
                     f"Expected key=value, got {item!r}.", param_hint="--entry"
                 )
-            pairs.append((key.strip(), value))
+            pairs.append((key.strip(), value.strip()))
 
     out = {}
     for key, value in pairs:

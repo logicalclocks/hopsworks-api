@@ -216,7 +216,11 @@ def td_read(
         raise click.ClickException(f"Could not read training data: {exc}") from exc
 
     if output_file:
-        output.write_dataframe(df, output_file)
+        output.write_dataframe(
+            df,
+            output_file,
+            parquet_features=lambda: fv.get_training_dataset_schema(td_version),
+        )
         output.success("✓ Wrote %d rows to %s", len(df), output_file)
         return
 
@@ -487,7 +491,7 @@ def _parse_splits(spec: str | None) -> dict[str, float]:
     if not spec:
         return {}
     out: dict[str, float] = {}
-    for item in spec.split(","):
+    for item in spec.rstrip().removesuffix(",").split(","):
         item = item.strip()
         name, _, ratio = item.partition(":")
         name = name.strip()

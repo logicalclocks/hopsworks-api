@@ -20,7 +20,8 @@ from typing import TYPE_CHECKING, Any
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Callable, Iterable, Sequence
+    from typing import TextIO
 
 
 JSON_MODE: bool = False
@@ -228,13 +229,27 @@ def print_frame_json(frame: Any) -> None:
     )
 
 
-def _write_frame_json(frame: Any, path: Path, *, lines: bool) -> None:
+def _write_frame_json(frame: Any, path: Path | TextIO, *, lines: bool) -> None:
     """Write records with exact decimal tokens and timestamps in epoch milliseconds."""
     from datetime import date, timedelta
     from decimal import Decimal
 
     import numpy as np
     import pandas as pd
+
+    names = _record_columns(frame)
+    # Pandas' native writer is lossless for strings, integers and booleans.
+    # Use Python's round-trip float encoding because pandas caps precision at 15 digits.
+    kinds = [
+        pd.api.types.infer_dtype(series, skipna=True)
+        if series.dtype.kind == "O"
+        else series.dtype.kind
+        for _, series in frame.items()
+    ]
+    ordinary = {"i", "u", "b", "U", "string", "empty", "boolean"}
+    native = all(kind in ordinary for kind in kinds)
+    ordinary.add("f")
+    primitive = all(kind in ordinary for kind in kinds)
 
     def encode(value: Any) -> str:
         if isinstance(value, Decimal):
@@ -263,7 +278,13 @@ def _write_frame_json(frame: Any, path: Path, *, lines: bool) -> None:
             power = {"s": 3, "ms": 0, "us": -3, "ns": -6}[
                 np.datetime_data(native.dtype)[0]
             ]
-            return format(Decimal(int(native.astype("int64"))).scaleb(power), "f")
+            ticks = int(native.astype("int64"))
+            if power >= 0:
+                return str(ticks * 10**power)
+            scale = 10**-power
+            if ticks % scale == 0:
+                return str(ticks // scale)
+            return format(Decimal(ticks).scaleb(power), "f")
         if isinstance(value, np.generic):
             value = value.item()
         if isinstance(value, float) and not np.isfinite(value):
@@ -272,33 +293,135 @@ def _write_frame_json(frame: Any, path: Path, *, lines: bool) -> None:
             value = value.decode("utf-8")
         return json.dumps(value, default=str, allow_nan=False)
 
-    keys = [json.dumps(name) + ":" for name in _record_columns(frame)]
-    records = (
-        "{"
-        + ",".join(key + encode(value) for key, value in zip(keys, row, strict=True))
-        + "}"
-        for row in frame.itertuples(index=False, name=None)
-    )
-    with path.open("w", encoding="utf-8") as stream:
+    keys = [json.dumps(name) + ":" for name in names]
+    separator = "\n" if lines else ","
+    encoder = json.JSONEncoder(separators=(",", ":"), allow_nan=False)
+    with (
+        path.open("w", encoding="utf-8")
+        if isinstance(path, Path)
+        else contextlib.nullcontext(path) as stream
+    ):
         if not lines:
             stream.write("[")
-        for index, record in enumerate(records):
-            if index and not lines:
-                stream.write(",")
-            stream.write(record)
-            if lines:
-                stream.write("\n")
+        # Keep at most one batch of intermediate text and Python objects in memory.
+        for offset in range(0, len(frame), 8192):
+            chunk = frame.iloc[offset : offset + 8192]
+            if native:
+                text = chunk.to_json(orient="records", lines=lines)
+                text = text.removesuffix("\n") if lines else text[1:-1]
+            elif primitive:
+                chunk = chunk.copy(deep=False)
+                for name, series in chunk.items():
+                    missing = series.isna()
+                    if series.dtype.kind == "f":
+                        missing |= ~np.isfinite(series)
+                    if missing.any():
+                        chunk[name] = series.astype(object).where(~missing, None)
+                records = chunk.to_dict("records")
+                text = (
+                    separator.join(map(encoder.encode, records))
+                    if lines
+                    else encoder.encode(records)[1:-1]
+                )
+            else:
+                text = separator.join(
+                    "{"
+                    + ",".join(
+                        key + encode(value)
+                        for key, value in zip(keys, row, strict=True)
+                    )
+                    + "}"
+                    for row in chunk.itertuples(index=False, name=None)
+                )
+            if offset:
+                stream.write(separator)
+            stream.write(text)
         if not lines:
             stream.write("]")
+        elif len(frame):
+            stream.write("\n")
 
 
-def write_dataframe(frame: Any, path: str, *, empty: bool = False) -> None:
-    """Write a dataframe to a file and atomically replace the destination.
+@contextlib.contextmanager
+def _export_destination(path: str, suffix: str):
+    """Stage local replacements beside the destination, and use the URL filesystem for remote files."""
+    from fsspec.core import split_protocol, url_to_fs
+
+    protocol, _ = split_protocol(path)
+    if protocol is not None:
+        fs, target = url_to_fs(path, skip_instance_cache=True)
+        if protocol not in {"file", "local"}:
+            # The filesystem discards its buffered write if serialization fails.
+            with fs.transaction:
+                mode = "wb" if suffix == ".parquet" else "w"
+                kwargs = {} if mode == "wb" else {"encoding": "utf-8"}
+                with fs.open(target, mode, **kwargs) as stream:
+                    yield stream
+            return
+        path = target
+    destination = Path(path).resolve()
+    with tempfile.TemporaryDirectory(dir=destination.parent) as directory:
+        staged = Path(directory) / destination.name
+        yield staged
+        if destination.exists():
+            staged.chmod(stat.S_IMODE(destination.stat().st_mode))
+        os.replace(staged, destination)
+
+
+def _parquet_schema(frame: Any, parquet_features: Callable | None, empty: bool) -> Any:
+    """Fill pandas' missing type information from the projected feature declarations."""
+    import pyarrow as pa
+    from hopsworks_common.client.exceptions import FeatureStoreException
+    from hopsworks_common.core.type_systems import _convert_offline_type_to_pyarrow_type
+
+    schema = pa.Schema.from_pandas(frame, preserve_index=False)
+    if parquet_features is None:
+        return schema if empty else None
+    original = schema
+    # A sparse sample can lose the types of decimals, lists and structs in object columns.
+    # Pandas can also promote integers with missing values to floats.
+    missing = {
+        index
+        for index, (_, series) in enumerate(frame.items())
+        if empty
+        or frame.empty
+        or (
+            series.dtype.kind == "O"
+            and not pa.types.is_string(schema.field(index).type)
+        )
+        or (series.dtype.kind == "f" and series.hasnans)
+    }
+    if missing:
+        types = {f.name: f.type for f in parquet_features() if f.type}
+        for index in missing:
+            field = schema.field(index)
+            if field.name in types:
+                try:
+                    dtype = _convert_offline_type_to_pyarrow_type(types[field.name])
+                except FeatureStoreException:
+                    continue
+                # The SDK's "timestamp" omits the physical unit and timezone.
+                if not (
+                    pa.types.is_timestamp(dtype) and pa.types.is_timestamp(field.type)
+                ):
+                    schema = schema.set(index, field.with_type(dtype))
+    return schema if empty or schema != original else None
+
+
+def write_dataframe(
+    frame: Any,
+    path: str,
+    *,
+    empty: bool = False,
+    parquet_features: Callable | None = None,
+) -> None:
+    """Write a dataframe to a file, keeping a previous destination on encoding errors.
 
     Args:
         frame: The dataframe to export or use for schema inference.
-        path: Destination path whose extension selects the file format.
+        path: Destination path or filesystem URL whose extension selects the file format.
         empty: Write zero rows while preserving the schema inferred from the frame.
+        parquet_features: Provides the declared output features when pandas lost type information.
     """
     import click
 
@@ -308,34 +431,23 @@ def write_dataframe(frame: Any, path: str, *, empty: bool = False) -> None:
             f"Unsupported output format: {suffix}. Use .parquet, .csv, .json, or .jsonl.",
             param_hint="--output",
         )
-    destination = Path(path).resolve()
     try:
-        with tempfile.TemporaryDirectory(dir=destination.parent) as directory:
-            staged = Path(directory) / destination.name
-            parquet_options = {}
-            if empty:
-                # Empty pandas object columns lose their types. Infer them from
-                # the bounded query result before dropping the sample row.
-                if suffix == ".parquet" and len(frame):
-                    import pandas as pd
-
-                    if pd.get_option("io.parquet.engine") != "fastparquet":
-                        with contextlib.suppress(ImportError):
-                            import pyarrow as pa
-
-                            parquet_options["schema"] = pa.Schema.from_pandas(
-                                frame, preserve_index=False
-                            )
-                frame = frame.head(0)
+        parquet_options = {}
+        if suffix == ".parquet" and (empty or parquet_features is not None):
+            with contextlib.suppress(ImportError):
+                schema = _parquet_schema(frame, parquet_features, empty)
+                if schema is not None:
+                    # An explicit Arrow schema requires pandas' pyarrow engine.
+                    parquet_options = {"engine": "pyarrow", "schema": schema}
+        if empty:
+            frame = frame.head(0)
+        with _export_destination(path, suffix) as staged:
             if suffix == ".csv":
                 frame.to_csv(staged, index=False)
             elif suffix == ".parquet":
                 frame.to_parquet(staged, index=False, **parquet_options)
             else:
                 _write_frame_json(frame, staged, lines=suffix == ".jsonl")
-            if destination.exists():
-                staged.chmod(stat.S_IMODE(destination.stat().st_mode))
-            os.replace(staged, destination)
     except Exception as exc:
         raise click.ClickException(f"Could not export to {path}: {exc}") from exc
 

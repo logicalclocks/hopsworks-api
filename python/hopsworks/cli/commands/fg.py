@@ -22,8 +22,16 @@ from hopsworks.cli import joinspec, lineage, output, session, versions
 
 
 @click.group("fg")
-def fg_group() -> None:
-    """Feature group commands."""
+@click.option("--featurestore", help="Look up existing feature groups in this store.")
+@click.pass_context
+def fg_group(ctx: click.Context, featurestore: str | None) -> None:
+    """Feature group commands.
+
+    Args:
+        ctx: The active CLI context.
+        featurestore: Store used to resolve existing feature groups.
+    """
+    ctx.meta["fg_featurestore"] = featurestore
 
 
 @fg_group.command("list")
@@ -358,28 +366,52 @@ def _get_fg(
     ``exact`` refuses a missing version when several exist.
     """
     stores = session.get_accessible_feature_stores(ctx)
+    if featurestore is None:
+        featurestore = ctx.meta.get("fg_featurestore")
     if featurestore is not None:
         stores = [s for s in stores if getattr(s, "name", None) == featurestore]
         if not stores:
             raise click.ClickException(
                 f"Feature store '{featurestore}' is not accessible from this project."
             )
-    last_exc: Exception | None = None
-    for fs in stores:
+    shared_matches = {}
+    for index, fs in enumerate(stores):
         try:
-            fg = versions.feature_group(fs, name, version, exact=exact)
+            if version is not None and len(stores) > 1:
+                # The single-version SDK getter probes other stores on a miss.
+                # Listing by name confines this lookup to the current store.
+                fg = next(
+                    (
+                        item
+                        for item in fs.get_feature_groups(name)
+                        if item.version == version
+                    ),
+                    None,
+                )
+            else:
+                fg = versions.feature_group(fs, name, version, exact=exact)
         except versions.AmbiguousVersionError:
             raise
-        except Exception as exc:  # noqa: BLE001 - not in this store, try the next
-            last_exc = exc
-            continue
+        except Exception as exc:  # noqa: BLE001
+            raise click.ClickException(
+                f"Could not look up feature group '{name}' in store '{fs.name}': {exc}"
+            ) from exc
         # The SDK returns None (rather than raising) when a store lacks the
         # feature group; keep searching the remaining accessible stores.
         if fg is not None:
-            return fg
-    suffix = f": {last_exc}" if last_exc else ""
+            if index == 0 or featurestore is not None:
+                return fg
+            shared_matches[fs.name] = fg
+    if len(shared_matches) == 1:
+        return next(iter(shared_matches.values()))
+    if shared_matches:
+        names = ", ".join(sorted(shared_matches))
+        raise click.ClickException(
+            f"Feature group '{name}' exists in multiple shared stores: {names}. "
+            "Choose one with `hops fg --featurestore STORE`."
+        )
     raise click.ClickException(
-        f"Feature group '{name}' not found in any accessible feature store{suffix}"
+        f"Feature group '{name}' not found in any accessible feature store."
     )
 
 
@@ -754,7 +786,7 @@ def fg_insert(
         version: Feature group version.
         file_path: CSV or JSON file path. When omitted, read JSON from stdin.
         generate: Generate N synthetic rows instead.
-        online: When True, pass ``start_offline_materialization=False``.
+        online: Write to the online store only.
     """
     fg = _get_fg(ctx, name, version)
     if _fg_type_label(fg) == "spine":
