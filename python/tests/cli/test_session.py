@@ -1024,3 +1024,36 @@ def test_extend_reports_a_refusal_instead_of_a_traceback(monkeypatch):
 
     assert result.exit_code == 1
     assert "No active terminal session" in _all_output(result)
+
+
+@pytest.mark.parametrize("second_push", [["push"], ["push", "--fork"]])
+def test_repeated_push_preserves_a_staged_fork(tmp_path, monkeypatch, second_push):
+    runner, ds, slug = _push_setup(tmp_path, monkeypatch, landed=True)
+    first = runner.invoke(session.session_group, ["push", "--fork", "--no-open"])
+    assert first.exit_code == 0, first.output
+    staged = dict(ds._files)
+    writes = list(ds.uploads)
+
+    second = runner.invoke(session.session_group, [*second_push, "--no-open"])
+    assert second.exit_code == 1
+    assert "fork is already staged" in second.output
+    assert ds._files == staged
+    assert ds.uploads == writes
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_pull_can_recover_an_unknown_baton_holder_explicitly(
+    tmp_path, monkeypatch, force
+):
+    runner, ds, slug, _ = _pull_setup(tmp_path, monkeypatch, alive=False, landed=False)
+    baton = f"{_ROOT}/{slug}/sid1.baton.json"
+    ds._files[baton] = {"holder": "unknown-client", "transferred_lines": 1}
+    flags = ["--force"] if force else []
+    result = runner.invoke(session.session_group, ["pull", *flags])
+    if force:
+        assert result.exit_code == 0, result.output
+        assert json.loads(ds._files[baton])["holder"].startswith("laptop:")
+    else:
+        assert result.exit_code == 1
+        assert baton in result.output
+        assert not ds.uploads

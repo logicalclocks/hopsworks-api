@@ -177,7 +177,8 @@ def _is_missing_path(exc: RestAPIError, *, listing: bool = False) -> bool:
     """Accept legacy directory-listing 400s, but require evidence for ownership reads."""
     status = getattr(getattr(exc, "response", None), "status_code", None)
     # Dataset DATASET_NOT_FOUND / PATH_NOT_FOUND and project FILE_NOT_FOUND
-    # are HTTP 400. An unrelated bad request cannot establish that a file is absent.
+    # are HTTP 400.
+    # An unrelated bad request cannot establish that a file is absent.
     return status == 404 or (
         status == 400
         and (listing or getattr(exc, "error_code", None) in (110011, 110018, 150020))
@@ -319,7 +320,9 @@ def _read_remote_json(
     return None
 
 
-def _read_baton(dataset_api, dest_dir: str, sid: str) -> dict | None:
+def _read_baton(
+    dataset_api, dest_dir: str, sid: str, *, allow_unknown_holder: bool = False
+) -> dict | None:
     """Return the baton for ``sid`` staged under ``dest_dir``, or None.
 
     None means the baton is genuinely absent (a ``--fork`` push, or a legacy
@@ -333,7 +336,11 @@ def _read_baton(dataset_api, dest_dir: str, sid: str) -> dict | None:
         return None
     holder = baton.get("holder")
     if not isinstance(holder, str) or not holder.startswith(("pod:", "laptop:")):
-        raise click.ClickException(f"The baton for {sid} has no recognized holder.")
+        if allow_unknown_holder and isinstance(holder, str) and holder:
+            return baton
+        raise click.ClickException(
+            f"The baton for {sid} has no recognized holder. Inspect {remote}."
+        )
     return baton
 
 
@@ -595,7 +602,8 @@ def _pod_holds(
     try:
         return _landed(dataset_api, dest_dir, session_id, stamp, strict=True)
     except click.ClickException as exc:
-        # Ownership is uncertain. Keep the same gate (and explicit force
+        # Ownership is uncertain.
+        # Keep the same gate (and explicit force
         # override) as a live holder, including protection of its FUSE marker.
         output.warn("%s", exc.format_message())
         return True
@@ -767,17 +775,25 @@ def push(
     # holds the canonical copy and may carry appends never pulled. Re-pushing
     # the laptop's copy would overwrite the transport and, when the pod lands
     # it, `cp -f` the pod's live transcript too -- silently destroying that
-    # work. A fork writes to the same staging paths and needs the same check.
+    # work.
+    # A fork writes to the same staging paths and needs the same check.
     if not force:
-        holder = (_read_baton(dataset_api, dest_dir, resolved_id) or {}).get(
-            "holder", ""
-        )
+        baton = _read_baton(dataset_api, dest_dir, resolved_id)
+        holder = (baton or {}).get("holder", "")
         if _pod_holds(dataset_api, dest_dir, resolved_id, holder, project.id):
             raise click.ClickException(
                 f"A live pod holds this session ({holder}); it may have work you "
                 f"have not pulled. `hops session stop && hops session pull` first "
                 f"to bring it back, or `push --force` to overwrite the pod's copy "
                 f"(its un-pulled work is lost)."
+            )
+        staged = _read_remote_json(
+            dataset_api, f"{dest_dir}/{resolved_id}.teleport.json", strict=True
+        )
+        if staged and staged.get("mode") == "fork":
+            raise click.ClickException(
+                "A fork is already staged for this session and may have edits "
+                "in the terminal. Use `push --force` to replace it explicitly."
             )
 
     # Git sync runs first: it is the interactive part (consent, key prompt,
@@ -1104,7 +1120,7 @@ def pull(
     local_jsonl = local_dir / f"{session_id}.jsonl"
     away = local_dir / f"{session_id}.jsonl.away"
 
-    baton = _read_baton(dataset_api, dest_dir, session_id)
+    baton = _read_baton(dataset_api, dest_dir, session_id, allow_unknown_holder=force)
     host = socket.gethostname()
     me = f"laptop:{host}"
 
