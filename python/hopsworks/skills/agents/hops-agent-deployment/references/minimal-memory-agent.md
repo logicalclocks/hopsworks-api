@@ -5,11 +5,7 @@ Each numbered comment is one of the hooks; an agent on a framework has the same 
 
 ```python
 # minimal_agent.py
-from hopsworks_agents.protocol import (
-    AgentApp,
-    ManagedMemoryService,
-    openai_summarizer,
-)
+from hopsworks_agents.protocol import AgentApp
 from openai import OpenAI
 
 SYSTEM_PROMPT = "You are a helpful assistant. Use what you know about the user."
@@ -18,11 +14,8 @@ client = OpenAI()                              # OPENAI_API_KEY from the deploym
 agent_app = AgentApp(
     name="Minimal agent",
     framework="custom",                        # one model call: a framework adds nothing
-    # 1. The store. No URL or table: in a deployment it finds the project database.
-    memory=ManagedMemoryService(
-        summarize=openai_summarizer(),         # short-term memory: fold older turns
-        long_term=True,                        # long-term memory: facts across conversations
-    ),
+    # 1. The store: no memory= here. The deployment's policy builds it, with
+    #    every tier on by default and storage found in the project database.
 )
 
 
@@ -71,13 +64,15 @@ They take no store or user argument: both come from the turn.
 **In an `async def` handler** use the awaited forms, `await ctx.asystem_context()`, `await ctx.ahistory()` and `await ctx.aremember(...)`, so a database round trip does not block the other conversations.
 
 **Check that it is wired.**
-`agent.manifest()["capabilities"]["custom"]["hopsworks"]["memory"]` reports `summary` and `state` as true and `source` as `code`.
-`search` is true only with an embedder and a vector store; without them the `search` tool matches by keyword.
+`agent.manifest()["capabilities"]["custom"]["hopsworks"]["memory"]` reports `summary` and `state` as true and `source` as `deployment`.
+`search` says whether earlier conversations are searched by meaning: the default policy turns it on, with the embedding model registered in the project; off, the `search` tool matches by keyword.
 Then say something in one conversation, start a second one as the same `subject`, and ask for it back: `agent.memory_facts(subject)` shows what was stored.
 
-Deploy it like any agent:
+Deploy it like any agent. It imports only `openai`, so the default policy folds the summary with OpenAI on the pod's `OPENAI_API_KEY`:
 
 ```bash
 hops agent create minimal_agent.py --name minimal_agent --framework custom --chat-contract hopsworks
 hops agent start minimal_agent
 ```
+
+`deploy_agent(..., memory=False)` deploys the same file stateless, since nothing in it builds a store of its own.

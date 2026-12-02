@@ -774,10 +774,13 @@ class ModelServing:
                 its own code; see [`DeploymentMemoryConfig`][hsml.deployment_memory_config.DeploymentMemoryConfig].
                 The agent SDK applies it only when the agent passed no memory store of its
                 own, so code always wins over it.
-                When omitted, a new agent that builds an `AgentApp` gets a policy with every tier on: working memory, long-term memory with search, and short-term memory folded by the model provider its code uses (OpenAI or Anthropic), when exactly one is found.
-                `openai_agents` and `claude_agents` fold with their own provider.
-                A redeploy that omits it keeps the stored policy, and an agent deployed without one stays without.
-                Pass `False` to deploy without memory.
+                When omitted, an agent that builds an `AgentApp` and has no stored policy gets one with every tier on: working memory, long-term memory with search, and short-term memory folded by the model provider its code uses.
+                The provider is the framework's own for `openai_agents` and `claude_agents`, and otherwise the single one of OpenAI and Anthropic the source imports.
+                No summarizer is set when the provider is unclear or the source points a client at an endpoint of its own (`base_url`, Azure, Bedrock, Vertex), so a summary is never sent somewhere the agent's own calls do not go; name one in a [`DeploymentMemoryConfig`][hsml.deployment_memory_config.DeploymentMemoryConfig] then.
+                A git source is not read: it gets the default only when `chat_config` names the `hopsworks` contract, and without a summarizer.
+                A redeploy that omits it keeps the stored policy, one that switches memory off included.
+                Pass `True` to replace the stored policy with the default, and `False` to deploy without memory.
+                Code still wins: an agent that builds its own store keeps it whatever is passed here.
             framework:
                 Framework the agent is built with: `langgraph`, `llamaindex`, `openai_agents`, `claude_agents` or `custom`.
                 It picks the tracing instrumentation, the model provider of the agent's failure analysis, and whether the agent may receive the Claude login.
@@ -820,8 +823,10 @@ class ModelServing:
             framework = _normalize_agent_framework(framework)
         if isinstance(chat_config, str):
             chat_config = {"protocol": chat_config.strip()}
+        # True asks for the default policy by name, which a redeploy would
+        # otherwise not apply: an omitted `memory` keeps what is stored.
+        wants_default_memory = memory is True
         if isinstance(memory, bool):
-            # False is "no memory"; True is the default policy, spelled out.
             if memory:
                 memory = None
             else:
@@ -834,7 +839,8 @@ class ModelServing:
             raise ValueError("git_auto_redeploy requires git_url.")
 
         uses_agent_app = False
-        llm_provider = None
+        # A git source is not read, so nothing says where its model calls go.
+        summarizer_provider = None
         if git_backed:
             _validate_git_agent_source(entry, git_url, git_provider, git_branch)
             is_script = True
@@ -857,7 +863,7 @@ class ModelServing:
             uses_agent_app, detected_framework = _detect_agent_app(entry_abs)
             if framework is None:
                 framework = detected_framework
-            llm_provider = _detect_llm_provider(entry_abs)
+            summarizer_provider = _detect_summarizer_provider(entry_abs, framework)
 
         if name is None:
             default_name_source = entry
@@ -932,15 +938,20 @@ class ModelServing:
         predictor._agent_framework = framework
         predictor._chat_config = chat_config
         predictor._a2a_public_card = public_card
-        if (
-            memory is None
-            and existing is None
-            and (chat_config or {}).get("protocol") == "hopsworks"
-        ):
-            # An agent that says nothing about memory gets all of it. Only a new
-            # AgentApp agent: the policy is read by AgentApp, and a redeploy must
-            # not switch memory on for an agent that was deployed without.
-            predictor._memory = _default_agent_memory(framework, llm_provider)
+        # An agent that says nothing about memory gets all of it, unless a policy
+        # is already stored: that one is somebody's decision, switched off
+        # included, and a redeploy keeps it. The policy is read by AgentApp. A
+        # local source shows its AgentApp whatever chat contract the call names;
+        # a git source is not read, so it has to name the Hopsworks contract.
+        is_agent_app = uses_agent_app or (
+            (chat_config or {}).get("protocol") == "hopsworks"
+        )
+        stored_memory = existing.predictor.memory if existing is not None else None
+        applies_default_memory = wants_default_memory or (
+            memory is None and stored_memory is None and is_agent_app
+        )
+        if applies_default_memory:
+            predictor._memory = _default_agent_memory(summarizer_provider)
         if existing is not None:
             # Preserve identity and server-assigned version so save() updates the
             # existing record instead of creating a new one.
@@ -951,8 +962,12 @@ class ModelServing:
             # and the backend overwrites an agent's memory column with whatever
             # arrives -- so omitting `memory=` silently switched off memory
             # that had been configured in the UI or on the first deploy.
-            if memory is None and existing.predictor.memory is not None:
-                predictor._memory = existing.predictor.memory
+            if (
+                memory is None
+                and not applies_default_memory
+                and stored_memory is not None
+            ):
+                predictor._memory = stored_memory
             # Same for the framework, which the backend also overwrites; a null chat contract is
             # already preserved by the backend.
             if framework is None:
@@ -1513,13 +1528,37 @@ _LLM_PROVIDER_IMPORTS = {
     "langchain_anthropic": "anthropic",
     "llama_index.llms.anthropic": "anthropic",
 }
+#: Keyword arguments that point a model client at an endpoint of the agent's own.
+_LLM_ENDPOINT_KEYWORDS = frozenset(
+    {
+        "base_url",
+        "api_base",
+        "openai_api_base",
+        "azure_endpoint",
+        "anthropic_api_url",
+    }
+)
+#: Environment variables that do the same, when the source sets or reads them.
+_LLM_ENDPOINT_VARIABLES = frozenset(
+    {
+        "OPENAI_BASE_URL",
+        "OPENAI_API_BASE",
+        "ANTHROPIC_BASE_URL",
+        "AZURE_OPENAI_ENDPOINT",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+    }
+)
+#: Client classes of a provider's models served by someone else.
+_LLM_HOSTED_ELSEWHERE = ("azure", "bedrock", "vertex")
 
 
-def _detect_llm_provider(entry_abs: str) -> str | None:
-    """The model provider a local agent source imports, when it imports exactly one.
+def _detect_summarizer_provider(entry_abs: str, framework: str | None) -> str | None:
+    """The provider that may fold a local agent's conversation summary by default.
 
     Reads the source without importing it.
-    It decides which model folds the conversation summary by default, so two providers in one agent detect none rather than one picked.
+    The provider is the one the framework is tied to, or else the single one of OpenAI and Anthropic the source imports; two detect none rather than one picked.
+    A summarizer builds a client of its own for that provider's public API, so a source that points its client anywhere else detects none: the summary would carry the conversation to a service the agent itself does not use, or fail for want of a key.
     """
     providers = set()
     for path in _agent_source_files(entry_abs):
@@ -1529,32 +1568,49 @@ def _detect_llm_provider(entry_abs: str) -> str | None:
         except (OSError, SyntaxError, ValueError):
             continue
         for node in ast.walk(tree):
+            if isinstance(node, ast.keyword) and node.arg in _LLM_ENDPOINT_KEYWORDS:
+                return None
+            if (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and node.value in _LLM_ENDPOINT_VARIABLES
+            ):
+                return None
+            names = []
+            modules = []
             if isinstance(node, ast.Import):
                 modules = [alias.name for alias in node.names]
             elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
                 modules = [node.module]
-            else:
-                continue
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.Attribute):
+                names = [node.attr]
+            if any(
+                marker in name.lower()
+                for name in (*names, *modules)
+                for marker in _LLM_HOSTED_ELSEWHERE
+            ):
+                return None
             for module in modules:
                 for prefix, provider in _LLM_PROVIDER_IMPORTS.items():
                     if module == prefix or module.startswith(prefix + "."):
                         providers.add(provider)
+    if framework in _AGENT_FRAMEWORK_PROVIDERS:
+        return _AGENT_FRAMEWORK_PROVIDERS[framework]
     return providers.pop() if len(providers) == 1 else None
 
 
-def _default_agent_memory(
-    framework: str | None, llm_provider: str | None
-) -> DeploymentMemoryConfig:
-    """The memory policy of a new agent that asked for none.
+def _default_agent_memory(summarizer_provider: str | None) -> DeploymentMemoryConfig:
+    """The memory policy of an agent that asked for the default.
 
-    Every tier is on: working memory is the recorded conversation, long-term memory comes with search, and short-term memory is folded by the provider the agent already uses.
-    A framework tied to one provider names it; otherwise it is the single provider the source imports.
-    Without a provider the turns stay verbatim, since there is no model to fold with.
+    Every tier is on: working memory is the recorded conversation and long-term memory comes with search.
+    Short-term memory is folded by the given provider; without one the turns stay verbatim, since there is no model it is safe to fold with.
     """
     from hsml.deployment_memory_config import DeploymentMemoryConfig
 
-    summarize = _AGENT_FRAMEWORK_PROVIDERS.get(framework, llm_provider)
-    return DeploymentMemoryConfig(summarize=summarize, long_term=True, search=True)
+    return DeploymentMemoryConfig(
+        summarize=summarizer_provider, long_term=True, search=True
+    )
 
 
 def _trim_to_none(value: str | None) -> str | None:

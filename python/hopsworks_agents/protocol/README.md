@@ -157,11 +157,17 @@ A deployment can carry the policy instead, set in its form and injected as
 an explicit `memory=None` stays off however the deployment is configured. The
 manifest reports which it was, under `capabilities.custom.hopsworks.memory.source`.
 
-`deploy_agent` gives a new `AgentApp` agent a policy when the call names none:
-every tier on, the summary folded by the provider the code uses (`openai_agents`
-and `claude_agents` by their own, another agent by the single one of OpenAI and
-Anthropic it imports, and nothing folded when that is not clear). A redeploy
-keeps the stored policy, and `deploy_agent(..., memory=False)` deploys without.
+`deploy_agent` gives an `AgentApp` agent with no stored policy one when the call
+names none: every tier on, the summary folded by the provider the code uses
+(`openai_agents` and `claude_agents` by their own, another agent by the single
+one of OpenAI and Anthropic it imports). Nothing is folded when that is not
+clear, when the code points its client at an endpoint of its own (`base_url`,
+Azure, Bedrock, Vertex), or when the source is a git repository the SDK does not
+read: a summary carries the conversation and must not go anywhere the agent's
+own calls do not. A redeploy keeps a stored policy, `memory=True` replaces it
+with the default, and `memory=False` deploys without. Configuring memory this
+way, rather than with a store in code, is what lets `memory=False` work: a store
+built in code wins over every policy.
 
 A policy switches on every tier it does not mention, so `{"enabled": true}` gives
 semantic and episodic memory as well as the conversation itself; `"long_term":

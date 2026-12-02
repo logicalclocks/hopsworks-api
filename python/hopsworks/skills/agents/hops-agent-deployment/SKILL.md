@@ -47,16 +47,22 @@ The framework goes in two places: `AgentApp(framework=...)` in the code and the 
 
 An agent you write has all three tiers unless the user asks for a stateless one:
 
-| Tier | What it is | In the code |
+| Tier | What it is | Read or written in the handler |
 |---|---|---|
 | Working memory | the turns of this conversation, verbatim | `ctx.history` in the messages |
-| Short-term memory | older turns folded into a rolling summary | `summarize=` and `ctx.system_context()` in the system prompt |
-| Long-term memory | facts kept across conversations, and search over earlier ones | `long_term=True` and `memory_tools(framework)` in the tool list |
+| Short-term memory | older turns folded into a rolling summary | `ctx.system_context()` in the system prompt |
+| Long-term memory | facts kept across conversations, and search over earlier ones | `memory_tools(framework)` in the tool list |
 
-Write all four parts: the store on `AgentApp`, the summary in the system prompt, the history in the messages, the memory tools in the tool list.
-A store that is configured and never read remembers nothing: memory switched on records turns, and only the handler can put them in a prompt.
-`deploy_agent` gives a new `AgentApp` agent this policy by default when the code has no `memory=` (every tier, folded by the provider the code uses), so an agent that forgot the store still records; it still has to read it.
-Pass `memory=False` to `deploy_agent`, or `memory=None` to `AgentApp`, only for an agent that must be stateless.
+**Configure memory on the deployment, not in the code.** Leave `memory=` off `AgentApp`: `AgentApp` then applies the deployment's policy, and `deploy_agent` gives an agent with no stored policy one with every tier on.
+That keeps one switch for it: the deployment form, `deploy_agent(memory=DeploymentMemoryConfig(...))`, or `deploy_agent(memory=False)` for a stateless agent.
+A store built in code wins over all three, so `memory=False` would not stop it recording; build one only for an option the policy has no field for (a custom embedder or vector store, state caps), and then `memory=None` on `AgentApp` is what makes it stateless.
+
+**Name the summarizer when the agent's model is not the provider's public API.**
+The default folds with the provider the code uses (`openai_agents` and `claude_agents` their own, otherwise the single one of OpenAI and Anthropic the source imports), and with none when the code points its client at an endpoint of its own (`base_url`, Azure, Bedrock, Vertex) or comes from git: a summary carries the conversation, and must go where the agent's own calls go.
+Then pass it, for example `memory=DeploymentMemoryConfig(summarize={"provider": "openai", "base_url": "http://vllm:8000/v1", "model": "llama-3.1-8b"})` or `{"provider": "hopsworks", "deployment": "my-llm"}` for an LLM served in the project.
+
+**The handler still reads it.** Write the three reads in the table: the summary in the system prompt, the history in the messages, the memory tools in the tool list.
+Memory switched on records turns; only the handler can put them in a prompt, and a store that is never read remembers nothing.
 The smallest agent with every hook in place, to copy from, is [references/minimal-memory-agent.md](references/minimal-memory-agent.md).
 
 **A framework that keeps its own history** (a LangGraph checkpointer, a LlamaIndex chat store) keeps it in the process, and a restart or a scale to zero loses it.
@@ -73,13 +79,7 @@ Build the agent with the framework of your choice and wrap it in `AgentApp` from
 
 ```python
 # my_agent.py
-from hopsworks_agents.protocol import (
-    AgentApp,
-    AgentError,
-    ManagedMemoryService,
-    memory_tools,
-    openai_summarizer,
-)
+from hopsworks_agents.protocol import AgentApp, AgentError, memory_tools
 from langchain_openai import ChatOpenAI
 from langgraph.prebuilt import create_react_agent
 
@@ -89,10 +89,7 @@ agent_app = AgentApp(
     name="Support agent",
     description="Answers catalogue questions and handles refunds.",
     framework="langgraph",                 # picks the tracing instrumentation
-    memory=ManagedMemoryService(           # no storage to set up in a deployment
-        summarize=openai_summarizer(),     # short-term memory, on the key the agent already has
-        long_term=True,                    # long-term memory: remember / recall / forget / search
-    ),
+    # No memory= here: the deployment's policy configures it (every tier by default).
     welcome_message="How can I help?",
     suggested_prompts=["What albums do you have by Prince?"],
     tool_events=True,                      # tool calls show as progress chips in the chat
@@ -131,8 +128,7 @@ What matters in the handler:
 - In an `async def` handler read memory with the awaited forms (`ctx.ahistory()`, `ctx.asystem_context()`, `ctx.aremember(...)`); `ctx.history` and `ctx.system_context()` are for a `def` handler, since each is a database round trip that would block the event loop.
 - A `@chat` handler returning a `str` (or `AgentResponse.text(...)`) is enough when you do not stream. Only `@stream` gives token deltas in the panel.
 - **Tracing is automatic** when enabled on the deployment. Every LLM call, tool call and retrieval becomes a span; these traces are what evaluation, feedback and failure analysis read. An agent without tracing cannot be debugged or improved, so enable it.
-- **Memory set by the deployment:** a deployment carries a policy too — the default `deploy_agent` gives a new agent, the form's Agent memory card, or `deploy_agent(memory=DeploymentMemoryConfig(summarize={"provider": "hopsworks", "deployment": "my-llm"}, long_term=True))`, injected as `AGENT_MEMORY_CONFIG`. `AgentApp` applies it only when the agent passed no `memory=`, so code wins; `capabilities.custom.hopsworks.memory.source` says which it was. The handler still has to read memory, so `ctx.history` and `ctx.system_context()` stay in the prompt either way.
-- **Memory:** `memory=ManagedMemoryService(summarize=anthropic_summarizer(), long_term=True)` gives all three tiers with no storage to set up — working memory (the turns in context), short-term memory (older turns folded into a rolling summary) and long-term memory, both semantic (what the agent decides to remember, through `remember`/`recall`/`forget`) and episodic (`search` over past conversations); read it with `ctx.system_context()` and `ctx.history`, and read or write your own facts with `ctx.recall(key)` / `ctx.remember(key, value, scope="user"|"session")` / `ctx.forget(key)`, which key each scope the way `ctx.state(scope)` reads it (`app` scope is agent-wide and not a turn's to write). Match the summarizer to the key the agent already has: `openai_summarizer()` for OpenAI, `openai_summarizer(model, base_url=...)` for a vLLM/Ollama/LiteLLM-proxy endpoint, `anthropic_summarizer()` for Claude (which summarizes through Claude Code by itself on a deployment that holds the connected Claude Code login and no key; `claude_agents_summarizer()` names that path), `hopsworks_summarizer("<deployment name>")` for an LLM deployed in the same project (no key to configure); any `(previous_summary, turns) -> str` callable also works.
+- **Memory** comes from the deployment's policy, injected as `AGENT_MEMORY_CONFIG` and applied by `AgentApp` when the code passes no `memory=` (see **Every agent has memory**); `capabilities.custom.hopsworks.memory.source` says `deployment` or `code`. Read and write your own facts with `ctx.recall(key)` / `ctx.remember(key, value, scope="user"|"session")` / `ctx.forget(key)`, which key each scope the way `ctx.state(scope)` reads it (`app` scope is agent-wide and not a turn's to write). A store built in code, `ManagedMemoryService(summarize=..., long_term=True, ...)`, is for options the policy lacks; its summarizers are `openai_summarizer(model, base_url=...)`, `anthropic_summarizer()` (through Claude Code on a deployment that holds the Claude login and no key), `hopsworks_summarizer("<deployment name>")`, or any `(previous_summary, turns) -> str` callable.
 - **Embedding models never download in a pod.** Register once where there is internet with `register_sentence_transformer("all-MiniLM-L6-v2")` (a notebook or the feature pipeline that embeds the data) and load with `load_sentence_transformer("all-MiniLM-L6-v2")` in the agent; `sentence_transformer_embedder()` does the same for memory search. An unregistered model falls back to the hub with a warning; `fallback=False` forbids it.
 - **Evaluation-safe writes:** an agent that writes (refunds, tickets) checks `hopsworks_agents.protocol.evaluation.in_evaluation()` in its tools and skips the real write, so a sandboxed suite can run against the production deployment (`eval_per_request=True` on the app). A deployment that exists only to be evaluated sets `EVAL_MODE=true` instead.
 
@@ -274,7 +270,7 @@ agent = agents.deploy_agent(
     framework="langgraph",               # same value as AgentApp(framework=...)
     chat_config="hopsworks",             # AgentApp speaks the Hopsworks agent protocol
     tracing={"enabled": True},           # spans for evals, feedback and failure analysis
-    # memory: omitted, a new AgentApp agent gets every tier; False deploys without
+    # memory: omitted, an agent with no stored policy gets every tier; False deploys without
 )
 agent.start(await_running=600)
 # After editing the code: deploy_agent again, then agent.restart()
