@@ -58,6 +58,14 @@ class _ClientCallDetails(
         self.compression = compression
 
 
+def _presented_certificate(url: str) -> bytes:
+    """The certificate the server at `host:port` presents, as PEM."""
+    import ssl
+
+    host, _, port = url.rpartition(":")
+    return ssl.get_server_certificate((host.strip("[]"), int(port))).encode()
+
+
 @also_available_as("hsml.client.istio.grpc.inference_client.GRPCInferenceServerClient")
 class GRPCInferenceServerClient:
     def __init__(
@@ -67,6 +75,7 @@ class GRPCInferenceServerClient:
         path_prefix=None,
         secure=False,
         trust_store_path=None,
+        verify=True,
     ):
         channel_opt = [
             ("grpc.max_send_message_length", -1),
@@ -81,6 +90,11 @@ class GRPCInferenceServerClient:
             if trust_store_path:
                 with open(trust_store_path, "rb") as trust_store:
                     roots = trust_store.read()
+            elif not verify:
+                # gRPC has no switch for an unverified TLS channel. A client set
+                # up without verification trusts the certificate the gateway
+                # presents, which is what its REST requests amount to.
+                roots = _presented_certificate(url)
             self._channel = grpc.secure_channel(
                 url,
                 grpc.ssl_channel_credentials(root_certificates=roots),

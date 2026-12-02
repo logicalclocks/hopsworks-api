@@ -90,4 +90,7 @@ class Client(base.Client):
             serving_api_key=self._auth._token,
             secure=secure,
             trust_store_path=verify if isinstance(verify, str) else None,
+            # as the REST requests of this client: not verified when it was
+            # set up without verification
+            verify=verify is not False,
         )

@@ -292,6 +292,7 @@ class TestTheStatedAddressReachesEveryClient:
             serving_api_key="tok",
             secure=secure,
             trust_store_path=None,
+            verify=False,
         )
         # and the channel itself is the kind asked for
         from hopsworks_common.client.istio.grpc import inference_client
@@ -325,3 +326,29 @@ class TestTheStatedAddressReachesEveryClient:
         credentials.assert_called_once_with(
             root_certificates=b"-----BEGIN CERTIFICATE-----\n"
         )
+
+    def test_a_client_set_up_without_verification_trusts_what_the_gateway_presents(
+        self, mocker
+    ):
+        grpc = pytest.importorskip("grpc")
+        from hopsworks_common.client.istio.grpc import inference_client
+
+        presented = mocker.patch.object(
+            inference_client, "_presented_certificate", return_value=b"PEM"
+        )
+        credentials = mocker.patch.object(grpc, "ssl_channel_credentials")
+        mocker.patch.object(grpc, "secure_channel")
+        mocker.patch.object(inference_client, "GRPCInferenceServiceStub")
+        inference_client.GRPCInferenceServerClient(
+            url="10.0.0.120:443", serving_api_key="tok", secure=True, verify=False
+        )
+        presented.assert_called_once_with("10.0.0.120:443")
+        credentials.assert_called_once_with(root_certificates=b"PEM")
+        # verified by default: the system's authorities, nothing fetched
+        presented.reset_mock()
+        credentials.reset_mock()
+        inference_client.GRPCInferenceServerClient(
+            url="10.0.0.120:443", serving_api_key="tok", secure=True
+        )
+        presented.assert_not_called()
+        credentials.assert_called_once_with(root_certificates=None)
