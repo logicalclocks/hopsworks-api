@@ -65,10 +65,8 @@ def login_cmd(
         cfg.hostname_verification_explicit = True
 
     if cfg.internal:
-        # No external key can be verified here: the SDK always selects the pod
-        # connection in the presence of REST_ENDPOINT.
-        # A bare login can report
-        # the mounted project without writing its identity into an external profile.
+        # The SDK uses mounted credentials inside a pod.
+        # Report the mounted project without saving it to an external profile.
         connected = session.get_project(ctx)
         output.success(
             "✓ Connected to %s as %s",
@@ -80,7 +78,7 @@ def login_cmd(
     host = cfg.host or click.prompt("Hopsworks host", default=config.DEFAULT_HOST)
     host = auth.normalize_host(host)
     api_key = cfg.api_key or click.prompt("API key", hide_input=True)
-    project = cfg.project or project_flag
+    project = cfg.project
 
     try:
         project_obj = auth.verify(

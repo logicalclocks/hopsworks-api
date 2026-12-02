@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+from types import SimpleNamespace
 from unittest import mock
 
 import hopsworks
@@ -69,19 +70,24 @@ def test_headless_login_uses_root_options_and_stdin(tmp_home, monkeypatch):
     assert "fixture-key" not in result.output
 
 
-def test_headless_login_requires_project_for_multiple_memberships(
-    tmp_home, monkeypatch
-):
-    from types import SimpleNamespace
-
-    conn = mock.Mock()
-    conn._project_api._get_projects.return_value = [
-        SimpleNamespace(name=name) for name in ("one", "two")
-    ]
-    monkeypatch.setattr(hopsworks, "_make_connection", lambda **kwargs: conn)
+@pytest.fixture
+def make_connection(monkeypatch):
+    make = mock.Mock()
+    monkeypatch.setattr(hopsworks, "_make_connection", make)
     monkeypatch.setattr(hopsworks, "_hw_connection", None)
     monkeypatch.setattr(hopsworks, "_connected_project", None)
     monkeypatch.setattr(hopsworks, "logout", mock.Mock())
+    monkeypatch.setattr(hopsworks, "_set_active_project", mock.Mock())
+    monkeypatch.setattr(hopsworks, "_initialize_module_apis", mock.Mock())
+    return make
+
+
+def test_headless_login_requires_project_for_multiple_memberships(
+    tmp_home, make_connection
+):
+    make_connection.return_value._project_api._get_projects.return_value = [
+        SimpleNamespace(name=name) for name in ("one", "two")
+    ]
     result = CliRunner().invoke(
         cli,
         ["--host", "fixture.invalid", "--api-key-stdin", "login"],
@@ -112,19 +118,13 @@ def test_login_in_pod_refuses_unverified_external_credentials(tmp_home, monkeypa
     ("flag", "env", "expected"),
     [("--verify", "false", True), ("--no-verify", "true", False)],
 )
-def test_explicit_tls_reaches_connection(tmp_home, monkeypatch, flag, env, expected):
-    from types import SimpleNamespace
-
+def test_explicit_tls_reaches_connection(
+    tmp_home, monkeypatch, make_connection, flag, env, expected
+):
     monkeypatch.setenv("HOPSWORKS_HOSTNAME_VERIFICATION", env)
-    conn = mock.Mock()
-    conn._project_api._get_project.return_value = SimpleNamespace(name="desk")
-    make = mock.Mock(return_value=conn)
-    monkeypatch.setattr(hopsworks, "_make_connection", make)
-    monkeypatch.setattr(hopsworks, "_hw_connection", None)
-    monkeypatch.setattr(hopsworks, "_connected_project", None)
-    monkeypatch.setattr(hopsworks, "logout", mock.Mock())
-    monkeypatch.setattr(hopsworks, "_set_active_project", mock.Mock())
-    monkeypatch.setattr(hopsworks, "_initialize_module_apis", mock.Mock())
+    make_connection.return_value._project_api._get_project.return_value = (
+        SimpleNamespace(name="desk")
+    )
     result = CliRunner().invoke(
         cli,
         [
@@ -140,7 +140,7 @@ def test_explicit_tls_reaches_connection(tmp_home, monkeypatch, flag, env, expec
         input="fixture-key\n",
     )
     assert result.exit_code == 0, result.output
-    assert make.call_args.kwargs["hostname_verification"] is expected
+    assert make_connection.call_args.kwargs["hostname_verification"] is expected
     assert os.environ["HOPSWORKS_HOSTNAME_VERIFICATION"] == env
 
 

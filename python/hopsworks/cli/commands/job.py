@@ -187,9 +187,7 @@ def _job_config(
         "",
         "org.apache.spark.deploy.PythonRunner",
     }:
-        # The backend classifies the job by mainClass.
-        # A project default for
-        # Python would make the backend validate the JAR as a Python script.
+        # The backend treats a JAR with the default PythonRunner class as a Python script.
         raise click.UsageError(
             "Set --main-class to the JVM entry class of the Spark JAR."
         )

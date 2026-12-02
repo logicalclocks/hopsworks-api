@@ -102,30 +102,30 @@ def login(
     """
     import hopsworks  # noqa: PLC0415 - intentionally lazy
 
-    kwargs: dict[str, Any] = {
-        "engine": engine or "python",
-        "hostname_verification": hostname_verification,
-    }
+    engine = engine or "python"
     _check_mounted_credentials(internal, host, api_key_value)
-    if not internal:
-        kwargs.update(_endpoint(host))
-        if api_key_value:
-            kwargs["api_key_value"] = api_key_value
-    if project:
-        kwargs["project"] = project
     tls_env = os.environ.get("HOPSWORKS_HOSTNAME_VERIFICATION")
     if (
         not internal
         and tls_env is not None
         and _env_truthy(tls_env) != hostname_verification
     ):
-        # login() rereads this environment variable after it receives our explicit
-        # option.
-        # Connection accepts the resolved TLS choice directly.
+        # The SDK login function rereads the environment and would override the CLI flag.
         connected = _external_login(
-            host, api_key_value, project, kwargs["engine"], hostname_verification
+            host, api_key_value, project, engine, hostname_verification
         )
     else:
+        kwargs: dict[str, Any] = {
+            "engine": engine,
+            "hostname_verification": hostname_verification,
+        }
+        if not internal:
+            _, hostname, port = _endpoint(host)
+            kwargs.update(host=hostname, port=port)
+            if api_key_value:
+                kwargs["api_key_value"] = api_key_value
+        if project:
+            kwargs["project"] = project
         connected = _quiet_login(hopsworks, kwargs)
     if project and getattr(connected, "name", None) != project:
         raise ValueError(
@@ -134,12 +134,10 @@ def login(
     return connected
 
 
-def _endpoint(host: str) -> dict[str, Any]:
+def _endpoint(host: str) -> tuple[str, str | None, int]:
     parsed = urllib.parse.urlsplit(normalize_host(host))
-    return {
-        "host": parsed.hostname,
-        "port": parsed.port or (80 if parsed.scheme == "http" else 443),
-    }
+    port = parsed.port or (80 if parsed.scheme == "http" else 443)
+    return parsed.scheme, parsed.hostname, port
 
 
 def _check_mounted_credentials(
@@ -152,20 +150,20 @@ def _check_mounted_credentials(
         raise ValueError(
             "This process uses mounted Hopsworks credentials. Run external API-key login outside the pod."
         )
-    if host and (
-        _endpoint(host) != _endpoint(mounted)
-        or urllib.parse.urlsplit(normalize_host(host)).scheme
-        != urllib.parse.urlsplit(normalize_host(mounted)).scheme
-    ):
+    if host and _endpoint(host) != _endpoint(mounted):
         raise ValueError(f"Requested host {host!r} differs from the mounted endpoint.")
 
 
 def _external_options(host: str, api_key: str | None) -> dict[str, Any]:
-    options = _endpoint(host)
-    options["api_key_value"] = api_key
-    if options["port"] == 443 and "HOPSWORKS_PORT" in os.environ:
-        options["port"] = int(os.environ["HOPSWORKS_PORT"])
-    options["trust_store_path"] = os.environ.get("HOPSWORKS_TRUST_STORE_PATH")
+    _, hostname, port = _endpoint(host)
+    if port == 443 and "HOPSWORKS_PORT" in os.environ:
+        port = int(os.environ["HOPSWORKS_PORT"])
+    options = {
+        "host": hostname,
+        "port": port,
+        "api_key_value": api_key,
+        "trust_store_path": os.environ.get("HOPSWORKS_TRUST_STORE_PATH"),
+    }
     if "HOPSWORKS_CERT_FOLDER" in os.environ:
         options["cert_folder"] = os.environ["HOPSWORKS_CERT_FOLDER"]
     return options
@@ -227,9 +225,7 @@ def project_teams(cfg: HopsConfig) -> list[dict[str, Any]]:
     _check_mounted_credentials(cfg.internal, cfg.host, cfg.api_key)
     if not cfg.internal:
         options.update(_external_options(cfg.host or "", cfg.api_key))
-    # Construction connects immediately.
-    # Entering the SDK context manager
-    # would try to connect the same instance a second time.
+    # The constructor connects immediately, so only the matching close is needed.
     connection = Connection(**options)
     try:
         return connection._project_api._get_project_teams() or []

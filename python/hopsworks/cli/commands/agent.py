@@ -282,17 +282,13 @@ def agent_query(
     agent = _get_agent(ctx, name)
     try:
         config = _predictor_attr(agent, "chat_config", None) or {}
-        field = config.get("message_field_name")
-        mapped = (
-            config.get("protocol") in {"simple", "generic"}
-            and isinstance(payload, dict)
-            and isinstance(payload.get(field), str)
+        if not isinstance(payload, dict):
+            raise ValueError("An agent chat request must be a JSON object.")
+        # An agent can use "inputs" or "instances" as its mapped text field.
+        mapped_text = config.get("protocol") in {"simple", "generic"} and isinstance(
+            payload.get(config.get("message_field_name")), str
         )
-        if (
-            isinstance(payload, dict)
-            and not mapped
-            and ("instances" in payload or "inputs" in payload)
-        ):
+        if not mapped_text and ("instances" in payload or "inputs" in payload):
             response = agent.predict(data=payload)
         else:
             response = _query_chat(session.get_project(ctx), agent, payload, config)
@@ -333,12 +329,37 @@ def _discover_chat(agent: Any) -> dict[str, str]:
     return {"protocol": "hopsworks", "path": "/v1/chat"}
 
 
-def _query_chat(project: Any, deployment: Any, payload: Any, config: dict) -> Any:
+def _mapped_chat_request(config: dict, body: dict) -> tuple[str, dict | None, dict]:
+    """Place the message and configured defaults in the endpoint's body or query string."""
+    path = config.get("path")
+    field = config.get("message_field_name")
+    location = config.get("message_field_in")
+    if not path or not field or location not in {"body", "query"}:
+        raise ValueError(
+            "The agent chat mapping requires a path, message field name and location."
+        )
+    if field not in body and "prompt" in body:
+        body[field] = body.pop("prompt")
+    extra_body = config.get("extra_body") or {}
+    extra_query = config.get("extra_query") or {}
+    session_id = str(uuid.uuid4())
+    params = {
+        key: body.pop(key, session_id if value == "$SESSION" else value)
+        for key, value in extra_query.items()
+    }
+    if location == "query" and field in body:
+        params[field] = body.pop(field)
+    for key, value in extra_body.items():
+        body.setdefault(key, session_id if value == "$SESSION" else value)
+    if location == "query" and not body:
+        return path, None, params
+    return path, body, params
+
+
+def _query_chat(project: Any, deployment: Any, payload: dict, config: dict) -> Any:
     from hopsworks_agents.eval.sdk.agent import DEFAULT_CHAT_PATH, Agent
     from requests.exceptions import JSONDecodeError as ResponseJSONDecodeError
 
-    if not isinstance(payload, dict):
-        raise ValueError("An agent chat request must be a JSON object.")
     client = project.get_agent_serving()
     agent = Agent(
         client,
@@ -366,28 +387,7 @@ def _query_chat(project: Any, deployment: Any, payload: Any, config: dict) -> An
         body.setdefault("model", agent.name)
         path = config.get("path") or "/v1/chat/completions"
     elif protocol in {"simple", "generic"}:
-        path = config.get("path")
-        field = config.get("message_field_name")
-        location = config.get("message_field_in")
-        if not path or not field or location not in {"body", "query"}:
-            raise ValueError(
-                "The agent chat mapping requires a path, message field name and location."
-            )
-        if field not in body and "prompt" in body:
-            body[field] = body.pop("prompt")
-        extra_body = config.get("extra_body") or {}
-        extra_query = config.get("extra_query") or {}
-        session_id = str(uuid.uuid4())
-        params = {
-            key: body.pop(key, session_id if value == "$SESSION" else value)
-            for key, value in extra_query.items()
-        }
-        if location == "query" and field in body:
-            params[field] = body.pop(field)
-        for key, value in extra_body.items():
-            body.setdefault(key, session_id if value == "$SESSION" else value)
-        if location == "query" and not body:
-            body = None
+        path, body, params = _mapped_chat_request(config, body)
     else:
         raise ValueError(f"Unsupported agent chat protocol '{protocol}'.")
     try:
@@ -398,10 +398,8 @@ def _query_chat(project: Any, deployment: Any, payload: Any, config: dict) -> An
             "POST", segments, json=body, params=params, timeout=120
         )
     except ResponseJSONDecodeError as exc:
-        # The SDK decodes every nonempty successful response as JSON.
-        # Mapped
-        # handlers may return text, and OpenAI can return server-sent events.
-        # Requests keeps that exact response text on its decoding exception.
+        # The SDK tries to decode text and event streams as JSON.
+        # Requests preserves the original response in the decoding error.
         if protocol in {"simple", "generic"} or (
             protocol == "openai" and body.get("stream") is True
         ):
