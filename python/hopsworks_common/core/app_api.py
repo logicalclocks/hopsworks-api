@@ -441,13 +441,20 @@ class AppApi:
         return client._get_instance()._send_request("GET", self._tables_path(app_name))
 
     def _register_table(
-        self, app_name: str, table_name: str, definition: str | None = None
+        self,
+        app_name: str,
+        table_name: str,
+        definition: str | None = None,
+        in_memory: bool = False,
     ) -> dict:
-        """Register a table of the app, and create it on disk from `definition` when given; idempotent."""
+        """Register a table of the app, and create it from `definition` when given, on disk or with `in_memory` in memory; idempotent."""
         headers = {"content-type": "application/json"}
-        body = {"name": table_name}
+        body: dict = {"name": table_name}
         if definition is not None:
             body["definition"] = definition
+            # Left out when False: the request then reads as it did before the option existed.
+            if in_memory:
+                body["inMemory"] = True
         return client._get_instance()._send_request(
             "POST",
             self._tables_path(app_name),
