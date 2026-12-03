@@ -37,7 +37,7 @@ def _use_python_engine(monkeypatch):
 
 
 def _batch_view(mock_project, query=None, transformations=()):
-    """Serve a real feature view that the SDK itself initialized for batch scoring.
+    """Serve a real feature view, which the CLI initializes for batch scoring through the SDK.
 
     The CLI's bounded read uses private SDK attributes.
     The tests never write those names: the SDK constructor and `init_batch_scoring` set them.
@@ -53,7 +53,6 @@ def _batch_view(mock_project, query=None, transformations=()):
         version=1,
         transformation_functions=list(transformations),
     )
-    view.init_batch_scoring(training_dataset_version=3)
     mock_project.get_feature_store.return_value.get_feature_view.return_value = view
     return view
 
@@ -144,7 +143,8 @@ def test_feature_view_query_limit_reaches_reader(
     )
     call = batch_query.call_args
     assert call.args[:4] == ("events_fv", 1, 1772409600000, None)
-    assert call.kwargs["training_dataset_version"] == 3
+    # A new feature view is initialized like `get_batch_data` does, without a training dataset version.
+    assert call.kwargs["training_dataset_version"] is None
     assert not any(
         call.kwargs[k]
         for k in (

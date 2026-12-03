@@ -743,9 +743,9 @@ def _read_bounded_batch(
     from hsfs.hopsworks_udf import UDFExecutionMode
 
     # Use the full read's inference projection and trained transformation graph.
+    # `get_batch_data` initializes batch scoring on first use, and each command fetches a new feature view.
+    fv.init_batch_scoring()
     server = fv._batch_scoring_server
-    if not server._serving_initialized:
-        fv.init_batch_scoring()
     engine = fv._feature_view_engine
     engine._check_feature_group_accessibility(fv)
     query = engine._get_batch_query(
@@ -767,9 +767,8 @@ def _read_bounded_batch(
         query = query.limit(source_limit)
     frame = query.read(dataframe_type="pandas")
     if graph is not None and graph.nodes:
-        frame = engine._apply_transformations(
-            graph, frame, online=False, n_processes=fv._transformation_n_processes
-        )
+        # Batch scoring initialized without `n_processes` transforms in this process.
+        frame = engine._apply_transformations(graph, frame, online=False)
     return frame.head(source_limit)
 
 
