@@ -251,6 +251,33 @@ def print_frame(frame: Any, *, format_cell: Callable[[Any], Any] | None = None) 
     )
 
 
+# The digits below a millisecond of each NumPy time unit finer than a second.
+_SUB_MILLISECOND_DIGITS = {"ms": 0, "us": 3, "ns": 6}
+
+
+def _epoch_millis_text(value: Any) -> str:
+    """A time as milliseconds since the epoch, or a duration in milliseconds, keeping every fractional digit."""
+    from datetime import timedelta
+
+    import numpy as np
+    import pandas as pd
+
+    if isinstance(value, (timedelta, np.timedelta64)):
+        native = pd.Timedelta(value).asm8
+    else:
+        native = pd.Timestamp(value).asm8
+    unit = np.datetime_data(native.dtype)[0]
+    ticks = int(native.astype("int64"))
+    if unit == "s":
+        return str(ticks * 1000)
+    digits = _SUB_MILLISECOND_DIGITS[unit]
+    whole, fraction = divmod(abs(ticks), 10**digits)
+    sign = "-" if ticks < 0 else ""
+    if not fraction:
+        return f"{sign}{whole}"
+    return f"{sign}{whole}.{fraction:0{digits}d}"
+
+
 def _exact_json_records(frame: Any, names: list[str], separator: str) -> str:
     """Encode records whose decimals, timestamps or nested values need special handling."""
     from datetime import date, timedelta
@@ -265,35 +292,15 @@ def _exact_json_records(frame: Any, names: list[str], separator: str) -> str:
         if isinstance(value, np.ndarray):
             return encode(list(value) if value.ndim else value[()])
         if isinstance(value, (list, tuple)):
-            return "[" + ",".join(encode(item) for item in value) + "]"
+            items = [encode(item) for item in value]
+            return "[" + ",".join(items) + "]"
         if isinstance(value, dict):
-            return (
-                "{"
-                + ",".join(
-                    json.dumps(str(k)) + ":" + encode(v) for k, v in value.items()
-                )
-                + "}"
-            )
+            members = [json.dumps(str(k)) + ":" + encode(v) for k, v in value.items()]
+            return "{" + ",".join(members) + "}"
         if value is None or pd.isna(value):
             return "null"
         if isinstance(value, (date, np.datetime64, timedelta, np.timedelta64)):
-            instant = (
-                pd.Timedelta(value)
-                if isinstance(value, (timedelta, np.timedelta64))
-                else pd.Timestamp(value)
-            )
-            native = instant.asm8
-            unit = np.datetime_data(native.dtype)[0]
-            ticks = int(native.astype("int64"))
-            if unit == "s":
-                return str(ticks * 1000)
-            digits = {"ms": 0, "us": 3, "ns": 6}[unit]
-            whole, fraction = divmod(abs(ticks), 10**digits)
-            sign = "-" if ticks < 0 else ""
-            result = f"{sign}{whole}"
-            if fraction:
-                result += f".{fraction:0{digits}d}"
-            return result
+            return _epoch_millis_text(value)
         if isinstance(value, np.generic):
             value = value.item()
         if isinstance(value, float) and not np.isfinite(value):
@@ -303,31 +310,63 @@ def _exact_json_records(frame: Any, names: list[str], separator: str) -> str:
         return json.dumps(value, default=str, allow_nan=False)
 
     keys = [json.dumps(name) + ":" for name in names]
-    records = (
-        "{"
-        + ",".join(key + encode(value) for key, value in zip(keys, row, strict=True))
-        + "}"
-        for row in frame.itertuples(index=False, name=None)
-    )
+    records = []
+    for row in frame.itertuples(index=False, name=None):
+        members = [key + encode(value) for key, value in zip(keys, row, strict=True)]
+        records.append("{" + ",".join(members) + "}")
     return separator.join(records)
+
+
+# How many rows are encoded at a time, which bounds the memory of a large export.
+_CHUNK_ROWS = 8192
+# The column kinds pandas writes exactly; it caps floats at 15 digits.
+_PANDAS_EXACT_KINDS = frozenset({"i", "u", "b", "U", "string", "empty", "boolean"})
+_COMPACT_JSON = json.JSONEncoder(separators=(",", ":"), allow_nan=False)
+
+
+def _column_kinds(frame: Any) -> set[str]:
+    """The NumPy kind of each column, or for an object column the inferred type of its values."""
+    import pandas as pd
+
+    kinds = set()
+    for _, series in frame.items():
+        if series.dtype.kind == "O":
+            kinds.add(pd.api.types.infer_dtype(series, skipna=True))
+        else:
+            kinds.add(series.dtype.kind)
+    return kinds
+
+
+def _float_records_json(chunk: Any, names: list[str], lines: bool) -> str:
+    """Encode records through Python's encoder, which keeps every digit of a float, with NaN and infinities as null."""
+    import numpy as np
+
+    missing = chunk.isna() | chunk.isin([np.inf, -np.inf])
+    values = chunk.copy(deep=False)
+    for column in chunk.columns[missing.any()]:
+        values[column] = chunk[column].astype(object).mask(missing[column], None)
+    values.columns = names
+    records = values.to_dict("records")
+    if lines:
+        return "\n".join(map(_COMPACT_JSON.encode, records))
+    return _COMPACT_JSON.encode(records)[1:-1]
+
+
+def _encode_chunk(chunk: Any, kinds: set[str], names: list[str], lines: bool) -> str:
+    """The JSON text of a chunk's records, without the brackets of the enclosing list."""
+    if kinds <= _PANDAS_EXACT_KINDS:
+        text = chunk.to_json(orient="records", lines=lines)
+        return text.removesuffix("\n") if lines else text[1:-1]
+    if kinds <= _PANDAS_EXACT_KINDS | {"f"}:
+        return _float_records_json(chunk, names, lines)
+    return _exact_json_records(chunk, names, "\n" if lines else ",")
 
 
 def _write_frame_json(frame: Any, path: Path | TextIO, *, lines: bool) -> None:
     """Write JSON in batches, preserving exact numbers and fractional milliseconds."""
-    import numpy as np
-    import pandas as pd
-
     names = _record_columns(frame)
-    kinds = {
-        pd.api.types.infer_dtype(series, skipna=True)
-        if series.dtype.kind == "O"
-        else series.dtype.kind
-        for _, series in frame.items()
-    }
-    # Pandas writes these types exactly but caps floats at 15 digits.
-    pandas_types = {"i", "u", "b", "U", "string", "empty", "boolean"}
+    kinds = _column_kinds(frame)
     separator = "\n" if lines else ","
-    encoder = json.JSONEncoder(separators=(",", ":"), allow_nan=False)
     destination = (
         path.open("w", encoding="utf-8")
         if isinstance(path, Path)
@@ -336,27 +375,9 @@ def _write_frame_json(frame: Any, path: Path | TextIO, *, lines: bool) -> None:
     with destination as stream:
         if not lines:
             stream.write("[")
-        for offset in range(0, len(frame), 8192):
-            chunk = frame.iloc[offset : offset + 8192]
-            if kinds <= pandas_types:
-                text = chunk.to_json(orient="records", lines=lines)
-                text = text.removesuffix("\n") if lines else text[1:-1]
-            elif kinds <= pandas_types | {"f"}:
-                missing = chunk.isna() | chunk.isin([np.inf, -np.inf])
-                values = chunk.copy(deep=False)
-                for column in chunk.columns[missing.any()]:
-                    values[column] = (
-                        chunk[column].astype(object).mask(missing[column], None)
-                    )
-                values.columns = names
-                records = values.to_dict("records")
-                text = (
-                    separator.join(map(encoder.encode, records))
-                    if lines
-                    else encoder.encode(records)[1:-1]
-                )
-            else:
-                text = _exact_json_records(chunk, names, separator)
+        for offset in range(0, len(frame), _CHUNK_ROWS):
+            chunk = frame.iloc[offset : offset + _CHUNK_ROWS]
+            text = _encode_chunk(chunk, kinds, names, lines)
             if offset:
                 stream.write(separator)
             stream.write(text)
@@ -392,43 +413,62 @@ def _export_destination(path: str, suffix: str):
         os.replace(staged, destination)
 
 
+def _columns_to_retype(frame: Any, schema: Any, empty: bool) -> list[int]:
+    """The columns whose type pandas may have lost.
+
+    A sparse sample can lose the types of decimals, lists and structs in object columns.
+    Pandas can also promote integers with missing values to floats.
+    """
+    if empty or frame.empty:
+        return list(range(len(frame.columns)))
+    indexes = []
+    for index, (_, series) in enumerate(frame.items()):
+        if _type_may_be_lost(series, schema.field(index)):
+            indexes.append(index)
+    return indexes
+
+
+def _type_may_be_lost(series: Any, field: Any) -> bool:
+    import pyarrow as pa
+
+    if series.dtype.kind == "O":
+        return not pa.types.is_string(field.type)
+    return series.dtype.kind == "f" and series.hasnans
+
+
+def _declared_arrow_type(offline_type: str | None) -> Any:
+    """The Arrow type of a feature's declared offline type, None without one that converts."""
+    from hopsworks_common.client.exceptions import FeatureStoreException
+    from hopsworks_common.core.type_systems import _convert_offline_type_to_pyarrow_type
+
+    if offline_type is None:
+        return None
+    try:
+        return _convert_offline_type_to_pyarrow_type(offline_type)
+    except FeatureStoreException:
+        return None
+
+
 def _parquet_schema(frame: Any, parquet_features: Callable | None, empty: bool) -> Any:
     """Fill pandas' missing type information from the projected feature declarations."""
     import pyarrow as pa
-    from hopsworks_common.client.exceptions import FeatureStoreException
-    from hopsworks_common.core.type_systems import _convert_offline_type_to_pyarrow_type
 
     schema = pa.Schema.from_pandas(frame, preserve_index=False)
     if parquet_features is None:
         return schema if empty else None
     original = schema
-    # A sparse sample can lose the types of decimals, lists and structs in object columns.
-    # Pandas can also promote integers with missing values to floats.
-    missing = {
-        index
-        for index, (_, series) in enumerate(frame.items())
-        if empty
-        or frame.empty
-        or (
-            series.dtype.kind == "O"
-            and not pa.types.is_string(schema.field(index).type)
-        )
-        or (series.dtype.kind == "f" and series.hasnans)
-    }
+    missing = _columns_to_retype(frame, schema, empty)
     if missing:
         types = {f.name: f.type for f in parquet_features() if f.type}
         for index in missing:
             field = schema.field(index)
-            if field.name in types:
-                try:
-                    dtype = _convert_offline_type_to_pyarrow_type(types[field.name])
-                except FeatureStoreException:
-                    continue
-                # The SDK's "timestamp" omits the physical unit and timezone.
-                if not (
-                    pa.types.is_timestamp(dtype) and pa.types.is_timestamp(field.type)
-                ):
-                    schema = schema.set(index, field.with_type(dtype))
+            dtype = _declared_arrow_type(types.get(field.name))
+            if dtype is None:
+                continue
+            # The SDK's "timestamp" omits the physical unit and timezone.
+            if pa.types.is_timestamp(dtype) and pa.types.is_timestamp(field.type):
+                continue
+            schema = schema.set(index, field.with_type(dtype))
     return schema if empty or schema != original else None
 
 

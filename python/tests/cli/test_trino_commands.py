@@ -47,7 +47,8 @@ def test_query_renders_a_table_and_closes_the_connection(trino_api):
     result = CliRunner().invoke(cli, ["trino", "query", "select 1;"])
     assert result.exit_code == 0, result.output
     assert cursor.executed == ["select 1"]
-    assert "NAME" in result.output and "SIZE" in result.output
+    assert "NAME" in result.output
+    assert "SIZE" in result.output
     assert "b" in result.output
     trino_api.connect.return_value.close.assert_called_once()
 

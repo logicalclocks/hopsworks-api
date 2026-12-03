@@ -99,7 +99,7 @@ Rerun the `example_queries` and `reconcile` checks after the refresh, record eve
 A mart with a failing check is not `built`: fix it, or ask the user, and do not start its dashboards.
 **Semantic layer.**
 For a mart with `semantic_models:`, register and test its semantic project as described in the Semantic layer section of `references/gold-marts.md`.
-Record the project ID from `hops --json semantic show <name>` in the mart’s `semantic_project.id`.
+Record the project ID from `hops --json semantic show <name>` in the mart's `semantic_project.id`.
 
 ### dashboards
 

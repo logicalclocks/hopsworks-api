@@ -7,6 +7,7 @@ from unittest import mock
 
 import pytest
 from click.testing import CliRunner
+from hopsworks.cli.commands import files
 from hopsworks.cli.main import cli
 from hopsworks_common.core.dataset import Dataset
 from hopsworks_common.core.dataset_api import DatasetApi
@@ -35,19 +36,27 @@ def _file(name, size=1, directory="/Projects/demo/Resources"):
     return {"name": name, "path": f"{directory}/{name}", "dir": False, "size": size}
 
 
-@pytest.mark.parametrize("count", [0, 1000, 1001])
-def test_list_pages_until_a_short_page(dataset_api, count):
+PAGE = files._PAGE_SIZE
+
+
+@pytest.mark.parametrize(
+    ("count", "offsets"),
+    [(0, [0]), (PAGE, [0, PAGE]), (PAGE + 1, [0, PAGE])],
+    ids=["empty", "one-full-page", "two-pages"],
+)
+def test_list_pages_until_a_short_page(dataset_api, count, offsets):
     entries = _inodes(*(_file(f"f{i}") for i in range(count)))
-    dataset_api._list_entries.side_effect = lambda path, offset, limit: entries[
-        offset : offset + limit
-    ]
+
+    def list_entries(path, offset, limit):
+        return entries[offset : offset + limit]
+
+    dataset_api._list_entries.side_effect = list_entries
     result = CliRunner().invoke(cli, ["--json", "files", "list", "Resources"])
     assert result.exit_code == 0, result.output
     rows = json.loads(result.output)
     assert [row["NAME"] for row in rows] == [f"/Resources/f{i}" for i in range(count)]
-    assert [c.kwargs["offset"] for c in dataset_api._list_entries.call_args_list] == (
-        [0, 1000] if count >= 1000 else [0]
-    )
+    calls = dataset_api._list_entries.call_args_list
+    assert [call.kwargs["offset"] for call in calls] == offsets
 
 
 def test_list_reports_a_failure(dataset_api):
@@ -90,7 +99,7 @@ def test_list_of_the_project_root_shows_its_datasets(dataset_api):
     assert json.loads(result.output) == [
         {"NAME": "/Resources", "KIND": "dir", "SIZE": "-"}
     ]
-    dataset_api._list_entries.assert_called_once_with("/", offset=0, limit=1000)
+    dataset_api._list_entries.assert_called_once_with("/", offset=0, limit=PAGE)
 
 
 @pytest.mark.parametrize(

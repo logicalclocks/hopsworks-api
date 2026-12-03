@@ -17,6 +17,8 @@ from hopsworks_common.job import Job
 from hopsworks_common.job_schedule import JobSchedule
 from hopsworks_common.user import User
 
+from tests.cli.helpers import invoke, set_outcome
+
 
 NEW_YEAR_MS = 1767225600000
 
@@ -73,7 +75,8 @@ def ingest(job_api):
 
 
 def _invoke(*args, **kwargs):
-    return CliRunner().invoke(cli, ["job", *args], **kwargs)
+    """Run `hops job <args>`."""
+    return invoke("job", *args, **kwargs)
 
 
 # region List and info
@@ -115,7 +118,8 @@ def test_list_shows_a_dash_for_a_missing_creator(job_api):
     job_api.get_jobs.return_value = [job]
     result = _invoke("list")
     assert result.exit_code == 0, result.output
-    assert "ingest" in result.output and " - " in result.output
+    assert "ingest" in result.output
+    assert " - " in result.output
 
 
 def test_list_reports_a_failure(job_api):
@@ -130,7 +134,8 @@ def test_info_shows_the_job(ingest):
     ingest.get_tags.return_value = {"owner": "data"}
     result = _invoke("info", "ingest")
     assert result.exit_code == 0, result.output
-    assert "Ingests." in result.output and "Every night." not in result.output
+    assert "Ingests." in result.output
+    assert "Every night." not in result.output
     assert "2026-01-01T00:00:00Z" in result.output
     assert "owner" in result.output
 
@@ -158,16 +163,17 @@ def test_info_as_json(job_api, creator, expected):
 
 
 @pytest.mark.parametrize(
-    "verb",
+    "args",
     [
-        ["info"],
-        ["history"],
-        ["unschedule"],
-        ["delete", "--yes"],
-        ["tags"],
-        ["schedule-info"],
-        ["run"],
+        ["info", "ghost"],
+        ["history", "ghost"],
+        ["unschedule", "ghost"],
+        ["delete", "ghost", "--yes"],
+        ["tags", "ghost"],
+        ["schedule-info", "ghost"],
+        ["run", "ghost"],
     ],
+    ids=lambda args: args[0],
 )
 @pytest.mark.parametrize(
     ("found", "message"),
@@ -177,12 +183,9 @@ def test_info_as_json(job_api, creator, expected):
     ],
     ids=["missing", "failing"],
 )
-def test_a_missing_or_unreadable_job_is_not_found(job_api, verb, found, message):
-    if isinstance(found, Exception):
-        job_api.get_job.side_effect = found
-    else:
-        job_api.get_job.return_value = found
-    result = _invoke(verb[0], "ghost", *verb[1:])
+def test_a_missing_or_unreadable_job_is_not_found(job_api, args, found, message):
+    set_outcome(job_api.get_job, found)
+    result = _invoke(*args)
     assert result.exit_code == 1
     assert message in result.output
 
@@ -267,22 +270,30 @@ def test_deploy_reports_a_failing_schedule(job_api):
     assert "Schedule failed: invalid cron" in result.output
 
 
-@pytest.mark.parametrize("as_json", [False, True])
-def test_deploy_reports_the_job_or_its_run(job_api, as_json):
+def _deployable(job_api) -> None:
+    """Make `deploy` create the job `ingest`, whose run is execution 9."""
     job = _job()
     job.run.return_value = _execution(9)
     job_api.create_job.return_value = job
-    flags = ["--json"] if as_json else []
-    result = _invoke("deploy", "ingest", "Resources/ingest.py", *flags)
-    assert result.exit_code == 0, result.output
-    if as_json:
-        assert json.loads(result.stdout) == {"id": 1, "name": "ingest"}
-    run = _invoke("deploy", "ingest", "Resources/ingest.py", "--run", *flags)
+
+
+def test_deploy_reports_the_job_or_its_run(job_api):
+    _deployable(job_api)
+    deployed = _invoke("deploy", "ingest", "Resources/ingest.py")
+    assert deployed.exit_code == 0, deployed.output
+    run = _invoke("deploy", "ingest", "Resources/ingest.py", "--run")
     assert run.exit_code == 0, run.output
-    if as_json:
-        assert json.loads(run.stdout)["id"] == 9
-    else:
-        assert "Started ingest (execution #9, state=FINISHED)" in run.output
+    assert "Started ingest (execution #9, state=FINISHED)" in run.output
+
+
+def test_deploy_reports_the_job_or_its_run_as_json(job_api):
+    _deployable(job_api)
+    deployed = _invoke("deploy", "ingest", "Resources/ingest.py", "--json")
+    assert deployed.exit_code == 0, deployed.output
+    assert json.loads(deployed.stdout) == {"id": 1, "name": "ingest"}
+    run = _invoke("deploy", "ingest", "Resources/ingest.py", "--run", "--json")
+    assert run.exit_code == 0, run.output
+    assert json.loads(run.stdout)["id"] == 9
 
 
 # endregion
@@ -339,10 +350,7 @@ def test_stop_stops_the_latest_execution(ingest):
 )
 @pytest.mark.parametrize("verb", ["stop", "logs"])
 def test_stop_and_logs_need_an_execution(ingest, verb, executions, message):
-    if isinstance(executions, Exception):
-        ingest.get_executions.side_effect = executions
-    else:
-        ingest.get_executions.return_value = executions
+    set_outcome(ingest.get_executions, executions)
     result = _invoke(verb, "ingest")
     assert result.exit_code == 1
     assert message in result.output
@@ -474,15 +482,19 @@ def test_schedule_info_json_without_a_schedule_is_null(ingest):
     assert json.loads(result.stdout) is None
 
 
-@pytest.mark.parametrize("as_json", [False, True])
-def test_schedule_info_shows_the_schedule(job_api, as_json):
+def test_schedule_info_shows_the_schedule(job_api):
     _scheduled(job_api)
-    result = _invoke("schedule-info", "ingest", *(["--json"] if as_json else []))
+    result = _invoke("schedule-info", "ingest")
     assert result.exit_code == 0, result.output
-    if as_json:
-        assert json.loads(result.stdout)["cronExpression"] == "0 0 0 * * ?"
-    else:
-        assert "0 0 0 * * ?" in result.output and "True" in result.output
+    assert "0 0 0 * * ?" in result.output
+    assert "True" in result.output
+
+
+def test_schedule_info_shows_the_schedule_as_json(job_api):
+    _scheduled(job_api)
+    result = _invoke("schedule-info", "ingest", "--json")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["cronExpression"] == "0 0 0 * * ?"
 
 
 def test_unschedule_reports_a_failure(ingest):

@@ -10,9 +10,7 @@ import pytest
 from hopsworks.cli import git_sync, output
 from hopsworks.core import dataset_api
 
-
-def _run(returncode=0, stdout="", stderr=""):
-    return subprocess.CompletedProcess([], returncode, stdout=stdout, stderr=stderr)
+from tests.cli.helpers import completed, set_outcome
 
 
 def _state(url="git@github.com:org/repo.git", root="/tmp/repo"):
@@ -46,7 +44,7 @@ def test_generate_key_creates_a_private_ssh_dir(tmp_path, monkeypatch):
 
     def keygen(args, **kwargs):
         Path(args[-1]).write_text("private")
-        return _run()
+        return completed()
 
     monkeypatch.setattr(git_sync.subprocess, "run", keygen)
     assert git_sync._generate_key(key) is True
@@ -54,13 +52,13 @@ def test_generate_key_creates_a_private_ssh_dir(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "run",
-    [
-        mock.Mock(side_effect=OSError("no ssh-keygen")),
-        mock.Mock(return_value=_run(returncode=1)),
-    ],
+    "outcome",
+    [OSError("no ssh-keygen"), completed(returncode=1)],
+    ids=["no-ssh-keygen", "failed"],
 )
-def test_generate_key_fails_without_a_key(tmp_path, monkeypatch, run):
+def test_generate_key_fails_without_a_key(tmp_path, monkeypatch, outcome):
+    run = mock.Mock()
+    set_outcome(run, outcome)
     monkeypatch.setattr(git_sync.subprocess, "run", run)
     assert git_sync._generate_key(tmp_path / ".ssh" / "new_key") is False
 
@@ -69,16 +67,17 @@ def test_generate_key_fails_without_a_key(tmp_path, monkeypatch, run):
     ("gh", "replies", "expected", "warning"),
     [
         (None, [], None, ""),
-        ("/bin/gh", [_run(returncode=1)], None, ""),
+        ("/bin/gh", [completed(returncode=1)], None, ""),
         (
             "/bin/gh",
-            [_run(), _run(returncode=1, stderr="key exists")],
+            [completed(), completed(returncode=1, stderr="key exists")],
             False,
             "key exists",
         ),
-        ("/bin/gh", [_run(), _run()], True, ""),
+        ("/bin/gh", [completed(), completed()], True, ""),
         ("/bin/gh", [subprocess.TimeoutExpired("gh", 20)], None, ""),
     ],
+    ids=["no-gh", "not-logged-in", "refused", "added", "timed-out"],
 )
 def test_gh_add_key_outcomes(monkeypatch, capsys, gh, replies, expected, warning):
     monkeypatch.setattr(git_sync.shutil, "which", lambda name: gh)
@@ -88,20 +87,22 @@ def test_gh_add_key_outcomes(monkeypatch, capsys, gh, replies, expected, warning
 
 
 @pytest.mark.parametrize(
-    ("run", "expected"),
+    ("outcome", "public_key", "passphrase_free"),
     [
-        (
-            mock.Mock(return_value=_run(stdout="ssh-ed25519 AAAA me\n")),
-            "ssh-ed25519 AAAA me",
-        ),
-        (mock.Mock(return_value=_run(returncode=1)), None),
-        (mock.Mock(side_effect=OSError), None),
+        (completed(stdout="ssh-ed25519 AAAA me\n"), "ssh-ed25519 AAAA me", True),
+        (completed(returncode=1), None, False),
+        (OSError(), None, False),
     ],
+    ids=["readable", "failed", "no-ssh-keygen"],
 )
-def test_public_key_and_passphrase_checks(monkeypatch, run, expected):
+def test_public_key_and_passphrase_checks(
+    monkeypatch, outcome, public_key, passphrase_free
+):
+    run = mock.Mock()
+    set_outcome(run, outcome)
     monkeypatch.setattr(git_sync.subprocess, "run", run)
-    assert git_sync._public_key_line(Path("/k")) == expected
-    assert git_sync._key_passphrase_free(Path("/k")) is (expected is not None)
+    assert git_sync._public_key_line(Path("/k")) == public_key
+    assert git_sync._key_passphrase_free(Path("/k")) is passphrase_free
 
 
 def test_default_key_is_the_first_existing_identity_file(tmp_path, monkeypatch):
@@ -109,16 +110,19 @@ def test_default_key_is_the_first_existing_identity_file(tmp_path, monkeypatch):
     present.write_text("k")
     lines = f"user git\nidentityfile {tmp_path}/absent\nidentityfile {present}\n"
     monkeypatch.setattr(
-        git_sync.subprocess, "run", mock.Mock(return_value=_run(stdout=lines))
+        git_sync.subprocess, "run", mock.Mock(return_value=completed(stdout=lines))
     )
     assert git_sync._default_key("github.com") == present
 
 
 @pytest.mark.parametrize(
-    "run",
-    [mock.Mock(return_value=_run(stdout="user git\n")), mock.Mock(side_effect=OSError)],
+    "outcome",
+    [completed(stdout="user git\n"), OSError()],
+    ids=["no-identity-file", "no-ssh"],
 )
-def test_default_key_falls_back_to_id_rsa(tmp_path, monkeypatch, run):
+def test_default_key_falls_back_to_id_rsa(tmp_path, monkeypatch, outcome):
+    run = mock.Mock()
+    set_outcome(run, outcome)
     monkeypatch.setattr(git_sync.Path, "home", classmethod(lambda cls: tmp_path))
     monkeypatch.setattr(git_sync.subprocess, "run", run)
     assert git_sync._default_key("github.com") == tmp_path / ".ssh" / "id_rsa"

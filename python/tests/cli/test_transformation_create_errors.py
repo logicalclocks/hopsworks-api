@@ -8,21 +8,16 @@ from types import SimpleNamespace
 from unittest import mock
 
 import pytest
-from click.testing import CliRunner
-from hopsworks.cli.main import cli
 from hsfs.hopsworks_udf import udf
 from hsfs.transformation_function import TransformationFunction
+
+from tests.cli.helpers import invoke
 
 
 _UDF = "@udf(float)\ndef plus_one(value):\n    return value + 1\n"
 
 
-def invoke(*args):
-    return CliRunner().invoke(cli, list(args))
-
-
-def test_list_failure_is_a_clean_error(mock_project):
-    fs = mock_project.get_feature_store.return_value
+def test_list_failure_is_a_clean_error(fs):
     fs.get_transformation_functions.side_effect = RuntimeError("denied")
     result = invoke("transformation", "list")
     assert result.exit_code == 1
@@ -46,8 +41,7 @@ def split(value):
     return value, str(value)
 
 
-def test_list_shows_each_functions_return_types(mock_project):
-    fs = mock_project.get_feature_store.return_value
+def test_list_shows_each_functions_return_types(fs):
     fs.get_transformation_functions.return_value = [
         _saved(doubled, id=1),
         _saved(split, id=2, version=3),
@@ -60,8 +54,7 @@ def test_list_shows_each_functions_return_types(mock_project):
     ]
 
 
-def test_inline_code_is_registered_from_a_source_file(mock_project):
-    fs = mock_project.get_feature_store.return_value
+def test_inline_code_is_registered_from_a_source_file(fs):
     fs.create_transformation_function.return_value = SimpleNamespace(
         version=3, save=mock.Mock()
     )
@@ -73,8 +66,7 @@ def test_inline_code_is_registered_from_a_source_file(mock_project):
     assert registered["transformation_function"].function_name == "plus_one"
 
 
-def test_a_failed_registration_is_a_clean_error(mock_project):
-    fs = mock_project.get_feature_store.return_value
+def test_a_failed_registration_is_a_clean_error(fs):
     fs.create_transformation_function.side_effect = RuntimeError("exists")
     result = invoke("transformation", "create", "--code", _UDF)
     assert result.exit_code == 1
@@ -90,11 +82,11 @@ def test_a_failed_registration_is_a_clean_error(mock_project):
         ("@udf(float)\ndef gone(x):\n    return x\ndel gone\n", "Function 'gone' disappeared after import"),
     ],
 )  # fmt: skip
-def test_create_refuses_source_it_cannot_load(mock_project, code, message):
+def test_create_refuses_source_it_cannot_load(fs, code, message):
     result = invoke("transformation", "create", "--code", code)
     assert result.exit_code == 1
     assert message in result.output
-    mock_project.get_feature_store.return_value.create_transformation_function.assert_not_called()
+    fs.create_transformation_function.assert_not_called()
 
 
 def test_create_refuses_both_a_file_and_code(mock_project, tmp_path):

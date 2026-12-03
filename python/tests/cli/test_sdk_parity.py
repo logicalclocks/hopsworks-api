@@ -23,16 +23,16 @@ from hopsworks_agents.eval.sdk._transport import AgentServingError
 from hopsworks_agents.eval.sdk.agent import Agent
 from hopsworks_common import client, util
 from hopsworks_common.connection import Connection
-from hsfs import engine
 from hsfs.constructor.query import Query
 from hsfs.core import arrow_flight_client
-from hsfs.engine.python import Engine
 from hsfs.feature import Feature
 from hsfs.feature_group import FeatureGroup
 from hsfs.feature_view import FeatureView
 from hsfs.hopsworks_udf import udf
 from hsfs.training_dataset import TrainingDataset
 from hsfs.transformation_function import TransformationFunction, TransformationType
+
+from tests.cli.helpers import use_python_engine
 
 
 # region Batch read
@@ -51,13 +51,6 @@ ROWS = pd.DataFrame(
 )
 
 
-def _use_python_engine(monkeypatch: pytest.MonkeyPatch) -> Engine:
-    python_engine = Engine()
-    monkeypatch.setattr(engine, "_get_type", lambda: "python")
-    monkeypatch.setattr(engine, "_get_instance", lambda: python_engine)
-    return python_engine
-
-
 class _QueryService:
     """The backend's query builder and the query service, serving `ROWS`.
 
@@ -67,7 +60,7 @@ class _QueryService:
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self.plans: list[dict] = []
-        python_engine = _use_python_engine(monkeypatch)
+        python_engine = use_python_engine(monkeypatch)
         # The read's progress animation waits half a second between frames; the output is not compared.
         monkeypatch.setattr(util, "_loading_animation", lambda message, stop: None)
         monkeypatch.setattr(
@@ -81,7 +74,8 @@ class _QueryService:
         monkeypatch.setattr(arrow_flight_client, "_get_instance", lambda: flight)
 
     def _build(self, method, path, *, headers, query_params, data):
-        assert method == "PUT" and query_params["hqs"]
+        assert method == "PUT"
+        assert query_params["hqs"]
         plan = json.loads(data)
         self.plans.append(plan)
         return {
@@ -388,7 +382,7 @@ def test_split_read_follows_the_sdks_three_way_refusal(monkeypatch):
 
     A reworded SDK message reaches the CLI's re-raise and fails this test.
     """
-    _use_python_engine(monkeypatch)
+    use_python_engine(monkeypatch)
     group = FeatureGroup("events", 1, 1, id=7, features=[Feature("id", type="int")])
     view = FeatureView(
         "events_fv",
@@ -409,11 +403,12 @@ def test_split_read_follows_the_sdks_three_way_refusal(monkeypatch):
         "_get_training_dataset_by_version",
         metadata,
     )
-    frames = tuple(pd.DataFrame({"part": [i]}) for i in range(6))
-    three_way = Mock(return_value=frames)
+    frames = [pd.DataFrame({"part": [i]}) for i in range(6)]
+    x_train, x_validation, x_test, y_train, y_validation, y_test = frames
+    three_way = Mock(return_value=tuple(frames))
     monkeypatch.setattr(view, "get_train_validation_test_split", three_way)
 
-    assert _read_split(view, 1, "train") == (frames[0], frames[3])
+    assert _read_split(view, 1, "train") == (x_train, y_train)
     metadata.assert_called_once_with("events_fv", 1, 1)
     three_way.assert_called_once_with(
         training_dataset_version=1, dataframe_type="pandas"

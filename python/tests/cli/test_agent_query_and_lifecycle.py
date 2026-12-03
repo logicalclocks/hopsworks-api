@@ -419,18 +419,18 @@ def test_follow_ends_when_the_stream_ends(logs):
     assert logs.tail_logs.call_args.kwargs["since"] == "2026-01-01T00:00:00"
 
 
-@pytest.mark.parametrize(
-    ("text", "args", "expected"),
-    [
-        ("", [], "<no logs>\n"),
-        ("line\n", ["--json"], {"component": "predictor", "logs": "line\n"}),
-    ],
-)
-def test_one_shot_logs(logs, text, args, expected):
-    logs.read_logs.return_value = text
-    result = CliRunner().invoke(cli, ["agent", "logs", "helpdesk", *args])
+def test_one_shot_logs_say_when_there_are_none(logs):
+    logs.read_logs.return_value = ""
+    result = CliRunner().invoke(cli, ["agent", "logs", "helpdesk"])
     assert result.exit_code == 0, result.output
-    assert (json.loads(result.stdout) if args else result.output) == expected
+    assert result.output == "<no logs>\n"
+
+
+def test_one_shot_logs_as_json(logs):
+    logs.read_logs.return_value = "line\n"
+    result = CliRunner().invoke(cli, ["agent", "logs", "helpdesk", "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {"component": "predictor", "logs": "line\n"}
 
 
 # endregion

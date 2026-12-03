@@ -15,6 +15,10 @@ import click
 from hopsworks.cli import output, session
 
 
+# How many entries one listing request asks for.
+_PAGE_SIZE = 1000
+
+
 @click.group("files")
 def files_group() -> None:
     """File-system commands on HopsFS (list, mkdir, upload, download, share, remove)."""
@@ -26,8 +30,8 @@ def files_group() -> None:
 def dataset_list(ctx: click.Context, path: str) -> None:
     """List files under ``path`` in the project's HopsFS.
 
-    An empty path lists the project root. The SDK accepts a slash for that
-    listing and a dataset path for entries inside a dataset.
+    An empty path lists the project root.
+    The SDK takes a slash for that listing, and a dataset path for the entries inside a dataset.
 
     Args:
         ctx: Click context.
@@ -39,25 +43,23 @@ def dataset_list(ctx: click.Context, path: str) -> None:
     project = session.get_project(ctx)
     api = project.get_dataset_api()
     try:
-        page_size = 1000
         entries = []
         while True:
-            page = api._list_entries(path or "/", offset=len(entries), limit=page_size)
+            page = api._list_entries(path or "/", offset=len(entries), limit=_PAGE_SIZE)
             entries.extend(page)
-            if len(page) < page_size:
+            if len(page) < _PAGE_SIZE:
                 break
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Could not list '{path}': {exc}") from exc
 
-    rows = [
-        [
-            util._convert_to_project_rel_path(entry.path, project.name),
-            # The project root lists datasets, which are directories.
-            "file" if isinstance(entry, Inode) and not entry.dir else "dir",
-            entry._size if isinstance(entry, Inode) and not entry.dir else "-",
-        ]
-        for entry in entries
-    ]
+    rows = []
+    for entry in entries:
+        name = util._convert_to_project_rel_path(entry.path, project.name)
+        # The project root lists datasets, which are directories.
+        if isinstance(entry, Inode) and not entry.dir:
+            rows.append([name, "file", entry._size])
+        else:
+            rows.append([name, "dir", "-"])
     output.print_table(["NAME", "KIND", "SIZE"], rows)
 
 

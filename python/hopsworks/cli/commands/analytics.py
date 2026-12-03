@@ -310,6 +310,61 @@ def _layer_repo(repo: Path, answers: dict) -> dict:
     return record
 
 
+def _layer_files(template: Path, reference: Path | None) -> dict[Path, Path]:
+    """The files of a new layer by their path in it: the template's, and those of the reference layer if any."""
+    files = {}
+    for item in template.iterdir():
+        if item.name == "system.yaml":
+            continue
+        name = ".gitignore" if item.name == "gitignore" else item.name
+        files[Path(name)] = item
+    if reference is None:
+        return files
+    ignored = {
+        "__pycache__",
+        ".pytest_cache",
+        f"{template.name.removesuffix('_template')}.yaml",
+    }
+    for item in reference.rglob("*"):
+        relative = item.relative_to(reference)
+        if item.is_file() and ignored.isdisjoint(relative.parts):
+            files[relative] = item
+    return files
+
+
+def _check_parents(target: Path, relative: Path) -> None:
+    """Refuse a file under `target` when one of its directories is a link or a file."""
+    for parent in relative.parents:
+        directory = target / parent
+        if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
+            raise click.ClickException(
+                f"Cannot create layer: {directory} already exists."
+            )
+
+
+def _holds(dest: Path, payload: bytes) -> bool:
+    """Whether `dest` is a regular file with exactly `payload`, as an interrupted build leaves it."""
+    return (
+        not dest.is_symlink()
+        and dest.is_file()
+        and dest.stat().st_size == len(payload)
+        and dest.read_bytes() == payload
+    )
+
+
+def _write_new_file(dest: Path, source: Path, payload: bytes) -> None:
+    """Create `dest` with `payload` and the mode of `source`, and remove it again if writing fails."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with dest.open("xb") as output_file:
+        try:
+            output_file.write(payload)
+            output_file.flush()
+            shutil.copymode(source, dest)
+        except OSError:
+            dest.unlink()
+            raise
+
+
 def _copy_template(
     repo: Path,
     slug: str,
@@ -321,51 +376,19 @@ def _copy_template(
     import yaml
 
     target = repo / slug
-    if (
-        target.is_symlink()
-        or (target / "system.yaml").is_symlink()
-        or (target / "system.yaml").exists()
-    ):
+    spec = target / "system.yaml"
+    if target.is_symlink() or spec.is_symlink() or spec.exists():
         raise click.ClickException(f"{target} already holds a system.yaml or is a link")
-    files = {
-        Path(".gitignore" if item.name == "gitignore" else item.name): item
-        for item in template.iterdir()
-        if item.name != "system.yaml"
-    }
-    if reference is not None:
-        ignored = {
-            "__pycache__",
-            ".pytest_cache",
-            f"{template.name.removesuffix('_template')}.yaml",
-        }
-        files.update(
-            (item.relative_to(reference), item)
-            for item in reference.rglob("*")
-            if item.is_file() and ignored.isdisjoint(item.relative_to(reference).parts)
-        )
     prepared = {}
-    for relative, source in files.items():
+    for relative, source in _layer_files(template, reference).items():
+        _check_parents(target, relative)
         dest = target / relative
-        for parent in relative.parents:
-            directory = target / parent
-            if directory.is_symlink() or (
-                directory.exists() and not directory.is_dir()
-            ):
-                raise click.ClickException(
-                    f"Cannot create layer: {directory} already exists."
-                )
-        payload = (
-            rendered[relative]
-            if rendered and relative in rendered
-            else source.read_bytes()
-        )
+        if rendered and relative in rendered:
+            payload = rendered[relative]
+        else:
+            payload = source.read_bytes()
         if dest.exists() or dest.is_symlink():
-            if (
-                not dest.is_symlink()
-                and dest.is_file()
-                and dest.stat().st_size == len(payload)
-                and dest.read_bytes() == payload
-            ):
+            if _holds(dest, payload):
                 continue
             raise click.ClickException(f"Cannot create layer: {dest} already exists.")
         prepared[dest] = (source, payload)
@@ -373,15 +396,7 @@ def _copy_template(
     if shutil.which("git") and not (repo / ".git").exists():
         subprocess.run(["git", "init", "-q", str(repo)], check=False)
     for dest, (source, payload) in prepared.items():
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        with dest.open("xb") as output_file:
-            try:
-                output_file.write(payload)
-                output_file.flush()
-                shutil.copymode(source, dest)
-            except OSError:
-                dest.unlink()
-                raise
+        _write_new_file(dest, source, payload)
     return target, yaml.safe_load(
         (template / "system.yaml").read_text(encoding="utf-8")
     )
@@ -986,23 +1001,31 @@ def semantic_outputs(doc: dict) -> dict[tuple[str, str], dict]:
     services = {}
     for entry in entries:
         record = entry.get("semantic_project") or {}
-        if name := record.get("name"):
-            key = ("semantic project", name)
-            previous_id = services.get(key, {}).get("id")
-            if previous_id is not None:
-                if record.get("id") is not None and str(previous_id) != str(
-                    record["id"]
-                ):
-                    raise click.ClickException(
-                        f"Conflicting recorded IDs for semantic project {name}."
-                    )
-                continue
+        name = record.get("name")
+        if not name:
+            continue
+        key = ("semantic project", name)
+        previous_id = services.get(key, {}).get("id")
+        recorded_id = record.get("id")
+        if previous_id is None:
             services[key] = record
+        elif recorded_id is not None and str(recorded_id) != str(previous_id):
+            raise click.ClickException(
+                f"Conflicting recorded IDs for semantic project {name}."
+            )
     if kind == "semantic":
         app = (doc.get("outputs") or {}).get("app") or {}
         if app.get("name"):
             services["app", app["name"]] = app
     return services
+
+
+def _semantic_tables(doc: dict) -> set[tuple[str, int]]:
+    """The feature groups a semantic layer records among its outputs, as names and versions."""
+    tables = set()
+    for table in (doc.get("outputs") or {}).get("tables") or []:
+        tables.add((table["name"], int(table.get("version", 1))))
+    return tables
 
 
 def _check_service_id(kind: str, record: dict, current_id: int | None) -> None:
@@ -1124,14 +1147,7 @@ def delete_assets(
     project = session.get_project(ctx)
     kind = (doc.get("layer") or {}).get("kind")
     sources = _source_tables(doc, whole_layer=whole_layer)
-    semantic_tables = (
-        {
-            (t["name"], int(t.get("version", 1)))
-            for t in (doc.get("outputs") or {}).get("tables") or []
-        }
-        if kind == "semantic"
-        else set()
-    )
+    semantic_tables = _semantic_tables(doc) if kind == "semantic" else set()
     written = _ingested(doc) - sources
     fs = project.get_feature_store() if tables else None
     found = []

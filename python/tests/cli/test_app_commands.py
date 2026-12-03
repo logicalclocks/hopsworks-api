@@ -9,10 +9,10 @@ import json
 from unittest import mock
 
 import pytest
-from click.testing import CliRunner
-from hopsworks.cli.main import cli
 from hopsworks_common.app import App
 from hopsworks_common.core.app_api import AppApi
+
+from tests.cli.helpers import invoke
 
 
 @pytest.fixture
@@ -38,7 +38,8 @@ def dash(apps):
 
 
 def _invoke(*args, **kwargs):
-    return CliRunner().invoke(cli, ["app", *args], **kwargs)
+    """Run `hops app <args>`."""
+    return invoke("app", *args, **kwargs)
 
 
 # region Failing SDK calls
@@ -242,30 +243,38 @@ def _row(output: str, field: str) -> str:
 
 
 @pytest.mark.parametrize(
-    ("config", "state", "routes"),
+    ("monitoring", "state", "routes"),
     [
         (
             {
-                "enabled": True,
-                "routes": [
-                    {"path": "/api", "matchType": "PREFIX"},
-                    {"path": "/plain"},
-                    {"matchType": "EXACT"},
-                ],
+                "monitoringConfig": {
+                    "enabled": True,
+                    "routes": [
+                        {"path": "/api", "matchType": "PREFIX"},
+                        {"path": "/plain"},
+                        {"matchType": "EXACT"},
+                    ],
+                }
             },
             "enabled",
             "/api (PREFIX), /plain",
         ),
-        ({"enabled": True, "routes": []}, "enabled", "default ignored paths"),
-        ({"enabled": False, "routes": [{"path": "/a"}]}, "disabled", "-"),
-        (None, "enabled", "default ignored paths"),
+        (
+            {"monitoringConfig": {"enabled": True, "routes": []}},
+            "enabled",
+            "default ignored paths",
+        ),
+        (
+            {"monitoringConfig": {"enabled": False, "routes": [{"path": "/a"}]}},
+            "disabled",
+            "-",
+        ),
+        ({}, "enabled", "default ignored paths"),
     ],
     ids=["routes", "no-routes", "disabled", "older-server"],
 )
-def test_info_shows_the_monitoring_config(apps, config, state, routes):
-    response = {"jobId": 42, "name": "dash", "state": "FINISHED"}
-    if config is not None:
-        response["monitoringConfig"] = config
+def test_info_shows_the_monitoring_config(apps, monitoring, state, routes):
+    response = {"jobId": 42, "name": "dash", "state": "FINISHED", **monitoring}
     apps.get_app.return_value = App.from_response_json(response)
     result = _invoke("info", "dash")
     assert result.exit_code == 0, result.output

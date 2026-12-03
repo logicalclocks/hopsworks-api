@@ -147,7 +147,8 @@ def test_a_batch_interview_records_every_kind_of_source(tmp_path, cluster):
     result = _interview(tmp_path, typed, slug="late-orders", system_type="batch")
     assert result.exit_code == 0, result.output
     assert "Pick numbers from the list." in result.output
-    assert "  1. orders v1" in result.output and "  2. users v2" in result.output
+    assert "  1. orders v1" in result.output
+    assert "  2. users v2" in result.output
     assert "lowercase letters, digits and underscores" in result.output
     assert "s3cret" not in result.output
     (mkdir, _), (upload, _), (create, env) = cluster.commands
@@ -155,7 +156,8 @@ def test_a_batch_interview_records_every_kind_of_source(tmp_path, cluster):
     assert mkdir == ["hops", "files", "mkdir", location]
     assert upload == ["hops", "files", "upload", str(data), location]
     assert create[:5] == ["hops", "datasource", "create", "sql", "crm_db"]
-    assert "--database-type" in create and "s3cret" not in create
+    assert "--database-type" in create
+    assert "s3cret" not in create
     assert env["HOPSWORKS_DS_SQL_PASSWORD"] == "s3cret"
     assert "HOPSWORKS_DS_SQL_WALLET_PASSWORD" not in env
     doc = _doc(tmp_path, "late-orders")
@@ -199,25 +201,38 @@ def test_a_batch_interview_records_every_kind_of_source(tmp_path, cluster):
 
 
 @pytest.mark.parametrize(
-    ("picked", "consumers", "app"),
+    ("typed", "consumers", "app"),
     [
-        ("2", "ui", {"wanted": True, "kind": "query_ui", "status": "pending"}),
-        ("3", "api", {"wanted": False, "status": "skipped"}),
+        (
+            ["", "2", "a search page"],
+            "ui",
+            {
+                "wanted": True,
+                "kind": "query_ui",
+                "description": "a search page",
+                "status": "pending",
+            },
+        ),
+        (["", "3"], "api", {"wanted": False, "status": "skipped"}),
     ],
+    ids=["query-ui", "api"],
 )
 def test_how_batch_predictions_are_used_decides_the_app(
-    tmp_path, cluster, picked, consumers, app
+    tmp_path, cluster, typed, consumers, app
 ):
-    typed = ["", picked] + (["a search page"] if picked == "2" else [])
-    answers = {**ONLY_DATA, "data_sources": [{"name": "orders", "kind": "file"}]}
-    answers.pop("app")
-    answers.pop("sla")
-    result = _interview(tmp_path, typed, slug="late-orders", **answers)
+    result = _interview(
+        tmp_path,
+        typed,
+        slug="late-orders",
+        system_type="batch",
+        repo={"create": True},
+        data_sources=[{"name": "orders", "kind": "file"}],
+    )
     assert result.exit_code == 0, result.output
     doc = _doc(tmp_path, "late-orders")
     assert doc["requirements"]["sla"] == {"batch": {"cadence": "daily"}}
     assert doc["requirements"]["consumers"] == consumers
-    assert {k: v for k, v in doc["app"].items() if k != "description"} == app
+    assert doc["app"] == app
 
 
 def test_a_file_in_the_hopsfs_mount_is_recorded_where_it_is(
@@ -261,7 +276,8 @@ def test_a_data_source_without_a_table_leaves_the_table_to_choose_later(
     result = _interview(tmp_path, typed, slug="late-orders", **ONLY_DATA)
     assert result.exit_code == 0, result.output
     [source] = _doc(tmp_path, "late-orders")["requirements"]["data_sources"]
-    assert source["status"] == "connected" and "table" not in source
+    assert source["status"] == "connected"
+    assert "table" not in source
 
 
 def test_without_input_outside_a_hopsworks_home_the_build_asks_where_the_code_goes(

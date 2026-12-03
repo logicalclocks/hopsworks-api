@@ -7,29 +7,20 @@ from types import SimpleNamespace
 from unittest import mock
 
 import pytest
-from click.testing import CliRunner
-from hopsworks.cli.main import cli
 from hopsworks_common import client
-from hsfs import engine
 from hsfs.constructor.query import Query
-from hsfs.engine.python import Engine
 from hsfs.feature import Feature
 from hsfs.feature_group import FeatureGroup
 from hsfs.feature_view import FeatureView
 from hsfs.serving_key import ServingKey
 from hsfs.training_dataset_feature import TrainingDatasetFeature
 
-
-def invoke(*args, input=None):
-    return CliRunner().invoke(cli, list(args), input=input)
+from tests.cli.helpers import invoke, use_python_engine
 
 
 @pytest.fixture
 def python_engine(monkeypatch):
-    monkeypatch.setattr(engine, "_get_type", lambda: "python")
-    instance = Engine()
-    monkeypatch.setattr(engine, "_get_instance", lambda: instance)
-    return instance
+    return use_python_engine(monkeypatch)
 
 
 def _group(features, group_id=7, name="events"):

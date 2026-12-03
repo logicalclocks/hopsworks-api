@@ -11,8 +11,16 @@ import json
 from unittest import mock
 
 import pytest
+import requests
 from click.testing import CliRunner
 from hopsworks.cli.main import cli
+from hopsworks_common import client
+from hopsworks_common.client.istio.external import Client
+from hopsworks_common.constants import MODEL_SERVING
+from hopsworks_common.project import Project
+from hsml.deployment import Deployment
+from hsml.predictor import Predictor
+from hsml.python.feature_view_endpoint import FeatureViewEndpoint
 
 
 def _agent_mock(name: str = "my-agent", deployment_id: int = 7) -> mock.MagicMock:
@@ -104,10 +112,6 @@ def test_agent_stop_calls_sdk(mock_project):
 
 @pytest.mark.parametrize("key", ["instances", "inputs"])
 def test_agent_query_preserves_model_inference_payload(mock_project, monkeypatch, key):
-    from hopsworks_common import client
-    from hsml.deployment import Deployment
-    from hsml.predictor import Predictor
-
     monkeypatch.setattr(client, "_is_kserve_installed", lambda: True)
     deployment = Deployment(
         Predictor(
@@ -410,11 +414,6 @@ def test_agent_info_shows_an_unset_chat_contract_as_auto_detect(mock_project):
 def test_feature_view_endpoint_is_excluded_from_agent_operations(
     mock_project, monkeypatch, operation
 ):
-    from hopsworks_common import client
-    from hopsworks_common.constants import MODEL_SERVING
-    from hsml.deployment import Deployment
-    from hsml.python.feature_view_endpoint import FeatureViewEndpoint
-
     monkeypatch.setattr(client, "_is_kserve_installed", lambda: True)
     endpoint = Deployment(
         FeatureViewEndpoint(
@@ -425,7 +424,8 @@ def test_feature_view_endpoint_is_excluded_from_agent_operations(
             },
         )
     )
-    assert endpoint.has_feature_view and not endpoint.has_model
+    assert endpoint.has_feature_view
+    assert not endpoint.has_model
     ms = mock_project.get_model_serving.return_value
     ms.get_deployment.return_value = endpoint
     ms.get_deployments.return_value = [endpoint]
@@ -433,11 +433,32 @@ def test_feature_view_endpoint_is_excluded_from_agent_operations(
     monkeypatch.setattr(endpoint, "delete", delete)
     if operation == "list":
         result = CliRunner().invoke(cli, ["agent", "list", "--json"])
-        assert result.exit_code == 0 and json.loads(result.stdout) == []
+        assert result.exit_code == 0
+        assert json.loads(result.stdout) == []
     else:
         result = CliRunner().invoke(cli, ["agent", "delete", "features", "--yes"])
-        assert result.exit_code == 1 and "not found" in result.output
+        assert result.exit_code == 1
+        assert "not found" in result.output
         delete.assert_not_called()
+
+
+def _serve_agent(mock_project, monkeypatch, contract, namespace, **predictor):
+    """Make `helpdesk` a deployment in `namespace` that chats by `contract`, reached through the agent gateway."""
+    monkeypatch.setattr(client, "_is_kserve_installed", lambda: True)
+    deployment = Deployment(
+        Predictor(
+            id=19,
+            name="helpdesk",
+            model_server="PYTHON",
+            project_namespace=namespace,
+            chat_config=contract,
+            **predictor,
+        )
+    )
+    mock_project.get_model_serving.return_value.get_deployment.return_value = deployment
+    mock_project.get_agent_serving.side_effect = lambda: Project.get_agent_serving(
+        mock_project
+    )
 
 
 @pytest.mark.parametrize(
@@ -532,6 +553,16 @@ def test_feature_view_endpoint_is_excluded_from_agent_operations(
             None,
         ),
     ],
+    ids=[
+        "auto-detected",
+        "generic-query",
+        "simple-body",
+        "hopsworks-prompt",
+        "hopsworks-message",
+        "openai",
+        "simple-extras",
+        "generic-question",
+    ],
 )
 def test_chat_protocol_posts_to_authenticated_agent_gateway(
     mock_project,
@@ -542,26 +573,12 @@ def test_chat_protocol_posts_to_authenticated_agent_gateway(
     expected_body,
     discovered_gateway,
 ):
-    import requests
-    from hopsworks_common import client
-    from hopsworks_common.project import Project
-    from hsml.deployment import Deployment
-    from hsml.predictor import Predictor
-
-    monkeypatch.setattr(client, "_is_kserve_installed", lambda: True)
-    deployment = Deployment(
-        Predictor(
-            id=19,
-            name="helpdesk",
-            model_server="PYTHON",
-            agent_framework="custom",
-            project_namespace="lab-ns",
-            chat_config=contract,
-        )
-    )
-    mock_project.get_model_serving.return_value.get_deployment.return_value = deployment
-    mock_project.get_agent_serving.side_effect = lambda: Project.get_agent_serving(
-        mock_project
+    _serve_agent(
+        mock_project,
+        monkeypatch,
+        contract,
+        namespace="lab-ns",
+        agent_framework="custom",
     )
     gateway, base_url = discovered_gateway
     requests_sent = []
@@ -603,27 +620,22 @@ def test_chat_protocol_posts_to_authenticated_agent_gateway(
     assert (prepared.method, prepared.url) == ("POST", base + expected_path)
     assert prepared.headers["Authorization"] == "ApiKey fixture-token"
     assert options["verify"] == "/fixture/cluster-ca.pem"
-    assert (
-        None if prepared.body is None else json.loads(prepared.body)
-    ) == expected_body
+    sent_body = json.loads(prepared.body) if prepared.body is not None else None
+    assert sent_body == expected_body
 
 
-@pytest.fixture(params=["legacy_address", "advertised_address"])
+@pytest.fixture(
+    params=[
+        ({}, "https://gateway.invalid:9443"),
+        ({"url": "https://inference.invalid"}, "https://inference.invalid"),
+    ],
+    ids=["legacy_address", "advertised_address"],
+)
 def discovered_gateway(monkeypatch, request):
-    import inspect
-
-    from hopsworks_common import client
-    from hopsworks_common.client.istio.external import Client
-
+    """The agent gateway client, addressed by its host and port or by the URL Hopsworks advertises, and its base URL."""
+    kwargs, expected = request.param
     platform = mock.Mock(_base_url="https://platform.invalid", _project_name="lab")
     monkeypatch.setattr(client, "_get_instance", lambda: platform)
-    kwargs = {}
-    expected = "https://gateway.invalid:9443"
-    if request.param == "advertised_address":
-        if "url" not in inspect.signature(Client).parameters:
-            pytest.skip("This SDK discovers the gateway from its host and port.")
-        expected = "https://inference.invalid"
-        kwargs["url"] = expected
     gateway = Client(
         "gateway.invalid",
         9443,
@@ -638,44 +650,38 @@ def discovered_gateway(monkeypatch, request):
     return gateway, expected
 
 
+OPENAI_STREAM = 'data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n'
+BODY_FIELD = {"message_field_name": "q", "message_field_in": "body"}
+
+
 @pytest.mark.parametrize(
-    ("protocol", "reply", "expected"),
+    ("contract", "payload", "reply", "expected"),
     [
-        ("simple", "Accepted\r\nNext step\n", "Accepted\r\nNext step\n"),
-        ("generic", '{"answer": "accepted"}', {"answer": "accepted"}),
         (
-            "openai",
-            'data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n',
-            'data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n',
+            {"protocol": "simple", "path": "/ask", **BODY_FIELD},
+            {"prompt": "hello"},
+            "Accepted\r\nNext step\n",
+            "Accepted\r\nNext step\n",
+        ),
+        (
+            {"protocol": "generic", "path": "/ask", **BODY_FIELD},
+            {"prompt": "hello"},
+            '{"answer": "accepted"}',
+            {"answer": "accepted"},
+        ),
+        (
+            {"protocol": "openai", "path": "/ask"},
+            {"prompt": "hello", "stream": True},
+            OPENAI_STREAM,
+            OPENAI_STREAM,
         ),
     ],
+    ids=["simple", "generic", "openai"],
 )
 def test_query_returns_mapped_text_and_openai_event_streams(
-    mock_project, monkeypatch, protocol, reply, expected, discovered_gateway
+    mock_project, monkeypatch, contract, payload, reply, expected, discovered_gateway
 ):
-    import requests
-    from hopsworks_common import client
-    from hopsworks_common.project import Project
-    from hsml.deployment import Deployment
-    from hsml.predictor import Predictor
-
-    monkeypatch.setattr(client, "_is_kserve_installed", lambda: True)
-    contract = {"protocol": protocol, "path": "/ask"}
-    if protocol != "openai":
-        contract.update(message_field_name="q", message_field_in="body")
-    deployment = Deployment(
-        Predictor(
-            id=19,
-            name="helpdesk",
-            model_server="PYTHON",
-            project_namespace="demo",
-            chat_config=contract,
-        )
-    )
-    mock_project.get_model_serving.return_value.get_deployment.return_value = deployment
-    mock_project.get_agent_serving.side_effect = lambda: Project.get_agent_serving(
-        mock_project
-    )
+    _serve_agent(mock_project, monkeypatch, contract, namespace="demo")
     gateway, _ = discovered_gateway
     sent = []
 
@@ -688,7 +694,6 @@ def test_query_returns_mapped_text_and_openai_event_streams(
         return response
 
     monkeypatch.setattr(gateway._session, "send", respond)
-    payload = {"prompt": "hello", **({"stream": True} if protocol == "openai" else {})}
     result = CliRunner().invoke(
         cli, ["agent", "query", "helpdesk", "--data", json.dumps(payload), "--json"]
     )

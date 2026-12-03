@@ -6,11 +6,18 @@ import json
 from types import SimpleNamespace
 from unittest import mock
 
+import pandas as pd
+import pyarrow as pa
 import pytest
 from click.testing import CliRunner
 from hopsworks.cli.commands import context, fg
 from hopsworks.cli.main import cli
+from hsfs import engine
+from hsfs.core.delta_engine import DeltaEngine
 from hsfs.core.feature_store_api import FeatureStoreApi
+from hsfs.engine import python as python_engine
+from hsfs.feature import Feature
+from hsfs.feature_group import FeatureGroup
 
 
 def test_fg_list_includes_shared_stores(mock_project, monkeypatch):
@@ -29,18 +36,15 @@ def test_fg_list_includes_shared_stores(mock_project, monkeypatch):
     ]
 
 
-@pytest.mark.parametrize("online_enabled", [True, False])
-def test_online_insert_never_writes_delta(monkeypatch, online_enabled):
-    from hsfs import engine
-    from hsfs.core.delta_engine import DeltaEngine
-    from hsfs.engine import python as python_engine
-    from hsfs.feature import Feature
-    from hsfs.feature_group import FeatureGroup
+def _insert_online(monkeypatch, online_enabled: bool):
+    """Run `hops fg insert --online` with the Kafka and Delta writers faked.
 
+    Returns the result, the Kafka writer mock and the Delta engine mock.
+    """
     group = FeatureGroup(
-        "events",
-        1,
-        8,
+        name="events",
+        version=1,
+        featurestore_id=8,
         featurestore_name="demo",
         id=7,
         features=[Feature("id", "bigint", primary=True)],
@@ -56,24 +60,37 @@ def test_online_insert_never_writes_delta(monkeypatch, online_enabled):
     monkeypatch.setattr(
         python_engine.delta_engine, "DeltaEngine", lambda **kwargs: delta
     )
-    online_write = mock.Mock(side_effect=lambda *args, **kwargs: print("Writing batch"))
+
+    def write_to_kafka(*args, **kwargs):
+        print("Writing batch")
+
+    online_write = mock.Mock(side_effect=write_to_kafka)
     monkeypatch.setattr(executor, "_write_dataframe_kafka", online_write)
     result = CliRunner().invoke(
         cli,
         ["--json", "fg", "insert", "events", "--version", "1", "--online"],
         input='[{"id":7}]',
     )
-    assert result.exit_code == (0 if online_enabled else 1), result.output
-    assert online_write.call_count == int(online_enabled)
+    return result, online_write, delta
+
+
+def test_online_insert_writes_only_the_online_store(monkeypatch):
+    result, online_write, delta = _insert_online(monkeypatch, online_enabled=True)
+    assert result.exit_code == 0, result.output
+    online_write.assert_called_once()
     delta._save_delta_fg.assert_not_called()
-    if online_enabled:
-        assert json.loads(result.stdout)["rows"] == 1
-        assert "Writing batch" in result.stderr
+    assert json.loads(result.stdout)["rows"] == 1
+    assert "Writing batch" in result.stderr
+
+
+def test_online_insert_into_an_offline_group_writes_nothing(monkeypatch):
+    result, online_write, delta = _insert_online(monkeypatch, online_enabled=False)
+    assert result.exit_code == 1, result.output
+    online_write.assert_not_called()
+    delta._save_delta_fg.assert_not_called()
 
 
 def test_fg_preview_preserves_vectors_and_missing_numbers(monkeypatch):
-    import pyarrow as pa
-
     table = pa.table({"value": [1.0, None], "embedding": [[1.0, 3.0], [5.0, 7.0]]})
     group = mock.Mock()
     group.select_all.return_value.show.return_value = table.to_pandas()
@@ -83,10 +100,8 @@ def test_fg_preview_preserves_vectors_and_missing_numbers(monkeypatch):
     assert json.loads(result.stdout) == table.to_pylist()
 
 
-@pytest.mark.parametrize("options", [[], ["--json"]])
-def test_context_reports_labels_from_feature_metadata(
-    mock_project, monkeypatch, options
-):
+def _fraud_view(monkeypatch) -> dict:
+    """Make the store hold one feature view, fraud, whose feature metadata marks is_fraud a label."""
     view = {
         "name": "fraud",
         "version": 1,
@@ -97,75 +112,110 @@ def test_context_reports_labels_from_feature_metadata(
     }
     monkeypatch.setattr(context.fv_cmd, "_list_feature_views", lambda store: [view])
     monkeypatch.setattr(context.model_cmd, "_list_models", lambda project: [])
-    result = CliRunner().invoke(cli, [*options, "context"])
+    return view
+
+
+def test_context_reports_labels_from_feature_metadata(mock_project, monkeypatch):
+    view = _fraud_view(monkeypatch)
+    result = CliRunner().invoke(cli, ["context"])
     assert result.exit_code == 0, result.output
-    if options:
-        assert json.loads(result.stdout)["feature_views"][0]["labels"] == ["is_fraud"]
-    else:
-        assert "Labels: is_fraud" in result.stdout
+    assert "Labels: is_fraud" in result.stdout
     assert "labels" not in view
 
 
-@pytest.mark.parametrize("use_file", [False, True])
-def test_inline_transformation_can_capture_its_source(mock_project, tmp_path, use_file):
-    fs = mock_project.get_feature_store.return_value
-    source = "import math\n\n@udf(float)\ndef root_value(x):\n    return math.sqrt(x)\n"
-    if use_file:
-        path = tmp_path / "transform.py"
-        path.write_text(source)
-        args = ["--file", str(path)]
-    else:
-        args = ["--code", source]
-    result = CliRunner().invoke(cli, ["transformation", "create", *args])
+def test_context_reports_labels_from_feature_metadata_as_json(
+    mock_project, monkeypatch
+):
+    view = _fraud_view(monkeypatch)
+    result = CliRunner().invoke(cli, ["--json", "context"])
     assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["feature_views"][0]["labels"] == ["is_fraud"]
+    assert "labels" not in view
+
+
+ROOT_VALUE = "import math\n\n@udf(float)\ndef root_value(x):\n    return math.sqrt(x)\n"
+
+
+def _assert_the_registered_source_runs(fs) -> None:
+    """Run the registered source in a fresh namespace, as a worker acquiring it would."""
     udf = fs.create_transformation_function.call_args.kwargs["transformation_function"]
     assert udf.function_name == "root_value"
-    # Run the registered source in a fresh namespace, as a worker acquiring it would.
     namespace = {"udf": lambda *args: lambda f: f}
     exec(udf.to_dict()["sourceCode"], namespace)
     assert namespace["root_value"](9) == 3.0
     fs.create_transformation_function.return_value.save.assert_called_once_with()
 
 
-@pytest.mark.parametrize("options", [[], ["--json"]])
-def test_fg_preview_preserves_large_ids_and_separates_progress(monkeypatch, options):
-    import pandas as pd
+def test_inline_transformation_captures_its_source(fs):
+    result = CliRunner().invoke(cli, ["transformation", "create", "--code", ROOT_VALUE])
+    assert result.exit_code == 0, result.output
+    _assert_the_registered_source_runs(fs)
 
-    ids = [2**53, 2**53 + 1]
+
+def test_transformation_from_a_file_captures_its_source(fs, tmp_path):
+    path = tmp_path / "transform.py"
+    path.write_text(ROOT_VALUE)
+    result = CliRunner().invoke(cli, ["transformation", "create", "--file", str(path)])
+    assert result.exit_code == 0, result.output
+    _assert_the_registered_source_runs(fs)
+
+
+LARGE_IDS = [2**53, 2**53 + 1]
+
+
+def _preview_large_ids(monkeypatch, *options: str):
+    """Run `hops fg preview` on a group whose ids exceed a double's exact range, and which prints progress."""
     group = mock.Mock()
 
     def show(n, online=False):
         print("Reading feature group")
-        return pd.DataFrame({"id": ids, "score": [0.2, 0.3]})
+        return pd.DataFrame({"id": LARGE_IDS, "score": [0.2, 0.3]})
 
     group.select_all.return_value.show.side_effect = show
     monkeypatch.setattr(fg, "_get_fg", lambda *args: group)
-    result = CliRunner().invoke(cli, [*options, "fg", "preview", "events"])
+    return CliRunner().invoke(cli, [*options, "fg", "preview", "events"])
+
+
+def test_fg_preview_preserves_large_ids(monkeypatch):
+    result = _preview_large_ids(monkeypatch)
     assert result.exit_code == 0, result.output
-    if options:
-        assert [row["id"] for row in json.loads(result.stdout)] == ids
-        assert "Reading feature group" in result.stderr
-    else:
-        assert str(ids[1]) in result.stdout
+    assert str(LARGE_IDS[1]) in result.stdout
 
 
-@pytest.mark.parametrize("n", ["0", "-1"])
-def test_empty_or_invalid_fg_preview_never_reads_data(monkeypatch, n):
+def test_fg_preview_as_json_preserves_large_ids_and_separates_progress(monkeypatch):
+    result = _preview_large_ids(monkeypatch, "--json")
+    assert result.exit_code == 0, result.output
+    assert [row["id"] for row in json.loads(result.stdout)] == LARGE_IDS
+    assert "Reading feature group" in result.stderr
+
+
+def _preview_rows(monkeypatch, n: str):
+    """Run `hops --json fg preview events --n <n>`, and return the result and the group."""
     group = mock.Mock()
     group.features = [SimpleNamespace(name="id")]
     monkeypatch.setattr(fg, "_get_fg", lambda *args: group)
     result = CliRunner().invoke(cli, ["--json", "fg", "preview", "events", "--n", n])
-    if n == "0":
-        assert result.exit_code == 0, result.output
-        assert json.loads(result.stdout) == []
-    else:
-        assert result.exit_code == 2, result.output
+    return result, group
+
+
+def test_an_empty_fg_preview_never_reads_data(monkeypatch):
+    result, group = _preview_rows(monkeypatch, "0")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == []
     group.select_all.return_value.show.assert_not_called()
 
 
-@pytest.mark.parametrize("reverse", [False, True])
+def test_an_invalid_fg_preview_never_reads_data(monkeypatch):
+    result, group = _preview_rows(monkeypatch, "-1")
+    assert result.exit_code == 2, result.output
+    group.select_all.return_value.show.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "order", [[0, 1], [1, 0]], ids=["sales-first", "billing-first"]
+)
 def test_ambiguous_shared_feature_group_writes_require_a_store(
-    mock_project, monkeypatch, reverse
+    mock_project, monkeypatch, order
 ):
     own = mock_project.get_feature_store.return_value
     own.get_feature_group.return_value = None
@@ -175,9 +225,7 @@ def test_ambiguous_shared_feature_group_writes_require_a_store(
         store.get_feature_group.return_value = mock.Mock(version=1)
         store.get_feature_groups.return_value = [store.get_feature_group.return_value]
     monkeypatch.setattr(
-        FeatureStoreApi,
-        "_get_all",
-        lambda self: list(reversed(stores)) if reverse else stores,
+        FeatureStoreApi, "_get_all", lambda self: [stores[i] for i in order]
     )
     command = ["delete", "orders", "--version", "1", "--yes"]
     runner = CliRunner()

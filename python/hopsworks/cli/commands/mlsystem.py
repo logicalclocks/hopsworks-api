@@ -296,71 +296,110 @@ def _local_dir(entry: dict) -> Path | None:
     return mount / found[3]
 
 
+def _checkout_root(
+    entry: dict, directory: Path | None
+) -> tuple[str, Path | None, tuple[str, str, str] | None]:
+    """The system's registered origin, and the local checkout and repository other systems may share."""
+    from hopsworks.cli import teardown
+
+    origin = str(entry.get("pathToCode") or "").partition(_GIT_DIRECTORY)[0]
+    if not directory or origin.startswith("/Projects/"):
+        return origin, None, None
+    root = _git_root(directory)
+    repository = teardown.git_repository(origin) if root else None
+    return origin, root, repository
+
+
+def _same_repository(
+    other_origin: str, origin: str, repository: tuple[str, str, str] | None
+) -> bool:
+    from hopsworks.cli import teardown
+
+    if other_origin.rstrip("/") == origin.rstrip("/"):
+        return True
+    return bool(repository) and teardown.git_repository(other_origin) == repository
+
+
+def _peer_directory(
+    other: dict,
+    root: Path | None,
+    origin: str,
+    repository: tuple[str, str, str] | None,
+) -> Path | None:
+    """Where another system's code is: in the shared checkout when it is in the same repository, else in HopsFS."""
+    location = str(other.get("pathToCode") or "")
+    other_origin, marker, relative = location.partition(_GIT_DIRECTORY)
+    if root is None or not _same_repository(other_origin, origin, repository):
+        return _local_dir(other)
+    candidate = (root / unquote(relative)).resolve() if marker else root
+    if candidate == root or root in candidate.parents:
+        return candidate
+    return _local_dir(other)
+
+
+def _peer_doc(
+    other: dict, slug: str, other_directory: Path | None, removing: Path | None
+) -> dict:
+    """Another system's system.yaml, or an empty one when it is not here.
+
+    Refuses when the directory being removed holds that system, or when its system.yaml cannot be read.
+    """
+    import yaml
+
+    if other_directory is None:
+        return {}
+    if removing is not None and other_directory.resolve().is_relative_to(removing):
+        raise click.ClickException(
+            f"{removing} also holds the registered system {other.get('name') or slug} "
+            f"(id {other.get('id')}) at {other_directory}."
+        )
+    manifest = other_directory / "system.yaml"
+    try:
+        doc = yaml.safe_load(manifest.read_text("utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeError, yaml.YAMLError) as exc:
+        raise click.ClickException(
+            f"Cannot verify the assets of {slug} (id {other.get('id')}): "
+            f"cannot read {manifest}: {exc}"
+        ) from exc
+    if not isinstance(doc, dict):
+        raise click.ClickException(
+            f"Cannot verify the assets of {slug} (id {other.get('id')}): "
+            f"expected a mapping in {manifest}."
+        )
+    return doc
+
+
 def _other_systems(
     entry: dict, directory: Path | None = None, *, removing_code: bool = False
 ) -> dict[str, tuple[str, dict]]:
     """The registered origin and available system.yaml of each other system."""
-    import yaml
-    from hopsworks.cli import teardown
     from hopsworks_common.core import ml_system_api
 
-    origin = str(entry.get("pathToCode") or "").partition(_GIT_DIRECTORY)[0]
-    root = (
-        _git_root(directory)
-        if directory and not origin.startswith("/Projects/")
-        else None
-    )
-    repository = teardown.git_repository(origin) if root else None
+    origin, root, repository = _checkout_root(entry, directory)
     removing = directory.resolve() if directory and removing_code else None
     peers: dict[str, tuple[str, dict]] = {}
     for other in ml_system_api._list():
         if other.get("id") == entry.get("id"):
             continue
         slug = _entry_slug(other)
-        other_directory = _local_dir(other)
-        location = str(other.get("pathToCode") or "")
-        other_origin, marker, relative = location.partition(_GIT_DIRECTORY)
-        if root and (
-            other_origin.rstrip("/") == origin.rstrip("/")
-            or (repository and teardown.git_repository(other_origin) == repository)
-        ):
-            candidate = (root / unquote(relative)).resolve() if marker else root
-            if candidate == root or root in candidate.parents:
-                other_directory = candidate
-        doc: dict = {}
-        if other_directory is not None:
-            if removing is not None and other_directory.resolve().is_relative_to(
-                removing
-            ):
-                raise click.ClickException(
-                    f"{removing} also holds the registered system {other.get('name') or slug} "
-                    f"(id {other.get('id')}) at {other_directory}."
-                )
-            manifest = other_directory / "system.yaml"
-            try:
-                doc = yaml.safe_load(manifest.read_text("utf-8"))
-                if not isinstance(doc, dict):
-                    raise click.ClickException(
-                        f"Cannot verify the assets of {slug} (id {other.get('id')}): "
-                        f"expected a mapping in {manifest}."
-                    )
-            except FileNotFoundError:
-                pass
-            except (OSError, UnicodeError, yaml.YAMLError) as exc:
-                raise click.ClickException(
-                    f"Cannot verify the assets of {slug} (id {other.get('id')}): "
-                    f"cannot read {manifest}: {exc}"
-                ) from exc
+        other_origin = str(other.get("pathToCode") or "").partition(_GIT_DIRECTORY)[0]
+        other_directory = _peer_directory(other, root, origin, repository)
+        doc = _peer_doc(other, slug, other_directory, removing)
         key = slug if slug not in peers else f"{slug} (id {other.get('id')})"
         peers[key] = other_origin, doc
     return peers
 
 
+def _docs_of(peers: dict[str, tuple[str, dict]]) -> dict[str, dict]:
+    return {slug: doc for slug, (_, doc) in peers.items()}
+
+
 def _other_docs(
     entry: dict, directory: Path | None = None, *, removing_code: bool = False
 ) -> dict[str, dict]:
-    peers = _other_systems(entry, directory, removing_code=removing_code)
-    return {slug: doc for slug, (_, doc) in peers.items()}
+    return _docs_of(_other_systems(entry, directory, removing_code=removing_code))
 
 
 @system_group.command("remove")
@@ -478,7 +517,7 @@ def system_delete(
             ]
         else:
             peers = _other_systems(entry, directory, removing_code=True)
-            others = {slug: peer_doc for slug, (_, peer_doc) in peers.items()}
+            others = _docs_of(peers)
             deleter = teardown.Deleter(project, other_slugs=tuple(others))
             planned, kept = teardown.plan(doc, slug, others)
             code_path = (entry.get("pathToCode") or "").rstrip("/")
@@ -934,7 +973,7 @@ def _owned_check(doc: dict, slug: str, others: dict[str, dict]):
     )
     owned_versions: dict[tuple[str, str], set[int | None]] = {}
     for asset in assets:
-        # A description-based sweep in a full teardown does not establish ownership here.
+        # As in `teardown.claims`, an asset with `owned_by` records no version.
         if not asset.owned_by:
             owned_versions.setdefault((asset.kind, asset.name), set()).add(
                 asset.version

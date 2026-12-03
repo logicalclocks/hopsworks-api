@@ -16,8 +16,10 @@ from unittest import mock
 import pytest
 from click.testing import CliRunner
 from hopsworks.cli.main import cli
+from hsfs.builtin_transformations import min_max_scaler
 from hsfs.feature_view import FeatureView
 from hsfs.serving_key import ServingKey
+from hsfs.transformation_function import TransformationFunction
 
 
 # --- fg delete ------------------------------------------------------------
@@ -453,13 +455,10 @@ def test_model_delete_requires_version(mock_project):
 
 
 def test_transformation_list(mock_project):
-    from hsfs.builtin_transformations import min_max_scaler
-    from hsfs.transformation_function import TransformationFunction
-
     fs = mock_project.get_feature_store.return_value
     fs.get_transformation_functions.return_value = [
         TransformationFunction(
-            featurestore_id=67, hopsworks_udf=min_max_scaler, version=2, id=1
+            featurestore_id=fs.id, hopsworks_udf=min_max_scaler, version=2, id=1
         )
     ]
     result = CliRunner().invoke(cli, ["transformation", "list"])

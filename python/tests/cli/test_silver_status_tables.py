@@ -3,11 +3,18 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timezone
+from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from unittest import mock
 
 import pytest
 from hopsworks.cli import silver_status
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 GOLD = {
@@ -24,15 +31,27 @@ GOLD = {
 
 
 def _write_delta_table(path, timestamp_ms):
+    """A Delta table at `path` with one commit at `timestamp_ms`, its log padded with blank lines."""
     log = path / "_delta_log"
     log.mkdir(parents=True)
-    (log / "00000000000000000000.json").write_text(
-        "\n"
-        + json.dumps({"commitInfo": {"timestamp": timestamp_ms}})
-        + "\n\n"
-        + json.dumps({"add": {"path": "part-0.parquet"}})
-        + "\n"
-    )
+    lines = [
+        "",
+        json.dumps({"commitInfo": {"timestamp": timestamp_ms}}),
+        "",
+        json.dumps({"add": {"path": "part-0.parquet"}}),
+    ]
+    (log / "00000000000000000000.json").write_text("\n".join(lines) + "\n")
+
+
+def _commit(log: Path, number: int, actions: list[dict]) -> Path:
+    """Write the Delta commit `number` into `log`, one JSON action per line."""
+    path = log / f"{number:020d}.json"
+    path.write_text("".join(json.dumps(action) + "\n" for action in actions))
+    return path
+
+
+def _at(seconds: float) -> datetime:
+    return datetime.fromtimestamp(seconds, timezone.utc)
 
 
 @pytest.fixture
@@ -61,8 +80,10 @@ def test_gold_status_reports_missing_tables_unreadable_rows_and_small_files(
     )
     facts = silver_status.collect(project, GOLD, "sales")
     orders, store = facts["tables"]
-    assert orders["mart"] == "sales" and orders["rows"] is None
-    assert orders["max_age_hours"] == 24 and orders["age_hours"] < 1
+    assert orders["mart"] == "sales"
+    assert orders["rows"] is None
+    assert orders["max_age_hours"] == 24
+    assert orders["age_hours"] < 1
     assert orders["problems"] == [
         "small files: 90% of 80 files; compact with hops-table-maintenance"
     ]
@@ -108,3 +129,70 @@ def test_rejects_are_flagged_only_over_the_quality_gate(
     assert tables[0].get("reject_pct") == share
     assert bool(tables[0]["problems"]) is flagged
     assert "reject_pct" not in tables[2]
+
+
+def test_silver_freshness_uses_the_last_data_changing_commit(tmp_path):
+    log = tmp_path / "_delta_log"
+    log.mkdir()
+    _commit(
+        log, 0, [{"add": {"dataChange": True}}, {"commitInfo": {"timestamp": 1000}}]
+    )
+    _commit(
+        log, 1, [{"commitInfo": {"timestamp": 2000}}, {"add": {"dataChange": False}}]
+    )
+    for version in range(2, 8):
+        metadata_only = [
+            {"commitInfo": {"timestamp": version * 1000}},
+            {"metaData": {}},
+        ]
+        _commit(log, version, metadata_only)
+    assert silver_status._last_delta_commit(tmp_path) == _at(1)
+    _commit(
+        log, 8, [{"commitInfo": {"timestamp": 8000}}, {"remove": {"dataChange": True}}]
+    )
+    assert silver_status._last_delta_commit(tmp_path) == _at(8)
+
+
+def test_data_commit_without_writer_timestamp_uses_the_log_time(tmp_path):
+    log = tmp_path / "_delta_log"
+    log.mkdir()
+    path = _commit(log, 2, [{"add": {"dataChange": True}}])
+    os.utime(path, (100, 100))
+    assert silver_status._last_delta_commit(tmp_path) == _at(100)
+    stamped = {"commitInfo": {"timestamp": 100000, "inCommitTimestamp": 101000}}
+    _commit(log, 2, [stamped, {"remove": {"dataChange": True}}])
+    assert silver_status._last_delta_commit(tmp_path) == _at(101)
+
+
+def _semantic_fact(tmp_path, monkeypatch, data_changed: bool) -> dict:
+    """The status, two days in, of a daily semantic table whose one commit may have changed data."""
+    table = tmp_path / "featurestore" / "demo_featurestore.db" / "orders_1"
+    log = table / "_delta_log"
+    log.mkdir(parents=True)
+    commit_info = {"commitInfo": {"timestamp": 1000}}
+    _commit(log, 2, [commit_info, {"add": {"dataChange": data_changed}}])
+    monkeypatch.setenv("HOPSFS_MOUNT", str(tmp_path))
+    monkeypatch.setattr(silver_status, "_layout", lambda table: None)
+    return silver_status._table(
+        SimpleNamespace(name="demo"),
+        None,
+        {"name": "orders", "version": 1, "kind": "semantic", "cadence": "daily"},
+        {"freshness": {"max_age_hours": {"daily": 26}}},
+        _at(48 * 3600),
+    )
+
+
+def test_a_semantic_table_with_an_old_data_commit_is_stale(tmp_path, monkeypatch):
+    fact = _semantic_fact(tmp_path, monkeypatch, data_changed=True)
+    assert fact["max_age_hours"] == 26
+    assert fact["problems"][0].startswith("stale:")
+    assert fact["last_write"] is not None
+
+
+def test_a_semantic_table_without_a_data_commit_has_unknown_freshness(
+    tmp_path, monkeypatch
+):
+    fact = _semantic_fact(tmp_path, monkeypatch, data_changed=False)
+    assert fact["max_age_hours"] == 26
+    assert fact["problems"][0].startswith("freshness unknown:")
+    assert fact["last_write"] is None

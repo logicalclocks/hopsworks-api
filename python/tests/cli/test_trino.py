@@ -55,7 +55,8 @@ def test_sql_json_rejects_duplicate_column_names(monkeypatch):
     cursor.fetchmany.side_effect = [[(10, 19)], []]
     monkeypatch.setattr(trino, "_connect", lambda *args: conn)
     result = CliRunner().invoke(cli, ["--json", "sql", "select 10 as id, 19 as id"])
-    assert result.exit_code != 0 and "alias" in result.output
+    assert result.exit_code != 0
+    assert "alias" in result.output
     conn.close.assert_called_once()
 
 

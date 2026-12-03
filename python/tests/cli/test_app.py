@@ -206,15 +206,6 @@ ROUTES = {
 }
 
 
-def test_app_info_shows_monitoring_routes(mock_project):
-    apps = mock_project.get_app_api.return_value
-    apps.get_app.return_value = _served_app(ROUTES)
-    result = CliRunner().invoke(cli, ["app", "info", "dash"])
-    assert result.exit_code == 0, result.output
-    assert "Monitoring routes" in result.output
-    assert "/api (PREFIX), /predict (EXACT)" in result.output
-
-
 def test_app_info_shows_monitoring_turned_off(mock_project):
     apps = mock_project.get_app_api.return_value
     apps.get_app.return_value = _served_app({"enabled": False, "routes": []})

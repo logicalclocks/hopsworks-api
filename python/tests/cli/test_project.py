@@ -8,12 +8,20 @@ table always had exactly one row.
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from unittest import mock
+from urllib.parse import urlsplit
 
 import pytest
+import requests
 from click.testing import CliRunner
 from hopsworks.cli import auth, config
 from hopsworks.cli.main import cli
+from hopsworks_common import client, connection
+from hsfs import engine
+from hsfs.core import arrow_flight_client
+
+from tests.cli.helpers import enter_pod
 
 
 TEAMS = [
@@ -111,66 +119,52 @@ def test_project_use_survives_a_project_without_a_feature_store(authed_config):
     assert config.load().project == "demo"
 
 
-@pytest.mark.parametrize("membership_status", [200, 503])
-def test_multimembership_list_needs_no_active_project(
-    tmp_home, monkeypatch, membership_status
-):
-    cfg = config.HopsConfig(host="https://cluster.example:8443", api_key="fixture")
-    config.save(cfg)
+@pytest.fixture
+def fake_cluster(tmp_home, monkeypatch):
+    """A saved login to a cluster that lists the user's projects by `memberships`, a status and a body.
+
+    The cluster records each request it is sent, as a method and a path.
+    """
+    config.save(
+        config.HopsConfig(host="https://cluster.example:8443", api_key="fixture")
+    )
     monkeypatch.setenv("HOPSWORKS_TRUST_STORE_PATH", "/fixture/ca.pem")
-    from urllib.parse import urlsplit
-
-    import requests
-    from hopsworks_common import client, connection
-    from hsfs import engine
-    from hsfs.core import arrow_flight_client
-
-    # Connection.close() clears process-wide SDK state. Give this connection
-    # its own state so closing it cannot disconnect another test's engine.
+    # Connection.close() clears process-wide SDK state.
+    # Give this connection its own state so closing it cannot disconnect another test's engine.
     monkeypatch.setattr(client, "_client", None)
     monkeypatch.setattr(connection, "_hsfs_engine_type", None, raising=False)
     monkeypatch.setattr(engine, "_engine", None)
     monkeypatch.setattr(engine, "_engine_type", None)
     monkeypatch.setattr(arrow_flight_client, "_arrow_flight_instance", None)
-
-    sent = []
+    cluster = SimpleNamespace(sent=[], memberships=(200, TEAMS))
 
     def respond(session, prepared, **options):
         assert options["verify"] == "/fixture/ca.pem"
         assert prepared.headers["Authorization"] == "ApiKey fixture"
         url = urlsplit(prepared.url)
         assert url.netloc == "cluster.example:8443"
-        sent.append((prepared.method, url.path))
+        cluster.sent.append((prepared.method, url.path))
         if url.path.endswith("/variables/versions"):
-            body = [{"software": "hopsworks", "version": "5.3.0"}]
+            status, body = 200, [{"software": "hopsworks", "version": "5.3.0"}]
         else:
             assert url.path.endswith("/api/project")
-            body = (
-                TEAMS
-                if membership_status == 200
-                else {"errorMsg": "membership lookup failed"}
-            )
+            status, body = cluster.memberships
         response = requests.Response()
-        response.status_code = (
-            membership_status if url.path.endswith("/api/project") else 200
-        )
+        response.status_code = status
         response._content = json.dumps(body).encode()
         return response
 
     monkeypatch.setattr(requests.Session, "send", respond)
-    result = CliRunner().invoke(
-        cli, ["--verify", "--json", "project", "list"], input=""
-    )
-    if membership_status == 200:
-        assert result.exit_code == 0, result.output
-        assert [row["NAME"] for row in json.loads(result.stdout)] == [
-            "demo",
-            "linda",
-            "Shared",
-        ]
-    else:
-        assert result.exit_code != 0 and "membership lookup failed" in result.output
-    assert sent == [
+    return cluster
+
+
+def _list_projects():
+    return CliRunner().invoke(cli, ["--verify", "--json", "project", "list"], input="")
+
+
+def _assert_listed_without_a_project(cluster) -> None:
+    """Assert the listing asked only for the version and the memberships, and left no client or project behind."""
+    assert cluster.sent == [
         ("GET", "/hopsworks-api/api/variables/versions"),
         ("GET", "/hopsworks-api/api/project"),
     ]
@@ -178,17 +172,30 @@ def test_multimembership_list_needs_no_active_project(
     assert config.load().project is None
 
 
+def test_multimembership_list_needs_no_active_project(fake_cluster):
+    result = _list_projects()
+    assert result.exit_code == 0, result.output
+    names = [row["NAME"] for row in json.loads(result.stdout)]
+    assert names == ["demo", "linda", "Shared"]
+    _assert_listed_without_a_project(fake_cluster)
+
+
+def test_a_failed_membership_list_reports_the_cluster_error(fake_cluster):
+    fake_cluster.memberships = (503, {"errorMsg": "membership lookup failed"})
+    result = _list_projects()
+    assert result.exit_code != 0
+    assert "membership lookup failed" in result.output
+    _assert_listed_without_a_project(fake_cluster)
+
+
 def test_in_pod_project_override_checks_the_connected_project(tmp_home, monkeypatch):
-    monkeypatch.setenv("REST_ENDPOINT", "https://cluster.example/hopsworks-api/api")
-    monkeypatch.setenv("SECRETS_DIR", str(tmp_home))
-    monkeypatch.setenv("PROJECT_NAME", "mounted")
+    endpoint = "https://cluster.example/hopsworks-api/api"
+    enter_pod(monkeypatch, tmp_home, endpoint, project="mounted")
     connected = mock.Mock()
     connected.name = "mounted"
     monkeypatch.setattr("hopsworks.login", lambda **kwargs: connected)
     result = CliRunner().invoke(cli, ["--project", "requested", "job", "list"])
-    assert (
-        result.exit_code != 0
-        and "requested" in result.output
-        and "mounted" in result.output
-    )
+    assert result.exit_code != 0
+    assert "requested" in result.output
+    assert "mounted" in result.output
     connected.get_job_api.assert_not_called()

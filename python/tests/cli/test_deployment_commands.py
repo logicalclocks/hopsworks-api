@@ -9,8 +9,6 @@ import json
 from unittest import mock
 
 import pytest
-from click.testing import CliRunner
-from hopsworks.cli.main import cli
 from hopsworks_common import client
 from hopsworks_common.constants import MODEL_SERVING
 from hsml.deployment import Deployment
@@ -19,6 +17,8 @@ from hsml.engine.serving_engine import ServingEngine
 from hsml.model import Model
 from hsml.model_registry import ModelRegistry
 from hsml.predictor import Predictor
+
+from tests.cli.helpers import invoke, set_outcome
 
 
 SCHEMA = DeploymentSchema(
@@ -71,15 +71,14 @@ def fraud(serving):
 
 def _serve_stored_schema(monkeypatch, read) -> None:
     """Answer the download of a stored schema with `read`, raising it when it is an exception."""
-    if isinstance(read, Exception):
-        answer = mock.Mock(side_effect=read)
-    else:
-        answer = mock.Mock(return_value=read)
-    monkeypatch.setattr(ServingEngine, "_read_schema", answer)
+    read_schema = mock.Mock()
+    set_outcome(read_schema, read)
+    monkeypatch.setattr(ServingEngine, "_read_schema", read_schema)
 
 
 def _invoke(*args, **kwargs):
-    return CliRunner().invoke(cli, ["deployment", *args], **kwargs)
+    """Run `hops deployment <args>`."""
+    return invoke("deployment", *args, **kwargs)
 
 
 # region Lookups and failing SDK calls
@@ -102,10 +101,7 @@ def test_list_reports_a_failure(serving):
     ids=["missing", "failing"],
 )
 def test_a_missing_or_unreadable_deployment_is_not_found(serving, verb, found, message):
-    if isinstance(found, Exception):
-        serving.get_deployment.side_effect = found
-    else:
-        serving.get_deployment.return_value = found
+    set_outcome(serving.get_deployment, found)
     result = _invoke(verb, "fraud")
     assert result.exit_code == 1
     assert message in result.output
@@ -183,15 +179,18 @@ def test_info_labels_the_stored_schema(serving, monkeypatch, schema_id, read, la
     assert _field(result.output, "Feature view") == "-"
 
 
-@pytest.mark.parametrize("as_json", [False, True])
-def test_status_falls_back_to_a_dash_when_the_state_cannot_be_fetched(fraud, as_json):
+def test_status_falls_back_to_a_dash_when_the_state_cannot_be_fetched(fraud):
     fraud.get_state.side_effect = RuntimeError("unreachable")
-    result = _invoke("status", "fraud", *(["--json"] if as_json else []))
+    result = _invoke("status", "fraud")
     assert result.exit_code == 0, result.output
-    if as_json:
-        assert json.loads(result.stdout) == {"name": "fraud", "status": "-"}
-    else:
-        assert result.output == "-\n"
+    assert result.output == "-\n"
+
+
+def test_status_as_json_falls_back_to_a_dash_when_the_state_cannot_be_fetched(fraud):
+    fraud.get_state.side_effect = RuntimeError("unreachable")
+    result = _invoke("status", "fraud", "--json")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {"name": "fraud", "status": "-"}
 
 
 def test_status_uses_a_cached_status_when_the_state_has_none(fraud):
@@ -305,10 +304,7 @@ def model(registry, serving):
     ids=["missing", "failing"],
 )
 def test_create_needs_the_model(registry, found, message):
-    if isinstance(found, Exception):
-        registry.get_models.side_effect = found
-    else:
-        registry.get_models.return_value = found
+    set_outcome(registry.get_models, found)
     result = _invoke("create", "fraud")
     assert result.exit_code == 1
     assert message in result.output
@@ -392,7 +388,6 @@ def test_create_reports_a_failing_deploy(model):
 @pytest.mark.parametrize(
     ("schema", "reported"),
     [
-        (None, None),
         (
             SCHEMA,
             f"Deployment schema {SCHEMA.schema_id} with 4 field(s); unresolved types: note",
@@ -402,17 +397,22 @@ def test_create_reports_a_failing_deploy(model):
             "with 1 field(s)\n",
         ),
     ],
-    ids=["none", "unresolved", "resolved"],
+    ids=["unresolved", "resolved"],
 )
 def test_create_reports_the_deployment_schema(model, schema, reported):
     model.deploy.return_value = _deployment(schema=schema)
     result = _invoke("create", "fraud")
     assert result.exit_code == 0, result.output
     assert "Deployed model fraud v3 as fraud" in result.output
-    if reported:
-        assert reported in result.output
-    else:
-        assert "Deployment schema" not in result.output
+    assert reported in result.output
+
+
+def test_create_without_a_deployment_schema_reports_none(model):
+    model.deploy.return_value = _deployment(schema=None)
+    result = _invoke("create", "fraud")
+    assert result.exit_code == 0, result.output
+    assert "Deployed model fraud v3 as fraud" in result.output
+    assert "Deployment schema" not in result.output
 
 
 # endregion
@@ -499,16 +499,18 @@ def test_one_shot_logs(fraud, text, args, expected):
 # region Delete and lineage
 
 
-@pytest.mark.parametrize(
-    ("answer", "exit_code", "deleted"), [("y\n", 0, True), ("n\n", 1, False)]
-)
-def test_delete_asks_for_confirmation(fraud, answer, exit_code, deleted):
-    result = _invoke("delete", "fraud", "--force", input=answer)
-    assert result.exit_code == exit_code
+def test_delete_deletes_once_confirmed(fraud):
+    result = _invoke("delete", "fraud", "--force", input="y\n")
+    assert result.exit_code == 0
     assert "Delete deployment 'fraud'?" in result.output
-    assert fraud.delete.called is deleted
-    if deleted:
-        fraud.delete.assert_called_once_with(force=True)
+    fraud.delete.assert_called_once_with(force=True)
+
+
+def test_delete_declined_deletes_nothing(fraud):
+    result = _invoke("delete", "fraud", "--force", input="n\n")
+    assert result.exit_code == 1
+    assert "Delete deployment 'fraud'?" in result.output
+    fraud.delete.assert_not_called()
 
 
 def test_lineage_of_a_deployment_whose_model_is_gone_shows_only_the_model(fraud):

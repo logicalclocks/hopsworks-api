@@ -10,10 +10,10 @@ from unittest import mock
 import pytest
 import yaml
 from click.testing import CliRunner
-from hopsworks.cli import factory_spec, session
+from hopsworks.cli import factory_spec, session, system_doc
 from hopsworks.cli.commands import analytics, factory, mlsystem
 from hopsworks.cli.main import cli
-from hopsworks_common.core import factory_api
+from hopsworks_common.core import factory_api, ml_system_api
 
 
 REVIEW = """\
@@ -1160,10 +1160,8 @@ def test_the_repository_prompt_keeps_code_in_hopsworks_on_local(
 
 
 def test_ml_answers_retry_preserves_original_factory_version_and_rejects_reassignment(
-    tmp_path, monkeypatch, logged_in
+    tmp_path, monkeypatch
 ):
-    from hopsworks_common.core import ml_system_api
-
     home = tmp_path / "Users" / "owner"
     home.mkdir(parents=True)
     monkeypatch.chdir(home)
@@ -1179,10 +1177,10 @@ def test_ml_answers_retry_preserves_original_factory_version_and_rejects_reassig
         return {}
 
     monkeypatch.setattr(ml_system_api, "_register", register)
-    published = 1
+    published = {"version": 1}
 
     def get(name, version=None):
-        revision = version or published
+        revision = version or published["version"]
         text = (
             CLONE.replace("name: fraud-ml", f"name: {name}")
             + f"\n# revision {revision}\n"
@@ -1210,19 +1208,18 @@ def test_ml_answers_retry_preserves_original_factory_version_and_rejects_reassig
     assert first.exit_code == 0, first.output
     target = home / "fraud" / "system.yaml"
     original = yaml.safe_load(target.read_text())["factory"]
-    published = 2
+    published["version"] = 2
     again = run("fraud-ml")
     assert again.exit_code == 0, again.output
     refused = run("other-ml")
-    assert (
-        refused.exit_code != 0 and "was built by the factory fraud-ml" in refused.output
-    )
+    assert refused.exit_code != 0
+    assert "was built by the factory fraud-ml" in refused.output
     assert yaml.safe_load(target.read_text())["factory"] == original
-    assert (
-        registrations
-        == [("fraud-ml", {"factory_version": 1, "factory_digest": original["digest"]})]
-        * 2
+    registration = (
+        "fraud-ml",
+        {"factory_version": 1, "factory_digest": original["digest"]},
     )
+    assert registrations == [registration, registration]
 
 
 def test_ml_answers_retry_uses_the_same_fixed_slug_as_creation(
@@ -1237,14 +1234,13 @@ def test_ml_answers_retry_uses_the_same_fixed_slug_as_creation(
     )
     answers = tmp_path / "answers.json"
     answers.write_text(json.dumps({"slug": "sandbox", "description": "Predict risk"}))
+    built = "system: {}\nfactory: {name: fraud-ml, version: 1}\n"
     opened = []
 
     def create(ctx, data, launch):
         target = tmp_path / data["slug"]
         target.mkdir()
-        (target / "system.yaml").write_text(
-            "system: {}\nfactory: {name: fraud-ml, version: 1}\n"
-        )
+        (target / "system.yaml").write_text(built)
         return target
 
     monkeypatch.setattr(factory.build, "create", create)
@@ -1254,14 +1250,11 @@ def test_ml_answers_retry_uses_the_same_fixed_slug_as_creation(
     args = ["factory", "run", "fraud-ml", "--answers", str(answers), "--no-launch"]
     runner = CliRunner()
     first = runner.invoke(cli, args)
-    assert first.exit_code == 0 and (tmp_path / "official" / "system.yaml").exists(), (
-        first.output
-    )
+    assert first.exit_code == 0, first.output
+    assert (tmp_path / "official" / "system.yaml").exists(), first.output
     sandbox = tmp_path / "sandbox"
     sandbox.mkdir()
-    (sandbox / "system.yaml").write_text(
-        "system: {}\nfactory: {name: fraud-ml, version: 1}\n"
-    )
+    (sandbox / "system.yaml").write_text(built)
     again = runner.invoke(cli, args)
     assert again.exit_code == 0, again.output
     assert opened == ["official"]
@@ -1269,8 +1262,6 @@ def test_ml_answers_retry_uses_the_same_fixed_slug_as_creation(
 
 @pytest.mark.parametrize("launch", [True, False])
 def test_answer_file_resume_checks_lease_before_resuming(tmp_path, monkeypatch, launch):
-    from hopsworks.cli import system_doc
-
     monkeypatch.chdir(tmp_path)
     target = tmp_path / "churn"
     target.mkdir()

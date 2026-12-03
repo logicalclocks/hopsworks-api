@@ -99,3 +99,9 @@ def mock_project(authed_config):
         mock.patch("hopsworks_common.client._is_external", return_value=False),
     ):
         yield project
+
+
+@pytest.fixture
+def fs(mock_project):
+    """The feature store of `mock_project`."""
+    return mock_project.get_feature_store.return_value

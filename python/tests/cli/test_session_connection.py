@@ -105,11 +105,12 @@ def test_accessible_feature_stores_put_the_own_store_first_without_duplicates(
     own, shared = _store(1), _store(2)
     project.get_feature_store.return_value = own
     listed = []
-    monkeypatch.setattr(
-        FeatureStoreApi,
-        "_get_all",
-        lambda self: listed.append(True) or [shared, _store(1)],
-    )
+
+    def get_all(self):
+        listed.append(True)
+        return [shared, _store(1)]
+
+    monkeypatch.setattr(FeatureStoreApi, "_get_all", get_all)
     ctx = _ctx()
     assert session.get_accessible_feature_stores(ctx) == [own, shared]
     assert session.get_accessible_feature_stores(ctx) == [own, shared]

@@ -18,24 +18,11 @@ HOST = "https://c.app.hopsworks.ai"
 
 
 @pytest.fixture(autouse=True)
-def isolated(tmp_path, monkeypatch):
+def isolated(tmp_home, monkeypatch):
     """A hermetic home and working directory, with no browser."""
-    workdir = tmp_path / "cwd"
+    workdir = tmp_home / "cwd"
     workdir.mkdir()
     monkeypatch.chdir(workdir)
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setattr(config, "CONFIG_PATH", tmp_path / ".hops.toml")
-    monkeypatch.setattr(config, "LEGACY_YAML_PATH", tmp_path / ".hops" / "config")
-    for key in (
-        "HOPSWORKS_HOST",
-        "HOPSWORKS_API_KEY",
-        "HOPSWORKS_PROJECT",
-        "HOPSWORKS_PROJECT_ID",
-        "REST_ENDPOINT",
-        "PROJECT_NAME",
-        "SECRETS_DIR",
-    ):
-        monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(setup_mod.webbrowser, "open", lambda *a, **k: True)
     return workdir
 

@@ -9,14 +9,10 @@ from unittest import mock
 
 import pandas as pd
 import pytest
-from click.testing import CliRunner
-from hopsworks.cli.main import cli
 from hsfs.feature_view import FeatureView
 from hsfs.training_dataset_split import TrainingDatasetSplit
 
-
-def invoke(*args, input=None):
-    return CliRunner().invoke(cli, list(args), input=input)
+from tests.cli.helpers import invoke
 
 
 @pytest.fixture
@@ -77,7 +73,7 @@ def test_a_missing_feature_view_is_a_clean_error(
     assert message in result.output
 
 
-def test_deleting_without_a_feature_view_version_refuses_when_several_exist(
+def test_removing_a_keyword_without_a_feature_view_version_refuses_when_several_exist(
     mock_project,
 ):
     fs = mock_project.get_feature_store.return_value

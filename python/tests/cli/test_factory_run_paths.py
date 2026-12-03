@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import subprocess
 from unittest import mock
 
 import pytest
@@ -13,6 +12,8 @@ from hopsworks.cli import session
 from hopsworks.cli.commands import analytics, mlsystem
 from hopsworks.cli.main import cli
 from hopsworks_common.core import env_var_api, factory_api
+
+from tests.cli.helpers import run_git
 
 
 def _definition(fields: list, **extra) -> dict:
@@ -406,27 +407,17 @@ def test_a_change_in_a_git_work_tree_is_committed(tmp_path, factory, monkeypatch
         monkeypatch.setenv(f"GIT_{key}_EMAIL", "t@t")
     factory.definition = _definition([SLUG], changes=[CHANGE])
     target = _recorded(tmp_path, outputs={"weeks": [{"name": "w1"}, {"name": "w2"}]})
-    subprocess.run(["git", "init", "-q", str(target)], check=True)
-    subprocess.run(["git", "-C", str(target), "add", "system.yaml"], check=True)
-    subprocess.run(["git", "-C", str(target), "commit", "-qm", "init"], check=True)
+    run_git(target, "init", "-q")
+    run_git(target, "add", "system.yaml")
+    run_git(target, "commit", "-qm", "init")
     result = _run("every", "--change", "drop-week", typed=["w2", ""])
     assert result.exit_code == 0, result.output
     [request] = yaml.safe_load((target / "system.yaml").read_text())["changes"]
     # The entry has no fill, and the note was left empty.
     assert request["answers"] == {"week": "w2"}
-    log = subprocess.run(
-        ["git", "-C", str(target), "log", "--format=%s", "-1"],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.strip()
+    log = run_git(target, "log", "--format=%s", "-1").strip()
     assert log == "[every] request: Drop a week"
-    status = subprocess.run(
-        ["git", "-C", str(target), "status", "--porcelain", "system.yaml"],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
+    status = run_git(target, "status", "--porcelain", "system.yaml")
     assert status == ""
 
 

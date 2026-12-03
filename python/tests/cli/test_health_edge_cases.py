@@ -8,7 +8,7 @@ from unittest import mock
 
 import hopsworks  # noqa: F401 - loads hsml in the order its modules need
 import pytest
-from hopsworks.cli import health
+from hopsworks.cli import health, pipeline_data
 from hopsworks_common import execution, job
 from hsml import deployment, model_serving
 
@@ -69,11 +69,13 @@ def _project(get_job, get_deployment):
     return project
 
 
+# The real `_kubectl`, which `no_cluster` replaces in every test.
+KUBECTL = health._kubectl
+
+
 @pytest.fixture(autouse=True)
 def no_cluster(monkeypatch):
     monkeypatch.setattr(health, "_kubectl", lambda *args: "")
-    from hopsworks.cli import pipeline_data
-
     monkeypatch.setattr(pipeline_data, "collect", lambda project, doc, hours: [])
 
 
@@ -123,35 +125,40 @@ def test_pod_usage_lines_without_every_column_are_skipped(monkeypatch):
     assert pod["cpu_limit_m"] is None
 
 
+def test_kubectl_output_is_empty_without_kubectl(monkeypatch):
+    monkeypatch.setattr(health.shutil, "which", lambda name: None)
+    run = mock.Mock()
+    monkeypatch.setattr(health.subprocess, "run", run)
+    assert KUBECTL("get", "pods") == ""
+    run.assert_not_called()
+
+
 @pytest.mark.parametrize(
-    ("installed", "returncode", "expected"),
-    [(False, 0, ""), (True, 0, "pods"), (True, 1, "")],
+    ("returncode", "expected"), [(0, "pods"), (1, "")], ids=["succeeded", "failed"]
 )
-def test_kubectl_output_is_empty_unless_it_ran_and_succeeded(
-    monkeypatch, installed, returncode, expected
+def test_kubectl_output_is_its_stdout_only_when_it_succeeds(
+    monkeypatch, returncode, expected
 ):
-    monkeypatch.undo()
-    monkeypatch.setattr(
-        health.shutil, "which", lambda name: "/bin/kubectl" if installed else None
-    )
+    monkeypatch.setattr(health.shutil, "which", lambda name: "/bin/kubectl")
     run = mock.Mock(return_value=mock.Mock(returncode=returncode, stdout="pods"))
     monkeypatch.setattr(health.subprocess, "run", run)
-    assert health._kubectl("get", "pods") == expected
-    if installed:
-        assert run.call_args.args[0] == ["kubectl", "get", "pods"]
+    assert KUBECTL("get", "pods") == expected
+    assert run.call_args.args[0] == ["kubectl", "get", "pods"]
 
 
 @pytest.mark.parametrize(
-    ("installed", "run"),
+    ("claude", "run"),
     [
-        (False, mock.Mock()),
-        (True, mock.Mock(side_effect=subprocess.TimeoutExpired("claude", 1))),
-        (True, mock.Mock(return_value=mock.Mock(returncode=1, stdout="<p>x</p>"))),
+        (None, mock.Mock()),
+        ("/bin/claude", mock.Mock(side_effect=subprocess.TimeoutExpired("claude", 1))),
+        (
+            "/bin/claude",
+            mock.Mock(return_value=mock.Mock(returncode=1, stdout="<p>x</p>")),
+        ),
     ],
+    ids=["not-installed", "timed-out", "failed"],
 )
-def test_no_summary_without_a_working_claude(monkeypatch, installed, run):
-    monkeypatch.setattr(
-        health.shutil, "which", lambda name: "/bin/claude" if installed else None
-    )
+def test_no_summary_without_a_working_claude(monkeypatch, claude, run):
+    monkeypatch.setattr(health.shutil, "which", lambda name: claude)
     monkeypatch.setattr(health.subprocess, "run", run)
     assert health.summarize({"counts": {}}) is None

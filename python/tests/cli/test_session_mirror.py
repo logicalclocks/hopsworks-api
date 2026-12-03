@@ -11,6 +11,7 @@ import json
 import os
 import sys
 import termios
+from types import SimpleNamespace
 from unittest import mock
 
 import click
@@ -202,7 +203,10 @@ class _Rest:
 
 @pytest.fixture
 def connections(monkeypatch, pipe_stdin):
-    """Serve each connect attempt from a list: a _Socket, or an error to raise."""
+    """Serve each connect attempt from `outcomes`: a _Socket, or an error to raise.
+
+    The namespace also holds the REST fake, each attempt's arguments and each backoff delay.
+    """
     rest = _Rest()
     monkeypatch.setattr(client, "_get_instance", lambda: rest)
     attempts: list = []
@@ -228,51 +232,51 @@ def connections(monkeypatch, pipe_stdin):
         delays.append(seconds)
 
     monkeypatch.setattr(session.asyncio, "sleep", no_wait)
-    return rest, outcomes, attempts, delays
+    return SimpleNamespace(
+        rest=rest, outcomes=outcomes, attempts=attempts, delays=delays
+    )
 
 
 def test_mirror_session_connects_with_a_fresh_proxy_token_cookie(connections):
-    rest, outcomes, attempts, _ = connections
-    outcomes.append(_Socket())
+    connections.outcomes.append(_Socket())
     asyncio.run(session._mirror_session(7, write=False))
-    ((url, kwargs),) = attempts
+    ((url, kwargs),) = connections.attempts
     assert url == "wss://hops:8182/terminal/ws"
     assert kwargs["additional_headers"] == {"Cookie": "proxy_session=tok1"}
     assert kwargs["ssl"] is not None
 
 
 def test_mirror_session_needs_a_running_terminal(connections):
-    rest, _, attempts, _ = connections
-    rest.running = False
+    connections.rest.running = False
     with pytest.raises(click.ClickException, match="No running terminal session"):
         asyncio.run(session._mirror_session(7, write=False))
-    assert attempts == []
+    assert connections.attempts == []
 
 
 def test_mirror_session_gives_up_after_bounded_backoff(connections):
-    rest, outcomes, attempts, delays = connections
-    outcomes.extend(OSError("refused") for _ in range(6))
+    tries = session._MIRROR_MAX_RETRIES + 1
+    connections.outcomes.extend(OSError("refused") for _ in range(tries))
     with pytest.raises(click.ClickException, match="Mirror connection lost: refused"):
         asyncio.run(session._mirror_session(7, write=True))
-    assert delays == [2, 4, 8, 8, 8]
-    assert rest.tokens == 6
+    assert connections.delays == [2, 4, 8, 8, 8]
+    assert connections.rest.tokens == tries
 
 
 def test_a_connection_that_lived_resets_the_retry_budget(connections, monkeypatch):
-    rest, outcomes, attempts, delays = connections
-    clock = [0.0]
+    skipped = 0.0
     real_monotonic = session.time.monotonic
-    monkeypatch.setattr(session.time, "monotonic", lambda: real_monotonic() + clock[0])
+    monkeypatch.setattr(session.time, "monotonic", lambda: real_monotonic() + skipped)
 
     def age_the_connection():
-        clock[0] += session._MIRROR_HEALTHY_SECONDS + 1
+        nonlocal skipped
+        skipped += session._MIRROR_HEALTHY_SECONDS + 1
 
-    outcomes.extend(OSError("refused") for _ in range(5))
-    outcomes.append(_Socket(then="drop", on_open=age_the_connection))
-    outcomes.append(_Socket())
+    refusals = [OSError("refused")] * session._MIRROR_MAX_RETRIES
+    lived = _Socket(then="drop", on_open=age_the_connection)
+    connections.outcomes.extend([*refusals, lived, _Socket()])
     asyncio.run(session._mirror_session(7, write=False))
-    assert len(attempts) == 7
-    assert delays == [2, 4, 8, 8, 8, 2]
+    assert len(connections.attempts) == len(refusals) + 2
+    assert connections.delays == [2, 4, 8, 8, 8, 2]
 
 
 def test_mirror_session_explains_the_missing_websockets_extra(monkeypatch):

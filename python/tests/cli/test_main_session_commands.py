@@ -10,38 +10,30 @@ from unittest import mock
 import hsfs.feature_group
 import hsml.deployment
 import pytest
-import requests
 from click.testing import CliRunner
 from hopsworks.cli import auth, config, main
 from hopsworks.cli.commands import context as context_cmd
 from hopsworks.cli.commands import project as project_cmd
 from hopsworks.cli.main import _explain_rest_error, cli
 from hopsworks_common import job
-from hopsworks_common.client.exceptions import RestAPIError
 from hsfs.feature import Feature
+
+from tests.cli.helpers import rest_error
 
 
 # region root command
 
 
-def _rest_error(body: str, reason: str = "Forbidden") -> RestAPIError:
-    response = requests.Response()
-    response.status_code = 403
-    response.reason = reason
-    response._content = body.encode()
-    return RestAPIError("https://h.example/hopsworks-api/api/project", response)
-
-
 def test_a_non_object_error_body_falls_back_to_the_reason():
-    assert _explain_rest_error(_rest_error('"proxy said no"')) == (
-        "Hopsworks refused the request (HTTP 403): Forbidden"
-    )
+    assert _explain_rest_error(
+        rest_error(403, '"proxy said no"', reason="Forbidden")
+    ) == ("Hopsworks refused the request (HTTP 403): Forbidden")
 
 
 def test_a_missing_scope_error_without_scope_names_still_explains_the_fix():
     body = json.dumps({"errorCode": 320004, "usrMsg": "No valid scope found"})
     assert "needs an API key with a scope that yours does not have" in (
-        _explain_rest_error(_rest_error(body))
+        _explain_rest_error(rest_error(403, body, reason="Forbidden"))
     )
 
 

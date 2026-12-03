@@ -92,27 +92,25 @@ def test_project_teams_in_a_pod_refuses_an_api_key(connection, monkeypatch):
     connection.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    ("host", "refused"),
-    [
-        ("https://other.example", True),
-        ("https://mounted.example:443", False),
-        (None, False),
-    ],
-)
-def test_in_pod_login_refuses_a_host_other_than_the_mounted_one(
-    monkeypatch, host, refused
-):
+@pytest.fixture
+def mounted_login(monkeypatch):
+    """The SDK login, in a pod whose mounted endpoint is mounted.example."""
     monkeypatch.setenv("REST_ENDPOINT", "https://mounted.example/hopsworks-api/api")
     login = mock.Mock(return_value=mock.Mock())
     monkeypatch.setattr(hopsworks, "login", login)
-    if refused:
-        with pytest.raises(ValueError, match="differs from the mounted endpoint"):
-            auth.login(host=host, internal=True)
-        login.assert_not_called()
-    else:
-        auth.login(host=host, internal=True)
-        login.assert_called_once_with(engine="python", hostname_verification=False)
+    return login
+
+
+@pytest.mark.parametrize("host", ["https://mounted.example:443", None])
+def test_in_pod_login_accepts_the_mounted_host_or_none(mounted_login, host):
+    auth.login(host=host, internal=True)
+    mounted_login.assert_called_once_with(engine="python", hostname_verification=False)
+
+
+def test_in_pod_login_refuses_a_host_other_than_the_mounted_one(mounted_login):
+    with pytest.raises(ValueError, match="differs from the mounted endpoint"):
+        auth.login(host="https://other.example", internal=True)
+    mounted_login.assert_not_called()
 
 
 def test_in_pod_certificate_error_is_raised_unchanged(monkeypatch):
@@ -124,16 +122,8 @@ def test_in_pod_certificate_error_is_raised_unchanged(monkeypatch):
     assert raised.value is error
 
 
-@pytest.mark.parametrize(
-    ("names", "outcome"),
-    [
-        (["solo"], "solo"),
-        ([], "No accessible Hopsworks project"),
-    ],
-)
-def test_headless_verify_picks_the_only_project(
-    connection, monkeypatch, names, outcome
-):
+def _headless_login(connection, monkeypatch, names: list[str]) -> mock.Mock:
+    """The SDK login, with no terminal and access to the projects named `names`."""
     connection.return_value._project_api._get_project_teams.return_value = [
         {"project": {"name": name}} for name in names
     ]
@@ -141,13 +131,20 @@ def test_headless_verify_picks_the_only_project(
     login = mock.Mock(return_value=mock.Mock())
     login.return_value.name = "solo"
     monkeypatch.setattr(hopsworks, "login", login)
-    if names == ["solo"]:
+    return login
+
+
+def test_headless_verify_picks_the_only_project(connection, monkeypatch):
+    login = _headless_login(connection, monkeypatch, ["solo"])
+    auth.verify("https://h.example", "fixture-key")
+    assert login.call_args.kwargs["project"] == "solo"
+
+
+def test_headless_verify_without_projects_fails(connection, monkeypatch):
+    login = _headless_login(connection, monkeypatch, [])
+    with pytest.raises(ValueError, match="No accessible Hopsworks project"):
         auth.verify("https://h.example", "fixture-key")
-        assert login.call_args.kwargs["project"] == outcome
-    else:
-        with pytest.raises(ValueError, match=outcome):
-            auth.verify("https://h.example", "fixture-key")
-        login.assert_not_called()
+    login.assert_not_called()
 
 
 def test_python_dash_m_runs_the_cli(monkeypatch):

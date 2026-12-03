@@ -235,22 +235,19 @@ def fg_preview(
                 f"Unknown column(s): {', '.join(missing)}", param_hint="--columns"
             )
         query = fg.select(wanted)
+    if n == 0:
+        output.print_table(wanted or [f.name for f in fg.features], [])
+        return
     try:
         # show() pushes the limit into the query, so a ten-row preview of a
         # large table reads ten rows rather than the whole group.
-        if n == 0:
-            output.print_table(wanted or [f.name for f in fg.features], [])
-            return
         shown = query.show(n, online=online)
-        # The Python engine returns a DataFrame; the online vector-index path
-        # returns plain rows, which take the selected features' names.
-        df = (
-            shown
-            if isinstance(shown, pd.DataFrame)
-            else pd.DataFrame(
-                shown, columns=[f.name for f in query._left_features] or None
-            )
-        )
+        if isinstance(shown, pd.DataFrame):
+            df = shown
+        else:
+            # The online vector-index path returns plain rows, named as the selected features.
+            names = [f.name for f in query._left_features] or None
+            df = pd.DataFrame(shown, columns=names)
     except Exception as exc:  # noqa: BLE001 - SDK raises a bag of types
         raise click.ClickException(f"Could not read feature group: {exc}") from exc
     # The online vector-index read ignores the query's selection.
@@ -345,6 +342,20 @@ def fg_lineage(
     lineage.render(label, sections)
 
 
+def _fg_in_store(
+    fs: Any, name: str, version: int | None, exact: bool, several_stores: bool
+) -> Any:
+    """The feature group in the store `fs`, or None when the store does not have it."""
+    if version is None or not several_stores:
+        return versions.feature_group(fs, name, version, exact=exact)
+    # The single-version SDK getter probes other stores on a miss.
+    # Listing by name confines this lookup to the current store.
+    for item in fs.get_feature_groups(name):
+        if item.version == version:
+            return item
+    return None
+
+
 def _get_fg(
     ctx: click.Context,
     name: str,
@@ -360,6 +371,7 @@ def _get_fg(
     ``exact`` refuses a missing version when several exist.
     """
     stores = session.get_accessible_feature_stores(ctx)
+    several_stores = len(stores) > 1
     if featurestore is None:
         featurestore = ctx.meta.get("fg_featurestore")
     if featurestore is not None:
@@ -371,27 +383,14 @@ def _get_fg(
     shared_matches = {}
     for index, fs in enumerate(stores):
         try:
-            if version is not None and len(stores) > 1:
-                # The single-version SDK getter probes other stores on a miss.
-                # Listing by name confines this lookup to the current store.
-                fg = next(
-                    (
-                        item
-                        for item in fs.get_feature_groups(name)
-                        if item.version == version
-                    ),
-                    None,
-                )
-            else:
-                fg = versions.feature_group(fs, name, version, exact=exact)
+            fg = _fg_in_store(fs, name, version, exact, several_stores)
         except versions.AmbiguousVersionError:
             raise
         except Exception as exc:  # noqa: BLE001
             raise click.ClickException(
                 f"Could not look up feature group '{name}' in store '{fs.name}': {exc}"
             ) from exc
-        # The SDK returns None (rather than raising) when a store lacks the
-        # feature group; keep searching the remaining accessible stores.
+        # A store without the feature group gives None; keep searching the others.
         if fg is not None:
             if index == 0 or featurestore is not None:
                 return fg
@@ -798,8 +797,8 @@ def fg_insert(
     if generate is not None and generate > 0:
         df = _generate_dataframe(fg, generate)
     else:
+        # The rows stay untyped until `_conform_to_schema`, which keeps large integers exact.
         if file_path and Path(file_path).suffix.lower() == ".csv":
-            # Text cells keep integers beyond 2**53 exact until the schema types them.
             df = pd.read_csv(file_path, dtype=str)
         else:
             data = Path(file_path).read_text() if file_path else sys.stdin.read()
@@ -807,18 +806,19 @@ def fg_insert(
                 raise click.ClickException(
                     "No data provided. Pass --file, --generate N, or pipe JSON on stdin."
                 )
-            # Python values keep integers beyond 2**53 exact until the schema types them.
             df = pd.DataFrame(json.loads(data), dtype=object)
         df = _conform_to_schema(df, fg).infer_objects()
 
-    options: dict[str, Any] = {
-        "write_options": {"start_offline_materialization": False} if online else None
-    }
-    try:
-        if online and _fg_type_label(fg) != "external":
+    options: dict[str, Any] = {"write_options": None}
+    if online:
+        options["write_options"] = {"start_offline_materialization": False}
+        if _fg_type_label(fg) != "external":
             if not fg.online_enabled:
-                raise ValueError(f"Feature group '{name}' is not online-enabled.")
+                raise click.ClickException(
+                    f"Insert failed: Feature group '{name}' is not online-enabled."
+                )
             options["storage"] = "online"
+    try:
         job, _ = fg.insert(df, **options)
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Insert failed: {exc}") from exc
@@ -846,15 +846,13 @@ def _conform_to_schema(df: Any, fg: Any) -> Any:
     Raises:
         click.ClickException: If a value cannot be read as its feature's type.
     """
-    import pandas as pd  # noqa: PLC0415 - pandas import cost is high
-
     types = {f.name.lower(): str(f.type).lower() for f in fg.columns or []}
     for column in df.columns:
         feature_type = types.get(str(column).lower())
         if feature_type is None:
             continue
         try:
-            df[column] = _as_feature_type(df[column], feature_type, pd)
+            df[column] = _as_feature_type(df[column], feature_type)
         except (TypeError, ValueError, OverflowError) as exc:
             raise click.ClickException(
                 f"Column '{column}' does not hold {feature_type} values: {exc}"
@@ -868,15 +866,19 @@ _INTEGER_DTYPES = {
     "smallint": "Int16",
     "tinyint": "Int8",
 }
-_TRUE = {"true", "1", "yes"}
-_FALSE = {"false", "0", "no"}
+_TRUE = {"true", "1", "1.0", "yes"}
+_FALSE = {"false", "0", "0.0", "no"}
 
 
-def _as_feature_type(values: Any, feature_type: str, pd: Any) -> Any:
+def _as_feature_type(values: Any, feature_type: str) -> Any:
     """One column converted to a Hopsworks feature type; types the conversion does not know pass through."""
+    import pandas as pd  # noqa: PLC0415 - pandas import cost is high
+
+    def is_missing(value: Any) -> bool:
+        return value is None or (pd.api.types.is_scalar(value) and pd.isna(value))
 
     def each(convert: Callable[[Any], Any]) -> list[Any]:
-        return [None if _is_missing(value, pd) else convert(value) for value in values]
+        return [None if is_missing(value) else convert(value) for value in values]
 
     if feature_type in _INTEGER_DTYPES:
         # Python integers keep values beyond 2**53 exact, where a float column would round them.
@@ -896,10 +898,6 @@ def _as_feature_type(values: Any, feature_type: str, pd: Any) -> Any:
     return values
 
 
-def _is_missing(value: Any, pd: Any) -> bool:
-    return value is None or (pd.api.types.is_scalar(value) and pd.isna(value))
-
-
 def _exact_int(value: Any) -> int:
     if isinstance(value, float) and not value.is_integer():
         raise ValueError(f"{value!r} is not a whole number")
@@ -910,9 +908,9 @@ def _boolean(value: Any) -> bool:
     if isinstance(value, bool):
         return value
     text = str(value).strip().lower()
-    if text in _TRUE or text == "1.0":
+    if text in _TRUE:
         return True
-    if text in _FALSE or text == "0.0":
+    if text in _FALSE:
         return False
     raise ValueError(f"{value!r} is not a boolean")
 

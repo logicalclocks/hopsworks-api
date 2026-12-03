@@ -2590,19 +2590,24 @@ def connector_preview(
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Preview failed: {exc}") from exc
     features = data.features if data else []
+    preview = data.preview if data else []
     # Each row holds its cells as {"value0": column, "value1": value}, in the order of the features.
-    rows = [row.get("values") or [] for row in (data.preview if data else [])]
+    rows = [row.get("values") or [] for row in preview]
     if output.JSON_MODE:
+        records = []
+        for row in rows:
+            records.append({cell["value0"]: cell["value1"] for cell in row})
         output.print_json(
             {
                 "features": [{"name": f.name, "type": f.type} for f in features],
-                "rows": [{c["value0"]: c["value1"] for c in row} for row in rows],
+                "rows": records,
             }
         )
         return
-    output.print_table(
-        [f.name for f in features], [[c["value1"] for c in row] for row in rows]
-    )
+    values = []
+    for row in rows:
+        values.append([cell["value1"] for cell in row])
+    output.print_table([f.name for f in features], values)
 
 
 @datasource_group.command("infer-metadata")

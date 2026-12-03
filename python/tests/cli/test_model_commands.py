@@ -16,6 +16,8 @@ from hopsworks_common.client.base import Client
 from hsml.model import Model
 from hsml.model_registry import ModelRegistry
 
+from tests.cli.helpers import set_outcome
+
 
 @pytest.fixture
 def registry(mock_project):
@@ -59,7 +61,8 @@ def test_list_reads_the_registry_models(registry, rest, payload):
     rest._send_request.return_value = payload
     result = CliRunner().invoke(cli, ["model", "list"])
     assert result.exit_code == 0, result.output
-    assert "fraud" in result.output and "auc=0.9" in result.output
+    assert "fraud" in result.output
+    assert "auc=0.9" in result.output
     assert rest._send_request.call_args.args[:2] == (
         "GET",
         ["project", 119, "modelregistries", 5, "models"],
@@ -137,7 +140,8 @@ def test_a_missing_or_unreadable_model_is_not_found(registry, verb, found, messa
 def test_info_shows_the_latest_version(fraud):
     result = CliRunner().invoke(cli, ["model", "info", "fraud"])
     assert result.exit_code == 0, result.output
-    assert "SKLEARN" in result.output and "Fraud." in result.output
+    assert "SKLEARN" in result.output
+    assert "Fraud." in result.output
 
 
 # endregion
@@ -194,10 +198,7 @@ def test_register_rejects_a_metric_that_is_not_a_number(registry, artifact):
     registry.sklearn.create_model.assert_not_called()
 
 
-def test_register_links_the_latest_feature_view(
-    mock_project, registry, fraud, artifact
-):
-    fs = mock_project.get_feature_store.return_value
+def test_register_links_the_latest_feature_view(fs, registry, fraud, artifact):
     view = mock.Mock(version=3)
     fs.get_feature_view.return_value = view
     registry.sklearn.create_model.return_value = fraud
@@ -217,13 +218,9 @@ def test_register_links_the_latest_feature_view(
     ids=["missing", "failing"],
 )
 def test_register_refuses_a_feature_view_it_cannot_find(
-    mock_project, registry, artifact, found, message
+    fs, registry, artifact, found, message
 ):
-    fs = mock_project.get_feature_store.return_value
-    if isinstance(found, Exception):
-        fs.get_feature_view.side_effect = found
-    else:
-        fs.get_feature_view.return_value = found
+    set_outcome(fs.get_feature_view, found)
     result = _register(artifact, "--feature-view", "txns")
     assert result.exit_code == 1
     assert message in result.output

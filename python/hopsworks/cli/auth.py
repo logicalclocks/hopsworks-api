@@ -103,24 +103,14 @@ def login(
         The authenticated SDK ``Project`` object.
     """
     import hopsworks  # noqa: PLC0415 - intentionally lazy
-
-    engine = engine or "python"
-    _check_mounted_credentials(internal, host, api_key_value)
-    kwargs: dict[str, Any] = {
-        "engine": engine,
-        "hostname_verification": hostname_verification,
-    }
-    if not internal:
-        _, hostname, port = _endpoint(host)
-        kwargs.update(host=hostname, port=port, cert_folder=_cert_folder())
-        if api_key_value:
-            kwargs["api_key_value"] = api_key_value
-    if project:
-        kwargs["project"] = project
     from hopsworks_common.client.exceptions import (  # noqa: PLC0415
         HopsworksSSLClientError,
     )
 
+    _check_mounted_credentials(internal, host, api_key_value)
+    kwargs = _login_options(
+        host, api_key_value, project, engine, internal, hostname_verification
+    )
     try:
         with _hostname_verification_env(None if internal else hostname_verification):
             connected = _quiet_login(hopsworks, kwargs)
@@ -131,11 +121,41 @@ def login(
         raise ValueError(
             f"{exc.__cause__ or exc} Pass --no-verify to skip TLS certificate verification."
         ) from exc
-    if project and getattr(connected, "name", None) != project:
-        raise ValueError(
-            f"Requested project '{project}', but the SDK connected to '{getattr(connected, 'name', None)}'."
-        )
+    _check_connected_project(connected, project)
     return connected
+
+
+def _login_options(
+    host: str,
+    api_key_value: str | None,
+    project: str | None,
+    engine: str | None,
+    internal: bool,
+    hostname_verification: bool,
+) -> dict[str, Any]:
+    """The arguments of ``hopsworks.login()``; inside a pod none name the endpoint, which the SDK reads itself."""
+    kwargs: dict[str, Any] = {
+        "engine": engine or "python",
+        "hostname_verification": hostname_verification,
+    }
+    if not internal:
+        _, hostname, port = _endpoint(host)
+        kwargs.update(host=hostname, port=port, cert_folder=_cert_folder())
+        if api_key_value:
+            kwargs["api_key_value"] = api_key_value
+    if project:
+        kwargs["project"] = project
+    return kwargs
+
+
+def _check_connected_project(connected: Project, project: str | None) -> None:
+    if not project:
+        return
+    name = getattr(connected, "name", None)
+    if name != project:
+        raise ValueError(
+            f"Requested project '{project}', but the SDK connected to '{name}'."
+        )
 
 
 def _endpoint(host: str) -> tuple[str, str | None, int]:
@@ -159,6 +179,7 @@ def _check_mounted_credentials(
 
 
 def _external_options(host: str, api_key: str | None) -> dict[str, Any]:
+    """The arguments of a ``Connection``, which reads none of the variables ``hopsworks.login()`` reads."""
     _, hostname, port = _endpoint(host)
     if port == 443 and "HOPSWORKS_PORT" in os.environ:
         port = int(os.environ["HOPSWORKS_PORT"])

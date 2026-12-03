@@ -372,7 +372,7 @@ def claims(others: dict[str, dict]) -> dict[tuple[str, str], dict[int | None, st
     claimed: dict[tuple[str, str], dict[int | None, str]] = {}
     for other, other_doc in others.items():
         for asset in [*inventory(other_doc, other), *_references(other_doc)]:
-            # A description-based sweep is a cleanup rule, not a recorded version.
+            # An asset with `owned_by` is found by its description, so it records no version to claim.
             if asset.kind == "feature group" and asset.owned_by:
                 continue
             versions = claimed.setdefault((asset.kind, asset.name), {})
@@ -638,14 +638,21 @@ def _ssh_authority(host: str, port: int | None, user: str | None) -> str:
             raise click.ClickException(
                 f"Cannot resolve the SSH configuration for {host}."
             ) from exc
-        options = dict(
-            line.split(" ", 1) for line in config.stdout.splitlines() if " " in line
-        )
+        options = {}
+        for line in config.stdout.splitlines():
+            key, separator, value = line.partition(" ")
+            if separator:
+                options[key] = value
         host = options.get("hostname", host).lower()
         if port is None and options.get("port", "").isdecimal():
             port = int(options["port"])
     # An SSH service on a custom port does not determine an HTTPS API endpoint.
     return host if port in (None, 22) else f"ssh://{host}:{port}"
+
+
+def _is_plain_segment(part: str) -> bool:
+    """Whether `part` can be an owner or repository name: no empty, `.` or `..` path segment."""
+    return bool(re.fullmatch(r"[\w.-]+", part)) and part not in {".", ".."}
 
 
 def git_repository(url: str) -> tuple[str, str, str] | None:
@@ -665,17 +672,12 @@ def git_repository(url: str) -> tuple[str, str, str] | None:
         host, port = parsed.hostname, parsed.port
     except ValueError:
         return None
-    if (
-        parsed.scheme not in {"https", "ssh"}
-        or not host
-        or parsed.query
-        or parsed.fragment
-    ):
+    if parsed.scheme not in {"https", "ssh"} or not host:
+        return None
+    if parsed.query or parsed.fragment:
         return None
     parts = parsed.path.strip("/").removesuffix(".git").split("/")
-    if len(parts) != 2 or not all(
-        re.fullmatch(r"[\w.-]+", part) and part not in {".", ".."} for part in parts
-    ):
+    if len(parts) != 2 or not all(_is_plain_segment(part) for part in parts):
         return None
     owner, name = parts
     if parsed.scheme == "ssh":
@@ -765,6 +767,52 @@ def _git(
     )
 
 
+def _peer_branches(
+    found: tuple[str, str, str], peers: Iterable[tuple[str, dict]]
+) -> set[str | None]:
+    """The branches other systems in the repository `found` record, with None for one that records no branch."""
+    branches: set[str | None] = set()
+    for origin, peer in peers:
+        record = (peer.get("system") or peer.get("layer") or {}).get("repo") or {}
+        if git_repository(str(record.get("url") or "")) == found:
+            branches.add(record.get("branch") or None)
+        elif git_repository(origin) == found:
+            branches.add(None)
+    return branches
+
+
+def _remote_for(doc: dict, found: tuple[str, str, str], directory: Path | None) -> str:
+    """The remote of the repository `found`: the directory's origin, unless it names another repository, such as a fork."""
+    remote = ""
+    if directory is not None:
+        remote = _git(directory, "remote", "get-url", "origin").stdout.strip()
+    # Git resolves an origin this parser does not understand, so it is used as is.
+    if remote and git_repository(remote) in (None, found):
+        return remote
+    host, owner, name = found
+    if host.startswith("ssh://"):
+        return doc["system"]["repo"]["url"]
+    return f"https://{host}/{owner}/{name}.git"
+
+
+def _is_within(branch: str, parent: str) -> bool:
+    return branch == parent or branch.startswith(f"{parent}/")
+
+
+def _own_branches(branches: list[str], own: str, peer_branches: set) -> list[str]:
+    """The `hops/` branches the build cut: `own` and those under it, but none under another system's branch."""
+    if not own:
+        return []
+    mine = []
+    for branch in branches:
+        if not branch.startswith("hops/") or not _is_within(branch, own):
+            continue
+        if any(_is_within(branch, parent) for parent in peer_branches):
+            continue
+        mine.append(branch)
+    return mine
+
+
 def delete_repo(
     doc: dict,
     slug: str,
@@ -802,28 +850,11 @@ def delete_repo(
     if found is None:
         return "gone"
     host, owner, name = found
-    peer_branches = set()
-    for origin, peer in peers:
-        record = (peer.get("system") or peer.get("layer") or {}).get("repo") or {}
-        recorded_repo = git_repository(str(record.get("url") or ""))
-        if found == recorded_repo or found == git_repository(origin):
-            peer_branches.add(
-                (record.get("branch") or None) if recorded_repo == found else None
-            )
+    peer_branches = _peer_branches(found, peers)
     own = str(((doc.get("system") or {}).get("repo") or {}).get("branch") or "")
     if None in peer_branches or own in peer_branches:
         return f"kept {owner}/{name}; another registered system shares the repository and may use its branches"
-    remote = ""
-    if directory is not None:
-        remote = _git(directory, "remote", "get-url", "origin").stdout.strip()
-    # Replace an origin that names another repository, such as a fork.
-    # Git resolves an origin this parser does not understand, so it is used as is.
-    if not remote or git_repository(remote) not in (None, found):
-        remote = (
-            doc["system"]["repo"]["url"]
-            if host.startswith("ssh://")
-            else f"https://{host}/{owner}/{name}.git"
-        )
+    remote = _remote_for(doc, found, directory)
     listed = _git(directory, "ls-remote", "--heads", remote, host=host)
     if listed.returncode != 0:
         if re.search(r"not found|does not exist", listed.stderr, re.IGNORECASE):
@@ -836,16 +867,7 @@ def delete_repo(
     ]
     # Only branches the build cut are ever deleted: an example that works on
     # the default branch deletes its repository or nothing.
-    mine = [
-        b
-        for b in branches
-        if b.startswith("hops/")
-        and own
-        and (b == own or b.startswith(f"{own}/"))
-        and not any(
-            b == parent or b.startswith(f"{parent}/") for parent in peer_branches
-        )
-    ]
+    mine = _own_branches(branches, own, peer_branches)
     others = [b for b in branches if b.startswith("hops/") and b not in mine]
     alone = re.fullmatch(
         rf"hops-{re.escape(slug)}(-{re.escape(project)}(-\d+)?)?", name
@@ -896,9 +918,8 @@ def delete_code(directory: Path | None) -> str:
     """
     if directory is None or not directory.exists():
         return "gone"
-    # rmtree may already have unlinked system.yaml when it reaches an unreadable
-    # subdirectory.
-    # Keep the ownership record available to repeat the operation.
+    # rmtree may unlink system.yaml before it fails on an unreadable subdirectory.
+    # Keep the ownership record so the operation can be repeated.
     spec = directory / "system.yaml"
     recorded = spec.read_bytes()
     mode = spec.stat().st_mode & 0o777

@@ -6,11 +6,11 @@ import json
 from unittest import mock
 
 import pytest
-from click.testing import CliRunner
 from hopsworks.cli.commands import datasource as ds
-from hopsworks.cli.main import cli
 from hopsworks_common.core.dataset_api import DatasetApi
 from hsfs.storage_connector import SqlConnector
+
+from tests.cli.helpers import invoke, set_outcome
 
 
 _BINDING = {
@@ -18,11 +18,6 @@ _BINDING = {
     "username_env_var": "DS_ORACLE_SALES_67_USER",
     "password_secret_name": "ds_oracle_sales_67_password",
 }
-
-
-@pytest.fixture
-def fs(mock_project):
-    return mock_project.get_feature_store.return_value
 
 
 @pytest.fixture
@@ -61,8 +56,9 @@ def wallet(tmp_path):
     return path
 
 
-def _run(*argv, stdin=None):
-    return CliRunner().invoke(cli, ["datasource", "credentials", *argv], input=stdin)
+def _run(*args, **kwargs):
+    """Run `hops datasource, credentials <args>`."""
+    return invoke("datasource", "credentials", *args, **kwargs)
 
 
 def _set(command, *extra):
@@ -85,7 +81,7 @@ def test_a_data_source_without_member_credentials_is_refused(connector):
 
 def test_a_missing_password_is_prompted_for_on_a_terminal(connector, monkeypatch):
     monkeypatch.setattr(ds, "_interactive", lambda: True)
-    result = _run("set", "oracle-sales", "--user", "SCOTT", stdin="tiger\n")
+    result = _run("set", "oracle-sales", "--user", "SCOTT", input="tiger\n")
     assert result.exit_code == 0, result.output
     assert connector.set_credentials.call_args.kwargs["password"] == "tiger"
 
@@ -157,10 +153,7 @@ def test_a_wallet_that_cannot_be_removed_is_named(connector, datasets, users, wa
     ],
 )
 def test_validate_reports_a_rejection(connector, verdict, message):
-    if isinstance(verdict, Exception):
-        connector._validate_credentials.side_effect = verdict
-    else:
-        connector._validate_credentials.return_value = verdict
+    set_outcome(connector._validate_credentials, verdict)
     result = _set("validate")
     assert result.exit_code == 1
     assert message in result.output

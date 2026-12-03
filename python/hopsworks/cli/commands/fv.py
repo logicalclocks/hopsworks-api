@@ -16,6 +16,10 @@ import click
 from hopsworks.cli import joinspec, lineage, output, session, versions
 
 
+# How many rows `fv read` prints without `--n`.
+_DISPLAY_ROWS = 100
+
+
 @click.group("fv")
 def fv_group() -> None:
     """Feature view commands."""
@@ -505,7 +509,12 @@ def fv_read(
     """
     fv = _get_fv(ctx, name, version)
 
-    limit = n if n is not None or output_file else 100
+    if n is not None:
+        limit = n
+    elif output_file:
+        limit = None
+    else:
+        limit = _DISPLAY_ROWS
     try:
         if limit is None:
             df = fv.get_batch_data(
@@ -525,9 +534,8 @@ def fv_read(
                 fv._batch_scoring_server.training_dataset_version
             ),
         )
-        output.success(
-            "✓ Wrote %d rows to %s", 0 if limit == 0 else len(df), output_file
-        )
+        written = 0 if limit == 0 else len(df)
+        output.success("✓ Wrote %d rows to %s", written, output_file)
         return
 
     if limit == 0:
@@ -735,11 +743,22 @@ def _split_name_version(spec: str) -> tuple[str, int | None]:
         ) from exc
 
 
+def _only_python_udfs(graph: Any) -> bool:
+    """Whether every transformation in `graph` works on one row at a time."""
+    from hsfs.hopsworks_udf import UDFExecutionMode
+
+    if graph is None:
+        return True
+    for tf in graph.nodes:
+        if tf.hopsworks_udf.execution_mode != UDFExecutionMode.PYTHON:
+            return False
+    return True
+
+
 def _read_bounded_batch(
     fv: Any, start_time: str | None, end_time: str | None, limit: int
 ) -> Any:
-    from hsfs.hopsworks_udf import UDFExecutionMode
-
+    """Read at most `limit` rows of the batch data, transformed as `get_batch_data` transforms them."""
     # Use the full read's inference projection and trained transformation graph.
     # `get_batch_data` initializes batch scoring on first use, and each command fetches a new feature view.
     fv.init_batch_scoring()
@@ -759,9 +778,7 @@ def _read_bounded_batch(
         source_limit = min(source_limit, query._limit)
     graph = server._model_dependent_transformation_functions_execution_graph
     # A pandas UDF can use other rows even when the caller requests only the schema.
-    if graph is None or all(
-        tf.hopsworks_udf.execution_mode == UDFExecutionMode.PYTHON for tf in graph.nodes
-    ):
+    if _only_python_udfs(graph):
         query = query.limit(source_limit)
     frame = query.read(dataframe_type="pandas")
     if graph is not None and graph.nodes:
@@ -797,31 +814,54 @@ def _serving_key_types(fv: Any) -> dict[str, str]:
     return types
 
 
-def _parse_entry(entry: str, fv: Any) -> dict[str, Any]:
-    """Parse numeric and boolean bindings only when their serving key declares that type."""
-    types = _serving_key_types(fv)
+# The declared feature types whose lookup values are parsed, by the value they take.
+_INTEGER_TYPES = frozenset({"tinyint", "smallint", "int", "integer", "bigint", "long"})
+_FLOAT_TYPES = frozenset({"float", "double", "real"})
+_BOOLEAN_TYPES = frozenset({"boolean", "bool"})
+_BOOLEANS = {"true": True, "false": False}
 
+
+def _entry_pairs(entry: str) -> list[tuple[str, Any]]:
+    """The keys and values of an `--entry`, a JSON object or `key=value` pairs, duplicates kept so they can be refused."""
     if entry.lstrip().startswith("{"):
         try:
             # Keep decimal tokens exact until the declared feature type is known.
-            # Pairs retain duplicate names so they can be rejected consistently.
-            pairs = json.loads(entry, parse_float=str, object_pairs_hook=list)
+            return json.loads(entry, parse_float=str, object_pairs_hook=list)
         except ValueError as exc:
             raise click.BadParameter(
                 f"Invalid JSON object: {exc}", param_hint="--entry"
             ) from exc
-    else:
-        pairs = []
-        for item in entry.rstrip().removesuffix(",").split(","):
-            key, sep, value = item.partition("=")
-            if not sep:
-                raise click.BadParameter(
-                    f"Expected key=value, got {item!r}.", param_hint="--entry"
-                )
-            pairs.append((key.strip(), value.strip()))
+    pairs = []
+    for item in entry.rstrip().removesuffix(",").split(","):
+        key, sep, value = item.partition("=")
+        if not sep:
+            raise click.BadParameter(
+                f"Expected key=value, got {item!r}.", param_hint="--entry"
+            )
+        pairs.append((key.strip(), value.strip()))
+    return pairs
 
+
+def _typed_value(value: Any, kind: str | None) -> Any:
+    """`value` as the declared feature type `kind` takes it; raises ValueError or KeyError when it does not fit."""
+    raw = str(value)
+    if kind in _INTEGER_TYPES:
+        return int(raw)
+    if kind in _FLOAT_TYPES:
+        number = float(raw)
+        if not math.isfinite(number):
+            raise ValueError
+        return number
+    if kind in _BOOLEAN_TYPES:
+        return _BOOLEANS[raw.strip().lower()]
+    return raw if kind else value
+
+
+def _parse_entry(entry: str, fv: Any) -> dict[str, Any]:
+    """Parse numeric and boolean bindings only when their serving key declares that type."""
+    types = _serving_key_types(fv)
     out = {}
-    for key, value in pairs:
+    for key, value in _entry_pairs(entry):
         if not key or key in out:
             raise click.BadParameter(
                 f"Empty or duplicate key {key!r}.", param_hint="--entry"
@@ -830,19 +870,9 @@ def _parse_entry(entry: str, fv: Any) -> dict[str, Any]:
             raise click.BadParameter(
                 f"{key} requires a scalar key.", param_hint="--entry"
             )
-        raw = str(value)
         kind = types.get(key)
         try:
-            if kind in {"tinyint", "smallint", "int", "integer", "bigint", "long"}:
-                out[key] = int(raw)
-            elif kind in {"float", "double", "real"}:
-                out[key] = float(raw)
-                if not math.isfinite(out[key]):
-                    raise ValueError
-            elif kind in {"boolean", "bool"}:
-                out[key] = {"true": True, "false": False}[raw.strip().lower()]
-            else:
-                out[key] = raw if kind else value
+            out[key] = _typed_value(value, kind)
         except (ValueError, KeyError) as exc:
             raise click.BadParameter(
                 f"{key} requires a {kind} value.", param_hint="--entry"

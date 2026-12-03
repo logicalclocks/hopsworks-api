@@ -12,19 +12,11 @@ from unittest import mock
 import certifi
 import click
 import pytest
-import requests
 from hopsworks.cli.commands import session
 from hopsworks_common import client
-from hopsworks_common.client.exceptions import RestAPIError
 from hopsworks_common.core.dataset_api import DatasetApi
 
-
-def _rest_error(status: int) -> RestAPIError:
-    response = requests.Response()
-    response.status_code = status
-    response.reason = "err"
-    response._content = b""
-    return RestAPIError("https://hops:8182/x", response)
+from tests.cli.helpers import rest_error
 
 
 def _serving(text: str | None = None, error: Exception | None = None):
@@ -95,7 +87,7 @@ def test_a_sidecar_that_is_not_an_object_reads_as_absent_or_fails_strictly():
         session._read_remote_json(api, "d/s.landed.json", strict=True)
 
 
-@pytest.mark.parametrize("error", [_rest_error(500), RuntimeError("disk full")])
+@pytest.mark.parametrize("error", [rest_error(500), RuntimeError("disk full")])
 def test_staged_lines_ahead_refuses_to_guess_on_a_failed_read(error):
     with pytest.raises(click.ClickException, match="Could not read the staged session"):
         session._staged_lines_ahead(_serving(error=error), "d", "s", ["a"])
@@ -116,7 +108,7 @@ def test_staged_lines_ahead_counts_the_lines_past_the_common_prefix(
 
 def test_staged_lines_ahead_is_zero_when_nothing_is_staged():
     assert (
-        session._staged_lines_ahead(_serving(error=_rest_error(404)), "d", "s", []) == 0
+        session._staged_lines_ahead(_serving(error=rest_error(404)), "d", "s", []) == 0
     )
 
 

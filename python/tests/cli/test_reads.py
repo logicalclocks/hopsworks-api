@@ -207,7 +207,8 @@ def test_fg_preview_rejects_repeated_columns_before_reading(mock_project):
     )
 
     assert result.exit_code == 2
-    assert "--columns" in result.stderr and "unique" in result.stderr
+    assert "--columns" in result.stderr
+    assert "unique" in result.stderr
     assert result.stdout == ""
     fg.select.assert_not_called()
 

@@ -112,11 +112,10 @@ def _detect_internal() -> tuple[bool, str | None]:
 def _write_toml(content: dict[str, Any]) -> None:
     """Replace the config file with ``content``, readable by its owner alone.
 
-    The file is written aside and renamed over the old one, so it ends up with mode 0o600 even when the old one was looser.
+    The file is created aside with mode 0o600 and renamed over the old one.
+    So the key is never readable by others, even when the old file was.
     """
     tmp = CONFIG_PATH.with_suffix(CONFIG_PATH.suffix + ".tmp")
-    # Open with O_CREAT|O_WRONLY|O_TRUNC and mode 0o600 so the secret is
-    # never world-readable even between open() and chmod().
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "wb") as f:
         tomli_w.dump(content, f)
@@ -303,22 +302,22 @@ def save(cfg: HopsConfig, profile: str = "default") -> None:
         profile: TOML table to write into.
     """
     existing = _read_toml(CONFIG_PATH)
-    payload = {
-        k: v
-        for k, v in {
-            "host": cfg.host,
-            "api_key": cfg.api_key,
-            "api_key_name": cfg.api_key_name,
-            "project": cfg.project,
-            "project_id": cfg.project_id,
-            "feature_store_id": cfg.feature_store_id,
-            "hostname_verification": cfg.hostname_verification
-            if cfg.hostname_verification_explicit or cfg.hostname_verification
-            else None,
-        }.items()
-        if v is not None
+    verification = cfg.hostname_verification
+    if not (cfg.hostname_verification_explicit or verification):
+        # A saved value counts as an explicit choice, so the default False is left out.
+        verification = None
+    values = {
+        "host": cfg.host,
+        "api_key": cfg.api_key,
+        "api_key_name": cfg.api_key_name,
+        "project": cfg.project,
+        "project_id": cfg.project_id,
+        "feature_store_id": cfg.feature_store_id,
+        "hostname_verification": verification,
     }
-    existing[profile] = payload
+    existing[profile] = {
+        key: value for key, value in values.items() if value is not None
+    }
 
     _write_toml(existing)
 

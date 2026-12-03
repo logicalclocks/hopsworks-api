@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import subprocess
 from unittest import mock
 
 import click
@@ -13,6 +12,8 @@ import yaml
 from hopsworks.cli import output, session, system_doc
 from hopsworks.cli.commands import analytics
 from hsfs import feature_group
+
+from tests.cli.helpers import run_git
 
 
 BAD_SLUG = "slug must be lowercase letters"
@@ -224,7 +225,8 @@ def test_cleanup_skips_what_is_already_gone(project, capsys):
     }
     analytics.delete_assets(None, doc, ["refresh"], [("orders", 2)], whole_layer=True)
     err = capsys.readouterr().err
-    assert "job refresh: gone" in err and "feature group orders v2: gone" in err
+    assert "job refresh: gone" in err
+    assert "feature group orders v2: gone" in err
 
 
 def test_deleting_a_layer_in_an_analytics_repository_commits_its_removal(
@@ -238,20 +240,18 @@ def test_deleting_a_layer_in_an_analytics_repository_commits_its_removal(
     doc = {"layer": {"kind": "silver"}}
     system_doc.create(layer, doc)
 
-    def git(*args):
-        return subprocess.run(
-            ["git", "-C", str(repo), *args], check=True, capture_output=True, text=True
-        ).stdout
-
-    git("init", "-q")
-    git("-c", "user.email=t@example.com", "-c", "user.name=t", "add", "-A")
-    git("-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-qm", "init")
-    git("config", "user.email", "t@example.com")
-    git("config", "user.name", "t")
+    run_git(repo, "init", "-q")
+    run_git(repo, "config", "user.email", "t@example.com")
+    run_git(repo, "config", "user.name", "t")
+    run_git(repo, "add", "-A")
+    run_git(repo, "commit", "-qm", "init")
     assert analytics.delete_layer(None, layer, doc) == "deleted"
     assert not layer.exists()
-    assert git("log", "-1", "--format=%s").strip() == "[orders-silver] delete layer"
-    assert "keep.txt" in git("ls-files")
+    assert (
+        run_git(repo, "log", "-1", "--format=%s").strip()
+        == "[orders-silver] delete layer"
+    )
+    assert "keep.txt" in run_git(repo, "ls-files")
 
 
 def test_layer_status_as_json(project, tmp_path, monkeypatch, capsys):

@@ -173,16 +173,22 @@ def _session_id_of(transcript: Path) -> str:
     return transcript.name.split(".", 1)[0]
 
 
+# DATASET_NOT_FOUND, PATH_NOT_FOUND and FILE_NOT_FOUND, which the backend sends with HTTP 400.
+_NOT_FOUND_ERROR_CODES = (110011, 110018, 150020)
+
+
 def _is_missing_path(exc: RestAPIError, *, listing: bool = False) -> bool:
-    """Accept legacy directory-listing 400s, but require evidence for ownership reads."""
+    """Whether `exc` says the path does not exist.
+
+    A listing takes any HTTP 400 as missing, as legacy backends answer a missing directory so.
+    Otherwise an HTTP 400 counts only with a not-found error code, since an unrelated bad request cannot show a file is absent.
+    """
     status = getattr(getattr(exc, "response", None), "status_code", None)
-    # Dataset DATASET_NOT_FOUND / PATH_NOT_FOUND and project FILE_NOT_FOUND
-    # are HTTP 400.
-    # An unrelated bad request cannot establish that a file is absent.
-    return status == 404 or (
-        status == 400
-        and (listing or getattr(exc, "error_code", None) in (110011, 110018, 150020))
-    )
+    if status == 404:
+        return True
+    if status != 400:
+        return False
+    return listing or getattr(exc, "error_code", None) in _NOT_FOUND_ERROR_CODES
 
 
 def _remote_session_ids(dataset_api, slug: str) -> list[str]:
@@ -301,8 +307,8 @@ def _read_remote_json(
 ) -> dict | None:
     """Download a small JSON sidecar from HopsFS and parse it, or None.
 
-    Ownership checks use strict mode to distinguish a missing sidecar from a
-    failed read. Informational reads can treat either as unavailable.
+    Ownership checks use strict mode to tell a missing sidecar from a failed read.
+    Informational reads can treat either as unavailable.
     """
     with tempfile.TemporaryDirectory() as tmp:
         local = Path(tmp) / "sidecar.json"
@@ -320,6 +326,33 @@ def _read_remote_json(
     return None
 
 
+def _recognized_holder(holder: object, allow_unknown: bool) -> bool:
+    if not isinstance(holder, str) or not holder:
+        return False
+    return allow_unknown or holder.startswith(("pod:", "laptop:"))
+
+
+def _refuse_landed_fork(dataset_api, dest_dir: str, session_id: str) -> None:
+    """Refuse to replace a fork of the session that has landed in a terminal.
+
+    A fork records no baton, and its terminal edits never reach the staged copy.
+    The terminal keeps a landed transcript in HopsFS after it stops, and the next landing overwrites it.
+    A fork that never landed is only staged, so a new push may replace it.
+    """
+    staged = _read_remote_json(
+        dataset_api, f"{dest_dir}/{session_id}.teleport.json", strict=True
+    )
+    if not staged or staged.get("mode") != "fork":
+        return
+    if _staged_push_landed(dataset_api, dest_dir, session_id, staged):
+        raise click.ClickException(
+            "A fork of this session has landed in a terminal, which keeps "
+            "its copy even after the terminal stops. Pushing again would "
+            "overwrite that copy and any edits made in it. Use `push "
+            "--force` to replace it."
+        )
+
+
 def _read_baton(
     dataset_api, dest_dir: str, sid: str, *, allow_unknown_holder: bool = False
 ) -> dict | None:
@@ -334,12 +367,7 @@ def _read_baton(
     baton = _read_remote_json(dataset_api, remote, strict=True)
     if baton is None:
         return None
-    holder = baton.get("holder")
-    if (
-        isinstance(holder, str)
-        and holder
-        and (allow_unknown_holder or holder.startswith(("pod:", "laptop:")))
-    ):
+    if _recognized_holder(baton.get("holder"), allow_unknown_holder):
         return baton
     raise click.ClickException(
         f"The baton for {sid} has no recognized holder. Inspect {remote}."
@@ -797,23 +825,7 @@ def push(
                 f"to bring it back, or `push --force` to overwrite the pod's copy "
                 f"(its un-pulled work is lost)."
             )
-        # A fork records no baton, and its terminal edits never reach the staged copy.
-        # The terminal keeps a landed transcript in HopsFS after it stops, and the next landing overwrites it.
-        # A fork that never landed is only staged, so a new push may replace it.
-        staged = _read_remote_json(
-            dataset_api, f"{dest_dir}/{resolved_id}.teleport.json", strict=True
-        )
-        if (
-            staged
-            and staged.get("mode") == "fork"
-            and _staged_push_landed(dataset_api, dest_dir, resolved_id, staged)
-        ):
-            raise click.ClickException(
-                "A fork of this session has landed in a terminal, which keeps "
-                "its copy even after the terminal stops. Pushing again would "
-                "overwrite that copy and any edits made in it. Use `push "
-                "--force` to replace it."
-            )
+        _refuse_landed_fork(dataset_api, dest_dir, resolved_id)
 
     # Git sync runs first: it is the interactive part (consent, key prompt,
     # commit+push offer), so it must finish before any store mutation. A None

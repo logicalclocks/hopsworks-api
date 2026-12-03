@@ -14,28 +14,18 @@ from pathlib import Path
 from unittest import mock
 
 import pytest
-import requests
-from click.testing import CliRunner
 from hopsworks.cli import config
 from hopsworks.cli.commands import session
-from hopsworks.cli.main import cli
 from hopsworks.project import Project
 from hopsworks_common import client
-from hopsworks_common.client.exceptions import RestAPIError
 from hopsworks_common.core.dataset_api import DatasetApi
+
+from tests.cli.helpers import invoke, rest_error
 
 
 _ROOT = "Users/lex/teleport"
 _PUSHED = "2026-09-05T08:00:00+00:00"
 _ME = f"laptop:{socket.gethostname()}"
-
-
-def _rest_error(status: int) -> RestAPIError:
-    response = requests.Response()
-    response.status_code = status
-    response.reason = "err"
-    response._content = b""
-    return RestAPIError("https://hops:8182/x", response)
 
 
 class _Store:
@@ -67,21 +57,21 @@ class _Store:
             if key.startswith(prefix)
         }
         if not children:
-            raise _rest_error(404)
+            raise rest_error(404)
         return sorted(children)
 
     def _download(self, path, local_path=None, overwrite=False, **kwargs):
         if path in self.broken_downloads:
             raise self.broken_downloads[path]
         if path not in self.files:
-            raise _rest_error(404)
+            raise rest_error(404)
         Path(local_path).write_text(self.files[path])
         return local_path
 
     def _upload(self, local_path, upload_path, overwrite=False, **kwargs):
         name = Path(local_path).name
         if name in self.failing_uploads:
-            raise _rest_error(500)
+            raise rest_error(500)
         text = Path(local_path).read_text()
         self.files[f"{upload_path}/{name}"] = text
         self.uploads.append(name)
@@ -179,14 +169,13 @@ def env(authed_config, tmp_path, monkeypatch) -> _Env:
     monkeypatch.setattr(session.time, "sleep", lambda seconds: None)
     # No xdg-open and no lsof: the browser goes through webbrowser, activity through mtime.
     monkeypatch.setattr(session.shutil, "which", lambda name: None)
-    monkeypatch.setattr(
-        session.webbrowser, "open", lambda url: e.opened.append(url) or True
-    )
+
+    def open_browser(url):
+        e.opened.append(url)
+        return True
+
+    monkeypatch.setattr(session.webbrowser, "open", open_browser)
     return e
-
-
-def _run(*args: str, input: str | None = None):
-    return CliRunner().invoke(cli, list(args), input=input)
 
 
 def _json(result) -> dict:
@@ -200,7 +189,7 @@ def _json(result) -> dict:
 def test_push_fails_loudly_when_the_transcript_upload_fails(env):
     env.transcript("sid1.jsonl", "a\n")
     env.store.failing_uploads.add("sid1.jsonl")
-    result = _run("session", "push")
+    result = invoke("session", "push")
     assert result.exit_code == 1
     assert "Failed to ship session" in result.output
     assert "sid1.teleport.json" not in env.store.uploads
@@ -209,14 +198,14 @@ def test_push_fails_loudly_when_the_transcript_upload_fails(env):
 def test_push_warns_when_the_baton_cannot_be_recorded(env):
     env.transcript("sid1.jsonl", "a\n")
     env.store.failing_uploads.add("sid1.baton.json")
-    result = _run("session", "push")
+    result = invoke("session", "push")
     assert result.exit_code == 0, result.output
     assert "Could not record the baton hand-off" in result.output
 
 
 def test_push_leaves_the_session_you_are_in_live_locally(env):
     jsonl = env.transcript("sid1.jsonl", "a\n", fresh=True)
-    result = _run("session", "push")
+    result = invoke("session", "push")
     assert result.exit_code == 0, result.output
     assert "stays live on this machine" in result.output
     assert jsonl.is_file()
@@ -227,7 +216,7 @@ def test_push_leaves_the_session_you_are_in_live_locally(env):
 def test_push_json_reports_the_staging_without_opening_a_browser(env, lands):
     env.transcript("sid1.jsonl", "a\nb\n")
     env.store.land_on_manifest = lands
-    out = _json(_run("--json", "session", "push"))
+    out = _json(invoke("--json", "session", "push"))
     assert out == {
         "session_id": "sid1",
         "slug": env.slug,
@@ -247,8 +236,8 @@ def test_push_json_reports_the_staging_without_opening_a_browser(env, lands):
 
 def test_push_without_a_terminal_still_stages_and_prints_the_manual_landing(env):
     env.transcript("sid1.jsonl", "a\n")
-    env.rest.failures["start"] = _rest_error(403)
-    result = _run("session", "push")
+    env.rest.failures["start"] = rest_error(403)
+    result = invoke("session", "push")
     assert result.exit_code == 0, result.output
     assert "Terminal pod not started" in result.output
     assert "No terminal pod to land it; land it manually:" in result.output
@@ -260,7 +249,7 @@ def test_push_says_nothing_about_time_left_when_the_terminal_does_not_say(env):
     env.transcript("sid1.jsonl", "a\n")
     env.rest.start_reply = {"wsUrl": "/terminal/ws"}
     env.store.land_on_manifest = True
-    result = _run("session", "push")
+    result = invoke("session", "push")
     assert result.exit_code == 0, result.output
     assert "Terminal pod ready" in result.output
     assert "Terminal session:" not in result.output
@@ -270,7 +259,7 @@ def test_push_says_nothing_about_time_left_when_the_terminal_does_not_say(env):
 def test_push_carries_the_git_context_in_the_manifest(env):
     env.transcript("sid1.jsonl", "a\n")
     env.git = {"url": "git@github.com:lex/x.git", "branch": "main"}
-    result = _run("session", "push", "--model", "opus", "--prompt", "go on")
+    result = invoke("session", "push", "--model", "opus", "--prompt", "go on")
     assert result.exit_code == 0, result.output
     manifest = env.store.json(f"{env.dest}/sid1.teleport.json")
     assert manifest["git"] == env.git
@@ -283,7 +272,7 @@ def test_push_carries_the_git_context_in_the_manifest(env):
 
 def test_push_no_open_prints_the_url_without_opening_it(env):
     env.transcript("sid1.jsonl", "a\n")
-    result = _run("session", "push", "--no-open")
+    result = invoke("session", "push", "--no-open")
     assert result.exit_code == 0, result.output
     assert env.opened == []
     assert "Open the terminal in your browser: https://hops:8182/p/7" in result.output
@@ -301,8 +290,8 @@ def _new_manifest(env) -> dict:
 
 def test_new_stages_a_fresh_session_and_reports_its_landing(env):
     env.store.land_on_manifest = True
-    env.store.api.mkdir.side_effect = _rest_error(400)
-    result = _run("session", "new", "--model", "opus", "--prompt", "triage")
+    env.store.api.mkdir.side_effect = rest_error(400)
+    result = invoke("session", "new", "--model", "opus", "--prompt", "triage")
     assert result.exit_code == 0, result.output
     assert "✓ Staged a new session for demo" in result.output
     assert "✓ Landed on pod demo" in result.output
@@ -316,14 +305,14 @@ def test_new_stages_a_fresh_session_and_reports_its_landing(env):
 
 
 def test_new_says_when_the_session_has_not_landed_yet(env):
-    result = _run("session", "new", "--no-open")
+    result = invoke("session", "new", "--no-open")
     assert result.exit_code == 0, result.output
     assert "Not landed yet — a fresh Claude session opens" in result.output
     assert env.opened == []
 
 
 def test_new_json_reports_the_staged_session(env):
-    out = _json(_run("--json", "session", "new"))
+    out = _json(invoke("--json", "session", "new"))
     assert out["session_id"] == _new_manifest(env)["session_id"]
     assert {k: v for k, v in out.items() if k != "session_id"} == {
         "slug": env.slug,
@@ -346,7 +335,7 @@ def _dead_pod_baton(lines: int) -> dict:
 
 
 def test_pull_rejects_ours_and_theirs_together(env):
-    result = _run("session", "pull", "--ours", "--theirs")
+    result = invoke("session", "pull", "--ours", "--theirs")
     assert result.exit_code == 1
     assert "mutually exclusive" in result.output
 
@@ -364,7 +353,7 @@ def test_pull_rejects_ours_and_theirs_together(env):
 def test_pull_without_an_id_needs_exactly_one_staged_session(env, staged, message):
     for sid in staged:
         env.stage(sid, "a\n", baton=None)
-    result = _run("session", "pull")
+    result = invoke("session", "pull")
     assert result.exit_code == 1
     assert message in result.output
 
@@ -375,7 +364,7 @@ def test_pull_without_an_id_needs_exactly_one_staged_session(env, staged, messag
 )
 def test_pull_with_an_id_must_name_a_staged_session(env, sid, message):
     env.stage("sid1", "a\n", baton=None)
-    result = _run("session", "pull", sid)
+    result = invoke("session", "pull", sid)
     assert result.exit_code == 1
     assert message in result.output
 
@@ -394,7 +383,7 @@ def test_pull_by_id_from_another_directory_points_at_its_origin(env, manifest, h
     env.store.put(f"{_ROOT}/-other/sid9.jsonl", "a\n")
     if manifest:
         env.store.put(f"{_ROOT}/-other/sid9.teleport.json", manifest)
-    result = _run("session", "pull", "sid9")
+    result = invoke("session", "pull", "sid9")
     assert result.exit_code == 0, result.output
     assert "This session came from another directory" in result.output
     assert hint in result.output
@@ -408,11 +397,11 @@ def test_pull_refuses_a_session_another_machine_holds_unless_forced(env):
         "a\n",
         baton={"holder": "laptop:elsewhere", "transferred_lines": 1},
     )
-    result = _run("session", "pull")
+    result = invoke("session", "pull")
     assert result.exit_code == 1
     assert "Another machine holds this session (laptop:elsewhere)" in result.output
 
-    result = _run("session", "pull", "--force")
+    result = invoke("session", "pull", "--force")
     assert result.exit_code == 0, result.output
     assert env.store.json(f"{env.dest}/sid1.baton.json")["holder"] == _ME
 
@@ -420,15 +409,15 @@ def test_pull_refuses_a_session_another_machine_holds_unless_forced(env):
 def test_pull_of_a_session_this_machine_holds_needs_no_force(env):
     env.stage("sid1", "a\n", baton={"holder": _ME, "transferred_lines": 1})
     env.transcript("sid1.jsonl", "a\n")
-    result = _run("session", "pull")
+    result = invoke("session", "pull")
     assert result.exit_code == 0, result.output
     assert "Resume it here with:\n  claude --resume sid1" in result.output
 
 
 def test_pull_reports_a_failed_download(env):
     env.stage("sid1", "a\n", baton=None)
-    env.store.broken_downloads[f"{env.dest}/sid1.jsonl"] = _rest_error(500)
-    result = _run("session", "pull")
+    env.store.broken_downloads[f"{env.dest}/sid1.jsonl"] = rest_error(500)
+    result = invoke("session", "pull")
     assert result.exit_code == 1
     assert "Failed to pull session" in result.output
 
@@ -436,7 +425,7 @@ def test_pull_reports_a_failed_download(env):
 def test_pull_of_a_fork_refuses_to_replace_a_different_local_copy(env):
     env.stage("sid1", "a\npod\n", baton=None)
     env.transcript("sid1.jsonl", "a\nmine\n")
-    result = _run("session", "pull")
+    result = invoke("session", "pull")
     assert result.exit_code == 1
     assert "A different local copy of this session exists" in result.output
     assert (env.local / "sid1.jsonl").read_text() == "a\nmine\n"
@@ -445,7 +434,7 @@ def test_pull_of_a_fork_refuses_to_replace_a_different_local_copy(env):
 def test_pull_theirs_of_a_fork_parks_the_local_copy_and_mints_no_baton(env):
     env.stage("sid1", "a\npod\n", baton=None)
     env.transcript("sid1.jsonl", "a\nmine\n")
-    out = _json(_run("--json", "session", "pull", "--theirs"))
+    out = _json(invoke("--json", "session", "pull", "--theirs"))
     assert out["took"] == "remote"
     assert out["baton"] is None
     assert out["parked"].startswith("sid1.jsonl.diverged-")
@@ -471,7 +460,7 @@ def test_pull_reconciles_the_two_transcripts_and_hands_the_baton_here(
 ):
     env.stage("sid1", remote, baton=_dead_pod_baton(baseline))
     env.transcript("sid1.jsonl", local)
-    out = _json(_run("--json", "session", "pull", *flags))
+    out = _json(invoke("--json", "session", "pull", *flags))
     assert out["took"] == took
     assert out["baton"] == _ME
     assert (env.local / "sid1.jsonl").read_text() == result_text
@@ -504,7 +493,7 @@ def test_pull_refuses_to_pick_a_side_of_a_divergence_on_its_own(
 ):
     env.stage("sid1", remote, baton=_dead_pod_baton(2))
     env.transcript("sid1.jsonl", local)
-    result = _run("session", "pull", *flags)
+    result = invoke("session", "pull", *flags)
     assert result.exit_code == 1
     assert message in result.output
     assert (env.local / "sid1.jsonl").read_text() == local
@@ -514,7 +503,7 @@ def test_pull_restores_a_transcript_push_renamed_aside(env):
     env.stage("sid1", "a\n", baton=_dead_pod_baton(1))
     env.transcript("sid1.jsonl.away", "a\nb\n")
     env.transcript("sid1.away.json", '{"project": "demo"}')
-    result = _run("session", "pull")
+    result = invoke("session", "pull")
     assert result.exit_code == 0, result.output
     assert sorted(p.name for p in env.local.iterdir()) == ["sid1.jsonl"]
     assert (env.local / "sid1.jsonl").read_text() == "a\nb\n"
@@ -528,7 +517,7 @@ def test_pull_text_names_the_parked_side_and_the_git_flow(env):
         manifest={"pushed_at": _PUSHED, "git": {"branch": "main"}},
     )
     env.transcript("sid1.jsonl", "a\nb\nx\n")
-    result = _run("session", "pull", "--theirs")
+    result = invoke("session", "pull", "--theirs")
     assert result.exit_code == 0, result.output
     assert "Parked the other side at sid1.jsonl.diverged-" in result.output
     assert "Pod work flows back through git" in result.output
@@ -539,7 +528,7 @@ def test_pull_text_names_the_parked_side_and_the_git_flow(env):
 def test_pull_warns_when_the_baton_cannot_be_handed_over(env):
     env.stage("sid1", "a\n", baton=_dead_pod_baton(1))
     env.store.failing_uploads.add("sid1.baton.json")
-    result = _run("session", "pull")
+    result = invoke("session", "pull")
     assert result.exit_code == 0, result.output
     assert "the baton could not be updated" in result.output
     assert (env.local / "sid1.jsonl").read_text() == "a\n"
@@ -563,13 +552,13 @@ def test_list_shows_where_each_session_of_this_directory_lives(env):
         "there": "remote",
     }
 
-    result = _run("session", "list")
+    result = invoke("session", "list")
     assert result.exit_code == 0, result.output
     assert "Sessions for this directory:" in result.output
     for sid, where in expected.items():
         assert f"  {sid:<40} {where}" in result.output
 
-    out = _json(_run("--json", "session", "list"))
+    out = _json(invoke("--json", "session", "list"))
     assert out == {
         "slug": env.slug,
         "project": "demo",
@@ -578,7 +567,7 @@ def test_list_shows_where_each_session_of_this_directory_lives(env):
 
 
 def test_list_with_nothing_anywhere_says_sessions_are_per_directory(env):
-    result = _run("session", "list")
+    result = invoke("session", "list")
     assert result.exit_code == 0, result.output
     assert "No sessions for this directory" in result.output
 
@@ -588,13 +577,13 @@ def test_list_all_walks_every_directory_and_reads_the_origin_cwd(env):
     env.store.put(f"{_ROOT}/-a/s1.teleport.json", {"cwd": "/a", "mode": "push"})
     env.store.put(f"{_ROOT}/-b/s2.jsonl", "a\n")
 
-    result = _run("session", "list", "--all")
+    result = invoke("session", "list", "--all")
     assert result.exit_code == 0, result.output
     assert "Teleported sessions in demo:" in result.output
     assert f"  {'s1':<40} /a" in result.output
     assert f"  {'s2':<40} -b" in result.output
 
-    out = _json(_run("--json", "session", "list", "--all"))
+    out = _json(invoke("--json", "session", "list", "--all"))
     assert out == {
         "project": "demo",
         "sessions": [
@@ -605,7 +594,7 @@ def test_list_all_walks_every_directory_and_reads_the_origin_cwd(env):
 
 
 def test_list_all_with_nothing_staged_says_so(env):
-    result = _run("session", "list", "--all")
+    result = invoke("session", "list", "--all")
     assert result.exit_code == 0, result.output
     assert "No teleported sessions in project demo." in result.output
 
@@ -615,27 +604,38 @@ def test_list_all_with_nothing_staged_says_so(env):
 # region stop and extend
 
 
-@pytest.mark.parametrize("as_json", [False, True])
-def test_stop_deletes_a_running_terminal(env, as_json):
+def test_stop_deletes_a_running_terminal(env):
     env.rest.running = True
-    result = _run(*(["--json"] if as_json else []), "session", "stop")
+    result = invoke("session", "stop")
     assert result.exit_code == 0, result.output
     assert ("DELETE", "DELETE", None) in env.rest.requests
-    if as_json:
-        assert json.loads(result.stdout) == {"project": "demo", "stopped": True}
-    else:
-        assert "✓ Stopped the terminal for demo" in result.output
+    assert "✓ Stopped the terminal for demo" in result.output
 
 
-@pytest.mark.parametrize("as_json", [False, True])
-def test_stop_with_no_terminal_running_changes_nothing(env, as_json):
-    result = _run(*(["--json"] if as_json else []), "session", "stop")
+def test_stop_as_json_deletes_a_running_terminal(env):
+    env.rest.running = True
+    result = invoke("--json", "session", "stop")
     assert result.exit_code == 0, result.output
-    assert all(method != "DELETE" for method, _, _ in env.rest.requests)
-    if as_json:
-        assert json.loads(result.stdout) == {"project": "demo", "stopped": False}
-    else:
-        assert "No terminal running for demo." in result.output
+    assert ("DELETE", "DELETE", None) in env.rest.requests
+    assert json.loads(result.stdout) == {"project": "demo", "stopped": True}
+
+
+def _deletes(env) -> list:
+    return [request for request in env.rest.requests if request[0] == "DELETE"]
+
+
+def test_stop_with_no_terminal_running_changes_nothing(env):
+    result = invoke("session", "stop")
+    assert result.exit_code == 0, result.output
+    assert _deletes(env) == []
+    assert "No terminal running for demo." in result.output
+
+
+def test_stop_as_json_with_no_terminal_running_changes_nothing(env):
+    result = invoke("--json", "session", "stop")
+    assert result.exit_code == 0, result.output
+    assert _deletes(env) == []
+    assert json.loads(result.stdout) == {"project": "demo", "stopped": False}
 
 
 @pytest.mark.parametrize(
@@ -647,8 +647,8 @@ def test_stop_with_no_terminal_running_changes_nothing(env, as_json):
 )
 def test_stop_reports_a_failed_request(env, failing, message):
     env.rest.running = True
-    env.rest.failures[failing] = _rest_error(500)
-    result = _run("session", "stop")
+    env.rest.failures[failing] = rest_error(500)
+    result = invoke("session", "stop")
     assert result.exit_code == 1
     assert message in result.output
 
@@ -658,7 +658,7 @@ def test_stop_reports_a_failed_request(env, failing, message):
 )
 def test_extend_json_reports_the_minutes_left(env, reply, minutes):
     env.rest.extend_reply = reply
-    out = _json(_run("--json", "session", "extend", "--hours", "2"))
+    out = _json(invoke("--json", "session", "extend", "--hours", "2"))
     assert out == {"project": "demo", "minutes_left": minutes}
     assert ("POST", "extend", {"hours": 2}) in env.rest.requests
 
@@ -678,7 +678,7 @@ def _stage_key(env):
 
 
 def test_reset_json_with_nothing_to_forget(env):
-    out = _json(_run("--json", "session", "reset"))
+    out = _json(invoke("--json", "session", "reset"))
     assert out == {"project": "demo", "removed": [], "forgot": False}
 
 
@@ -686,7 +686,7 @@ def test_reset_json_reports_what_it_removed_without_asking(env):
     _remember_git_sync_choice()
     _stage_key(env)
     env.rest.running = True
-    out = _json(_run("--json", "session", "reset"))
+    out = _json(invoke("--json", "session", "reset"))
     assert out == {
         "project": "demo",
         "removed": ["id_ed25519"],
@@ -698,8 +698,8 @@ def test_reset_json_reports_what_it_removed_without_asking(env):
 
 def test_reset_asks_about_only_the_remembered_choice(env):
     _remember_git_sync_choice()
-    env.rest.failures["session"] = _rest_error(500)
-    result = _run("session", "reset", input="y\n")
+    env.rest.failures["session"] = rest_error(500)
+    result = invoke("session", "reset", input="y\n")
     assert result.exit_code == 0, result.output
     assert "Forget the remembered git sync choice?" in result.output
     assert "Forgot the git sync choice" in result.output
@@ -709,7 +709,7 @@ def test_reset_asks_about_only_the_remembered_choice(env):
 
 def test_reset_asks_about_only_the_staged_keys(env):
     _stage_key(env)
-    result = _run("session", "reset", input="y\n")
+    result = invoke("session", "reset", input="y\n")
     assert result.exit_code == 0, result.output
     assert "Forget 1 staged key file(s): id_ed25519?" in result.output
     assert "✓ Removed staged key id_ed25519" in result.output

@@ -15,6 +15,8 @@ from hopsworks.cli import session
 from hopsworks.cli.main import cli
 from hopsworks_common.core import ml_system_api
 
+from tests.cli.helpers import run_git
+
 
 SYSTEMS = [
     {
@@ -699,13 +701,14 @@ def test_a_logging_job_goes_with_its_feature_view():
     assert deleted == ["job", "job"]
 
 
-def test_external_layer_registrations_refresh_and_delete_only_the_selected_directory(
-    tmp_path, monkeypatch, logged_in
-):
-    import subprocess
+@pytest.fixture
+def retail(tmp_path, monkeypatch, logged_in):
+    """A git repository with a silver and a gold layer, each registered by its directory.
 
+    Silver is registered twice, so its entry, 1, was refreshed rather than duplicated; gold is entry 2.
+    The registry is faked in memory, keyed by each entry's location.
+    """
     import yaml
-    from hopsworks.cli.commands import mlsystem
 
     repo = tmp_path / "retail"
     silver, gold = repo / "layers" / "silver", repo / "layers" / "gold"
@@ -713,17 +716,14 @@ def test_external_layer_registrations_refresh_and_delete_only_the_selected_direc
     monkeypatch.delenv("HOPSFS_USER_HOME_DIR", raising=False)
     silver.mkdir(parents=True)
     gold.mkdir()
-    subprocess.run(["git", "init", "-q", str(repo)], check=True)
-    subprocess.run(
-        ["git", "-C", str(repo), "remote", "add", "origin", origin], check=True
+    run_git(repo, "init", "-q")
+    run_git(repo, "remote", "add", "origin", origin)
+    (silver / "system.yaml").write_text(
+        yaml.safe_dump({"layer": {"kind": "silver"}, "sources": []})
     )
-    for path in (silver, gold):
-        doc = {
-            "layer": {"kind": path.name},
-            "sources": [{"name": "sales"}] if path == gold else [],
-        }
-        (path / "system.yaml").write_text(yaml.safe_dump(doc))
-
+    (gold / "system.yaml").write_text(
+        yaml.safe_dump({"layer": {"kind": "gold"}, "sources": [{"name": "sales"}]})
+    )
     registry = {}
 
     def register(location, name, factory, **kwargs):
@@ -747,73 +747,79 @@ def test_external_layer_registrations_refresh_and_delete_only_the_selected_direc
         assert method == "GET"
         return row
 
-    monkeypatch.setattr(
-        ml_system_api.client,
-        "_get_instance",
-        lambda: SimpleNamespace(_project_id=7, _send_request=send),
-    )
-    runner = CliRunner()
+    backend = SimpleNamespace(_project_id=7, _send_request=send)
+    monkeypatch.setattr(ml_system_api.client, "_get_instance", lambda: backend)
     for path in [silver, gold, silver]:
-        done = runner.invoke(
-            cli,
-            [
-                "factory",
-                "system",
-                "register",
-                str(path),
-                "--name",
-                f"Retail {path.name}",
-            ],
+        name = f"Retail {path.name}"
+        done = CliRunner().invoke(
+            cli, ["factory", "system", "register", str(path), "--name", name]
         )
         assert done.exit_code == 0, done.output
-    assert len(registry) == 2
+    return SimpleNamespace(
+        origin=origin, silver=silver, gold=gold, registry=registry, register=register
+    )
+
+
+def test_registering_a_directory_again_refreshes_its_entry(retail):
+    from hopsworks.cli.commands import mlsystem
+
+    assert len(retail.registry) == 2
     assert mlsystem._find("silver")["id"] == 1
     assert mlsystem._find("gold")["id"] == 2
-    assert mlsystem._other_docs(mlsystem._find("silver"), silver)["gold"][
-        "sources"
-    ] == [{"name": "sales"}]
-    for entry, directory in [("1", gold), ("2", silver)]:
-        for command, options in [
-            ("delete", ["--assets", "--yes"]),
-            ("delete-assets", ["--table", "sales:1"]),
-            ("status", ["--no-summary"]),
-        ]:
-            refused = runner.invoke(
-                cli,
-                [
-                    "factory",
-                    "system",
-                    command,
-                    entry,
-                    "--path",
-                    str(directory),
-                    *options,
-                ],
-            )
-            assert refused.exit_code != 0 and "not the directory" in refused.output
-    legacy = register(origin, "Retail gold", "analytics-gold")
-    refused = runner.invoke(
+    others = mlsystem._other_docs(mlsystem._find("silver"), retail.silver)
+    assert others["gold"]["sources"] == [{"name": "sales"}]
+
+
+@pytest.mark.parametrize(
+    ("command", "options"),
+    [
+        ("delete", ["--assets", "--yes"]),
+        ("delete-assets", ["--table", "sales:1"]),
+        ("status", ["--no-summary"]),
+    ],
+)
+@pytest.mark.parametrize(
+    ("entry", "layer"),
+    [("1", "gold"), ("2", "silver")],
+    ids=["silver-entry", "gold-entry"],
+)
+def test_an_entry_refuses_a_path_to_another_directory(
+    retail, command, options, entry, layer
+):
+    directory = getattr(retail, layer)
+    refused = CliRunner().invoke(
         cli,
-        [
-            "factory",
-            "system",
-            "delete",
-            str(legacy["id"]),
-            "--assets",
-            "--yes",
-            "--path",
-            str(gold),
-        ],
+        ["factory", "system", command, entry, "--path", str(directory), *options],
     )
-    assert refused.exit_code != 0 and "identifies only the repository" in refused.output
-    assert len(registry) == 3 and gold.exists() and silver.exists()
-    done = runner.invoke(
-        cli,
-        ["factory", "system", "delete", "2", "--assets", "--yes", "--path", str(gold)],
-    )
+    assert refused.exit_code != 0
+    assert "not the directory" in refused.output
+
+
+def test_a_repository_entry_cannot_delete_a_directory_in_it(retail):
+    legacy = retail.register(retail.origin, "Retail gold", "analytics-gold")
+    args = [
+        "delete",
+        str(legacy["id"]),
+        "--assets",
+        "--yes",
+        "--path",
+        str(retail.gold),
+    ]
+    refused = CliRunner().invoke(cli, ["factory", "system", *args])
+    assert refused.exit_code != 0
+    assert "identifies only the repository" in refused.output
+    assert len(retail.registry) == 3
+    assert retail.gold.exists()
+    assert retail.silver.exists()
+
+
+def test_deleting_an_entry_removes_only_its_directory(retail):
+    args = ["delete", "2", "--assets", "--yes", "--path", str(retail.gold)]
+    done = CliRunner().invoke(cli, ["factory", "system", *args])
     assert done.exit_code == 0, done.output
-    assert {row["id"] for row in registry.values()} == {1, 3}
-    assert silver.exists() and not gold.exists()
+    assert {row["id"] for row in retail.registry.values()} == {1}
+    assert retail.silver.exists()
+    assert not retail.gold.exists()
 
 
 def test_ingestion_teardown_keeps_table_read_by_an_analytics_layer():
@@ -847,8 +853,6 @@ def test_ingestion_teardown_keeps_table_read_by_an_analytics_layer():
 def test_parent_teardown_preserves_a_registered_child(
     tmp_path, monkeypatch, logged_in, storage
 ):
-    import subprocess
-
     from hopsworks.cli import teardown
     from hopsworks.cli.commands import mlsystem
 
@@ -860,18 +864,13 @@ def test_parent_teardown_preserves_a_registered_child(
     child.mkdir(parents=True)
     if storage != "hopsfs":
         monkeypatch.delenv("HOPSFS_USER_HOME_DIR", raising=False)
-        subprocess.run(["git", "init", "-q", str(parent)], check=True)
-        subprocess.run(
-            [
-                "git",
-                "-C",
-                str(parent),
-                "remote",
-                "add",
-                "origin",
-                "https://example.invalid/team/pipeline.git",
-            ],
-            check=True,
+        run_git(parent, "init", "-q")
+        run_git(
+            parent,
+            "remote",
+            "add",
+            "origin",
+            "https://example.invalid/team/pipeline.git",
         )
     else:
         monkeypatch.setenv("HOPSFS_USER_HOME_DIR", str(home))
@@ -892,19 +891,25 @@ def test_parent_teardown_preserves_a_registered_child(
     monkeypatch.setattr(ml_system_api, "_list", lambda: rows)
     deleted = []
     monkeypatch.setattr(ml_system_api, "_remove", deleted.append)
-    monkeypatch.setattr(
-        teardown.Deleter, "delete", lambda self, a: deleted.append(str(a)) or "deleted"
-    )
+
+    def delete(self, asset):
+        deleted.append(str(asset))
+        return "deleted"
+
+    monkeypatch.setattr(teardown.Deleter, "delete", delete)
     args = ["factory", "system", "delete", "pipeline", "--assets", "--yes"]
     if storage != "hopsfs":
         args += ["--path", str(parent)]
     refused = CliRunner().invoke(cli, args)
-    assert refused.exit_code != 0 and "reports" in refused.output, refused.output
-    assert not deleted and (child / "system.yaml").is_file()
+    assert refused.exit_code != 0, refused.output
+    assert "reports" in refused.output, refused.output
+    assert not deleted
+    assert (child / "system.yaml").is_file()
     rows.pop()
     done = CliRunner().invoke(cli, args)
     assert done.exit_code == 0, done.output
-    assert deleted[-1] == 1 and not parent.exists()
+    assert deleted[-1] == 1
+    assert not parent.exists()
 
 
 def test_job_prefix_sweep_keeps_a_job_registered_by_another_layer(
@@ -951,12 +956,22 @@ def test_job_prefix_sweep_keeps_a_job_registered_by_another_layer(
     assert deleted == ["churn-example-eda"]
 
 
-@pytest.mark.parametrize("branch", ["hops/crm", "main", None])
-def test_shared_repository_teardown_only_removes_branches_exclusive_to_the_selected_system(
-    tmp_path, monkeypatch, logged_in, branch
-):
-    import subprocess
+# The remote of the repository the shared-teardown tests build.
+CRM_REMOTE = "https://github.com/example/hops-crm.git"
 
+
+@pytest.mark.parametrize(
+    ("branch", "pushed"),
+    [
+        ("hops/crm", []),
+        ("main", [("push", CRM_REMOTE, "--delete", "hops/crm")]),
+        (None, []),
+    ],
+    ids=["same-branch", "own-branch", "no-branch"],
+)
+def test_shared_repository_teardown_only_removes_branches_exclusive_to_the_selected_system(
+    tmp_path, monkeypatch, logged_in, branch, pushed
+):
     import yaml
     from hopsworks.cli import teardown
     from hopsworks.cli.commands import mlsystem
@@ -968,11 +983,8 @@ def test_shared_repository_teardown_only_removes_branches_exclusive_to_the_selec
     selected, peer = repo / "crm", repo / "reports"
     selected.mkdir(parents=True)
     peer.mkdir()
-    remote = "https://github.com/example/hops-crm.git"
-    subprocess.run(["git", "init", "-q", str(repo)], check=True)
-    subprocess.run(
-        ["git", "-C", str(repo), "remote", "add", "origin", remote], check=True
-    )
+    run_git(repo, "init", "-q")
+    run_git(repo, "remote", "add", "origin", CRM_REMOTE)
     monkeypatch.delenv("HOPSFS_USER_HOME_DIR", raising=False)
     rows = []
     for ordinal, path, head in [(1, selected, "hops/crm"), (2, peer, branch)]:
@@ -985,7 +997,9 @@ def test_shared_repository_teardown_only_removes_branches_exclusive_to_the_selec
         )
         if head:
             (path / "system.yaml").write_text(
-                yaml.safe_dump({"system": {"repo": {"url": remote, "branch": head}}})
+                yaml.safe_dump(
+                    {"system": {"repo": {"url": CRM_REMOTE, "branch": head}}}
+                )
             )
     monkeypatch.setattr(ml_system_api, "_list", lambda: rows)
     monkeypatch.setattr(ml_system_api, "_remove", lambda ident: None)
@@ -997,7 +1011,7 @@ def test_shared_repository_teardown_only_removes_branches_exclusive_to_the_selec
             # A renamed local origin must not redirect deletion of the recorded branch.
             value = "https://github.com/example/scratch.git"
         elif args[0] == "ls-remote":
-            assert args[-1] == remote
+            assert args[-1] == CRM_REMOTE
             value = "a\trefs/heads/main\nb\trefs/heads/hops/crm\n"
         else:
             assert args[0] == "push"
@@ -1005,10 +1019,12 @@ def test_shared_repository_teardown_only_removes_branches_exclusive_to_the_selec
             value = ""
         return SimpleNamespace(returncode=0, stdout=value, stderr="")
 
+    def github(*args):
+        writes.append(args)
+        return 204, None
+
     monkeypatch.setattr(teardown, "_git", git)
-    monkeypatch.setattr(
-        teardown, "_github", lambda *args: (writes.append(args) or 204, None)
-    )
+    monkeypatch.setattr(teardown, "_github", github)
     done = CliRunner().invoke(
         cli,
         [
@@ -1023,10 +1039,9 @@ def test_shared_repository_teardown_only_removes_branches_exclusive_to_the_selec
         ],
     )
     assert done.exit_code == 0, done.output
-    assert writes == (
-        [("push", remote, "--delete", "hops/crm")] if branch == "main" else []
-    )
-    assert peer.is_dir() and not selected.exists()
+    assert writes == pushed
+    assert peer.is_dir()
+    assert not selected.exists()
 
 
 def test_ml_code_in_its_resources_directory_is_deleted_once(
@@ -1058,7 +1073,8 @@ def test_ml_code_in_its_resources_directory_is_deleted_once(
         cli, ["factory", "system", "delete", "orders", "--assets", "--yes"]
     )
     assert result.exit_code == 0, result.output
-    assert not directory.exists() and removed == [7]
+    assert not directory.exists()
+    assert removed == [7]
 
 
 def test_failed_ml_directory_cleanup_keeps_its_record_for_the_same_delete(
@@ -1080,10 +1096,14 @@ def test_failed_ml_directory_cleanup_keeps_its_record_for_the_same_delete(
 
         patch.setattr(teardown.shutil, "rmtree", partly_remove)
         failed = CliRunner().invoke(cli, args)
-    assert failed.exit_code != 0 and "directory busy" in failed.output
-    assert not removed and spec.read_bytes() == original
+    assert failed.exit_code != 0
+    assert "directory busy" in failed.output
+    assert not removed
+    assert spec.read_bytes() == original
     done = CliRunner().invoke(cli, args)
-    assert done.exit_code == 0 and removed == [7] and not system_dir.exists()
+    assert done.exit_code == 0
+    assert removed == [7]
+    assert not system_dir.exists()
 
 
 @pytest.mark.parametrize(
@@ -1199,28 +1219,33 @@ def test_nested_registration_refuses_ambiguous_legacy_entry_and_reuses_matching_
         mlsystem._check_path(Path("layers/churn"), other, SimpleNamespace(name="demo"))
 
 
-@pytest.mark.parametrize("version,protected", [(1, True), (2, False), (None, True)])
-def test_peer_ownership_checks_overlap_for_specific_or_all_versions(version, protected):
+# A silver layer that reads version 1 of sales, which a gold mart writes version 2 of.
+READER = {"layer": {"kind": "silver"}, "sources": [{"name": "sales", "version": 1}]}
+SALES_MART = {
+    "layer": {"kind": "gold"},
+    "marts": [{"tables": [{"name": "sales", "version": 2}]}],
+}
+
+
+@pytest.mark.parametrize("version", [1, None], ids=["read-version", "all-versions"])
+def test_a_peer_protects_the_versions_it_reads(version):
+    from hopsworks.cli.commands import mlsystem
+
+    check = mlsystem._owned_check(SALES_MART, "mart", {"reader": READER})
+    with pytest.raises(click.ClickException, match="reader"):
+        check("feature group", "sales", version)
+
+
+def test_a_peer_leaves_other_versions_to_their_owner():
     from hopsworks.cli import teardown
     from hopsworks.cli.commands import mlsystem
 
-    peer = {"layer": {"kind": "silver"}, "sources": [{"name": "sales", "version": 1}]}
-    selected = {
-        "layer": {"kind": "gold"},
-        "marts": [{"tables": [{"name": "sales", "version": 2}]}],
-    }
-    check = mlsystem._owned_check(selected, "mart", {"reader": peer})
-    if protected:
-        with pytest.raises(click.ClickException, match="reader"):
-            check("feature group", "sales", version)
-    else:
-        check("feature group", "sales", version)
-    assets, _ = teardown.plan(
-        {"writes": {"feature_group": "sales", "version": 2}}, "sales", {"reader": peer}
-    )
-    assert [
-        a.version for a in assets if a.name == "sales" and a.kind == "feature group"
-    ] == [2]
+    check = mlsystem._owned_check(SALES_MART, "mart", {"reader": READER})
+    check("feature group", "sales", 2)
+    writes = {"writes": {"feature_group": "sales", "version": 2}}
+    assets, _ = teardown.plan(writes, "sales", {"reader": READER})
+    groups = [a for a in assets if a.name == "sales" and a.kind == "feature group"]
+    assert [group.version for group in groups] == [2]
 
 
 @pytest.mark.parametrize("contents", ["layer: [", "[]"])

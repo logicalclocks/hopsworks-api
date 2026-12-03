@@ -85,8 +85,10 @@ def test_list_names_the_kind_and_counts_systems(monkeypatch, logged_in):
     result = CliRunner().invoke(cli, ["factory", "list"])
     assert result.exit_code == 0, result.output
     builtin, own = [line.split() for line in result.output.splitlines()[-2:]]
-    assert builtin[-3:] == ["1", "2", "yes"] and "built-in" in builtin
-    assert own[-3:] == ["3", "0", "no"] and "project" in own
+    assert builtin[-3:] == ["1", "2", "yes"]
+    assert "built-in" in builtin
+    assert own[-3:] == ["3", "0", "no"]
+    assert "project" in own
 
 
 def test_get_prints_the_definition_as_written(logged_in, stored):
@@ -130,13 +132,12 @@ def test_import_with_update_saves_a_new_version_without_review(
     tmp_path, monkeypatch, logged_in
 ):
     saved = []
-    monkeypatch.setattr(
-        factory_api,
-        "_update",
-        lambda name, text: (
-            saved.append((name, text)) or {"name": name, "currentVersion": 4}
-        ),
-    )
+
+    def update(name, text):
+        saved.append((name, text))
+        return {"name": name, "currentVersion": 4}
+
+    monkeypatch.setattr(factory_api, "_update", update)
     path = tmp_path / "my-batch.yaml"
     path.write_text(DEFINITION)
     result = CliRunner().invoke(
@@ -163,17 +164,19 @@ def test_the_review_of_a_built_in_clone_names_its_build(
     assert "My batch (my-batch)" in result.output
     assert "  - Name [slug] (required)" in result.output
     assert "Builds with the built-in mlsystem factory." in result.output
-    assert "Skills:" not in result.output and "instructions" not in result.output
+    assert "Skills:" not in result.output
+    assert "instructions" not in result.output
 
 
 def test_clone_of_a_definition_without_a_title_adds_one(monkeypatch, logged_in, stored):
     stored["definition"] = CLONE
     created = []
-    monkeypatch.setattr(
-        factory_api,
-        "_create",
-        lambda text, name: created.append(text) or {"name": name},
-    )
+
+    def create(text, name):
+        created.append(text)
+        return {"name": name}
+
+    monkeypatch.setattr(factory_api, "_create", create)
     result = CliRunner().invoke(cli, ["factory", "clone", "my-batch", "team-batch"])
     assert result.exit_code == 0, result.output
     assert created == ['title: "My batch (copy)"\n' + CLONE]

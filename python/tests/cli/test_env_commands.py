@@ -40,7 +40,8 @@ def test_list_shows_each_environment_with_its_first_description_line(env_api, as
             {"name": "bare", "python_version": "3.11", "description": "-"},
         ]
     else:
-        assert "training" in result.output and "Training." in result.output
+        assert "training" in result.output
+        assert "Training." in result.output
         assert "With extras." not in result.output
 
 

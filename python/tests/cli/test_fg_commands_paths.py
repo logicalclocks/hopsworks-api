@@ -9,17 +9,13 @@ from unittest import mock
 import numpy as np
 import pandas as pd
 import pytest
-from click.testing import CliRunner
 from hopsworks.cli import session
-from hopsworks.cli.main import cli
 from hsfs.core.feature_descriptive_statistics import FeatureDescriptiveStatistics
 from hsfs.feature import Feature
 from hsfs.feature_group import ExternalFeatureGroup, FeatureGroup
 from hsfs.statistics import Statistics
 
-
-def invoke(*args, input=None):
-    return CliRunner().invoke(cli, list(args), input=input)
+from tests.cli.helpers import invoke
 
 
 def _fg(cls=FeatureGroup, name="txn", version=1, **attrs):

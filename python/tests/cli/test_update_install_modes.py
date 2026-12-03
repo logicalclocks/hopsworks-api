@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.metadata
 import json
 import sys
 from pathlib import Path
@@ -76,8 +77,6 @@ class _Dist:
     ],
 )
 def test_editable_is_read_from_the_direct_url(monkeypatch, direct_url, editable):
-    import importlib.metadata
-
     monkeypatch.setattr(
         importlib.metadata, "distribution", lambda name: _Dist(direct_url)
     )
@@ -85,8 +84,6 @@ def test_editable_is_read_from_the_direct_url(monkeypatch, direct_url, editable)
 
 
 def test_a_package_without_metadata_is_not_editable(monkeypatch):
-    import importlib.metadata
-
     def missing(name):
         raise importlib.metadata.PackageNotFoundError(name)
 

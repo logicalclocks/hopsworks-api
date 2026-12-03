@@ -6,10 +6,14 @@ import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
+import pytest
 from hopsworks.cli import pipeline_data
 
 
 NOW = datetime.now(timezone.utc)
+
+# The row count, then the non-null count of order_id, amount, coupon and ts.
+COUNTS = (100, 90, 98, 0, 100)
 
 
 def _table(mount, name, log_lines):
@@ -46,7 +50,7 @@ class _Trino:
             start = NOW.replace(minute=0, second=0, microsecond=0)
             self.result = [(start - timedelta(hours=h),) for h in range(26)] + [(None,)]
         else:
-            self.result = [(100, 90, 98, 0, 100)]
+            self.result = [COUNTS]
 
     def fetchone(self):
         return self.result[0]
@@ -58,7 +62,9 @@ class _Trino:
         self.closed = True
 
 
-def test_problems_of_written_tables_and_paths(tmp_path, monkeypatch):
+@pytest.fixture
+def collected(tmp_path, monkeypatch):
+    """The facts of a scheduled pipeline and an unscheduled one, and the Trino connection they used."""
     monkeypatch.setenv("HOPSFS_MOUNT", str(tmp_path))
     monkeypatch.setattr(
         pipeline_data.silver_status,
@@ -106,9 +112,12 @@ def test_problems_of_written_tables_and_paths(tmp_path, monkeypatch):
     project = SimpleNamespace(
         name="shop", get_trino_api=lambda: SimpleNamespace(connect=lambda **kw: trino)
     )
-
     scheduled, unscheduled = pipeline_data.collect(project, doc, hours=24)
+    return scheduled, unscheduled, trino
 
+
+def test_problems_of_a_scheduled_pipeline(collected):
+    scheduled, _, trino = collected
     assert scheduled["inputs"] == [
         {
             "name": "Resources/in/",
@@ -131,14 +140,17 @@ def test_problems_of_written_tables_and_paths(tmp_path, monkeypatch):
         "missing: no files at this path",
         "nothing written in the last 24 h, though the pipeline is scheduled",
     ]
+    assert trino.closed
 
+
+def test_problems_of_an_unscheduled_pipeline(collected):
+    _, unscheduled, _ = collected
     assert unscheduled["name"] == "unscheduled"
     broken, quiet = unscheduled["outputs"]
     assert broken["columns_error"] == "table is corrupt"
     assert "nulls" not in broken
     assert quiet["checked"] == "window"
     assert "missing" not in quiet
-    assert trino.closed
 
 
 def test_blank_lines_and_commits_without_time_are_skipped(tmp_path):

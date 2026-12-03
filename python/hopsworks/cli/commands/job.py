@@ -158,6 +158,36 @@ def _job_to_dict(job: Any) -> dict[str, Any]:
 # region Write commands
 
 
+# The main class of the backend's default Spark configuration, which runs a Python script.
+_PYTHON_RUNNER = "org.apache.spark.deploy.PythonRunner"
+
+
+def _set_spark_entry(config: dict, app_path: str, main_class: str | None) -> None:
+    """Set the entry class of a Spark JAR, and refuse an application Spark cannot run."""
+    jar = app_path.endswith(".jar")
+    if main_class is not None:
+        if not jar:
+            raise click.BadParameter(
+                "A main class applies only to a Spark JAR.", param_hint="--main-class"
+            )
+        if not main_class.strip():
+            raise click.BadParameter(
+                "Specify a JVM entry class for a Spark JAR.", param_hint="--main-class"
+            )
+        config["mainClass"] = main_class.strip()
+    if not jar:
+        if not app_path.endswith((".py", ".ipynb")):
+            raise click.UsageError(
+                "A Spark application must be a .jar, .py or .ipynb file."
+            )
+        return
+    if (config.get("mainClass") or "").strip() in {"", _PYTHON_RUNNER}:
+        # The backend treats a JAR with the PythonRunner class as a Python script.
+        raise click.UsageError(
+            "Set --main-class to the JVM entry class of the Spark JAR."
+        )
+
+
 def _job_config(
     api: Any,
     job_type: str,
@@ -166,6 +196,7 @@ def _job_config(
     main_class: str | None,
     app_args: str | None,
 ) -> dict:
+    """The type's default configuration, with the job's application, environment, entry class and arguments."""
     try:
         config = api.get_configuration(job_type.upper())
     except Exception as exc:  # noqa: BLE001
@@ -175,25 +206,11 @@ def _job_config(
         config["environmentName"] = environment
     if app_args:
         config["defaultArgs"] = app_args
-    spark = job_type.upper() in {"SPARK", "PYSPARK"}
-    jar = spark and app_path.endswith(".jar")
-    if main_class is not None:
-        if not jar or not main_class.strip():
-            raise click.BadParameter(
-                "Specify a JVM entry class for a Spark JAR.", param_hint="--main-class"
-            )
-        config["mainClass"] = main_class.strip()
-    if jar and (config.get("mainClass") or "").strip() in {
-        "",
-        "org.apache.spark.deploy.PythonRunner",
-    }:
-        # The backend treats a JAR with the default PythonRunner class as a Python script.
-        raise click.UsageError(
-            "Set --main-class to the JVM entry class of the Spark JAR."
-        )
-    if spark and not jar and not app_path.endswith((".py", ".ipynb")):
-        raise click.UsageError(
-            "A Spark application must be a .jar, .py or .ipynb file."
+    if job_type.upper() in {"SPARK", "PYSPARK"}:
+        _set_spark_entry(config, app_path, main_class)
+    elif main_class is not None:
+        raise click.BadParameter(
+            "A main class applies only to a Spark JAR.", param_hint="--main-class"
         )
     return config
 
@@ -311,9 +328,8 @@ def job_deploy(
 ) -> None:
     """Deploy a job end to end: upload, set environment, schedule, run.
 
-    One-shot for what ``create`` + ``schedule`` + ``run`` do separately, plus
-    the local file upload. ``SCRIPT`` is either
-    a local file (uploaded to HopsFS) or an existing HopsFS path.
+    One-shot for what ``create``, ``schedule`` and ``run`` do separately, plus the local file upload.
+    ``SCRIPT`` is either a local file, which is uploaded to HopsFS, or an existing HopsFS path.
 
     Args:
         ctx: Click context.
@@ -334,7 +350,6 @@ def job_deploy(
 
     config = _job_config(api, job_type, script, environment, main_class, app_args)
 
-    # Resolve the app path — upload when a local file was given.
     if os.path.isfile(script):
         dataset = project.get_dataset_api()
         dest_dir = upload_dir or f"Resources/jobs/{name}"
@@ -351,14 +366,12 @@ def job_deploy(
             "✓ Uploaded %s -> %s", os.path.basename(script), config["appPath"]
         )
 
-    # Create or update the job.
     try:
         job = api.create_job(name=name, config=config)
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Could not deploy job: {exc}") from exc
     output.success("✓ Deployed job %s (env=%s)", name, environment or "default")
 
-    # Schedule.
     if cron:
         cron_expr = _expand_cron_alias(cron)
         try:
@@ -367,7 +380,6 @@ def job_deploy(
             raise click.ClickException(f"Schedule failed: {exc}") from exc
         output.success("✓ Scheduled %s (%s)", name, cron_expr)
 
-    # Run.
     if do_run:
         execution = _submit(job, "Run", args=app_args, await_termination=wait)
         output.success(

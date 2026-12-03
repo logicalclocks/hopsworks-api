@@ -16,6 +16,8 @@ from hopsworks.cli.commands import mlsystem
 from hopsworks.cli.main import cli
 from hopsworks_common.core import ml_system_api
 
+from tests.cli.helpers import invoke
+
 
 ORIGIN = "https://github.com/o/r"
 
@@ -146,7 +148,8 @@ def test_list_shows_unavailable_code_and_unknown_times(project, registry):
     )
     done = CliRunner().invoke(cli, ["factory", "system", "list"])
     assert done.exit_code == 0, done.output
-    assert "unavailable" in done.output and "yesterday" in done.output
+    assert "unavailable" in done.output
+    assert "yesterday" in done.output
 
 
 def test_an_ambiguous_name_needs_the_id(project, registry):
@@ -180,7 +183,8 @@ def test_delete_asks_first(project, registry):
     entries, removed = registry
     entries.append({"id": 8, "name": "Recs", "pathToCode": ORIGIN})
     done = CliRunner().invoke(cli, ["factory", "system", "delete", "8"], input="n\n")
-    assert done.exit_code == 1 and "Aborted" in done.output
+    assert done.exit_code == 1
+    assert "Aborted" in done.output
     assert removed == []
 
 
@@ -218,15 +222,19 @@ def test_assets_another_system_names_are_listed_as_kept(
     _system(home, "churn", doc, entries, 7)
     _system(home, "churn-copy", doc, entries, 9)
     deleted = []
-    monkeypatch.setattr(
-        teardown.Deleter, "delete", lambda self, a: deleted.append(str(a)) or "gone"
-    )
+
+    def delete(self, asset):
+        deleted.append(str(asset))
+        return "gone"
+
+    monkeypatch.setattr(teardown.Deleter, "delete", delete)
     done = CliRunner().invoke(
         cli, ["factory", "system", "delete", "7", "--assets", "--yes"]
     )
     assert done.exit_code == 0, done.output
     assert "kept app churn-app: churn-copy names it too" in done.output
-    assert "app churn-app" not in deleted and removed == [7]
+    assert "app churn-app" not in deleted
+    assert removed == [7]
 
 
 def test_a_definition_changed_while_planning_stops_the_delete(
@@ -246,7 +254,8 @@ def test_a_definition_changed_while_planning_stops_the_delete(
     )
     assert done.exit_code == 1
     assert "changed while planning cleanup" in done.output
-    assert directory.is_dir() and removed == []
+    assert directory.is_dir()
+    assert removed == []
     assert system_doc.lease(directory) is None
 
 
@@ -263,7 +272,8 @@ def test_a_lease_adopted_from_the_caller_is_kept_after_a_failed_delete(
     done = CliRunner().invoke(
         cli, ["factory", "system", "delete", "7", "--assets", "--yes"]
     )
-    assert done.exit_code == 1 and "still registered" in done.output
+    assert done.exit_code == 1
+    assert "still registered" in done.output
     assert system_doc.lease(directory)["token"] == token
 
 
@@ -370,20 +380,17 @@ def churn(tmp_path, monkeypatch):
     return directory
 
 
-def _invoke(*args):
-    return CliRunner().invoke(cli, list(args))
-
-
 def test_an_unknown_system_directory(churn):
-    done = _invoke("factory", "system", "dir", "nope")
-    assert done.exit_code == 1 and "no system 'nope'" in done.output
+    done = invoke("factory", "system", "dir", "nope")
+    assert done.exit_code == 1
+    assert "no system 'nope'" in done.output
 
 
 def test_write_doc_as_json_returns_the_new_digest(churn, tmp_path):
     _, digest = system_doc.read(churn)
     edited = tmp_path / "edited.yaml"
     edited.write_text("system:\n  name: Churn v2\n")
-    done = _invoke(
+    done = invoke(
         "--json",
         "factory",
         "system",
@@ -403,30 +410,34 @@ def test_write_doc_as_json_returns_the_new_digest(churn, tmp_path):
 
 
 def test_lease_show_without_a_lease(churn):
-    done = _invoke("factory", "system", "lease", "show", "churn")
-    assert done.exit_code == 1 and "no build lease" in done.output
+    done = invoke("factory", "system", "lease", "show", "churn")
+    assert done.exit_code == 1
+    assert "no build lease" in done.output
 
 
 def test_lease_acquire_and_show_as_json_and_text(churn):
-    taken = _invoke("--json", "factory", "system", "lease", "acquire", "churn")
+    taken = invoke("--json", "factory", "system", "lease", "acquire", "churn")
     assert taken.exit_code == 0, taken.output
     token = json.loads(taken.stdout)["token"]
-    shown = _invoke("--json", "factory", "system", "lease", "show", "churn")
+    shown = invoke("--json", "factory", "system", "lease", "show", "churn")
     assert json.loads(shown.stdout)["token"] == token
     assert json.loads(shown.stdout)["expired"] is False
-    text = _invoke("factory", "system", "lease", "show", "churn")
-    assert f"token: {token}" in text.output and "expired: False" in text.output
+    text = invoke("factory", "system", "lease", "show", "churn")
+    assert f"token: {token}" in text.output
+    assert "expired: False" in text.output
 
 
 def test_lease_renew_needs_a_token(churn):
-    done = _invoke("factory", "system", "lease", "renew", "churn")
-    assert done.exit_code == 2 and "no --token and no HOPS_LEASE_TOKEN" in done.output
+    done = invoke("factory", "system", "lease", "renew", "churn")
+    assert done.exit_code == 2
+    assert "no --token and no HOPS_LEASE_TOKEN" in done.output
 
 
 def test_lease_release_with_another_token_leaves_it(churn):
     system_doc.acquire(churn)
-    done = _invoke("factory", "system", "lease", "release", "churn", "--token", "x")
-    assert done.exit_code == 0 and "No lease held with that token" in done.output
+    done = invoke("factory", "system", "lease", "release", "churn", "--token", "x")
+    assert done.exit_code == 0
+    assert "No lease held with that token" in done.output
     assert system_doc.lease(churn) is not None
 
 

@@ -53,31 +53,44 @@ def _table_dir(project_name: str, name: str, version: int) -> Path:
     )
 
 
+def _changes_rows(action: dict) -> bool:
+    for key in ("add", "remove"):
+        if key in action and action[key].get("dataChange", True):
+            return True
+    return False
+
+
+def _commit_time(path: Path) -> datetime | None:
+    """The time of the Delta commit at `path`, or None when it changed no rows."""
+    timestamp = None
+    changed = False
+    with path.open(encoding="utf-8") as stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            action = json.loads(line)
+            if "commitInfo" in action:
+                info = action["commitInfo"]
+                timestamp = info.get("inCommitTimestamp", info.get("timestamp"))
+            if _changes_rows(action):
+                changed = True
+            if timestamp is not None and changed:
+                return datetime.fromtimestamp(timestamp / 1000, timezone.utc)
+        if not changed:
+            return None
+        # commitInfo is optional in older Delta logs.
+        modified = os.fstat(stream.fileno()).st_mtime
+        return datetime.fromtimestamp(modified, timezone.utc)
+
+
 def _last_delta_commit(table: Path) -> datetime | None:
     """The time of the latest retained commit that changed the table's rows."""
     log = table / "_delta_log"
     commits = sorted(path for path in log.glob("*.json") if path.stem.isdigit())
     for path in reversed(commits):
-        timestamp = None
-        changed = False
-        with path.open(encoding="utf-8") as stream:
-            for line in stream:
-                if not line.strip():
-                    continue
-                action = json.loads(line)
-                if "commitInfo" in action:
-                    info = action["commitInfo"]
-                    timestamp = info.get("inCommitTimestamp", info.get("timestamp"))
-                for key in ("add", "remove"):
-                    if key in action and action[key].get("dataChange", True):
-                        changed = True
-                if timestamp is not None and changed:
-                    return datetime.fromtimestamp(timestamp / 1000, timezone.utc)
-            if changed:
-                # commitInfo is optional in older Delta logs.
-                return datetime.fromtimestamp(
-                    os.fstat(stream.fileno()).st_mtime, timezone.utc
-                )
+        committed = _commit_time(path)
+        if committed is not None:
+            return committed
     return None
 
 

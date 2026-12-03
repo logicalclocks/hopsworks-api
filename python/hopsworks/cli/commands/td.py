@@ -473,11 +473,26 @@ def _read_split(fv: Any, version: int, split: str) -> tuple[Any, Any]:
         else:
             return (train, y_train) if split == "train" else (test, y_test)
 
-    frames = fv.get_train_validation_test_split(
-        training_dataset_version=version, dataframe_type="pandas"
+    train, validation, test, y_train, y_validation, y_test = (
+        fv.get_train_validation_test_split(
+            training_dataset_version=version, dataframe_type="pandas"
+        )
     )
-    index = ("train", "validation", "test").index(split)
-    return frames[index], frames[index + 3]
+    splits = {
+        "train": (train, y_train),
+        "validation": (validation, y_validation),
+        "test": (test, y_test),
+    }
+    return splits[split]
+
+
+def _valid_splits(ratios: dict[str, float]) -> bool:
+    """Whether there is a test split, every ratio is between 0 and 1, and they total 1."""
+    if "test" not in ratios:
+        return False
+    if not all(0 < ratio < 1 for ratio in ratios.values()):
+        return False
+    return math.isclose(sum(ratios.values()), 1)
 
 
 def _parse_splits(spec: str | None) -> dict[str, float]:
@@ -502,11 +517,7 @@ def _parse_splits(spec: str | None) -> dict[str, float]:
         out["test"] = 1 - sum(out.values())
     if "train" not in out:
         out["train"] = 1 - sum(out.values())
-    if (
-        "test" not in out
-        or not all(0 < ratio < 1 for ratio in out.values())
-        or not math.isclose(sum(out.values()), 1)
-    ):
+    if not _valid_splits(out):
         raise click.BadParameter(
             "Use train and test splits, optionally validation, with positive ratios totaling 1.",
             param_hint="--split",

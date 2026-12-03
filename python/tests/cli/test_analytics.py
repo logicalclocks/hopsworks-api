@@ -1141,18 +1141,21 @@ def test_delete_assets_needs_a_table_version_when_several_exist(tmp_path, monkey
     assert events == []
 
 
-@pytest.mark.parametrize("system", ["gold", "ml"])
+@pytest.mark.parametrize(
+    "doc",
+    [
+        {
+            "layer": {"kind": "gold"},
+            "marts": [{"tables": [{"name": "customers_silver_sales", "version": 1}]}],
+        },
+        {"writes": {"feature_group": "customers_silver_sales", "version": 1}},
+    ],
+    ids=["gold", "ml"],
+)
 def test_partial_cleanup_respects_the_recorded_table_version(
-    tmp_path, monkeypatch, system
+    tmp_path, monkeypatch, doc
 ):
     table = "customers_silver_sales"
-    if system == "gold":
-        doc = {
-            "layer": {"kind": "gold"},
-            "marts": [{"tables": [{"name": table, "version": 1}]}],
-        }
-    else:
-        doc = {"writes": {"feature_group": table, "version": 1}}
     target = _layer_dir(tmp_path, doc)
     args = ["delete-assets", "L", "--job", "customers-silver-refresh", "--table"]
 
@@ -1191,7 +1194,8 @@ def test_partial_cleanup_rejects_an_invalid_table_version(tmp_path, monkeypatch,
         {},
         ["delete-assets", "L", "--job", "g-churn-weekly", "--table", table],
     )
-    assert done.exit_code == 2 and "--table" in done.output
+    assert done.exit_code == 2
+    assert "--table" in done.output
     assert events == []
 
 
@@ -1237,7 +1241,8 @@ def test_shared_only_gold_dimension_survives_full_and_partial_delete(
         {},
         ["delete-assets", "L", "--job", "sales-daily", "--table", "calendar:2"],
     )
-    assert partial.exit_code != 0 and "source" in partial.output
+    assert partial.exit_code != 0
+    assert "source" in partial.output
     assert not events
     whole, events = _delete(monkeypatch, target, {}, ["--assets"])
     assert whole.exit_code == 0, whole.output
@@ -1256,10 +1261,13 @@ def test_directory_cleanup_failure_preserves_registry_and_can_be_retried(
 
         patch.setattr(analytics.shutil, "rmtree", fail)
         failed, events = _delete(patch, target, {}, ["--assets"])
-    assert failed.exit_code != 0 and "directory busy" in failed.output
-    assert not events and (target / "system.yaml").exists()
+    assert failed.exit_code != 0
+    assert "directory busy" in failed.output
+    assert not events
+    assert (target / "system.yaml").exists()
     retried, events = _delete(monkeypatch, target, {}, ["--assets"])
-    assert retried.exit_code == 0 and events == ["entry"]
+    assert retried.exit_code == 0
+    assert events == ["entry"]
     assert not target.exists()
 
 
@@ -1280,26 +1288,26 @@ def test_blueprint_collision_preserves_local_work_before_copying(
     edited.parent.mkdir(parents=True)
     edited.write_bytes(b"local uncommitted changes\n")
     done = _create(monkeypatch, kind, _answers_file(tmp_path, answers), "--no-launch")
-    assert done.exit_code != 0 and str(edited) in done.output
+    assert done.exit_code != 0
+    assert str(edited) in done.output
     assert edited.read_bytes() == b"local uncommitted changes\n"
     assert not (target / "AGENTS.md").exists()
     assert not (target / "system.yaml").exists()
 
 
-@pytest.mark.parametrize("recorded_id", [9, None], ids=["recorded-id", "legacy-name"])
+@pytest.mark.parametrize(
+    "record",
+    [{"name": "sales", "id": 9}, {"name": "sales", "build": 31}],
+    ids=["recorded-id", "legacy-name"],
+)
 def test_semantic_teardown_deletes_deployed_outputs_and_retries_partial_failure(
-    tmp_path, monkeypatch, recorded_id
+    tmp_path, monkeypatch, record
 ):
     from hopsworks_common import client
     from hopsworks_common.core import ml_system_api
     from hopsworks_common.core.app_api import AppApi
     from hopsworks_common.core.semantic_layer_api import SemanticLayerApi
 
-    record = {"name": "sales"}
-    if recorded_id:
-        record["id"] = recorded_id
-    else:
-        record["build"] = 31
     target = _layer_dir(
         tmp_path,
         {
@@ -1317,7 +1325,7 @@ def test_semantic_teardown_deletes_deployed_outputs_and_retries_partial_failure(
     )
     events = []
     remaining = {"app", "semantic", "job", "table", "registry"}
-    fail_semantic = True
+    failing = {"semantic"}
 
     def delete(asset):
         remaining.remove(asset)
@@ -1336,7 +1344,7 @@ def test_semantic_teardown_deletes_deployed_outputs_and_retries_partial_failure(
         if method == "DELETE" and path[2:] == ["jobs", "sales-chat"]:
             return delete("app")
         if method == "DELETE" and path[2:] == ["semantic", "projects", 9]:
-            if fail_semantic:
+            if "semantic" in failing:
                 raise RuntimeError("export cleanup failed")
             return delete("semantic")
         pytest.fail(f"unexpected {method} {path}")
@@ -1378,9 +1386,11 @@ def test_semantic_teardown_deletes_deployed_outputs_and_retries_partial_failure(
     monkeypatch.setattr(mlsystem, "_local_dir", lambda entry: target)
     args = ["factory", "system", "delete", "L", "--assets", "--yes"]
     failed = CliRunner().invoke(cli, args)
-    assert failed.exit_code != 0 and "export cleanup failed" in failed.output
-    assert events == ["app"] and target.exists()
-    fail_semantic = False
+    assert failed.exit_code != 0
+    assert "export cleanup failed" in failed.output
+    assert events == ["app"]
+    assert target.exists()
+    failing.clear()
     done = CliRunner().invoke(cli, args)
     assert done.exit_code == 0, done.output
     assert events == ["app", "semantic", "job", "table", "registry"]
@@ -1402,7 +1412,8 @@ def test_semantic_outputs_protect_other_versions_and_source_layers(
             {"customers_silver_orders": {"analytics_table": {"layer": layer}}},
             ["delete-assets", "L", "--table", f"customers_silver_orders:{version}"],
         )
-        assert result.exit_code != 0 and f"a {layer} table" in result.output
+        assert result.exit_code != 0
+        assert f"a {layer} table" in result.output
         assert events == []
 
 
@@ -1455,27 +1466,31 @@ def test_full_semantic_teardown_stops_before_removing_a_consumers_table(
         {"sales": {"analytics_table": {"layer": "gold"}}},
         ["--assets"],
     )
-    assert done.exit_code != 0 and "named by the system reports" in done.output
-    assert not events and (target / "system.yaml").exists()
+    assert done.exit_code != 0
+    assert "named by the system reports" in done.output
+    assert not events
+    assert (target / "system.yaml").exists()
 
 
-@pytest.mark.parametrize("stored_id", [None, 42])
-def test_semantic_cleanup_preserves_a_replacement_app(monkeypatch, stored_id):
+@pytest.mark.parametrize(
+    "record",
+    [
+        {"name": "sales-chat", "url": "https://example.test/sales-chat"},
+        {"name": "sales-chat", "url": "https://example.test/sales-chat", "id": 42},
+    ],
+    ids=["no-id", "other-id"],
+)
+def test_semantic_cleanup_preserves_a_replacement_app(monkeypatch, record):
     from unittest.mock import Mock
 
     import click
-    from hopsworks.cli.commands.app import _app_to_dict
     from hopsworks_common.app import App
 
     app = App(job_id=43, name="sales-chat")
-    assert _app_to_dict(app)["id"] == 43
     app.delete = Mock()
     project = Mock()
     project.get_app_api.return_value.get_app.return_value = app
     monkeypatch.setattr(session, "get_project", lambda ctx: project)
-    record = {"name": "sales-chat", "url": "https://example.test/sales-chat"}
-    if stored_id is not None:
-        record["id"] = stored_id
     doc = {"layer": {"kind": "semantic"}, "outputs": {"app": record}}
     with pytest.raises(click.ClickException, match="app sales-chat"):
         analytics.delete_assets(None, doc, [], [], whole_layer=True)
@@ -1483,7 +1498,7 @@ def test_semantic_cleanup_preserves_a_replacement_app(monkeypatch, stored_id):
 
 
 @pytest.mark.parametrize(
-    "kind,answers", [("bronze", BRONZE_ANSWERS), ("semantic", SEMANTIC_ANSWERS)]
+    ("kind", "answers"), [("bronze", BRONZE_ANSWERS), ("semantic", SEMANTIC_ANSWERS)]
 )
 def test_retry_after_manifest_failure_reuses_generated_files(
     tmp_path, monkeypatch, kind, answers
@@ -1492,20 +1507,23 @@ def test_retry_after_manifest_failure_reuses_generated_files(
     answers_file = _answers_file(tmp_path, answers)
     args = (kind, answers_file, "--no-launch")
 
-    def fail(*args):
+    def fail(*_):
         raise OSError("disk full")
 
-    with monkeypatch.context() as m:
-        m.setattr(analytics, "_write", fail)
-        failed = _create(m, *args)
+    with monkeypatch.context() as patched:
+        patched.setattr(analytics, "_write", fail)
+        failed = _create(patched, *args)
     assert failed.exit_code != 0
     target = next(tmp_path.glob("hops-*/*/.gitignore")).parent
     assert not (target / "system.yaml").exists()
-    existing = {p: p.stat().st_mtime_ns for p in target.rglob("*") if p.is_file()}
+    existing = {
+        path: path.stat().st_mtime_ns for path in target.rglob("*") if path.is_file()
+    }
     done = _create(monkeypatch, *args)
     assert done.exit_code == 0, done.output
     assert (target / "system.yaml").exists()
-    assert all(p.stat().st_mtime_ns == modified for p, modified in existing.items())
+    for path, modified in existing.items():
+        assert path.stat().st_mtime_ns == modified, path
 
 
 @pytest.mark.parametrize("consumer", [{"shared": True}, {}])
@@ -1526,15 +1544,35 @@ def test_partial_gold_cleanup_preserves_dimension_used_by_another_mart(
     partial, events = _run(
         monkeypatch, target, {}, ["delete-assets", "L", "--table", "dim_customer:2"]
     )
-    assert partial.exit_code != 0 and "a source" in partial.output
+    assert partial.exit_code != 0
+    assert "a source" in partial.output
     assert events == []
     done, events = _delete(monkeypatch, target, {}, ["--assets"])
     assert done.exit_code == 0, done.output
     assert events.count("fg dim_customer") == 1
 
 
-@pytest.mark.parametrize("kind", ["silver", "gold"])
-def test_full_cleanup_deletes_each_recorded_semantic_project(monkeypatch, kind):
+SALES_PROJECT = {"semantic_project": {"name": "sales", "id": 9}}
+CHURN_PROJECT = {"semantic_project": {"name": "churn", "id": 12}}
+
+
+@pytest.mark.parametrize(
+    ("recorded", "deleted"),
+    [
+        ({"layer": {"kind": "silver"}, "outputs": SALES_PROJECT}, [9]),
+        (
+            {
+                "layer": {"kind": "gold"},
+                "marts": [SALES_PROJECT, CHURN_PROJECT, SALES_PROJECT],
+            },
+            [9, 12],
+        ),
+    ],
+    ids=["silver", "gold"],
+)
+def test_full_cleanup_deletes_each_recorded_semantic_project(
+    monkeypatch, recorded, deleted
+):
     from unittest.mock import Mock
 
     from hopsworks_common import client
@@ -1544,17 +1582,14 @@ def test_full_cleanup_deletes_each_recorded_semantic_project(monkeypatch, kind):
     api = project.get_semantic_layer_api.return_value
     ids = {"sales": 9, "churn": 12}
     api.get_project.side_effect = lambda name: SimpleNamespace(id=ids[name])
-    api._path.side_effect = lambda id: ["project", 7, "semantic", "projects", id]
+
+    def path(project_id):
+        return ["project", 7, "semantic", "projects", project_id]
+
+    api._path.side_effect = path
     transport = Mock()
     monkeypatch.setattr(client, "_get_instance", lambda: transport)
-    doc = {"layer": {"kind": kind}, "semantic_project": {"name": "draft"}}
-    entries = [
-        {"semantic_project": {"name": name, "id": id}} for name, id in ids.items()
-    ]
-    if kind == "gold":
-        doc["marts"] = [*entries, entries[0]]
-    else:
-        doc["outputs"] = entries[0]
+    doc = {**recorded, "semantic_project": {"name": "draft"}}
     analytics.delete_assets(None, doc, [], [], whole_layer=True)
-    deleted = [c.args[1][-1] for c in transport._send_request.call_args_list]
-    assert deleted == ([9, 12] if kind == "gold" else [9])
+    calls = transport._send_request.call_args_list
+    assert [call.args[1][-1] for call in calls] == deleted

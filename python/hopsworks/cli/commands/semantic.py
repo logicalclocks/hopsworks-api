@@ -2218,7 +2218,8 @@ def _sh(
     """Run a program with its output captured, exiting as in a shell.
 
     A program that cannot be run exits 126, a missing one 127 and a timeout 124.
-    A PATH entry the user may not read fails the lookup of a missing program with a permission error, so that is checked to be a program that is there.
+    An unreadable PATH entry turns the lookup of a missing program into a permission error.
+    So a permission error means 126 only when the program is on the PATH, and 127 otherwise.
     """
     try:
         return subprocess.run(

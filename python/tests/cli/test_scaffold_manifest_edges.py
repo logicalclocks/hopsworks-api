@@ -12,7 +12,8 @@ def test_a_withdrawn_file_the_user_already_deleted_is_forgotten(tmp_path):
     scaffold.scaffold(tmp_path, {"AGENTS.md": "a\n", "old.md": "b\n"})
     (tmp_path / "old.md").unlink()
     result = scaffold.scaffold(tmp_path, {"AGENTS.md": "a\n"})
-    assert result.removed == [] and result.orphaned == []
+    assert result.removed == []
+    assert result.orphaned == []
     manifest = json.loads((tmp_path / scaffold.MANIFEST_PATH).read_text())
     assert list(manifest["files"]) == ["AGENTS.md"]
 

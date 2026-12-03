@@ -439,7 +439,7 @@ def test_read_baton_absent_is_none():
     assert session._read_baton(_DS(), "dest", "sid") is None
 
 
-@pytest.mark.parametrize("error_code", [110011, 110018, 150020])
+@pytest.mark.parametrize("error_code", session._NOT_FOUND_ERROR_CODES)
 def test_read_baton_handles_missing_file_error_codes(error_code):
     class Missing:
         def download(self, *args, **kwargs):
@@ -778,28 +778,36 @@ def test_pull_refuses_while_a_live_pod_has_landed_the_session(tmp_path, monkeypa
     assert "sid1.baton.json" not in ds.uploads
 
 
-@pytest.mark.parametrize("failure", ["unavailable", "invalid", "bad_request"])
-def test_pull_keeps_ownership_when_the_landing_ack_is_unreadable(
-    tmp_path, monkeypatch, failure
-):
-    runner, ds, slug, _ = _pull_setup(tmp_path, monkeypatch, alive=True, landed=True)
-    ack = f"{_ROOT}/{slug}/sid1.landed.json"
-    if failure == "invalid":
-        ds._files[ack] = "{}"
-    else:
-        download = ds.download
-
-        def transient(path, **kwargs):
-            if path == ack:
-                raise _rest_error(400 if failure == "bad_request" else 503)
-            return download(path, **kwargs)
-
-        monkeypatch.setattr(ds, "download", transient)
+def _pull_changes_nothing(runner, ds) -> None:
+    """Assert that `hops session pull` fails without changing or uploading any session file."""
     before = ds._files.copy()
     result = runner.invoke(session.session_group, ["pull"])
     assert result.exit_code != 0
     assert ds._files == before
     assert not ds.uploads
+
+
+def test_pull_keeps_ownership_when_the_landing_ack_is_invalid(tmp_path, monkeypatch):
+    runner, ds, slug, _ = _pull_setup(tmp_path, monkeypatch, alive=True, landed=True)
+    ds._files[f"{_ROOT}/{slug}/sid1.landed.json"] = "{}"
+    _pull_changes_nothing(runner, ds)
+
+
+@pytest.mark.parametrize("status", [400, 503], ids=["bad-request", "unavailable"])
+def test_pull_keeps_ownership_when_the_landing_ack_cannot_be_read(
+    tmp_path, monkeypatch, status
+):
+    runner, ds, slug, _ = _pull_setup(tmp_path, monkeypatch, alive=True, landed=True)
+    ack = f"{_ROOT}/{slug}/sid1.landed.json"
+    download = ds.download
+
+    def failing(path, **kwargs):
+        if path == ack:
+            raise _rest_error(status)
+        return download(path, **kwargs)
+
+    monkeypatch.setattr(ds, "download", failing)
+    _pull_changes_nothing(runner, ds)
 
 
 def test_force_pull_with_unreadable_ack_preserves_the_pods_marker(
@@ -815,23 +823,22 @@ def test_force_pull_with_unreadable_ack_preserves_the_pods_marker(
     assert f"{prefix}.teleport.json.consumed" not in ds._files
 
 
-@pytest.mark.parametrize("record", ["baton", "manifest", "ack"])
-def test_malformed_session_metadata_cannot_release_a_live_holder(
-    tmp_path, monkeypatch, record
-):
+def test_a_malformed_baton_cannot_release_a_live_holder(tmp_path, monkeypatch):
     runner, ds, slug, _ = _pull_setup(tmp_path, monkeypatch, alive=True, landed=True)
-    prefix = f"{_ROOT}/{slug}/sid1"
-    if record == "baton":
-        ds._files[f"{prefix}.baton.json"] = "{}"
-    elif record == "manifest":
-        ds._files[f"{prefix}.teleport.json"]["pushed_at"] = 1
-    else:
-        ds._files[f"{prefix}.landed.json"]["pushed_at"] = ""
-    before = ds._files.copy()
-    result = runner.invoke(session.session_group, ["pull"])
-    assert result.exit_code != 0
-    assert ds._files == before
-    assert not ds.uploads
+    ds._files[f"{_ROOT}/{slug}/sid1.baton.json"] = "{}"
+    _pull_changes_nothing(runner, ds)
+
+
+def test_a_malformed_manifest_cannot_release_a_live_holder(tmp_path, monkeypatch):
+    runner, ds, slug, _ = _pull_setup(tmp_path, monkeypatch, alive=True, landed=True)
+    ds._files[f"{_ROOT}/{slug}/sid1.teleport.json"]["pushed_at"] = 1
+    _pull_changes_nothing(runner, ds)
+
+
+def test_a_malformed_landing_ack_cannot_release_a_live_holder(tmp_path, monkeypatch):
+    runner, ds, slug, _ = _pull_setup(tmp_path, monkeypatch, alive=True, landed=True)
+    ds._files[f"{_ROOT}/{slug}/sid1.landed.json"]["pushed_at"] = ""
+    _pull_changes_nothing(runner, ds)
 
 
 def test_pull_reclaims_a_push_the_live_pod_never_landed(tmp_path, monkeypatch):
@@ -1086,19 +1093,24 @@ def test_unreadable_fork_acknowledgement_keeps_the_fork_protected(
     assert ds.uploads == writes
 
 
-@pytest.mark.parametrize("force", [False, True])
-def test_pull_can_recover_an_unknown_baton_holder_explicitly(
-    tmp_path, monkeypatch, force
-):
+def _unknown_holder(tmp_path, monkeypatch):
+    """A pull setup whose baton names a holder no client recognises, and that baton's path."""
     runner, ds, slug, _ = _pull_setup(tmp_path, monkeypatch, alive=False, landed=False)
     baton = f"{_ROOT}/{slug}/sid1.baton.json"
     ds._files[baton] = {"holder": "unknown-client", "transferred_lines": 1}
-    flags = ["--force"] if force else []
-    result = runner.invoke(session.session_group, ["pull", *flags])
-    if force:
-        assert result.exit_code == 0, result.output
-        assert json.loads(ds._files[baton])["holder"].startswith("laptop:")
-    else:
-        assert result.exit_code == 1
-        assert baton in result.output
-        assert not ds.uploads
+    return runner, ds, baton
+
+
+def test_pull_refuses_an_unknown_baton_holder(tmp_path, monkeypatch):
+    runner, ds, baton = _unknown_holder(tmp_path, monkeypatch)
+    result = runner.invoke(session.session_group, ["pull"])
+    assert result.exit_code == 1
+    assert baton in result.output
+    assert not ds.uploads
+
+
+def test_force_pull_recovers_an_unknown_baton_holder(tmp_path, monkeypatch):
+    runner, ds, baton = _unknown_holder(tmp_path, monkeypatch)
+    result = runner.invoke(session.session_group, ["pull", "--force"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(ds._files[baton])["holder"].startswith("laptop:")

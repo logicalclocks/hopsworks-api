@@ -12,6 +12,8 @@ from click.testing import CliRunner
 from hopsworks.cli import auth
 from hopsworks.cli.main import cli
 
+from tests.cli.helpers import enter_pod
+
 
 def test_login_defaults_to_python_engine(monkeypatch):
     """Pyspark on the laptop must not flip the CLI onto the Spark engine."""
@@ -135,9 +137,8 @@ def test_headless_login_selects_the_only_project(
 
 
 def test_login_in_pod_refuses_unverified_external_credentials(tmp_home, monkeypatch):
-    monkeypatch.setenv("REST_ENDPOINT", "https://mounted.invalid/hopsworks-api/api")
-    monkeypatch.setenv("SECRETS_DIR", str(tmp_home))
-    monkeypatch.setenv("PROJECT_NAME", "mounted")
+    endpoint = "https://mounted.invalid/hopsworks-api/api"
+    enter_pod(monkeypatch, tmp_home, endpoint, project="mounted")
     connect = mock.Mock()
     monkeypatch.setattr(hopsworks, "login", connect)
     result = CliRunner().invoke(
@@ -145,7 +146,8 @@ def test_login_in_pod_refuses_unverified_external_credentials(tmp_home, monkeypa
         ["--host", "another.invalid", "--api-key-stdin", "login"],
         input="fixture-key\n",
     )
-    assert result.exit_code == 1 and "mounted" in result.output
+    assert result.exit_code == 1
+    assert "mounted" in result.output
     connect.assert_not_called()
     assert not (tmp_home / ".hops.toml").exists()
 
@@ -199,9 +201,8 @@ def test_unverified_certificate_points_to_the_cli_flag(
 
 
 def test_plain_login_in_pod_uses_mounted_project_without_saving(tmp_home, monkeypatch):
-    monkeypatch.setenv("REST_ENDPOINT", "https://mounted.invalid:443/hopsworks-api/api")
-    monkeypatch.setenv("SECRETS_DIR", str(tmp_home))
-    monkeypatch.setenv("PROJECT_NAME", "desk")
+    endpoint = "https://mounted.invalid:443/hopsworks-api/api"
+    enter_pod(monkeypatch, tmp_home, endpoint, project="desk")
     connected = mock.Mock()
     connected.name = "desk"
     connect = mock.Mock(return_value=connected)
@@ -211,5 +212,6 @@ def test_plain_login_in_pod_uses_mounted_project_without_saving(tmp_home, monkey
     connect.assert_called_once_with(
         engine="python", hostname_verification=False, project="desk"
     )
-    assert "mounted.invalid" in result.output and "desk" in result.output
+    assert "mounted.invalid" in result.output
+    assert "desk" in result.output
     assert not (tmp_home / ".hops.toml").exists()

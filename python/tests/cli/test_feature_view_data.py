@@ -4,16 +4,24 @@ import json
 from decimal import Decimal, localcontext
 from unittest.mock import Mock
 
+import click
+import fsspec
+import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from click.testing import CliRunner
 from hopsworks.cli import output
+from hopsworks.cli.commands import fv as fv_command
+from hopsworks.cli.commands.td import _parse_splits
 from hopsworks.cli.main import cli
 from hopsworks_common import client
 from hsfs import engine
 from hsfs.constructor.lookback import Lookback
 from hsfs.constructor.query import Query
 from hsfs.core import arrow_flight_client
+from hsfs.core.feature_view_api import FeatureViewApi
 from hsfs.engine.python import Engine
 from hsfs.feature import Feature
 from hsfs.feature_group import FeatureGroup
@@ -22,18 +30,13 @@ from hsfs.hopsworks_udf import udf
 from hsfs.serving_key import ServingKey
 from hsfs.transformation_function import TransformationFunction, TransformationType
 
+from tests.cli.helpers import use_python_engine
+
 
 def run(*args):
     result = CliRunner().invoke(cli, list(args))
     assert result.exit_code == 0, (result.exception, result.output)
     return result.stdout
-
-
-def _use_python_engine(monkeypatch):
-    monkeypatch.setattr(engine, "_get_type", lambda: "python")
-    python_engine = Engine()
-    monkeypatch.setattr(engine, "_get_instance", lambda: python_engine)
-    return python_engine
 
 
 def _batch_view(mock_project, query=None, transformations=()):
@@ -66,15 +69,19 @@ def _serve_batch_query(monkeypatch, view, query):
     monkeypatch.setattr(fv_engine, "_get_batch_query", lambda *args, **kw: query)
 
 
+# The `--start-time` the limit tests pass, 2026-03-02, in epoch milliseconds.
+START_MS = 1772409600000
+
+
 @pytest.mark.parametrize(
-    ("explicit", "existing_limit", "expected"),
-    [(2, None, 2), (None, None, 100), (5, 1, 1), (0, None, 1)],
+    ("explicit", "existing_limit", "expected", "returned"),
+    [(2, None, 2, 2), (None, None, 100, 100), (5, 1, 1, 1), (0, None, 1, 0)],
 )
 def test_feature_view_query_limit_reaches_reader(
-    mock_project, monkeypatch, tmp_path, explicit, existing_limit, expected
+    mock_project, monkeypatch, tmp_path, explicit, existing_limit, expected, returned
 ):
     """Use the SDK query builder, Python engine and MDT graph. Fake the transport."""
-    reader = _use_python_engine(monkeypatch)
+    reader = use_python_engine(monkeypatch)
     monkeypatch.setattr(reader, "_is_flyingduck_query_supported", lambda *args: True)
     api = Mock(_project_id=7)
     monkeypatch.setattr(client, "_get_instance", lambda: api)
@@ -88,7 +95,8 @@ def test_feature_view_query_limit_reaches_reader(
     planned = []
 
     def build(method, path, *, headers, query_params, data):
-        assert method == "PUT" and query_params["hqs"]
+        assert method == "PUT"
+        assert query_params["hqs"]
         payload = json.loads(data)
         planned.append(payload)
         return {
@@ -137,12 +145,10 @@ def test_feature_view_query_limit_reaches_reader(
         rows = json.loads(dest.read_text())
     assert len(planned) == 1
     assert planned[0]["limit"] == expected
-    assert (
-        len(planned[0]["joins"]) == 1
-        and planned[0]["lookback"] == query.lookback.to_dict()
-    )
+    assert len(planned[0]["joins"]) == 1
+    assert planned[0]["lookback"] == query.lookback.to_dict()
     call = batch_query.call_args
-    assert call.args[:4] == ("events_fv", 1, 1772409600000, None)
+    assert call.args[:4] == ("events_fv", 1, START_MS, None)
     # A new feature view is initialized like `get_batch_data` does, without a training dataset version.
     assert call.kwargs["training_dataset_version"] is None
     assert not any(
@@ -154,9 +160,21 @@ def test_feature_view_query_limit_reaches_reader(
             "inference_helper_columns",
         )
     )
-    assert [r[tf.output_column_names[0]] for r in rows] == list(
-        range(1, (0 if explicit == 0 else expected) + 1)
+    assert [row[tf.output_column_names[0]] for row in rows] == list(
+        range(1, returned + 1)
     )
+
+
+def _read_rows(path) -> list[dict]:
+    """The rows an export wrote to `path`, read by its extension, with JSON decimals kept exact."""
+    if path.suffix == ".parquet":
+        return pd.read_parquet(path).to_dict("records")
+    if path.suffix == ".csv":
+        return pd.read_csv(path, dtype=str).to_dict("records")
+    text = path.read_text()
+    if path.suffix == ".jsonl":
+        return [json.loads(line, parse_float=Decimal) for line in text.splitlines()]
+    return json.loads(text, parse_float=Decimal)
 
 
 @pytest.mark.parametrize("ext", ["json", "jsonl", "csv", "parquet"])
@@ -189,17 +207,7 @@ def test_full_frame_export_preserves_rows_and_values(
         else ["td", "read", "events", "1", "--td-version", "1"]
     )
     run(*args, "--output", str(dest))
-    if ext == "parquet":
-        data = pd.read_parquet(dest).to_dict("records")
-    elif ext == "csv":
-        data = pd.read_csv(dest, dtype=str).to_dict("records")
-    else:
-        text = dest.read_text()
-        data = (
-            [json.loads(line, parse_float=Decimal) for line in text.splitlines()]
-            if ext == "jsonl"
-            else json.loads(text, parse_float=Decimal)
-        )
+    data = _read_rows(dest)
     assert len(data) == 102
     assert [Decimal(str(r["amount"])) for r in data[:2]] == amounts
     assert [float(r["score"]) for r in data[:2]] == scores
@@ -227,7 +235,6 @@ def test_failed_export_preserves_previous_file(tmp_path, monkeypatch, ext):
         )
     else:
         monkeypatch.setattr(frame, f"to_{ext}", fail_after_write)
-    import click
 
     with pytest.raises(click.ClickException, match="interrupted"):
         output.write_dataframe(frame, str(destination))
@@ -241,26 +248,26 @@ def test_three_way_split_reads_corresponding_labels(mock_project, split):
     fv.get_train_test_split.side_effect = ValueError(
         "Use feature_view.get_train_validation_test_split"
     )
-    fv.get_train_validation_test_split.return_value = tuple(
-        pd.DataFrame({name: [i]}) for name in ("feature", "target") for i in range(3)
-    )
-    i = ("train", "validation", "test").index(split)
+    features = [pd.DataFrame({"feature": [index]}) for index in range(3)]
+    labels = [pd.DataFrame({"target": [index]}) for index in range(3)]
+    fv.get_train_validation_test_split.return_value = (*features, *labels)
+    index = ("train", "validation", "test").index(split)
     rows = json.loads(
         run("td", "read", "view", "1", "--td-version", "1", "--split", split, "--json")
     )
-    assert rows == [{"feature": i, "target": i}]
+    assert rows == [{"feature": index, "target": index}]
 
 
-@pytest.mark.parametrize("split,i", [("train", 0), ("test", 1)])
-def test_two_way_split_reads_corresponding_labels(mock_project, split, i):
+@pytest.mark.parametrize(("split", "index"), [("train", 0), ("test", 1)])
+def test_two_way_split_reads_corresponding_labels(mock_project, split, index):
     fv = mock_project.get_feature_store.return_value.get_feature_view.return_value
-    fv.get_train_test_split.return_value = tuple(
-        pd.DataFrame({name: [i]}) for name in ("feature", "target") for i in range(2)
-    )
+    features = [pd.DataFrame({"feature": [i]}) for i in range(2)]
+    labels = [pd.DataFrame({"target": [i]}) for i in range(2)]
+    fv.get_train_test_split.return_value = (*features, *labels)
     rows = json.loads(
         run("td", "read", "view", "1", "--td-version", "1", "--split", split, "--json")
     )
-    assert rows == [{"feature": i, "target": i}]
+    assert rows == [{"feature": index, "target": index}]
 
 
 def test_three_way_split_creation(mock_project):
@@ -308,8 +315,6 @@ def test_key_schema_preserves_joined_text_and_numeric_keys(mock_project):
 
 @pytest.mark.parametrize("source", ["fv", "td"])
 def test_console_preserves_bigint_next_to_double(mock_project, monkeypatch, source):
-    from hopsworks.cli.commands import fv as fv_command
-
     ids = [2**53, 2**53 + 1]
     frame = pd.DataFrame({"customer_id": ids, "score": [0.25, 0.75]})
     view = mock_project.get_feature_store.return_value.get_feature_view.return_value
@@ -324,8 +329,6 @@ def test_console_preserves_bigint_next_to_double(mock_project, monkeypatch, sour
 
 
 def test_frame_json_with_nonfinite_missing_and_array_values(capsys, monkeypatch):
-    import numpy as np
-
     frame = pd.DataFrame(
         {
             "score": [np.inf, np.nan],
@@ -358,10 +361,6 @@ def test_json_binding_preserves_commas_spaces_and_exact_decimals(mock_project):
 
 
 def test_split_materialization_progress_keeps_json_parseable(mock_project, monkeypatch):
-    from hsfs import engine
-    from hsfs.core.feature_view_api import FeatureViewApi
-    from hsfs.engine.python import Engine
-
     fv = mock_project.get_feature_store.return_value.get_feature_view.return_value
     python_engine = Engine()
     job = Mock(href="https://cluster.example/hopsworks-api/api/project/7/jobs/td")
@@ -388,8 +387,6 @@ def test_split_materialization_progress_keeps_json_parseable(mock_project, monke
 
 
 def test_nested_temporal_arrays_match_scalar_units(tmp_path, capsys, monkeypatch):
-    import pyarrow as pa
-
     moment = pd.Timestamp("2026-03-01 01:02:03.123456789")
     elapsed = pd.Timedelta("123456789ns")
     table = pa.table(
@@ -414,8 +411,6 @@ def test_nested_temporal_arrays_match_scalar_units(tmp_path, capsys, monkeypatch
 
 
 def test_fv_json_refuses_duplicate_projected_column_names(mock_project, monkeypatch):
-    from hopsworks.cli.commands import fv as fv_command
-
     frame = pd.DataFrame([[1, 2]], columns=["id", "id"])
     monkeypatch.setattr(fv_command, "_read_bounded_batch", lambda *args: frame)
     result = CliRunner().invoke(cli, ["--json", "fv", "read", "v", "--version", "1"])
@@ -427,10 +422,7 @@ def test_fv_json_refuses_duplicate_projected_column_names(mock_project, monkeypa
 def test_zero_row_parquet_keeps_value_types_from_the_bounded_query(
     mock_project, monkeypatch, tmp_path
 ):
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-
-    _use_python_engine(monkeypatch)
+    use_python_engine(monkeypatch)
     fv = _batch_view(mock_project)
     source = Mock(_limit=None)
     _serve_batch_query(monkeypatch, fv, source)
@@ -462,9 +454,9 @@ def test_td_negative_preview_size_is_rejected_before_fetching(mock_project):
     mock_project.get_feature_store.assert_not_called()
 
 
-@pytest.mark.parametrize("limit", [0, 1])
+@pytest.mark.parametrize(("limit", "centered"), [(0, []), (1, [-10.0])])
 def test_bounded_batch_preserves_batch_dependent_features(
-    mock_project, monkeypatch, limit
+    mock_project, monkeypatch, limit, centered
 ):
     @udf(float, mode="pandas")
     def center(value):
@@ -479,16 +471,14 @@ def test_bounded_batch_preserves_batch_dependent_features(
     population = pd.DataFrame({"value": [10.0, 20.0, 30.0]})
     query.read.return_value = population
     query.limit.side_effect = lambda n: Mock(read=Mock(return_value=population.head(n)))
-    _use_python_engine(monkeypatch)
+    use_python_engine(monkeypatch)
     fv = _batch_view(mock_project, transformations=[transformation])
     _serve_batch_query(monkeypatch, fv, query)
     rows = json.loads(
         run("fv", "read", "v", "--version", "1", "--n", str(limit), "--json")
     )
     query.limit.assert_not_called()
-    assert [row[transformation.output_column_names[0]] for row in rows] == [-10.0][
-        :limit
-    ]
+    assert [row[transformation.output_column_names[0]] for row in rows] == centered
 
 
 @pytest.mark.parametrize("size", [0, 1, 2])
@@ -496,10 +486,7 @@ def test_bounded_batch_preserves_batch_dependent_features(
 def test_sparse_parquet_preserves_declared_types(
     mock_project, monkeypatch, tmp_path, size, entirely_empty
 ):
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-
-    _use_python_engine(monkeypatch)
+    use_python_engine(monkeypatch)
     view = _batch_view(mock_project)
     source = Mock(_limit=None)
     _serve_batch_query(monkeypatch, view, source)
@@ -541,8 +528,6 @@ def test_sparse_parquet_preserves_declared_types(
 @pytest.mark.parametrize("source", ["fv", "td"])
 @pytest.mark.parametrize("extension", ["csv", "json", "jsonl", "parquet"])
 def test_exports_support_storage_urls(mock_project, tmp_path, source, extension):
-    import fsspec
-
     fs = fsspec.filesystem("memory")
     view = mock_project.get_feature_store.return_value.get_feature_view.return_value
     df = pd.DataFrame({"id": [17]})
@@ -587,9 +572,6 @@ def test_integral_epoch_tokens_and_fractional_milliseconds(tmp_path):
 
 
 def test_storage_url_keeps_previous_file_on_encoding_failure(monkeypatch, tmp_path):
-    import click
-    import fsspec
-
     url = f"memory://{tmp_path.name}/rows.csv"
     fs = fsspec.filesystem("memory")
     fs.pipe(url, b"id\n7\n")
@@ -624,15 +606,11 @@ def test_optional_serving_key_preserves_its_declared_type(mock_project):
 
 
 def test_split_shorthand_accepts_final_comma():
-    from hopsworks.cli.commands.td import _parse_splits
-
     assert _parse_splits("train:0.8,test:0.2, ") == {"train": 0.8, "test": 0.2}
 
 
 @pytest.mark.parametrize("extension", ["json", "jsonl"])
 def test_bulk_float_json_preserves_precision_and_boundaries(tmp_path, extension):
-    import numpy as np
-
     count = 8200
     values = [np.nextafter(1.0, 2.0), float("inf"), -0.0, None]
     df = pd.DataFrame(
