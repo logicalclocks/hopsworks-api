@@ -597,13 +597,23 @@ def _pod_holds(
     if not holder.startswith("pod:") or not _pod_alive(project_id):
         return False
     manifest = _read_remote_json(dataset_api, f"{dest_dir}/{session_id}.teleport.json")
+    return _staged_push_landed(dataset_api, dest_dir, session_id, manifest)
+
+
+def _staged_push_landed(
+    dataset_api, dest_dir: str, session_id: str, manifest: dict | None
+) -> bool:
+    """Whether a terminal acknowledged landing the staged manifest.
+
+    A manifest or acknowledgement that cannot be read counts as landed.
+    The terminal's copy then stays protected until an explicit --force.
+    """
     stamp = (manifest or {}).get("pushed_at")
     if not isinstance(stamp, str) or not stamp:
         return True
     try:
         return _landed(dataset_api, dest_dir, session_id, stamp, strict=True)
     except click.ClickException as exc:
-        # An unreadable acknowledgement leaves the pod's copy protected until an explicit --force.
         output.warn("%s", exc.format_message())
         return True
 
@@ -748,9 +758,10 @@ def push(
     it is the session you are currently in, which stays live locally). `--fork`
     keeps a live local copy instead.
 
-    Running it again re-stages the same session. It refuses only when the
-    staged copy holds lines this machine does not have, until `hops session
-    pull` brings them back or `--force` discards them.
+    Running it again re-stages the same session.
+    It refuses when a running terminal has landed the session, when a fork of it has landed in a terminal, or when the staged copy holds lines this machine does not have.
+    A landed fork stays protected after its terminal stops, because the terminal keeps its copy.
+    `hops session pull` brings staged lines back, and `--force` overwrites in every case.
 
     Args:
         ctx: Click context.
@@ -786,13 +797,22 @@ def push(
                 f"to bring it back, or `push --force` to overwrite the pod's copy "
                 f"(its un-pulled work is lost)."
             )
+        # A fork records no baton, and its terminal edits never reach the staged copy.
+        # The terminal keeps a landed transcript in HopsFS after it stops, and the next landing overwrites it.
+        # A fork that never landed is only staged, so a new push may replace it.
         staged = _read_remote_json(
             dataset_api, f"{dest_dir}/{resolved_id}.teleport.json", strict=True
         )
-        if staged and staged.get("mode") == "fork":
+        if (
+            staged
+            and staged.get("mode") == "fork"
+            and _staged_push_landed(dataset_api, dest_dir, resolved_id, staged)
+        ):
             raise click.ClickException(
-                "A fork is already staged for this session and may have edits "
-                "in the terminal. Use `push --force` to replace it explicitly."
+                "A fork of this session has landed in a terminal, which keeps "
+                "its copy even after the terminal stops. Pushing again would "
+                "overwrite that copy and any edits made in it. Use `push "
+                "--force` to replace it."
             )
 
     # Git sync runs first: it is the interactive part (consent, key prompt,

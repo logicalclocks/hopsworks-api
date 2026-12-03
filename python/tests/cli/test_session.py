@@ -1026,18 +1026,63 @@ def test_extend_reports_a_refusal_instead_of_a_traceback(monkeypatch):
     assert "No active terminal session" in _all_output(result)
 
 
+@pytest.mark.parametrize("running", [True, False])
 @pytest.mark.parametrize("second_push", [["push"], ["push", "--fork"]])
-def test_repeated_push_preserves_a_staged_fork(tmp_path, monkeypatch, second_push):
+def test_repeated_push_preserves_a_landed_fork(
+    tmp_path, monkeypatch, second_push, running
+):
     runner, ds, slug = _push_setup(tmp_path, monkeypatch, landed=True)
     first = runner.invoke(session.session_group, ["push", "--fork", "--no-open"])
     assert first.exit_code == 0, first.output
     staged = dict(ds._files)
     writes = list(ds.uploads)
+    # The terminal keeps a landed transcript in HopsFS after it stops.
+    monkeypatch.setattr(
+        session.terminal_api, "get_session", lambda pid: {"running": running}
+    )
 
     second = runner.invoke(session.session_group, [*second_push, "--no-open"])
     assert second.exit_code == 1
-    assert "fork is already staged" in second.output
+    assert "fork of this session has landed" in second.output
     assert ds._files == staged
+    assert ds.uploads == writes
+
+    forced = runner.invoke(
+        session.session_group, [*second_push, "--force", "--no-open"]
+    )
+    assert forced.exit_code == 0, forced.output
+
+
+@pytest.mark.parametrize("second_push", [["push"], ["push", "--fork"]])
+def test_repeated_push_replaces_a_fork_that_never_landed(
+    tmp_path, monkeypatch, second_push
+):
+    runner, ds, slug = _push_setup(tmp_path, monkeypatch, landed=False)
+    first = runner.invoke(session.session_group, ["push", "--fork", "--no-open"])
+    assert first.exit_code == 0, first.output
+    manifest = f"{_ROOT}/{slug}/sid1.teleport.json"
+    first_stamp = json.loads(ds._files[manifest])["pushed_at"]
+    monkeypatch.setattr(session, "_now", lambda: "2100-01-01T00:00:00+00:00")
+
+    second = runner.invoke(session.session_group, [*second_push, "--no-open"])
+    assert second.exit_code == 0, second.output
+    replaced = json.loads(ds._files[manifest])
+    assert replaced["pushed_at"] != first_stamp
+    assert replaced["mode"] == ("fork" if "--fork" in second_push else "push")
+
+
+def test_unreadable_fork_acknowledgement_keeps_the_fork_protected(
+    tmp_path, monkeypatch
+):
+    runner, ds, slug = _push_setup(tmp_path, monkeypatch, landed=False)
+    first = runner.invoke(session.session_group, ["push", "--fork", "--no-open"])
+    assert first.exit_code == 0, first.output
+    ds._files[f"{_ROOT}/{slug}/sid1.landed.json"] = {"landed_at": "now"}
+    writes = list(ds.uploads)
+
+    second = runner.invoke(session.session_group, ["push", "--no-open"])
+    assert second.exit_code == 1
+    assert "Cannot verify the landing acknowledgement" in _all_output(second)
     assert ds.uploads == writes
 
 
