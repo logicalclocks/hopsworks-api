@@ -2,7 +2,6 @@
 
 import json
 from decimal import Decimal, localcontext
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pandas as pd
@@ -15,8 +14,6 @@ from hsfs import engine
 from hsfs.constructor.lookback import Lookback
 from hsfs.constructor.query import Query
 from hsfs.core import arrow_flight_client
-from hsfs.core.feature_view_engine import FeatureViewEngine
-from hsfs.core.transformation_execution_dag import TransformationExecutionDAG
 from hsfs.engine.python import Engine
 from hsfs.feature import Feature
 from hsfs.feature_group import FeatureGroup
@@ -32,6 +29,44 @@ def run(*args):
     return result.stdout
 
 
+def _use_python_engine(monkeypatch):
+    monkeypatch.setattr(engine, "_get_type", lambda: "python")
+    python_engine = Engine()
+    monkeypatch.setattr(engine, "_get_instance", lambda: python_engine)
+    return python_engine
+
+
+def _batch_view(mock_project, query=None, transformations=()):
+    """Serve a real feature view that the SDK itself initialized for batch scoring.
+
+    The CLI's bounded read uses private SDK attributes.
+    The tests never write those names: the SDK constructor and `init_batch_scoring` set them.
+    An SDK rename therefore fails these tests instead of passing on a fake that keeps the old name.
+    """
+    if query is None:
+        group = FeatureGroup("events", 1, 1, id=7, features=[Feature("id", type="int")])
+        query = Query(group, group.columns, "store", 1)
+    view = FeatureView(
+        "events_fv",
+        query,
+        featurestore_id=1,
+        version=1,
+        transformation_functions=list(transformations),
+    )
+    view.init_batch_scoring(training_dataset_version=3)
+    mock_project.get_feature_store.return_value.get_feature_view.return_value = view
+    return view
+
+
+def _serve_batch_query(monkeypatch, view, query):
+    """Replace the engine's I/O; `monkeypatch.setattr` refuses a name the engine lacks."""
+    fv_engine = view._feature_view_engine
+    monkeypatch.setattr(
+        fv_engine, "_check_feature_group_accessibility", lambda *args: None
+    )
+    monkeypatch.setattr(fv_engine, "_get_batch_query", lambda *args, **kw: query)
+
+
 @pytest.mark.parametrize(
     ("explicit", "existing_limit", "expected"),
     [(2, None, 2), (None, None, 100), (5, 1, 1), (0, None, 1)],
@@ -40,9 +75,7 @@ def test_feature_view_query_limit_reaches_reader(
     mock_project, monkeypatch, tmp_path, explicit, existing_limit, expected
 ):
     """Use the SDK query builder, Python engine and MDT graph. Fake the transport."""
-    monkeypatch.setattr(engine, "_get_type", lambda: "python")
-    reader = Engine()
-    monkeypatch.setattr(engine, "_get_instance", lambda: reader)
+    reader = _use_python_engine(monkeypatch)
     monkeypatch.setattr(reader, "_is_flyingduck_query_supported", lambda *args: True)
     api = Mock(_project_id=7)
     monkeypatch.setattr(client, "_get_instance", lambda: api)
@@ -72,9 +105,6 @@ def test_feature_view_query_limit_reaches_reader(
     flight._read_query.side_effect = lambda plan, config, kind: pd.DataFrame(
         {"right_score": range(int(plan.hqs_payload))}
     )
-    fv_engine = object.__new__(FeatureViewEngine)
-    fv_engine._feature_view_api = Mock()
-    fv_engine._feature_view_api._get_batch_query.return_value = query
 
     @udf(int, mode="python")
     def increment(right_score):
@@ -85,18 +115,11 @@ def test_feature_view_query_limit_reaches_reader(
         hopsworks_udf=increment,
         transformation_type=TransformationType.MODEL_DEPENDENT,
     )
-    fv = object.__new__(FeatureView)
-    fv._name, fv._version, fv._query = "events_fv", 1, query
-    fv._feature_view_engine = fv_engine
-    fv._transformation_n_processes = 1
-    fv._FeatureView__batch_scoring_server = SimpleNamespace(
-        _serving_initialized=True,
-        training_dataset_version=3,
-        _model_dependent_transformation_functions_execution_graph=TransformationExecutionDAG(
-            [tf]
-        ),
+    fv = _batch_view(mock_project, query, [tf])
+    batch_query = Mock(return_value=query)
+    monkeypatch.setattr(
+        fv._feature_view_engine._feature_view_api, "_get_batch_query", batch_query
     )
-    mock_project.get_feature_store.return_value.get_feature_view.return_value = fv
     args = [
         "fv",
         "read",
@@ -119,7 +142,7 @@ def test_feature_view_query_limit_reaches_reader(
         len(planned[0]["joins"]) == 1
         and planned[0]["lookback"] == query.lookback.to_dict()
     )
-    call = fv_engine._feature_view_api._get_batch_query.call_args
+    call = batch_query.call_args
     assert call.args[:4] == ("events_fv", 1, 1772409600000, None)
     assert call.kwargs["training_dataset_version"] == 3
     assert not any(
@@ -402,14 +425,16 @@ def test_fv_json_refuses_duplicate_projected_column_names(mock_project, monkeypa
 
 
 def test_zero_row_parquet_keeps_value_types_from_the_bounded_query(
-    mock_project, tmp_path
+    mock_project, monkeypatch, tmp_path
 ):
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    fv = mock_project.get_feature_store.return_value.get_feature_view.return_value
-    source = fv._feature_view_engine._get_batch_query.return_value
-    source._limit = None
+    _use_python_engine(monkeypatch)
+    fv = _batch_view(mock_project)
+    source = Mock(_limit=None)
+    _serve_batch_query(monkeypatch, fv, source)
+    monkeypatch.setattr(fv, "get_training_dataset_schema", lambda version: [])
     sample = pa.table(
         {
             "amount": [Decimal("12.34")],
@@ -418,7 +443,6 @@ def test_zero_row_parquet_keeps_value_types_from_the_bounded_query(
         }
     ).to_pandas()
     source.limit.return_value.read.return_value = sample
-    fv._batch_scoring_server._model_dependent_transformation_functions_execution_graph = None
     path = tmp_path / "empty.parquet"
     run("fv", "read", "v", "--version", "1", "--n", "0", "--output", str(path))
     source.limit.assert_called_once_with(1)
@@ -455,25 +479,9 @@ def test_bounded_batch_preserves_batch_dependent_features(
     population = pd.DataFrame({"value": [10.0, 20.0, 30.0]})
     query.read.return_value = population
     query.limit.side_effect = lambda n: Mock(read=Mock(return_value=population.head(n)))
-    fv_engine = object.__new__(FeatureViewEngine)
-    monkeypatch.setattr(
-        fv_engine, "_check_feature_group_accessibility", lambda *args: None
-    )
-    monkeypatch.setattr(fv_engine, "_get_batch_query", lambda *args, **kw: query)
-    monkeypatch.setattr(engine, "_get_type", lambda: "python")
-    monkeypatch.setattr(engine, "_get_instance", lambda: Engine())
-    fv = SimpleNamespace(
-        _feature_view_engine=fv_engine,
-        _transformation_n_processes=1,
-        _batch_scoring_server=SimpleNamespace(
-            _serving_initialized=True,
-            training_dataset_version=3,
-            _model_dependent_transformation_functions_execution_graph=TransformationExecutionDAG(
-                [transformation]
-            ),
-        ),
-    )
-    mock_project.get_feature_store.return_value.get_feature_view.return_value = fv
+    _use_python_engine(monkeypatch)
+    fv = _batch_view(mock_project, transformations=[transformation])
+    _serve_batch_query(monkeypatch, fv, query)
     rows = json.loads(
         run("fv", "read", "v", "--version", "1", "--n", str(limit), "--json")
     )
@@ -486,14 +494,15 @@ def test_bounded_batch_preserves_batch_dependent_features(
 @pytest.mark.parametrize("size", [0, 1, 2])
 @pytest.mark.parametrize("entirely_empty", [True, False])
 def test_sparse_parquet_preserves_declared_types(
-    mock_project, tmp_path, size, entirely_empty
+    mock_project, monkeypatch, tmp_path, size, entirely_empty
 ):
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    view = mock_project.get_feature_store.return_value.get_feature_view.return_value
-    source = view._feature_view_engine._get_batch_query.return_value
-    source._limit = None
+    _use_python_engine(monkeypatch)
+    view = _batch_view(mock_project)
+    source = Mock(_limit=None)
+    _serve_batch_query(monkeypatch, view, source)
     schema = pa.schema(
         [
             ("price", pa.decimal128(18, 2)),
@@ -514,8 +523,7 @@ def test_sparse_parquet_preserves_declared_types(
     source.limit.return_value.read.return_value = sample.slice(
         0, max(size, 1)
     ).to_pandas()
-    view._batch_scoring_server._model_dependent_transformation_functions_execution_graph = None
-    view.get_training_dataset_schema.return_value = [
+    declared = [
         Feature(name, type=kind)
         for name, kind in zip(
             schema.names,
@@ -523,6 +531,7 @@ def test_sparse_parquet_preserves_declared_types(
             strict=True,
         )
     ]
+    monkeypatch.setattr(view, "get_training_dataset_schema", lambda version: declared)
     path = tmp_path / "sparse.parquet"
     run("fv", "read", "v", "--version", "1", "--n", str(size), "--output", str(path))
     data = pq.read_table(path)
