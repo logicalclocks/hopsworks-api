@@ -897,8 +897,13 @@ def _as_feature_type(values: Any, feature_type: str) -> Any:
     if feature_type == "string":
         return pd.Series(each(str), index=values.index, dtype=object)
     if feature_type in ("timestamp", "date"):
+        # A timestamp on a whole second comes without a fraction, so the format pandas 2 infers from the first row does not fit every row.
+        # Its "ISO8601" format accepts both; pandas 1 has no such format and parses each ISO 8601 string on its own.
+        iso8601 = (
+            {"format": "ISO8601"} if int(pd.__version__.split(".")[0]) >= 2 else {}
+        )
         stamps = pd.to_datetime(
-            pd.Series(each(_timestamp_text), index=values.index), format="ISO8601"
+            pd.Series(each(_timestamp_text), index=values.index), **iso8601
         )
         return stamps.dt.date if feature_type == "date" else stamps
     return values
