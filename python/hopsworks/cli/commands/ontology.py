@@ -213,7 +213,6 @@ def _source_lines(sources: dict[str, Any]) -> list[str]:
             f"{semantic.get('saved_query')}, build {semantic.get('build')}"
         )
     for found in sources.get("entity_resolutions") or []:
-        # A canonical name is withheld when one of the entity's spellings is personal data.
         name = found.get("canonical_name")
         entity = f'"{name}"' if name else f"entity {found.get('entity_id')}"
         lines.append(

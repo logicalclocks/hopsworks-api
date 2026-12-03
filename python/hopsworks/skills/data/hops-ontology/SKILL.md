@@ -138,7 +138,7 @@ Compile generates the system's semantic project from the ontology, in the dbt fo
 | `models/drafted/<metric>.yml` | the app, when a member confirms a drafted metric |
 | any other file under `models/` | members, in Hopsworks; compile never touches it |
 
-No definition compile writes reads a column tagged as personal data, except a key as an entity and in the count of its own rows.
+Compile defines over a column tagged as personal data what it defines over any other column.
 A member adds or changes a definition in a file of their own under `models/`; it is compiled with the rest, and the graph mirrors the served build, so the app lists it with origin `authored` next to the `generated` and `drafted` ones.
 The graph's `Metric` nodes, with `READS` to the tables and columns they read, and each column's `dimension` mirror the served build.
 
