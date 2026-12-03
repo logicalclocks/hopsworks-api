@@ -9,6 +9,7 @@ commands and ``hops login``.
 
 from __future__ import annotations
 
+import contextlib
 import io
 import logging
 import os
@@ -16,8 +17,6 @@ import sys
 import threading
 import urllib.parse
 from typing import TYPE_CHECKING, Any
-
-from hopsworks.cli.config import _env_truthy
 
 
 if TYPE_CHECKING:  # pragma: no cover - import only for type hints
@@ -93,9 +92,8 @@ def login(
             session configured for Hopsworks, which a laptop never has.
         internal: When True, call ``hopsworks.login()`` with no args so the
             SDK reads its in-pod credentials from environment variables.
-        hostname_verification: Whether to verify Hopsworks' TLS certificate;
-            False skips verification (the SDK default). Passed straight through
-            to ``hopsworks.login(hostname_verification=...)``.
+        hostname_verification: Whether to verify Hopsworks' TLS certificate; False skips verification (the SDK default).
+            Outside a pod it also wins over ``HOPSWORKS_HOSTNAME_VERIFICATION`` for this login.
 
     Returns:
         The authenticated SDK ``Project`` object.
@@ -104,29 +102,31 @@ def login(
 
     engine = engine or "python"
     _check_mounted_credentials(internal, host, api_key_value)
-    tls_env = os.environ.get("HOPSWORKS_HOSTNAME_VERIFICATION")
-    if (
-        not internal
-        and tls_env is not None
-        and _env_truthy(tls_env) != hostname_verification
-    ):
-        # The SDK login function rereads the environment and would override the CLI flag.
-        connected = _external_login(
-            host, api_key_value, project, engine, hostname_verification
-        )
-    else:
-        kwargs: dict[str, Any] = {
-            "engine": engine,
-            "hostname_verification": hostname_verification,
-        }
-        if not internal:
-            _, hostname, port = _endpoint(host)
-            kwargs.update(host=hostname, port=port)
-            if api_key_value:
-                kwargs["api_key_value"] = api_key_value
-        if project:
-            kwargs["project"] = project
-        connected = _quiet_login(hopsworks, kwargs)
+    kwargs: dict[str, Any] = {
+        "engine": engine,
+        "hostname_verification": hostname_verification,
+    }
+    if not internal:
+        _, hostname, port = _endpoint(host)
+        kwargs.update(host=hostname, port=port)
+        if api_key_value:
+            kwargs["api_key_value"] = api_key_value
+    if project:
+        kwargs["project"] = project
+    from hopsworks_common.client.exceptions import (  # noqa: PLC0415
+        HopsworksSSLClientError,
+    )
+
+    try:
+        with _hostname_verification_env(None if internal else hostname_verification):
+            connected = _quiet_login(hopsworks, kwargs)
+    except HopsworksSSLClientError as exc:
+        if internal:
+            raise
+        # The SDK's advice names its own argument and variable, which the CLI's flag overrides.
+        raise ValueError(
+            f"{exc.__cause__ or exc} Pass --no-verify to skip TLS certificate verification."
+        ) from exc
     if project and getattr(connected, "name", None) != project:
         raise ValueError(
             f"Requested project '{project}', but the SDK connected to '{getattr(connected, 'name', None)}'."
@@ -169,42 +169,49 @@ def _external_options(host: str, api_key: str | None) -> dict[str, Any]:
     return options
 
 
-def _external_login(
-    host: str, key: str | None, project: str | None, engine: str, verify_tls: bool
-) -> Project:
-    import hopsworks
+@contextlib.contextmanager
+def _hostname_verification_env(value: bool | None):
+    """Make ``hopsworks.login()`` use the TLS setting the CLI resolved.
 
-    hopsworks.logout()
-    hopsworks._connected_project = None
+    The SDK lets ``HOPSWORKS_HOSTNAME_VERIFICATION`` override its argument.
+    The CLI already resolved the flag, that variable and the saved config, in that order.
+    The variable holds that result while the SDK reads it, so ``--no-verify`` wins over it.
+    """
+    if value is None:
+        yield
+        return
+    name = "HOPSWORKS_HOSTNAME_VERIFICATION"
+    previous = os.environ.get(name)
+    os.environ[name] = str(value)
     try:
-        connection = hopsworks._make_connection(
-            **_external_options(host, key),
-            engine=engine,
-            hostname_verification=verify_tls,
-        )
-        hopsworks._hw_connection = connection
-        if project or sys.stdin.isatty():
-            connected = hopsworks._prompt_project(connection, project, False)
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(name, None)
         else:
-            projects = connection._project_api._get_projects()
-            if len(projects) > 1:
-                raise ValueError(
-                    "Multiple projects available. Pass --project NAME. Choices: "
-                    + ", ".join(p.name for p in projects)
-                )
-            connected = next(iter(projects), None)
-        if connected is None:
-            raise ValueError(
-                "No accessible Hopsworks project is available for this account."
-            )
-        hopsworks._set_active_project(connected)
-        hopsworks._connected_project = connected
-        hopsworks._initialize_module_apis()
-        return connected
-    except BaseException:
-        hopsworks.logout()
-        hopsworks._connected_project = None
-        raise
+            os.environ[name] = previous
+
+
+def _only_project(host: str, api_key: str, hostname_verification: bool) -> str:
+    """Name the account's only project; without a terminal the SDK cannot ask which one."""
+    from hopsworks.cli.config import HopsConfig
+
+    teams = project_teams(
+        HopsConfig(
+            host=host, api_key=api_key, hostname_verification=hostname_verification
+        )
+    )
+    names = sorted((team.get("project") or {}).get("name") or "" for team in teams)
+    if not names:
+        raise ValueError(
+            "No accessible Hopsworks project is available for this account."
+        )
+    if len(names) > 1:
+        raise ValueError(
+            "Multiple projects available. Pass --project NAME. Choices: "
+            + ", ".join(names)
+        )
+    return names[0]
 
 
 def project_teams(cfg: HopsConfig) -> list[dict[str, Any]]:
@@ -296,9 +303,7 @@ def verify(
         The authenticated SDK ``Project`` object.
     """
     if not project and not sys.stdin.isatty() and "REST_ENDPOINT" not in os.environ:
-        return _external_login(
-            host, api_key_value, None, "python", hostname_verification
-        )
+        project = _only_project(host, api_key_value, hostname_verification)
     return login(
         host=host,
         api_key_value=api_key_value,
