@@ -1319,6 +1319,25 @@ class TestDeployAgentFrameworkAndChatConfig:
         assert policy["long_term"] is True
         assert policy["summarize"] == {"provider": "anthropic"}
 
+    def test_claude_agents_in_a_kept_session_folds_nothing(
+        self, ms, mocker, stub_apis, tmp_path
+    ):
+        # The session on HopsFS carries the conversation, so a summary would go unread.
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text(
+            self.AGENT_APP.format(framework="claude_agents")
+            + "\ndef options(ctx):\n    return ctx.claude_session().options\n"
+        )
+
+        # Act
+        predictor = self._deploy(ms, mocker, script)
+
+        # Assert
+        policy = predictor._memory.to_dict()
+        assert policy["long_term"] is True
+        assert policy.get("summarize") is None
+
     def test_openai_agents_folds_with_openai(self, ms, mocker, stub_apis, tmp_path):
         # Arrange
         script = tmp_path / "agent.py"

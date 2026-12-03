@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, MutableMapping
 
     from .evaluation import EvalTrial
+    from .harness_sessions import ClaudeSession
     from .memory import ChatMemory, Turn
     from .models import ChatRequest, ResumeAnswer
 
@@ -174,6 +175,8 @@ class HandlerContext:
             answer.interrupt_id: answer for answer in getattr(request, "resume", [])
         }
         self._interrupts_asked = 0
+        # The Claude sessions this turn ran in, copied to HopsFS when it ends.
+        self._claude_sessions: set[str] = set()
 
     @property
     def history(self) -> list[Turn]:
@@ -476,6 +479,52 @@ class HandlerContext:
         list and came back from their episodic search as things they had said.
         """
         return self.conversation_id if self._in_trial else self.subject
+
+    @public
+    def claude_session(self, *, cwd: str | None = None) -> ClaudeSession:
+        """This conversation's Claude Agent SDK session, kept on HopsFS between turns.
+
+        The Claude CLI keeps a session as a file on the pod's disk, which a restart, a scale to zero or a new revision starts without.
+        This gives the conversation a session id of its own, puts its transcript back from HopsFS before the turn, and copies it to HopsFS when the turn ends.
+
+        Spread the result's `options` into the `ClaudeAgentOptions` of the `query()` that answers the user, and only that one.
+        A nested `query()`, such as an analyst the coordinator calls as a tool, runs in a session of its own.
+        When the result's `resumed` is false, give the model `history` in the prompt: the session has none of the earlier turns.
+
+        Example:
+            ```python
+            session = ctx.claude_session()
+            options = ClaudeAgentOptions(**session.options, system_prompt=SYSTEM, tools=[])
+            prompt = request.text if session.resumed else with_history(ctx.history, request.text)
+            async for message in query(prompt=prompt, options=options):
+                ...
+            ```
+
+        Parameters:
+            cwd: The working directory the CLI runs in, when the agent sets one; it is then part of `options`, so do not pass `cwd` to `ClaudeAgentOptions` as well.
+
+        Returns:
+            The session, with the options to run in it and whether it carries the earlier turns.
+        """
+        from .harness_sessions import ClaudeSession, _restore, _session_id
+
+        key = self.conversation_id
+        if self._private:
+            from .scope import _scoped
+
+            key = _scoped(key)
+        deployment = os.environ.get("DEPLOYMENT_NAME") or self.deployment_id or ""
+        session_id = _session_id(deployment, key)
+        resumed = _restore(session_id, cwd or os.getcwd())
+        self._claude_sessions.add(session_id)
+        return ClaudeSession(session_id, resumed, cwd)
+
+    def _save_claude_sessions(self) -> None:
+        """Copy every session this turn ran in to HopsFS."""
+        from .harness_sessions import _save
+
+        for session_id in sorted(self._claude_sessions):
+            _save(session_id)
 
     @public
     def system_context(

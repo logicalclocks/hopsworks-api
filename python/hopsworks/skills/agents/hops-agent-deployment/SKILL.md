@@ -59,7 +59,7 @@ That keeps one switch for it: the deployment form, `deploy_agent(memory=Deployme
 A store built in code wins over all three, so `memory=False` would not stop it recording; build one only for an option the policy has no field for (a custom embedder or vector store, state caps), and then `memory=None` on `AgentApp` is what makes it stateless.
 
 **Name the summarizer when the agent's model is not the provider's public API.**
-The default folds with the provider the code uses (`openai_agents` and `claude_agents` their own, otherwise the single one of OpenAI and Anthropic the source imports), and with none when the code points its client at an endpoint of its own (`base_url`, Azure, Bedrock, Vertex) or comes from git: a summary carries the conversation, and must go where the agent's own calls go.
+The default folds with the provider the code uses (`openai_agents` and `claude_agents` their own, otherwise the single one of OpenAI and Anthropic the source imports), with none for a harness in a kept session (`ctx.claude_session()`), which carries the conversation itself, and with none when the code points its client at an endpoint of its own (`base_url`, Azure, Bedrock, Vertex) or comes from git: a summary carries the conversation, and must go where the agent's own calls go.
 Then pass it, for example `memory=DeploymentMemoryConfig(summarize={"provider": "openai", "base_url": "http://vllm:8000/v1", "model": "llama-3.1-8b"})` or `{"provider": "hopsworks", "deployment": "my-llm"}` for an LLM served in the project.
 
 **The handler still reads it.** Write the three reads in the table: the summary in the system prompt, the history in the messages, the memory tools in the tool list.
@@ -70,8 +70,9 @@ The smallest agent with every hook in place, to copy from, is [references/minima
 Read the conversation from `ctx.history` instead, and do not also give the framework a thread id it has history for, or the model reads every turn twice.
 
 **A harness** (`claude_agents`) manages its own context inside a run: it holds the tool calls and compacts when the window fills.
-Its session is a file on the pod's disk, lost on a restart, so between turns the conversation still comes from managed memory: open a fresh client per turn, put `ctx.history` in the prompt and `ctx.system_context()` in the system prompt, and serve the memory tools from an in-process MCP server.
-Do not also `resume` a harness session, for the same reason as the thread id above.
+Between turns it keeps the conversation as well, in a session kept on HopsFS (`Resources/agent_sessions/<deployment>/`): spread `ctx.claude_session().options` into the `ClaudeAgentOptions` of the `query()` that answers the user, and it resumes the conversation's session after a restart or a scale to zero too.
+Put `ctx.history` in the prompt only when the session's `resumed` is false, since a resumed session already holds the earlier turns; `ctx.system_context()` still goes in the system prompt and the memory tools on an in-process MCP server.
+Give a nested `query()` (an analyst the coordinator calls as a tool) no session options: it is a run of its own, not the conversation.
 The worked example is in [references/claude-agent-sdk-memory.md](references/claude-agent-sdk-memory.md).
 
 ## Write the entry script

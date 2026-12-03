@@ -802,6 +802,15 @@ class AgentApp(FastAPI):
         await self._settle_pending(
             ctx, answered=response is not None and response.status == "completed"
         )
+        # Whatever the turn's outcome: the transcript holds what the model saw,
+        # and a failed turn resumed without it would start from an older one.
+        if ctx._claude_sessions:
+            try:
+                await asyncio.to_thread(ctx._save_claude_sessions)
+            except Exception:  # noqa: BLE001 -- saving must never break a turn
+                import logging
+
+                logging.getLogger(__name__).exception("Failed to save Claude sessions")
         if self.memory is None or not ctx._turn_open:
             return
         ctx._turn_open = False

@@ -777,6 +777,7 @@ class ModelServing:
                 own, so code always wins over it.
                 When omitted, an agent that builds an `AgentApp` and has no stored policy gets one with every tier on: working memory, long-term memory with search, and short-term memory folded by the model provider its code uses.
                 The provider is the framework's own for `openai_agents` and `claude_agents`, and otherwise the single one of OpenAI and Anthropic the source imports.
+                An agent that runs in a Claude session kept on HopsFS (`ctx.claude_session()`) gets no summarizer, since the session carries the conversation.
                 No summarizer is set when the provider is unclear or the source points a client at an endpoint of its own (`base_url`, Azure, Bedrock, Vertex), so a summary is never sent somewhere the agent's own calls do not go; name one in a [`DeploymentMemoryConfig`][hsml.deployment_memory_config.DeploymentMemoryConfig] then.
                 A git source is not read: it gets the default only when `chat_config` names the `hopsworks` contract, and without a summarizer.
                 A redeploy that omits it keeps the stored policy, one that switches memory off included.
@@ -1636,6 +1637,7 @@ def _detect_summarizer_provider(entry_abs: str, framework: str | None) -> str | 
     The provider is the one the framework is tied to, or else the single one of OpenAI and Anthropic the source imports; two detect none rather than one picked.
     A summarizer builds a client of its own for that provider's public API, so this fails closed: a source that points a client anywhere else, unpacks a client's arguments where they cannot be read, routes through a proxy library, or has a module that cannot be read detects none.
     A missing summarizer only keeps turns verbatim; a wrong one sends the conversation to a service the agent itself does not use.
+    An agent that runs in a Claude session kept on HopsFS (`ctx.claude_session()`) gets none: the session carries the conversation and the CLI compacts it itself, so a summary would be paid for and never read.
     """
     providers = set()
     for path in _agent_source_files(entry_abs):
@@ -1644,6 +1646,8 @@ def _detect_summarizer_provider(entry_abs: str, framework: str | None) -> str | 
             return None
         for node in ast.walk(tree):
             if _routes_elsewhere(node):
+                return None
+            if isinstance(node, ast.Attribute) and node.attr == "claude_session":
                 return None
             for module in _imported_modules(node):
                 for prefix, provider in _LLM_PROVIDER_IMPORTS.items():
