@@ -75,16 +75,46 @@ main {
 
 form { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
 label { color: var(--muted); font-size: 0.9rem; }
-input, select, button { font: inherit; border-radius: 8px; padding: 0.5rem 0.75rem; }
-input, select {
+input, select, textarea, button { font: inherit; border-radius: 8px; padding: 0.5rem 0.75rem; }
+input, select, textarea {
   border: 1px solid var(--line); background: var(--bg); color: var(--text); min-width: 10rem;
 }
-input:focus, select:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
+input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
+textarea { display: block; width: 100%; resize: vertical; }
 button {
   border: none; background: var(--accent); color: #fff; font-weight: 600; cursor: pointer;
 }
 button:hover { filter: brightness(1.05); }
 button:disabled { opacity: 0.6; cursor: progress; }
+
+/* Tabs are text on one hairline, and the selected tab is underlined in the accent: a filled
+   button is the view's one primary action, never a tab. A long list scrolls sideways. */
+.tabs {
+  display: flex; gap: 0.5rem; overflow-x: auto; scrollbar-width: none;
+  border-bottom: 1px solid var(--line);
+}
+.tab {
+  flex: none; background: none; color: var(--muted); font-weight: 500; white-space: nowrap;
+  border-bottom: 2px solid transparent; border-radius: 0;
+}
+.tab:hover { color: var(--text); filter: none; }
+.tab[aria-selected="true"] { color: var(--text); border-bottom-color: var(--accent); }
+.tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+[role="tabpanel"] { padding-top: 1rem; }
+
+/* A question box: the textarea and its button share one border, the width of the container.
+   field-sizing grows the textarea with its text from two lines up to the cap, then it scrolls. */
+.ask {
+  display: flex; gap: 0.5rem; width: 100%; flex-wrap: nowrap; align-items: flex-end; padding: 0.5rem;
+  border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg);
+}
+.ask:focus-within { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
+.ask textarea {
+  flex: 1; width: 100%; min-width: 0; min-height: 3.5rem; max-height: 12rem;
+  field-sizing: content; resize: none; overflow-y: auto;
+  border: none; outline: none; background: none; padding: 0.25rem 0.5rem;
+}
+.ask button { flex: none; }
 
 table { width: 100%; border-collapse: collapse; }
 th {

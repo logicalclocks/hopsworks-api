@@ -1771,6 +1771,66 @@ def test_the_app_skeleton_shows_nothing_of_another_app():
     assert "<h1" not in page and "aria-busy" in page
 
 
+def _css_rule(css, selector):
+    found = re.search(rf"(?m)^{re.escape(selector)} \{{([^}}]*)\}}", css)
+    assert found, f"app.css has no rule for {selector}"
+    return found.group(1)
+
+
+def test_the_app_skeleton_has_underline_tabs_and_a_question_box():
+    # An app without them invented its own: filled accent buttons as tabs and a
+    # browser-default textarea.
+    css = (APP / "static" / "app.css").read_text(encoding="utf-8")
+    assert "display: flex" in _css_rule(css, ".tabs")
+    tab = _css_rule(css, ".tab")
+    assert "background: none" in tab and "border-bottom: 2px solid transparent" in tab
+    selected = _css_rule(css, '.tab[aria-selected="true"]')
+    assert "border-bottom-color: var(--accent)" in selected
+    assert "background" not in selected
+    assert "outline" in _css_rule(css, ".tab:focus-visible")
+
+    box = _css_rule(css, ".ask")
+    assert "width: 100%" in box and "border: 1px solid var(--line)" in box
+    assert "border-color: var(--accent)" in _css_rule(css, ".ask:focus-within")
+    area = _css_rule(css, ".ask textarea")
+    assert "width: 100%" in area and "field-sizing: content" in area
+    assert re.search(r"min-height: [\d.]+rem", area)
+    assert re.search(r"max-height: [\d.]+rem", area)
+    assert "max-width" not in box + area
+    # A textarea outside the box takes the input look, never the browser's.
+    assert "input, select, textarea {" in css
+
+    # Only tokens: no colour the skeleton did not already have.
+    added = css[css.index(".tabs {") : css.index("table {")]
+    assert not re.findall(r"#[0-9a-fA-F]{3,8}\b|rgba?\(", added)
+
+
+@pytest.mark.parametrize(
+    "script", [APP / "static" / "app.js", TRINO_JS / "static" / "app.js"]
+)
+def test_the_app_skeleton_scripts_select_a_tab_by_click_and_keys(script):
+    text = script.read_text(encoding="utf-8")
+    assert 'setAttribute("aria-selected"' in text and "aria-controls" in text
+    assert "panel.hidden" in text and "tabIndex" in text
+    for key in ("ArrowRight", "ArrowLeft", "Home", "End"):
+        assert key in text
+
+
+def test_the_skills_name_the_tabs_and_the_question_box():
+    skill = (SKILLS / "dashboards" / "hops-app" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    assert "`.tabs`" in skill and "`form.ask`" in skill
+    assert '<div class="tabs" role="tablist"' in skill
+    assert '<button class="tab" role="tab" type="button"' in skill
+    assert 'role="tabpanel"' in skill and 'aria-selected="true"' in skill
+    assert '<form class="ask">' in skill and "<textarea" in skill
+    # A filled button as a tab is named as the wrong way.
+    assert "a filled button is an action, not a tab" in skill
+    builder = (TEMPLATES / "hops-app-builder.md").read_text(encoding="utf-8")
+    assert "underline tabs, the question box" in builder
+
+
 @pytest.mark.parametrize("base", [APP, APP_EXAMPLE])
 def test_the_app_skeleton_and_example_use_only_relative_urls(base):
     script = (base / "static" / "app.js").read_text(encoding="utf-8")

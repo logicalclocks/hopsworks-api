@@ -376,6 +376,26 @@ the Trino helpers; `static/` with the look and the icon). A worked app to read i
   `minmax(0, …)` (`grid-template-columns: minmax(0, 1fr)`): a plain `1fr` or
   implicit column grows to its widest content and pushes the page past the right
   edge of the Hopsworks app panel. Check the app at about 900px wide.
+- **Tabs and the question box come from the skeleton.** Underline tabs (`.tabs`,
+  `.tab`) and the question box (`form.ask`) are copied as they are, never rebuilt
+  from buttons or a bare `textarea`: a filled button is an action, not a tab. The
+  skeleton's `static/app.js` selects a tab on click and on the arrow keys, Home and
+  End, and shows the panel its `aria-controls` names; the app listens for `click`
+  on a tab to load its panel.
+
+  ```html
+  <div class="tabs" role="tablist" aria-label="Views">
+    <button class="tab" role="tab" type="button" id="tab-overview" aria-controls="panel-overview" aria-selected="true">Overview</button>
+    <button class="tab" role="tab" type="button" id="tab-ask" aria-controls="panel-ask" aria-selected="false" tabindex="-1">Ask</button>
+  </div>
+  <div role="tabpanel" id="panel-overview" aria-labelledby="tab-overview"></div>
+  <div role="tabpanel" id="panel-ask" aria-labelledby="tab-ask" hidden>
+    <form class="ask">
+      <textarea name="question" aria-label="Question" placeholder="Ask about the data" required></textarea>
+      <button type="submit">Ask</button>
+    </form>
+  </div>
+  ```
 - **The description is the module docstring** of `app.py`, updated on every
   edit, so the next edit starts from what the app is now.
 - **Each request reads only what it returns.** The example's routes query the

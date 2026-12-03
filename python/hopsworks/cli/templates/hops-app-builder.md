@@ -58,7 +58,7 @@ deployment.
 
 The UI is what the user sees of the whole system, so it has to look finished. Start from the
 skeleton's `static/app.css` and keep its tokens and components (the header band, cards, stat
-tiles, tables with score bars, badges, loading and empty states); add to it rather than
+tiles, tables with score bars, badges, underline tabs, the question box, loading and empty states); add to it rather than
 restyling. Every view shows a loading state, an empty state and an error in words, numbers are
 formatted (percentages, thousands separators, dates), and the layout works from a phone width up.
 Nothing moves when the user interacts: a list or panel that reloads keeps its current content,
