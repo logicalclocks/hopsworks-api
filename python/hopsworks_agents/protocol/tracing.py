@@ -401,9 +401,14 @@ def _instrument(framework: str, provider: Any) -> bool:
                 ClaudeAgentSDKInstrumentor,
             )
 
-            original = claude_agent_sdk.query
-            ClaudeAgentSDKInstrumentor().instrument(tracer_provider=provider)
-            _rebind_early_imports(original, claude_agent_sdk.query)
+            instrumentor = ClaudeAgentSDKInstrumentor()
+            instrumentor.instrument(tracer_provider=provider)
+            traced = claude_agent_sdk.query
+            # The wrapper keeps the function it wraps, also when the instrumentation was active before this setup.
+            original = getattr(traced, "__wrapped__", None)
+            if original is not None:
+                rebound = _rebind_early_imports(original, traced)
+                _restore_on_uninstrument(instrumentor, rebound, original, traced)
             return True
         except ImportError:
             log.warning(
@@ -416,7 +421,7 @@ def _instrument(framework: str, provider: Any) -> bool:
     return False
 
 
-def _rebind_early_imports(original: Any, traced: Any) -> int:
+def _rebind_early_imports(original: Any, traced: Any) -> list[tuple[dict, str]]:
     """Point every module global still holding ``original`` at ``traced``.
 
     The Claude Agent SDK instrumentor traces ``query()`` by replacing the module attribute when the AgentApp is built.
@@ -424,23 +429,56 @@ def _rebind_early_imports(original: Any, traced: Any) -> int:
     Every turn it ran was then untraced: the trace held the turn span alone, with no tool calls and no tokens.
     The other frameworks' instrumentors hook a class or a registry, so import order does not matter for them.
 
-    Returns how many names were rebound.
+    Returns the namespaces and names that were rebound, so that they can be put back.
     """
     import sys
+    import types
 
     if traced is original:
-        return 0
-    rebound = 0
+        return []
+    rebound = []
     for module in list(sys.modules.values()):
-        try:
-            namespace = vars(module)
-        except TypeError:
+        if not isinstance(module, types.ModuleType):
             continue
-        # A snapshot, since a lazy module may add to its namespace while it is read.
-        for name, value in list(namespace.items()):
+        try:
+            # Read past the module's own attribute access, since a module deferred by importlib's LazyLoader runs on its first attribute read.
+            # Such a module has not run yet, so it holds no import of query, and a dependency failing to load there must not stop tracing setup.
+            namespace = object.__getattribute__(module, "__dict__")
+            # A snapshot, since another thread may import into the namespace while it is read.
+            items = list(namespace.items())
+        except Exception:  # noqa: BLE001 -- one odd module must not stop tracing setup
+            continue
+        for name, value in items:
             if value is original:
                 namespace[name] = traced
-                rebound += 1
+                rebound.append((namespace, name))
     if rebound:
-        log.info("Traced %d early import(s) of claude_agent_sdk.query", rebound)
+        log.info("Traced %d early import(s) of claude_agent_sdk.query", len(rebound))
     return rebound
+
+
+def _restore_on_uninstrument(
+    instrumentor: Any, rebound: list[tuple[dict, str]], original: Any, traced: Any
+) -> None:
+    """Put the rebound names back when the instrumentor is uninstrumented.
+
+    The instrumentor restores the SDK's own exports, but it has no record of the names rebound here.
+    Without this, those names kept exporting spans after tracing was turned off.
+    The instrumentor is a singleton, so the hook is set on the instance every caller gets.
+    """
+    if not rebound:
+        return
+    uninstrument = instrumentor._uninstrument
+
+    def _uninstrument(**kwargs: Any) -> None:
+        try:
+            uninstrument(**kwargs)
+        finally:
+            for namespace, name in rebound:
+                # A name the agent has since pointed elsewhere is left alone.
+                if namespace.get(name) is traced:
+                    namespace[name] = original
+            rebound.clear()
+            vars(instrumentor).pop("_uninstrument", None)
+
+    instrumentor._uninstrument = _uninstrument
