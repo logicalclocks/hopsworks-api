@@ -4831,17 +4831,67 @@ class TestTheRelayConnectsAsTheDeployment:
         monkeypatch.setenv("REST_ENDPOINT", "https://hopsworks:8182")
         built = []
 
+        live = type("Client", (), {"_connected": True})()
+
         def fake_get_instance():
             if not built:
                 raise Exception("Couldn't find client. Try reconnecting to Hopsworks.")
-            return "the client"
+            return live
 
         monkeypatch.setattr(hopsworks_client, "_get_instance", fake_get_instance)
         monkeypatch.setattr(
             hopsworks_client, "_init", lambda kind: built.append(kind), raising=False
         )
 
-        assert platform._connect() == "the client"
+        assert platform._connect() is live
+        assert built == ["hopsworks"]
+
+    def test_a_login_after_the_first_call_does_not_strand_the_relay(self, monkeypatch):
+        # The card is signed at startup, and managed memory then logs in again,
+        # which stops the client the first call saw. The relay kept that one,
+        # so every verdict after it was a bare 500.
+        from hopsworks_agents.protocol.platform import PlatformClient
+        from hopsworks_common import client as hopsworks_client
+
+        platform = PlatformClient()
+        monkeypatch.setattr(PlatformClient, "deployment_id", "7", raising=False)
+        monkeypatch.setenv("REST_ENDPOINT", "https://hopsworks:8182")
+        first = type("Client", (), {"_connected": True})()
+        second = type("Client", (), {"_connected": True})()
+        current = [first]
+        monkeypatch.setattr(hopsworks_client, "_get_instance", lambda: current[0])
+        monkeypatch.setattr(
+            hopsworks_client,
+            "_init",
+            lambda kind: pytest.fail("a live client needs no new one"),
+            raising=False,
+        )
+
+        assert platform._connect() is first
+        first._connected = False  # what hopsworks.login() does to it
+        current[0] = second
+        assert platform._connect() is second
+
+    def test_a_stopped_client_is_replaced_by_the_deployments_own(self, monkeypatch):
+        from hopsworks_agents.protocol.platform import PlatformClient
+        from hopsworks_common import client as hopsworks_client
+
+        platform = PlatformClient()
+        monkeypatch.setattr(PlatformClient, "deployment_id", "7", raising=False)
+        monkeypatch.setenv("REST_ENDPOINT", "https://hopsworks:8182")
+        stopped = type("Client", (), {"_connected": False})()
+        fresh = type("Client", (), {"_connected": True})()
+        current = [stopped]
+        built = []
+
+        def fake_init(kind):
+            built.append(kind)
+            current[0] = fresh
+
+        monkeypatch.setattr(hopsworks_client, "_get_instance", lambda: current[0])
+        monkeypatch.setattr(hopsworks_client, "_init", fake_init, raising=False)
+
+        assert platform._connect() is fresh
         assert built == ["hopsworks"]
 
     def test_an_agent_outside_hopsworks_is_told_so(self, monkeypatch):
