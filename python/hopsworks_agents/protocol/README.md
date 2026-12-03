@@ -319,8 +319,10 @@ tools use. An unregistered model still comes from the hub, with a warning;
 ### Claude Agent SDK sessions kept on HopsFS
 
 The Claude CLI keeps a session as a transcript on the pod's disk, which a restart or a scale to zero loses.
-`ctx.claude_session()` gives each conversation a session id of its own and keeps its transcript on HopsFS, under `Resources/agent_sessions/<deployment>/<session id>.jsonl`.
-It puts the transcript back before the turn, and `AgentApp` copies it to HopsFS when the turn ends, failed turns included.
+`ctx.claude_session()` gives each conversation a session id of its own and keeps its transcript on HopsFS, under `Resources/agent_sessions/<deployment id>/<session id>.jsonl`, owner-only.
+It puts the latest transcript back before the turn, and `AgentApp` copies it to HopsFS as a new revision when the turn ends, failed turns included; a replica saves only over the revision it read, so turns answered by different replicas one after another are all kept.
+Deleting the conversation deletes its transcript, the message retention applies to it, and an agent without memory gets a new session each turn that is kept nowhere.
+A stored transcript that cannot be read fails the turn with a retryable 503 (`session_unavailable`).
 
 ```python
 session = await asyncio.to_thread(ctx.claude_session)

@@ -1640,6 +1640,7 @@ def _detect_summarizer_provider(entry_abs: str, framework: str | None) -> str | 
     An agent that runs in a Claude session kept on HopsFS (`ctx.claude_session()`) gets none: the session carries the conversation and the CLI compacts it itself, so a summary would be paid for and never read.
     """
     providers = set()
+    reads_claude_session = imports_claude_sdk = False
     for path in _agent_source_files(entry_abs):
         tree = _parse_source(path)
         if tree is None:
@@ -1647,12 +1648,26 @@ def _detect_summarizer_provider(entry_abs: str, framework: str | None) -> str | 
         for node in ast.walk(tree):
             if _routes_elsewhere(node):
                 return None
-            if isinstance(node, ast.Attribute) and node.attr == "claude_session":
-                return None
+            # Read, as `ctx.claude_session()` or `to_thread(ctx.claude_session)`;
+            # an attribute of that name assigned elsewhere is not the helper.
+            if (
+                isinstance(node, ast.Attribute)
+                and node.attr == "claude_session"
+                and isinstance(node.ctx, ast.Load)
+            ):
+                reads_claude_session = True
             for module in _imported_modules(node):
+                if module == "claude_agent_sdk" or module.startswith(
+                    "claude_agent_sdk."
+                ):
+                    imports_claude_sdk = True
                 for prefix, provider in _LLM_PROVIDER_IMPORTS.items():
                     if module == prefix or module.startswith(prefix + "."):
                         providers.add(provider)
+    if reads_claude_session and (
+        framework == "claude_agents" or (framework is None and imports_claude_sdk)
+    ):
+        return None
     if framework in _AGENT_FRAMEWORK_PROVIDERS:
         return _AGENT_FRAMEWORK_PROVIDERS[framework]
     return providers.pop() if len(providers) == 1 else None

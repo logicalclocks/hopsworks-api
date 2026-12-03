@@ -189,6 +189,8 @@ class AgentApp(FastAPI):
         # for the project opens these routes, so the only way to withhold them
         # is not to serve them.
         self._memory_routes = memory_routes
+        # When this process last erased the Claude sessions past the retention.
+        self._sessions_pruned_at = 0.0
 
         # report tool calls the framework makes as AG-UI tool calls, from its
         # tracing spans; off by default
@@ -804,9 +806,10 @@ class AgentApp(FastAPI):
         )
         # Whatever the turn's outcome: the transcript holds what the model saw,
         # and a failed turn resumed without it would start from an older one.
-        if ctx._claude_sessions:
+        if ctx._claude_sessions or ctx._ephemeral_claude_sessions:
             try:
                 await asyncio.to_thread(ctx._save_claude_sessions)
+                await self._maybe_prune_sessions(ctx)
             except Exception:  # noqa: BLE001 -- saving must never break a turn
                 import logging
 
@@ -836,6 +839,21 @@ class AgentApp(FastAPI):
             import logging
 
             logging.getLogger(__name__).exception("Failed to finalize memory turn")
+
+    async def _maybe_prune_sessions(self, ctx: HandlerContext) -> None:
+        """Erase the stored Claude sessions past the message retention, at most hourly.
+
+        A session restored after its retention is erased then too; this reaches the conversations nobody comes back to.
+        """
+        import time
+
+        from .harness_sessions import _prune
+
+        retention = ctx._message_retention()
+        if retention is None or time.monotonic() - self._sessions_pruned_at < 3600:
+            return
+        self._sessions_pruned_at = time.monotonic()
+        await asyncio.to_thread(_prune, retention)
 
     def _write_turn_items(self, ctx: HandlerContext, response: ChatResponse) -> None:
         """Assistant reply + any tool events, in emission order."""
@@ -1601,6 +1619,24 @@ class AgentApp(FastAPI):
                     AgentError(
                         f"the conversation could not be deleted: {err}",
                         code="memory_erase_failed",
+                        status_code=500,
+                        retryable=True,
+                    )
+                )
+            # A Claude Agent SDK session keeps its own copy of the conversation,
+            # which a later turn with the same id would otherwise resume.
+            from .harness_sessions import _conversation_session_id, _erase
+
+            try:
+                await asyncio.to_thread(
+                    _erase, _conversation_session_id(conversation_id, self._private)
+                )
+            except OSError as err:
+                return _error_response(
+                    AgentError(
+                        "the conversation was deleted but its Claude session "
+                        f"transcript could not be removed: {err}",
+                        code="session_erase_failed",
                         status_code=500,
                         retryable=True,
                     )

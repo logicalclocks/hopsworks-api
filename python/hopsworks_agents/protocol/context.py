@@ -177,6 +177,8 @@ class HandlerContext:
         self._interrupts_asked = 0
         # The Claude sessions this turn ran in, copied to HopsFS when it ends.
         self._claude_sessions: set[str] = set()
+        # Sessions of an agent without memory: run once, then dropped.
+        self._ephemeral_claude_sessions: set[str] = set()
 
     @property
     def history(self) -> list[Turn]:
@@ -485,15 +487,18 @@ class HandlerContext:
         """This conversation's Claude Agent SDK session, kept on HopsFS between turns.
 
         The Claude CLI keeps a session as a file on the pod's disk, which a restart, a scale to zero or a new revision starts without.
-        This gives the conversation a session id of its own, puts its transcript back from HopsFS before the turn, and copies it to HopsFS when the turn ends.
+        This gives the conversation a session id of its own, puts its latest transcript back from HopsFS before the turn, and copies it to HopsFS when the turn ends.
+        Deleting the conversation deletes the transcript too, and the deployment's message retention applies to it.
 
         Spread the result's `options` into the `ClaudeAgentOptions` of the `query()` that answers the user, and only that one.
         A nested `query()`, such as an analyst the coordinator calls as a tool, runs in a session of its own.
         When the result's `resumed` is false, give the model `history` in the prompt: the session has none of the earlier turns.
 
+        An agent without memory gets a new session every turn, kept nowhere, so it stays stateless.
+
         Example:
             ```python
-            session = ctx.claude_session()
+            session = await asyncio.to_thread(ctx.claude_session)
             options = ClaudeAgentOptions(**session.options, system_prompt=SYSTEM, tools=[])
             prompt = request.text if session.resumed else with_history(ctx.history, request.text)
             async for message in query(prompt=prompt, options=options):
@@ -505,26 +510,52 @@ class HandlerContext:
 
         Returns:
             The session, with the options to run in it and whether it carries the earlier turns.
+
+        Raises:
+            AgentError: The stored transcript exists but could not be read (status 503, retryable); answering without it would lose the conversation.
         """
-        from .harness_sessions import ClaudeSession, _restore, _session_id
+        import uuid
 
-        key = self.conversation_id
-        if self._private:
-            from .scope import _scoped
+        from .harness_sessions import (
+            ClaudeSession,
+            SessionUnavailable,
+            _conversation_session_id,
+            _restore,
+        )
+        from .models import AgentError
 
-            key = _scoped(key)
-        deployment = os.environ.get("DEPLOYMENT_NAME") or self.deployment_id or ""
-        session_id = _session_id(deployment, key)
-        resumed = _restore(session_id, cwd or os.getcwd())
+        if self.memory is None:
+            session_id = str(uuid.uuid4())
+            self._ephemeral_claude_sessions.add(session_id)
+            return ClaudeSession(session_id, False, cwd)
+        session_id = _conversation_session_id(self.conversation_id, self._private)
+        try:
+            resumed = _restore(session_id, self._message_retention())
+        except SessionUnavailable as err:
+            self.logger.warning("Claude session unavailable: %s", err)
+            raise AgentError(
+                "This conversation's session could not be read; try again.",
+                code="session_unavailable",
+                status_code=503,
+                retryable=True,
+            ) from err
         self._claude_sessions.add(session_id)
         return ClaudeSession(session_id, resumed, cwd)
 
-    def _save_claude_sessions(self) -> None:
-        """Copy every session this turn ran in to HopsFS."""
-        from .harness_sessions import _save
+    def _message_retention(self) -> int | None:
+        """How many days the memory keeps a message, which the session transcript follows."""
+        days = getattr(self.memory, "_message_retention", None)
+        return days if isinstance(days, int) else None
 
+    def _save_claude_sessions(self) -> None:
+        """Copy every session this turn ran in to HopsFS, and drop the ones kept nowhere."""
+        from .harness_sessions import _discard_ephemeral, _save
+
+        retention = self._message_retention()
         for session_id in sorted(self._claude_sessions):
-            _save(session_id)
+            _save(session_id, retention)
+        for session_id in sorted(self._ephemeral_claude_sessions):
+            _discard_ephemeral(session_id)
 
     @public
     def system_context(

@@ -70,7 +70,7 @@ The smallest agent with every hook in place, to copy from, is [references/minima
 Read the conversation from `ctx.history` instead, and do not also give the framework a thread id it has history for, or the model reads every turn twice.
 
 **A harness** (`claude_agents`) manages its own context inside a run: it holds the tool calls and compacts when the window fills.
-Between turns it keeps the conversation as well, in a session kept on HopsFS (`Resources/agent_sessions/<deployment>/`): spread `ctx.claude_session().options` into the `ClaudeAgentOptions` of the `query()` that answers the user, and it resumes the conversation's session after a restart or a scale to zero too.
+Between turns it keeps the conversation as well, in a session kept on HopsFS (`Resources/agent_sessions/<deployment id>/`): spread `ctx.claude_session().options` into the `ClaudeAgentOptions` of the `query()` that answers the user, and it resumes the conversation's session after a restart or a scale to zero too.
 Put `ctx.history` in the prompt only when the session's `resumed` is false, since a resumed session already holds the earlier turns; `ctx.system_context()` still goes in the system prompt and the memory tools on an in-process MCP server.
 Give a nested `query()` (an analyst the coordinator calls as a tool) no session options: it is a run of its own, not the conversation.
 The worked example is in [references/claude-agent-sdk-memory.md](references/claude-agent-sdk-memory.md).

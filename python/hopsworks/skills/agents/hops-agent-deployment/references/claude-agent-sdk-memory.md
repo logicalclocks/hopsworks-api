@@ -3,8 +3,10 @@
 The Claude Agent SDK is a harness: inside one run it holds the tool calls and their results, and compacts when the context fills.
 Between turns it keeps the conversation in a session, which the CLI writes as a transcript on the pod's disk.
 
-`ctx.claude_session()` keeps that session on HopsFS, under `Resources/agent_sessions/<deployment>/`, one `<session id>.jsonl` per conversation.
-It gives the conversation a session id of its own, puts the transcript back before the turn when the pod has lost it (a restart, a scale to zero, a new revision), and `AgentApp` copies it to HopsFS when the turn ends, failed turns included.
+`ctx.claude_session()` keeps that session on HopsFS, under `Resources/agent_sessions/<deployment id>/`, one `<session id>.jsonl` per conversation, readable by the deployment alone.
+It gives the conversation a session id of its own, puts the latest transcript back before the turn when the pod's copy is missing or older (a restart, a scale to zero, a new revision, another replica's turn), and `AgentApp` copies it to HopsFS when the turn ends, failed turns included.
+Deleting the conversation deletes the transcript, and the deployment's message retention applies to it: a session older than the retention is dropped and the conversation goes on from `ctx.history`.
+A stored transcript that cannot be read fails the turn with a retryable 503 rather than answering without it.
 
 | Tier | Who holds it |
 |---|---|
@@ -20,7 +22,8 @@ Five rules follow:
 - Spread `session.options` into the `ClaudeAgentOptions` of the `query()` that answers the user, and only that one: it holds `session_id` on the first turn and `resume` after, and `cwd` when you passed one to `claude_session(cwd=...)` (then do not pass `cwd` again).
 - Put `ctx.history` in the prompt only when `session.resumed` is false (a first turn, or a lost transcript): a resumed session already holds the earlier turns, and the model would read them twice.
 - A nested `query()`, such as an analyst the coordinator calls as a tool, gets no session options: it is a run of its own, not the conversation.
-- Leave `memory=` off `AgentApp`, as for any agent: an agent that calls `claude_session()` gets the deployment's default policy without a summarizer, since the session carries the conversation, and `deploy_agent(memory=False)` still makes it stateless.
+- Leave `memory=` off `AgentApp`, as for any agent: an agent that calls `claude_session()` gets the deployment's default policy without a summarizer, since the session carries the conversation.
+  `deploy_agent(memory=False)` still makes it stateless: without memory every turn gets a new session that is kept nowhere.
 - Pass `tools=[]`: without it every built-in Claude Code tool (Read, Bash, Edit, ...) is available to the model, reading the pod's working directory included. Add built-ins by name only where the agent needs them.
 
 The memory tools are Claude Agent SDK tools, so they go on an in-process MCP server and into `allowed_tools` under their `mcp__<server>__<tool>` names.
@@ -99,6 +102,7 @@ if __name__ == "__main__":
 Add the agent's own tools to `TOOLS`, and a built-in tool only by naming it in both `tools=` and `allowed_tools`.
 To give it the Hopsworks skills as well, merge `agent_app.platform_skills.claude_options()` into the options (see **Let the deployed agent use Hopsworks skills** in the skill).
 
-A deployment is meant to run one replica: two replicas answering turns of one conversation at once would each append to their own copy of the transcript, and the last to finish wins on HopsFS.
+Turns of one conversation answered by different replicas one after another are all kept.
+Two replicas answering the same conversation at the same moment are not coordinated: the second save is refused, so that turn is missing from the session though not from managed memory.
 
 Who the long-term facts belong to is decided the same way as for any agent: see **Who long-term memory belongs to** in the skill.

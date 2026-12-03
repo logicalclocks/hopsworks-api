@@ -1338,6 +1338,24 @@ class TestDeployAgentFrameworkAndChatConfig:
         assert policy["long_term"] is True
         assert policy.get("summarize") is None
 
+    def test_an_unrelated_claude_session_attribute_changes_nothing(
+        self, ms, mocker, stub_apis, tmp_path
+    ):
+        # Only the handler-context helper of a Claude agent counts.
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text(
+            self.AGENT_APP.format(framework="openai_agents")
+            + "\nclass Holder:\n    def __init__(self):\n        self.claude_session = None\n"
+            + "\ndef read(holder):\n    return holder.claude_session\n"
+        )
+
+        # Act
+        predictor = self._deploy(ms, mocker, script)
+
+        # Assert
+        assert predictor._memory.to_dict()["summarize"] == {"provider": "openai"}
+
     def test_openai_agents_folds_with_openai(self, ms, mocker, stub_apis, tmp_path):
         # Arrange
         script = tmp_path / "agent.py"

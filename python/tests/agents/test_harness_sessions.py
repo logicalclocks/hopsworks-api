@@ -1,259 +1,397 @@
+"""Claude sessions kept on HopsFS, with the CLI simulated on the files it reads and writes.
+
+The CLI is simulated independently of the module's own path helpers: it writes a new session under its working directory's project folder (named however it likes), and on a resume appends to the transcript wherever it finds it.
+"""
+
+import json
 import os
-from pathlib import Path
+import shutil
+import stat
+import threading
+import time
 
 import pytest
-from fastapi.testclient import TestClient
-from hopsworks_agents.protocol import AgentApp, AgentError, harness_sessions
+from hopsworks_agents.protocol import harness_sessions as hs
 from hopsworks_agents.protocol.context import HandlerContext
-from hopsworks_agents.protocol.models import ChatRequest
+from hopsworks_agents.protocol.memory import InMemoryAgentMemory
+from hopsworks_agents.protocol.models import AgentError, ChatRequest
 
 
 @pytest.fixture
-def dirs(tmp_path, monkeypatch):
-    """A Claude config folder of its own and a stand-in for the HopsFS transcripts folder."""
-    home = tmp_path / "claude"
-    remote = tmp_path / "hopsfs" / "Resources" / "agent_sessions" / "advisor"
-    work = tmp_path / "work"
-    work.mkdir()
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home))
-    monkeypatch.setenv(harness_sessions.SESSIONS_DIR_ENV, str(remote))
+def cluster(tmp_path, monkeypatch):
+    """A deployment with a HopsFS transcripts folder, and a way to switch replicas."""
+    remote = tmp_path / "hopsfs" / "Resources" / "agent_sessions" / "1025"
+    monkeypatch.setenv(hs.SESSIONS_DIR_ENV, str(remote))
+    monkeypatch.setenv("DEPLOYMENT_ID", "1025")
     monkeypatch.setenv("DEPLOYMENT_NAME", "advisor")
-    monkeypatch.chdir(work)
-    return home, remote, work
+    monkeypatch.setattr(hs, "_known", {})
+
+    class Cluster:
+        def __init__(self):
+            self.remote = remote
+
+        def replica(self, name):
+            """Run as this replica: its own disk, which is its own Claude home."""
+            home = tmp_path / "replicas" / name
+            monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home))
+            return home
+
+        def restart(self, name):
+            """The replica's disk is gone, HopsFS is not."""
+            shutil.rmtree(tmp_path / "replicas" / name, ignore_errors=True)
+
+        def stored(self, session_id):
+            return _lines(remote / f"{session_id}.jsonl")
+
+    cluster = Cluster()
+    cluster.replica("a")
+    return cluster
 
 
-def _ctx(conversation_id="conv_1", private=False):
+def _lines(path):
+    return [json.loads(line)["text"] for line in path.read_text().splitlines()]
+
+
+def cli_turn(session, text, project="-workspace-app"):
+    """What the CLI does with these options: a new transcript, or one more line in the resumed one."""
+    home = hs._claude_home() / "projects"
+    if "resume" in session.options:
+        found = sorted(home.glob(f"*/{session.session_id}.jsonl"))
+        assert found, "No conversation found with session ID"
+        path = found[0]
+    else:
+        path = home / project / f"{session.session_id}.jsonl"
+        assert not path.exists(), "Session ID is already in use"
+        path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as transcript:
+        transcript.write(json.dumps({"type": "user", "text": text}) + "\n")
+    return path
+
+
+def ctx_for(conversation_id="conv_1", memory=..., private=False):
     request = ChatRequest.model_validate(
         {
             "conversation_id": conversation_id,
             "message": {"role": "user", "content": [{"type": "text", "text": "hi"}]},
         }
     )
-    ctx = HandlerContext(request, None, "claude_agents", "resp_1")
+    store = InMemoryAgentMemory() if memory is ... else memory
+    ctx = HandlerContext(request, store, "claude_agents", "resp_1")
     ctx._private = private
     return ctx
 
 
-def _cli_writes(session_id, cwd, text="turn\n"):
-    """What the Claude CLI does in a turn: append to the session's transcript."""
-    path = harness_sessions._project_dir(str(cwd)) / f"{session_id}.jsonl"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a") as transcript:
-        transcript.write(text)
-    return path
+def turn(text, conversation_id="conv_1", **kwargs):
+    """One turn: restore, the CLI's run, the save at the end of the turn."""
+    ctx = ctx_for(conversation_id, **kwargs)
+    session = ctx.claude_session()
+    cli_turn(session, text)
+    ctx._save_claude_sessions()
+    return session
 
 
-def _wipe_local(home):
-    """A restart: the pod's disk is gone, HopsFS is not."""
-    import shutil
+class TestSessionIdentity:
+    def test_keyed_by_deployment_id_not_name(self, cluster, monkeypatch):
+        first = ctx_for().claude_session().session_id
+        # The deployment is deleted and recreated under the same name.
+        monkeypatch.setenv("DEPLOYMENT_ID", "2048")
 
-    shutil.rmtree(home, ignore_errors=True)
+        assert ctx_for().claude_session().session_id != first
 
+    def test_stored_under_the_deployment_id(self, tmp_path, monkeypatch):
+        monkeypatch.delenv(hs.SESSIONS_DIR_ENV, raising=False)
+        monkeypatch.setenv("DEPLOYMENT_ID", "1025")
+        monkeypatch.setenv("DEPLOYMENT_NAME", "advisor")
+        monkeypatch.setattr(hs, "HOPSFS_MOUNT", str(tmp_path))
 
-class TestSessionId:
-    def test_stable_per_deployment_and_conversation(self):
-        first = harness_sessions._session_id("advisor", "conv_1")
-        assert first == harness_sessions._session_id("advisor", "conv_1")
-        assert first != harness_sessions._session_id("advisor", "conv_2")
-        assert first != harness_sessions._session_id("pricing", "conv_1")
+        assert hs._remote_dir() == tmp_path / "Resources" / "agent_sessions" / "1025"
 
-    def test_private_callers_get_sessions_of_their_own(self, dirs, monkeypatch):
+    def test_private_callers_get_sessions_of_their_own(self, cluster):
         from hopsworks_agents.protocol import scope
 
-        token = scope._principal.set("alice")
-        try:
-            alice = _ctx(private=True).claude_session().session_id
-        finally:
-            scope._principal.reset(token)
-        token = scope._principal.set("bob")
-        try:
-            bob = _ctx(private=True).claude_session().session_id
-        finally:
-            scope._principal.reset(token)
+        ids = []
+        for principal in ("alice", "bob"):
+            token = scope._principal.set(principal)
+            try:
+                ids.append(ctx_for(private=True).claude_session().session_id)
+            finally:
+                scope._principal.reset(token)
 
-        assert alice != bob
+        assert ids[0] != ids[1]
 
 
-class TestClaudeSession:
-    def test_first_turn_starts_the_session(self, dirs):
-        session = _ctx().claude_session()
+class TestResume:
+    def test_first_turn_starts_the_session(self, cluster):
+        session = ctx_for().claude_session()
 
         assert session.resumed is False
         assert session.options == {"session_id": session.session_id}
 
-    def test_a_turn_after_a_restart_resumes_from_hopsfs(self, dirs):
-        home, remote, work = dirs
-        ctx = _ctx()
-        session = ctx.claude_session()
-        _cli_writes(session.session_id, work, "first turn\n")
-        ctx._save_claude_sessions()
-        _wipe_local(home)
+    def test_a_restart_resumes_from_hopsfs(self, cluster):
+        first = turn("one")
+        cluster.restart("a")
 
-        again = _ctx().claude_session()
+        again = turn("two")
 
         assert again.resumed is True
-        assert again.options == {"resume": session.session_id}
-        restored = (
-            harness_sessions._project_dir(str(work)) / f"{session.session_id}.jsonl"
-        )
-        assert restored.read_text() == "first turn\n"
+        assert again.options == {"resume": first.session_id}
+        assert cluster.stored(first.session_id) == ["one", "two"]
 
-    def test_the_pods_own_transcript_wins_over_hopsfs(self, dirs):
-        _, remote, work = dirs
-        session_id = _ctx().claude_session().session_id
-        remote.mkdir(parents=True)
-        (remote / f"{session_id}.jsonl").write_text("older\n")
-        local = _cli_writes(session_id, work, "newer\n")
+    def test_turns_on_replicas_in_turn_are_all_kept(self, cluster):
+        session = turn("one")  # on a
+        cluster.replica("b")
+        assert turn("two").resumed is True
+        cluster.replica("a")  # a still has its copy of turn one only
 
-        assert _ctx().claude_session().resumed is True
-        assert local.read_text() == "newer\n"
+        assert turn("three").resumed is True
 
-    def test_side_files_travel_with_the_transcript(self, dirs):
-        home, remote, work = dirs
-        ctx = _ctx()
-        session_id = ctx.claude_session().session_id
-        transcript = _cli_writes(session_id, work)
-        subagents = transcript.parent / session_id / "subagents"
-        subagents.mkdir(parents=True)
-        (subagents / "agent-1.jsonl").write_text("sidechain\n")
-        ctx._save_claude_sessions()
-        _wipe_local(home)
+        assert cluster.stored(session.session_id) == ["one", "two", "three"]
 
-        _ctx().claude_session()
+    def test_a_stale_save_does_not_replace_a_newer_one(self, cluster):
+        session = turn("one")
+        # b starts a turn on revision one, and a saves revision two meanwhile.
+        cluster.replica("b")
+        b = ctx_for()
+        b_session = b.claude_session()
+        cluster.replica("a")
+        turn("two from a")
+        cluster.replica("b")
+        cli_turn(b_session, "two from b")
 
-        restored = harness_sessions._project_dir(str(work)) / session_id / "subagents"
-        assert (restored / "agent-1.jsonl").read_text() == "sidechain\n"
+        b._save_claude_sessions()
 
-    def test_cwd_is_where_the_transcript_goes_and_is_in_the_options(
-        self, dirs, tmp_path
-    ):
-        home, _, _ = dirs
-        elsewhere = tmp_path / "elsewhere"
-        ctx = _ctx()
-        session = ctx.claude_session(cwd=str(elsewhere))
-        _cli_writes(session.session_id, elsewhere)
-        ctx._save_claude_sessions()
-        _wipe_local(home)
+        assert cluster.stored(session.session_id) == ["one", "two from a"]
 
-        again = _ctx().claude_session(cwd=str(elsewhere))
-
-        assert again.options == {"resume": session.session_id, "cwd": str(elsewhere)}
-        assert (
-            harness_sessions._project_dir(str(elsewhere))
-            / f"{session.session_id}.jsonl"
-        ).is_file()
-
-    def test_a_lost_transcript_says_so(self, dirs):
-        home, remote, work = dirs
-        ctx = _ctx()
+    def test_a_long_working_directory_still_restores(self, cluster):
+        # The CLI shortens a long project folder name in its own way; the restore
+        # does not need to reproduce it, since the CLI finds a session in any
+        # project folder.
+        ctx = ctx_for()
         session = ctx.claude_session()
-        _cli_writes(session.session_id, work)
+        cli_turn(session, "one", project="-" + "d" * 200 + "-o7taua")
         ctx._save_claude_sessions()
-        _wipe_local(home)
-        (remote / f"{session.session_id}.jsonl").unlink()
+        cluster.restart("a")
 
-        assert _ctx().claude_session().resumed is False
+        assert turn("two").resumed is True
+        assert cluster.stored(session.session_id) == ["one", "two"]
 
-    def test_an_unreadable_hopsfs_copy_starts_over(self, dirs, monkeypatch):
-        home, remote, work = dirs
-        ctx = _ctx()
-        session_id = ctx.claude_session().session_id
-        _cli_writes(session_id, work)
+    def test_side_files_travel_with_the_transcript(self, cluster):
+        ctx = ctx_for()
+        session = ctx.claude_session()
+        path = cli_turn(session, "one")
+        (path.parent / session.session_id / "subagents").mkdir(parents=True)
+        (path.parent / session.session_id / "subagents" / "agent-1.jsonl").write_text(
+            "x"
+        )
         ctx._save_claude_sessions()
-        _wipe_local(home)
+        cluster.restart("a")
 
-        def broken(source, target):
+        ctx_for().claude_session()
+
+        restored = next(
+            (hs._claude_home() / "projects").glob(f"*/{session.session_id}")
+        )
+        assert (restored / "subagents" / "agent-1.jsonl").read_text() == "x"
+
+
+class TestNothingToResume:
+    def test_a_transcript_without_a_turn_is_not_resumed(self, cluster):
+        ctx = ctx_for()
+        session = ctx.claude_session()
+        path = (
+            hs._claude_home()
+            / "projects"
+            / "-workspace-app"
+            / f"{session.session_id}.jsonl"
+        )
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"type": "summary", "summary": "x"}) + "\n")
+
+        again = ctx_for().claude_session()
+
+        # Not resumed, and the id is free again for a new session.
+        assert again.resumed is False
+        cli_turn(again, "one")
+
+    def test_an_empty_transcript_is_not_saved(self, cluster):
+        ctx = ctx_for()
+        session = ctx.claude_session()
+        path = (
+            hs._claude_home()
+            / "projects"
+            / "-workspace-app"
+            / f"{session.session_id}.jsonl"
+        )
+        path.parent.mkdir(parents=True)
+        path.write_text("")
+
+        ctx._save_claude_sessions()
+
+        assert not (cluster.remote / f"{session.session_id}.jsonl").exists()
+
+
+class TestRestoreFailures:
+    def test_an_unreadable_copy_fails_the_turn_and_keeps_the_backup(
+        self, cluster, monkeypatch
+    ):
+        session = turn("one")
+        cluster.restart("a")
+        real = hs._copy_private
+
+        def flaky(source, target):
             raise OSError("Input/output error")
 
-        monkeypatch.setattr(harness_sessions.shutil, "copyfile", broken)
+        monkeypatch.setattr(hs, "_copy_private", flaky)
+        with pytest.raises(AgentError) as raised:
+            ctx_for().claude_session()
+        assert raised.value.status_code == 503
+        assert raised.value.retryable is True
 
-        assert _ctx().claude_session().resumed is False
+        monkeypatch.setattr(hs, "_copy_private", real)
+        assert turn("two").resumed is True
+        assert cluster.stored(session.session_id) == ["one", "two"]
+
+    def test_side_files_failing_leave_no_transcript_behind(self, cluster, monkeypatch):
+        ctx = ctx_for()
+        session = ctx.claude_session()
+        path = cli_turn(session, "one")
+        (path.parent / session.session_id).mkdir()
+        (path.parent / session.session_id / "tool-1.txt").write_text("x")
+        ctx._save_claude_sessions()
+        cluster.restart("a")
+        real = hs._copy_private
+
+        def side_files_fail(source, target):
+            if target.suffix != ".jsonl":
+                raise OSError("Input/output error")
+            real(source, target)
+
+        monkeypatch.setattr(hs, "_copy_private", side_files_fail)
+        with pytest.raises(AgentError):
+            ctx_for().claude_session()
+
+        assert hs._local_transcripts(session.session_id) == []
+
+    def test_an_unreadable_manifest_fails_the_turn(self, cluster):
+        session = turn("one")
+        (cluster.remote / f"{session.session_id}.json").write_text("{not json")
+        cluster.restart("a")
+
+        with pytest.raises(AgentError):
+            ctx_for().claude_session()
 
 
-class TestWithoutHopsfs:
-    def test_transcripts_stay_local(self, tmp_path, monkeypatch):
+class TestErasure:
+    def test_an_erased_conversation_is_not_resumed_anywhere(self, cluster):
+        session = turn("one")
+        cluster.replica("b")
+        turn("two")  # b holds a copy and knows its revision
+        cluster.replica("a")
+
+        hs._erase(session.session_id)
+
+        assert not cluster.remote.joinpath(f"{session.session_id}.jsonl").exists()
+        assert not cluster.remote.joinpath(f"{session.session_id}.json").exists()
+        assert hs._local_transcripts(session.session_id) == []
+        cluster.replica("b")
+        again = ctx_for().claude_session()
+        assert again.resumed is False
+        assert hs._local_transcripts(session.session_id) == []
+
+    def test_a_turn_running_during_the_erasure_does_not_bring_it_back(self, cluster):
+        session = turn("one")
+        ctx = ctx_for()
+        cli_turn(ctx.claude_session(), "two")
+        shutil.rmtree(cluster.remote)  # deleted by another replica meanwhile
+
+        ctx._save_claude_sessions()
+
+        assert not cluster.remote.joinpath(f"{session.session_id}.jsonl").exists()
+
+    def test_past_the_retention_a_session_is_erased(self, cluster):
+        session = turn("one")
+        manifest = cluster.remote / f"{session.session_id}.json"
+        body = json.loads(manifest.read_text())
+        body["created"] = time.time() - 3 * 86400
+        manifest.write_text(json.dumps(body))
+        memory = InMemoryAgentMemory()
+        memory._message_retention = 2
+
+        assert ctx_for(memory=memory).claude_session().resumed is False
+        assert not cluster.remote.joinpath(f"{session.session_id}.jsonl").exists()
+
+    def test_prune_erases_what_nobody_came_back_to(self, cluster):
+        old = turn("one", conversation_id="old")
+        fresh = turn("one", conversation_id="fresh")
+        manifest = cluster.remote / f"{old.session_id}.json"
+        body = json.loads(manifest.read_text())
+        body["created"] = time.time() - 3 * 86400
+        manifest.write_text(json.dumps(body))
+
+        assert hs._prune(2) == 1
+        assert not cluster.remote.joinpath(f"{old.session_id}.jsonl").exists()
+        assert cluster.remote.joinpath(f"{fresh.session_id}.jsonl").exists()
+
+
+class TestWithoutMemory:
+    def test_every_turn_is_a_new_session_kept_nowhere(self, cluster):
+        first = turn("one", memory=None)
+        second = turn("two", memory=None)
+
+        assert first.session_id != second.session_id
+        assert second.resumed is False
+        assert not cluster.remote.exists()
+        assert hs._local_transcripts(first.session_id) == []
+
+
+class TestStorage:
+    def test_copies_are_private(self, cluster):
+        previous = os.umask(0o022)
+        try:
+            session = turn("one")
+        finally:
+            os.umask(previous)
+
+        for path in (
+            cluster.remote / f"{session.session_id}.jsonl",
+            cluster.remote / f"{session.session_id}.json",
+        ):
+            assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        assert stat.S_IMODE(cluster.remote.stat().st_mode) == 0o700
+
+    def test_overlapping_saves_in_one_process_do_not_collide(self, cluster):
+        ctx = ctx_for()
+        session = ctx.claude_session()
+        cli_turn(session, "one")
+        failures = []
+
+        def save():
+            try:
+                assert hs._save(session.session_id)
+            except BaseException as err:  # noqa: BLE001 -- collected for the assert
+                failures.append(err)
+
+        threads = [threading.Thread(target=save) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        assert failures == []
+        assert cluster.stored(session.session_id) == ["one"]
+        leftovers = [
+            p.name for p in cluster.remote.iterdir() if p.name.endswith(".partial")
+        ]
+        assert leftovers == []
+
+    def test_without_hopsfs_transcripts_stay_local(self, tmp_path, monkeypatch):
         monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
-        monkeypatch.delenv(harness_sessions.SESSIONS_DIR_ENV, raising=False)
-        monkeypatch.setattr(harness_sessions, "HOPSFS_MOUNT", str(tmp_path / "absent"))
-        monkeypatch.chdir(tmp_path)
-        ctx = _ctx()
-        session_id = ctx.claude_session().session_id
-        _cli_writes(session_id, tmp_path)
+        monkeypatch.delenv(hs.SESSIONS_DIR_ENV, raising=False)
+        monkeypatch.setattr(hs, "HOPSFS_MOUNT", str(tmp_path / "absent"))
+        monkeypatch.setattr(hs, "_known", {})
 
-        assert harness_sessions._remote_dir() is None
-        assert harness_sessions._save(session_id) is False
-        assert _ctx().claude_session().resumed is True
+        session = turn("one")
 
-
-class TestSavedWhenTheTurnEnds:
-    def _app(self, fail=False):
-        app = AgentApp()
-
-        @app.chat
-        async def chat(request, ctx):
-            session = ctx.claude_session()
-            _cli_writes(session.session_id, os.getcwd(), f"{request.text}\n")
-            if fail:
-                raise AgentError("model failed", code="boom", status_code=502)
-            return f"resumed={session.resumed}"
-
-        return app
-
-    def _ask(self, app, text):
-        return TestClient(app).post(
-            "/v1/chat",
-            json={
-                "conversation_id": "conv_app",
-                "message": {
-                    "role": "user",
-                    "content": [{"type": "text", "text": text}],
-                },
-            },
-        )
-
-    def test_each_turn_is_on_hopsfs_and_survives_a_restart(self, dirs):
-        home, remote, _ = dirs
-        app = self._app()
-        first = self._ask(app, "one").json()["message"]["content"][0]["text"]
-        session_id = harness_sessions._session_id("advisor", "conv_app")
-        assert first == "resumed=False"
-        assert (remote / f"{session_id}.jsonl").read_text() == "one\n"
-
-        _wipe_local(home)
-        second = self._ask(self._app(), "two").json()["message"]["content"][0]["text"]
-
-        assert second == "resumed=True"
-        assert (remote / f"{session_id}.jsonl").read_text() == "one\ntwo\n"
-
-    def test_a_failed_turn_is_saved_too(self, dirs):
-        _, remote, _ = dirs
-        assert self._ask(self._app(fail=True), "partial").status_code == 502
-        session_id = harness_sessions._session_id("advisor", "conv_app")
-        assert (remote / f"{session_id}.jsonl").read_text() == "partial\n"
-
-    def test_a_turn_that_never_asked_writes_nothing(self, dirs):
-        _, remote, _ = dirs
-        app = AgentApp()
-
-        @app.chat
-        async def chat(request):
-            return "no session"
-
-        TestClient(app).post(
-            "/v1/chat",
-            json={
-                "message": {"role": "user", "content": [{"type": "text", "text": "x"}]}
-            },
-        )
-
-        assert not remote.exists()
-
-
-def test_remote_dir_on_an_agent_pod(tmp_path, monkeypatch):
-    monkeypatch.delenv(harness_sessions.SESSIONS_DIR_ENV, raising=False)
-    monkeypatch.setenv("DEPLOYMENT_NAME", "advisor")
-    monkeypatch.setattr(harness_sessions, "HOPSFS_MOUNT", str(tmp_path))
-
-    assert harness_sessions._remote_dir() == Path(
-        tmp_path, "Resources", "agent_sessions", "advisor"
-    )
+        assert hs._remote_dir() is None
+        assert turn("two").resumed is True
+        assert hs._save(session.session_id) is False
