@@ -955,6 +955,8 @@ time hops ontology ask $SLUG "How many orders were placed in March 2025?" --json
 
 Each answer has its text, `semantic_query` (the kind, `metric_query` or `listing`, and the metrics, group-bys, filters and time range the chat asked of the semantic project, with the project and the build that answered), the SQL the semantic layer planned, which is the statement Trino ran, and its rows (at most 100, with `truncated`).
 For `wwi`, compare each with `answer` in `questions.yaml`; its `sql` is the reference query over the source tables.
+A question asked without `--conversation-id` is answered on its own, with no earlier turns.
+Asked in a conversation (`--conversation-id <uuid>`), a follow-up changes the earlier query, and a question about what was shown runs no query: `semantic_query.kind` is then `redraw` (the earlier rows drawn again), `about_result` (answered from those rows and the served definitions) or `no_earlier_turn`, and `semantic_query.refers_to` names the turn.
 A question no metric answers comes back with a drafted metric, `draft` in the answer, `pending_confirmation`: record it as drafted, with the draft's name, and leave it, since only the member who asked confirms a draft (`hops ontology draft confirm`).
 
 With documents, also ask one question the documents answer, such as what a term one of them defines means:
