@@ -81,6 +81,17 @@ class TestEvents:
             {"type": "result", "answer": {}},
         ]
 
+    def test_logs_a_malformed_payloads_length_and_error_but_not_its_text(self, caplog):
+        truncated = 'data: {"type": "result", "answer": {"rows": [{"customer": "Tailspin Toys (Head Office)"'
+        payload = truncated[len("data: ") :]
+
+        with caplog.at_level("WARNING", logger=ontology_api.__name__):
+            assert list(ontology_api._events([truncated])) == []
+
+        assert "Tailspin" not in caplog.text
+        assert f"{len(payload)} characters" in caplog.text
+        assert "Expecting" in caplog.text
+
 
 class TestAnswer:
     def test_folds_a_run_into_the_answer_its_sql_and_rows(self):

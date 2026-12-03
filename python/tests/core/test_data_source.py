@@ -474,7 +474,7 @@ class TestDataSourceApiInferMetadata:
         return RestAPIError("http://test/url", response)
 
     def test_llm_not_configured_raises_platform_intelligence_exception(self):
-        # Arrange — backend returns BrewerErrorCode.LLM_NOT_CONFIGURED (520012)
+        # Arrange: backend returns PlatformIntelligenceErrorCode.LLM_NOT_CONFIGURED (520012)
         sc_mock = MagicMock()
         sc_mock._featurestore_id = 1
         sc_mock._name = "c"
@@ -482,12 +482,6 @@ class TestDataSourceApiInferMetadata:
             features=[feature.Feature(name="x", type="string")], preview=[]
         )
         api = data_source_api.DataSourceApi()
-
-        class _StubClient:
-            _project_id = 1
-
-            def _send_request(self, *_args, **_kwargs):
-                raise data_source_api._BREWER_LLM_NOT_CONFIGURED  # placeholder
 
         # Act / Assert
         with (
@@ -540,7 +534,7 @@ class TestDataSourceApiInferMetadata:
         )
 
     def test_inference_failed_raises_platform_intelligence_exception(self):
-        # Arrange — backend returns BrewerErrorCode.METADATA_INFERENCE_FAILED (520013)
+        # Arrange: backend returns PlatformIntelligenceErrorCode.METADATA_INFERENCE_FAILED (520013)
         sc_mock = MagicMock()
         sc_mock._featurestore_id = 1
         sc_mock._name = "c"
@@ -564,6 +558,39 @@ class TestDataSourceApiInferMetadata:
             api._infer_metadata(sc_mock, preview_data)
 
         assert excinfo.value.reason == PlatformIntelligenceException.INFERENCE_FAILED
+
+    def test_gateway_credential_failed_raises_platform_intelligence_exception(self):
+        sc_mock = MagicMock()
+        sc_mock._featurestore_id = 1
+        sc_mock._name = "c"
+        preview_data = dsd.DataSourceData(
+            features=[feature.Feature(name="x", type="string")], preview=[]
+        )
+        api = data_source_api.DataSourceApi()
+        error = self._make_rest_api_error(
+            520018, "Could not authenticate to the LLM gateway."
+        )
+
+        with (
+            patch(
+                "hsfs.core.data_source_api.client._get_instance",
+                return_value=MagicMock(
+                    _project_id=1, _send_request=MagicMock(side_effect=error)
+                ),
+            ),
+            pytest.raises(PlatformIntelligenceException) as excinfo,
+        ):
+            api._infer_metadata(sc_mock, preview_data)
+
+        assert (
+            excinfo.value.reason
+            == PlatformIntelligenceException.GATEWAY_CREDENTIAL_FAILED
+        )
+        assert str(excinfo.value) == (
+            "Platform intelligence could not make the credential for its LLM Gateway "
+            "call: Could not authenticate to the LLM gateway."
+        )
+        assert excinfo.value.__cause__ is error
 
     def test_unrelated_rest_error_is_not_translated(self):
         # Arrange — any other backend error must surface as RestAPIError, not PIE.

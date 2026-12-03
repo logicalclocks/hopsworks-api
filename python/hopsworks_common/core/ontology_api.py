@@ -228,8 +228,13 @@ def _events(lines: Iterable[str]) -> Iterator[dict[str, Any]]:
             continue
         try:
             event = json.loads(payload)
-        except json.JSONDecodeError:
-            _logger.warning("Skipping an SSE payload that is not JSON: %.200s", payload)
+        except json.JSONDecodeError as err:
+            # A payload can hold answer rows or document passages, so only its length goes to the log.
+            _logger.warning(
+                "Skipping an SSE payload of %d characters that is not JSON: %s",
+                len(payload),
+                err,
+            )
             continue
         if isinstance(event, dict):
             yield event

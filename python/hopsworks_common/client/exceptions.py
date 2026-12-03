@@ -300,17 +300,19 @@ class DataSourceException(FeatureStoreException):
 class PlatformIntelligenceException(Exception):
     """Raised when a platform-intelligence call cannot be served.
 
-    Either Platform Intelligence is not available to the project, because no LLM Gateway model is named for it or the project cannot call that model on its LLM Gateway, or the LLM call itself failed.
+    Either Platform Intelligence is not available to the project, because no LLM Gateway model is named for it or the project cannot call that model on its LLM Gateway, or Hopsworks could not make the credential that authenticates the call on the LLM Gateway, or the LLM call itself failed.
     Inspect the ``reason`` attribute, which is set to one of the constants
     below, to disambiguate.
 
     Attributes:
         NOT_CONFIGURED: Reason value when Platform Intelligence is not available to the project.
         INFERENCE_FAILED: Reason value when the LLM call itself failed.
+        GATEWAY_CREDENTIAL_FAILED: Reason value when Hopsworks could not make the credential for the LLM Gateway call, so no model was called.
     """
 
     NOT_CONFIGURED = "not_configured"
     INFERENCE_FAILED = "inference_failed"
+    GATEWAY_CREDENTIAL_FAILED = "gateway_credential_failed"
 
     def __init__(self, reason: str, message: str) -> None:
         self.reason = reason

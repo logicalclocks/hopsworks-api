@@ -19,7 +19,8 @@ echo "$AO_COMMIT"                            # the commit of logicalclocks/ontol
 Outside a terminal, `REF` is `skills/data/hops-ontology/references/auto_ontology` under the installed `hopsworks` package.
 
 A system's sources are feature groups: the tables of a SQL data source, which the ingest job mounts as external feature groups and reads through the project's Trino catalog of the data source, and cached, stream or external feature groups picked directly.
-Its jobs compile business terms into a relate graph store whose root is `relate/graph/` in this directory, with a project copy in `/hopsfs/Resources/ontology/$SLUG/graph/` that every member reads, and its vectors into a second relate store, `relate/vectors/`, which only the owner reads since its text holds sample values.
+Its jobs compile business terms into a relate graph store whose root is `relate/graph/` in this directory, with a project copy in `/hopsfs/Resources/ontology/$SLUG/graph/` that every member reads, and its vectors into a second relate store, `relate/vectors/`, which whoever can read this directory reads: only the owner when it is in their home folder.
+The vectors store's text holds sample values, so it has no project copy.
 Compile also generates the system's semantic project under `Resources/ontology/$SLUG/semantic`, whose metrics the chat queries through the Hopsworks semantic layer.
 A system with documents, glossaries and guides in project directories, has a sixth job, `<slug>-documents`, which reads them into passages in three feature groups of the system and what they state into the graph, which the chat answers from with citations ([documents](#documents)).
 The jobs record what they create in this directory's `system.yaml`, which the factory wrote: the catalogs and mounts under `sources`, the semantic project under `semantic_project`, the documents feature groups under `documents.writes`.

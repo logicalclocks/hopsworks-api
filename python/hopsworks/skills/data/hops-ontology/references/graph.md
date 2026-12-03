@@ -10,7 +10,7 @@ It keeps the labels and relationship types of NVIDIA Auto-Ontology, whose store 
 
 | Reader | Directory | Holds |
 | --- | --- | --- |
-| The owner, in whose home the system's directory is | `owner reads` of `hops ontology checkpoint <slug>` | everything below, and what the project's copy leaves out |
+| The owner | `owner reads` of `hops ontology checkpoint <slug>` | everything below, and what the project's copy leaves out |
 | Every other member, Observers included | the newest `checkpoint-<generation>-v<version>-<id>` in `/hopsfs/Resources/ontology/<slug>/graph/` (`members read`) | the labels, properties and relationship types below, and no relationship properties |
 
 The project's copy is built from the accepted generation when a job ends and about 30 s after the app serves an edit, so for that long it can be the generation before.
