@@ -47,11 +47,13 @@ def fake_claude(monkeypatch):
         def is_instrumented_by_opentelemetry(self):
             return self._on
 
-        def instrument(self, tracer_provider=None):
+        def instrument(self, tracer_provider=None, config=None):
             # Like BaseInstrumentor: a second call keeps the first provider.
             if not self._on:
                 self._on = True
                 self.provider = tracer_provider
+                # Like OpenInference: the config lives on the tracer it builds.
+                self._tracer = types.SimpleNamespace(_self_config=config)
                 sdk.query = _Wrapper(sdk.query)
 
         def uninstrument(self):
@@ -204,6 +206,59 @@ class TestClaudeQueryImportedEarly:
         assert released() is None
         fake_claude.instrumentor().uninstrument()
 
+    def test_an_earlier_instrumentations_config_is_kept(self, fake_claude):
+        # hide_inputs and the like: taking over the instrumentation must not export
+        # what the agent chose to redact.
+        config = object()
+        fake_claude.instrumentor().instrument(tracer_provider=object(), config=config)
+
+        _instrument()
+
+        instrumentor = fake_claude.instrumentor()
+        assert instrumentor.provider is HOPSWORKS_PROVIDER
+        assert instrumentor._tracer._self_config is config
+
+    def test_a_module_whose_class_cannot_be_read_is_skipped(
+        self, fake_claude, monkeypatch
+    ):
+        class Proxy:
+            @property
+            def __class__(self):
+                raise RuntimeError("the proxied module failed to load")
+
+        monkeypatch.setitem(sys.modules, "lazy_proxy", Proxy())
+        agent = _agent_module(monkeypatch, "my_agent", query=fake_claude.query)
+
+        assert _instrument() is True
+        assert agent.query is fake_claude.query
+
+    def test_a_package_agents_main_is_traced(self, fake_claude, monkeypatch, tmp_path):
+        # A package deployment runs <package>/__main__.py through the runner
+        # deploy_agent generates, not as `python <script>`.
+        from hsml.model_serving import _runner_source
+
+        package = tmp_path / "pkg_agent"
+        package.mkdir()
+        (package / "__init__.py").write_text("")
+        (package / "__main__.py").write_text(
+            "from claude_agent_sdk import query\n"
+            "from hopsworks_agents.protocol import tracing\n"
+            "import claude_agent_sdk\n"
+            "tracing._instrument(tracing.FRAMEWORK_CLAUDE_AGENTS, object())\n"
+            "RESULT['traced'] = query is claude_agent_sdk.query\n"
+        )
+        monkeypatch.syspath_prepend(str(tmp_path))
+        result = {}
+        import builtins
+
+        monkeypatch.setattr(builtins, "RESULT", result, raising=False)
+        main = sys.modules["__main__"]
+
+        exec(_runner_source("pkg_agent"), {"__name__": "runner"})  # noqa: S102 -- the generated runner itself
+
+        assert sys.modules["__main__"] is main
+        assert result == {"traced": True}
+
     def test_nothing_is_rebound_when_the_instrumentor_changed_nothing(self):
         def query():
             pass
@@ -291,3 +346,57 @@ class TestWithTheRealInstrumentor:
         assert model.attributes["llm.token_count.completion"] == 7
         assert len({span.context.trace_id for span in spans}) == 1
         assert own_exporter.get_finished_spans() == ()
+
+    def test_an_earlier_hide_inputs_still_applies(self, monkeypatch):
+        sdk = pytest.importorskip("claude_agent_sdk")
+        instrumentation = pytest.importorskip(
+            "openinference.instrumentation.claude_agent_sdk"
+        )
+        pytest.importorskip("opentelemetry.sdk")
+        import asyncio
+
+        from openinference.instrumentation import TraceConfig
+        from opentelemetry.sdk.trace import TracerProvider
+        from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+        from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+            InMemorySpanExporter,
+        )
+
+        query_module = sys.modules["claude_agent_sdk.query"]
+
+        class _NoCli:
+            async def process_query(self, prompt, options, transport=None):
+                yield sdk.ResultMessage(
+                    subtype="success",
+                    duration_ms=5,
+                    duration_api_ms=4,
+                    is_error=False,
+                    num_turns=1,
+                    session_id="session-1",
+                    usage={"input_tokens": 11, "output_tokens": 7},
+                    result="hi",
+                )
+
+        monkeypatch.setattr(query_module, "InternalClient", _NoCli)
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        instrumentor = instrumentation.ClaudeAgentSDKInstrumentor()
+        instrumentor.instrument(config=TraceConfig(hide_inputs=True))
+        try:
+            tracing._instrument(tracing.FRAMEWORK_CLAUDE_AGENTS, provider)
+
+            async def run():
+                async for _ in sdk.query(prompt="the secret prompt"):
+                    pass
+
+            asyncio.run(run())
+        finally:
+            instrumentor.uninstrument()
+
+        model = next(
+            span
+            for span in exporter.get_finished_spans()
+            if span.name == "ClaudeAgentSDK.query"
+        )
+        assert "the secret prompt" not in str(dict(model.attributes))

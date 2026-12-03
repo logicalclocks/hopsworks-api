@@ -403,7 +403,12 @@ def _instrument(framework: str, provider: Any) -> bool:
 
             instrumentor = ClaudeAgentSDKInstrumentor()
             previous = claude_agent_sdk.query
+            config = None
             if getattr(instrumentor, "is_instrumented_by_opentelemetry", False):
+                # What the earlier instrument() was configured with, such as
+                # hide_inputs: instrumenting again without it would export what
+                # the agent chose to redact.
+                config = _instrumentation_config(instrumentor)
                 # Instrumented earlier with a provider of its own: a second
                 # instrument() keeps that provider, and the turn's model calls and
                 # tokens went there while the deployment's exporter got the turn
@@ -413,7 +418,10 @@ def _instrument(framework: str, provider: Any) -> bool:
                     "again with the deployment's tracer provider"
                 )
                 instrumentor.uninstrument()
-            instrumentor.instrument(tracer_provider=provider)
+            if config is None:
+                instrumentor.instrument(tracer_provider=provider)
+            else:
+                instrumentor.instrument(tracer_provider=provider, config=config)
             traced = claude_agent_sdk.query
             # The wrapper keeps the function it wraps.
             original = getattr(traced, "__wrapped__", None)
@@ -436,6 +444,17 @@ def _instrument(framework: str, provider: Any) -> bool:
     return False
 
 
+def _instrumentation_config(instrumentor: Any) -> Any:
+    """The `TraceConfig` an OpenInference instrumentor was instrumented with, None when it cannot say.
+
+    OpenInference keeps it on the tracer it built (`_tracer._self_config` in openinference-instrumentation-claude-agent-sdk 0.1.7).
+    """
+    try:
+        return getattr(getattr(instrumentor, "_tracer", None), "_self_config", None)
+    except Exception:  # noqa: BLE001 -- a private attribute; without it the defaults apply
+        return None
+
+
 def _rebind_early_imports(stale: list[Any], traced: Any) -> list[tuple[Any, str]]:
     """Point every module global still holding one of ``stale`` at ``traced``.
 
@@ -455,7 +474,8 @@ def _rebind_early_imports(stale: list[Any], traced: Any) -> list[tuple[Any, str]
         return []
     rebound = []
     for module in list(sys.modules.values()):
-        if not isinstance(module, types.ModuleType):
+        # The real type, not isinstance: that reads __class__ through the object, and a lazy proxy registered as a module may resolve its target there.
+        if not issubclass(type(module), types.ModuleType):
             continue
         try:
             # Read past the module's own attribute access, since a module deferred by importlib's LazyLoader runs on its first attribute read.

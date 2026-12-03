@@ -1368,10 +1368,20 @@ def _build_and_install_package(ds_api, env, package_dir: str, agent_dir: str) ->
 
         runner_local = os.path.join(build_dir, "runner.py")
         with open(runner_local, "w") as f:
-            f.write(
-                f"import runpy\nrunpy.run_module({module_name!r}, run_name='__main__')\n"
-            )
+            f.write(_runner_source(module_name))
         return ds_api.upload(runner_local, agent_dir, overwrite=True)
+
+
+def _runner_source(module_name: str) -> str:
+    """The script a package agent runs as: its package's `__main__.py`, as `python -m` would run it.
+
+    `alter_sys=True` registers the running `__main__.py` as `sys.modules["__main__"]`, as `python -m` does.
+    Without it the module is in no `sys.modules` entry, so a name it imported before building the `AgentApp` (Claude's `query`) is never reached when tracing rebinds early imports.
+    """
+    return (
+        "import runpy\n"
+        f"runpy.run_module({module_name!r}, run_name='__main__', alter_sys=True)\n"
+    )
 
 
 def _find_runnable_module(wheel_path: str) -> str:
