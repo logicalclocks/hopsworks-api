@@ -1776,6 +1776,10 @@ def test_the_app_skeleton_renders_an_agent_reply_as_sanitized_markdown():
     helper = script[script.index("export function renderMarkdown(") :]
     helper = helper[: helper.index("\n}\n")]
     assert "DOMPurify.sanitize(html" in helper and "marked.parse(" in helper
+    assert (
+        'link.rel = "noopener noreferrer"' in helper
+        and 'link.target = "_blank"' in helper
+    )
     assert "innerHTML" not in script
     css = (APP / "static" / "app.css").read_text(encoding="utf-8")
     assert "font-family: var(--mono)" in _css_rule(css, ".markdown pre")

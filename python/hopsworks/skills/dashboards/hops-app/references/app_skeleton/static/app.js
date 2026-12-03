@@ -29,6 +29,12 @@ export function renderMarkdown(element, text) {
     FORBID_ATTR: ["style"],
     RETURN_DOM_FRAGMENT: true,
   });
+  // A link opens in its own tab with no opener or referrer, so a click does not hand this
+  // page to a URL the reply chose.
+  for (const link of clean.querySelectorAll("a[href]")) {
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+  }
   for (const table of clean.querySelectorAll("table")) {
     const wrap = el("div", "table-wrap");
     table.replaceWith(wrap);
