@@ -9,6 +9,9 @@ Cached and stream feature groups of the project, or shared with it, resolve thro
 An external feature group over a table of a data source resolves through a catalog Trino has loaded from that data source: one of the project's own (`sc.create_trino_catalog()` on the data source, by a Data Owner, then a Trino restart), or one another project shares with this one while the share is active.
 A private catalog never resolves, and a data source whose members provide their own credentials (`credentials_mode="PROVIDED"`) yields only private catalogs, so its external feature groups do not resolve.
 An external feature group over a SQL query or a path, a spine group, and any other table do not resolve; `hops semantic init --from-fg` refuses the first two before it creates anything.
+A feature of an external feature group whose `column_name` differs from its name, such as `Feature("order_amount", type="double", column_name="amount")`, is read from that column, matched in lower case as Trino names columns; an `expr` names the feature, and a share narrowed to columns grants it by its column.
+Two external feature groups may mount one table: each model is checked against its own feature group's features, and a column the definitions over both read must have one type in both, else `RELATION` on both models.
+A `node_relation` alone over a table that more than one feature group mounts is `RELATION`, listing them; name the feature group with `config.meta.hopsworks.feature_group` or `ref`.
 Every `expr` is checked against the feature group's columns at compile time.
 The compiler links the FG `event_time` to the model's time dimension on that column, adding one at `day` grain named after the column when none is declared, and a measure with no `agg_time_dimension`, its own or in `defaults`, aggregates over it.
 Declare the time dimension for a finer grain, and set `agg_time_dimension` only to aggregate over another time.
