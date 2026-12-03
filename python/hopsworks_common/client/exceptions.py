@@ -300,13 +300,12 @@ class DataSourceException(FeatureStoreException):
 class PlatformIntelligenceException(Exception):
     """Raised when a platform-intelligence call cannot be served.
 
-    Either the cluster's LLM is not configured (admin has not set
-    `PLATFORM_INTELLIGENCE_LLM_API_KEY`) or the LLM call itself failed.
+    Either Platform Intelligence is not available to the project, because no LLM Gateway model is named for it or the project cannot call that model on its LLM Gateway, or the LLM call itself failed.
     Inspect the ``reason`` attribute, which is set to one of the constants
     below, to disambiguate.
 
     Attributes:
-        NOT_CONFIGURED: Reason value when the cluster has no LLM API key configured.
+        NOT_CONFIGURED: Reason value when Platform Intelligence is not available to the project.
         INFERENCE_FAILED: Reason value when the LLM call itself failed.
     """
 

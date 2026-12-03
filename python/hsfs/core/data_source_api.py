@@ -383,9 +383,8 @@ class DataSourceApi:
             if err.error_code == _BREWER_LLM_NOT_CONFIGURED:
                 raise PlatformIntelligenceException(
                     PlatformIntelligenceException.NOT_CONFIGURED,
-                    "Platform intelligence is not enabled on this Hopsworks "
-                    "cluster: the LLM API key is not configured. Ask the "
-                    "cluster admin to set PLATFORM_INTELLIGENCE_LLM_API_KEY.",
+                    "Platform intelligence is not enabled for this project"
+                    + (f": {err.user_message}" if err.user_message else "."),
                 ) from err
             if err.error_code == _BREWER_METADATA_INFERENCE_FAILED:
                 raise PlatformIntelligenceException(
