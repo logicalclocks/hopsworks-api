@@ -119,7 +119,8 @@ With documents, chat also answers from what they state: a question about them al
 A citation says where a statement came from, not that it is right.
 A question no metric answers comes back with a drafted metric, `pending_confirmation`, in words and as YAML: only the member who asked sees it and confirms it, naming its hash.
 Confirmation saves it as `models/drafted/<metric>.yml` and compiles; it is then `completed` with the answer, `pending_promotion` in a `PINNED` project until a Data owner promotes the build, or `failed` with the semantic layer's message.
-A draft that computes a metric the project serves, or reads a column tagged as personal data, is refused with the reason.
+A draft that computes a metric the project serves is refused with the reason.
+Chat, its earlier turns and the dashboard treat a column tagged as personal data like any other: they group, filter and show by what the served build offers over it.
 
 The MCP server (`hopsworks-mcp`) has the same reads as tools, each taking the slug as `system`: `check_readiness`, `search_terms`, `get_term`, `get_term_columns`, `get_term_metrics` (a term's metrics and dimensions), `list_system_metrics` (every metric of the system's semantic project), `describe_table`, `check_answerable` (a cheap pre-flight), `ask_question` (slow: tens of seconds, steps reported as progress; its `passages` are the answer's citations), `list_documents` and `list_document_items` (what the documents state).
 Prefer a term's metrics to inventing arithmetic, and check readiness when an answer comes back empty.
