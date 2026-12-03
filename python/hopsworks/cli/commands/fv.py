@@ -392,18 +392,17 @@ def fv_deploy(
     """
     fv = _get_fv(ctx, name, version)
     try:
-        with output.sdk_progress():
-            serving = session.get_project(ctx).get_model_serving()
-            predictor = serving.create_feature_view_predictor(
-                fv,
-                name=deployment_name,
-                description=description,
-                training_dataset_version=training_dataset_version,
-                passed_features=list(passed_features) or None,
-                script_file=script_file,
-                environment=environment,
-            )
-            deployment = predictor.deploy()
+        serving = session.get_project(ctx).get_model_serving()
+        predictor = serving.create_feature_view_predictor(
+            fv,
+            name=deployment_name,
+            description=description,
+            training_dataset_version=training_dataset_version,
+            passed_features=list(passed_features) or None,
+            script_file=script_file,
+            environment=environment,
+        )
+        deployment = predictor.deploy()
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Deployment creation failed: {exc}") from exc
 
@@ -508,13 +507,12 @@ def fv_read(
 
     limit = n if n is not None or output_file else 100
     try:
-        with output.sdk_progress():
-            if limit is None:
-                df = fv.get_batch_data(
-                    start_time=start_time, end_time=end_time, dataframe_type="pandas"
-                )
-            else:
-                df = _read_bounded_batch(fv, start_time, end_time, limit)
+        if limit is None:
+            df = fv.get_batch_data(
+                start_time=start_time, end_time=end_time, dataframe_type="pandas"
+            )
+        else:
+            df = _read_bounded_batch(fv, start_time, end_time, limit)
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Batch read failed: {exc}") from exc
 

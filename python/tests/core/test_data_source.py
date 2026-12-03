@@ -349,6 +349,15 @@ class TestDataSourceApiInferMetadata:
         assert [f.name for f in preview_data.features] == ["col_a", "col_b"]
         assert [f.type for f in preview_data.features] == ["string", "bigint"]
 
+    def test_data_source_data_reads_the_rows_the_backend_nests(self):
+        # The backend sends its preview object, which holds the rows under "preview" again.
+        rows = [{"values": [{"value0": "col_a", "value1": "x"}]}]
+        preview_data = dsd.DataSourceData.from_response_json(
+            {"features": [], "preview": {"preview": rows}}
+        )
+
+        assert preview_data.preview == rows
+
     def test_infer_metadata_handles_data_source_data_from_response_json(self):
         # Regression for the infer_metadata break (HWORKS-2876, d830e12f6):
         # _infer_metadata reads feature.name / feature.type, which raised

@@ -145,7 +145,7 @@ def search_cmd(
         for item in getattr(result, attr, None) or []
     ]
 
-    if not rows:
+    if not rows and not output.JSON_MODE:
         if global_search:
             output.info("No results in any project you belong to.")
         else:

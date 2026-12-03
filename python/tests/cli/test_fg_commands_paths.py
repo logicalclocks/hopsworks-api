@@ -1,0 +1,591 @@
+"""`hops fg`: store resolution, creation, inserts, derivation, statistics, search and the errors of each command."""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+from unittest import mock
+
+import numpy as np
+import pandas as pd
+import pytest
+from click.testing import CliRunner
+from hopsworks.cli import session
+from hopsworks.cli.main import cli
+from hsfs.core.feature_descriptive_statistics import FeatureDescriptiveStatistics
+from hsfs.feature import Feature
+from hsfs.feature_group import ExternalFeatureGroup, FeatureGroup
+from hsfs.statistics import Statistics
+
+
+def invoke(*args, input=None):
+    return CliRunner().invoke(cli, list(args), input=input)
+
+
+def _fg(cls=FeatureGroup, name="txn", version=1, **attrs):
+    """A feature group whose methods keep the SDK's signatures."""
+    fg = mock.create_autospec(cls, instance=True)
+    fg.name, fg.version, fg.stream = name, version, False
+    for key, value in attrs.items():
+        setattr(fg, key, value)
+    return fg
+
+
+@pytest.fixture
+def fg(mock_project):
+    group = _fg()
+    mock_project.get_feature_store.return_value.get_feature_group.return_value = group
+    return group
+
+
+# region Store resolution
+
+
+def _stores(monkeypatch, **groups_by_store):
+    """Stores in order, the first the project's own; each maps feature group names to versions."""
+    stores = []
+    for store_name, groups in groups_by_store.items():
+        store = mock.MagicMock(name=store_name)
+        store.name = store_name
+        store.get_feature_groups.side_effect = lambda name, groups=groups: groups.get(
+            name, []
+        )
+        stores.append(store)
+    monkeypatch.setattr(session, "get_accessible_feature_stores", lambda ctx: stores)
+    return stores
+
+
+def test_a_group_only_in_one_shared_store_resolves_there(mock_project, monkeypatch):
+    shared = _fg(name="sales")
+    _stores(monkeypatch, own={}, partner={"sales": [shared]})
+    result = invoke("fg", "features", "sales")
+    assert result.exit_code == 0, result.output
+    shared.get_tags.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("version", "named"),
+    [([], "'sales'"), (["--version", "2"], "'sales' version 2")],
+)
+def test_a_group_found_nowhere_is_a_clean_error(
+    mock_project, monkeypatch, version, named
+):
+    _stores(monkeypatch, own={}, partner={})
+    result = invoke("fg", "features", "sales", *version)
+    assert result.exit_code == 1
+    assert (
+        f"Feature group {named} not found in any accessible feature store."
+        in result.output
+    )
+
+
+def test_a_pinned_store_must_be_accessible(mock_project, monkeypatch):
+    _stores(monkeypatch, own={})
+    result = invoke("fg", "features", "sales", "--featurestore", "elsewhere")
+    assert result.exit_code == 1
+    assert (
+        "Feature store 'elsewhere' is not accessible from this project."
+        in result.output
+    )
+
+
+def test_a_pinned_store_resolves_a_group_shared_with_several(mock_project, monkeypatch):
+    first, second = _fg(name="sales"), _fg(name="sales")
+    second.features = [Feature("id", type="bigint")]
+    _stores(monkeypatch, own={}, a={"sales": [first]}, b={"sales": [second]})
+    result = invoke("fg", "features", "sales", "--featurestore", "b", "--json")
+    assert result.exit_code == 0, result.output
+    assert [row["NAME"] for row in json.loads(result.stdout)] == ["id"]
+
+
+# region Reads
+
+
+def test_test_access_prints_the_stored_state_as_json(mock_project):
+    external = _fg(ExternalFeatureGroup, name="sales")
+    external.test_data_source_access.return_value = {"status": "OK"}
+    mock_project.get_feature_store.return_value.get_feature_group.return_value = (
+        external
+    )
+    result = invoke("fg", "test-access", "sales", "--json")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {"status": "OK"}
+
+
+def test_test_access_failure_is_a_clean_error(mock_project):
+    external = _fg(ExternalFeatureGroup, name="sales")
+    external.test_data_source_access.side_effect = RuntimeError("timeout")
+    mock_project.get_feature_store.return_value.get_feature_group.return_value = (
+        external
+    )
+    result = invoke("fg", "test-access", "sales")
+    assert result.exit_code == 1
+    assert "Access test failed: timeout" in result.output
+
+
+def test_preview_collapses_arrays_and_truncates_long_text(fg):
+    fg.select_all.return_value.show.return_value = pd.DataFrame(
+        {"v": [np.array(5), [1, 2, 3, 4], "x" * 70]}
+    )
+    result = invoke("fg", "preview", "txn")
+    assert result.exit_code == 0, result.output
+    cells = [line.rstrip() for line in result.stdout.splitlines()[2:]]
+    assert cells == ["5", "[len=4] 1, 2, 3, …", "x" * 59 + "…"]
+
+
+def test_preview_failure_is_a_clean_error(fg):
+    fg.select_all.return_value.show.side_effect = RuntimeError("no data")
+    result = invoke("fg", "preview", "txn")
+    assert result.exit_code == 1
+    assert "Could not read feature group: no data" in result.output
+
+
+# region Create
+
+
+def test_create_builds_features_from_the_schema_spec(mock_project):
+    fs = mock_project.get_feature_store.return_value
+    fs.create_feature_group.return_value = _fg(name="docs", version=1, id=5)
+    result = invoke(
+        "fg", "create", "docs",
+        "--primary-key", "id, ,",
+        "--partition-key", "day",
+        "--features", "id:bigint:Doc id: primary, ,day:date",
+        "--json",
+    )  # fmt: skip
+    assert result.exit_code == 0, result.output
+    kwargs = fs.create_feature_group.call_args.kwargs
+    assert [(f.name, f.type, f.description) for f in kwargs["features"]] == [
+        ("id", "bigint", "Doc id: primary"),
+        ("day", "date", None),
+    ]
+    assert kwargs["primary_key"] == ["id"]
+    assert kwargs["partition_key"] == ["day"]
+    assert kwargs["online_enabled"] is False
+    assert kwargs["embedding_index"] is None
+    assert json.loads(result.stdout)["name"] == "docs"
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["--embedding", "vec"], "must be 'col:dim[:metric]'"),
+        (["--embedding", "vec:x"], "Embedding dim must be int"),
+        (["--embedding", "vec:3:euclid"], "Embedding metric must be one of"),
+        (["--features", "id"], "Feature 'id' must be 'name:type[:description]'"),
+    ],
+)
+def test_create_rejects_malformed_specs(mock_project, args, message):
+    result = invoke("fg", "create", "docs", *args)
+    assert result.exit_code == 2
+    assert message in result.output
+    mock_project.get_feature_store.return_value.create_feature_group.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("spec", "metric"),
+    [("vec:3", "cosine"), ("vec:3:dot_product", "dot_product")],
+)
+def test_create_indexes_the_embedding_column(mock_project, spec, metric):
+    fs = mock_project.get_feature_store.return_value
+    fs.create_feature_group.return_value = _fg(name="docs", version=1)
+    result = invoke(
+        "fg", "create", "docs", "--primary-key", "id", "--features", "id:bigint",
+        "--embedding", spec,
+    )  # fmt: skip
+    assert result.exit_code == 0, result.output
+    kwargs = fs.create_feature_group.call_args.kwargs
+    embedding = kwargs["embedding_index"].get_embedding("vec")
+    assert (embedding.name, embedding.dimension) == ("vec", 3)
+    assert embedding.similarity_function_type == metric
+    assert [(f.name, f.type) for f in kwargs["features"]] == [
+        ("id", "bigint"),
+        ("vec", "array<float>"),
+    ]
+    assert kwargs["online_enabled"] is True
+
+
+def test_create_without_json_reports_on_stderr_only(mock_project):
+    fs = mock_project.get_feature_store.return_value
+    fs.create_feature_group.return_value = _fg(name="docs", version=2)
+    result = invoke("fg", "create", "docs", "--online")
+    assert result.exit_code == 0, result.output
+    assert "Created feature group docs v2" in result.stderr
+    assert result.stdout == ""
+    assert fs.create_feature_group.call_args.kwargs["online_enabled"] is True
+
+
+def test_create_failure_is_a_clean_error(mock_project):
+    fs = mock_project.get_feature_store.return_value
+    fs.create_feature_group.return_value.save.side_effect = RuntimeError("exists")
+    result = invoke("fg", "create", "docs")
+    assert result.exit_code == 1
+    assert "Could not create feature group: exists" in result.output
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["--query", "q", "--path", "p"], "Pass either --query or --path, not both."),
+        (["--path", "sales/"], "--data-format is required when --path is set."),
+        (["--database", "db"], "Provide one of --query"),
+    ],
+)
+def test_create_external_needs_exactly_one_source(mock_project, args, message):
+    result = invoke("fg", "create-external", "sales", "--connector", "s3", *args)
+    assert result.exit_code == 2
+    assert message in result.output
+
+
+def test_create_external_puts_the_whole_source_on_the_data_source(mock_project):
+    fs = mock_project.get_feature_store.return_value
+    source = fs.get_data_source.return_value
+    result = invoke(
+        "fg", "create-external", "sales", "--connector", "mongo",
+        "--database", "shop", "--table", "orders",
+    )  # fmt: skip
+    assert result.exit_code == 0, result.output
+    assert (source.database, source.table) == ("shop", "orders")
+    assert fs.create_external_feature_group.call_args.kwargs["data_source"] is source
+
+
+def test_create_external_with_an_unknown_connector_is_a_clean_error(mock_project):
+    fs = mock_project.get_feature_store.return_value
+    fs.get_data_source.side_effect = RuntimeError("404")
+    result = invoke(
+        "fg", "create-external", "sales", "--connector", "s3", "--query", "q"
+    )
+    assert result.exit_code == 1
+    assert "Connector 's3' not found: 404" in result.output
+
+
+def test_create_external_warns_with_the_servers_reason_when_statistics_fail(
+    mock_project,
+):
+    class _Rest(Exception):
+        response = SimpleNamespace(json=lambda: {"errorMsg": "no compute quota"})
+
+    fs = mock_project.get_feature_store.return_value
+    created = _fg(ExternalFeatureGroup, name="sales", id=9)
+    created.save.side_effect = _Rest("HTTP 500")
+    fs.create_external_feature_group.return_value = created
+    result = invoke(
+        "fg", "create-external", "sales", "--connector", "s3", "--query", "q"
+    )
+    assert result.exit_code == 0, result.output
+    assert "Statistics were not computed: no compute quota" in result.stderr
+
+
+# region Insert
+
+
+@pytest.mark.parametrize(
+    ("name", "content"),
+    [("rows.csv", "id,amount\n1,2.5\n"), ("rows.json", '[{"id": 1, "amount": 2.5}]')],
+)
+def test_insert_reads_csv_and_json_files(fg, tmp_path, name, content):
+    fg.columns = [Feature("id", "bigint"), Feature("amount", "double")]
+    path = tmp_path / name
+    path.write_text(content)
+    fg.insert.return_value = (
+        SimpleNamespace(name="txn_1_offline_fg_materialization"),
+        None,
+    )
+    result = invoke("fg", "insert", "txn", "--file", str(path))
+    assert result.exit_code == 0, result.output
+    frame = fg.insert.call_args.args[0]
+    assert frame.to_dict("records") == [{"id": 1, "amount": 2.5}]
+    assert "Materialization job: txn_1_offline_fg_materialization" in result.stderr
+
+
+SCHEMA = [
+    Feature("id", "bigint"),
+    Feature("amount", "double"),
+    Feature("flag", "boolean"),
+    Feature("ts", "timestamp"),
+    Feature("day", "date"),
+    Feature("code", "string"),
+]
+CSV = """id,amount,flag,ts,day,code,extra
+9007199254740993,0.1,true,2026-03-01T01:02:03.123456,2026-03-01,007,x
+,,,,,,
+-4,1e300,False,2026-03-02 00:00:00,2026-03-02,abc,y
+"""
+JSON = [
+    {"id": 9007199254740993, "amount": 0.1, "flag": True, "ts": "2026-03-01T01:02:03.123456", "day": "2026-03-01", "code": 7, "extra": "x"},
+    {"id": None, "amount": None, "flag": None, "ts": None, "day": None, "code": None, "extra": None},
+    {"id": -4, "amount": 1e300, "flag": False, "ts": 1772409600000, "day": "2026-03-02", "code": "abc", "extra": "y"},
+]  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("name", "content"),
+    [("rows.csv", CSV), ("rows.json", json.dumps(JSON)), ("-", json.dumps(JSON))],
+    ids=["csv", "json", "stdin"],
+)
+def test_insert_types_the_rows_as_the_schema_declares(fg, tmp_path, name, content):
+    """Neither CSV nor JSON carries the group's types, so the rows are typed by its schema before the SDK checks them."""
+    fg.columns = SCHEMA
+    fg.insert.return_value = (None, None)
+    if name == "-":
+        result = invoke("fg", "insert", "txn", input=content)
+    else:
+        (tmp_path / name).write_text(content)
+        result = invoke("fg", "insert", "txn", "--file", str(tmp_path / name))
+    assert result.exit_code == 0, result.output
+    frame = fg.insert.call_args.args[0]
+    assert {c: str(t) for c, t in frame.dtypes.items() if c != "ts"} == {
+        "id": "Int64",
+        "amount": "float64",
+        "flag": "boolean",
+        "day": "object",
+        "code": "object",
+        "extra": "object",
+    }
+    assert pd.api.types.is_datetime64_dtype(frame["ts"])
+    assert list(frame["id"]) == [2**53 + 1, pd.NA, -4]
+    assert frame["amount"].iloc[2] == 1e300
+    assert np.isnan(frame["amount"].iloc[1])
+    assert list(frame["flag"]) == [True, pd.NA, False]
+    assert list(frame["ts"]) == [
+        pd.Timestamp("2026-03-01 01:02:03.123456"),
+        pd.NaT,
+        pd.Timestamp("2026-03-02"),
+    ]
+    assert frame["day"].iloc[0] == pd.Timestamp("2026-03-01").date()
+    assert frame["code"].iloc[0] in ("007", "7")
+    assert frame["code"].iloc[1] is None
+    assert frame["extra"].iloc[0] == "x"
+
+
+@pytest.mark.parametrize(
+    ("row", "message"),
+    [
+        ({"id": 1.5}, "Column 'id' does not hold bigint values"),
+        ({"flag": "maybe"}, "Column 'flag' does not hold boolean values"),
+        ({"ts": "yesterday"}, "Column 'ts' does not hold timestamp values"),
+    ],
+)
+def test_insert_refuses_values_its_schema_cannot_hold(fg, row, message):
+    fg.columns = SCHEMA
+    result = invoke("fg", "insert", "txn", input=json.dumps([row]))
+    assert result.exit_code == 1
+    assert message in result.output
+    fg.insert.assert_not_called()
+
+
+def test_insert_leaves_types_it_does_not_convert_to_the_sdk(fg):
+    fg.columns = [Feature("scores", "array<bigint>")]
+    fg.insert.return_value = (None, None)
+    result = invoke("fg", "insert", "txn", input=json.dumps([{"scores": [1, 2]}]))
+    assert result.exit_code == 0, result.output
+    assert fg.insert.call_args.args[0]["scores"].tolist() == [[1, 2]]
+
+
+def test_insert_without_data_on_stdin_is_refused(fg):
+    result = invoke("fg", "insert", "txn", input="  \n")
+    assert result.exit_code == 1
+    assert "No data provided." in result.output
+    fg.insert.assert_not_called()
+
+
+def test_generated_rows_follow_the_declared_types(fg, monkeypatch):
+    fg.features = [
+        Feature("id", type="bigint"),
+        Feature("score", type="double"),
+        Feature("flag", type="boolean"),
+        Feature("day", type="date"),
+        Feature("city", type="string"),
+        SimpleNamespace(name=None, type="int"),
+    ]
+    fg.insert.return_value = (None, None)
+    result = invoke("fg", "insert", "txn", "--generate", "2")
+    assert result.exit_code == 0, result.output
+    frame = fg.insert.call_args.args[0]
+    assert list(frame.columns) == ["id", "score", "flag", "day", "city"]
+    assert frame["id"].tolist() == [1, 2]
+    assert frame["score"].between(0, 100).all()
+    assert frame["flag"].tolist() == [False, True]
+    assert frame["day"].tolist() == [
+        pd.Timestamp("2026-01-01"),
+        pd.Timestamp("2026-01-02"),
+    ]
+    assert frame["city"].tolist() == ["val_0", "val_1"]
+
+
+# region Derive
+
+
+def _groups(mock_project, groups):
+    fs = mock_project.get_feature_store.return_value
+
+    def get_group(name, version=None):
+        if name == "boom":
+            raise RuntimeError("down")
+        return groups.get(name)
+
+    fs.get_feature_group.side_effect = get_group
+    return fs
+
+
+def test_derive_joins_its_parents_and_inserts_the_joined_rows(mock_project):
+    base, users = _fg(name="txn"), _fg(name="users")
+    fs = _groups(mock_project, {"txn": base, "users": users})
+    result = invoke(
+        "fg", "derive", "enriched", "--base", "txn",
+        "--join", "users:2 INNER user_id", "--primary-key", "id",
+    )  # fmt: skip
+    assert result.exit_code == 0, result.output
+    assert "Derived feature group enriched from txn" in result.stderr
+    joined = base.select_all.return_value.join
+    joined.assert_called_once_with(
+        users.select_all.return_value,
+        on=["user_id"],
+        left_on=None,
+        right_on=None,
+        join_type="inner",
+        prefix=None,
+    )
+    kwargs = fs.create_feature_group.call_args.kwargs
+    assert kwargs["parents"] == [base, users]
+    assert kwargs["description"] == "Derived from txn"
+    fs.create_feature_group.return_value.insert.assert_called_once_with(
+        joined.return_value.read.return_value
+    )
+
+
+@pytest.mark.parametrize(
+    ("args", "code", "message"),
+    [
+        (["--base", "nope"], 1, "Base FG 'nope' not found."),
+        (["--base", "boom"], 1, "Base FG 'boom' not found: down"),
+        (["--base", "txn", "--join", "users SIDEWAYS id"], 2, "--join"),
+        (["--base", "txn", "--join", "nope INNER id"], 1, "Joined FG 'nope' not found."),
+        (["--base", "txn", "--join", "boom:1 INNER id"], 1, "Joined FG 'boom' not found: down"),
+    ],
+)  # fmt: skip
+def test_derive_refuses_groups_it_cannot_resolve(mock_project, args, code, message):
+    fs = _groups(mock_project, {"txn": _fg()})
+    result = invoke("fg", "derive", "enriched", "--primary-key", "id", *args)
+    assert result.exit_code == code, result.output
+    assert message in result.output
+    fs.create_feature_group.assert_not_called()
+
+
+def test_derive_failure_is_a_clean_error(mock_project):
+    fs = _groups(mock_project, {"txn": _fg()})
+    fs.create_feature_group.side_effect = RuntimeError("exists")
+    result = invoke("fg", "derive", "enriched", "--base", "txn", "--primary-key", "id")
+    assert result.exit_code == 1
+    assert "Could not derive feature group: exists" in result.output
+
+
+# region Append, delete, statistics and search
+
+
+def test_append_without_columns_is_a_usage_error(fg):
+    result = invoke("fg", "append-features", "txn", "--features", " , ")
+    assert result.exit_code == 2
+    assert "Provide at least one new column via --features." in result.output
+    fg.append_features.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("flag", "warning"),
+    [
+        ("--delete-feature-views", "Any feature views using it (and their training data) will also be deleted."),
+        ("--force", "those feature views are left in place but will no longer work."),
+    ],
+)  # fmt: skip
+def test_delete_prompt_says_what_happens_to_feature_views(fg, flag, warning):
+    result = invoke("fg", "delete", "txn", flag, input="y\n")
+    assert result.exit_code == 0, result.output
+    assert warning in " ".join(result.output.split())
+    fg.delete.assert_called_once()
+
+
+def test_stats_table_formats_each_statistic(fg):
+    fg.statistics = Statistics(
+        computation_time=1,
+        feature_descriptive_statistics=[
+            FeatureDescriptiveStatistics(
+                "amount", count=10.0, completeness=1.0, min=0.5, max=123456.789,
+                mean=12.3456, std_dev=None,
+            ),
+            FeatureDescriptiveStatistics("city", count=10, min="Berlin"),
+        ],
+    )  # fmt: skip
+    result = invoke("fg", "stats", "txn", "--json")
+    assert result.exit_code == 0, result.output
+    assert (
+        json.loads(result.stdout)["featureDescriptiveStatistics"][0]["featureName"]
+        == "amount"
+    )
+    table = invoke("fg", "stats", "txn")
+    assert table.exit_code == 0, table.output
+    rows = [line.split() for line in table.stdout.splitlines()[2:]]
+    assert rows == [
+        ["amount", "10", "1", "0.5", "1.235e+05", "12.35", "-"],
+        ["city", "10", "-", "Berlin", "-", "-", "-"],
+    ]
+
+
+def test_stats_without_descriptive_statistics_prints_the_summary(fg):
+    fg.statistics = None
+    result = invoke("fg", "stats", "txn", "--json")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {"stats": "None"}
+    assert invoke("fg", "stats", "txn").stderr.strip() == "None"
+
+
+def test_stats_read_failure_is_a_clean_error(fg):
+    type(fg).statistics = mock.PropertyMock(side_effect=RuntimeError("not computed"))
+    result = invoke("fg", "stats", "txn")
+    assert result.exit_code == 1
+    assert "Could not read stats: not computed" in result.output
+
+
+def test_search_returns_scored_rows(fg):
+    fg.find_neighbors.return_value = [(0.98765, ("doc1", 3))]
+    as_json = invoke("fg", "search", "txn", "--vector", "0.1, 0.2,", "--json")
+    assert as_json.exit_code == 0, as_json.output
+    assert json.loads(as_json.stdout) == [{"score": 0.98765, "row": ["doc1", 3]}]
+    fg.find_neighbors.assert_called_with(embedding=[0.1, 0.2], col=None, k=5)
+    table = invoke("fg", "search", "txn", "--vector", "0.1")
+    assert table.stdout.splitlines()[2].split() == ["0.9877", "doc1,", "3"]
+
+
+def test_search_rejects_a_non_numeric_vector(fg):
+    result = invoke("fg", "search", "txn", "--vector", "0.1,abc")
+    assert result.exit_code == 2
+    assert "Invalid vector" in result.output
+    fg.find_neighbors.assert_not_called()
+
+
+def test_keywords_as_json(fg):
+    fg.get_keywords_metadata.return_value = {"pii": None}
+    result = invoke("fg", "keywords", "txn", "--json")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {"pii": None}
+
+
+@pytest.mark.parametrize(
+    ("args", "method", "message"),
+    [
+        (["append-features", "txn", "--features", "x:int"], "append_features", "Append failed"),
+        (["delete", "txn", "--yes"], "delete", "Delete failed"),
+        (["stats", "txn", "--compute"], "compute_statistics", "Stats compute failed"),
+        (["search", "txn", "--vector", "1"], "find_neighbors", "KNN search failed"),
+        (["keywords", "txn"], "get_keywords_metadata", "Could not read keywords"),
+        (["add-keyword", "txn", "pii"], "add_keywords", "Could not add keyword"),
+        (["remove-keyword", "txn", "pii"], "delete_keyword", "Could not remove keyword"),
+        (["tags", "txn"], "get_tags_metadata", "Could not read tags"),
+        (["add-tag", "txn", "owner", "--value", "x"], "add_tag", "Could not add tag"),
+        (["remove-tag", "txn", "owner"], "delete_tag", "Could not remove tag"),
+    ],
+)  # fmt: skip
+def test_sdk_failures_are_clean_errors(fg, args, method, message):
+    getattr(fg, method).side_effect = RuntimeError("denied")
+    result = invoke("fg", *args)
+    assert result.exit_code == 1
+    assert f"{message}: denied" in result.output

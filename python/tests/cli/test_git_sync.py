@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import stat
 from pathlib import Path
 
+import pytest
 from hopsworks.cli import git_sync
 
 
@@ -381,6 +383,29 @@ def test_forget_prefs_drops_only_the_gitsync_table(tmp_path, monkeypatch):
     assert 'host = "https://h"' in cfg.read_text()
     # Nothing left to forget: the second call reports so and changes nothing.
     assert git_sync.forget_prefs() is False
+
+
+@pytest.mark.parametrize(
+    "write",
+    [
+        lambda: git_sync._save_prefs(answer="always"),
+        git_sync.forget_prefs,
+    ],
+    ids=["save", "forget"],
+)
+def test_prefs_leave_the_config_file_readable_by_its_owner_alone(
+    tmp_path, monkeypatch, write
+):
+    """The file holds the API key, so a looser mode it had before is tightened."""
+    cfg = tmp_path / "hops.toml"
+    cfg.write_text('[default]\napi_key = "k"\n\n[gitsync]\nanswer = "never"\n')
+    cfg.chmod(0o644)
+    monkeypatch.setattr(git_sync.config, "CONFIG_PATH", cfg)
+
+    write()
+
+    assert stat.S_IMODE(cfg.stat().st_mode) == 0o600
+    assert 'api_key = "k"' in cfg.read_text()
 
 
 def test_forget_prefs_without_a_config_file_is_nothing_to_forget(tmp_path, monkeypatch):

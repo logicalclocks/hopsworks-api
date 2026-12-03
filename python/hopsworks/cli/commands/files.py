@@ -11,8 +11,6 @@ for the rest.
 
 from __future__ import annotations
 
-from typing import Any
-
 import click
 from hopsworks.cli import output, session
 
@@ -35,35 +33,32 @@ def dataset_list(ctx: click.Context, path: str) -> None:
         ctx: Click context.
         path: HopsFS path relative to the project root.
     """
+    from hopsworks_common import util  # noqa: PLC0415
+    from hopsworks_common.core.inode import Inode  # noqa: PLC0415
+
     project = session.get_project(ctx)
     api = project.get_dataset_api()
     try:
         page_size = 1000
         entries = []
         while True:
-            page = api.list(path or "/", offset=len(entries), limit=page_size) or []
+            page = api._list_entries(path or "/", offset=len(entries), limit=page_size)
             entries.extend(page)
             if len(page) < page_size:
                 break
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Could not list '{path}': {exc}") from exc
 
-    rows = [_entry_row(e) for e in entries or []]
+    rows = [
+        [
+            util._convert_to_project_rel_path(entry.path, project.name),
+            # The project root lists datasets, which are directories.
+            "file" if isinstance(entry, Inode) and not entry.dir else "dir",
+            entry._size if isinstance(entry, Inode) and not entry.dir else "-",
+        ]
+        for entry in entries
+    ]
     output.print_table(["NAME", "KIND", "SIZE"], rows)
-
-
-def _entry_row(entry: Any) -> list[Any]:
-    if isinstance(entry, str):
-        return [entry, "-", "-"]
-    name = getattr(entry, "name", None) or getattr(entry, "path", "?")
-    kind = (
-        "dir"
-        if getattr(entry, "dir", False)
-        or str(getattr(entry, "kind", "")).lower() == "dir"
-        else "file"
-    )
-    size = getattr(entry, "size", "-")
-    return [name, kind, size]
 
 
 @files_group.command("mkdir")
@@ -149,7 +144,9 @@ def dataset_download(
             path=remote_path, local_path=local_path, overwrite=overwrite
         )
     except Exception as exc:  # noqa: BLE001
-        raise click.ClickException(f"Download failed: {exc}") from exc
+        raise click.ClickException(
+            f"Download of '{remote_path}' failed: {exc}"
+        ) from exc
     output.success("✓ Downloaded to %s", path)
 
 

@@ -1,0 +1,113 @@
+"""`hops transformation`: what `create` refuses before and after loading the source, and how `list` renders types."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+from types import SimpleNamespace
+from unittest import mock
+
+import pytest
+from click.testing import CliRunner
+from hopsworks.cli.main import cli
+from hsfs.hopsworks_udf import udf
+from hsfs.transformation_function import TransformationFunction
+
+
+_UDF = "@udf(float)\ndef plus_one(value):\n    return value + 1\n"
+
+
+def invoke(*args):
+    return CliRunner().invoke(cli, list(args))
+
+
+def test_list_failure_is_a_clean_error(mock_project):
+    fs = mock_project.get_feature_store.return_value
+    fs.get_transformation_functions.side_effect = RuntimeError("denied")
+    result = invoke("transformation", "list")
+    assert result.exit_code == 1
+    assert "Could not list transformations: denied" in result.output
+
+
+def _saved(udf_function, id, version=1):
+    """A transformation function as the store returns it."""
+    return TransformationFunction(
+        featurestore_id=67, hopsworks_udf=udf_function, version=version, id=id
+    )
+
+
+@udf(float)
+def doubled(value):
+    return value * 2
+
+
+@udf([int, str])
+def split(value):
+    return value, str(value)
+
+
+def test_list_shows_each_functions_return_types(mock_project):
+    fs = mock_project.get_feature_store.return_value
+    fs.get_transformation_functions.return_value = [
+        _saved(doubled, id=1),
+        _saved(split, id=2, version=3),
+    ]
+    result = invoke("transformation", "list", "--json")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == [
+        {"ID": 1, "NAME": "doubled", "VERSION": 1, "OUTPUT TYPE": "double"},
+        {"ID": 2, "NAME": "split", "VERSION": 3, "OUTPUT TYPE": "bigint, string"},
+    ]
+
+
+def test_inline_code_is_registered_from_a_source_file(mock_project):
+    fs = mock_project.get_feature_store.return_value
+    fs.create_transformation_function.return_value = SimpleNamespace(
+        version=3, save=mock.Mock()
+    )
+    result = invoke("transformation", "create", "--code", _UDF, "--version", "3")
+    assert result.exit_code == 0, result.output
+    assert "Created transformation plus_one v3" in result.stderr
+    registered = fs.create_transformation_function.call_args.kwargs
+    assert registered["version"] == 3
+    assert registered["transformation_function"].function_name == "plus_one"
+
+
+def test_a_failed_registration_is_a_clean_error(mock_project):
+    fs = mock_project.get_feature_store.return_value
+    fs.create_transformation_function.side_effect = RuntimeError("exists")
+    result = invoke("transformation", "create", "--code", _UDF)
+    assert result.exit_code == 1
+    assert "Could not create transformation: exists" in result.output
+
+
+@pytest.mark.parametrize(
+    ("code", "message"),
+    [
+        ("def broken(:\n", "Invalid Python source"),
+        ("@staticmethod\ndef plain(x):\n    return x\n", "No @udf-decorated function found"),
+        ("@udf(float)\ndef bad(x):\n    return x\nraise RuntimeError('import time')\n", "UDF import failed: import time"),
+        ("@udf(float)\ndef gone(x):\n    return x\ndel gone\n", "Function 'gone' disappeared after import"),
+    ],
+)  # fmt: skip
+def test_create_refuses_source_it_cannot_load(mock_project, code, message):
+    result = invoke("transformation", "create", "--code", code)
+    assert result.exit_code == 1
+    assert message in result.output
+    mock_project.get_feature_store.return_value.create_transformation_function.assert_not_called()
+
+
+def test_create_refuses_both_a_file_and_code(mock_project, tmp_path):
+    source = tmp_path / "tf.py"
+    source.write_text(_UDF)
+    result = invoke("transformation", "create", "--file", str(source), "--code", _UDF)
+    assert result.exit_code == 2
+    assert "Provide --file or --code, not both." in result.output
+
+
+def test_create_reports_a_missing_import_spec(mock_project, monkeypatch):
+    """`spec_from_loader` returns a spec for any name today, so this guards a future change."""
+    monkeypatch.setattr(importlib.util, "spec_from_loader", lambda *a, **kw: None)
+    result = invoke("transformation", "create", "--code", _UDF)
+    assert result.exit_code == 1
+    assert "Could not build an import spec for the UDF." in result.output

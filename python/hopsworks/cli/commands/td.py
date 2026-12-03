@@ -121,27 +121,26 @@ def td_compute(
     fv = _get_fv(ctx, feature_view, fv_version)
 
     try:
-        with output.sdk_progress():
-            if "validation" in splits:
-                td_version, _ = fv.create_train_validation_test_split(
-                    validation_size=splits["validation"],
-                    test_size=splits["test"],
-                    description=description,
-                    data_format=data_format,
-                )
-            elif splits:
-                td_version, _ = fv.create_train_test_split(
-                    test_size=splits["test"],
-                    description=description,
-                    data_format=data_format,
-                )
-            else:
-                td_version, _ = fv.create_training_data(
-                    description=description,
-                    data_format=data_format,
-                    start_time=start_time or "",
-                    end_time=end_time or "",
-                )
+        if "validation" in splits:
+            td_version, _ = fv.create_train_validation_test_split(
+                validation_size=splits["validation"],
+                test_size=splits["test"],
+                description=description,
+                data_format=data_format,
+            )
+        elif splits:
+            td_version, _ = fv.create_train_test_split(
+                test_size=splits["test"],
+                description=description,
+                data_format=data_format,
+            )
+        else:
+            td_version, _ = fv.create_training_data(
+                description=description,
+                data_format=data_format,
+                start_time=start_time or "",
+                end_time=end_time or "",
+            )
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(
             f"Could not materialize training data: {exc}"
@@ -200,18 +199,17 @@ def td_read(
     """
     fv = _get_fv(ctx, feature_view, fv_version)
     try:
-        with output.sdk_progress():
-            if split:
-                features, labels = _read_split(fv, td_version, split)
-            else:
-                features, labels = fv.get_training_data(
-                    training_dataset_version=td_version, dataframe_type="pandas"
-                )
-            df = features
-            if labels is not None:
-                import pandas as pd
+        if split:
+            features, labels = _read_split(fv, td_version, split)
+        else:
+            features, labels = fv.get_training_data(
+                training_dataset_version=td_version, dataframe_type="pandas"
+            )
+        df = features
+        if labels is not None:
+            import pandas as pd
 
-                df = pd.concat([features, labels], axis=1)
+            df = pd.concat([features, labels], axis=1)
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Could not read training data: {exc}") from exc
 

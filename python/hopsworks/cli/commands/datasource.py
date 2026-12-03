@@ -38,6 +38,39 @@ def datasource_group() -> None:
     """Data source (storage connector) commands."""
 
 
+def _data_source(ctx: click.Context, name: str) -> Any:
+    """The data source of the current feature store called *name*.
+
+    The SDK answers a name it does not know with a data source that has no connector, so that is reported as not found too.
+    """
+    fs = session.get_feature_store(ctx)
+    try:
+        ds = fs.get_data_source(name)
+    except Exception as exc:  # noqa: BLE001
+        raise click.ClickException(f"Data source '{name}' not found: {exc}") from exc
+    if ds.storage_connector is None:
+        raise click.ClickException(f"Data source '{name}' not found.")
+    return ds
+
+
+def _table(ds: Any, name: str, table: str, database: str | None) -> Any:
+    """The table *table* of data source *name*, as the source lists it.
+
+    A listed table carries the database and schema the source needs to read it.
+    """
+    try:
+        tables = ds.get_tables(database=database) or []
+    except Exception as exc:  # noqa: BLE001
+        raise click.ClickException(f"Could not list tables: {exc}") from exc
+    match = next((t for t in tables if t.table == table), None)
+    if match is None:
+        raise click.ClickException(
+            f"Table '{table}' not found in connector '{name}'"
+            + (f" / database '{database}'" if database else "")
+        )
+    return match
+
+
 @datasource_group.command("list")
 @click.pass_context
 def connector_list(ctx: click.Context) -> None:
@@ -82,13 +115,7 @@ def connector_info(ctx: click.Context, name: str) -> None:
         ctx: Click context.
         name: Connector name.
     """
-    fs = session.get_feature_store(ctx)
-    try:
-        ds = fs.get_data_source(name)
-    except Exception as exc:  # noqa: BLE001
-        raise click.ClickException(f"Connector '{name}' not found: {exc}") from exc
-
-    sc = getattr(ds, "storage_connector", ds)
+    sc = _data_source(ctx, name).storage_connector
     if output.JSON_MODE:
         to_dict = getattr(sc, "to_dict", None)
         payload = to_dict() if callable(to_dict) else _connector_to_dict(sc)
@@ -1857,6 +1884,20 @@ def _option(opt: _Opt, connector: str) -> Callable[[Any], Any]:
     return click.option(opt.flag, required=opt.required, **kwargs)
 
 
+# The types the backend can test a connection of; it refuses the others as not yet supported.
+_TESTABLE_TYPES = {
+    "ELASTICSEARCH",
+    "GMAIL",
+    "GOOGLE_DRIVE",
+    "HOPSWORKS",
+    "OUTLOOK",
+    "SFTP",
+    "SHAREPOINT",
+    "SQL",
+    "UNITY_CATALOG",
+}
+
+
 def _build_create_command(name: str, spec: _Spec) -> click.Command:
     """Build the ``create <name>`` command for one connector type."""
 
@@ -1864,7 +1905,7 @@ def _build_create_command(name: str, spec: _Spec) -> click.Command:
         ctx: click.Context,
         connector_name: str,
         description: str,
-        test: bool,
+        test: bool = False,
         **values: Any,
     ) -> None:
         problem = spec.check(values) if spec.check else None
@@ -1918,11 +1959,12 @@ def _build_create_command(name: str, spec: _Spec) -> click.Command:
     run.__doc__ = spec.summary
     cmd = click.pass_context(run)
     cmd = click.option("--description", default="", help="Free-form description.")(cmd)
-    cmd = click.option(
-        "--test",
-        is_flag=True,
-        help="Only test the connection; create nothing. Exits 1 when it fails.",
-    )(cmd)
+    if spec.connector_type in _TESTABLE_TYPES:
+        cmd = click.option(
+            "--test",
+            is_flag=True,
+            help="Only test the connection; create nothing. Exits 1 when it fails.",
+        )(cmd)
     for opt in reversed(spec.opts):
         cmd = _option(opt, name)(cmd)
     cmd = click.argument("connector_name", metavar="NAME")(cmd)
@@ -2049,12 +2091,7 @@ def _credential_arguments(
 
 
 def _provided_connector(ctx: click.Context, name: str) -> Any:
-    fs = session.get_feature_store(ctx)
-    try:
-        ds = fs.get_data_source(name)
-    except Exception as exc:  # noqa: BLE001
-        raise click.ClickException(f"Data source '{name}' not found: {exc}") from exc
-    sc = getattr(ds, "storage_connector", ds)
+    sc = _data_source(ctx, name).storage_connector
     mode = getattr(sc, "credentials_mode", None)
     if mode == "SHARED":
         raise click.ClickException(
@@ -2285,6 +2322,8 @@ def connector_delete(ctx: click.Context, name: str, yes: bool, keep_data: bool) 
                 f"Hopsworks {backend_version} cannot keep the data of the feature "
                 "groups of a deleted data source; it needs Hopsworks 5.3 or later."
             )
+    # The backend answers the delete of an unknown name as a success.
+    _data_source(ctx, name)
     if not yes and not output.JSON_MODE:
         kept = " Their offline data on it is kept." if keep_data else ""
         click.confirm(
@@ -2315,9 +2354,8 @@ def connector_databases(ctx: click.Context, name: str) -> None:
         ctx: Click context.
         name: Connector name.
     """
-    fs = session.get_feature_store(ctx)
+    ds = _data_source(ctx, name)
     try:
-        ds = fs.get_data_source(name)
         databases = ds.get_databases()
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Could not list databases: {exc}") from exc
@@ -2403,9 +2441,8 @@ def connector_sync(
     """
     from hsfs.storage_connector import OutlookConnector
 
-    fs = session.get_feature_store(ctx)
+    data_source = _data_source(ctx, name)
     try:
-        data_source = fs.get_data_source(name)
         if isinstance(data_source.storage_connector, OutlookConnector):
             if query:
                 raise click.ClickException(
@@ -2449,9 +2486,8 @@ def connector_labels(ctx: click.Context, name: str) -> None:
         ctx: Click context.
         name: Gmail or Outlook data source name.
     """
-    fs = session.get_feature_store(ctx)
+    sc = _data_source(ctx, name).storage_connector
     try:
-        sc = fs.get_data_source(name).storage_connector
         lister = getattr(sc, "get_labels", None) or sc.get_folders
         labels = lister()
     except AttributeError as exc:
@@ -2476,9 +2512,8 @@ def connector_sync_jobs(ctx: click.Context, name: str) -> None:
         ctx: Click context.
         name: Gmail or Outlook data source name.
     """
-    fs = session.get_feature_store(ctx)
+    sc = _data_source(ctx, name).storage_connector
     try:
-        sc = fs.get_data_source(name).storage_connector
         jobs = sc.list_sync_jobs()
     except AttributeError as exc:
         raise click.ClickException(
@@ -2517,9 +2552,8 @@ def connector_tables(ctx: click.Context, name: str, database: str | None) -> Non
         name: Connector name.
         database: Database name.
     """
-    fs = session.get_feature_store(ctx)
+    ds = _data_source(ctx, name)
     try:
-        ds = fs.get_data_source(name)
         tables = ds.get_tables(database=database)
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Could not list tables: {exc}") from exc
@@ -2536,25 +2570,39 @@ def connector_tables(ctx: click.Context, name: str, database: str | None) -> Non
 
 @datasource_group.command("preview")
 @click.argument("name")
+@click.argument("table")
+@click.option("--database", help="Database the table lives in (connector-dependent).")
 @click.pass_context
-def connector_preview(ctx: click.Context, name: str) -> None:
-    """Fetch a small data preview through a connector.
+def connector_preview(
+    ctx: click.Context, name: str, table: str, database: str | None
+) -> None:
+    """Show the first rows of a table read through a data source.
 
     Args:
         ctx: Click context.
-        name: Connector name.
+        name: Data source name.
+        table: Table to preview, as `hops datasource tables` lists it.
+        database: Database that contains the table.
     """
-    fs = session.get_feature_store(ctx)
+    source = _table(_data_source(ctx, name), name, table, database)
     try:
-        ds = fs.get_data_source(name)
-        data = ds.get_data()
+        data = source.get_data()
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Preview failed: {exc}") from exc
+    features = data.features if data else []
+    # Each row holds its cells as {"value0": column, "value1": value}, in the order of the features.
+    rows = [row.get("values") or [] for row in (data.preview if data else [])]
     if output.JSON_MODE:
-        to_dict = getattr(data, "to_dict", None)
-        output.print_json(to_dict() if callable(to_dict) else str(data))
+        output.print_json(
+            {
+                "features": [{"name": f.name, "type": f.type} for f in features],
+                "rows": [{c["value0"]: c["value1"] for c in row} for row in rows],
+            }
+        )
         return
-    click.echo(str(data))
+    output.print_table(
+        [f.name for f in features], [[c["value1"] for c in row] for row in rows]
+    )
 
 
 @datasource_group.command("infer-metadata")
@@ -2581,20 +2629,7 @@ def connector_infer_metadata(
     """
     from hopsworks_common.client.exceptions import PlatformIntelligenceException
 
-    fs = session.get_feature_store(ctx)
-    try:
-        ds = fs.get_data_source(name)
-        tables = ds.get_tables(database=database) or []
-    except Exception as exc:  # noqa: BLE001
-        raise click.ClickException(f"Could not list tables: {exc}") from exc
-
-    match = next((t for t in tables if getattr(t, "table", None) == table), None)
-    if match is None:
-        raise click.ClickException(
-            f"Table '{table}' not found in connector '{name}'"
-            + (f" / database '{database}'" if database else "")
-        )
-
+    match = _table(_data_source(ctx, name), name, table, database)
     try:
         inferred = match.infer_metadata()
     except PlatformIntelligenceException as exc:
@@ -2631,13 +2666,7 @@ _FILES_SOURCE_TYPES = ("S3", "GCS", "ADLS", "SFTP", "GOOGLE_DRIVE")
 
 
 def _files_source(ctx: click.Context, name: str) -> Any:
-    fs = session.get_feature_store(ctx)
-    try:
-        sc = fs.get_data_source(name).storage_connector
-    except Exception as exc:  # noqa: BLE001
-        raise click.ClickException(f"Data source '{name}' not found: {exc}") from exc
-    if sc is None:
-        raise click.ClickException(f"Data source '{name}' not found.")
+    sc = _data_source(ctx, name).storage_connector
     if getattr(sc, "type", None) not in _FILES_SOURCE_TYPES:
         raise click.ClickException(
             f"Data source '{name}' is {getattr(sc, 'type', None)}, not S3, GCS, "
@@ -2842,13 +2871,7 @@ def connector_files_jobs(ctx: click.Context, name: str) -> None:
 
 
 def _sharepoint(ctx: click.Context, name: str) -> Any:
-    fs = session.get_feature_store(ctx)
-    try:
-        sc = fs.get_data_source(name).storage_connector
-    except Exception as exc:  # noqa: BLE001
-        raise click.ClickException(f"Data source '{name}' not found: {exc}") from exc
-    if sc is None:
-        raise click.ClickException(f"Data source '{name}' not found.")
+    sc = _data_source(ctx, name).storage_connector
     if getattr(sc, "type", None) != "SHAREPOINT":
         raise click.ClickException(
             f"Data source '{name}' is {getattr(sc, 'type', None)}, not SHAREPOINT."

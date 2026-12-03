@@ -30,7 +30,10 @@ def context_cmd(ctx: click.Context) -> None:
     project = session.get_project(ctx)
     fs = project.get_feature_store()
 
-    fgs = _safe(lambda: fs.get_feature_groups(), default=[])
+    # The plain listing leaves out the features this summary shows; one request expands them.
+    fgs = _safe(
+        lambda: fs._feature_group_api._get_all(fs.id, with_features=True), default=[]
+    )
     fvs = _safe(lambda: fv_cmd._list_feature_views(fs), default=[])
     jobs = _safe(lambda: project.get_job_api().get_jobs(), default=[])
     models = _safe(lambda: model_cmd._list_models(project), default=[])

@@ -344,6 +344,8 @@ def cli(
     # closed") would print on every command; a CLI reports through output.*.
     logging.getLogger().setLevel(logging.WARNING)
     output.set_json_mode(json_flag)
+    # A subcommand's own --json turns JSON mode on later, so this checks the mode per print.
+    ctx.with_resource(output.sdk_prints_to_stderr())
     if api_key_stdin:
         if api_key_flag:
             raise click.UsageError("Pass --api-key or --api-key-stdin, not both.")

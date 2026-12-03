@@ -96,6 +96,7 @@ class App:
         cold_start_timeout_seconds=None,
         agent_deployment_id=None,
         agent_chat_app=None,
+        monitoring_config=None,
         **kwargs,
     ):
         self._job_id = job_id
@@ -141,6 +142,8 @@ class App:
         self._cold_start_timeout_seconds = cold_start_timeout_seconds
         self._agent_deployment_id = agent_deployment_id
         self._agent_chat_app = bool(agent_chat_app)
+        # Envoy traffic monitoring, {"enabled": ..., "routes": [{"path": ..., "match_type": ...}]}; None from older servers.
+        self._monitoring_config = monitoring_config
         # Runtime env-var override; set by AppApi.create_app() and applied on run().
         # Not part of the persisted app config — the backend has no field for it.
         self._env_vars: dict[str, str] | None = None

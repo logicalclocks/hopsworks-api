@@ -9,11 +9,15 @@ commands and ``hops login``.
 
 from __future__ import annotations
 
+import atexit
 import contextlib
+import functools
 import io
 import logging
 import os
+import shutil
 import sys
+import tempfile
 import threading
 import urllib.parse
 from typing import TYPE_CHECKING, Any
@@ -108,7 +112,7 @@ def login(
     }
     if not internal:
         _, hostname, port = _endpoint(host)
-        kwargs.update(host=hostname, port=port)
+        kwargs.update(host=hostname, port=port, cert_folder=_cert_folder())
         if api_key_value:
             kwargs["api_key_value"] = api_key_value
     if project:
@@ -158,15 +162,30 @@ def _external_options(host: str, api_key: str | None) -> dict[str, Any]:
     _, hostname, port = _endpoint(host)
     if port == 443 and "HOPSWORKS_PORT" in os.environ:
         port = int(os.environ["HOPSWORKS_PORT"])
-    options = {
+    return {
         "host": hostname,
         "port": port,
         "api_key_value": api_key,
         "trust_store_path": os.environ.get("HOPSWORKS_TRUST_STORE_PATH"),
+        "cert_folder": _cert_folder(),
     }
-    if "HOPSWORKS_CERT_FOLDER" in os.environ:
-        options["cert_folder"] = os.environ["HOPSWORKS_CERT_FOLDER"]
-    return options
+
+
+def _cert_folder() -> str:
+    """The client certificate folder: ``HOPSWORKS_CERT_FOLDER`` when set, else one of this process's own."""
+    return os.environ.get("HOPSWORKS_CERT_FOLDER") or _own_cert_folder()
+
+
+@functools.cache
+def _own_cert_folder() -> str:
+    """A client certificate folder for this process alone, removed when it exits.
+
+    The SDK deletes the certificates in its folder when its process exits.
+    Its default folder is shared by every process of one user in one project, so each `hops` call would delete the certificates a notebook of the same user is still reading.
+    """
+    folder = tempfile.mkdtemp(prefix="hops-certificates-")
+    atexit.register(shutil.rmtree, folder, ignore_errors=True)
+    return folder
 
 
 @contextlib.contextmanager

@@ -37,17 +37,15 @@ def transformation_list(ctx: click.Context) -> None:
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Could not list transformations: {exc}") from exc
 
-    rows = []
-    for tf in tfs or []:
-        udf = getattr(tf, "hopsworks_udf", None) or tf
-        rows.append(
-            [
-                getattr(tf, "id", "?"),
-                getattr(udf, "function_name", None) or getattr(tf, "name", "?"),
-                getattr(tf, "version", "-"),
-                _format_output_type(udf),
-            ]
-        )
+    rows = [
+        [
+            tf.id,
+            tf.hopsworks_udf.function_name,
+            tf.version,
+            ", ".join(tf.hopsworks_udf.return_types) or "-",
+        ]
+        for tf in tfs or []
+    ]
     output.print_table(["ID", "NAME", "VERSION", "OUTPUT TYPE"], rows)
 
 
@@ -192,12 +190,3 @@ def _load_udf(source: str, fn_name: str, origin: str) -> Any:
     if fn is None:
         raise click.ClickException(f"Function '{fn_name}' disappeared after import.")
     return fn
-
-
-def _format_output_type(udf: Any) -> str:
-    otype = getattr(udf, "output_type", None) or getattr(udf, "return_type", None)
-    if otype is None:
-        return "-"
-    if isinstance(otype, type):
-        return otype.__name__
-    return str(otype)

@@ -671,55 +671,30 @@ def _redeploy(a: Any, await_serving: bool = True) -> None:
         click.echo(url)
 
 
-def _monitoring_config(a: Any) -> Any:
-    return getattr(a, "monitoring_config", None) or getattr(a, "monitoringConfig", None)
+def _monitoring_config(a: Any) -> dict[str, Any]:
+    """The app's monitoring config as the SDK decamelized it; empty from servers that send none."""
+    return a._monitoring_config or {}
 
 
 def _monitoring_enabled(a: Any) -> bool:
-    config = _monitoring_config(a)
-    if not config:
-        return True
-    if isinstance(config, dict):
-        enabled = config.get("enabled")
-    else:
-        enabled = getattr(config, "enabled", None)
-    return enabled is not False
+    # The backend monitors an app unless its config turns monitoring off.
+    return _monitoring_config(a).get("enabled") is not False
 
 
 def _monitoring_routes(a: Any) -> list[dict[str, str | None]]:
-    config = _monitoring_config(a)
-    if not config:
-        return []
-    if isinstance(config, dict):
-        routes = config.get("routes") or []
-    else:
-        routes = getattr(config, "routes", None) or []
-    normalized: list[dict[str, str | None]] = []
-    for route in routes:
-        if isinstance(route, dict):
-            path = route.get("path") or route.get("route")
-            match_type = route.get("matchType") or route.get("match_type")
-        else:
-            path = getattr(route, "path", None)
-            match_type = getattr(route, "matchType", None) or getattr(
-                route, "match_type", None
-            )
-        if not path:
-            continue
-        normalized.append(
-            {"path": str(path), "matchType": str(match_type) if match_type else None}
-        )
-    return normalized
+    return [
+        {"path": route["path"], "matchType": route.get("match_type")}
+        for route in _monitoring_config(a).get("routes") or []
+        if route.get("path")
+    ]
 
 
 def _monitoring_state_text(a: Any) -> str:
-    if _monitoring_config(a) is None:
-        return "enabled"
     return "enabled" if _monitoring_enabled(a) else "disabled"
 
 
 def _monitoring_routes_text(a: Any) -> str:
-    if _monitoring_config(a) is not None and not _monitoring_enabled(a):
+    if not _monitoring_enabled(a):
         return "-"
     routes = _monitoring_routes(a)
     if not routes:

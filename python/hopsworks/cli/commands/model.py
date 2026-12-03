@@ -65,7 +65,8 @@ def model_info(ctx: click.Context, name: str, version: int | None) -> None:
         raise click.ClickException(f"Model '{name}' not found: {exc}") from exc
 
     if model is None:
-        raise click.ClickException(f"Model '{name}' not found.")
+        label = f"'{name}'" if version is None else f"'{name}' version {version}"
+        raise click.ClickException(f"Model {label} not found.")
 
     if output.JSON_MODE:
         output.print_json(_model_to_dict(model))

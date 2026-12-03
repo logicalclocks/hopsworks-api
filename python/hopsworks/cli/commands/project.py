@@ -112,7 +112,8 @@ def project_info(ctx: click.Context) -> None:
         ["Host", cfg.host or "?"],
         ["Project", getattr(project, "name", cfg.project or "?")],
         ["Project ID", str(getattr(project, "id", cfg.project_id or "?"))],
-        ["Feature store ID", str(cfg.feature_store_id or "?")],
+        # Looked up for the active project: a saved id belongs to the project last chosen with `project use`.
+        ["Feature store ID", str(_feature_store_id(project) or "?")],
         ["Mode", cfg.mode()],
     ]
     output.print_table(["FIELD", "VALUE"], rows)

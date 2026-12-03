@@ -341,10 +341,9 @@ def job_deploy(
         with contextlib.suppress(Exception):  # directory may already exist
             dataset.mkdir(dest_dir)
         try:
-            with output.sdk_progress():
-                uploaded = dataset.upload(
-                    local_path=script, upload_path=dest_dir, overwrite=overwrite
-                )
+            uploaded = dataset.upload(
+                local_path=script, upload_path=dest_dir, overwrite=overwrite
+            )
         except Exception as exc:  # noqa: BLE001
             raise click.ClickException(f"Could not upload script: {exc}") from exc
         config["appPath"] = uploaded or f"{dest_dir}/{os.path.basename(script)}"
@@ -354,8 +353,7 @@ def job_deploy(
 
     # Create or update the job.
     try:
-        with output.sdk_progress():
-            job = api.create_job(name=name, config=config)
+        job = api.create_job(name=name, config=config)
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Could not deploy job: {exc}") from exc
     output.success("✓ Deployed job %s (env=%s)", name, environment or "default")
@@ -364,8 +362,7 @@ def job_deploy(
     if cron:
         cron_expr = _expand_cron_alias(cron)
         try:
-            with output.sdk_progress():
-                job.schedule(cron_expression=cron_expr)
+            job.schedule(cron_expression=cron_expr)
         except Exception as exc:  # noqa: BLE001
             raise click.ClickException(f"Schedule failed: {exc}") from exc
         output.success("✓ Scheduled %s (%s)", name, cron_expr)
@@ -550,8 +547,7 @@ def job_backfill(
 
 def _submit(job: Any, action: str, **kwargs: Any) -> Any:
     try:
-        with output.sdk_progress():
-            execution = job.run(**kwargs)
+        execution = job.run(**kwargs)
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"{action} failed: {exc}") from exc
     if execution is None:
@@ -858,11 +854,11 @@ def job_schedule_info(ctx: click.Context, name: str) -> None:
     """
     job = _get_job(ctx, name)
     schedule = getattr(job, "job_schedule", None)
+    if output.JSON_MODE:
+        output.print_json(_schedule_to_dict(schedule) if schedule else None)
+        return
     if schedule is None:
         output.info("No schedule attached to %s.", name)
-        return
-    if output.JSON_MODE:
-        output.print_json(_schedule_to_dict(schedule))
         return
     rows = [
         ["Cron", getattr(schedule, "cron_expression", "-")],

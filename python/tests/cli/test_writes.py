@@ -453,16 +453,19 @@ def test_model_delete_requires_version(mock_project):
 
 
 def test_transformation_list(mock_project):
+    from hsfs.builtin_transformations import min_max_scaler
+    from hsfs.transformation_function import TransformationFunction
+
     fs = mock_project.get_feature_store.return_value
-    tf = mock.MagicMock()
-    tf.id, tf.version = 1, 2
-    udf = mock.MagicMock()
-    udf.function_name, udf.output_type = "min_max_scaler", float
-    tf.hopsworks_udf = udf
-    fs.get_transformation_functions.return_value = [tf]
+    fs.get_transformation_functions.return_value = [
+        TransformationFunction(
+            featurestore_id=67, hopsworks_udf=min_max_scaler, version=2, id=1
+        )
+    ]
     result = CliRunner().invoke(cli, ["transformation", "list"])
     assert result.exit_code == 0, result.output
     assert "min_max_scaler" in result.output
+    assert "double" in result.output
 
 
 # --- transformation create (file parsing) ----------------------------------

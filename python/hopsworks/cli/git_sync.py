@@ -31,7 +31,6 @@ keys, so the next push asks again and uploads afresh.
 from __future__ import annotations
 
 import contextlib
-import os
 import platform
 import shutil
 import subprocess
@@ -261,8 +260,6 @@ def _prefs() -> dict:
 
 def _save_prefs(**updates) -> None:
     """Merge ``updates`` into the ``[gitsync]`` table, preserving everything else."""
-    import tomli_w
-
     try:
         import tomllib
     except ImportError:  # pragma: no cover - 3.10 path
@@ -276,11 +273,7 @@ def _save_prefs(**updates) -> None:
     table.update({k: v for k, v in updates.items() if v is not None})
     existing["gitsync"] = table
     try:
-        fd = os.open(
-            str(config.CONFIG_PATH), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600
-        )
-        with os.fdopen(fd, "wb") as f:
-            tomli_w.dump(existing, f)
+        config._write_toml(existing)
     except OSError as exc:
         # A dropped preference means the consent prompt comes back next push;
         # say why instead of looking like the answer was never given.
@@ -296,8 +289,6 @@ def forget_prefs() -> bool:
     Returns:
         Whether anything was remembered.
     """
-    import tomli_w
-
     try:
         import tomllib
     except ImportError:  # pragma: no cover - 3.10 path
@@ -309,9 +300,7 @@ def forget_prefs() -> bool:
         return False
     if not existing.pop("gitsync", None):
         return False
-    fd = os.open(str(config.CONFIG_PATH), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as f:
-        tomli_w.dump(existing, f)
+    config._write_toml(existing)
     return True
 
 

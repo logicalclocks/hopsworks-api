@@ -15,10 +15,14 @@ import json
 import random
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import click
 from hopsworks.cli import joinspec, lineage, output, session, versions
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 @click.group("fg")
@@ -237,8 +241,7 @@ def fg_preview(
         if n == 0:
             output.print_table(wanted or [f.name for f in fg.features], [])
             return
-        with output.sdk_progress():
-            shown = query.show(n, online=online)
+        shown = query.show(n, online=online)
         # The Python engine returns a DataFrame; the online vector-index path
         # returns plain rows, which take the selected features' names.
         df = (
@@ -401,8 +404,9 @@ def _get_fg(
             f"Feature group '{name}' exists in multiple shared stores: {names}. "
             "Choose one with `hops fg --featurestore STORE`."
         )
+    label = f"'{name}'" if version is None else f"'{name}' version {version}"
     raise click.ClickException(
-        f"Feature group '{name}' not found in any accessible feature store."
+        f"Feature group {label} not found in any accessible feature store."
     )
 
 
@@ -793,16 +797,19 @@ def fg_insert(
 
     if generate is not None and generate > 0:
         df = _generate_dataframe(fg, generate)
-    elif file_path:
-        path = Path(file_path)
-        df = pd.read_csv(path) if path.suffix.lower() == ".csv" else pd.read_json(path)
     else:
-        data = sys.stdin.read()
-        if not data.strip():
-            raise click.ClickException(
-                "No data provided. Pass --file, --generate N, or pipe JSON on stdin."
-            )
-        df = pd.DataFrame(json.loads(data))
+        if file_path and Path(file_path).suffix.lower() == ".csv":
+            # Text cells keep integers beyond 2**53 exact until the schema types them.
+            df = pd.read_csv(file_path, dtype=str)
+        else:
+            data = Path(file_path).read_text() if file_path else sys.stdin.read()
+            if not data.strip():
+                raise click.ClickException(
+                    "No data provided. Pass --file, --generate N, or pipe JSON on stdin."
+                )
+            # Python values keep integers beyond 2**53 exact until the schema types them.
+            df = pd.DataFrame(json.loads(data), dtype=object)
+        df = _conform_to_schema(df, fg).infer_objects()
 
     options: dict[str, Any] = {
         "write_options": {"start_offline_materialization": False} if online else None
@@ -812,8 +819,7 @@ def fg_insert(
             if not fg.online_enabled:
                 raise ValueError(f"Feature group '{name}' is not online-enabled.")
             options["storage"] = "online"
-        with output.sdk_progress():
-            job, _ = fg.insert(df, **options)
+        job, _ = fg.insert(df, **options)
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Insert failed: {exc}") from exc
 
@@ -822,6 +828,106 @@ def fg_insert(
         output.info("Materialization job: %s", getattr(job, "name", "?"))
     if output.JSON_MODE:
         output.print_json({"rows": len(df), "feature_group": getattr(fg, "name", name)})
+
+
+def _conform_to_schema(df: Any, fg: Any) -> Any:
+    """Type the columns of a CSV or JSON load as the feature group's schema declares them.
+
+    Neither format carries the types a feature group needs: CSV cells are text, and JSON has no timestamps and turns nullable integers and booleans into floats.
+    Columns the schema does not name are left as they are, so the SDK reports them.
+
+    Args:
+        df: The loaded rows.
+        fg: The feature group the rows go into.
+
+    Returns:
+        The rows, with each schema column converted to its feature type.
+
+    Raises:
+        click.ClickException: If a value cannot be read as its feature's type.
+    """
+    import pandas as pd  # noqa: PLC0415 - pandas import cost is high
+
+    types = {f.name.lower(): str(f.type).lower() for f in fg.columns or []}
+    for column in df.columns:
+        feature_type = types.get(str(column).lower())
+        if feature_type is None:
+            continue
+        try:
+            df[column] = _as_feature_type(df[column], feature_type, pd)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise click.ClickException(
+                f"Column '{column}' does not hold {feature_type} values: {exc}"
+            ) from exc
+    return df
+
+
+_INTEGER_DTYPES = {
+    "bigint": "Int64",
+    "int": "Int32",
+    "smallint": "Int16",
+    "tinyint": "Int8",
+}
+_TRUE = {"true", "1", "yes"}
+_FALSE = {"false", "0", "no"}
+
+
+def _as_feature_type(values: Any, feature_type: str, pd: Any) -> Any:
+    """One column converted to a Hopsworks feature type; types the conversion does not know pass through."""
+
+    def each(convert: Callable[[Any], Any]) -> list[Any]:
+        return [None if _is_missing(value, pd) else convert(value) for value in values]
+
+    if feature_type in _INTEGER_DTYPES:
+        # Python integers keep values beyond 2**53 exact, where a float column would round them.
+        return pd.array(each(_exact_int), dtype=_INTEGER_DTYPES[feature_type])
+    if feature_type in ("double", "float"):
+        dtype = "float64" if feature_type == "double" else "float32"
+        return pd.Series(each(float), index=values.index, dtype=dtype)
+    if feature_type == "boolean":
+        return pd.array(each(_boolean), dtype="boolean")
+    if feature_type == "string":
+        return pd.Series(each(str), index=values.index, dtype=object)
+    if feature_type in ("timestamp", "date"):
+        stamps = pd.to_datetime(
+            pd.Series(each(_timestamp_text), index=values.index), format="ISO8601"
+        )
+        return stamps.dt.date if feature_type == "date" else stamps
+    return values
+
+
+def _is_missing(value: Any, pd: Any) -> bool:
+    return value is None or (pd.api.types.is_scalar(value) and pd.isna(value))
+
+
+def _exact_int(value: Any) -> int:
+    if isinstance(value, float) and not value.is_integer():
+        raise ValueError(f"{value!r} is not a whole number")
+    return int(value)
+
+
+def _boolean(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in _TRUE or text == "1.0":
+        return True
+    if text in _FALSE or text == "0.0":
+        return False
+    raise ValueError(f"{value!r} is not a boolean")
+
+
+def _timestamp_text(value: Any) -> str:
+    """A timestamp as ISO 8601 text; JSON numbers are epoch milliseconds, as pandas writes them."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        from datetime import datetime, timezone  # noqa: PLC0415
+
+        return (
+            datetime.fromtimestamp(value / 1000, tz=timezone.utc)
+            .replace(tzinfo=None)
+            .isoformat()
+        )
+    return str(value)
 
 
 @fg_group.command("derive")
@@ -1405,7 +1511,7 @@ def _build_embedding(spec: str) -> tuple[Any, Any]:
     """Parse ``--embedding`` into an ``(EmbeddingIndex, Feature)`` pair.
 
     Args:
-        spec: ``col:dim[:metric]`` where metric defaults to ``cosine``.
+        spec: ``col:dim[:metric]``, where metric is ``l2_norm``, ``cosine`` (the default) or ``dot_product``.
 
     Returns:
         Tuple of the EmbeddingIndex to attach to the FG and the array feature.
@@ -1422,13 +1528,21 @@ def _build_embedding(spec: str) -> tuple[Any, Any]:
     except ValueError as exc:
         raise click.BadParameter(f"Embedding dim must be int: {exc}") from exc
     metric = parts[2].strip() if len(parts) >= 3 else "cosine"
-    from hsfs.embedding import EmbeddingFeature, EmbeddingIndex  # noqa: PLC0415
+    from hsfs.embedding import EmbeddingIndex, SimilarityFunctionType  # noqa: PLC0415
     from hsfs.feature import Feature  # noqa: PLC0415
 
-    index = EmbeddingIndex()
-    index.add_embedding(
-        EmbeddingFeature(name=col, dimension=dim, similarity_function_type=metric)
+    metrics = (
+        SimilarityFunctionType.L2,
+        SimilarityFunctionType.COSINE,
+        SimilarityFunctionType.DOT_PRODUCT,
     )
+    if metric not in metrics:
+        raise click.BadParameter(
+            f"Embedding metric must be one of {', '.join(metrics)}, got '{metric}'.",
+            param_hint="--embedding",
+        )
+    index = EmbeddingIndex()
+    index.add_embedding(col, dim, similarity_function_type=metric)
     feature = Feature(col, "array<float>")
     return index, feature
 

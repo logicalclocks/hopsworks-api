@@ -1,0 +1,418 @@
+"""What ``hops factory system delete`` does with each kind of asset, and with the system's repository and code."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from unittest import mock
+
+import click
+import hopsworks  # noqa: F401 - loads hsml in the order its modules need
+import pytest
+import requests
+from hopsworks.cli import teardown
+from hopsworks_common.client.exceptions import RestAPIError
+from hopsworks_common.core import rest
+from hsfs import feature_store
+
+
+def _rest_error(status):
+    response = requests.Response()
+    response.status_code = status
+    response._content = json.dumps({"errorMsg": "failed"}).encode()
+    return RestAPIError("https://h.example/hopsworks-api/api", response)
+
+
+NOT_FOUND = _rest_error(404)
+BROKEN = _rest_error(500)
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected"),
+    [
+        (NOT_FOUND, True),
+        (RuntimeError("Feature view Not Found"), True),
+        (BROKEN, False),
+    ],
+)
+def test_what_counts_as_already_gone(exc, expected):
+    assert teardown._missing(exc) is expected
+
+
+# region inventory
+
+
+def test_the_inventory_names_each_asset_once_and_reads_models_named_with_a_version():
+    doc = {
+        "training": {
+            "model": "churn_model v2",
+            "pipeline": {"job": "train"},
+            "evaluation": {"model": "the best one"},
+        },
+        "inference": {"batch": {"job": "train"}},
+    }
+    assert [str(a) for a in teardown.inventory(doc, "churn")] == [
+        "job train",
+        "jobs churn-* (any not named above)",
+        "model churn_model",
+        "directory Resources/churn",
+    ]
+
+
+def test_a_layer_references_only_sources_given_as_mappings():
+    doc = {
+        "layer": {"kind": "silver"},
+        "sources": ["raw_orders v1", {"name": "orders", "version": 2}],
+    }
+    assert teardown.Asset("feature group", "orders", 2) in teardown._references(doc)
+
+
+# endregion
+
+# region deleter
+
+
+@pytest.fixture
+def project():
+    project = mock.Mock(name="Project")
+    project.get_feature_store.return_value = mock.Mock(spec=feature_store.FeatureStore)
+    return project
+
+
+def _fs(project):
+    return project.get_feature_store.return_value
+
+
+def _item(description=""):
+    item = mock.Mock()
+    item.description = description
+    return item
+
+
+def test_a_deployment_is_deleted_by_force(project):
+    deployment = _item()
+    project.get_model_serving.return_value.get_deployment.return_value = deployment
+    assert teardown.Deleter(project).delete(teardown.Asset("deployment", "d")) == (
+        "deleted"
+    )
+    deployment.delete.assert_called_once_with(force=True)
+
+
+@pytest.mark.parametrize(
+    ("models", "outcome"), [([_item()], "deleted"), (None, "gone")]
+)
+def test_every_version_of_a_model_is_deleted(project, models, outcome):
+    project.get_model_registry.return_value.get_models.return_value = models
+    assert teardown.Deleter(project).delete(teardown.Asset("model", "m")) == outcome
+
+
+@pytest.mark.parametrize(
+    ("kind", "lookup"),
+    [
+        ("job", lambda p: p.get_job_api.return_value.get_job),
+        ("feature view", lambda p: _fs(p).get_feature_views),
+        ("feature group", lambda p: _fs(p).get_feature_group),
+    ],
+)
+def test_a_lookup_that_finds_nothing_is_gone_and_one_that_fails_raises(
+    project, kind, lookup
+):
+    asset = teardown.Asset(kind, "a", 1 if kind == "feature group" else None)
+    lookup(project).side_effect = NOT_FOUND
+    assert teardown.Deleter(project).delete(asset) == "gone"
+    lookup(project).side_effect = BROKEN
+    with pytest.raises(RestAPIError):
+        teardown.Deleter(project).delete(asset)
+
+
+def test_feature_views_and_a_versioned_group_are_deleted(project):
+    view, group = _item(), _item()
+    _fs(project).get_feature_views.return_value = [view]
+    _fs(project).get_feature_group.return_value = group
+    deleter = teardown.Deleter(project)
+    assert deleter.delete(teardown.Asset("feature view", "v")) == "deleted"
+    assert deleter.delete(teardown.Asset("feature group", "g", 3)) == "deleted"
+    _fs(project).get_feature_group.assert_called_once_with("g", 3)
+    view.delete.assert_called_once_with()
+    group.delete.assert_called_once_with()
+
+
+LOGGING_JOB = "fraud_fv_1_log_1_offline_fg_materialization"
+
+
+@pytest.mark.parametrize(
+    ("view", "outcome"),
+    [
+        (NOT_FOUND, "deleted"),
+        (_item("built by churn"), "deleted"),
+        (_item("built by others"), "kept job"),
+    ],
+)
+def test_a_logging_job_goes_unless_its_view_is_another_systems(project, view, outcome):
+    job = _item()
+    project.get_job_api.return_value.get_job.return_value = job
+    if isinstance(view, Exception):
+        _fs(project).get_feature_view.side_effect = view
+    else:
+        _fs(project).get_feature_view.return_value = view
+    asset = teardown.Asset("job", LOGGING_JOB, owned_by="churn")
+    assert teardown.Deleter(project).delete(asset).startswith(outcome)
+    assert job.delete.called is (outcome == "deleted")
+
+
+def test_a_logging_job_whose_view_cannot_be_read_is_kept(project):
+    project.get_job_api.return_value.get_job.return_value = _item()
+    _fs(project).get_feature_view.side_effect = BROKEN
+    with pytest.raises(RestAPIError):
+        teardown.Deleter(project).delete(
+            teardown.Asset("job", LOGGING_JOB, owned_by="churn")
+        )
+
+
+MONITORING_JOB = "orders_1_run_fm_drift"
+
+
+def test_a_monitoring_job_without_a_readable_configuration_is_deleted_itself(project):
+    job = _item()
+    project.get_job_api.return_value.get_job.return_value = job
+    _fs(project).get_feature_view.side_effect = NOT_FOUND
+    group = _fs(project).get_feature_group.return_value
+    group.get_feature_monitoring_configs.side_effect = NOT_FOUND
+    assert teardown.Deleter(project).delete(teardown.Asset("job", MONITORING_JOB)) == (
+        "deleted"
+    )
+    job.delete.assert_called_once_with()
+
+
+@pytest.mark.parametrize("failing", ["owner", "configs"])
+def test_a_monitoring_lookup_that_fails_stops_the_delete(project, failing):
+    project.get_job_api.return_value.get_job.return_value = _item()
+    view = _fs(project).get_feature_view
+    if failing == "owner":
+        view.side_effect = BROKEN
+    else:
+        view.return_value.get_feature_monitoring_configs.side_effect = BROKEN
+    with pytest.raises(RestAPIError):
+        teardown.Deleter(project).delete(teardown.Asset("job", MONITORING_JOB))
+
+
+@pytest.fixture
+def storage_connectors(monkeypatch):
+    send = mock.Mock()
+    monkeypatch.setattr(rest, "_send_request", send)
+    monkeypatch.setattr(rest, "_project_path", lambda *tail: ["project", 119, *tail])
+    return send
+
+
+def test_a_created_data_source_is_deleted(project, storage_connectors):
+    _fs(project).id = 67
+    assert teardown.Deleter(project).delete(teardown.Asset("data source", "s3")) == (
+        "deleted"
+    )
+    storage_connectors.assert_called_once_with(
+        "DELETE", ["project", 119, "featurestores", 67, "storageconnectors", "s3"]
+    )
+
+
+def test_a_data_source_with_an_owner_to_prove_is_kept(project, storage_connectors):
+    asset = teardown.Asset("data source", "s3", owned_by="churn")
+    assert teardown.Deleter(project).delete(asset).startswith("kept data source s3")
+    storage_connectors.assert_not_called()
+
+
+def test_a_data_source_delete_that_fails_raises_unless_it_is_gone(
+    project, storage_connectors
+):
+    asset = teardown.Asset("data source", "s3")
+    storage_connectors.side_effect = NOT_FOUND
+    assert teardown.Deleter(project).delete(asset) == "gone"
+    storage_connectors.side_effect = BROKEN
+    with pytest.raises(RestAPIError):
+        teardown.Deleter(project).delete(asset)
+
+
+@pytest.mark.parametrize("present", [True, False])
+def test_environments_and_directories_are_deleted_when_present(project, present):
+    env_api = project.get_environment_api.return_value
+    env_api.get_environment.return_value = _item() if present else None
+    project.get_dataset_api.return_value.exists.return_value = present
+    deleter = teardown.Deleter(project)
+    expected = "deleted" if present else "gone"
+    assert deleter.delete(teardown.Asset("environment", "churn-env")) == expected
+    assert deleter.delete(teardown.Asset("directory", "Resources/churn")) == expected
+    assert project.get_dataset_api.return_value.remove.called is present
+
+
+# endregion
+
+# region repository
+
+
+def _completed(returncode=0, stdout="", stderr=""):
+    return subprocess.CompletedProcess([], returncode, stdout=stdout, stderr=stderr)
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("https://[broken/o/r", None),
+        ("https://github.com/o/r/extra", None),
+        ("https://github.com/o/..", None),
+        ("ssh://git@-host/o/r", None),
+        ("ssh://us%20er@host/o/r", None),
+        ("https://ghe.example:8443/o/r.git", ("ghe.example:8443", "o", "r")),
+        ("ssh://git@ghe.example:2222/o/r", ("ssh://ghe.example:2222", "o", "r")),
+    ],
+)
+def test_repository_identity(monkeypatch, url, expected):
+    monkeypatch.setattr(teardown.shutil, "which", lambda name: None)
+    assert teardown.git_repository(url) == expected
+
+
+def test_an_ssh_configuration_that_cannot_be_read_stops_the_delete(monkeypatch):
+    monkeypatch.setattr(teardown.shutil, "which", lambda name: "/bin/ssh")
+    monkeypatch.setattr(
+        teardown.subprocess,
+        "run",
+        mock.Mock(side_effect=subprocess.CalledProcessError(255, "ssh")),
+    )
+    with pytest.raises(click.ClickException, match="Cannot resolve the SSH"):
+        teardown.git_repository("git@work:o/r.git")
+
+
+@pytest.fixture
+def github(monkeypatch):
+    """No gh, no token in the environment and no git credential, unless a test adds one."""
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.setattr(teardown.shutil, "which", lambda name: None)
+    run = mock.Mock(return_value=_completed())
+    monkeypatch.setattr(teardown.subprocess, "run", run)
+    response = mock.Mock(spec=requests.Response)
+    response.status_code, response.content = 204, b""
+    send = mock.Mock(return_value=response)
+    monkeypatch.setattr(requests, "request", send)
+    return run, send
+
+
+@pytest.mark.parametrize(
+    ("stdout", "expected"),
+    [
+        ("HTTP/2.0 204 No Content\r\nX: y\r\n\r\n", (204, None)),
+        ('HTTP/2.0 200 OK\r\n\r\n{"full_name": "o/r"}', (200, {"full_name": "o/r"})),
+    ],
+)
+def test_github_through_gh(github, monkeypatch, stdout, expected):
+    run, send = github
+    monkeypatch.setattr(teardown.shutil, "which", lambda name: "/bin/gh")
+    run.return_value = _completed(stdout=stdout)
+    assert teardown._github("github.com", "DELETE", "repos/o/r") == expected
+    assert run.call_args.args[0][:3] == ["gh", "api", "--hostname"]
+    send.assert_not_called()
+
+
+def test_github_with_a_token_when_gh_is_not_logged_in(github, monkeypatch):
+    run, send = github
+    monkeypatch.setattr(teardown.shutil, "which", lambda name: "/bin/gh")
+    run.return_value = _completed(stdout="")
+    monkeypatch.setenv("GH_TOKEN", "fixture-token")
+    assert teardown._github("github.com", "DELETE", "repos/o/r") == (204, None)
+    assert send.call_args.args == ("DELETE", "https://api.github.com/repos/o/r")
+    assert send.call_args.kwargs["headers"]["Authorization"] == "Bearer fixture-token"
+
+
+def test_github_enterprise_with_the_git_credential(github):
+    run, send = github
+    run.return_value = _completed(stdout="protocol=https\nhost=ghe\npassword=cred\n")
+    send.return_value.status_code, send.return_value.content = 200, b"{}"
+    send.return_value.json.return_value = {"ok": True}
+    assert teardown._github("ghe.example", "GET", "repos/o/r") == (200, {"ok": True})
+    assert send.call_args.args[1] == "https://ghe.example/api/v3/repos/o/r"
+    assert run.call_args.args[0] == ["git", "credential", "fill"]
+
+
+def test_github_without_any_access_says_how_to_get_it(github):
+    with pytest.raises(RuntimeError, match="gh auth login"):
+        teardown._github("github.com", "DELETE", "repos/o/r")
+
+
+ALONE = {
+    "system": {
+        "repo": {"url": "https://github.com/o/hops-churn", "branch": "hops/churn"}
+    }
+}
+
+
+@pytest.fixture
+def remote(monkeypatch):
+    git = mock.Mock(return_value=_completed())
+    monkeypatch.setattr(teardown, "_git", git)
+    return git
+
+
+@pytest.mark.parametrize(
+    ("stderr", "outcome"),
+    [("ERROR: Repository not found.", "gone"), ("Permission denied", None)],
+)
+def test_a_repository_that_cannot_be_listed(remote, stderr, outcome):
+    remote.return_value = _completed(returncode=128, stderr=stderr)
+    if outcome:
+        assert teardown.delete_repo(ALONE, "churn", "p") == outcome
+    else:
+        with pytest.raises(RuntimeError, match="could not read o/hops-churn"):
+            teardown.delete_repo(ALONE, "churn", "p")
+
+
+def test_a_branch_that_cannot_be_deleted_stops_the_delete(remote):
+    remote.side_effect = [
+        _completed(stdout="a\trefs/heads/hops/churn\nb\trefs/heads/hops/other\n"),
+        _completed(returncode=1, stderr="protected branch"),
+    ]
+    with pytest.raises(RuntimeError, match="could not delete hops/churn: protected"):
+        teardown.delete_repo(ALONE, "churn", "p")
+
+
+def test_an_unrelated_peer_does_not_keep_the_repository(remote, monkeypatch):
+    monkeypatch.setattr(teardown, "_github", lambda *args: (204, None))
+    peers = [("https://github.com/o/elsewhere", {"system": {}})]
+    assert teardown.delete_repo(ALONE, "churn", "p", peers=peers) == "deleted"
+
+
+@pytest.mark.parametrize(
+    ("status", "outcome"),
+    [(404, "gone"), (403, "delete_repo scope"), (500, "HTTP 500")],
+)
+def test_github_answers_to_a_repository_delete(remote, monkeypatch, status, outcome):
+    monkeypatch.setattr(teardown, "_github", lambda *args: (status, None))
+    if status == 404:
+        assert teardown.delete_repo(ALONE, "churn", "p") == outcome
+    else:
+        with pytest.raises(RuntimeError, match=outcome):
+            teardown.delete_repo(ALONE, "churn", "p")
+
+
+def test_a_repository_on_a_custom_ssh_port_is_not_deleted_through_the_api(
+    remote, monkeypatch
+):
+    monkeypatch.setattr(teardown.shutil, "which", lambda name: None)
+    doc = {"system": {"repo": {"url": "ssh://git@github.com:2222/o/hops-churn"}}}
+    with pytest.raises(RuntimeError, match="nonstandard SSH port"):
+        teardown.delete_repo(doc, "churn", "p")
+    assert remote.call_args.args[-1] == "ssh://git@github.com:2222/o/hops-churn"
+
+
+def test_no_code_directory_is_already_gone():
+    assert teardown.delete_code(None) == "gone"
+
+
+def test_a_failed_code_delete_that_kept_the_record_raises(tmp_path, monkeypatch):
+    (tmp_path / "system.yaml").write_text("system: {}\n")
+    monkeypatch.setattr(
+        teardown.shutil, "rmtree", mock.Mock(side_effect=PermissionError("busy"))
+    )
+    with pytest.raises(PermissionError):
+        teardown.delete_code(tmp_path)
+    assert (tmp_path / "system.yaml").read_text() == "system: {}\n"
+
+
+# endregion

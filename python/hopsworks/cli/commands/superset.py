@@ -72,7 +72,7 @@ def superset_dataset_info(ctx: click.Context, dataset_id: int) -> None:
 )
 @click.option("--schema", help="Schema the table lives in.")
 @click.option("--sql", help="SQL query for a virtual dataset.")
-@click.option("--description", default="", help="Free-form description.")
+@click.option("--description", help="Free-form description.")
 @click.pass_context
 def superset_dataset_create(
     ctx: click.Context,
@@ -80,7 +80,7 @@ def superset_dataset_create(
     table_name: str,
     schema: str | None,
     sql: str | None,
-    description: str,
+    description: str | None,
 ) -> None:
     """Create a Superset dataset.
 
@@ -92,16 +92,24 @@ def superset_dataset_create(
         sql: Optional SQL for a virtual dataset.
         description: Description.
     """
+    api = _api(ctx)
     try:
-        result = _api(ctx).create_dataset(
-            database_id=database_id,
-            table_name=table_name,
-            schema=schema,
-            sql=sql,
-            description=description,
+        result = api.create_dataset(
+            database_id=database_id, table_name=table_name, schema=schema, sql=sql
         )
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Create dataset failed: {exc}") from exc
+    if description is not None:
+        # Superset refuses a description on create, so it is set on the new dataset.
+        try:
+            api.update_dataset(_id(result), description=description)
+        except Exception as exc:  # noqa: BLE001
+            raise click.ClickException(
+                f"Created dataset {_id(result)}, but could not set its description: {exc}"
+            ) from exc
+    if output.JSON_MODE:
+        output.print_json(result)
+        return
     output.success("✓ Created Superset dataset (id=%s)", _id(result))
 
 
@@ -202,6 +210,9 @@ def superset_chart_create(
         )
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Create chart failed: {exc}") from exc
+    if output.JSON_MODE:
+        output.print_json(result)
+        return
     output.success("✓ Created Superset chart (id=%s)", _id(result))
 
 
@@ -452,6 +463,9 @@ def superset_dashboard_create(
         )
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Create dashboard failed: {exc}") from exc
+    if output.JSON_MODE:
+        output.print_json(result)
+        return
     output.success("✓ Created Superset dashboard %s (id=%s)", title, _id(result))
 
 

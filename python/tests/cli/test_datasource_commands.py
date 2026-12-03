@@ -1,0 +1,846 @@
+"""CliRunner tests for the ``hops datasource`` read, delete, sync and SharePoint paths beyond test_datasource."""
+
+from __future__ import annotations
+
+import json
+from unittest import mock
+
+import pytest
+from click.testing import CliRunner
+from hopsworks.cli.commands import datasource as ds
+from hopsworks.cli.main import cli
+from hopsworks_common.client.exceptions import PlatformIntelligenceException
+from hopsworks_common.core import rest
+from hsfs import storage_connector as sc_mod
+from hsfs.core.data_source import DataSource
+from hsfs.core.data_source_data import DataSourceData
+from hsfs.core.files_ingestion import FilesIngestionJob
+from hsfs.core.inferred_metadata import InferredMetadata
+from hsfs.core.sharepoint_sync import SharePointSync
+
+
+@pytest.fixture
+def fs(mock_project):
+    return mock_project.get_feature_store.return_value
+
+
+@pytest.fixture
+def data_source(fs):
+    source = mock.create_autospec(DataSource, instance=True)
+    fs.get_data_source.return_value = source
+    return source
+
+
+def _connector(data_source, cls, type_=None):
+    sc = mock.create_autospec(cls, instance=True)
+    if type_:
+        sc.type = type_
+    data_source.storage_connector = sc
+    return sc
+
+
+@pytest.fixture
+def send(monkeypatch):
+    """The REST transport; a test sets its return value or side effect."""
+    request = mock.Mock(return_value={})
+    monkeypatch.setattr(rest, "_send_request", request)
+    monkeypatch.setattr(rest, "_project_path", lambda *parts: list(parts))
+    return request
+
+
+def _run(*args, stdin=None):
+    return CliRunner().invoke(cli, list(args), input=stdin)
+
+
+# region list and info
+
+
+@pytest.mark.parametrize(
+    ("payload", "names"),
+    [
+        ([{"name": "a"}], ["a"]),
+        ({"items": [{"name": "b"}], "count": 1}, ["b"]),
+        ({"count": 0}, []),
+        (None, []),
+    ],
+)
+def test_list_reads_any_envelope(fs, send, payload, names):
+    send.return_value = payload
+    result = _run("--json", "datasource", "list")
+    assert result.exit_code == 0, result.output
+    assert [row["NAME"] for row in json.loads(result.stdout)] == names
+    assert send.call_args.args == (
+        "GET",
+        ["featurestores", 67, "storageconnectors"],
+    )
+
+
+def test_list_without_a_feature_store_id_is_empty(fs, send):
+    fs.id = None
+    result = _run("--json", "datasource", "list")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == []
+    send.assert_not_called()
+
+
+def test_list_reports_a_failed_request(fs, send):
+    send.side_effect = RuntimeError("503")
+    result = _run("datasource", "list")
+    assert result.exit_code == 1
+    assert "Could not list connectors: 503" in result.output
+
+
+LOOKUPS = [
+    ["info"],
+    ["delete", "--yes"],
+    ["databases"],
+    ["tables"],
+    ["preview", "users"],
+    ["infer-metadata", "users"],
+    ["labels"],
+    ["sync-jobs"],
+    ["files-jobs"],
+    ["credentials", "show"],
+]
+
+
+@pytest.mark.parametrize("args", LOOKUPS, ids=lambda args: args[0])
+def test_an_unknown_data_source_is_not_found(fs, send, args):
+    """The SDK answers an unknown name with a data source without a connector."""
+    fs.get_data_source.return_value = DataSource(storage_connector=None)
+    command = args[:2] if args[0] == "credentials" else args[:1]
+    result = _run("datasource", *command, "nope", *args[len(command) :])
+    assert result.exit_code == 1
+    assert "Data source 'nope' not found." in result.output
+    send.assert_not_called()
+
+
+@pytest.mark.parametrize("args", LOOKUPS, ids=lambda args: args[0])
+def test_a_failed_lookup_names_the_data_source(fs, send, args):
+    fs.get_data_source.side_effect = RuntimeError("no such connector")
+    command = args[:2] if args[0] == "credentials" else args[:1]
+    result = _run("datasource", *command, "nope", *args[len(command) :])
+    assert result.exit_code == 1
+    assert "Data source 'nope' not found: no such connector" in result.output
+    send.assert_not_called()
+
+
+def test_info_json_of_a_connector_without_to_dict_shows_its_basic_fields(fs):
+    plain = mock.Mock(spec=["id", "name", "description"])
+    plain.id, plain.name, plain.description = 3, "x", "d"
+    fs.get_data_source.return_value = mock.Mock(storage_connector=plain)
+    result = _run("--json", "datasource", "info", "x")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {
+        "id": 3,
+        "name": "x",
+        "type": "Mock",
+        "description": "d",
+    }
+
+
+# region delete
+
+
+@pytest.mark.parametrize(
+    ("args", "stdin"), [(["--yes"], None), ([], "y\n"), (["--json"], None)]
+)
+def test_delete_sends_the_delete_request(fs, send, args, stdin):
+    result = _run("datasource", "delete", "s3_src", *args, stdin=stdin)
+    assert result.exit_code == 0, result.output
+    send.assert_called_once_with(
+        "DELETE", ["featurestores", 67, "storageconnectors", "s3_src"]
+    )
+
+
+def test_delete_declined_sends_nothing(fs, send):
+    result = _run("datasource", "delete", "s3_src", stdin="n\n")
+    assert result.exit_code == 1
+    send.assert_not_called()
+
+
+def test_delete_reports_a_failed_request(fs, send):
+    send.side_effect = RuntimeError("in use")
+    result = _run("datasource", "delete", "s3_src", "--yes")
+    assert result.exit_code == 1
+    assert "Delete failed: in use" in result.output
+
+
+# region databases, tables, preview
+
+
+@pytest.mark.parametrize(
+    ("json_args", "check"),
+    [
+        ([], lambda out: "DATABASE" in out and "SALES" in out),
+        (["--json"], lambda out: json.loads(out) == ["SALES", "HR"]),
+    ],
+)
+def test_databases_lists_them(data_source, json_args, check):
+    data_source.get_databases.return_value = ["SALES", "HR"]
+    result = _run(*json_args, "datasource", "databases", "sf")
+    assert result.exit_code == 0, result.output
+    assert check(result.stdout)
+
+
+@pytest.mark.parametrize(
+    ("command", "method", "message"),
+    [
+        ("databases", "get_databases", "Could not list databases: denied"),
+        ("tables", "get_tables", "Could not list tables: denied"),
+    ],
+)
+def test_reads_report_failures(data_source, command, method, message):
+    getattr(data_source, method).side_effect = RuntimeError("denied")
+    result = _run("datasource", command, "sf")
+    assert result.exit_code == 1
+    assert message in result.output
+
+
+def test_tables_fall_back_to_the_requested_database(data_source):
+    data_source.get_tables.return_value = [
+        DataSource(table="orders", database="SALES"),
+        DataSource(table="users"),
+        DataSource(),
+    ]
+    result = _run("--json", "datasource", "tables", "sf", "--database", "DB")
+    assert result.exit_code == 0, result.output
+    data_source.get_tables.assert_called_once_with(database="DB")
+    assert [(r["TABLE"], r["DATABASE"]) for r in json.loads(result.stdout)] == [
+        ("orders", "SALES"),
+        ("users", "DB"),
+        ("?", "DB"),
+    ]
+
+
+def test_tables_without_a_database_show_a_dash(data_source):
+    data_source.get_tables.return_value = [DataSource(table="users")]
+    result = _run("datasource", "tables", "sf")
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines()[2].split() == ["users", "-"]
+
+
+def _listed(data_source, *tables):
+    """Tables the data source lists, each read back as *data*."""
+    listed = []
+    for name, data in tables:
+        table = mock.create_autospec(DataSource, instance=True)
+        table.table = name
+        table.get_data.return_value = data
+        listed.append(table)
+    data_source.get_tables.return_value = listed
+    return listed
+
+
+# The backend's reply: its preview object holds rows of column and value pairs, a null as "".
+PREVIEW = {
+    "features": [{"name": "id", "type": "bigint"}, {"name": "city", "type": "string"}],
+    "preview": {
+        "preview": [
+            {
+                "values": [
+                    {"value0": "id", "value1": "1"},
+                    {"value0": "city", "value1": "Oslo"},
+                ]
+            },
+            {
+                "values": [
+                    {"value0": "id", "value1": "2"},
+                    {"value0": "city", "value1": ""},
+                ]
+            },
+        ]
+    },
+}
+
+
+def test_preview_reads_the_named_table(data_source):
+    _, users = _listed(
+        data_source,
+        ("orders", None),
+        ("users", DataSourceData.from_response_json(PREVIEW)),
+    )
+    result = _run("--json", "datasource", "preview", "sf", "users", "--database", "DB")
+    assert result.exit_code == 0, result.output
+    data_source.get_tables.assert_called_once_with(database="DB")
+    users.get_data.assert_called_once_with()
+    assert json.loads(result.stdout) == {
+        "features": [
+            {"name": "id", "type": "bigint"},
+            {"name": "city", "type": "string"},
+        ],
+        "rows": [{"id": "1", "city": "Oslo"}, {"id": "2", "city": ""}],
+    }
+
+
+def test_preview_shows_the_rows_as_a_table(data_source):
+    _listed(data_source, ("users", DataSourceData.from_response_json(PREVIEW)))
+    result = _run("datasource", "preview", "sf", "users")
+    assert result.exit_code == 0, result.output
+    lines = result.output.splitlines()
+    assert lines[0].split() == ["id", "city"]
+    assert lines[2].split() == ["1", "Oslo"]
+
+
+def test_preview_of_an_empty_reply_has_no_rows(data_source):
+    _listed(data_source, ("users", None))
+    result = _run("--json", "datasource", "preview", "sf", "users")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {"features": [], "rows": []}
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["absent"], "Table 'absent' not found in connector 'sf'"),
+        (
+            ["absent", "--database", "DB"],
+            "Table 'absent' not found in connector 'sf' / database 'DB'",
+        ),
+    ],
+)
+def test_preview_of_an_unknown_table_names_it(data_source, args, message):
+    _listed(data_source, ("users", None))
+    result = _run("datasource", "preview", "sf", *args)
+    assert result.exit_code == 1
+    assert message in result.output
+
+
+@pytest.mark.parametrize(
+    ("failing", "message"),
+    [
+        ("get_tables", "Could not list tables: denied"),
+        ("get_data", "Preview failed: denied"),
+    ],
+)
+def test_preview_reports_failures(data_source, failing, message):
+    (users,) = _listed(data_source, ("users", None))
+    target = data_source if failing == "get_tables" else users
+    getattr(target, failing).side_effect = RuntimeError("denied")
+    result = _run("datasource", "preview", "sf", "users")
+    assert result.exit_code == 1
+    assert message in result.output
+
+
+# region infer-metadata
+
+
+def _table_with(inferred=None, error=None):
+    table = mock.create_autospec(DataSource, instance=True)
+    table.table = "users"
+    if error:
+        table.infer_metadata.side_effect = error
+    else:
+        table.infer_metadata.return_value = inferred
+    return table
+
+
+def test_infer_metadata_reports_a_failed_listing(data_source):
+    data_source.get_tables.side_effect = RuntimeError("timeout")
+    result = _run("datasource", "infer-metadata", "sf", "users")
+    assert result.exit_code == 1
+    assert "Could not list tables: timeout" in result.output
+
+
+def test_infer_metadata_names_the_database_of_a_missing_table(data_source):
+    data_source.get_tables.return_value = None
+    result = _run("datasource", "infer-metadata", "sf", "users", "--database", "DB")
+    assert result.exit_code == 1
+    assert "Table 'users' not found in connector 'sf' / database 'DB'" in result.output
+
+
+def test_infer_metadata_reports_a_failed_inference(data_source):
+    data_source.get_tables.return_value = [_table_with(error=RuntimeError("llm down"))]
+    result = _run("datasource", "infer-metadata", "sf", "users")
+    assert result.exit_code == 1
+    assert "Infer metadata failed: llm down" in result.output
+
+
+def test_infer_metadata_json_prints_the_suggestion(data_source):
+    inferred = InferredMetadata(
+        features=[{"original_name": "ID", "new_name": "id", "type": "bigint"}],
+        suggested_event_time="ts",
+    )
+    data_source.get_tables.return_value = [_table_with(inferred)]
+    result = _run("--json", "datasource", "infer-metadata", "sf", "users")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == inferred.to_dict()
+
+
+@pytest.mark.parametrize(
+    ("inferred", "lines"),
+    [
+        (
+            InferredMetadata(suggested_event_time="ts"),
+            ["Suggested event time: ts"],
+        ),
+        (InferredMetadata(), []),
+    ],
+)
+def test_infer_metadata_prints_only_the_suggestions_made(data_source, inferred, lines):
+    data_source.get_tables.return_value = [_table_with(inferred)]
+    result = _run("datasource", "infer-metadata", "sf", "users")
+    assert result.exit_code == 0, result.output
+    suggestions = [
+        line for line in result.output.splitlines() if line.startswith("Suggested")
+    ]
+    assert suggestions == lines
+
+
+def test_infer_metadata_disabled_platform_intelligence_is_one_line(data_source):
+    error = PlatformIntelligenceException(
+        PlatformIntelligenceException.NOT_CONFIGURED, "not enabled here"
+    )
+    data_source.get_tables.return_value = [_table_with(error=error)]
+    result = _run("datasource", "infer-metadata", "sf", "users")
+    assert result.exit_code == 1
+    assert "not enabled here" in result.output
+
+
+# region Gmail and Outlook
+
+
+def test_sync_of_gmail_passes_the_query_and_labels(data_source):
+    sc = _connector(data_source, sc_mod.GmailConnector)
+    data_source.sync.return_value = mock.Mock(spec=["name"])
+    data_source.sync.return_value.name = "mail_gmail_sync"
+    result = _run(
+        "datasource",
+        "sync",
+        "mail",
+        "--query",
+        "from:boss",
+        "--label",
+        "INBOX",
+        "--strategy",
+        "full_load",
+        "--schedule",
+        "daily",
+    )
+    assert result.exit_code == 0, result.output
+    assert sc is data_source.storage_connector
+    kwargs = data_source.sync.call_args.kwargs
+    assert kwargs["query"] == "from:boss" and kwargs["labels"] == ["INBOX"]
+    assert kwargs["loading_strategy"] == "FULL_LOAD"
+    assert (
+        "Sync job mail_gmail_sync saved and running, scheduled daily" in result.output
+    )
+
+
+def test_sync_json_reports_the_job(data_source):
+    _connector(data_source, sc_mod.GmailConnector)
+    data_source.sync.return_value = mock.Mock(spec=["name"])
+    data_source.sync.return_value.name = "j"
+    result = _run("--json", "datasource", "sync", "mail", "--no-start")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {"job": "j", "started": False, "schedule": None}
+
+
+def test_sync_without_start_or_schedule_only_saves(data_source):
+    _connector(data_source, sc_mod.GmailConnector)
+    data_source.sync.return_value = mock.Mock(spec=["name"])
+    data_source.sync.return_value.name = "j"
+    result = _run("datasource", "sync", "mail", "--no-start")
+    assert result.exit_code == 0, result.output
+    assert "Sync job j saved" in result.output
+    assert "running" not in result.output
+
+
+def test_sync_reports_a_failed_setup(data_source):
+    _connector(data_source, sc_mod.GmailConnector)
+    data_source.sync.side_effect = RuntimeError("no environment")
+    result = _run("datasource", "sync", "mail")
+    assert result.exit_code == 1
+    assert "Could not set up the sync job: no environment" in result.output
+
+
+def test_labels_json_prints_the_mapping(data_source):
+    sc = _connector(data_source, sc_mod.GmailConnector)
+    sc.get_labels.return_value = {"INBOX": "Inbox"}
+    result = _run("--json", "datasource", "labels", "mail")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {"INBOX": "Inbox"}
+
+
+@pytest.mark.parametrize("command", ["labels", "sync-jobs"])
+def test_mail_commands_refuse_another_type_of_data_source(data_source, command):
+    _connector(data_source, sc_mod.S3Connector)
+    result = _run("datasource", command, "s3_src")
+    assert result.exit_code == 1
+    assert "s3_src is not a Gmail or Outlook data source" in result.output
+
+
+@pytest.mark.parametrize(
+    ("command", "method", "message"),
+    [
+        ("labels", "get_labels", "Could not list labels: 401"),
+        ("sync-jobs", "list_sync_jobs", "Could not list sync jobs: 401"),
+    ],
+)
+def test_mail_commands_report_failures(data_source, command, method, message):
+    sc = _connector(data_source, sc_mod.GmailConnector)
+    getattr(sc, method).side_effect = RuntimeError("401")
+    result = _run("datasource", command, "mail")
+    assert result.exit_code == 1
+    assert message in result.output
+
+
+_SYNC_JOB = sc_mod.MailSyncJobConfig(
+    "mail_gmail_sync",
+    "mail_gmails",
+    "Resources/gmail/mail_gmails",
+    loading_strategy="INCREMENTAL_TIMESTAMP",
+)
+
+
+@pytest.mark.parametrize(
+    ("json_args", "check"),
+    [
+        (
+            [],
+            lambda out: (
+                "mail_gmail_sync" in out and "Resources/gmail/mail_gmails" in out
+            ),
+        ),
+        (
+            ["--json"],
+            lambda out: (
+                json.loads(out)
+                == [
+                    {
+                        "job": "mail_gmail_sync",
+                        "featureGroup": "mail_gmails",
+                        "attachments": "Resources/gmail/mail_gmails",
+                        "strategy": "INCREMENTAL_TIMESTAMP",
+                    }
+                ]
+            ),
+        ),
+    ],
+)
+def test_sync_jobs_lists_the_jobs(data_source, json_args, check):
+    sc = _connector(data_source, sc_mod.OutlookConnector)
+    sc.list_sync_jobs.return_value = [_SYNC_JOB]
+    result = _run(*json_args, "datasource", "sync-jobs", "mail")
+    assert result.exit_code == 0, result.output
+    assert check(result.stdout)
+
+
+# region Files ingestion
+
+
+@pytest.mark.parametrize(
+    ("found", "message"),
+    [
+        (RuntimeError("gone"), "Data source 's' not found: gone"),
+        (None, "Data source 's' not found."),
+    ],
+)
+@pytest.mark.parametrize("command", ["files-jobs", "sharepoint drives"])
+def test_a_missing_data_source_is_reported(fs, data_source, found, message, command):
+    if isinstance(found, Exception):
+        fs.get_data_source.side_effect = found
+    else:
+        data_source.storage_connector = None
+    result = _run("datasource", *command.split(), "s")
+    assert result.exit_code == 1
+    assert message in result.output
+
+
+def test_files_jobs_json_lists_each_job(data_source):
+    sc = _connector(data_source, sc_mod.S3Connector, "S3")
+    sc.get_files_ingestion_jobs.return_value = [
+        FilesIngestionJob(None, "docs", name="docs_job", prefix="h/")
+    ]
+    result = _run("--json", "datasource", "files-jobs", "s3_src")
+    assert result.exit_code == 0, result.output
+    (job,) = json.loads(result.stdout)
+    assert job["job"] == "docs_job" and job["prefix"] == "h/"
+    assert "executionId" not in job
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["--index-name", " "], "--index-name must not be empty."),
+        (["--max-file-size-mb", "-1"], "--max-file-size-mb must be 0 or more."),
+    ],
+)
+def test_ingest_files_refuses_bad_values(data_source, args, message):
+    sc = _connector(data_source, sc_mod.S3Connector, "S3")
+    result = _run("datasource", "ingest-files", "s3_src", "--dataset", "docs", *args)
+    assert result.exit_code == 1
+    assert message in result.output
+    sc.ingest_files.assert_not_called()
+
+
+# region SharePoint
+
+
+@pytest.fixture
+def sharepoint(data_source):
+    sc = _connector(data_source, sc_mod.SharePointConnector, "SHAREPOINT")
+    sc.script_path = None
+    return sc
+
+
+def _sync(monkeypatch, **methods):
+    sync = SharePointSync(
+        id=5,
+        dataset_name="sharepoint",
+        drive_name="Documents",
+        folder_path="Reports",
+        state="IDLE",
+        files_total=3,
+        bytes_total=30,
+    )
+    for name, value in methods.items():
+        monkeypatch.setattr(sync, name, mock.Mock(return_value=value))
+    return sync
+
+
+def test_sync_of_an_unknown_id_is_reported(sharepoint):
+    sharepoint.get_sync.side_effect = RuntimeError("404")
+    result = _run("datasource", "sharepoint", "sync", "status", "n", "9")
+    assert result.exit_code == 1
+    assert "Sync 9 of 'n': 404" in result.output
+
+
+def test_sync_list_json_prints_each_sync(sharepoint, monkeypatch):
+    sharepoint.get_syncs.return_value = [_sync(monkeypatch)]
+    result = _run("--json", "datasource", "sharepoint", "sync", "list", "n")
+    assert result.exit_code == 0, result.output
+    (sync,) = json.loads(result.stdout)
+    assert sync["id"] == 5 and sync["datasetName"] == "sharepoint"
+
+
+def test_sync_status_json_prints_the_status(sharepoint, monkeypatch):
+    sharepoint.get_sync.return_value = _sync(
+        monkeypatch, status={"state": "RUNNING", "files": 2}
+    )
+    result = _run("--json", "datasource", "sharepoint", "sync", "status", "n", "5")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {"state": "RUNNING", "files": 2}
+
+
+def test_copy_json_prints_the_new_sync(sharepoint, monkeypatch):
+    sharepoint.copy_folder.return_value = _sync(monkeypatch)
+    result = _run("--json", "datasource", "sharepoint", "copy", "n", "--drive", "b!1")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["id"] == 5
+
+
+@pytest.mark.parametrize(
+    ("returned", "expected"), [(None, None), ({"executionId": 3}, {"executionId": 3})]
+)
+def test_sync_action_json_passes_a_plain_result_through(
+    sharepoint, monkeypatch, returned, expected
+):
+    sharepoint.get_sync.return_value = _sync(monkeypatch, run=returned)
+    result = _run("--json", "datasource", "sharepoint", "sync", "run", "n", "5")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == expected
+
+
+def test_a_click_error_inside_an_sdk_call_is_shown_as_it_is(sharepoint):
+    sharepoint.list_drives.side_effect = ds.click.ClickException("token expired")
+    result = _run("datasource", "sharepoint", "drives", "n")
+    assert result.exit_code == 1
+    assert result.output == "Error: token expired\n"
+
+
+@pytest.mark.parametrize(("stdin", "reset"), [("y\n", True), ("n\n", False)])
+def test_reset_script_asks_first(sharepoint, stdin, reset):
+    result = _run("datasource", "sharepoint", "reset-script", "n", stdin=stdin)
+    assert "Overwrite the sync script, discarding its edits?" in result.output
+    assert sharepoint.reset_script.called is reset
+    assert (result.exit_code == 0) is reset
+
+
+# region create and test
+
+
+def test_create_reports_a_failed_request(fs, send):
+    send.side_effect = RuntimeError("name taken")
+    result = _run("datasource", "create", "s3", "src", "--bucket", "b")
+    assert result.exit_code == 1
+    assert "Create failed: name taken" in result.output
+
+
+def test_create_posts_the_body(fs, send):
+    send.return_value = {"name": "src"}
+    result = _run("datasource", "create", "s3", "src", "--bucket", "b")
+    assert result.exit_code == 0, result.output
+    method, path = send.call_args.args
+    assert (method, path) == ("POST", ["featurestores", 67, "storageconnectors"])
+    assert send.call_args.kwargs["json_body"]["bucket"] == "b"
+    assert "Created connector src" in result.output
+
+
+@pytest.mark.parametrize(
+    ("response", "exit_code", "message"),
+    [
+        (RuntimeError("unreachable"), 1, "Connection test failed: unreachable"),
+        ("not a dict", 1, "Connection test failed: no output"),
+        ({"statusCode": 200}, 0, "Connection to src works\n"),
+    ],
+)
+def test_test_connection_outcomes(fs, send, response, exit_code, message):
+    if isinstance(response, Exception):
+        send.side_effect = response
+    else:
+        send.return_value = response
+    result = _run(
+        *["datasource", "create", "elasticsearch", "src"],
+        *["--host", "h", "--api-key", "k", "--test"],
+    )
+    assert result.exit_code == exit_code, result.output
+    assert message in result.output
+
+
+# The types whose connection the backend tests; it refuses the others as not yet supported.
+TESTABLE = {
+    "elasticsearch",
+    "gmail",
+    "google-drive",
+    "hopsworks",
+    "outlook",
+    "sftp",
+    "sharepoint",
+    "sql",
+    "unity-catalog",
+}
+
+
+@pytest.mark.parametrize("command", sorted(ds._SPECS))
+def test_only_types_the_backend_can_test_offer_test(command):
+    result = _run("datasource", "create", command, "--help")
+    assert result.exit_code == 0, result.output
+    assert ("--test" in result.output) is (command in TESTABLE)
+
+
+def test_jdbc_sends_user_and_password_as_arguments(fs, send):
+    result = _run(
+        "datasource",
+        "create",
+        "jdbc",
+        "db",
+        "--url",
+        "jdbc:mysql://h/db",
+        "--user",
+        "u",
+        "--password",
+        "-",
+        stdin="pw\n",
+    )
+    assert result.exit_code == 0, result.output
+    assert send.call_args.kwargs["json_body"]["arguments"] == [
+        {"name": "user", "value": "u"},
+        {"name": "password", "value": "pw"},
+    ]
+
+
+def test_an_empty_stdin_secret_is_refused(fs, send):
+    result = _run(
+        "datasource",
+        "create",
+        "jdbc",
+        "db",
+        "--url",
+        "u",
+        "--password",
+        "-",
+        stdin="\n",
+    )
+    assert result.exit_code == 2
+    assert "stdin was empty" in result.output
+    send.assert_not_called()
+
+
+def test_snowflake_sends_the_role_when_given(fs, send):
+    result = _run(
+        "datasource",
+        "create",
+        "snowflake",
+        "sf",
+        "--url",
+        "u",
+        "--user",
+        "u",
+        "--password",
+        "p",
+        "--database",
+        "d",
+        "--schema",
+        "s",
+        "--warehouse",
+        "w",
+        "--role",
+        "analyst",
+    )
+    assert result.exit_code == 0, result.output
+    assert send.call_args.kwargs["json_body"]["role"] == "analyst"
+
+
+def test_kafka_sasl_ssl_takes_the_ssl_stores_as_optional(fs, send):
+    result = _run(
+        "datasource",
+        "create",
+        "kafka",
+        "k",
+        "--bootstrap-servers",
+        "b:9093",
+        "--security-protocol",
+        "SASL_SSL",
+    )
+    assert result.exit_code == 0, result.output
+    assert send.call_args.kwargs["json_body"]["securityProtocol"] == "SASL_SSL"
+
+
+def test_elasticsearch_with_an_api_key_uses_api_key_auth(fs, send):
+    result = _run(
+        "datasource", "create", "elasticsearch", "es", "--host", "h", "--api-key", "k"
+    )
+    assert result.exit_code == 0, result.output
+    assert send.call_args.kwargs["json_body"]["apiKey"] == "k"
+
+
+# region Google Drive key upload
+
+
+_SA_KEY = {"client_email": "sa@p.iam.gserviceaccount.com", "private_key": "k"}
+
+
+def test_a_failed_key_upload_removes_what_it_created(mock_project, fs, send, tmp_path):
+    key = tmp_path / "sa.json"
+    key.write_text(json.dumps(_SA_KEY))
+    datasets = mock_project.get_dataset_api.return_value
+    datasets.exists.return_value = False
+    datasets.upload.side_effect = RuntimeError("quota")
+    datasets.remove.side_effect = RuntimeError("busy")
+    result = _run(
+        "datasource",
+        "create",
+        "google-drive",
+        "gd",
+        "--key-file",
+        str(key),
+        "--folder-id",
+        "abc",
+    )
+    assert result.exit_code == 1
+    assert "Key upload failed: quota" in result.output
+    datasets.remove.assert_called_once_with("Resources/datasources/gd")
+    assert (
+        "Could not remove the uploaded Resources/datasources/gd: busy" in result.output
+    )
+    send.assert_not_called()
+
+
+def test_sync_action_json_prints_a_returned_sync(sharepoint, monkeypatch):
+    sync = _sync(monkeypatch)
+    monkeypatch.setattr(sync, "pause", mock.Mock(return_value=sync))
+    sharepoint.get_sync.return_value = sync
+    result = _run("--json", "datasource", "sharepoint", "sync", "pause", "n", "5")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["id"] == 5

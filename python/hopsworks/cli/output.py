@@ -8,6 +8,7 @@ so that stdout contains only the machine-readable payload.
 
 from __future__ import annotations
 
+import builtins
 import contextlib
 import json
 import math
@@ -20,7 +21,7 @@ from typing import TYPE_CHECKING, Any
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Sequence
     from typing import TextIO
 
 
@@ -174,13 +175,26 @@ def set_json_mode(enabled: bool) -> None:
     JSON_MODE = enabled
 
 
-def sdk_progress():
-    """Keep the SDK's query progress on stderr while producing machine-readable output."""
-    return (
-        contextlib.redirect_stdout(sys.stderr)
-        if JSON_MODE
-        else contextlib.nullcontext()
-    )
+@contextlib.contextmanager
+def sdk_prints_to_stderr() -> Iterator[None]:
+    """Send ``print`` output to stderr whenever JSON mode is on.
+
+    In JSON mode stdout carries the command's JSON alone.
+    The SDK reports progress with ``print`` ("Feature Group created successfully, explore it at ...", query timers), from any thread.
+    The CLI itself writes through ``click.echo`` and these helpers, never ``print``, so only the SDK's lines move.
+    """
+    real_print = builtins.print
+
+    def _print(*args: Any, **kwargs: Any) -> None:
+        if JSON_MODE and kwargs.get("file") is None:
+            kwargs["file"] = sys.stderr
+        real_print(*args, **kwargs)
+
+    builtins.print = _print
+    try:
+        yield
+    finally:
+        builtins.print = real_print
 
 
 def _record_columns(frame: Any) -> list[str]:

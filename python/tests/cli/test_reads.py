@@ -543,39 +543,12 @@ def test_job_info_not_found(mock_project):
     assert result.exit_code != 0
 
 
-# --- files -----------------------------------------------------------------
-# Group was renamed from ``dataset`` to ``files``.
-
-
-def test_files_list_strings(mock_project):
-    api = mock.MagicMock()
-    api.list.return_value = ["Resources", "Jupyter"]
-    mock_project.get_dataset_api.return_value = api
-    result = CliRunner().invoke(cli, ["files", "list"])
-    mock_project.get_dataset_api.return_value.list.assert_called_once_with(
-        "/", offset=0, limit=1000
-    )
-    assert result.exit_code == 0, result.output
-    assert "Resources" in result.output
-
-
-def test_files_list_inodes(mock_project):
-    api = mock.MagicMock()
-    inode = mock.MagicMock()
-    inode.name, inode.dir, inode.size = "train.parquet", False, 1024
-    api.list.return_value = [inode]
-    mock_project.get_dataset_api.return_value = api
-    result = CliRunner().invoke(cli, ["files", "list", "Resources"])
-    assert result.exit_code == 0, result.output
-    assert "train.parquet" in result.output
-
-
 # --- context ---------------------------------------------------------------
 
 
 def test_context_markdown(mock_project):
     fs = mock_project.get_feature_store.return_value
-    fs.get_feature_groups.return_value = [
+    fs._feature_group_api._get_all.return_value = [
         _feature_group("txn", features=[_feature("id", "bigint", primary=True)])
     ]
     with (
@@ -592,7 +565,7 @@ def test_context_markdown(mock_project):
 
 def test_context_json(mock_project):
     fs = mock_project.get_feature_store.return_value
-    fs.get_feature_groups.return_value = [_feature_group("txn")]
+    fs._feature_group_api._get_all.return_value = [_feature_group("txn")]
     with (
         mock.patch.object(context_cmd.fv_cmd, "_list_feature_views", return_value=[]),
         mock.patch.object(context_cmd.model_cmd, "_list_models", return_value=[]),

@@ -19,6 +19,7 @@ import json
 import posixpath
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -2214,13 +2215,23 @@ def _write_scaffold(ctx: click.Context, path: str, files: dict[str, str]) -> str
 def _sh(
     args: list[str], cwd: str | Path | None = None, timeout: float = 120
 ) -> subprocess.CompletedProcess:
-    """Run a program with its output captured; a missing program exits 127 and a timeout 124, as in a shell."""
+    """Run a program with its output captured, exiting as in a shell.
+
+    A program that cannot be run exits 126, a missing one 127 and a timeout 124.
+    A PATH entry the user may not read fails the lookup of a missing program with a permission error, so that is checked to be a program that is there.
+    """
     try:
         return subprocess.run(
             args, cwd=cwd, capture_output=True, text=True, timeout=timeout, check=False
         )
     except FileNotFoundError:
         return subprocess.CompletedProcess(args, 127, "", f"{args[0]}: not found")
+    except PermissionError:
+        if shutil.which(args[0]) is None:
+            return subprocess.CompletedProcess(args, 127, "", f"{args[0]}: not found")
+        return subprocess.CompletedProcess(
+            args, 126, "", f"{args[0]}: permission denied"
+        )
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(
             args, 124, "", f"{' '.join(args[:3])} timed out after {timeout:.0f} s"

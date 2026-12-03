@@ -109,6 +109,20 @@ def _detect_internal() -> tuple[bool, str | None]:
         return True, None
 
 
+def _write_toml(content: dict[str, Any]) -> None:
+    """Replace the config file with ``content``, readable by its owner alone.
+
+    The file is written aside and renamed over the old one, so it ends up with mode 0o600 even when the old one was looser.
+    """
+    tmp = CONFIG_PATH.with_suffix(CONFIG_PATH.suffix + ".tmp")
+    # Open with O_CREAT|O_WRONLY|O_TRUNC and mode 0o600 so the secret is
+    # never world-readable even between open() and chmod().
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        tomli_w.dump(content, f)
+    os.replace(tmp, CONFIG_PATH)
+
+
 def _read_toml(path: Path) -> dict[str, Any]:
     try:
         with path.open("rb") as f:
@@ -306,13 +320,7 @@ def save(cfg: HopsConfig, profile: str = "default") -> None:
     }
     existing[profile] = payload
 
-    tmp = CONFIG_PATH.with_suffix(CONFIG_PATH.suffix + ".tmp")
-    # Open with O_CREAT|O_WRONLY|O_TRUNC and mode 0o600 so the secret is
-    # never world-readable even between open() and chmod().
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as f:
-        tomli_w.dump(existing, f)
-    os.replace(tmp, CONFIG_PATH)
+    _write_toml(existing)
 
 
 def clear(profile: str = "default") -> None:
@@ -327,10 +335,4 @@ def clear(profile: str = "default") -> None:
     if not existing:
         CONFIG_PATH.unlink(missing_ok=True)
         return
-    tmp = CONFIG_PATH.with_suffix(CONFIG_PATH.suffix + ".tmp")
-    # Open with O_CREAT|O_WRONLY|O_TRUNC and mode 0o600 so the secret is
-    # never world-readable even between open() and chmod().
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as f:
-        tomli_w.dump(existing, f)
-    os.replace(tmp, CONFIG_PATH)
+    _write_toml(existing)
