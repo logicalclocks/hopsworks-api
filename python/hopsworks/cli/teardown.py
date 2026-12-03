@@ -816,7 +816,9 @@ def delete_repo(
     remote = ""
     if directory is not None:
         remote = _git(directory, "remote", "get-url", "origin").stdout.strip()
-    if git_repository(remote) != found:
+    # Replace an origin that names another repository, such as a fork.
+    # Git resolves an origin this parser does not understand, so it is used as is.
+    if not remote or git_repository(remote) not in (None, found):
         remote = (
             doc["system"]["repo"]["url"]
             if host.startswith("ssh://")

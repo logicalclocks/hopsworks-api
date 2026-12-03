@@ -1141,6 +1141,36 @@ def test_ssh_alias_preserves_checkout_transport_and_nondefault_port(
     assert git.call_args.args[-1] == alias
 
 
+@pytest.mark.parametrize(
+    ("origin", "used"),
+    [
+        ("git://github.com/team/shared.git", "git://github.com/team/shared.git"),
+        ("/srv/git/shared.git", "/srv/git/shared.git"),
+        ("https://github.com/fork/shared.git", "https://github.com/team/shared.git"),
+        ("", "https://github.com/team/shared.git"),
+    ],
+)
+def test_branch_cleanup_replaces_only_an_origin_of_another_repository(
+    monkeypatch, tmp_path, origin, used
+):
+    from hopsworks.cli import teardown
+
+    git = mock.Mock(
+        side_effect=[
+            SimpleNamespace(stdout=origin),
+            SimpleNamespace(stdout="", stderr="", returncode=0),
+        ]
+    )
+    monkeypatch.setattr(teardown, "_git", git)
+    doc = {
+        "system": {
+            "repo": {"url": "https://github.com/team/shared", "branch": "hops/x"}
+        }
+    }
+    assert teardown.delete_repo(doc, "churn", "p", tmp_path) == "gone"
+    assert git.call_args.args[-1] == used
+
+
 def test_nested_registration_refuses_ambiguous_legacy_entry_and_reuses_matching_directory(
     monkeypatch,
 ):
