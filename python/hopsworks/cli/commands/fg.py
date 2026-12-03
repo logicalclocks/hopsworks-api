@@ -846,9 +846,15 @@ def _conform_to_schema(df: Any, fg: Any) -> Any:
     Raises:
         click.ClickException: If a value cannot be read as its feature's type.
     """
-    types = {f.name.lower(): str(f.type).lower() for f in fg.columns or []}
+    from hopsworks_common import util
+
+    # A column fills the feature the SDK would match it to: names in lower case, with spaces as underscores.
+    types = {
+        util._autofix_feature_name(f.name): str(f.type).lower()
+        for f in fg.columns or []
+    }
     for column in df.columns:
-        feature_type = types.get(str(column).lower())
+        feature_type = types.get(util._autofix_feature_name(str(column)))
         if feature_type is None:
             continue
         try:
@@ -915,16 +921,25 @@ def _boolean(value: Any) -> bool:
     raise ValueError(f"{value!r} is not a boolean")
 
 
-def _timestamp_text(value: Any) -> str:
-    """A timestamp as ISO 8601 text; JSON numbers are epoch milliseconds, as pandas writes them."""
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        from datetime import datetime, timezone  # noqa: PLC0415
+# The units `pandas.read_json` tries for an epoch number, in its order.
+_EPOCH_UNITS = ("s", "ms", "us", "ns")
 
-        return (
-            datetime.fromtimestamp(value / 1000, tz=timezone.utc)
-            .replace(tzinfo=None)
-            .isoformat()
-        )
+
+def _timestamp_text(value: Any) -> str:
+    """A timestamp as ISO 8601 text.
+
+    A JSON number is read in the first epoch unit that gives a timestamp pandas can hold, as `pandas.read_json` does.
+    So epoch seconds read as seconds, and the epoch milliseconds a JSON export writes read back exactly, being too large to be seconds.
+    """
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        import pandas as pd  # noqa: PLC0415 - pandas import cost is high
+
+        for unit in _EPOCH_UNITS:
+            try:
+                return pd.to_datetime(value, unit=unit).isoformat()
+            except (OverflowError, pd.errors.OutOfBoundsDatetime):
+                continue
+        raise ValueError(f"{value!r} is out of range for an epoch timestamp")
     return str(value)
 
 

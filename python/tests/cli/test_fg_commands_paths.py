@@ -355,6 +355,35 @@ def test_insert_types_the_rows_as_the_schema_declares(fg, tmp_path, name, conten
 
 
 @pytest.mark.parametrize(
+    ("epoch", "stored"),
+    [
+        (1700000000, "2023-11-14 22:13:20"),
+        (1700000000000, "2023-11-14 22:13:20"),
+        (1700000000123456, "2023-11-14 22:13:20.123456"),
+        (-315619200000, "1960-01-01"),
+    ],
+    ids=["seconds", "milliseconds", "microseconds", "milliseconds before 1970"],
+)
+def test_insert_reads_an_epoch_number_in_the_unit_it_fits(fg, epoch, stored):
+    """A feature's name does not decide the unit: `ts` reads as `event_time` would."""
+    fg.columns = [Feature("ts", "timestamp")]
+    fg.insert.return_value = (None, None)
+    result = invoke("fg", "insert", "txn", input=json.dumps([{"ts": epoch}]))
+    assert result.exit_code == 0, result.output
+    assert list(fg.insert.call_args.args[0]["ts"]) == [pd.Timestamp(stored)]
+
+
+def test_insert_fills_a_feature_from_a_csv_header_with_a_space(fg, tmp_path):
+    """The SDK matches `user id` to the feature `user_id`, so the CLI types it as that feature."""
+    fg.columns = [Feature("user_id", "bigint"), Feature("v", "double")]
+    fg.insert.return_value = (None, None)
+    (tmp_path / "rows.csv").write_text("User Id,v\n1,2.5\n2,3.5\n")
+    result = invoke("fg", "insert", "txn", "--file", str(tmp_path / "rows.csv"))
+    assert result.exit_code == 0, result.output
+    assert str(fg.insert.call_args.args[0]["User Id"].dtype) == "Int64"
+
+
+@pytest.mark.parametrize(
     ("row", "message"),
     [
         ({"id": 1.5}, "Column 'id' does not hold bigint values"),
