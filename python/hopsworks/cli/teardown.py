@@ -11,9 +11,10 @@ system named ``ontology`` deletes only its own copy in it.
 An ontology system's jobs record what they create (HWORKS-3744 plan D49): its
 semantic project by id and root, and each Trino catalog and mounted feature
 group with whether the system created it; its build records the time spine
-likewise. Only what is recorded as created is deleted, and the semantic
-project only while the project of that name is still the recorded one; the
-root of a semantic project that stays registered stays in the copy.
+likewise. Only what is recorded as created is deleted, the semantic project
+only while the project of that name is still the recorded one, and a mount
+only while its feature group has the recorded id; the root of a semantic
+project that stays registered stays in the copy.
 
 Every step treats an asset that is already gone as done, and the steps run
 downstream first (an app before the model it serves, a feature view before the
@@ -76,7 +77,8 @@ class Asset:
     phrase is that system's alone (`made_by`).
     An ontology system's recorded semantic project carries its id in
     `version` and its root in `record`; a recorded catalog carries the data
-    source it was created from in `record`.
+    source it was created from in `record`; a recorded mount carries its
+    feature group's id in `id`, `None` when the record has none.
     """
 
     kind: str
@@ -84,6 +86,7 @@ class Asset:
     version: int | None = None
     owned_by: str | None = None
     record: str | None = None
+    id: int | None = None
 
     def __str__(self) -> str:
         if self.kind == "job" and self.name.endswith("-*"):
@@ -314,7 +317,10 @@ def _ontology_records(doc: dict, slug: str) -> list[Asset]:
         if mount.get("created") and mount.get("feature_group"):
             found.append(
                 Asset(
-                    "mount", str(mount["feature_group"]), _version(mount.get("version"))
+                    "mount",
+                    str(mount["feature_group"]),
+                    _version(mount.get("version")),
+                    id=_version(mount.get("id")),
                 )
             )
     for catalog in recorded.get("catalogs") or []:
@@ -788,12 +794,21 @@ class Deleter:
         return self._mount(asset)
 
     def _mount(self, asset: Asset) -> str:
+        """Delete the feature group of the name and version; a mount only while it is the group system.yaml records by id, since a member may have replaced it under the same name and version."""
         try:
             group = self.fs.get_feature_group(asset.name, asset.version)
         except Exception as exc:
             if _missing(exc):
                 return "gone"
             raise
+        if asset.kind == "mount" and group is not None:
+            if asset.id is None:
+                return (
+                    f"kept {asset}: system.yaml does not record its feature group id, "
+                    "so whether the system created this group cannot be told"
+                )
+            if group.id != asset.id:
+                return f"kept {asset}: it is now feature group {group.id}, not the recorded {asset.id}"
         return self._each(replace(asset, owned_by=None), [group])
 
     def _catalog(self, asset: Asset) -> str:

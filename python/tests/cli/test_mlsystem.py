@@ -1189,6 +1189,62 @@ def test_the_recorded_semantic_project_is_deleted_only_while_it_is_the_recorded_
     assert deleted == (["sales"] if outcome == "deleted" else [])
 
 
+def _mount_deleter(group):
+    from hopsworks.cli import teardown
+
+    store = SimpleNamespace(get_feature_group=lambda name, version: group)
+    return teardown.Deleter(SimpleNamespace(get_feature_store=lambda: store))
+
+
+@pytest.mark.parametrize(
+    ("live_id", "outcome"),
+    [
+        (17, "deleted"),
+        (
+            83,
+            "kept mount sales_orders v1: it is now feature group 83, not the recorded 17",
+        ),
+    ],
+)
+def test_a_recorded_mount_is_deleted_only_while_it_is_the_recorded_group(
+    live_id, outcome
+):
+    from hopsworks.cli import teardown
+
+    deleted = []
+    # 83: a member deleted the system's mount and made their own under its name and version.
+    group = SimpleNamespace(
+        name="sales_orders",
+        version=1,
+        id=live_id,
+        delete=lambda: deleted.append(live_id),
+    )
+    [asset] = [
+        a for a in teardown.inventory(_recorded("sales"), "sales") if a.kind == "mount"
+    ]
+
+    assert _mount_deleter(group).delete(asset) == outcome
+    assert deleted == ([17] if outcome == "deleted" else [])
+
+
+def test_a_mount_recorded_without_its_id_is_kept():
+    from hopsworks.cli import teardown
+
+    doc = _recorded("sales")
+    del doc["sources"]["mounts"][0]["id"]
+    deleted = []
+    group = SimpleNamespace(
+        name="sales_orders", version=1, id=17, delete=lambda: deleted.append(17)
+    )
+    [asset] = [a for a in teardown.inventory(doc, "sales") if a.kind == "mount"]
+
+    assert _mount_deleter(group).delete(asset) == (
+        "kept mount sales_orders v1: system.yaml does not record its feature group id, "
+        "so whether the system created this group cannot be told"
+    )
+    assert deleted == []
+
+
 def test_the_time_spine_stays_while_another_semantic_project_is_left():
     from hopsworks.cli import teardown
 
