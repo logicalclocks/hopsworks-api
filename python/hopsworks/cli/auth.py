@@ -232,8 +232,11 @@ def _hostname_verification_env(value: bool | None):
             os.environ[name] = previous
 
 
-def _only_project(host: str, api_key: str, hostname_verification: bool) -> str:
-    """Name the account's only project; without a terminal the SDK cannot ask which one."""
+def _only_project(host: str, api_key: str, hostname_verification: bool) -> str | None:
+    """Name the account's only project; without a terminal the SDK cannot ask which one.
+
+    An account without projects logs in to none, so that its first project can be created from the CLI.
+    """
     from hopsworks.cli.config import HopsConfig
 
     teams = project_teams(
@@ -243,9 +246,7 @@ def _only_project(host: str, api_key: str, hostname_verification: bool) -> str:
     )
     names = sorted((team.get("project") or {}).get("name") or "" for team in teams)
     if not names:
-        raise ValueError(
-            "No accessible Hopsworks project is available for this account."
-        )
+        return None
     if len(names) > 1:
         raise ValueError(
             "Multiple projects available. Pass --project NAME. Choices: "

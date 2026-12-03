@@ -140,11 +140,10 @@ def test_headless_verify_picks_the_only_project(connection, monkeypatch):
     assert login.call_args.kwargs["project"] == "solo"
 
 
-def test_headless_verify_without_projects_fails(connection, monkeypatch):
+def test_headless_verify_without_projects_logs_in_to_none(connection, monkeypatch):
     login = _headless_login(connection, monkeypatch, [])
-    with pytest.raises(ValueError, match="No accessible Hopsworks project"):
-        auth.verify("https://h.example", "fixture-key")
-    login.assert_not_called()
+    auth.verify("https://h.example", "fixture-key")
+    assert login.call_args.kwargs.get("project") is None
 
 
 def test_python_dash_m_runs_the_cli(monkeypatch):

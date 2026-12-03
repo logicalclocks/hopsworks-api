@@ -98,26 +98,38 @@ def memberships(monkeypatch):
     return teams
 
 
-@pytest.mark.parametrize(
-    ("names", "error"),
-    [
-        (["two", "one"], "Pass --project NAME. Choices: one, two"),
-        ([], "No accessible Hopsworks project"),
-    ],
-)
-def test_headless_login_without_a_single_project_refuses_before_login(
-    tmp_home, make_connection, memberships, names, error
+def test_headless_login_with_several_projects_refuses_before_login(
+    tmp_home, make_connection, memberships
 ):
-    memberships.return_value = [{"project": {"name": name}} for name in names]
+    memberships.return_value = [
+        {"project": {"name": "two"}},
+        {"project": {"name": "one"}},
+    ]
     result = CliRunner().invoke(
         cli,
         ["--host", "fixture.invalid", "--api-key-stdin", "login"],
         input="fixture-key\n",
     )
     assert result.exit_code == 1, result.output
-    assert error in result.output
+    assert "Pass --project NAME. Choices: one, two" in result.output
     make_connection.assert_not_called()
     assert not (tmp_home / ".hops.toml").exists()
+
+
+def test_headless_login_without_projects_is_saved_without_one(
+    tmp_home, make_connection, memberships
+):
+    """The account's first project can then be made with `hops project create`."""
+    memberships.return_value = []
+    make_connection.return_value._project_api._get_projects.return_value = []
+    result = CliRunner().invoke(
+        cli,
+        ["--host", "fixture.invalid", "--api-key-stdin", "login"],
+        input="fixture-key\n",
+    )
+    assert result.exit_code == 0, result.output
+    assert "(no project)" in result.output
+    assert (tmp_home / ".hops.toml").exists()
 
 
 def test_headless_login_selects_the_only_project(
