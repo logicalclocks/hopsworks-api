@@ -1583,6 +1583,24 @@ class TestWorkloadLlmClient:
 
         assert str(error.value).endswith(self.NO_LLM)
 
+    def test_default_model_set_but_not_routable(
+        self, ms, mocker, monkeypatch, workload_env
+    ):
+        monkeypatch.setenv("HOPSWORKS_LLM_MODEL", "default")
+        mocker.patch.object(
+            ms._serving_api,
+            "_get_llm_gateway",
+            return_value={
+                "defaultModel": {"source": "SHARED", "id": "owner/qwen"},
+                "defaultRoutable": False,
+            },
+        )
+
+        with pytest.raises(ModelServingException) as error:
+            ms.get_workload_llm_client()
+
+        assert "The default LLM of this project is unavailable" in str(error.value)
+
     def test_default_model_with_a_routable_default(
         self, ms, mocker, monkeypatch, stub_openai, main_client, workload_env
     ):

@@ -47,6 +47,10 @@ _LLM_BASE_URL_ENV = "HOPSWORKS_LLM_OPENAI_BASE_URL"
 _LLM_MODEL_ENV = "HOPSWORKS_LLM_MODEL"
 _LLM_DEFAULT_MODEL = "default"
 _NO_LLM_MESSAGE = "No LLM is configured for this project: ask a cluster admin to set the project default model."
+_DEFAULT_UNAVAILABLE_MESSAGE = (
+    "The default LLM of this project is unavailable: its deployment is not running or this project can no longer "
+    "reach it. Ask the deployment owner to start it, or a cluster admin to change the project default model."
+)
 _AGENT_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _GIT_PROVIDER_ALIASES = {
     "github": "GitHub",
@@ -1144,7 +1148,7 @@ class ModelServing:
 
             - `available`: whether the LLM gateway is published on the cluster and switched on for the project; the models are listed either way.
             - `reason`: why the gateway is not available, or `None`.
-            - `default_model`: the project default model as `{"source", "id"}`, or `None` when the project has none.
+            - `default_model`: the project default model as `{"source", "id"}`, or `None` when the project has none. A deployment another project shares with this one can be the default, as `{"source": "SHARED", "id": "<owner project>/<deployment>"}`.
             - `default_routable`: whether a call to the model `default` reaches the default model now.
             - `models`: one dict per model with the keys `source` (`PROJECT`, `SHARED` or `EXTERNAL`), `id`, `name`, `gateway_name` (the `model` to send in a request), `owner` (the project sharing a `SHARED` deployment, or the provider of an `EXTERNAL` model), `provider`, `apis` (whether `chat`, `messages` and `responses` can be called through the gateway), `context_window`, `status` (`RUNNING`, `STOPPED` or `UNAVAILABLE`) and `reason` (why it is not `RUNNING`).
 
@@ -1319,10 +1323,14 @@ class ModelServing:
             raise ModelServingException(
                 "SERVING_API_KEY is not set, so the workload cannot authenticate to the LLM gateway."
             )
-        if model == _LLM_DEFAULT_MODEL and not self._serving_api._get_llm_gateway().get(
-            "defaultRoutable"
-        ):
-            raise ModelServingException(_NO_LLM_MESSAGE)
+        if model == _LLM_DEFAULT_MODEL:
+            gateway = self._serving_api._get_llm_gateway()
+            if not gateway.get("defaultRoutable"):
+                raise ModelServingException(
+                    _DEFAULT_UNAVAILABLE_MESSAGE
+                    if gateway.get("defaultModel")
+                    else _NO_LLM_MESSAGE
+                )
         return _build_openai_client(base_url, token=api_key, **kwargs), model
 
     @public
