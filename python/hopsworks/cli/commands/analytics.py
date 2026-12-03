@@ -355,14 +355,15 @@ def _holds(dest: Path, payload: bytes) -> bool:
 def _write_new_file(dest: Path, source: Path, payload: bytes) -> None:
     """Create `dest` with `payload` and the mode of `source`, and remove it again if writing fails."""
     dest.parent.mkdir(parents=True, exist_ok=True)
-    with dest.open("xb") as output_file:
-        try:
+    output_file = dest.open("xb")
+    try:
+        with output_file:
             output_file.write(payload)
-            output_file.flush()
-            shutil.copymode(source, dest)
-        except OSError:
-            dest.unlink()
-            raise
+        shutil.copymode(source, dest)
+    except OSError:
+        # Removed once closed, since Windows cannot remove an open file.
+        dest.unlink()
+        raise
 
 
 def _copy_template(

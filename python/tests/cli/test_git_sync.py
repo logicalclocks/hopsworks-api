@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import stat
 from pathlib import Path
 
@@ -393,6 +394,7 @@ def test_forget_prefs_drops_only_the_gitsync_table(tmp_path, monkeypatch):
     ],
     ids=["save", "forget"],
 )
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no POSIX file modes")
 def test_prefs_leave_the_config_file_readable_by_its_owner_alone(
     tmp_path, monkeypatch, write
 ):

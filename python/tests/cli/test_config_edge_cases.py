@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from unittest import mock
 
 import pytest
@@ -89,7 +90,8 @@ def test_clear_keeps_other_profiles(tmp_home, profile):
     config.clear(profile)
     assert config.load(profile="work").host == "https://b.example"
     assert (config.load().host is None) is (profile == "default")
-    assert oct(config.CONFIG_PATH.stat().st_mode & 0o777) == "0o600"
+    if os.name != "nt":  # Windows has no POSIX file modes.
+        assert oct(config.CONFIG_PATH.stat().st_mode & 0o777) == "0o600"
 
 
 def test_logout_of_a_profile_without_host(tmp_home):

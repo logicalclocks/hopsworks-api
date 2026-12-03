@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from unittest import mock
 
 import pytest
@@ -101,7 +102,7 @@ def test_an_interrupted_save_removes_the_staged_wallet(
     assert "Aborted!" in result.output
     staged = datasets.upload.call_args.args
     datasets.remove.assert_called_once_with(
-        f"{staged[1]}/{staged[0].rsplit('/', 1)[1]}"
+        f"{staged[1]}/{os.path.basename(staged[0])}"
     )
 
 

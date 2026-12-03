@@ -69,7 +69,8 @@ def test_a_file_url_replaces_the_destination_and_keeps_its_mode(tmp_path):
     path.chmod(0o640)
     output.write_dataframe(pd.DataFrame({"id": [7]}), f"file://{path}")
     assert path.read_text() == "id\n7\n"
-    assert stat.S_IMODE(os.stat(path).st_mode) == 0o640
+    if os.name != "nt":  # Windows has no POSIX file modes.
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o640
     assert [p.name for p in tmp_path.iterdir()] == ["out.csv"]
 
 

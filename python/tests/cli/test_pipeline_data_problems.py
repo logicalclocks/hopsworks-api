@@ -75,7 +75,7 @@ def collected(tmp_path, monkeypatch):
     _table(tmp_path, "broken_1", [_commit(2, "5")])
     _table(tmp_path, "quiet_1", [_commit(2, "5")])
     (tmp_path / "Resources" / "in").mkdir(parents=True)
-    (tmp_path / "Resources" / "in" / "a.csv").write_text("a\n1\n")
+    (tmp_path / "Resources" / "in" / "a.csv").write_bytes(b"a\n1\n")
     doc = {
         "features": {
             "pipelines": [

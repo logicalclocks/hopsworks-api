@@ -20,6 +20,7 @@ import copy
 import logging
 import math
 import os
+import posixpath
 import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -923,7 +924,8 @@ class DatasetApi:
             The datasets when `path` is the project root, otherwise the inodes in `path`.
         """
         # The backend returns datasets for the project root and inodes below it.
-        normalized_path = os.path.normpath(path)
+        # Paths in Hopsworks are POSIX paths on every client, Windows included.
+        normalized_path = posixpath.normpath(path)
         if normalized_path == "/":
             _, items = self._list_dataset_path("", dataset.Dataset, offset, limit)
         else:

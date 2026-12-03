@@ -72,7 +72,8 @@ def test_without_a_cert_folder_the_process_keeps_its_certificates_to_itself(
     folder = _teams(connection)["cert_folder"]
     assert folder != CLIENT.CERT_FOLDER_DEFAULT
     assert os.path.isdir(folder)
-    assert stat.S_IMODE(os.stat(folder).st_mode) == 0o700
+    if os.name != "nt":  # Windows has no POSIX file modes.
+        assert stat.S_IMODE(os.stat(folder).st_mode) == 0o700
     assert _teams(connection)["cert_folder"] == folder
 
 

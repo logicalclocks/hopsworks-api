@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import shlex
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -809,9 +810,8 @@ def test_a_repository_entry_cannot_delete_a_directory_in_it(retail):
     assert refused.exit_code != 0
     assert "identifies only the repository" in refused.output
     assert f"hops factory system remove {legacy['id']}" in refused.output
-    assert f"hops factory system register {retail.gold} --name 'Retail gold'" in (
-        " ".join(refused.output.split())
-    )
+    register = f"hops factory system register {shlex.quote(str(retail.gold))}"
+    assert f"{register} --name 'Retail gold'" in (" ".join(refused.output.split()))
     assert len(retail.registry) == 3
     assert retail.gold.exists()
     assert retail.silver.exists()
