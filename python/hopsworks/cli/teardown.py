@@ -12,7 +12,8 @@ An ontology system's jobs record what they create (HWORKS-3744 plan D49): its
 semantic project by id and root, and each Trino catalog and mounted feature
 group with whether the system created it; its build records the time spine
 likewise. Only what is recorded as created is deleted, and the semantic
-project only while the project of that name is still the recorded one.
+project only while the project of that name is still the recorded one; the
+root of a semantic project that stays registered stays in the copy.
 
 Every step treats an asset that is already gone as done, and the steps run
 downstream first (an app before the model it serves, a feature view before the
@@ -342,21 +343,21 @@ def _references(doc: dict) -> set[tuple[str, str]]:
             yield from (v for v in value if isinstance(v, str))
 
     for _path, node in _walk(doc):
-        for name in names(node.get("feature_group")):
-            found.add(("feature group", name))
+        groups = list(names(node.get("feature_group")))
         for key in ("reads", "parents"):
-            for name in names(node.get(key)):
-                found.add(("feature group", name))
+            groups.extend(names(node.get(key)))
+        if node.get("kind") == "feature_group" and isinstance(node.get("name"), str):
+            groups.append(node["name"])
+        # An ontology system lists the groups it mounted and its time spine under
+        # those kinds, and every other system reads them as feature groups.
+        for name in groups:
+            found.update(
+                {("feature group", name), ("mount", name), ("time spine", name)}
+            )
         if isinstance(node.get("feature_view"), str):
             found.add(("feature view", node["feature_view"]))
-        if node.get("kind") == "feature_group" and isinstance(node.get("name"), str):
-            found.add(("feature group", node["name"]))
         if isinstance(node.get("catalog"), str):
             found.add(("catalog", node["catalog"]))
-        # A system's own mounts and spine are feature groups to the other systems.
-        if isinstance(node.get("feature_group"), str):
-            found.add(("mount", node["feature_group"]))
-            found.add(("time spine", node["feature_group"]))
     env = (doc.get("env") or {}).get("name")
     if isinstance(env, str):
         found.add(("shared environment", env))
@@ -902,11 +903,43 @@ class Deleter:
         return "deleted"
 
     def _directory(self, asset: Asset) -> str:
+        """Delete the directory, but in an ontology system's copy the root of every semantic project still registered and the directories that lead to it.
+
+        Such a project is one the semantic project step kept, such as one a member created again under the same root.
+        """
         datasets = self.project.get_dataset_api()
         if not datasets.exists(asset.name):
             return "gone"
-        datasets.remove(asset.name)
-        return "deleted"
+        roots: dict[str, str] = {}
+        if asset.name.startswith(f"{_ONTOLOGY_COPIES}/"):
+            for found in self.project.get_semantic_layer_api().get_projects() or []:
+                root = ontology_api._project_relative(found.root_path)
+                if root == asset.name or root.startswith(f"{asset.name}/"):
+                    roots[root] = found.name
+        if not roots:
+            datasets.remove(asset.name)
+            return "deleted"
+        if asset.name in roots:
+            return (
+                f"kept {asset}: it is the root of semantic project {roots[asset.name]}"
+            )
+        self._remove_around(datasets, asset.name, roots)
+        return "deleted all but " + ", ".join(
+            f"{root} (semantic project {name})" for root, name in sorted(roots.items())
+        )
+
+    def _remove_around(
+        self, datasets: Any, directory: str, roots: dict[str, str]
+    ) -> None:
+        """Remove what `directory` holds but `roots` and the directories that lead to them."""
+        for path in datasets.list(directory):
+            path = ontology_api._project_relative(path)
+            if path in roots:
+                continue
+            if any(root.startswith(f"{path}/") for root in roots):
+                self._remove_around(datasets, path, roots)
+            else:
+                datasets.remove(path)
 
 
 def authored_definitions(project: Any, asset: Asset) -> list[str]:

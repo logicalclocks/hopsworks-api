@@ -1333,6 +1333,8 @@ def test_the_embedding_predictor_bounds_a_pass_by_its_padded_size(embedding_pred
     [
         [{"text": "orders"}],
         [{"text": "orders", "input_type": "document"}],
+        [{"text": "orders", "input_type": []}],
+        [{"text": "orders", "input_type": {"kind": "query"}}],
         [{"text": 3, "input_type": "query"}],
         ["orders"],
         {"text": "orders", "input_type": "query"},
@@ -1565,6 +1567,70 @@ def test_a_registry_models_deployment_name_keeps_to_the_deployment_name_rules(
 
     assert module.deployment_name(registry_name) == deployment
     assert re.fullmatch(r"[a-z][a-z0-9]*", deployment)
+
+
+def test_a_deployment_serving_another_model_or_version_is_not_reused(model_source):
+    module, _ = model_source
+    model = SimpleNamespace(name="foobar", version=2)
+
+    def serving(name, version):
+        return SimpleNamespace(
+            name=module.deployment_name(name), model_name=name, model_version=version
+        )
+
+    assert module.deployment_name("foo_bar") == module.deployment_name("foobar")
+    module.check_deployment(serving("foobar", 2), model)
+    for other in [serving("foo_bar", 2), serving("foobar", 1)]:
+        with pytest.raises(module.DeploymentConflict) as raised:
+            module.check_deployment(other, model)
+        assert str(raised.value).startswith(
+            f"The deployment mrfoobarembed serves {other.model_name} version "
+            f"{other.model_version}, not foobar version 2,"
+        )
+
+
+@pytest.mark.parametrize(
+    ("served", "conflict"),
+    [
+        (("multilingual_e5_base", 3), False),
+        (("multilingual_e5_base", 2), True),
+        (("multilingual_e5_small", 3), True),
+    ],
+)
+def test_the_cpu_deployment_block_stops_before_changing_a_deployment_of_another_model(
+    model_source, monkeypatch, served, conflict
+):
+    import hopsworks
+
+    module, _ = model_source
+    monkeypatch.setitem(sys.modules, "model_source", module)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    project = mock.Mock()
+    project.name = "p"
+    project.get_model_registry.return_value = _registry(
+        (3, f"{E5_BASE[0]} at revision {E5_BASE[1]}")
+    )
+    deployment = project.get_model_serving.return_value.get_deployment.return_value
+    deployment.name = "e5baseembed"
+    deployment.model_name, deployment.model_version = served
+    deployment.env_vars = {}
+    deployment.predict.return_value = {"predictions": [[0.0] * 768]}
+    monkeypatch.setattr(hopsworks, "login", lambda *a, **k: project)
+    code = _readme_python("### The CPU embedding deployment").replace(
+        '"/opt/hopsworks-api/python/hopsworks/skills/data/hops-ontology/references/auto_ontology"',
+        repr(str(REF)),
+    )
+
+    if conflict:
+        with pytest.raises(
+            module.DeploymentConflict, match="^The deployment e5baseembed"
+        ):
+            exec(compile(code, "README.md", "exec"), {})
+        deployment.save.assert_not_called()
+        project.get_dataset_api.return_value.upload.assert_not_called()
+    else:
+        exec(compile(code, "README.md", "exec"), {})
+        deployment.save.assert_called_once_with(await_update=600)
 
 
 def test_the_template_has_the_contracts_keys():

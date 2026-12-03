@@ -34,6 +34,10 @@ class ModelUnavailable(Exception):
     """The model is not in the project's Model Registry and the cluster cannot get it; the message tells the user what to do."""
 
 
+class DeploymentConflict(Exception):
+    """The deployment of the model's name serves another model or version; the message tells the user what to do."""
+
+
 def model_for(
     mr,
     registry_name,
@@ -84,6 +88,25 @@ def deployment_name(registry_name):
     A deployment name is letters and digits starting with a letter, and the `mr` keeps it apart from `e5baseembed`, `e5smallembed` and `nemotronembed`.
     """
     return "mr" + re.sub(r"[^a-z0-9]", "", registry_name.lower())[:24] + "embed"
+
+
+def check_deployment(deployment, model):
+    """Refuse to reuse `deployment` for `model` unless it serves that model at that version.
+
+    Two registry names that differ only in case and punctuation, or after their first 24 letters and digits, get one `deployment_name`, and the project's systems share a deployment, so one that serves another model or version is left as it is.
+
+    Raises:
+        DeploymentConflict: The deployment serves another model or version; the message names both and what the user does.
+    """
+    served = (deployment.model_name, deployment.model_version)
+    if served == (model.name, model.version):
+        return
+    raise DeploymentConflict(
+        f"The deployment {deployment.name} serves {served[0]} version {served[1]}, "
+        f"not {model.name} version {model.version}, and the project's ontology systems share it, so it is left as it is. "
+        f"Choose {served[0]} version {served[1]} or another embedding model in the factory, "
+        f"or delete {deployment.name} once no system embeds with it, so that this phase creates it again."
+    )
 
 
 def _unreachable_reason(repo, revision):

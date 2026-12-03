@@ -30,6 +30,7 @@ from fastmcp import (
 )
 from fastmcp.exceptions import ToolError
 from hopsworks.mcp.models.ontology import OntologyAnswer, OntologyReadiness
+from hopsworks.mcp.utils.sdk import run_sdk
 from hopsworks.mcp.utils.tags import TAGS
 from hopsworks_common.client.exceptions import RestAPIError, SemanticLayerException
 from hopsworks_common.core import ontology_api
@@ -45,7 +46,7 @@ def _refused(exc: RestAPIError, system: str) -> ToolError:
 
 async def _call(system: str, fn: Any, *args: Any) -> Any:
     try:
-        return await asyncio.to_thread(fn, system, *args)
+        return await run_sdk(fn, system, *args)
     except RestAPIError as exc:
         raise _refused(exc, system) from exc
 
@@ -170,7 +171,7 @@ class OntologyTools:
             The semantic project's name, the build it serves and its metrics, each with its name, label, description, type and the grains its time can be grouped by.
         """
         try:
-            return await asyncio.to_thread(ontology_api._metrics, system)
+            return await run_sdk(ontology_api._metrics, system)
         except (RestAPIError, SemanticLayerException, RuntimeError) as exc:
             raise ToolError(f"{system}: {exc}") from exc
 
@@ -250,16 +251,17 @@ class OntologyTools:
         received: list[dict[str, Any]] = []
         steps = 0
         try:
-            while True:
-                event = await asyncio.to_thread(next, events, None)
-                if event is None:
-                    break
+            # The first step sends the request, which reads the connection; the
+            # others only read its stream, so a switch need not wait for the answer.
+            event = await run_sdk(next, events, None)
+            while event is not None:
                 received.append(event)
                 if event.get("type") == "step" and ctx:
                     steps += 1
                     await ctx.report_progress(
                         progress=steps, message=ontology_api._step_line(event)
                     )
+                event = await asyncio.to_thread(next, events, None)
             return OntologyAnswer(**ontology_api._answer(received))
         except RestAPIError as exc:
             raise _refused(exc, system) from exc

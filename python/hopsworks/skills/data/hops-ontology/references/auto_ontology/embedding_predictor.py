@@ -82,10 +82,11 @@ def _text(instance):
             "an instance is {'text': str, 'input_type': 'query' or 'passage'}, "
             f"not {instance!r:.200}"
         )
-    prefix = PREFIXES.get(instance.get("input_type"))
+    input_type = instance.get("input_type")
+    prefix = PREFIXES.get(input_type) if isinstance(input_type, str) else None
     if prefix is None:
         raise InvalidInput(
-            f"input_type is 'query' or 'passage', not {instance.get('input_type')!r:.50}"
+            f"input_type is 'query' or 'passage', not {input_type!r:.50}"
         )
     return prefix + instance["text"]
 

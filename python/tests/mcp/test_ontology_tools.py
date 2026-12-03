@@ -159,3 +159,32 @@ def test_the_documents_and_their_statements_are_read_from_the_app(tools, mocker)
     )
     listed.assert_called_once_with("sales")
     stated.assert_called_once_with("sales", ["Term"], (), "d" * 32)
+
+
+def test_the_app_requests_hold_the_connection_a_switch_waits_for(tools, mocker):
+    from hopsworks.mcp.utils import sdk
+
+    held = []
+
+    def recorded(*args):
+        held.append(sdk.connection_lock.locked())
+        return {"project": "sales_ontology", "build": 6145, "metrics": []}
+
+    def asked(*args):
+        # The request is sent on the first step, and the rest read its stream.
+        held.append(sdk.connection_lock.locked())
+        yield {"type": "step", "node": "plan"}
+        held.append(sdk.connection_lock.locked())
+        yield {"type": "result", "answer": {"response": "42 orders."}}
+
+    mocker.patch.object(ontology_api, "_get", side_effect=recorded)
+    mocker.patch.object(ontology_api, "_metrics", side_effect=recorded)
+    mocker.patch.object(ontology_api, "_ask", side_effect=asked)
+
+    asyncio.run(tools.search_terms("sales", "order"))
+    asyncio.run(tools.list_system_metrics("sales"))
+    answer = asyncio.run(tools.ask_question("sales", "How many orders?"))
+
+    assert answer.answer == "42 orders."
+    assert held == [True, True, True, False]
+    assert not sdk.connection_lock.locked()

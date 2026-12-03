@@ -970,7 +970,11 @@ def test_a_system_named_ontology_deletes_only_its_own_copy_of_the_graph():
     removed = []
     datasets = SimpleNamespace(exists=lambda path: True, remove=removed.append)
     deleter = teardown.Deleter(
-        SimpleNamespace(get_dataset_api=lambda: datasets), others
+        SimpleNamespace(
+            get_dataset_api=lambda: datasets,
+            get_semantic_layer_api=lambda: _layer([], []),
+        ),
+        others,
     )
     for asset in assets:
         if asset.kind == "directory":
@@ -1208,6 +1212,100 @@ def test_the_time_spine_stays_while_another_semantic_project_is_left():
     projects.clear()
     assert deleter.delete(asset) == "deleted"
     assert deleted == [1]
+
+
+@pytest.mark.parametrize(
+    ("root", "removed", "outcome"),
+    [
+        (
+            "/Projects/demo/Resources/ontology/sales/semantic",
+            ["Resources/ontology/sales/graph"],
+            "deleted all but Resources/ontology/sales/semantic (semantic project sales)",
+        ),
+        (
+            "hdfs:///Projects/demo/Resources/ontology/sales/semantic/eu",
+            [
+                "Resources/ontology/sales/graph",
+                "Resources/ontology/sales/semantic/models",
+            ],
+            "deleted all but Resources/ontology/sales/semantic/eu (semantic project sales)",
+        ),
+        (
+            "/Projects/demo/Resources/ontology/sales",
+            [],
+            "kept directory Resources/ontology/sales: it is the root of semantic project sales",
+        ),
+        (
+            "/Projects/demo/Resources/ontology/sales-eu/semantic",
+            ["Resources/ontology/sales"],
+            "deleted",
+        ),
+    ],
+)
+def test_the_copy_keeps_the_root_of_a_semantic_project_the_teardown_kept(
+    root, removed, outcome
+):
+    from hopsworks.cli import teardown
+
+    # Created again by a member under the recorded root, so it has another id.
+    projects = [SimpleNamespace(name="sales", id=5000, root_path=root)]
+    layer_deleted = []
+    tree = {
+        "Resources/ontology/sales": [
+            "/Resources/ontology/sales/graph",
+            "/Resources/ontology/sales/semantic",
+        ],
+        "Resources/ontology/sales/semantic": [
+            "/Resources/ontology/sales/semantic/eu",
+            "/Resources/ontology/sales/semantic/models",
+        ],
+    }
+    gone = []
+    datasets = SimpleNamespace(
+        exists=lambda path: True, list=tree.__getitem__, remove=gone.append
+    )
+    deleter = teardown.Deleter(
+        SimpleNamespace(
+            get_dataset_api=lambda: datasets,
+            get_semantic_layer_api=lambda: _layer(projects, layer_deleted),
+        )
+    )
+    assets, _ = teardown.plan(_recorded("sales"), "sales", {})
+
+    outcomes = {
+        a.name: deleter.delete(a)
+        for a in assets
+        if a.kind in {"semantic project", "directory"} and "ontology" in str(a)
+    }
+
+    assert layer_deleted == []
+    assert outcomes["Resources/ontology/sales"] == outcome
+    assert gone == removed
+
+
+@pytest.mark.parametrize(
+    "reader",
+    [
+        {"features": {"reads": ["sales_orders", "time_spine_day"]}},
+        {"training": {"parents": ["sales_orders", "time_spine_day"]}},
+        {
+            "inputs": [
+                {"kind": "feature_group", "name": "sales_orders"},
+                {"kind": "feature_group", "name": "time_spine_day"},
+            ]
+        },
+    ],
+)
+def test_a_mount_or_time_spine_another_system_reads_is_kept(reader):
+    from hopsworks.cli import teardown
+
+    assets, kept = teardown.plan(_recorded("sales"), "sales", {"forecast": reader})
+
+    names = {(a.kind, a.name) for a in assets}
+    assert ("mount", "sales_orders") not in names
+    assert ("time spine", "time_spine_day") not in names
+    assert "kept mount sales_orders v1: forecast names it too" in kept
+    assert "kept time spine time_spine_day v1: forecast names it too" in kept
 
 
 @pytest.mark.parametrize("own_secret", [True, False])

@@ -533,7 +533,7 @@ REPO, REVISION, REGISTRY_NAME, VERSION, NAME = (
 PREFIXES = {"EMBEDDING_QUERY_PREFIX": "query: ", "EMBEDDING_PASSAGE_PREFIX": "passage: "}
 
 sys.path.insert(0, REF)
-from model_source import model_for
+from model_source import check_deployment, model_for
 
 project = hopsworks.login()
 mr, ms = project.get_model_registry(), project.get_model_serving()
@@ -543,6 +543,9 @@ model, verified = model_for(
 )
 if REVISION and not verified:
     print(model.name, model.version, "REVISION NOT VERIFIED")
+deployment = ms.get_deployment(NAME)
+if deployment is not None:
+    check_deployment(deployment, model)
 if env_api.get_environment(ENV) is None:
     env_api.create_environment(
         ENV,
@@ -559,7 +562,6 @@ datasets.upload(f"{REF}/embedding_predictor.py", SCRIPTS, overwrite=True)
 # One worker per instance: the predictor gives every core to one copy of the model.
 # The hash records the script the instances started with: they run a copy made when the deployment was saved, and the file in SCRIPTS is shared by every CPU embedding deployment.
 wanted = {"KSERVE_WORKERS": "1", "EMBEDDING_PREDICTOR_SHA256": predictor_sha256, **PREFIXES}
-deployment = ms.get_deployment(NAME)
 if deployment is not None and any((deployment.env_vars or {}).get(k) != v for k, v in wanted.items()):
     # A deployment reads its script and environment when an instance starts: saving it replaces the instances one by one.
     deployment.script_file = script
@@ -592,6 +594,7 @@ print(deployment.name, model.name, model.version, "dimension", len(answer["predi
 The description names the slug for the same reason as the vLLM deployments'.
 A deployment that does not reach Running, or a predict call that fails: read `hops deployment logs <name>`; the predictor refuses a malformed request with HTTP 400 and names what it expected.
 A `ModelUnavailable` from `model_for` stops the phase before anything is created: [A model the cluster cannot download](#a-model-the-cluster-cannot-download).
+A `DeploymentConflict` from `check_deployment` stops it before anything is created or saved: the deployment of that name already serves another model for the project's other systems (two registry names that differ only in case and punctuation, or after their first 24 letters and digits, get one name), or another version of this one, and is left as it is; set `models` `unmet` with its message and tell the user what it says.
 
 The dimension the block prints is the system's: set `embedding.dimension` in `ontology.yaml` to it, for any model, and say so in the phase's report when it differs from the number `reqs` wrote.
 
