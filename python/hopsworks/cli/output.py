@@ -182,6 +182,9 @@ def sdk_prints_to_stderr() -> Iterator[None]:
     In JSON mode stdout carries the command's JSON alone.
     The SDK reports progress with ``print`` ("Feature Group created successfully, explore it at ...", query timers), from any thread.
     The CLI itself writes through ``click.echo`` and these helpers, never ``print``, so only the SDK's lines move.
+
+    Returns:
+        A context manager that moves the SDK's lines while its block runs.
     """
     real_print = builtins.print
 
