@@ -10,6 +10,7 @@ from hopsworks.cli.commands import datasource as ds
 from hopsworks_common.client.exceptions import PlatformIntelligenceException
 from hopsworks_common.core import rest
 from hsfs import storage_connector as sc_mod
+from hsfs.core import storage_connector_api
 from hsfs.core.data_source import DataSource
 from hsfs.core.data_source_data import DataSourceData
 from hsfs.core.files_ingestion import FilesIngestionJob
@@ -84,7 +85,6 @@ def test_list_reports_a_failed_request(fs, send):
 # Every command that looks up a data source by name, asking for `nope`.
 LOOKUPS = [
     ["info", "nope"],
-    ["delete", "nope", "--yes"],
     ["databases", "nope"],
     ["tables", "nope"],
     ["preview", "nope", "users"],
@@ -132,10 +132,18 @@ def test_info_json_of_a_connector_without_to_dict_shows_its_basic_fields(fs):
 # region delete
 
 
+@pytest.fixture
+def stored(monkeypatch):
+    """The backend's connector of the name, as it sends it; a test sets its return value or side effect."""
+    get = mock.Mock(return_value={"name": "s3_src", "storageConnectorType": "S3"})
+    monkeypatch.setattr(storage_connector_api.StorageConnectorApi, "_get_response", get)
+    return get
+
+
 @pytest.mark.parametrize(
     ("args", "stdin"), [(["--yes"], None), ([], "y\n"), (["--json"], None)]
 )
-def test_delete_sends_the_delete_request(fs, send, args, stdin):
+def test_delete_sends_the_delete_request(fs, send, stored, args, stdin):
     result = invoke("datasource", "delete", "s3_src", *args, input=stdin)
     assert result.exit_code == 0, result.output
     send.assert_called_once_with(
@@ -143,17 +151,45 @@ def test_delete_sends_the_delete_request(fs, send, args, stdin):
     )
 
 
-def test_delete_declined_sends_nothing(fs, send):
+def test_delete_declined_sends_nothing(fs, send, stored):
     result = invoke("datasource", "delete", "s3_src", input="n\n")
     assert result.exit_code == 1
     send.assert_not_called()
 
 
-def test_delete_reports_a_failed_request(fs, send):
+def test_delete_reports_a_failed_request(fs, send, stored):
     send.side_effect = RuntimeError("in use")
     result = invoke("datasource", "delete", "s3_src", "--yes")
     assert result.exit_code == 1
     assert "Delete failed: in use" in result.output
+
+
+def test_delete_of_an_unknown_name_sends_nothing(fs, send, stored):
+    """The backend answers the delete of an unknown name as a success, so the CLI looks it up first."""
+    stored.return_value = None
+    result = invoke("datasource", "delete", "nope", "--yes")
+    assert result.exit_code == 1
+    assert "Data source 'nope' not found." in result.output
+    send.assert_not_called()
+
+
+def test_delete_of_a_connector_type_this_client_cannot_read_goes_ahead(
+    fs, send, stored
+):
+    stored.return_value = {"name": "newconn", "storageConnectorType": "NEW_TYPE"}
+    result = invoke("datasource", "delete", "newconn", "--yes")
+    assert result.exit_code == 0, result.output
+    send.assert_called_once_with(
+        "DELETE", ["featurestores", 67, "storageconnectors", "newconn"]
+    )
+
+
+def test_delete_reports_a_failed_lookup(fs, send, stored):
+    stored.side_effect = RuntimeError("timed out")
+    result = invoke("datasource", "delete", "s3_src", "--yes")
+    assert result.exit_code == 1
+    assert "Could not look up data source 's3_src': timed out" in result.output
+    send.assert_not_called()
 
 
 # region databases, tables, preview
@@ -264,6 +300,32 @@ def test_preview_reads_the_named_table(data_source):
         ],
         "rows": [{"id": "1", "city": "Oslo"}, {"id": "2", "city": ""}],
     }
+
+
+def test_preview_json_rows_use_the_feature_names(data_source):
+    """The backend sends a column's name as it is in the features, and lowercased in the rows."""
+    reply = {
+        "features": [
+            {"name": "CUSTOMER_ID", "type": "bigint"},
+            {"name": "Order Date", "type": "date"},
+        ],
+        "preview": {
+            "preview": [
+                {
+                    "values": [
+                        {"value0": "customer_id", "value1": "7"},
+                        {"value0": "order date", "value1": "2024-01-02"},
+                    ]
+                }
+            ]
+        },
+    }
+    _listed(data_source, ("orders", DataSourceData.from_response_json(reply)))
+    result = invoke("--json", "datasource", "preview", "sf", "orders")
+    assert result.exit_code == 0, result.output
+    shown = json.loads(result.stdout)
+    assert [f["name"] for f in shown["features"]] == ["customer_id", "order_date"]
+    assert shown["rows"] == [{"customer_id": "7", "order_date": "2024-01-02"}]
 
 
 def test_preview_shows_the_rows_as_a_table(data_source):

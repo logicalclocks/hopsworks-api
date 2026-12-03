@@ -111,7 +111,7 @@ enters the feature store:
 hops datasource info acme_snowflake
 hops datasource databases acme_snowflake
 hops datasource tables acme_snowflake --database BILLING
-hops datasource preview acme_snowflake                                   # a small sample through the connector
+hops datasource preview acme_snowflake INVOICES --database BILLING        # a small sample through the connector
 hops datasource infer-metadata acme_snowflake INVOICES --database BILLING  # primary key, event time, descriptions, when the cluster has it
 ```
 

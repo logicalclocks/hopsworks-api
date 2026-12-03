@@ -2323,7 +2323,19 @@ def connector_delete(ctx: click.Context, name: str, yes: bool, keep_data: bool) 
                 "groups of a deleted data source; it needs Hopsworks 5.3 or later."
             )
     # The backend answers the delete of an unknown name as a success.
-    _data_source(ctx, name)
+    # The connector is read as the backend sends it, so that one of a type this client cannot read can still be deleted.
+    from hsfs.core import storage_connector_api
+
+    try:
+        found = storage_connector_api.StorageConnectorApi()._get_response(
+            getattr(fs, "id", None), name
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise click.ClickException(
+            f"Could not look up data source '{name}': {exc}"
+        ) from exc
+    if found is None:
+        raise click.ClickException(f"Data source '{name}' not found.")
     if not yes and not output.JSON_MODE:
         kept = " Their offline data on it is kept." if keep_data else ""
         click.confirm(
@@ -2594,9 +2606,17 @@ def connector_preview(
     # Each row holds its cells as {"value0": column, "value1": value}, in the order of the features.
     rows = [row.get("values") or [] for row in preview]
     if output.JSON_MODE:
+        from hopsworks_common import util
+
+        # The backend lowercases a column's name in the rows only, and the SDK also turns its spaces into underscores.
         records = []
         for row in rows:
-            records.append({cell["value0"]: cell["value1"] for cell in row})
+            records.append(
+                {
+                    util._autofix_feature_name(cell["value0"]): cell["value1"]
+                    for cell in row
+                }
+            )
         output.print_json(
             {
                 "features": [{"name": f.name, "type": f.type} for f in features],
