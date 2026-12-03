@@ -20,6 +20,7 @@ import os
 import posixpath
 import re
 import tempfile
+import tokenize
 import zipfile
 from typing import TYPE_CHECKING, Any
 
@@ -707,7 +708,7 @@ class ModelServing:
         git_auto_redeploy: bool = False,
         knative_mode: bool | None = None,
         # Appended rather than inserted, for the reason create_endpoint gives.
-        memory: DeploymentMemoryConfig | dict | None = None,
+        memory: DeploymentMemoryConfig | dict | bool | None = None,
         framework: str | None = None,
         chat_config: dict[str, Any] | str | None = None,
         public_card: bool | None = None,
@@ -774,6 +775,13 @@ class ModelServing:
                 its own code; see [`DeploymentMemoryConfig`][hsml.deployment_memory_config.DeploymentMemoryConfig].
                 The agent SDK applies it only when the agent passed no memory store of its
                 own, so code always wins over it.
+                When omitted, an agent that builds an `AgentApp` and has no stored policy gets one with every tier on: working memory, long-term memory with search, and short-term memory folded by the model provider its code uses.
+                The provider is the framework's own for `openai_agents` and `claude_agents`, and otherwise the single one of OpenAI and Anthropic the source imports.
+                No summarizer is set when the provider is unclear or the source points a client at an endpoint of its own (`base_url`, Azure, Bedrock, Vertex), so a summary is never sent somewhere the agent's own calls do not go; name one in a [`DeploymentMemoryConfig`][hsml.deployment_memory_config.DeploymentMemoryConfig] then.
+                A git source is not read: it gets the default only when `chat_config` names the `hopsworks` contract, and without a summarizer.
+                A redeploy that omits it keeps the stored policy, one that switches memory off included.
+                Pass `True` to replace the stored policy with the default, and `False` to deploy without memory.
+                Code still wins: an agent that builds its own store keeps it whatever is passed here.
             framework:
                 Framework the agent is built with: `langgraph`, `llamaindex`, `openai_agents`, `claude_agents` or `custom`.
                 It picks the tracing instrumentation, the model provider of the agent's failure analysis, and whether the agent may receive the Claude login.
@@ -816,12 +824,24 @@ class ModelServing:
             framework = _normalize_agent_framework(framework)
         if isinstance(chat_config, str):
             chat_config = {"protocol": chat_config.strip()}
+        # True asks for the default policy by name, which a redeploy would
+        # otherwise not apply: an omitted `memory` keeps what is stored.
+        wants_default_memory = memory is True
+        if isinstance(memory, bool):
+            if memory:
+                memory = None
+            else:
+                from hsml.deployment_memory_config import DeploymentMemoryConfig
+
+                memory = DeploymentMemoryConfig(enabled=False)
 
         if not git_backed and git_auto_redeploy:
             # Mirrors ServingUtil: the backend rejects the flag without a git source.
             raise ValueError("git_auto_redeploy requires git_url.")
 
         uses_agent_app = False
+        # A git source is not read, so nothing says where its model calls go.
+        local_entry = None
         if git_backed:
             _validate_git_agent_source(entry, git_url, git_provider, git_branch)
             is_script = True
@@ -841,6 +861,7 @@ class ModelServing:
             script_file = None
             # The deployment records what the code says, so an agent deployed from the SDK is
             # labelled like one created in the UI without the caller repeating it.
+            local_entry = entry_abs
             uses_agent_app, detected_framework = _detect_agent_app(entry_abs)
             if framework is None:
                 framework = detected_framework
@@ -918,6 +939,30 @@ class ModelServing:
         predictor._agent_framework = framework
         predictor._chat_config = chat_config
         predictor._a2a_public_card = public_card
+        # An agent that says nothing about memory gets all of it, unless a policy
+        # is already stored: that one is somebody's decision, switched off
+        # included, and a redeploy keeps it. The policy is read by AgentApp. A
+        # local source shows its AgentApp whatever chat contract the call names;
+        # a git source is not read, so it has to name the Hopsworks contract.
+        is_agent_app = uses_agent_app or (
+            (chat_config or {}).get("protocol") == "hopsworks"
+        )
+        stored_memory = existing.predictor.memory if existing is not None else None
+        applies_default_memory = wants_default_memory or (
+            memory is None and stored_memory is None and is_agent_app
+        )
+        if applies_default_memory:
+            # The framework the deployment ends up with: the call's or the
+            # code's, else the one stored, which is what it is saved as below.
+            effective_framework = framework or (
+                existing.predictor.agent_framework if existing is not None else None
+            )
+            summarizer_provider = (
+                _detect_summarizer_provider(local_entry, effective_framework)
+                if local_entry is not None
+                else None
+            )
+            predictor._memory = _default_agent_memory(summarizer_provider)
         if existing is not None:
             # Preserve identity and server-assigned version so save() updates the
             # existing record instead of creating a new one.
@@ -928,8 +973,12 @@ class ModelServing:
             # and the backend overwrites an agent's memory column with whatever
             # arrives -- so omitting `memory=` silently switched off memory
             # that had been configured in the UI or on the first deploy.
-            if memory is None and existing.predictor.memory is not None:
-                predictor._memory = existing.predictor.memory
+            if (
+                memory is None
+                and not applies_default_memory
+                and stored_memory is not None
+            ):
+                predictor._memory = stored_memory
             # Same for the framework, which the backend also overwrites; a null chat contract is
             # already preserved by the backend.
             if framework is None:
@@ -1435,17 +1484,24 @@ def _detect_agent_app(entry_abs: str) -> tuple[bool, str | None]:
     """Whether a local agent source builds an `AgentApp`, and the framework it names.
 
     Reads the source without importing it.
+    `AgentApp` imported under another name (`import AgentApp as App`) counts as well.
     The framework is found only when it is a string literal in an `AgentApp(...)` call; a name the backend does not accept is recorded as `custom`, which is what the agent SDK runs it as.
     When the calls name different frameworks, none is detected rather than one picked.
     """
     uses_agent_app = False
     frameworks = set()
     for path in _agent_source_files(entry_abs):
-        try:
-            with open(path, encoding="utf-8") as f:
-                tree = ast.parse(f.read(), filename=path)
-        except (OSError, SyntaxError, ValueError):
+        tree = _parse_source(path)
+        if tree is None:
             continue
+        names = {"AgentApp"}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                names.update(
+                    alias.asname
+                    for alias in node.names
+                    if alias.name == "AgentApp" and alias.asname
+                )
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
@@ -1457,7 +1513,7 @@ def _detect_agent_app(entry_abs: str) -> tuple[bool, str | None]:
                 if isinstance(func, ast.Attribute)
                 else None
             )
-            if func_name != "AgentApp":
+            if func_name not in names:
                 continue
             uses_agent_app = True
             for keyword in node.keywords:
@@ -1474,6 +1530,141 @@ def _detect_agent_app(entry_abs: str) -> tuple[bool, str | None]:
     if len(frameworks) == 1:
         return uses_agent_app, frameworks.pop()
     return uses_agent_app, None
+
+
+def _parse_source(path: str) -> ast.Module | None:
+    """A module's syntax tree, read with the encoding it declares; None when it cannot be read."""
+    try:
+        with tokenize.open(path) as f:
+            return ast.parse(f.read(), filename=path)
+    except (OSError, SyntaxError, ValueError):
+        return None
+
+
+#: The provider a framework is tied to, whatever else the agent imports.
+_AGENT_FRAMEWORK_PROVIDERS = {
+    "openai_agents": "openai",
+    "claude_agents": "anthropic",
+}
+#: Top-level imports that say which provider's key the agent already holds.
+_LLM_PROVIDER_IMPORTS = {
+    "openai": "openai",
+    "langchain_openai": "openai",
+    "llama_index.llms.openai": "openai",
+    "anthropic": "anthropic",
+    "langchain_anthropic": "anthropic",
+    "llama_index.llms.anthropic": "anthropic",
+}
+#: Keyword arguments, dict keys and attributes that point a model client at an endpoint of the agent's own.
+_LLM_ENDPOINT_KEYWORDS = frozenset(
+    {
+        "base_url",
+        "api_base",
+        "openai_api_base",
+        "azure_endpoint",
+        "anthropic_api_url",
+    }
+)
+#: Environment variables that do the same, when the source sets or reads them.
+_LLM_ENDPOINT_VARIABLES = frozenset(
+    {
+        "OPENAI_BASE_URL",
+        "OPENAI_API_BASE",
+        "ANTHROPIC_BASE_URL",
+        "AZURE_OPENAI_ENDPOINT",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+    }
+)
+#: Call names that build a model client, whose unpacked arguments may hold an endpoint.
+_LLM_CLIENT_MARKERS = ("openai", "anthropic", "chat", "llm", "model")
+#: Names that say a provider's models are reached through someone else.
+_LLM_ROUTED_ELSEWHERE = ("azure", "bedrock", "vertex", "litellm")
+
+
+def _routes_elsewhere(node: ast.AST) -> bool:
+    """Whether one syntax node can send the agent's model calls anywhere but a provider's public API."""
+    if isinstance(node, ast.keyword):
+        # OpenAI(base_url=...)
+        return node.arg in _LLM_ENDPOINT_KEYWORDS
+    if isinstance(node, ast.Call) and any(k.arg is None for k in node.keywords):
+        # OpenAI(**config): a model client's arguments that cannot be seen
+        func = node.func
+        name = (
+            func.id
+            if isinstance(func, ast.Name)
+            else func.attr
+            if isinstance(func, ast.Attribute)
+            else ""
+        ).lower()
+        return any(marker in name for marker in _LLM_CLIENT_MARKERS)
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        # {"base_url": ...} and os.environ["OPENAI_BASE_URL"]
+        return node.value in _LLM_ENDPOINT_KEYWORDS | _LLM_ENDPOINT_VARIABLES
+    if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        # openai.base_url = ...
+        return any(
+            isinstance(target, ast.Attribute) and target.attr in _LLM_ENDPOINT_KEYWORDS
+            for target in targets
+        )
+    names: list[str] = []
+    if isinstance(node, ast.Import):
+        names = [alias.name for alias in node.names]
+    elif isinstance(node, ast.ImportFrom):
+        names = [node.module or "", *(alias.name for alias in node.names)]
+    elif isinstance(node, (ast.Attribute, ast.Name)):
+        names = [node.attr if isinstance(node, ast.Attribute) else node.id]
+    return any(
+        marker in name.lower() for name in names for marker in _LLM_ROUTED_ELSEWHERE
+    )
+
+
+def _imported_modules(node: ast.AST) -> list[str]:
+    """The modules an import names, `from a import b` counting as both `a` and `a.b`."""
+    if isinstance(node, ast.Import):
+        return [alias.name for alias in node.names]
+    if isinstance(node, ast.ImportFrom) and node.module and not node.level:
+        return [node.module, *(f"{node.module}.{alias.name}" for alias in node.names)]
+    return []
+
+
+def _detect_summarizer_provider(entry_abs: str, framework: str | None) -> str | None:
+    """The provider that may fold a local agent's conversation summary by default.
+
+    Reads the source without importing it.
+    The provider is the one the framework is tied to, or else the single one of OpenAI and Anthropic the source imports; two detect none rather than one picked.
+    A summarizer builds a client of its own for that provider's public API, so this fails closed: a source that points a client anywhere else, unpacks a client's arguments where they cannot be read, routes through a proxy library, or has a module that cannot be read detects none.
+    A missing summarizer only keeps turns verbatim; a wrong one sends the conversation to a service the agent itself does not use.
+    """
+    providers = set()
+    for path in _agent_source_files(entry_abs):
+        tree = _parse_source(path)
+        if tree is None:
+            return None
+        for node in ast.walk(tree):
+            if _routes_elsewhere(node):
+                return None
+            for module in _imported_modules(node):
+                for prefix, provider in _LLM_PROVIDER_IMPORTS.items():
+                    if module == prefix or module.startswith(prefix + "."):
+                        providers.add(provider)
+    if framework in _AGENT_FRAMEWORK_PROVIDERS:
+        return _AGENT_FRAMEWORK_PROVIDERS[framework]
+    return providers.pop() if len(providers) == 1 else None
+
+
+def _default_agent_memory(summarizer_provider: str | None) -> DeploymentMemoryConfig:
+    """The memory policy of an agent that asked for the default.
+
+    Every tier is on: working memory is the recorded conversation and long-term memory comes with search.
+    Short-term memory is folded by the given provider; without one the turns stay verbatim, since there is no model it is safe to fold with.
+    """
+    from hsml.deployment_memory_config import DeploymentMemoryConfig
+
+    return DeploymentMemoryConfig(
+        summarize=summarizer_provider, long_term=True, search=True
+    )
 
 
 def _trim_to_none(value: str | None) -> str | None:
