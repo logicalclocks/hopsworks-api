@@ -239,7 +239,7 @@ An example system never asks: a gap goes under `unavailable` and is named at the
    - `documents` has one entry per `requirements.documents` item, in its order: `path` without a leading or trailing `/`, `kinds` and `scan` as answered, `include` and `exclude` split on commas and `language` only when answered, and `role_addresses` only when the item has it; no `documents` key without an item;
    - `pii_detection` and `describe_tables` are their answers;
    - `entity_resolution_pii` is false: entity resolution leaves columns tagged as personal data alone unless an administrator sets it true later.
-   Before a build with `describe_tables`, tell the user once that 50 rows of each table it mounts go to the cluster's Platform Intelligence model.
+   Before a build with `describe_tables` (the form's default), tell the user once that the build samples up to 50 rows of each table it mounts, before personal data is detected, for the cluster's Platform Intelligence model to write the feature descriptions.
    `tables: all` over the project's own online database leaves out the tables of apps, of agents and of the platform, reads each feature group through its offline table instead of its online one, and, unless a `feature_groups` entry is written, stands for every feature group of the project too.
 
 Record `reqs: {status: met, data_sources: [{name, type, credentials: SHARED, catalog: <name, or "created by the sources phase">}], feature_groups: <the picked ones, or all>, documents: {entries: <n>, files: <n>, passages_estimate: <n>, embed_minutes: <n>}, semantic_project: {name, mode}}`, `documents` only with documents.
