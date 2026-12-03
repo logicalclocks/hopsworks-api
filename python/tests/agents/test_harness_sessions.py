@@ -25,6 +25,7 @@ def cluster(tmp_path, monkeypatch):
     monkeypatch.setenv("DEPLOYMENT_ID", "1025")
     monkeypatch.setenv("DEPLOYMENT_NAME", "advisor")
     monkeypatch.setattr(hs, "_known", {})
+    monkeypatch.setattr(hs, "_private_remotes", set())
 
     class Cluster:
         def __init__(self):
@@ -41,7 +42,17 @@ def cluster(tmp_path, monkeypatch):
             shutil.rmtree(tmp_path / "replicas" / name, ignore_errors=True)
 
         def stored(self, session_id):
-            return _lines(remote / f"{session_id}.jsonl")
+            commit = hs._latest(remote / session_id)
+            assert commit is not None and commit.data is not None, commit
+            return _lines(remote / session_id / commit.data / "transcript.jsonl")
+
+        def latest(self, session_id):
+            return hs._latest(remote / session_id)
+
+        def kept(self, session_id):
+            """Everything stored for the session, by name."""
+            folder = remote / session_id
+            return sorted(p.name for p in folder.iterdir()) if folder.exists() else []
 
     cluster = Cluster()
     cluster.replica("a")
@@ -161,6 +172,25 @@ class TestResume:
         b._save_claude_sessions()
 
         assert cluster.stored(session.session_id) == ["one", "two from a"]
+        # And b's next turn takes a's copy rather than its own.
+        assert turn("three").resumed is True
+        assert cluster.stored(session.session_id) == ["one", "two from a", "three"]
+
+    def test_a_turn_saves_over_what_it_opened_not_what_the_process_saw_last(
+        self, cluster
+    ):
+        # Two turns of one conversation in one process: the second to end opened
+        # the same commit as the first, so its save is refused.
+        session = turn("one")
+        first, second = ctx_for(), ctx_for()
+        s1, s2 = first.claude_session(), second.claude_session()
+        cli_turn(s1, "two")
+        first._save_claude_sessions()
+        cli_turn(s2, "three")
+
+        second._save_claude_sessions()
+
+        assert cluster.latest(session.session_id).revision == 2
 
     def test_a_long_working_directory_still_restores(self, cluster):
         # The CLI shortens a long project folder name in its own way; the restore
@@ -227,7 +257,22 @@ class TestNothingToResume:
 
         ctx._save_claude_sessions()
 
-        assert not (cluster.remote / f"{session.session_id}.jsonl").exists()
+        assert cluster.kept(session.session_id) == []
+
+    def test_a_stored_copy_without_a_turn_is_replaced_by_the_next_one(self, cluster):
+        session = turn("one")
+        commit = cluster.latest(session.session_id)
+        (
+            cluster.remote / session.session_id / commit.data / "transcript.jsonl"
+        ).write_text(json.dumps({"type": "summary", "summary": "x"}) + "\n")
+        cluster.restart("a")
+
+        again = turn("two")
+        after = turn("three")
+
+        assert again.resumed is False
+        assert after.resumed is True
+        assert cluster.stored(session.session_id) == ["two", "three"]
 
 
 class TestRestoreFailures:
@@ -272,13 +317,26 @@ class TestRestoreFailures:
 
         assert hs._local_transcripts(session.session_id) == []
 
-    def test_an_unreadable_manifest_fails_the_turn(self, cluster):
+    def test_an_unreadable_commit_fails_the_turn(self, cluster):
         session = turn("one")
-        (cluster.remote / f"{session.session_id}.json").write_text("{not json")
+        commit = cluster.latest(session.session_id)
+        (
+            cluster.remote / session.session_id / hs._commit_name(commit.revision)
+        ).write_text("{not json")
         cluster.restart("a")
 
         with pytest.raises(AgentError):
             ctx_for().claude_session()
+
+
+def _age(cluster, session_id, days):
+    """Make the session's content ``days`` old."""
+    folder = cluster.remote / session_id
+    commit = cluster.latest(session_id)
+    path = folder / hs._commit_name(commit.revision)
+    body = json.loads(path.read_text())
+    body["created"] = time.time() - days * 86400
+    path.write_text(json.dumps(body))
 
 
 class TestErasure:
@@ -290,47 +348,140 @@ class TestErasure:
 
         hs._erase(session.session_id)
 
-        assert not cluster.remote.joinpath(f"{session.session_id}.jsonl").exists()
-        assert not cluster.remote.joinpath(f"{session.session_id}.json").exists()
+        assert [n for n in cluster.kept(session.session_id) if "data-" in n] == []
+        assert cluster.latest(session.session_id).deleted is True
         assert hs._local_transcripts(session.session_id) == []
         cluster.replica("b")
         again = ctx_for().claude_session()
         assert again.resumed is False
         assert hs._local_transcripts(session.session_id) == []
 
-    def test_a_turn_running_during_the_erasure_does_not_bring_it_back(self, cluster):
-        session = turn("one")
+    def test_a_first_turn_running_during_the_erasure_does_not_bring_it_back(
+        self, cluster
+    ):
+        # Nothing was saved yet when the turn opened: the deletion still wins.
         ctx = ctx_for()
-        cli_turn(ctx.claude_session(), "two")
-        shutil.rmtree(cluster.remote)  # deleted by another replica meanwhile
+        session = ctx.claude_session()
+        hs._erase(session.session_id)
+        cli_turn(session, "one")
 
         ctx._save_claude_sessions()
 
-        assert not cluster.remote.joinpath(f"{session.session_id}.jsonl").exists()
+        assert cluster.latest(session.session_id).deleted is True
+        assert ctx_for().claude_session().resumed is False
+
+    def test_a_later_turn_running_during_the_erasure_does_not_bring_it_back(
+        self, cluster
+    ):
+        session = turn("one")
+        ctx = ctx_for()
+        cli_turn(ctx.claude_session(), "two")
+        cluster.replica("b")
+        hs._erase(session.session_id)  # on another replica
+        cluster.replica("a")
+
+        ctx._save_claude_sessions()
+
+        assert cluster.latest(session.session_id).deleted is True
+        assert hs._local_transcripts(session.session_id) == []
+
+    def test_a_restarted_worker_with_its_disk_does_not_resume_a_deleted_one(
+        self, cluster
+    ):
+        session = turn("one")
+        cluster.replica("b")
+        hs._erase(session.session_id)
+        cluster.replica("a")
+        hs._known.clear()  # a's process restarted; its disk did not
+
+        again = ctx_for().claude_session()
+
+        assert again.resumed is False
+        assert hs._local_transcripts(session.session_id) == []
+
+    def test_a_conversation_can_start_again_after_its_erasure(self, cluster):
+        session = turn("one")
+        hs._erase(session.session_id)
+
+        assert turn("two").resumed is False
+        assert turn("three").resumed is True
+        assert cluster.stored(session.session_id) == ["two", "three"]
 
     def test_past_the_retention_a_session_is_erased(self, cluster):
         session = turn("one")
-        manifest = cluster.remote / f"{session.session_id}.json"
-        body = json.loads(manifest.read_text())
-        body["created"] = time.time() - 3 * 86400
-        manifest.write_text(json.dumps(body))
+        _age(cluster, session.session_id, 3)
         memory = InMemoryAgentMemory()
         memory._message_retention = 2
 
         assert ctx_for(memory=memory).claude_session().resumed is False
-        assert not cluster.remote.joinpath(f"{session.session_id}.jsonl").exists()
+        assert cluster.latest(session.session_id).deleted is True
 
     def test_prune_erases_what_nobody_came_back_to(self, cluster):
         old = turn("one", conversation_id="old")
         fresh = turn("one", conversation_id="fresh")
-        manifest = cluster.remote / f"{old.session_id}.json"
-        body = json.loads(manifest.read_text())
-        body["created"] = time.time() - 3 * 86400
-        manifest.write_text(json.dumps(body))
+        _age(cluster, old.session_id, 3)
 
         assert hs._prune(2) == 1
-        assert not cluster.remote.joinpath(f"{old.session_id}.jsonl").exists()
-        assert cluster.remote.joinpath(f"{fresh.session_id}.jsonl").exists()
+        assert cluster.latest(old.session_id).deleted is True
+        assert cluster.stored(fresh.session_id) == ["one"]
+
+    def test_prune_forgets_old_deletion_markers(self, cluster):
+        session = turn("one")
+        hs._erase(session.session_id)
+        folder = cluster.remote / session.session_id
+        commit = cluster.latest(session.session_id)
+        path = folder / hs._commit_name(commit.revision)
+        path.write_text(json.dumps({"deleted": True, "saved": time.time() - 2 * 86400}))
+
+        hs._prune(None)
+
+        assert not folder.exists()
+
+
+class _DatedMemory(InMemoryAgentMemory):
+    """A store that says when each message was written, as the managed one does."""
+
+    def __init__(self, written):
+        super().__init__()
+        self._message_retention = 2
+        self._written = written
+
+    def transcript(self, conversation_id, *, include_events=False):
+        return [
+            {"role": "user", "content": "x", "created_at": w} for w in self._written
+        ]
+
+
+class TestRetentionClock:
+    def test_a_new_session_is_as_old_as_the_history_it_may_be_given(self, cluster):
+        from datetime import datetime, timedelta, timezone
+
+        # Naive UTC, as the managed store writes it.
+        written = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=1.5)
+        memory = _DatedMemory([written.isoformat()])
+
+        session = turn("one", memory=memory)
+
+        created = cluster.latest(session.session_id).created
+        assert abs(created - (time.time() - 1.5 * 86400)) < 60
+        # So it goes when that message would have, not two days from now.
+        _age(cluster, session.session_id, 2.1)
+        assert hs._prune(2) == 1
+
+    def test_a_resumed_session_keeps_its_first_clock(self, cluster):
+        session = turn("one")
+        first = cluster.latest(session.session_id).created
+        turn("two")
+
+        assert cluster.latest(session.session_id).created == first
+
+    def test_without_dates_the_clock_starts_at_the_first_save(self, cluster):
+        memory = InMemoryAgentMemory()
+        memory._message_retention = 2
+
+        session = turn("one", memory=memory)
+
+        assert abs(cluster.latest(session.session_id).created - time.time()) < 60
 
 
 class TestWithoutMemory:
@@ -343,46 +494,89 @@ class TestWithoutMemory:
         assert not cluster.remote.exists()
         assert hs._local_transcripts(first.session_id) == []
 
+    def test_stateless_turns_leave_nothing_behind_in_the_process(self, cluster):
+        for n in range(50):
+            turn(str(n), memory=None)
+
+        assert hs._known == {}
+
 
 class TestStorage:
-    def test_copies_are_private(self, cluster):
-        previous = os.umask(0o022)
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX modes")
+    def test_the_deployment_folder_is_private_and_the_shared_one_is_not(self, cluster):
+        previous = os.umask(0o007)
         try:
-            session = turn("one")
+            turn("one")
         finally:
             os.umask(previous)
 
-        for path in (
-            cluster.remote / f"{session.session_id}.jsonl",
-            cluster.remote / f"{session.session_id}.json",
-        ):
-            assert stat.S_IMODE(path.stat().st_mode) == 0o600
         assert stat.S_IMODE(cluster.remote.stat().st_mode) == 0o700
+        # Another member's deployment has to make its own folder in here.
+        assert stat.S_IMODE(cluster.remote.parent.stat().st_mode) & 0o070 == 0o070
 
-    def test_overlapping_saves_in_one_process_do_not_collide(self, cluster):
-        ctx = ctx_for()
-        session = ctx.claude_session()
-        cli_turn(session, "one")
-        failures = []
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX modes")
+    def test_a_folder_that_cannot_be_made_private_is_not_saved_to(
+        self, cluster, monkeypatch
+    ):
+        # The mount gives group access whatever is asked for; a chmod it ignored
+        # must not leave the transcripts readable.
+        monkeypatch.setattr(hs.os, "chmod", lambda path, mode: None)
+        previous = os.umask(0o007)
+        try:
+            ctx = ctx_for()
+            session = ctx.claude_session()
+            cli_turn(session, "one")
+            ctx._save_claude_sessions()
+        finally:
+            os.umask(previous)
 
-        def save():
-            try:
-                assert hs._save(session.session_id)
-            except BaseException as err:  # noqa: BLE001 -- collected for the assert
-                failures.append(err)
+        assert cluster.kept(session.session_id) == []
 
-        threads = [threading.Thread(target=save) for _ in range(8)]
+    def test_one_of_two_racing_saves_wins(self, cluster):
+        # The rename that publishes a commit refuses an existing one, in any
+        # process: of writers racing for the same commit exactly one succeeds.
+        folder = cluster.remote / "s"
+        folder.mkdir(parents=True)
+        barrier = threading.Barrier(8)
+        results = []
+
+        def publish(n):
+            barrier.wait()
+            results.append(hs._publish(folder, 1, {"data": f"data-{n}"}))
+
+        threads = [threading.Thread(target=publish, args=(n,)) for n in range(8)]
         for thread in threads:
             thread.start()
         for thread in threads:
             thread.join()
 
-        assert failures == []
+        assert sorted(results) == [False] * 7 + [True]
+        assert [p.name for p in folder.iterdir()] == [hs._commit_name(1)]
+
+    def test_a_failed_publish_leaves_the_previous_copy_whole(
+        self, cluster, monkeypatch
+    ):
+        session = turn("one")
+        ctx = ctx_for()
+        cli_turn(ctx.claude_session(), "two")
+
+        def fail(source, target):
+            raise OSError("Input/output error")
+
+        monkeypatch.setattr(hs, "_rename_no_replace", fail)
+        ctx._save_claude_sessions()
+
         assert cluster.stored(session.session_id) == ["one"]
-        leftovers = [
-            p.name for p in cluster.remote.iterdir() if p.name.endswith(".partial")
-        ]
-        assert leftovers == []
+        assert len([n for n in cluster.kept(session.session_id) if "data-" in n]) == 1
+
+    def test_older_commits_and_copies_are_collected(self, cluster):
+        session = turn("one")
+        turn("two")
+        turn("three")
+
+        kept = cluster.kept(session.session_id)
+        assert [n for n in kept if n.startswith("commit-")] == [hs._commit_name(3)]
+        assert len([n for n in kept if n.startswith("data-")]) == 1
 
     def test_without_hopsfs_transcripts_stay_local(self, tmp_path, monkeypatch):
         monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
@@ -390,8 +584,7 @@ class TestStorage:
         monkeypatch.setattr(hs, "HOPSFS_MOUNT", str(tmp_path / "absent"))
         monkeypatch.setattr(hs, "_known", {})
 
-        session = turn("one")
+        turn("one")
 
         assert hs._remote_dir() is None
         assert turn("two").resumed is True
-        assert hs._save(session.session_id) is False

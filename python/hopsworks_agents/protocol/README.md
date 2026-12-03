@@ -319,9 +319,12 @@ tools use. An unregistered model still comes from the hub, with a warning;
 ### Claude Agent SDK sessions kept on HopsFS
 
 The Claude CLI keeps a session as a transcript on the pod's disk, which a restart or a scale to zero loses.
-`ctx.claude_session()` gives each conversation a session id of its own and keeps its transcript on HopsFS, under `Resources/agent_sessions/<deployment id>/<session id>.jsonl`, owner-only.
-It puts the latest transcript back before the turn, and `AgentApp` copies it to HopsFS as a new revision when the turn ends, failed turns included; a replica saves only over the revision it read, so turns answered by different replicas one after another are all kept.
-Deleting the conversation deletes its transcript, the message retention applies to it, and an agent without memory gets a new session each turn that is kept nowhere.
+`ctx.claude_session()` gives each conversation a session id of its own and keeps its transcript on HopsFS, under `Resources/agent_sessions/<deployment id>/<session id>/`; the deployment's folder is readable by the deployment's owner alone.
+It puts the latest transcript back before the turn, and `AgentApp` saves it when the turn ends, failed turns included, as the next numbered commit after the one the turn restored.
+HopsFS publishes a commit with a rename that fails when it already exists, so of two replicas answering the same conversation at once exactly one save is kept; the other turn is logged and stays in managed memory only.
+Deleting the conversation publishes a deletion marker and removes the copies, so a turn running at the time cannot bring it back.
+The message retention applies from when the session's oldest content was written, including history given to a session that resumed nothing, and expired sessions are erased hourly from startup on; a stopped deployment erases them when it starts.
+An agent without memory gets a new session each turn that is kept nowhere.
 A stored transcript that cannot be read fails the turn with a retryable 503 (`session_unavailable`).
 
 ```python

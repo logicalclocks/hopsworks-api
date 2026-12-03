@@ -189,8 +189,8 @@ class AgentApp(FastAPI):
         # for the project opens these routes, so the only way to withhold them
         # is not to serve them.
         self._memory_routes = memory_routes
-        # When this process last erased the Claude sessions past the retention.
-        self._sessions_pruned_at = 0.0
+        # Erases the Claude sessions past the message retention, from startup on.
+        self._sessions_sweeper: asyncio.Task | None = None
 
         # report tool calls the framework makes as AG-UI tool calls, from its
         # tracing spans; off by default
@@ -252,6 +252,15 @@ class AgentApp(FastAPI):
                 await self._drain()
             finally:
                 self._restore_stop_handlers()
+
+        @self.on_event("startup")
+        async def _sweep_sessions() -> None:  # pragma: no cover - lifespan hook
+            self._sessions_sweeper = asyncio.ensure_future(self._sweep_sessions())
+
+        @self.on_event("shutdown")
+        async def _stop_sweeping() -> None:  # pragma: no cover - lifespan hook
+            if self._sessions_sweeper is not None:
+                self._sessions_sweeper.cancel()
 
         # tracing: None auto-detects from the platform-injected OTLP endpoint
         # env var (set iff tracing is enabled on the deployment)
@@ -809,7 +818,6 @@ class AgentApp(FastAPI):
         if ctx._claude_sessions or ctx._ephemeral_claude_sessions:
             try:
                 await asyncio.to_thread(ctx._save_claude_sessions)
-                await self._maybe_prune_sessions(ctx)
             except Exception:  # noqa: BLE001 -- saving must never break a turn
                 import logging
 
@@ -840,20 +848,28 @@ class AgentApp(FastAPI):
 
             logging.getLogger(__name__).exception("Failed to finalize memory turn")
 
-    async def _maybe_prune_sessions(self, ctx: HandlerContext) -> None:
-        """Erase the stored Claude sessions past the message retention, at most hourly.
+    async def _sweep_sessions(self, interval_s: float = 3600) -> None:
+        """Erase the stored Claude sessions past the message retention, at startup and then hourly.
 
-        A session restored after its retention is erased then too; this reaches the conversations nobody comes back to.
+        From startup rather than after a turn, so that a deployment nobody talks to still erases them while it runs.
+        A session restored after its retention is erased then too.
         """
-        import time
-
         from .harness_sessions import _prune
 
-        retention = ctx._message_retention()
-        if retention is None or time.monotonic() - self._sessions_pruned_at < 3600:
-            return
-        self._sessions_pruned_at = time.monotonic()
-        await asyncio.to_thread(_prune, retention)
+        while True:
+            retention = getattr(self.memory, "_message_retention", None)
+            if self.memory is not None:
+                try:
+                    await asyncio.to_thread(
+                        _prune, retention if isinstance(retention, int) else None
+                    )
+                except Exception:  # noqa: BLE001 -- the next sweep tries again
+                    import logging
+
+                    logging.getLogger(__name__).exception(
+                        "Failed to erase expired Claude sessions"
+                    )
+            await asyncio.sleep(interval_s)
 
     def _write_turn_items(self, ctx: HandlerContext, response: ChatResponse) -> None:
         """Assistant reply + any tool events, in emission order."""

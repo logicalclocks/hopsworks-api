@@ -14,9 +14,11 @@ SSE.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 from hopsworks_apigen import public
@@ -176,7 +178,8 @@ class HandlerContext:
         }
         self._interrupts_asked = 0
         # The Claude sessions this turn ran in, copied to HopsFS when it ends.
-        self._claude_sessions: set[str] = set()
+        # With what each restored, and when its content was first written.
+        self._claude_sessions: dict[str, tuple[Any, float | None]] = {}
         # Sessions of an agent without memory: run once, then dropped.
         self._ephemeral_claude_sessions: set[str] = set()
 
@@ -529,8 +532,9 @@ class HandlerContext:
             self._ephemeral_claude_sessions.add(session_id)
             return ClaudeSession(session_id, False, cwd)
         session_id = _conversation_session_id(self.conversation_id, self._private)
+        retention = self._message_retention()
         try:
-            resumed = _restore(session_id, self._message_retention())
+            opened = _restore(session_id, retention)
         except SessionUnavailable as err:
             self.logger.warning("Claude session unavailable: %s", err)
             raise AgentError(
@@ -539,8 +543,47 @@ class HandlerContext:
                 status_code=503,
                 retryable=True,
             ) from err
-        self._claude_sessions.add(session_id)
-        return ClaudeSession(session_id, resumed, cwd)
+        if session_id not in self._claude_sessions:
+            # A session that resumed nothing may still be given the history in
+            # its prompt, so its content is as old as the oldest message memory
+            # holds: its retention runs from then, not from this turn.
+            first_written = (
+                self._oldest_message_time()
+                if not opened.resumed and retention is not None
+                else None
+            )
+            self._claude_sessions[session_id] = (opened, first_written)
+        return ClaudeSession(session_id, opened.resumed, cwd)
+
+    def _oldest_message_time(self) -> float | None:
+        """When the oldest message memory holds for this conversation was written, None when it cannot say."""
+        from .scope import _scoped, _ScopedMemory
+
+        memory, key = self.memory, self.conversation_id
+        if isinstance(memory, _ScopedMemory):
+            # Past the wrapper: transcript() is not scoped by it.
+            memory, key = memory._inner, _scoped(key)
+        transcript = getattr(memory, "transcript", None)
+        if transcript is None:
+            return None
+        try:
+            rows = transcript(key)
+        except Exception:  # noqa: BLE001 -- retention then runs from this turn
+            self.logger.warning(
+                "Could not read when this conversation started", exc_info=True
+            )
+            return None
+        times = []
+        for row in rows:
+            created = row.get("created_at") if isinstance(row, dict) else None
+            if not isinstance(created, str):
+                continue
+            with contextlib.suppress(ValueError):
+                moment = datetime.fromisoformat(created)
+                if moment.tzinfo is None:
+                    moment = moment.replace(tzinfo=timezone.utc)
+                times.append(moment.timestamp())
+        return min(times) if times else None
 
     def _message_retention(self) -> int | None:
         """How many days the memory keeps a message, which the session transcript follows."""
@@ -551,9 +594,10 @@ class HandlerContext:
         """Copy every session this turn ran in to HopsFS, and drop the ones kept nowhere."""
         from .harness_sessions import _discard_ephemeral, _save
 
-        retention = self._message_retention()
-        for session_id in sorted(self._claude_sessions):
-            _save(session_id, retention)
+        for session_id, (opened, first_written) in sorted(
+            self._claude_sessions.items()
+        ):
+            _save(session_id, opened, first_written)
         for session_id in sorted(self._ephemeral_claude_sessions):
             _discard_ephemeral(session_id)
 

@@ -1630,6 +1630,43 @@ def _imported_modules(node: ast.AST) -> list[str]:
     return []
 
 
+def _calls_claude_session(node: ast.AST) -> bool:
+    """Whether a function calls a handler context's `claude_session`.
+
+    Called on one of the function's parameters, as `ctx.claude_session()`, or handed by it to a call, as `to_thread(ctx.claude_session)`.
+    An attribute of that name read off anything else, or only read, is not the helper.
+    """
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return False
+    arguments = node.args
+    params = {
+        a.arg
+        for a in (
+            *arguments.posonlyargs,
+            *arguments.args,
+            *arguments.kwonlyargs,
+            *(x for x in (arguments.vararg, arguments.kwarg) if x is not None),
+        )
+    }
+
+    def is_helper(value: ast.AST) -> bool:
+        return (
+            isinstance(value, ast.Attribute)
+            and value.attr == "claude_session"
+            and isinstance(value.value, ast.Name)
+            and value.value.id in params
+        )
+
+    for inner in ast.walk(node):
+        if isinstance(inner, ast.Call) and (
+            is_helper(inner.func)
+            or any(is_helper(a) for a in inner.args)
+            or any(is_helper(k.value) for k in inner.keywords)
+        ):
+            return True
+    return False
+
+
 def _detect_summarizer_provider(entry_abs: str, framework: str | None) -> str | None:
     """The provider that may fold a local agent's conversation summary by default.
 
@@ -1648,13 +1685,7 @@ def _detect_summarizer_provider(entry_abs: str, framework: str | None) -> str | 
         for node in ast.walk(tree):
             if _routes_elsewhere(node):
                 return None
-            # Read, as `ctx.claude_session()` or `to_thread(ctx.claude_session)`;
-            # an attribute of that name assigned elsewhere is not the helper.
-            if (
-                isinstance(node, ast.Attribute)
-                and node.attr == "claude_session"
-                and isinstance(node.ctx, ast.Load)
-            ):
+            if _calls_claude_session(node):
                 reads_claude_session = True
             for module in _imported_modules(node):
                 if module == "claude_agent_sdk" or module.startswith(

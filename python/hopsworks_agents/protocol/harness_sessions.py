@@ -4,26 +4,34 @@ The Claude CLI under the Claude Agent SDK keeps a session as a transcript file o
 A restart, a scale to zero or a new revision starts without it, so an agent that resumed its session lost the conversation.
 This module gives each conversation a session id of its own, puts the transcript back from HopsFS before the turn resumes it, and copies it to HopsFS when the turn ends.
 
-Agent pods mount the project at ``/hopsfs``; transcripts are kept under ``Resources/agent_sessions/<deployment id>/``.
-A conversation has its transcript ``<session id>.jsonl``, a folder of side files ``<session id>/`` when the CLI wrote any, and a manifest ``<session id>.json`` naming the revision last saved.
+Agent pods mount the project at ``/hopsfs``; transcripts are kept under ``Resources/agent_sessions/<deployment id>/<session id>/``.
+The deployment's folder is readable by the deployment's owner alone; the shared folder above it is left as the mount makes it, so that every deployment of the project can make its own.
 Without the mount (an agent run on a laptop) the transcripts stay on local disk only.
 
-Every save writes a new revision, and a replica saves only over the revision it last restored or saved itself.
-A replica whose copy is older is given the newer one before its next turn, so turns answered by different replicas one after another are all kept.
-Two replicas answering the same conversation at the same moment are not coordinated: the later save is refused and that turn is missing from the transcript, though not from managed memory.
+A session's folder holds numbered commits, ``commit-<n>.json``, and the copies they name, ``data-<uuid>/``.
+A copy is never changed once written; a save writes a new one and then publishes the next commit with a rename that fails when that commit already exists.
+HopsFS decides that rename atomically, so of two replicas saving over the same commit exactly one succeeds, whichever pods they run on, and the other's turn is reported and left out rather than lost silently.
+Every turn saves over the commit it restored, not over whatever this process saw last.
+Deleting a conversation publishes a commit that marks it deleted and removes the copies, so a turn that was running at the time cannot bring it back.
 """
 
 from __future__ import annotations
 
 import contextlib
+import ctypes
+import ctypes.util
+import errno
 import json
 import logging
 import os
+import re
 import shutil
+import sys
 import tempfile
 import threading
 import time
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -47,11 +55,25 @@ _RESTORED_PROJECT = "-hopsworks-agent-sessions"
 #: Transcript lines that hold the conversation, as opposed to metadata.
 _CONVERSATION_TYPES = frozenset({"user", "assistant"})
 
-#: The revision this process last restored or saved, by Claude home and session.
+_COMMIT = re.compile(r"^commit-(\d{10})\.json$")
+_TRANSCRIPT = "transcript.jsonl"
+_SIDE_FILES = "side"
+#: How long a deleted session's marker is kept; a turn still running after this would bring it back.
+_TOMBSTONE_SECONDS = 86400
+#: A copy that no commit names and is this old was left by a save that failed or lost.
+_ORPHAN_SECONDS = 3600
+#: How often a restore is retried when a newer save removed the copy it was reading.
+_RESTORE_ATTEMPTS = 3
+
+#: The commit this process last restored or saved, by Claude home and session.
 #: Keyed by the Claude home as well, because that is what a replica's own disk is.
-_known: dict[tuple[str, str], str] = {}
-_locks: dict[str, threading.Lock] = {}
-_locks_guard = threading.Lock()
+#: Zero is a session this process started and has not saved yet.
+_known: dict[tuple[str, str], int] = {}
+#: A fixed set, so that a stateless agent's one session per turn adds no lock each.
+_LOCKS = tuple(threading.Lock() for _ in range(64))
+#: Deployment folders this process has made private, so that it checks once.
+_private_remotes: set[str] = set()
+_private_guard = threading.Lock()
 
 
 class SessionUnavailable(Exception):  # noqa: N818 -- a condition, raised to the context
@@ -146,8 +168,7 @@ def _local_transcripts(session_id: str) -> list[Path]:
 
 
 def _lock(session_id: str) -> threading.Lock:
-    with _locks_guard:
-        return _locks.setdefault(session_id, threading.Lock())
+    return _LOCKS[uuid.uuid5(_SESSION_NAMESPACE, session_id).int % len(_LOCKS)]
 
 
 def _known_key(session_id: str) -> tuple[str, str]:
@@ -160,7 +181,10 @@ def _known_key(session_id: str) -> tuple[str, str]:
 
 
 def _private_dirs(path: Path) -> None:
-    """Create ``path`` and any missing parents readable by the owner alone, whatever the umask."""
+    """Create ``path`` and any missing parents readable by the owner alone, whatever the umask.
+
+    Only for folders that are this deployment's own: on local disk, or under the deployment's folder on HopsFS.
+    """
     missing = []
     while not path.exists():
         missing.append(path)
@@ -170,6 +194,35 @@ def _private_dirs(path: Path) -> None:
             directory.mkdir(mode=0o700)
         except FileExistsError:
             continue
+
+
+def _private_remote(remote: Path) -> None:
+    """Make the deployment's folder, owner-only, and leave the shared folder above it as the mount makes it.
+
+    The shared folder is created by whichever deployment of the project saves first.
+    Made owner-only, it would keep every deployment run by another member out of its own folder.
+    The mount gives what it creates group access whatever mode is asked for, so the deployment's folder is changed after it is made, and checked.
+
+    Raises:
+        OSError: The folder could not be made, or not made private.
+    """
+    key = str(remote)
+    with _private_guard:
+        if key in _private_remotes:
+            return
+    remote.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(FileExistsError):
+        remote.mkdir()
+    if os.name == "posix":
+        os.chmod(remote, 0o700)
+        mode = remote.stat().st_mode & 0o777
+        if mode & 0o077:
+            raise PermissionError(
+                errno.EACCES,
+                f"{remote} is {oct(mode)} and could not be made private to its owner",
+            )
+    with _private_guard:
+        _private_remotes.add(key)
 
 
 def _write_private(target: Path, write: Any) -> None:
@@ -211,6 +264,46 @@ def _remove(path: Path) -> None:
         path.unlink()
 
 
+def _rename_no_replace(source: Path, target: Path) -> bool:
+    """Rename ``source`` to ``target`` unless ``target`` exists; False when it does.
+
+    The file system decides, atomically, so two processes on different pods cannot both succeed.
+    HopsFS does this for ``renameat2`` with ``RENAME_NOREPLACE`` through the mount.
+
+    Raises:
+        OSError: The rename failed for another reason, or the file system cannot rename without replacing.
+    """
+    if sys.platform.startswith("linux"):
+        result = _libc().renameat2(
+            -100, os.fsencode(source), -100, os.fsencode(target), 1
+        )
+    elif sys.platform == "darwin":
+        result = _libc().renamex_np(os.fsencode(source), os.fsencode(target), 0x4)
+    else:
+        try:
+            # Windows refuses to rename onto a file that exists.
+            os.rename(source, target)
+        except FileExistsError:
+            return False
+        return True
+    if result == 0:
+        return True
+    code = ctypes.get_errno()
+    if code == errno.EEXIST:
+        return False
+    raise OSError(code, os.strerror(code), str(target))
+
+
+_libc_handle: Any = None
+
+
+def _libc() -> Any:
+    global _libc_handle
+    if _libc_handle is None:
+        _libc_handle = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+    return _libc_handle
+
+
 # endregion
 
 # region Transcript content
@@ -237,7 +330,6 @@ def _discard_local(session_id: str) -> None:
     for path in _local_transcripts(session_id):
         _remove(path.parent / session_id)
         _remove(path)
-    _known.pop(_known_key(session_id), None)
 
 
 def _resumable_local(session_id: str) -> bool:
@@ -252,33 +344,114 @@ def _resumable_local(session_id: str) -> bool:
 
 # endregion
 
-# region Manifest
+# region Commits
 
 
-def _read_manifest(remote: Path, session_id: str) -> dict[str, Any] | None:
-    """The stored manifest, None when there is none.
+@dataclass(frozen=True)
+class _Commit:
+    revision: int
+    data: str | None
+    deleted: bool
+    created: float | None
+    saved: float | None
+
+
+@dataclass(frozen=True)
+class _Opened:
+    """What a turn restored: whether it can resume, the commit its save goes over, and when the session's content was first written."""
+
+    resumed: bool
+    revision: int | None
+    created: float | None
+
+
+def _commit_name(revision: int) -> str:
+    return f"commit-{revision:010d}.json"
+
+
+def _revisions(folder: Path) -> list[int]:
+    try:
+        names = os.listdir(folder)
+    except FileNotFoundError:
+        return []
+    return sorted(int(m.group(1)) for m in map(_COMMIT.match, names) if m)
+
+
+def _latest(folder: Path) -> _Commit | None:
+    """The session's newest commit, None when it was never saved.
 
     Raises:
-        SessionUnavailable: It exists but could not be read.
+        SessionUnavailable: The commit exists but could not be read.
     """
-    path = remote / f"{session_id}.json"
-    try:
-        with open(path, encoding="utf-8") as manifest:
-            value = json.load(manifest)
-    except FileNotFoundError:
+    revisions = _revisions(folder)
+    if not revisions:
         return None
+    path = folder / _commit_name(revisions[-1])
+    try:
+        with open(path, encoding="utf-8") as commit:
+            value = json.load(commit)
     except (OSError, ValueError) as err:
         raise SessionUnavailable(f"{path}: {err}") from err
-    if not isinstance(value, dict) or not isinstance(value.get("revision"), str):
-        raise SessionUnavailable(f"{path}: not a session manifest")
-    return value
+    if not isinstance(value, dict):
+        raise SessionUnavailable(f"{path}: not a session commit")
+    return _Commit(
+        revision=revisions[-1],
+        data=value.get("data") if isinstance(value.get("data"), str) else None,
+        deleted=bool(value.get("deleted")),
+        created=value.get("created")
+        if isinstance(value.get("created"), (int, float))
+        else None,
+        saved=value.get("saved")
+        if isinstance(value.get("saved"), (int, float))
+        else None,
+    )
 
 
-def _expired(manifest: dict[str, Any], retention_days: int | None) -> bool:
-    created = manifest.get("created")
-    if retention_days is None or not isinstance(created, (int, float)):
+def _publish(folder: Path, revision: int, body: dict[str, Any]) -> bool:
+    """Publish commit ``revision``; False when another process published it first."""
+    encoded = json.dumps(body).encode()
+    handle, partial = tempfile.mkstemp(
+        dir=folder, prefix=f".{_commit_name(revision)}.", suffix=".partial"
+    )
+    try:
+        with os.fdopen(handle, "wb") as out:
+            out.write(encoded)
+        return _rename_no_replace(Path(partial), folder / _commit_name(revision))
+    finally:
+        if os.path.exists(partial):
+            os.unlink(partial)
+
+
+def _collect(folder: Path, current: int, keep: str | None) -> None:
+    """Remove the commits before ``current`` and the copies nothing current names.
+
+    A copy no commit names may be a save still in progress, so it is left alone until it is old.
+    """
+    named: set[str] = set()
+    for revision in _revisions(folder):
+        if revision >= current:
+            continue
+        path = folder / _commit_name(revision)
+        with contextlib.suppress(OSError, ValueError):
+            data = json.loads(path.read_text(encoding="utf-8")).get("data")
+            if isinstance(data, str):
+                named.add(data)
+        with contextlib.suppress(OSError):
+            path.unlink()
+    now = time.time()
+    for entry in os.listdir(folder):
+        if not entry.startswith("data-") or entry == keep:
+            continue
+        path = folder / entry
+        with contextlib.suppress(OSError):
+            if entry in named or now - path.stat().st_mtime > _ORPHAN_SECONDS:
+                shutil.rmtree(path)
+
+
+def _expired(commit: _Commit, retention_days: int | None) -> bool:
+    if retention_days is None or commit.created is None:
         return False
-    return created + retention_days * 86400 < time.time()
+    return commit.created + retention_days * 86400 < time.time()
 
 
 # endregion
@@ -286,11 +459,11 @@ def _expired(manifest: dict[str, Any], retention_days: int | None) -> bool:
 # region Restore, save, erase
 
 
-def _restore(session_id: str, retention_days: int | None = None) -> bool:
-    """Make the session's latest transcript available to the CLI, and say whether there is one to resume.
+def _restore(session_id: str, retention_days: int | None = None) -> _Opened:
+    """Make the session's latest transcript available to the CLI, and say what the turn opened.
 
-    The local copy is used when it is the revision this replica last restored or saved; otherwise the stored one replaces it.
-    A stored copy that is gone while this replica had saved one means the conversation was deleted, so the local copy goes too.
+    The local copy is used when it is the commit this replica last restored or saved; otherwise the stored one replaces it.
+    A local copy this process cannot vouch for is dropped: it may be of a conversation deleted since.
 
     Raises:
         SessionUnavailable: The stored transcript exists but could not be read or installed.
@@ -299,92 +472,113 @@ def _restore(session_id: str, retention_days: int | None = None) -> bool:
     with _lock(session_id):
         remote = _remote_dir()
         if remote is None:
-            return _resumable_local(session_id)
-        manifest = _read_manifest(remote, session_id)
-        known = _known.get(_known_key(session_id))
-        if manifest is None:
-            if known is not None:
+            return _Opened(_resumable_local(session_id), None, None)
+        folder = remote / session_id
+        for attempt in range(_RESTORE_ATTEMPTS):
+            commit = _latest(folder)
+            known = _known.get(_known_key(session_id))
+            if commit is None:
+                if known != 0:
+                    _discard_local(session_id)
+                    _known[_known_key(session_id)] = 0
+                return _Opened(_resumable_local(session_id), 0, None)
+            if commit.deleted or commit.data is None:
                 _discard_local(session_id)
-                return False
-            return _resumable_local(session_id)
-        if _expired(manifest, retention_days):
-            _erase_locked(session_id, remote)
-            return False
-        local = _local_transcripts(session_id)
-        if local and known == manifest["revision"]:
-            return _resumable_local(session_id)
-        _install(remote, session_id, local[-1] if local else None)
-        _known[_known_key(session_id)] = manifest["revision"]
-        return _resumable_local(session_id)
+                _known[_known_key(session_id)] = commit.revision
+                return _Opened(False, commit.revision, None)
+            if _expired(commit, retention_days):
+                revision = _erase_locked(session_id, remote)
+                return _Opened(False, revision, None)
+            local = _local_transcripts(session_id)
+            if local and known == commit.revision:
+                return _Opened(
+                    _resumable_local(session_id), commit.revision, commit.created
+                )
+            try:
+                _install(folder / commit.data, session_id, local[-1] if local else None)
+            except FileNotFoundError:
+                # A newer save removed the copy this commit names: read again.
+                if attempt + 1 < _RESTORE_ATTEMPTS:
+                    continue
+                raise SessionUnavailable(
+                    f"session {session_id} kept changing while it was restored"
+                ) from None
+            _known[_known_key(session_id)] = commit.revision
+            return _Opened(
+                _resumable_local(session_id), commit.revision, commit.created
+            )
+        raise AssertionError("unreachable")  # pragma: no cover
 
 
-def _install(remote: Path, session_id: str, replacing: Path | None) -> None:
-    """Put the stored transcript where the CLI finds it, its side files first, so that it is never there without them."""
+def _install(data: Path, session_id: str, replacing: Path | None) -> None:
+    """Put a stored copy where the CLI finds it, its side files first, so that it is never there without them.
+
+    Raises:
+        FileNotFoundError: The copy was removed while it was read.
+        SessionUnavailable: It could not be read or installed for another reason.
+    """
     target = replacing or (
         _claude_home() / "projects" / _RESTORED_PROJECT / f"{session_id}.jsonl"
     )
     side = target.parent / session_id
     try:
         _remove(side)
-        _copy_tree_private(remote / session_id, side)
-        _copy_private(remote / f"{session_id}.jsonl", target)
+        _copy_tree_private(data / _SIDE_FILES, side)
+        _copy_private(data / _TRANSCRIPT, target)
     except OSError as err:
         # Neither half is left behind: a transcript without its side files, or
         # side files with an older transcript, is a session the CLI misreads.
         for path in (side, target):
             with contextlib.suppress(OSError):
                 _remove(path)
+        if isinstance(err, FileNotFoundError):
+            raise
         raise SessionUnavailable(
-            f"could not restore session {session_id} from {remote}: {err}"
+            f"could not restore session {session_id} from {data}: {err}"
         ) from err
 
 
-def _save(session_id: str, retention_days: int | None = None) -> bool:
-    """Copy the session's transcript to HopsFS as a new revision; True when it was saved.
+def _save(session_id: str, opened: _Opened, created: float | None = None) -> bool:
+    """Copy the session's transcript to HopsFS as the commit after the one the turn opened; True when it was saved.
 
-    Only over the revision this replica last restored or saved: a newer one was written by another replica, and replacing it would drop its turns.
+    The commit after it exists when another replica saved, or the conversation was deleted, while the turn ran: then this turn is not kept, and nothing is replaced.
+
+    Parameters:
+        created: When the oldest content of a session that resumed nothing was written, for its retention.
     """
     with _lock(session_id):
         remote = _remote_dir()
         local = _local_transcripts(session_id)
-        if remote is None or not local or not _holds_conversation(local[-1]):
+        if (
+            remote is None
+            or opened.revision is None
+            or not local
+            or not _holds_conversation(local[-1])
+        ):
             return False
+        folder = remote / session_id
+        revision = opened.revision + 1
+        data = folder / f"data-{uuid.uuid4().hex}"
+        first_written = opened.created if opened.resumed else created
         try:
-            manifest = _read_manifest(remote, session_id)
-        except SessionUnavailable:
-            _logger.warning(
-                "Not saving Claude session %s: its manifest could not be read",
-                session_id,
-                exc_info=True,
-            )
-            return False
-        known = _known.get(_known_key(session_id))
-        stored = manifest["revision"] if manifest is not None else None
-        if stored != known:
-            if stored is None:
-                # Deleted while the turn ran: saving would bring it back.
-                _discard_local(session_id)
-            else:
-                _logger.warning(
-                    "Not saving Claude session %s: another replica saved it since "
-                    "this one read it; this turn stays in managed memory only",
-                    session_id,
-                )
-            return False
-        revision = uuid.uuid4().hex
-        created = manifest.get("created") if manifest is not None else None
-        try:
-            _copy_tree_private(local[-1].parent / session_id, remote / session_id)
-            _copy_private(local[-1], remote / f"{session_id}.jsonl")
-            body = json.dumps(
+            _private_remote(remote)
+            _private_dirs(folder)
+            _copy_tree_private(local[-1].parent / session_id, data / _SIDE_FILES)
+            _copy_private(local[-1], data / _TRANSCRIPT)
+            published = _publish(
+                folder,
+                revision,
                 {
-                    "revision": revision,
-                    "created": created if created is not None else time.time(),
+                    "data": data.name,
+                    "created": first_written
+                    if first_written is not None
+                    else time.time(),
                     "saved": time.time(),
-                }
-            ).encode()
-            _write_private(remote / f"{session_id}.json", lambda out: out.write(body))
+                },
+            )
         except OSError:
+            with contextlib.suppress(OSError):
+                _remove(data)
             _logger.warning(
                 "Could not save Claude session %s to %s; a restart before the next "
                 "save loses the turns since the last one",
@@ -393,48 +587,104 @@ def _save(session_id: str, retention_days: int | None = None) -> bool:
                 exc_info=True,
             )
             return False
+        if not published:
+            with contextlib.suppress(OSError):
+                _remove(data)
+            try:
+                newer = _latest(folder)
+            except SessionUnavailable:
+                newer = None
+            if newer is not None and newer.deleted:
+                # Deleted while the turn ran: the local copy must not outlive it.
+                _discard_local(session_id)
+                _known[_known_key(session_id)] = newer.revision
+            else:
+                _logger.warning(
+                    "Not saving Claude session %s: another replica saved it while "
+                    "this turn ran; this turn stays in managed memory only",
+                    session_id,
+                )
+                _known.pop(_known_key(session_id), None)
+            return False
         _known[_known_key(session_id)] = revision
+        with contextlib.suppress(OSError):
+            _collect(folder, revision, data.name)
         return True
 
 
 def _erase(session_id: str) -> None:
-    """Delete every copy of the session, on local disk and on HopsFS.
+    """Delete every copy of the session, on local disk and on HopsFS, and mark it deleted.
 
     Raises:
-        OSError: A stored copy could not be deleted.
+        OSError: The session could not be marked deleted, or a stored copy could not be removed.
     """
     with _lock(session_id):
         _erase_locked(session_id, _remote_dir())
 
 
-def _erase_locked(session_id: str, remote: Path | None) -> None:
+def _erase_locked(session_id: str, remote: Path | None) -> int | None:
+    """Erase under the session's lock; returns the deletion commit, None without HopsFS."""
     _discard_local(session_id)
+    _known.pop(_known_key(session_id), None)
     if remote is None:
-        return
-    # The manifest first: without it the rest is no longer resumed, even if
-    # deleting it fails halfway.
-    for name in (f"{session_id}.json", f"{session_id}.jsonl", session_id):
-        _remove(remote / name)
+        return None
+    folder = remote / session_id
+    for _ in range(10):
+        try:
+            commit = _latest(folder)
+        except SessionUnavailable as err:
+            raise OSError(errno.EIO, str(err)) from err
+        if commit is not None and commit.deleted:
+            revision = commit.revision
+            break
+        revision = commit.revision + 1 if commit is not None else 1
+        _private_remote(remote)
+        _private_dirs(folder)
+        # The marker first: once it is published no turn can save over it, even
+        # if removing the copies fails halfway.
+        if _publish(folder, revision, {"deleted": True, "saved": time.time()}):
+            break
+    else:
+        raise OSError(errno.EBUSY, f"session {session_id} kept changing while erased")
+    for entry in os.listdir(folder):
+        if entry.startswith("data-"):
+            shutil.rmtree(folder / entry)
+    for old in _revisions(folder):
+        if old < revision:
+            (folder / _commit_name(old)).unlink()
+    _known[_known_key(session_id)] = revision
+    return revision
 
 
 def _discard_ephemeral(session_id: str) -> None:
     """Drop the local files of a session that was never meant to be kept."""
     with _lock(session_id):
         _discard_local(session_id)
+        _known.pop(_known_key(session_id), None)
 
 
 def _prune(retention_days: int | None) -> int:
-    """Erase the stored sessions older than the retention; returns how many."""
+    """Erase the stored sessions older than the retention, and forget old deletion markers; returns how many sessions were erased."""
     remote = _remote_dir()
-    if retention_days is None or remote is None or not remote.is_dir():
+    if remote is None or not remote.is_dir():
         return 0
     erased = 0
-    for manifest_path in remote.glob("*.json"):
-        session_id = manifest_path.stem
+    for folder in remote.iterdir():
+        if not folder.is_dir():
+            continue
+        session_id = folder.name
         try:
             with _lock(session_id):
-                manifest = _read_manifest(remote, session_id)
-                if manifest is not None and _expired(manifest, retention_days):
+                commit = _latest(folder)
+                if commit is None:
+                    continue
+                if commit.deleted:
+                    if (
+                        commit.saved is not None
+                        and time.time() - commit.saved > _TOMBSTONE_SECONDS
+                    ):
+                        shutil.rmtree(folder)
+                elif _expired(commit, retention_days):
                     _erase_locked(session_id, remote)
                     erased += 1
         except (OSError, SessionUnavailable):

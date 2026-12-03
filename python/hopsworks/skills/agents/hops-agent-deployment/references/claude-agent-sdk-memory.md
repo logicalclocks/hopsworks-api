@@ -103,6 +103,6 @@ Add the agent's own tools to `TOOLS`, and a built-in tool only by naming it in b
 To give it the Hopsworks skills as well, merge `agent_app.platform_skills.claude_options()` into the options (see **Let the deployed agent use Hopsworks skills** in the skill).
 
 Turns of one conversation answered by different replicas one after another are all kept.
-Two replicas answering the same conversation at the same moment are not coordinated: the second save is refused, so that turn is missing from the session though not from managed memory.
+Two replicas answering the same conversation at the same moment save one turn only: HopsFS lets exactly one of them publish, and the other turn is missing from the session though not from managed memory.
 
 Who the long-term facts belong to is decided the same way as for any agent: see **Who long-term memory belongs to** in the skill.
