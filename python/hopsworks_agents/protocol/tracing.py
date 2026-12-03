@@ -402,12 +402,27 @@ def _instrument(framework: str, provider: Any) -> bool:
             )
 
             instrumentor = ClaudeAgentSDKInstrumentor()
+            previous = claude_agent_sdk.query
+            if getattr(instrumentor, "is_instrumented_by_opentelemetry", False):
+                # Instrumented earlier with a provider of its own: a second
+                # instrument() keeps that provider, and the turn's model calls and
+                # tokens went there while the deployment's exporter got the turn
+                # span alone.
+                log.warning(
+                    "The Claude Agent SDK was already instrumented; instrumenting it "
+                    "again with the deployment's tracer provider"
+                )
+                instrumentor.uninstrument()
             instrumentor.instrument(tracer_provider=provider)
             traced = claude_agent_sdk.query
-            # The wrapper keeps the function it wraps, also when the instrumentation was active before this setup.
+            # The wrapper keeps the function it wraps.
             original = getattr(traced, "__wrapped__", None)
             if original is not None:
-                rebound = _rebind_early_imports(original, traced)
+                # A name bound before this setup holds the original, or the earlier
+                # instrumentation's wrapper, which no longer reaches this provider.
+                stale = {id(original): original, id(previous): previous}
+                stale.pop(id(traced), None)
+                rebound = _rebind_early_imports(list(stale.values()), traced)
                 _restore_on_uninstrument(instrumentor, rebound, original, traced)
             return True
         except ImportError:
@@ -421,20 +436,22 @@ def _instrument(framework: str, provider: Any) -> bool:
     return False
 
 
-def _rebind_early_imports(original: Any, traced: Any) -> list[tuple[dict, str]]:
-    """Point every module global still holding ``original`` at ``traced``.
+def _rebind_early_imports(stale: list[Any], traced: Any) -> list[tuple[Any, str]]:
+    """Point every module global still holding one of ``stale`` at ``traced``.
 
     The Claude Agent SDK instrumentor traces ``query()`` by replacing the module attribute when the AgentApp is built.
     An agent that imported ``query`` by name at the top of its module bound the original before that.
     Every turn it ran was then untraced: the trace held the turn span alone, with no tool calls and no tokens.
     The other frameworks' instrumentors hook a class or a registry, so import order does not matter for them.
 
-    Returns the namespaces and names that were rebound, so that they can be put back.
+    Returns a weak reference to each module rebound with the name, so that they can be put back without keeping an unloaded module alive.
     """
     import sys
     import types
+    import weakref
 
-    if traced is original:
+    stale_ids = {id(value) for value in stale if value is not traced}
+    if not stale_ids:
         return []
     rebound = []
     for module in list(sys.modules.values()):
@@ -446,19 +463,20 @@ def _rebind_early_imports(original: Any, traced: Any) -> list[tuple[dict, str]]:
             namespace = object.__getattribute__(module, "__dict__")
             # A snapshot, since another thread may import into the namespace while it is read.
             items = list(namespace.items())
+            reference = weakref.ref(module)
         except Exception:  # noqa: BLE001 -- one odd module must not stop tracing setup
             continue
         for name, value in items:
-            if value is original:
+            if id(value) in stale_ids:
                 namespace[name] = traced
-                rebound.append((namespace, name))
+                rebound.append((reference, name))
     if rebound:
         log.info("Traced %d early import(s) of claude_agent_sdk.query", len(rebound))
     return rebound
 
 
 def _restore_on_uninstrument(
-    instrumentor: Any, rebound: list[tuple[dict, str]], original: Any, traced: Any
+    instrumentor: Any, rebound: list[tuple[Any, str]], original: Any, traced: Any
 ) -> None:
     """Put the rebound names back when the instrumentor is uninstrumented.
 
@@ -474,7 +492,11 @@ def _restore_on_uninstrument(
         try:
             uninstrument(**kwargs)
         finally:
-            for namespace, name in rebound:
+            for reference, name in rebound:
+                module = reference()
+                if module is None:  # unloaded and collected since
+                    continue
+                namespace = object.__getattribute__(module, "__dict__")
                 # A name the agent has since pointed elsewhere is left alone.
                 if namespace.get(name) is traced:
                     namespace[name] = original

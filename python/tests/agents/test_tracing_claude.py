@@ -40,11 +40,18 @@ def fake_claude(monkeypatch):
             if cls._instance is None:
                 cls._instance = super().__new__(cls)
                 cls._instance._on = False
+                cls._instance.provider = None
             return cls._instance
 
+        @property
+        def is_instrumented_by_opentelemetry(self):
+            return self._on
+
         def instrument(self, tracer_provider=None):
+            # Like BaseInstrumentor: a second call keeps the first provider.
             if not self._on:
                 self._on = True
+                self.provider = tracer_provider
                 sdk.query = _Wrapper(sdk.query)
 
         def uninstrument(self):
@@ -72,8 +79,11 @@ def _agent_module(monkeypatch, name, **attrs):
     return module
 
 
+HOPSWORKS_PROVIDER = object()
+
+
 def _instrument():
-    return tracing._instrument(tracing.FRAMEWORK_CLAUDE_AGENTS, None)
+    return tracing._instrument(tracing.FRAMEWORK_CLAUDE_AGENTS, HOPSWORKS_PROVIDER)
 
 
 class TestClaudeQueryImportedEarly:
@@ -100,17 +110,37 @@ class TestClaudeQueryImportedEarly:
 
         assert agent.helper is unrelated
 
-    def test_an_instrumentation_active_before_setup_still_rebinds(
+    def test_an_earlier_instrumentation_is_moved_to_the_deployments_provider(
         self, fake_claude, monkeypatch
     ):
+        # The agent (or a library) instrumented with a provider of its own first:
+        # a second instrument() would keep it, and the model calls and tokens would
+        # never reach the deployment's exporter.
+        original = fake_claude.query
+        early = _agent_module(monkeypatch, "my_agent", query=original)
+        fake_claude.instrumentor().instrument(tracer_provider="the agent's own")
+        earlier_wrapper = fake_claude.query
+        late = _agent_module(monkeypatch, "late_agent", query=earlier_wrapper)
+
+        _instrument()
+
+        assert fake_claude.instrumentor().provider is HOPSWORKS_PROVIDER
+        assert fake_claude.query is not earlier_wrapper
+        assert fake_claude.query.__wrapped__ is original
+        assert early.query is fake_claude.query
+        assert late.query is fake_claude.query
+
+    def test_setting_up_twice_keeps_one_wrapper(self, fake_claude, monkeypatch):
         original = fake_claude.query
         agent = _agent_module(monkeypatch, "my_agent", query=original)
-        fake_claude.instrumentor().instrument()
+        _instrument()
 
         _instrument()
 
         assert agent.query is fake_claude.query
-        assert agent.query is not original
+        assert fake_claude.query.__wrapped__ is original
+        fake_claude.instrumentor().uninstrument()
+        assert agent.query is original
 
     def test_uninstrument_restores_the_rebound_names(self, fake_claude, monkeypatch):
         original = fake_claude.query
@@ -154,8 +184,110 @@ class TestClaudeQueryImportedEarly:
         assert executed == []
         assert agent.query is fake_claude.query
 
+    def test_an_unloaded_modules_state_is_released(self, fake_claude, monkeypatch):
+        import gc
+        import weakref
+
+        class State:
+            pass
+
+        agent = _agent_module(
+            monkeypatch, "my_agent", query=fake_claude.query, state=State()
+        )
+        _instrument()
+        released = weakref.ref(agent.state)
+        # Not monkeypatch.delitem, which keeps the module to put it back.
+        sys.modules.pop("my_agent")
+        del agent
+        gc.collect()
+
+        assert released() is None
+        fake_claude.instrumentor().uninstrument()
+
     def test_nothing_is_rebound_when_the_instrumentor_changed_nothing(self):
         def query():
             pass
 
-        assert tracing._rebind_early_imports(query, query) == []
+        assert tracing._rebind_early_imports([query], query) == []
+
+
+class TestWithTheRealInstrumentor:
+    """The Claude Agent SDK and its instrumentor as installed, with the CLI mocked out."""
+
+    def test_query_and_turn_reach_the_deployments_exporter_together(self, monkeypatch):
+        sdk = pytest.importorskip("claude_agent_sdk")
+        instrumentation = pytest.importorskip(
+            "openinference.instrumentation.claude_agent_sdk"
+        )
+        pytest.importorskip("opentelemetry.sdk")
+        from fastapi.testclient import TestClient
+        from hopsworks_agents.protocol import AgentApp
+        from opentelemetry.sdk.trace import TracerProvider
+        from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+        from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+            InMemorySpanExporter,
+        )
+
+        query_module = sys.modules["claude_agent_sdk.query"]
+
+        class _NoCli:
+            async def process_query(self, prompt, options, transport=None):
+                yield sdk.ResultMessage(
+                    subtype="success",
+                    duration_ms=5,
+                    duration_api_ms=4,
+                    is_error=False,
+                    num_turns=1,
+                    session_id="session-1",
+                    usage={"input_tokens": 11, "output_tokens": 7},
+                    result="hi",
+                )
+
+        monkeypatch.setattr(query_module, "InternalClient", _NoCli)
+
+        def exporting():
+            exporter = InMemorySpanExporter()
+            provider = TracerProvider()
+            provider.add_span_processor(SimpleSpanProcessor(exporter))
+            return provider, exporter
+
+        instrumentor = instrumentation.ClaudeAgentSDKInstrumentor()
+        own_provider, own_exporter = exporting()
+        provider, exporter = exporting()
+        # The agent instrumented with a provider of its own and then imported
+        # query by name, before the AgentApp was built.
+        instrumentor.instrument(tracer_provider=own_provider)
+        agent = _agent_module(monkeypatch, "my_agent", query=sdk.query)
+        try:
+            tracing._instrument(tracing.FRAMEWORK_CLAUDE_AGENTS, provider)
+            app = AgentApp(name="Claude agent", tracing=False)
+            app.tracer_provider = provider
+
+            @app.chat
+            async def chat(request):
+                async for message in agent.query(prompt=request.text):
+                    if isinstance(message, sdk.ResultMessage):
+                        return message.result
+                return ""
+
+            TestClient(app).post(
+                "/v1/chat",
+                json={
+                    "message": {
+                        "role": "user",
+                        "content": [{"type": "text", "text": "hello"}],
+                    }
+                },
+            )
+        finally:
+            instrumentor.uninstrument()
+
+        spans = exporter.get_finished_spans()
+        names = [span.name for span in spans]
+        assert "ClaudeAgentSDK.query" in names
+        assert any(name.startswith("invoke_agent") for name in names)
+        model = next(span for span in spans if span.name == "ClaudeAgentSDK.query")
+        assert model.attributes["llm.token_count.prompt"] == 11
+        assert model.attributes["llm.token_count.completion"] == 7
+        assert len({span.context.trace_id for span in spans}) == 1
+        assert own_exporter.get_finished_spans() == ()
