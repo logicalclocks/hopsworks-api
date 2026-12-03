@@ -202,7 +202,9 @@ class TestResume:
         assert turn("three").resumed is True
         assert cluster.stored(session.session_id) == ["one", "two from a", "three"]
 
-    def test_a_second_turn_on_the_same_pod_waits_for_the_first(self, cluster):
+    def test_a_second_turn_on_the_same_pod_is_refused_while_the_first_runs(
+        self, cluster
+    ):
         # Two CLI processes on one transcript would interleave their turns in
         # the copy saved, so the second turn is turned away while the first runs.
         session = turn("one")
