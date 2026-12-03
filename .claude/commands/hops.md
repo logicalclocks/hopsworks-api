@@ -22,6 +22,18 @@ Already known, no need to look again:
 - Look things up with the `hops` CLI only when a question needs the answer, and in one Bash call
   when you need several listings.
 - No secrets in arguments or output. Never delete anything the user has not confirmed by name.
+- A command or option you have not seen in this session is read first with `hops <noun> --help`, and
+  a skill name with `hops skills list`. These forms do not exist; use the one beside each:
+
+  | Not a command | Use |
+  | --- | --- |
+  | `hops fs ...`, `hops files ls -R` | `hops files list <path>` (one level), `hops files cat`, `hops files download` |
+  | `hops secret ...` | no CLI verb: a secret is read in the job with `hopsworks.get_secrets_api()` |
+  | `hops skills info hops-jobs` | `hops skills info hops-job` |
+  | `hops job logs --stderr` | `hops job logs <job> --stdout --tail 200` (both streams) |
+  | `hops job run --timeout` | `hops job run <job>`, then `hops job wait <job> --timeout 840` |
+  | `hops agent eval` | the `hops-agent-evals` skill |
+  | `hops datasource infer-metadata --table T` | `hops datasource infer-metadata <source> <table>` |
 
 ## Dispatch on the first word
 
