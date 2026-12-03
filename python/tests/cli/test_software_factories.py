@@ -1754,6 +1754,66 @@ def test_the_app_skeleton_serves_health_the_page_and_its_assets():
     assert client.get("/static/app.css").status_code == 200
 
 
+def test_the_app_skeleton_renders_an_agent_reply_as_sanitized_markdown():
+    # An app showed an agent's Markdown table as text (HABLE-336). The renderer and the
+    # sanitizer are vendored in static/vendor/, loaded by the page, and the helper sanitizes.
+    vendor = APP / "static" / "vendor"
+    marked = (vendor / "marked.umd.js").read_text(encoding="utf-8")
+    purify = (vendor / "purify.min.js").read_text(encoding="utf-8")
+    assert "marked v18.4.0" in marked and "MIT License" in marked
+    assert "DOMPurify 3.5.1" in purify
+    for licence in (
+        "marked.LICENSE.md",
+        "dompurify.LICENSE.txt",
+        "dompurify.LICENSE-MPL.txt",
+    ):
+        assert (vendor / licence).is_file()
+    page = (APP / "static" / "index.html").read_text(encoding="utf-8")
+    assert '<script src="static/vendor/marked.umd.js"></script>' in page
+    assert '<script src="static/vendor/purify.min.js"></script>' in page
+    assert page.index("purify.min.js") < page.index("static/app.js")
+    script = (APP / "static" / "app.js").read_text(encoding="utf-8")
+    helper = script[script.index("export function renderMarkdown(") :]
+    helper = helper[: helper.index("\n}\n")]
+    assert "DOMPurify.sanitize(html" in helper and "marked.parse(" in helper
+    assert "innerHTML" not in script
+    css = (APP / "static" / "app.css").read_text(encoding="utf-8")
+    assert "font-family: var(--mono)" in _css_rule(css, ".markdown pre")
+    assert "background: var(--bg)" in _css_rule(css, ".markdown pre")
+    # The skill and the playbook send every reply through it.
+    skill = " ".join(
+        (SKILLS / "dashboards" / "hops-app" / "SKILL.md").read_text("utf-8").split()
+    )
+    builder = " ".join((TEMPLATES / "hops-app-builder.md").read_text("utf-8").split())
+    for text in (skill, builder):
+        assert "renderMarkdown(element," in text
+        assert "never as text or through `innerHTML`" in text
+
+
+def test_the_vendored_marked_renders_tables_and_code():
+    sample = "# Deals\n\n| stage | deals |\n|---|---:|\n| won | 40 |\n\n```sql\nSELECT 1\n```\n"
+    done = subprocess.run(
+        [
+            "node",
+            "-e",
+            "const m = require(process.argv[1]);"
+            "process.stdout.write(m.parse(process.argv[2], {async: false, gfm: true}));",
+            str(APP / "static" / "vendor" / "marked.umd.js"),
+            sample,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr[-400:]
+    assert "<h1>Deals</h1>" in done.stdout
+    assert (
+        "<th>stage</th>" in done.stdout and '<td align="right">40</td>' in done.stdout
+    )
+    assert '<pre><code class="language-sql">SELECT 1' in done.stdout
+
+
 def test_the_app_skeleton_shows_nothing_of_another_app():
     # A copy of the skeleton is served in a preview before the app's own page is written:
     # it names no app and calls no API route, so it shows no other app and no error.

@@ -64,7 +64,10 @@ formatted (percentages, thousands separators, dates), and the layout works from 
 Nothing moves when the user interacts: a list or panel that reloads keeps its current content,
 dimmed with `aria-busy`, until the new content replaces it (placeholders only on the first load),
 and the page reserves the scrollbar gutter, so a filter or a selection never makes the layout jump.
-No CDN and no build step: fonts are the system stack, charts are inline SVG or CSS.
+No CDN and no build step: fonts are the system stack, charts are inline SVG or CSS. An agent's
+reply is Markdown: the page shows it with the skeleton's `renderMarkdown(element, text)`
+(`static/app.js`: sanitized Markdown, tables and code included), never as text or through
+`innerHTML`.
 
 ## Fix loop
 

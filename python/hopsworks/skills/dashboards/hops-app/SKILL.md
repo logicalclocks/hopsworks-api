@@ -353,7 +353,8 @@ A full dashboard (statistics, monitoring history, data sample) is in
 
 `/hops app` turns a description in natural language into a running app from
 [references/app_skeleton/](references/app_skeleton/), a blank frame (`app.py` with `/health`, the page and
-the Trino helpers; `static/` with the look and the icon). A worked app to read is
+the Trino helpers; `static/` with the look, the icon, and marked and DOMPurify for an agent's
+reply in `static/vendor/`). A worked app to read is
 [references/app_example/](references/app_example/):
 
 - **Shape.** A `custom` app: `app.py` (FastAPI) serves a JSON API under `/api`
@@ -382,6 +383,11 @@ the Trino helpers; `static/` with the look and the icon). A worked app to read i
   skeleton's `static/app.js` selects a tab on click and on the arrow keys, Home and
   End, and shows the panel its `aria-controls` names; the app listens for `click`
   on a tab to load its panel.
+- **An agent's reply is Markdown.** The page shows a reply with
+  `renderMarkdown(element, text)` from the skeleton's `static/app.js` (sanitized
+  Markdown, tables and code included), never as text or through `innerHTML`; an
+  app made before it copies the helper and the skeleton's two vendor `<script>`
+  tags in `index.html`.
 
   ```html
   <div class="tabs" role="tablist" aria-label="Views">
