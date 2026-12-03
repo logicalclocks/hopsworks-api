@@ -377,6 +377,9 @@ fg = fs.get_or_create_feature_group(
 )
 ```
 
+Index options are fixed at creation and default to OpenSearch's, which suit most indexes up to a few million vectors.
+For recall, memory or scale (`m`, `ef_construction`, `ef_search`, `engine`, `mode`, `compression_level`, and `num_shards`/`num_replicas` on a named index), see [references/vector-search-tuning.md](references/vector-search-tuning.md).
+
 ---
 
 ## Reading Feature Groups
@@ -456,6 +459,9 @@ results = fg.find_neighbors(
     filter=(fg.id1 > 10) & (fg.id1 < 30),
 )
 ```
+
+Per search: `ef_search` trades latency for recall, `max_distance` or `min_score` return every neighbor within a bound (at most `k`), and `exact=True` scores every filtered row for the true nearest neighbors.
+The same arguments work on `fv.find_neighbors`; details in [references/vector-search-tuning.md](references/vector-search-tuning.md).
 
 ---
 
