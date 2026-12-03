@@ -18,6 +18,8 @@ import copy
 import warnings
 from unittest.mock import Mock
 
+import pytest
+from hopsworks_common.client.exceptions import FeatureStoreException
 from hsfs import feature_group as fg_mod
 from hsfs.core import feature_group_api
 
@@ -176,3 +178,65 @@ class TestFeatureGroupApi:
             ],
             timeout=60,
         )
+
+    @staticmethod
+    def _delete(mocker, backend_version="5.3.0", **kwargs):
+        client_mock = Mock()
+        client_mock._project_id = 119
+        mocker.patch("hopsworks_common.client._get_instance", return_value=client_mock)
+        mocker.patch(
+            "hopsworks_common.client._get_connection",
+            return_value=mocker.Mock(backend_version=backend_version),
+        )
+        fg = Mock(feature_store_id=67, id=13)
+        feature_group_api.FeatureGroupApi()._delete(fg, **kwargs)
+        return client_mock._send_request
+
+    @pytest.mark.parametrize(
+        "kwargs, path_tail, query_params",
+        [
+            ({}, [], None),
+            ({"delete_data": False}, ["keepdata"], None),
+            (
+                {"force": True, "delete_feature_views": True, "delete_data": False},
+                ["keepdata"],
+                {"force": True, "deleteFeatureViews": True},
+            ),
+        ],
+    )
+    def test_delete_request(self, mocker, kwargs, path_tail, query_params):
+        send_request = self._delete(mocker, **kwargs)
+
+        send_request.assert_called_once_with(
+            "DELETE",
+            ["project", 119, "featurestores", 67, "featuregroups", 13, *path_tail],
+            query_params=query_params,
+        )
+
+    @pytest.mark.parametrize("backend_version", ["5.2.4", "v5.2.4"])
+    def test_delete_keeping_data_refuses_a_backend_older_than_5_3(
+        self, mocker, backend_version
+    ):
+        client_mock = Mock()
+        mocker.patch("hopsworks_common.client._get_instance", return_value=client_mock)
+        mocker.patch(
+            "hopsworks_common.client._get_connection",
+            return_value=mocker.Mock(backend_version=backend_version),
+        )
+
+        with pytest.raises(FeatureStoreException, match=backend_version):
+            feature_group_api.FeatureGroupApi()._delete(Mock(), delete_data=False)
+
+        client_mock._send_request.assert_not_called()
+
+    def test_delete_keeping_data_with_an_unknown_backend_version_uses_the_keepdata_path(
+        self, mocker
+    ):
+        send_request = self._delete(mocker, backend_version=None, delete_data=False)
+
+        assert send_request.call_args.args[1][-1] == "keepdata"
+
+    def test_delete_with_data_runs_against_an_older_backend(self, mocker):
+        send_request = self._delete(mocker, backend_version="5.2.4")
+
+        send_request.assert_called_once()
