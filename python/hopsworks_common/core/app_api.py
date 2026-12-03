@@ -218,7 +218,7 @@ class AppApi:
                 The app is then started as the agent's chat app is: with the agent's in-cluster address in `CHAT_AGENT_URL` (and `CHAT_AGENT_HOST`) and the key in `HOPSWORKS_APP_IDENTITY_KEY` that Hopsworks signs its members' names with, so the chat server the app runs (`hopsworks-agent-chat`, from the `@hopsworks/agent-chat` package in `python-app-pipeline`) knows who is chatting.
                 Off by default: an app without an agent gets neither.
                 For the ready-made chat page, use `Agent.create_chat_app()` instead.
-            llm: Model of the project's LLM gateway that code in the app gets by default, as `{"source": "PROJECT" | "SHARED" | "EXTERNAL", "id": ...}` taken from the project's model list.
+            llm: Model of the project's LLM gateway that code in the app gets by default, as `{"source": "PROJECT" | "SHARED" | "EXTERNAL", "id": ...}` taken from [`ModelServing.get_llm_models`][hsml.model_serving.ModelServing.get_llm_models].
                 Code in the app reads it from the `HOPSWORKS_LLM_MODEL` environment variable, see [`ModelServing.get_workload_llm_client`][hsml.model_serving.ModelServing.get_workload_llm_client].
                 Unset, or `{"source": "DEFAULT"}`, follows the project default model.
                 The backend refuses a model the project cannot use.

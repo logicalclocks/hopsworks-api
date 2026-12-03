@@ -794,7 +794,7 @@ class ModelServing:
                 When omitted, a new agent's card needs a credential and an existing agent keeps its setting.
                 See [`Predictor.a2a_public_card`][hsml.predictor.Predictor.a2a_public_card].
             llm:
-                Model of the project's LLM gateway that code in the agent gets by default, as `{"source": "PROJECT" | "SHARED" | "EXTERNAL", "id": ...}` taken from the project's model list.
+                Model of the project's LLM gateway that code in the agent gets by default, as `{"source": "PROJECT" | "SHARED" | "EXTERNAL", "id": ...}` taken from [`ModelServing.get_llm_models`][hsml.model_serving.ModelServing.get_llm_models].
                 When omitted, a new agent follows the project default model and an existing agent keeps its choice.
                 To make an existing agent follow the project default again, set `{"source": "DEFAULT"}`.
 
@@ -866,6 +866,8 @@ class ModelServing:
         env_name = environment or name
         if environment is not None:
             _validate_agent_identifier(environment, "environment")
+        # Refused here, before the environment, the files or the requirements are touched.
+        llm = util._normalize_llm_pick(llm, allow_default=True)
 
         agent_dir = f"{_normalize_upload_dir(upload_dir)}/{name}"
 
@@ -1130,6 +1132,60 @@ class ModelServing:
         }
 
     @public
+    def get_llm_models(self) -> dict[str, Any]:
+        """Get the LLMs the project's workloads can use through its LLM gateway, and the project default model.
+
+        The list holds the project's own vLLM deployments, deployments shared with the project and the external provider models an administrator granted it.
+        To pick a model for a job, app, agent or deployment, pass `{"source": model["source"], "id": model["id"]}` as its `llm`.
+        Without a pick, a workload follows the project default model and calls it as `default`.
+
+        Returns:
+            The model list and the project default, as a dict with these keys.
+
+            - `available`: whether the LLM gateway is published on the cluster and switched on for the project; the models are listed either way.
+            - `reason`: why the gateway is not available, or `None`.
+            - `default_model`: the project default model as `{"source", "id"}`, or `None` when the project has none.
+            - `default_routable`: whether a call to the model `default` reaches the default model now.
+            - `models`: one dict per model with the keys `source` (`PROJECT`, `SHARED` or `EXTERNAL`), `id`, `name`, `gateway_name` (the `model` to send in a request), `owner` (the project sharing a `SHARED` deployment, or the provider of an `EXTERNAL` model), `provider`, `apis` (whether `chat`, `messages` and `responses` can be called through the gateway), `context_window`, `status` (`RUNNING`, `STOPPED` or `UNAVAILABLE`) and `reason` (why it is not `RUNNING`).
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: In case the backend encounters an issue.
+
+        Example: Pick a running chat model for a job
+            ```python
+            ms = project.get_model_serving()
+            llms = ms.get_llm_models()
+            print("project default:", llms["default_model"])
+            chat = [m for m in llms["models"] if m["apis"]["chat"] and m["status"] == "RUNNING"]
+            config = project.get_job_api().get_configuration("PYTHON")
+            config["llm"] = {"source": chat[0]["source"], "id": chat[0]["id"]}
+            ```
+        """
+        llms = self._serving_api._get_llm_models()
+        return {
+            "available": llms.get("available", False),
+            "reason": llms.get("reason"),
+            "default_model": llms.get("defaultModel"),
+            "default_routable": llms.get("defaultRoutable", False),
+            "models": [
+                {
+                    "source": item["source"],
+                    "id": item["id"],
+                    "name": item.get("name"),
+                    "gateway_name": item.get("gatewayName"),
+                    "owner": item.get("owner"),
+                    "provider": item.get("provider"),
+                    "apis": item.get("reachable")
+                    or {"chat": False, "messages": False, "responses": False},
+                    "context_window": item.get("contextWindow"),
+                    "status": item.get("status"),
+                    "reason": item.get("reason"),
+                }
+                for item in llms.get("items") or []
+            ],
+        }
+
+    @public
     def set_llm_gateway(self, enabled: bool) -> dict[str, Any]:
         """Switch the LLM gateway on or off for the whole project.
 
@@ -1228,7 +1284,7 @@ class ModelServing:
         Call it from code running in a Hopsworks job, app, notebook or deployment.
         Hopsworks gives such code the address of the project's LLM gateway in `HOPSWORKS_LLM_OPENAI_BASE_URL` and the model to use in `HOPSWORKS_LLM_MODEL`, which is the model picked for the workload or `default` for the project default.
         The client authenticates with the `SERVING_API_KEY` of the workload.
-        Requires the `openai` package, installed with `pip install "hopsworks[openai]"`.
+        Requires the `openai` package, which the `python` and `openai` extras install.
         Keyword arguments are passed to `openai.OpenAI`, for example `timeout` or `max_retries`.
         `base_url` and `api_key` are set by Hopsworks and cannot be passed.
 

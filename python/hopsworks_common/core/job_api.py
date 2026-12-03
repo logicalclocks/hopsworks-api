@@ -69,7 +69,7 @@ class JobApi:
         Parameters:
             name: Name of the job.
             config: Configuration of the job.
-                Set the optional `llm` key to `{"source": "PROJECT" | "SHARED" | "EXTERNAL", "id": ...}`, a model from the project's model list, to choose the model the job gets in `HOPSWORKS_LLM_MODEL`; leave it out to follow the project default model.
+                Set the optional `llm` key to `{"source": "PROJECT" | "SHARED" | "EXTERNAL", "id": ...}`, a model listed by [`ModelServing.get_llm_models`][hsml.model_serving.ModelServing.get_llm_models], to choose the model the job gets in `HOPSWORKS_LLM_MODEL`; leave it out to follow the project default model.
                 The backend refuses a model the project cannot use.
 
         Returns:

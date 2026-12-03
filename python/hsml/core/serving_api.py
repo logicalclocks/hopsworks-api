@@ -274,6 +274,16 @@ class ServingApi:
         path_params = ["project", _client._project_id, "serving", "llmGateway"]
         return _client._send_request("GET", path_params)
 
+    def _get_llm_models(self) -> dict[str, Any]:
+        """Get the models the project's workloads can use through its LLM gateway and the project default model.
+
+        Returns:
+            The backend's model list, with the keys `available`, `reason`, `items`, `defaultModel` and `defaultRoutable`.
+        """
+        _client = client._get_instance()
+        path_params = ["project", _client._project_id, "llm", "models"]
+        return _client._send_request("GET", path_params)
+
     def _set_llm_gateway(self, enabled: bool) -> dict[str, Any]:
         """Switch the LLM gateway on or off for the whole project.
 

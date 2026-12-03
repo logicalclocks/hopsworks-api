@@ -584,6 +584,14 @@ class TestServingApi:
         assert args[1] == ["project", 1, "serving", "vllmImageTags"]
         assert response == _VLLM_IMAGE_TAGS_RESPONSE
 
+    def test_llm_models_addresses_the_project_llm_path(self, mocker):
+        api = ServingApi()
+        hopsworks_client = _patch_client(mocker, {"available": True, "items": []})
+
+        assert api._get_llm_models() == {"available": True, "items": []}
+        args, _ = hopsworks_client._send_request.call_args
+        assert args[:2] == ("GET", ["project", 1, "llm", "models"])
+
     def test_llm_gateway_switch_addresses_the_project_serving_path(self, mocker):
         api = ServingApi()
         hopsworks_client = _patch_client(mocker, {"enabled": False, "available": True})

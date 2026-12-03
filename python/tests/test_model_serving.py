@@ -1147,6 +1147,95 @@ class TestLlmGateway:
             "url": "https://istio.example.com/v1/ns/v1",
         }
 
+    def test_get_llm_models_lists_picks_and_the_default(self, mocker, istio):
+        ms = model_serving.ModelServing("proj", 1, project_namespace="ns")
+        mocker.patch.object(
+            ms._serving_api,
+            "_get_llm_models",
+            return_value={
+                "available": True,
+                "reason": None,
+                "defaultModel": {"source": "EXTERNAL", "id": "acme/big"},
+                "defaultRoutable": True,
+                "items": [
+                    {
+                        "source": "SHARED",
+                        "id": "other/qwen",
+                        "name": "qwen",
+                        "gatewayName": "qwen",
+                        "servingId": 7,
+                        "owner": "other",
+                        "native": {"chat": True, "messages": False, "responses": False},
+                        "reachable": {
+                            "chat": True,
+                            "messages": True,
+                            "responses": False,
+                        },
+                        "contextWindow": 32768,
+                        "status": "STOPPED",
+                        "reason": "Not running",
+                    },
+                    {
+                        "source": "EXTERNAL",
+                        "id": "acme/big",
+                        "name": "big",
+                        "gatewayName": "acme/big",
+                        "provider": "acme",
+                        "status": "RUNNING",
+                    },
+                ],
+            },
+        )
+
+        llms = ms.get_llm_models()
+
+        assert llms["available"] is True
+        assert llms["reason"] is None
+        assert llms["default_model"] == {"source": "EXTERNAL", "id": "acme/big"}
+        assert llms["default_routable"] is True
+        assert llms["models"] == [
+            {
+                "source": "SHARED",
+                "id": "other/qwen",
+                "name": "qwen",
+                "gateway_name": "qwen",
+                "owner": "other",
+                "provider": None,
+                "apis": {"chat": True, "messages": True, "responses": False},
+                "context_window": 32768,
+                "status": "STOPPED",
+                "reason": "Not running",
+            },
+            {
+                "source": "EXTERNAL",
+                "id": "acme/big",
+                "name": "big",
+                "gateway_name": "acme/big",
+                "owner": None,
+                "provider": "acme",
+                "apis": {"chat": False, "messages": False, "responses": False},
+                "context_window": None,
+                "status": "RUNNING",
+                "reason": None,
+            },
+        ]
+
+    def test_get_llm_models_without_models_or_default(self, mocker, istio):
+        ms = model_serving.ModelServing("proj", 1, project_namespace="ns")
+        mocker.patch.object(
+            ms._serving_api,
+            "_get_llm_models",
+            return_value={"available": False, "reason": "Switched off", "items": None},
+        )
+
+        assert ms.get_llm_models() == {
+            "available": False,
+            "reason": "Switched off",
+            "default_model": None,
+            "default_routable": False,
+            "models": [],
+        }
+
     def test_set_llm_gateway_puts_the_switch(self, mocker, istio):
         ms = model_serving.ModelServing("proj", 1, project_namespace="ns")
         put = mocker.patch.object(
@@ -1513,6 +1602,29 @@ class TestWorkloadLlmClient:
     ):
         with pytest.raises(ValueError, match="api_key"):
             ms.get_workload_llm_client(api_key="x")
+
+    def test_deploy_agent_refuses_an_invalid_llm_before_any_write(
+        self, ms, mocker, stub_apis, tmp_path
+    ):
+        script = tmp_path / "agent.py"
+        script.write_text("print('hi')")
+        requirements = tmp_path / "requirements.txt"
+        requirements.write_text("requests\n")
+        mocker.patch.object(ms, "get_deployment", return_value=None)
+        ds_api, env_api, env = stub_apis
+
+        with pytest.raises(ValueError, match="llm needs an id"):
+            ms.deploy_agent(
+                entry=str(script),
+                name="my_agent",
+                requirements=str(requirements),
+                llm={"source": "PROJECT"},
+            )
+
+        env_api.get_environment.assert_not_called()
+        env_api.create_environment.assert_not_called()
+        ds_api.upload.assert_not_called()
+        env.install_requirements.assert_not_called()
 
     def test_deploy_agent_forwards_llm(self, ms, mocker, stub_apis, tmp_path):
         script = tmp_path / "agent.py"

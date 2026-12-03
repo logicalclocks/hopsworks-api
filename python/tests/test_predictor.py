@@ -1895,6 +1895,46 @@ class TestPredictor:
         p.update_from_response_json(copy.deepcopy(p_json))
         assert p.llm == {"source": "FUTURE", "id": "m"}
 
+    def test_stored_llm_is_sent_only_after_the_caller_sets_one(
+        self, mocker, backend_fixtures
+    ):
+        self._mock_serving_variables(mocker, SERVING_NUM_INSTANCES_NO_LIMIT)
+        p_json = copy.deepcopy(
+            backend_fixtures["predictor"]["get_deployment_vllm_kserve_vllm_variant"][
+                "response"
+            ]
+        )
+        p_json["llm"] = {"source": "SHARED", "id": "other/qwen"}
+
+        # A stored pick is read, and an unrelated save keeps it by not sending it.
+        p = predictor.Predictor.from_response_json(copy.deepcopy(p_json))
+        assert p.llm == {"source": "SHARED", "id": "other/qwen"}
+        assert "llm" not in p.to_dict()
+
+        p.llm = {"source": "PROJECT", "id": "mine"}
+        assert p.to_dict()["llm"] == {"source": "PROJECT", "id": "mine"}
+
+        # The backend's answer is the stored pick again, not sent on the next save.
+        p.update_from_response_json(copy.deepcopy(p_json))
+        assert "llm" not in p.to_dict()
+
+        p.llm = {"source": "default"}
+        assert p.to_dict()["llm"] == {"source": "DEFAULT"}
+
+    def test_llm_given_on_creation_is_sent(self, mocker):
+        self._mock_serving_variables(mocker, SERVING_NUM_INSTANCES_NO_LIMIT)
+
+        p = predictor.Predictor(
+            name="my_model",
+            model_server=PREDICTOR.MODEL_SERVER_PYTHON,
+            model_name="my_model",
+            model_version=1,
+            model_framework=MODEL.FRAMEWORK_SKLEARN,
+            llm={"source": "EXTERNAL", "id": "acme/big"},
+        )
+
+        assert p.to_dict()["llm"] == {"source": "EXTERNAL", "id": "acme/big"}
+
     def test_loading_strategy_this_client_does_not_know_is_refused_when_set(
         self, mocker
     ):
@@ -2872,7 +2912,7 @@ class TestPredictorLlm:
 
         assert p.to_dict()["llm"] == {"source": "DEFAULT"}
 
-    def test_response_pick_round_trips(self, mocker):
+    def test_response_pick_is_read_and_not_resent(self, mocker):
         p = self._predictor(mocker)
         body = p.to_dict()
         body["llm"] = {"source": "PROJECT", "id": "mymodel"}
@@ -2880,7 +2920,7 @@ class TestPredictorLlm:
         p.update_from_response_json(body)
 
         assert p.llm == {"source": "PROJECT", "id": "mymodel"}
-        assert p.to_dict()["llm"] == {"source": "PROJECT", "id": "mymodel"}
+        assert "llm" not in p.to_dict()
 
     def test_null_response_clears_the_local_value(self, mocker):
         p = self._predictor(mocker)
