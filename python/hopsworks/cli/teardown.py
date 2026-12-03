@@ -231,7 +231,7 @@ def layer_outputs(doc: dict) -> set[Asset]:
 
     assets = {Asset("job", job["name"]) for job in analytics.layer_jobs(doc)}
     assets.update(
-        Asset("feature group", table["name"], int(table.get("version", 1)))
+        Asset("feature group", table["name"], analytics.table_version(table))
         for table in analytics.layer_tables(doc)
     )
     assets.update(Asset(kind, name) for kind, name in analytics.semantic_outputs(doc))
@@ -369,9 +369,17 @@ def claims(others: dict[str, dict]) -> dict[tuple[str, str], dict[int | None, st
     Returns:
         The claimed assets.
     """
+    import click
+
     claimed: dict[tuple[str, str], dict[int | None, str]] = {}
     for other, other_doc in others.items():
-        for asset in [*inventory(other_doc, other), *_references(other_doc)]:
+        try:
+            assets = [*inventory(other_doc, other), *_references(other_doc)]
+        except click.ClickException as exc:
+            raise click.ClickException(
+                f"Cannot verify the assets of {other}: {exc.message}"
+            ) from exc
+        for asset in assets:
             # An asset with `owned_by` is found by its description, so it records no version to claim.
             if asset.kind == "feature group" and asset.owned_by:
                 continue
@@ -646,6 +654,9 @@ def _ssh_authority(host: str, port: int | None, user: str | None) -> str:
         host = options.get("hostname", host).lower()
         if port is None and options.get("port", "").isdecimal():
             port = int(options["port"])
+    if host == "ssh.github.com":
+        # GitHub's SSH service for networks that block port 22, on port 443.
+        return "github.com"
     # An SSH service on a custom port does not determine an HTTPS API endpoint.
     return host if port in (None, 22) else f"ssh://{host}:{port}"
 
@@ -869,8 +880,11 @@ def delete_repo(
     # the default branch deletes its repository or nothing.
     mine = _own_branches(branches, own, peer_branches)
     others = [b for b in branches if b.startswith("hops/") and b not in mine]
+    # GitHub repository names are case-insensitive, and a project name may have capitals.
     alone = re.fullmatch(
-        rf"hops-{re.escape(slug)}(-{re.escape(project)}(-\d+)?)?", name
+        rf"hops-{re.escape(slug)}(-{re.escape(project)}(-\d+)?)?",
+        name,
+        re.IGNORECASE,
     )
     if peer_branches or others or not alone:
         if not mine:

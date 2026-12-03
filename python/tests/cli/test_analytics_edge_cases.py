@@ -207,6 +207,20 @@ def test_a_semantic_project_whose_recorded_build_is_not_its_own_is_kept():
         analytics._check_semantic_project_id({"name": "sales", "build": 31}, semantic)
 
 
+@pytest.mark.parametrize(
+    ("kind", "command"),
+    [
+        ("app", "hops --json app info sales-chat"),
+        ("semantic project", "hops semantic show sales-chat"),
+    ],
+)
+def test_a_service_without_a_recorded_id_names_the_command_that_shows_it(kind, command):
+    """Layers built before IDs were recorded name their app by name and URL only."""
+    with pytest.raises(click.ClickException) as refused:
+        analytics._check_service_id(kind, {"name": "sales-chat", "url": "u"}, 7)
+    assert f"record the ID `{command}` shows as `id`" in refused.value.message
+
+
 @pytest.fixture
 def project(monkeypatch):
     project = mock.Mock(name="Project")

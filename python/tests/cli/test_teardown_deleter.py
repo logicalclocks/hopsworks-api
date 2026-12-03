@@ -36,6 +36,22 @@ def test_what_counts_as_already_gone(exc, expected):
 # region inventory
 
 
+@pytest.mark.parametrize("kind", ["bronze", "gold"])
+def test_a_table_version_another_layer_cannot_state_stops_the_delete(kind):
+    """A hand-edited peer must not be read as owning nothing, and must not end in a traceback."""
+    table = {"name": "orders", "version": None}
+    if kind == "gold":
+        doc = {"layer": {"kind": "gold"}, "marts": [{"slug": "m", "tables": [table]}]}
+    else:
+        doc = {"layer": {"kind": "bronze"}, "outputs": {"tables": [table]}}
+    with pytest.raises(click.ClickException) as refused:
+        teardown.claims({"orders-bronze": doc})
+    assert refused.value.message == (
+        "Cannot verify the assets of orders-bronze: "
+        "Table orders records version None, which is not a whole number."
+    )
+
+
 def test_the_inventory_names_each_asset_once_and_reads_models_named_with_a_version():
     doc = {
         "training": {
@@ -397,6 +413,34 @@ def test_a_repository_on_a_custom_ssh_port_is_not_deleted_through_the_api(
     with pytest.raises(RuntimeError, match="nonstandard SSH port"):
         teardown.delete_repo(doc, "churn", "p")
     assert remote.call_args.args[-1] == "ssh://git@github.com:2222/o/hops-churn"
+
+
+def test_a_repository_named_after_a_project_with_capitals_is_deleted(
+    remote, monkeypatch
+):
+    calls = []
+
+    def github(host, method, route):
+        calls.append((method, route))
+        return 204, None
+
+    monkeypatch.setattr(teardown, "_github", github)
+    doc = {"system": {"repo": {"url": "https://github.com/Robin/hops-churn-MyProj"}}}
+    assert teardown.delete_repo(doc, "churn", "MyProj") == "deleted"
+    assert calls == [("DELETE", "repos/robin/hops-churn-myproj")]
+
+
+@pytest.mark.parametrize("port", ["443", "22"])
+def test_github_ssh_over_https_port_is_github(monkeypatch, port):
+    """GitHub documents `Hostname ssh.github.com` and `Port 443` for networks that block port 22."""
+    monkeypatch.setattr(teardown.shutil, "which", lambda name: "/bin/ssh")
+    resolved = completed(stdout=f"user git\nhostname ssh.github.com\nport {port}\n")
+    monkeypatch.setattr(teardown.subprocess, "run", mock.Mock(return_value=resolved))
+    assert teardown.git_repository("git@github.com:Owner/Repo.git") == (
+        "github.com",
+        "owner",
+        "repo",
+    )
 
 
 def test_no_code_directory_is_already_gone():

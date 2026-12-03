@@ -808,6 +808,10 @@ def test_a_repository_entry_cannot_delete_a_directory_in_it(retail):
     refused = CliRunner().invoke(cli, ["factory", "system", *args])
     assert refused.exit_code != 0
     assert "identifies only the repository" in refused.output
+    assert f"hops factory system remove {legacy['id']}" in refused.output
+    assert f"hops factory system register {retail.gold} --name 'Retail gold'" in (
+        " ".join(refused.output.split())
+    )
     assert len(retail.registry) == 3
     assert retail.gold.exists()
     assert retail.silver.exists()
@@ -1206,8 +1210,9 @@ def test_nested_registration_refuses_ambiguous_legacy_entry_and_reuses_matching_
     }
     entries = [other, legacy]
     monkeypatch.setattr(ml_system_api, "_list", lambda: entries)
-    with pytest.raises(click.ClickException, match="Registry entry 13"):
+    with pytest.raises(click.ClickException, match="Registry entry 13") as refused:
         mlsystem._registered_git_location(requested, "Churn")
+    assert "`hops factory system remove 13` and retry" in refused.value.message
     registered = remote + "#hopsworks-path=/layers/churn"
     entries.append({"id": 16, "name": "Churn", "pathToCode": registered})
     assert mlsystem._registered_git_location(requested, "Churn") == registered

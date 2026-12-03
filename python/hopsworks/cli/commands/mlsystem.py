@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import shlex
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -171,10 +172,13 @@ def _registered_git_location(location: str, name: str) -> str:
         if not marker and entry.get("name") == name:
             legacy = entry
     if legacy is not None:
+        # The registry keys an entry by its path, so the entry cannot be given its subdirectory in place.
         raise click.ClickException(
-            f"Registry entry {legacy['id']} already names {name!r} in this repository "
-            "without recording its subdirectory. Verify which system it represents "
-            "before removing the legacy entry or registering under another name."
+            f"Registry entry {legacy['id']} names {name!r} for the whole repository, as "
+            "older versions of the CLI registered it, so it cannot tell which directory "
+            "is this system. If it is this one, remove it with "
+            f"`hops factory system remove {legacy['id']}` and retry, which registers "
+            "this directory; otherwise register this one under another name."
         )
     return location
 
@@ -950,9 +954,14 @@ def _check_path(path: Path, entry: dict, project: Any) -> None:
     remote, stored_marker, stored_relative = registered.partition(_GIT_DIRECTORY)
     same = _same_origin(origin, remote)
     if same and marker and not stored_marker:
+        name = shlex.quote(str(entry.get("name")))
         raise click.ClickException(
-            f"registry entry {entry.get('id')} identifies only the repository. "
-            "Verify the legacy entry before registering the subdirectory separately."
+            f"Registry entry {entry.get('id')} identifies only the repository, as older "
+            f"versions of the CLI registered it, so it cannot tell which directory is "
+            f"{entry.get('name')}. If {path} is that system, remove the entry with "
+            f"`hops factory system remove {entry.get('id')}`, register the directory "
+            f"with `hops factory system register {shlex.quote(str(path))} --name {name}`, "
+            "then retry."
         )
     if not same or (marker, relative) != (stored_marker, stored_relative):
         raise click.ClickException(

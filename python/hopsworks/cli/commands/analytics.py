@@ -915,6 +915,27 @@ def layer_jobs(doc: dict) -> list[dict]:
     ]
 
 
+def table_version(table: dict) -> int:
+    """The version a layer records for one of its tables, 1 when it records none.
+
+    Args:
+        table: The table's entry in system.yaml.
+
+    Returns:
+        The version.
+
+    Raises:
+        click.ClickException: If the recorded version is not a whole number.
+    """
+    try:
+        return int(table.get("version", 1))
+    except (TypeError, ValueError) as exc:
+        raise click.ClickException(
+            f"Table {table.get('name')} records version {table.get('version')!r}, "
+            "which is not a whole number."
+        ) from exc
+
+
 def layer_tables(doc: dict) -> list[dict]:
     """The tables a layer built, each once, with its `kind` (bronze, silver, rejects, or gold) and, in gold, its `mart`.
 
@@ -935,7 +956,7 @@ def layer_tables(doc: dict) -> list[dict]:
     seen: dict[tuple, dict] = {}
     for mart in doc.get("marts") or []:
         for table in mart.get("tables") or []:
-            key = (table.get("name"), int(table.get("version", 1)))
+            key = (table.get("name"), table_version(table))
             if not table.get("name"):
                 continue
             # The mart that builds a shared dimension owns it, not one that reads it.
@@ -1024,16 +1045,25 @@ def _semantic_tables(doc: dict) -> set[tuple[str, int]]:
     """The feature groups a semantic layer records among its outputs, as names and versions."""
     tables = set()
     for table in (doc.get("outputs") or {}).get("tables") or []:
-        tables.add((table["name"], int(table.get("version", 1))))
+        tables.add((table["name"], table_version(table)))
     return tables
+
+
+# The command that shows a service's ID, for a layer built before layers recorded it.
+_ID_COMMANDS = {
+    "app": "hops --json app info {name}",
+    "semantic project": "hops semantic show {name}",
+}
 
 
 def _check_service_id(kind: str, record: dict, current_id: int | None) -> None:
     name = record["name"]
     if record.get("id") is None:
+        command = _ID_COMMANDS[kind].format(name=name)
         raise click.ClickException(
-            f"The layer recorded no ID for {kind} {name}. Verify its ownership and record "
-            "its ID in system.yaml before retrying cleanup."
+            f"The layer recorded no ID for {kind} {name}. Verify that it is this layer's, "
+            f"record the ID `{command}` shows as `id` beside its name in system.yaml, "
+            "then retry."
         )
     if current_id is None or str(current_id) != str(record["id"]):
         raise click.ClickException(
@@ -1092,14 +1122,14 @@ def _source_tables(doc: dict, *, whole_layer: bool) -> set[tuple[str, int]]:
         if isinstance(source, dict) and source.get("kind") == "feature_group"
     )
     protected = {
-        (source.get("name"), int(source.get("version", 1)))
+        (source.get("name"), table_version(source))
         for source in inputs
         if isinstance(source, dict)
     }
     if (doc.get("layer") or {}).get("kind") != "gold":
         return protected
     protected.update(
-        (table["name"], int(table.get("version", 1)))
+        (table["name"], table_version(table))
         for table in layer_tables(doc)
         if table.get("shared")
     )
@@ -1110,7 +1140,7 @@ def _source_tables(doc: dict, *, whole_layer: bool) -> set[tuple[str, int]]:
     seen = set()
     for mart in doc.get("marts") or []:
         tables = {
-            (table["name"], int(table.get("version", 1)))
+            (table["name"], table_version(table))
             for table in mart.get("tables") or []
             if table.get("name")
         }
@@ -1218,7 +1248,7 @@ def delete_layer(
     from hopsworks.cli import teardown
 
     owned_tables = [
-        (table["name"], int(table.get("version", 1)))
+        (table["name"], table_version(table))
         for table in layer_tables(doc)
         if not table.get("shared")
     ]
