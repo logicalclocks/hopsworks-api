@@ -396,11 +396,14 @@ def _instrument(framework: str, provider: Any) -> bool:
             )
     elif framework == FRAMEWORK_CLAUDE_AGENTS:
         try:
+            import claude_agent_sdk
             from openinference.instrumentation.claude_agent_sdk import (
                 ClaudeAgentSDKInstrumentor,
             )
 
+            original = claude_agent_sdk.query
             ClaudeAgentSDKInstrumentor().instrument(tracer_provider=provider)
+            _rebind_early_imports(original, claude_agent_sdk.query)
             return True
         except ImportError:
             log.warning(
@@ -411,3 +414,33 @@ def _instrument(framework: str, provider: Any) -> bool:
             )
     # 'custom': provider only — the agent instruments itself
     return False
+
+
+def _rebind_early_imports(original: Any, traced: Any) -> int:
+    """Point every module global still holding ``original`` at ``traced``.
+
+    The Claude Agent SDK instrumentor traces ``query()`` by replacing the module attribute when the AgentApp is built.
+    An agent that imported ``query`` by name at the top of its module bound the original before that.
+    Every turn it ran was then untraced: the trace held the turn span alone, with no tool calls and no tokens.
+    The other frameworks' instrumentors hook a class or a registry, so import order does not matter for them.
+
+    Returns how many names were rebound.
+    """
+    import sys
+
+    if traced is original:
+        return 0
+    rebound = 0
+    for module in list(sys.modules.values()):
+        try:
+            namespace = vars(module)
+        except TypeError:
+            continue
+        # A snapshot, since a lazy module may add to its namespace while it is read.
+        for name, value in list(namespace.items()):
+            if value is original:
+                namespace[name] = traced
+                rebound += 1
+    if rebound:
+        log.info("Traced %d early import(s) of claude_agent_sdk.query", rebound)
+    return rebound
