@@ -78,6 +78,14 @@ def _request_error_exception(
     )
 
 
+def _closed_client_exception(feature_store_id) -> FeatureStoreException:
+    owner = "" if feature_store_id is None else f" of feature store {feature_store_id}"
+    return FeatureStoreException(
+        f"The OpenSearch client{owner} was closed by a logout or after a failed request; "
+        "send the request again."
+    )
+
+
 def _handle_opensearch_exception(func):
     """Decorate a `ProjectOpenSearchClient` request method, which takes the OpenSearch client to send the request with after `self`.
 
@@ -212,7 +220,7 @@ class ProjectOpenSearchClient:
         self._is_cluster_client = is_cluster_client
         # Taken before OpenSearchClientSingleton._cache_lock whenever both are held.
         self._client_lock = threading.RLock()
-        # Set under _client_lock once the wrapper leaves the cache, after which it installs no client.
+        # Set under _client_lock when logout starts or the wrapper leaves the cache, after which it hands out no new client.
         self._evicted = False
 
     @retry(
@@ -356,15 +364,17 @@ class ProjectOpenSearchClient:
 
         Parameters:
             failed_client: The client the failed request used, or `None` to replace whichever client is current.
+
+        Raises:
+            hopsworks.client.exceptions.FeatureStoreException: If the wrapper left the cache, on logout or after a failed client.
         """
+        instance = OpenSearchClientSingleton._get_instance()
+        if self._evicted or instance is None:
+            raise _closed_client_exception(self._feature_store_id)
         if self.is_cluster_client:
-            OpenSearchClientSingleton._get_instance()._close_cluster_client(
-                failed_client
-            )
+            instance._close_cluster_client(failed_client)
         else:
-            OpenSearchClientSingleton._get_instance()._close_client(
-                self._detach_client(failed_client)
-            )
+            instance._close_client(self._detach_client(failed_client))
         self._get_opensearch_client()
 
     def _detach_client(self, failed_client: OpenSearch = None) -> OpenSearch | None:
@@ -453,22 +463,20 @@ class ProjectOpenSearchClient:
         Raises:
             hopsworks.client.exceptions.FeatureStoreException: If the wrapper left the cache, on logout or after a failed client, before it got a client.
         """
+        instance = OpenSearchClientSingleton._get_instance()
         if self.is_cluster_client:
-            return OpenSearchClientSingleton._get_instance()._get_or_create_cluster_client()
+            if self._evicted or instance is None:
+                raise _closed_client_exception(self._feature_store_id)
+            return instance._get_or_create_cluster_client()
         opensearch_client = self._opensearch_client
         if opensearch_client is not None:
             return opensearch_client
         with self._client_lock:
             if self._opensearch_client is None:
-                if self._evicted:
-                    raise FeatureStoreException(
-                        f"The OpenSearch client of feature store {self._feature_store_id} was closed "
-                        "by a logout or after a failed request; send the request again."
-                    )
-                _, self._opensearch_client = (
-                    OpenSearchClientSingleton._get_instance()._get_or_create_opensearch_client(
-                        self._feature_store_id
-                    )
+                if self._evicted or instance is None:
+                    raise _closed_client_exception(self._feature_store_id)
+                _, self._opensearch_client = instance._get_or_create_opensearch_client(
+                    self._feature_store_id
                 )
             return self._opensearch_client
 
@@ -502,6 +510,8 @@ class OpenSearchClientSingleton:
 
     _instance = None
     _default_opensearch_client = None
+    # Set under _cache_lock when logout starts; the instance then creates no wrapper or cluster client.
+    _closing = False
     _wrapper_cache = {}  # Cache ProjectOpenSearchClient wrappers by feature_store_id
     _cache_lock = threading.RLock()  # Reentrant lock for thread-safe cache access
     _federated_connector_cache = {}  # Cache federated connector check results
@@ -531,9 +541,12 @@ class OpenSearchClientSingleton:
             if feature_store_id is not None
             else self.DEFAULT_CLUSTER_CACHE_KEY
         )
-        if cache_key in self._wrapper_cache:
-            return self._wrapper_cache[cache_key]
+        wrapper = self._wrapper_cache.get(cache_key)
+        if wrapper is not None:
+            return wrapper
         with self._cache_lock:
+            if self._closing:
+                raise _closed_client_exception(feature_store_id)
             if cache_key not in self._wrapper_cache:
                 is_cluster_client, opensearch_client = (
                     self._get_or_create_opensearch_client(feature_store_id)
@@ -633,6 +646,8 @@ class OpenSearchClientSingleton:
         if client is not None:
             return client
         with self._cache_lock:
+            if self._closing:
+                raise _closed_client_exception(None)
             if self._default_opensearch_client is None:
                 self._default_opensearch_client = OpenSearch(
                     **OpenSearchApi().get_default_py_config()
@@ -671,10 +686,14 @@ class OpenSearchClientSingleton:
         instance = cls._instance
         if instance is None:
             return
-        # Closed outside _cache_lock, since invalidating a wrapper takes its _client_lock, which comes first.
+        # From here on the instance creates no wrapper or cluster client, so the snapshot holds every one there will be.
         with instance._cache_lock:
+            instance._closing = True
             wrappers = list(instance._wrapper_cache.values())
+        # Closed outside _cache_lock, since invalidating a wrapper takes its _client_lock, which comes first.
         for wrapper in wrappers:
+            with wrapper._client_lock:
+                wrapper._evicted = True
             with contextlib.suppress(Exception):
                 wrapper._close()
         with instance._cache_lock:

@@ -563,7 +563,7 @@ class TestPoolMaxsize:
 
         config = OpenSearchApi().get_default_py_config()
 
-        assert config[OPENSEARCH_CONFIG.POOL_MAXSIZE] == 10
+        assert config[opensearch_api._POOL_MAXSIZE_ARGUMENT] == 10
 
 
 class TestClientLifecycle:
@@ -808,6 +808,53 @@ class TestClientLifecycle:
 
         create.assert_not_called()
 
+    def test_lookup_while_logout_closes_a_client_creates_nothing(
+        self, mocker, instance
+    ):
+        target = self._federated()
+        create = mocker.patch.object(instance, "_get_or_create_opensearch_client")
+        lookups = []
+
+        def look_up_while_closing():
+            # The wrapper has left the cache, so these would otherwise create a new wrapper and cluster client.
+            for lookup in (
+                lambda: OpenSearchClientSingleton(feature_store_id=7),
+                instance._get_or_create_cluster_client,
+            ):
+                with pytest.raises(FeatureStoreException, match="closed"):
+                    lookup()
+                lookups.append(lookup)
+
+        target._opensearch_client.close.side_effect = look_up_while_closing
+
+        OpenSearchClientSingleton._close_all()
+
+        assert len(lookups) == 2
+        create.assert_not_called()
+        self.opensearch_cls.assert_not_called()
+        assert OpenSearchClientSingleton._wrapper_cache == {}
+
+    @pytest.mark.parametrize("is_cluster_client", [False, True])
+    def test_authentication_error_after_logout_reports_a_closed_client(
+        self, mocker, instance, is_cluster_client
+    ):
+        if is_cluster_client:
+            mocker.patch.object(OpenSearchApi, "get_default_py_config", return_value={})
+            target = ProjectOpenSearchClient(opensearch_client=None)
+            OpenSearchClientSingleton._wrapper_cache["default"] = target
+        else:
+            target = self._federated()
+        opensearch_client = target._get_opensearch_client()
+
+        def expire_after_logout(**kwargs):
+            OpenSearchClientSingleton._close_all()
+            raise AuthenticationException(401, "expired", {})
+
+        opensearch_client.search.side_effect = expire_after_logout
+
+        with pytest.raises(FeatureStoreException, match="closed"):
+            target._search(index="index", body={})
+
     def test_timeout_keeps_the_client(self, mocker):
         mocker.patch("retrying.time.sleep")
         target = self._federated()
@@ -841,7 +888,7 @@ class TestClientLifecycle:
         instance._get_or_create_opensearch_client(7)
 
         assert (
-            self.opensearch_cls.call_args.kwargs[OPENSEARCH_CONFIG.POOL_MAXSIZE]
+            self.opensearch_cls.call_args.kwargs[opensearch_api._POOL_MAXSIZE_ARGUMENT]
             == expected
         )
 
@@ -859,7 +906,8 @@ class TestClientLifecycle:
         instance._get_or_create_opensearch_client(7)
 
         assert (
-            self.opensearch_cls.call_args.kwargs[OPENSEARCH_CONFIG.POOL_MAXSIZE] == 25
+            self.opensearch_cls.call_args.kwargs[opensearch_api._POOL_MAXSIZE_ARGUMENT]
+            == 25
         )
         assert cached_config == {"hosts": [{"host": "federated", "port": 9200}]}
 
