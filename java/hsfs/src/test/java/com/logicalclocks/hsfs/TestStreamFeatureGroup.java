@@ -17,7 +17,9 @@
 
 package com.logicalclocks.hsfs;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.logicalclocks.hsfs.StorageConnector.SqlConnector;
 
@@ -29,6 +31,8 @@ import org.apache.log4j.Logger;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 import org.apache.log4j.Level;
+
+import java.util.Arrays;
 
 
 class TestStreamFeatureGroup {
@@ -75,6 +79,36 @@ class TestStreamFeatureGroup {
     Assert.assertEquals(Level.WARN, argument.getValue().getLevel());
     Assert.assertEquals("Feature Group `test_fg`, version `1` is deprecated", argument.getValue().getMessage());
     Assert.assertEquals("com.logicalclocks.hsfs.FeatureGroupBase", argument.getValue().getLoggerName());
+  }
+
+  @Test
+  void testParsingJsonPartitionKey() throws JsonProcessingException {
+    // Arrange
+    ObjectMapper objectMapper = new ObjectMapper();
+    String json = "{\"name\":\"test_fg\",\"version\":1,\"partitionKey\":[\"region\",\"year\"]}";
+
+    // Act
+    StreamFeatureGroup fg = objectMapper.readValue(json, StreamFeatureGroup.class);
+
+    // Assert
+    Assert.assertEquals(Arrays.asList("region", "year"), fg.getPartitionKeys());
+  }
+
+  @Test
+  void testSerializingPartitionKey() throws JsonProcessingException {
+    // Arrange
+    ObjectMapper objectMapper = new ObjectMapper();
+    objectMapper.setSerializationInclusion(JsonInclude.Include.NON_NULL);
+    StreamFeatureGroup fg = new StreamFeatureGroup();
+    fg.setName("test_fg");
+    fg.setPartitionKeys(Arrays.asList("region", "year"));
+
+    // Act
+    JsonNode json = objectMapper.readTree(objectMapper.writeValueAsString(fg));
+
+    // Assert
+    Assert.assertEquals("[\"region\",\"year\"]", json.get("partitionKey").toString());
+    Assert.assertFalse(json.has("partitionKeys"));
   }
 
   @Test

@@ -13,6 +13,7 @@
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
 #
+import copy
 import warnings
 from unittest import mock
 
@@ -165,6 +166,112 @@ class TestFeatureGroup:
         assert (
             fg.expectation_suite.expectation_suite_name == "test_expectation_suite_name"
         )
+
+    def _partitioned_response(self, backend_fixtures):
+        # Declared order puts year before region.
+        json = copy.deepcopy(backend_fixtures["feature_group"]["get"]["response"])
+        json["features"] += [
+            {"name": "year", "type": "int", "partition": True, "primary": False},
+            {"name": "region", "type": "string", "partition": True, "primary": False},
+        ]
+        return json
+
+    def test_from_response_json_partition_key_from_backend(self, backend_fixtures):
+        # Arrange
+        json = self._partitioned_response(backend_fixtures)
+        json["partitionKey"] = ["region", "year"]
+
+        # Act
+        fg = feature_group.FeatureGroup.from_response_json(json)
+
+        # Assert
+        assert fg.partition_key == ["region", "year"]
+
+    def test_from_response_json_partition_key_without_backend_order(
+        self, backend_fixtures
+    ):
+        # Arrange
+        json = self._partitioned_response(backend_fixtures)
+
+        # Act
+        fg = feature_group.FeatureGroup.from_response_json(json)
+
+        # Assert
+        assert fg.partition_key == ["year", "region"]
+
+    def test_from_response_json_partition_key_null_uses_feature_order(
+        self, backend_fixtures
+    ):
+        # Arrange
+        json = self._partitioned_response(backend_fixtures)
+        json["partitionKey"] = None
+
+        # Act
+        fg = feature_group.FeatureGroup.from_response_json(json)
+
+        # Assert
+        assert fg.partition_key == ["year", "region"]
+
+    def test_from_response_json_partition_key_empty_uses_feature_order(
+        self, backend_fixtures
+    ):
+        # Arrange
+        json = self._partitioned_response(backend_fixtures)
+        json["partitionKey"] = []
+
+        # Act
+        fg = feature_group.FeatureGroup.from_response_json(json)
+
+        # Assert
+        assert fg.partition_key == ["year", "region"]
+
+    def test_from_response_json_partition_key_empty(self, backend_fixtures):
+        # Arrange
+        json = copy.deepcopy(backend_fixtures["feature_group"]["get"]["response"])
+        json["partitionKey"] = []
+
+        # Act
+        fg = feature_group.FeatureGroup.from_response_json(json)
+
+        # Assert
+        assert fg.partition_key == []
+        assert fg.to_dict()["partitionKey"] == []
+
+    def test_update_from_response_json_takes_backend_partition_key(
+        self, backend_fixtures
+    ):
+        # Arrange
+        fg = feature_group.FeatureGroup(
+            name="fg_test",
+            version=1,
+            featurestore_id=67,
+            primary_key=["intt"],
+            partition_key=["region", "year"],
+        )
+        json = self._partitioned_response(backend_fixtures)
+        json["partitionKey"] = ["region", "year"]
+
+        # Act
+        fg.update_from_response_json(json)
+
+        # Assert
+        assert fg.partition_key == ["region", "year"]
+
+    def test_to_dict_partition_key(self):
+        # Arrange
+        fg = feature_group.FeatureGroup(
+            name="test",
+            version=1,
+            featurestore_id=99,
+            primary_key=["id"],
+            partition_key=["region", "year"],
+        )
+
+        # Act
+        result = fg.to_dict()
+
+        # Assert
+        assert result["partitionKey"] == ["region", "year"]
 
     def test_from_response_json_basic_info(self, backend_fixtures):
         # Arrange
