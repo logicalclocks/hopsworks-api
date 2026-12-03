@@ -27,11 +27,11 @@ Already known, no need to look again:
 
   | Not a command | Use |
   | --- | --- |
-  | `hops fs ...`, `hops files ls -R` | `hops files list <path>` (one level), `hops files cat`, `hops files download` |
+  | `hops fs ...`, `hops files ls -R` | `hops files list <path>` (one level), `hops files download` |
   | `hops secret ...` | no CLI verb: a secret is read in the job with `hopsworks.get_secrets_api()` |
-  | `hops skills info hops-jobs` | `hops skills info hops-job` |
+  | `hops skills show hops-jobs` | `hops skills show hops-job` |
   | `hops job logs --stderr` | `hops job logs <job> --stdout --tail 200` (both streams) |
-  | `hops job run --timeout` | `hops job run <job>`, then `hops job wait <job> --timeout 840` |
+  | `hops job run --timeout` | `hops job run <job> --wait` |
   | `hops agent eval` | the `hops-agent-evals` skill |
   | `hops datasource infer-metadata --table T` | `hops datasource infer-metadata <source> <table>` |
 
