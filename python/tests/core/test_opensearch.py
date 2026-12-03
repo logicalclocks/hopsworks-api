@@ -19,11 +19,13 @@ from unittest.mock import MagicMock
 
 import pytest
 from hopsworks_common.client.exceptions import FeatureStoreException
+from hopsworks_common.core import opensearch_api
 from hopsworks_common.core.opensearch import ProjectOpenSearchClient
 from hopsworks_common.core.opensearch_api import (
     OPENSEARCH_CONFIG,
     OpenSearchApi,
     _pool_maxsize,
+    _with_pool_maxsize,
 )
 from hsfs.client.exceptions import VectorDatabaseException
 from hsfs.core.opensearch import OpenSearchClientSingleton, OpensearchRequestOption
@@ -508,6 +510,11 @@ class TestPoolMaxsize:
         monkeypatch.setenv(self.ENV_VAR, " 25 ")
         assert _pool_maxsize() == 25
 
+    @pytest.mark.parametrize("value", ["", "  "])
+    def test_empty_environment_variable_counts_as_unset(self, monkeypatch, value):
+        monkeypatch.setenv(self.ENV_VAR, value)
+        assert _pool_maxsize() == 10
+
     @pytest.mark.parametrize("value", ["0", "-1", "ten", "2.5"])
     def test_invalid_environment_variable(self, monkeypatch, value):
         monkeypatch.setenv(self.ENV_VAR, value)
@@ -523,15 +530,28 @@ class TestPoolMaxsize:
         with pytest.raises(FeatureStoreException, match="opensearchpy.pool_maxsize"):
             _pool_maxsize("many")
 
-    def test_opensearch_client_keeps_the_connections(self, monkeypatch):
+    @pytest.mark.parametrize("value, expected", [(None, 10), ("25", 25)])
+    def test_opensearch_client_keeps_the_connections(
+        self, monkeypatch, value, expected
+    ):
         """No connection is opened: opensearch-py creates its pools lazily."""
-        monkeypatch.delenv(self.ENV_VAR, raising=False)
+        if value is None:
+            monkeypatch.delenv(self.ENV_VAR, raising=False)
+        else:
+            monkeypatch.setenv(self.ENV_VAR, value)
         opensearch_client = OpenSearch(
-            hosts=[{"host": "localhost", "port": 9200}],
-            pool_maxsize=_pool_maxsize(),
+            **_with_pool_maxsize({"hosts": [{"host": "localhost", "port": 9200}]})
         )
         connection = opensearch_client.transport.connection_pool.connections[0]
-        assert connection.pool.pool.maxsize == 10
+        assert connection.pool.pool.maxsize == expected
+
+    def test_legacy_driver_reads_maxsize(self, monkeypatch):
+        monkeypatch.delenv(self.ENV_VAR, raising=False)
+        monkeypatch.setattr(opensearch_api, "_POOL_MAXSIZE_ARGUMENT", "maxsize")
+
+        config = _with_pool_maxsize({OPENSEARCH_CONFIG.POOL_MAXSIZE: "20"})
+
+        assert config == {"maxsize": 20}
 
     def test_default_py_config(self, mocker, monkeypatch):
         monkeypatch.delenv(self.ENV_VAR, raising=False)
@@ -731,6 +751,79 @@ class TestClientLifecycle:
         opensearch_client.close.assert_called_once()
         assert "fs_7" not in OpenSearchClientSingleton._wrapper_cache
 
+    def test_late_failure_on_a_replaced_client_keeps_the_replacement(self):
+        target = self._federated()
+        failed = target._opensearch_client
+        replacement = MagicMock(name="replacement")
+
+        def fail_after_another_refresh(**kwargs):
+            target._opensearch_client = replacement
+            raise SerializationError("unreadable")
+
+        failed.search.side_effect = fail_after_another_refresh
+
+        with pytest.raises(SerializationError):
+            target._search(index="index", body={})
+
+        replacement.close.assert_not_called()
+        assert OpenSearchClientSingleton._wrapper_cache["fs_7"] is target
+        assert target._opensearch_client is replacement
+
+    def test_logout_during_client_creation_closes_the_new_client(
+        self, mocker, instance
+    ):
+        target = self._federated()
+        target._opensearch_client = None
+        created = MagicMock(name="created")
+        logout = threading.Thread(target=OpenSearchClientSingleton._close_all)
+
+        def create_while_logging_out(feature_store_id):
+            logout.start()
+            # Logout reaches the wrapper's lock while the client is still being created.
+            time.sleep(0.05)
+            return False, created
+
+        mocker.patch.object(
+            instance,
+            "_get_or_create_opensearch_client",
+            side_effect=create_while_logging_out,
+        )
+
+        target._get_opensearch_client()
+        logout.join(timeout=5)
+
+        assert not logout.is_alive()
+        created.close.assert_called_once()
+        assert target._opensearch_client is None
+        assert OpenSearchClientSingleton._wrapper_cache == {}
+
+    def test_wrapper_dropped_on_logout_creates_no_client(self, mocker, instance):
+        target = self._federated()
+        target._opensearch_client = None
+        create = mocker.patch.object(instance, "_get_or_create_opensearch_client")
+
+        OpenSearchClientSingleton._close_all()
+        with pytest.raises(FeatureStoreException, match="closed"):
+            target._get_opensearch_client()
+
+        create.assert_not_called()
+
+    def test_timeout_keeps_the_client(self, mocker):
+        mocker.patch("retrying.time.sleep")
+        target = self._federated()
+        opensearch_client = target._opensearch_client
+        opensearch_client.search.side_effect = [
+            ConnectionTimeout("TIMEOUT", "Read timed out", None),
+            {"hits": {}},
+        ]
+        refresh = mocker.spy(target, "_refresh_opensearch_connection")
+
+        assert target._search(index="index", body={}) == {"hits": {}}
+
+        refresh.assert_not_called()
+        opensearch_client.close.assert_not_called()
+        assert opensearch_client.search.call_count == 2
+
     @pytest.mark.parametrize(
         "connector_pool_maxsize, expected", [(None, 10), ("20", 20)]
     )
@@ -751,6 +844,45 @@ class TestClientLifecycle:
             self.opensearch_cls.call_args.kwargs[OPENSEARCH_CONFIG.POOL_MAXSIZE]
             == expected
         )
+
+    def test_refreshed_federated_client_reads_the_environment_again(
+        self, mocker, monkeypatch, instance
+    ):
+        cached_config = {"hosts": [{"host": "federated", "port": 9200}]}
+        mocker.patch.object(
+            instance, "_get_federated_opensearch_config", return_value=cached_config
+        )
+        monkeypatch.delenv(OPENSEARCH_CONFIG.POOL_MAXSIZE_ENV_VAR, raising=False)
+        instance._get_or_create_opensearch_client(7)
+        monkeypatch.setenv(OPENSEARCH_CONFIG.POOL_MAXSIZE_ENV_VAR, "25")
+
+        instance._get_or_create_opensearch_client(7)
+
+        assert (
+            self.opensearch_cls.call_args.kwargs[OPENSEARCH_CONFIG.POOL_MAXSIZE] == 25
+        )
+        assert cached_config == {"hosts": [{"host": "federated", "port": 9200}]}
+
+    def test_invalid_connector_pool_maxsize_is_not_cached(self, mocker, instance):
+        from hsfs.storage_connector import OpenSearchConnector
+
+        connector = MagicMock(spec=OpenSearchConnector)
+        connector.connector_options.side_effect = [
+            {OPENSEARCH_CONFIG.POOL_MAXSIZE: "many"},
+            {OPENSEARCH_CONFIG.POOL_MAXSIZE: "25"},
+        ]
+        mocker.patch(
+            "hsfs.core.storage_connector_api.StorageConnectorApi._get",
+            return_value=connector,
+        )
+
+        with pytest.raises(FeatureStoreException, match="opensearchpy.pool_maxsize"):
+            instance._get_federated_opensearch_config(7)
+        # The connector was corrected on the backend.
+        config = instance._get_federated_opensearch_config(7)
+
+        assert config == {OPENSEARCH_CONFIG.POOL_MAXSIZE: 25}
+        assert instance._federated_connector_cache["fs_7"] == config
 
     def test_feature_store_without_connector_keeps_its_own_client(
         self, mocker, instance

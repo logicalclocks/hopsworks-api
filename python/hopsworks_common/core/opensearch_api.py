@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 from typing import Any
 
+import opensearchpy
 from furl import furl
 from hopsworks_apigen import also_available_as, public
 from hopsworks_common import client, usage
@@ -55,10 +56,19 @@ class OPENSEARCH_CONFIG:
     DEFAULT_POOL_MAXSIZE = 10
 
 
+# opensearch-py 2.4.0 renamed the pool size argument from maxsize, and each version silently ignores the other name.
+_POOL_MAXSIZE_ARGUMENT = (
+    OPENSEARCH_CONFIG.POOL_MAXSIZE
+    if opensearchpy.__version__[0:2] >= (2, 4)
+    else "maxsize"
+)
+
+
 def _pool_maxsize(configured: Any = None) -> int:
     """The number of connections an OpenSearch client keeps open per node, for concurrent requests to reuse.
 
     Connections are opened on demand, so a size above the number of concurrent requests costs nothing.
+    An empty environment variable counts as unset.
 
     Parameters:
         configured: The size a storage connector sets, which takes precedence over the environment variable `HOPSWORKS_OPENSEARCH_POOL_MAXSIZE`.
@@ -87,6 +97,21 @@ def _pool_maxsize(configured: Any = None) -> int:
             f"{source} must be a positive integer, got '{value}'."
         )
     return size
+
+
+def _with_pool_maxsize(config: dict[str, Any]) -> dict[str, Any]:
+    """A copy of an OpenSearch client configuration with its pool size resolved under the argument name the installed opensearch-py reads.
+
+    Parameters:
+        config: Client arguments, whose `pool_maxsize` is the size a storage connector sets, if any.
+
+    Raises:
+        hopsworks.client.exceptions.FeatureStoreException: If the size is not a positive integer.
+    """
+    config = dict(config)
+    size = _pool_maxsize(config.pop(OPENSEARCH_CONFIG.POOL_MAXSIZE, None))
+    config[_POOL_MAXSIZE_ARGUMENT] = size
+    return config
 
 
 @public(
@@ -146,7 +171,8 @@ class OpenSearchApi:
         Info: Keeps connections open for concurrent requests, ~=5.2.6
             The client keeps up to 10 connections open per node, so that concurrent requests reuse them rather than each opening its own.
             Set the environment variable `HOPSWORKS_OPENSEARCH_POOL_MAXSIZE` to change the number.
-            A value that is not a positive integer raises rather than falling back to the default.
+            An empty value counts as unset; any other value that is not a positive integer raises rather than falling back to the default.
+            The size is returned as `pool_maxsize`, or as `maxsize` with opensearch-py before 2.4.0, which reads only that name.
 
         Parameters:
             feature_store_id: The id of the feature store to get the configuration for.
@@ -168,7 +194,7 @@ class OpenSearchApi:
             OPENSEARCH_CONFIG.VERIFY_CERTS: True,
             OPENSEARCH_CONFIG.SSL_ASSERT_HOSTNAME: False,
             OPENSEARCH_CONFIG.CA_CERTS: client._get_instance()._get_ca_chain_path(),
-            OPENSEARCH_CONFIG.POOL_MAXSIZE: _pool_maxsize(),
+            _POOL_MAXSIZE_ARGUMENT: _pool_maxsize(),
         }
 
     def _get_authorization_token(self, feature_store_id: int | None = None) -> str:
