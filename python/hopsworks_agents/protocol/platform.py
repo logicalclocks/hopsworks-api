@@ -38,10 +38,7 @@ from .models import AgentError
 
 
 class PlatformClient:
-    """Hopsworks as the deployment sees it. One per app, connected on first use."""
-
-    def __init__(self) -> None:
-        self._client: Any = None
+    """Hopsworks as the deployment sees it, through the process's live client."""
 
     @property
     def configured(self) -> bool:
@@ -119,27 +116,33 @@ class PlatformClient:
     # ── plumbing ────────────────────────────────────────────────────────────
 
     def _connect(self) -> Any:
-        if self._client is None:
-            if not self.configured:
-                raise AgentError(
-                    "this agent is not running as a Hopsworks deployment, so it has nowhere "
-                    "to record feedback",
-                    code="platform_unavailable",
-                    status_code=503,
-                )
-            from hopsworks_common import client as hopsworks_client  # noqa: PLC0415
+        """The process's live Hopsworks client, connected as the deployment when there is none.
 
-            try:
-                self._client = hopsworks_client._get_instance()
-            except Exception:  # noqa: BLE001 -- nothing connected yet: connect as the deployment
-                # _init, not init: the in-cluster client is built from the pod's
-                # own material, and the name it is built under is private. An
-                # agent process has nothing connected until something asks the
-                # platform for the first time, so this is the path every relayed
-                # verdict takes -- and the wrong name made all of them a 500.
-                hopsworks_client._init("hopsworks")
-                self._client = hopsworks_client._get_instance()
-        return self._client
+        Asked for on every call, never kept: each ``hopsworks.login()`` in the process (managed memory and the vector store make one) stops the client it replaces.
+        A client kept from an earlier call, such as signing the card at startup, was then a stopped one, and every relayed verdict after it failed with a bare 500.
+        """
+        if not self.configured:
+            raise AgentError(
+                "this agent is not running as a Hopsworks deployment, so it has nowhere "
+                "to record feedback",
+                code="platform_unavailable",
+                status_code=503,
+            )
+        from hopsworks_common import client as hopsworks_client  # noqa: PLC0415
+
+        try:
+            current = hopsworks_client._get_instance()
+        except Exception:  # noqa: BLE001 -- nothing connected yet
+            current = None
+        if current is None or not getattr(current, "_connected", False):
+            # _init, not init: the in-cluster client is built from the pod's
+            # own material, and the name it is built under is private. An
+            # agent process has nothing connected until something asks the
+            # platform for the first time, so this is the path every relayed
+            # verdict takes -- and the wrong name made all of them a 500.
+            hopsworks_client._init("hopsworks")
+            current = hopsworks_client._get_instance()
+        return current
 
     def _post_as_deployment(self, url: str, body: dict[str, Any]) -> Any:
         """POST to the platform as the deployment itself, with its own workload key.
