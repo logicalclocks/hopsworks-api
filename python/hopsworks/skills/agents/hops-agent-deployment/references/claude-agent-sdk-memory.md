@@ -3,8 +3,8 @@
 The Claude Agent SDK is a harness: inside one run it holds the tool calls and their results, and compacts when the context fills.
 Between turns it keeps the conversation in a session, which the CLI writes as a transcript on the pod's disk.
 
-`ctx.claude_session()` keeps that session on HopsFS, under `Resources/agent_sessions/<deployment id>/`, one `<session id>.jsonl` per conversation, readable by the deployment alone.
-It gives the conversation a session id of its own, puts the latest transcript back before the turn when the pod's copy is missing or older (a restart, a scale to zero, a new revision, another replica's turn), and `AgentApp` copies it to HopsFS when the turn ends, failed turns included.
+`ctx.claude_session()` keeps that session on HopsFS, under `Resources/agent_sessions/<deployment id>/<session id>/`; the deployment's folder is readable by its owner alone.
+It gives the conversation a session id of its own, puts the latest transcript back before the turn when the pod's copy is missing or older (a restart, a scale to zero, a new revision, another replica's turn), and `AgentApp` saves it to HopsFS when the turn ends, failed turns included; a save that fails is logged, and that turn is then in managed memory only.
 Deleting the conversation deletes the transcript, and the deployment's message retention applies to it: a session older than the retention is dropped and the conversation goes on from `ctx.history`.
 A stored transcript that cannot be read fails the turn with a retryable 503 rather than answering without it.
 
@@ -104,5 +104,6 @@ To give it the Hopsworks skills as well, merge `agent_app.platform_skills.claude
 
 Turns of one conversation answered by different replicas one after another are all kept.
 Two replicas answering the same conversation at the same moment save one turn only: HopsFS lets exactly one of them publish, and the other turn is missing from the session though not from managed memory.
+On one pod a second turn of a conversation that is still answering is refused with a retryable 409 (`conversation_busy`), since two CLI processes on one transcript would interleave.
 
 Who the long-term facts belong to is decided the same way as for any agent: see **Who long-term memory belongs to** in the skill.

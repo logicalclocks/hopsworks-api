@@ -815,13 +815,7 @@ class AgentApp(FastAPI):
         )
         # Whatever the turn's outcome: the transcript holds what the model saw,
         # and a failed turn resumed without it would start from an older one.
-        if ctx._claude_sessions or ctx._ephemeral_claude_sessions:
-            try:
-                await asyncio.to_thread(ctx._save_claude_sessions)
-            except Exception:  # noqa: BLE001 -- saving must never break a turn
-                import logging
-
-                logging.getLogger(__name__).exception("Failed to save Claude sessions")
+        await self._save_sessions(ctx)
         if self.memory is None or not ctx._turn_open:
             return
         ctx._turn_open = False
@@ -848,27 +842,56 @@ class AgentApp(FastAPI):
 
             logging.getLogger(__name__).exception("Failed to finalize memory turn")
 
+    async def _save_sessions(self, ctx: HandlerContext) -> None:
+        """Save the Claude sessions the turn ran in, once its handler has returned; at most once per turn.
+
+        A `def` handler goes on in its worker thread after a client hangs up, with the CLI still writing the transcript, so the copy waits for it.
+        """
+        if not (ctx._claude_sessions or ctx._ephemeral_claude_sessions):
+            return
+        import logging
+
+        logger = logging.getLogger(__name__)
+        if not ctx._handler_returned.is_set():
+            returned = await asyncio.to_thread(
+                ctx._handler_returned.wait, self._drain_window()
+            )
+            if not returned:
+                logger.warning(
+                    "Not saving the Claude sessions of turn %s: its handler is "
+                    "still running",
+                    ctx.turn_id,
+                )
+                ctx._release_claude_sessions()
+                return
+        try:
+            await asyncio.to_thread(ctx._save_claude_sessions)
+        except Exception:  # noqa: BLE001 -- saving must never break a turn
+            logger.exception("Failed to save Claude sessions")
+            ctx._release_claude_sessions()
+
     async def _sweep_sessions(self, interval_s: float = 3600) -> None:
         """Erase the stored Claude sessions past the message retention, at startup and then hourly.
 
-        From startup rather than after a turn, so that a deployment nobody talks to still erases them while it runs.
+        From startup rather than after a turn, so that a deployment nobody talks to still erases them while it runs, and whether or not it has memory now.
         A session restored after its retention is erased then too.
         """
         from .harness_sessions import _prune
 
         while True:
+            # With memory off, or none configured now, each session goes by the
+            # expiry it was saved with.
             retention = getattr(self.memory, "_message_retention", None)
-            if self.memory is not None:
-                try:
-                    await asyncio.to_thread(
-                        _prune, retention if isinstance(retention, int) else None
-                    )
-                except Exception:  # noqa: BLE001 -- the next sweep tries again
-                    import logging
+            try:
+                await asyncio.to_thread(
+                    _prune, retention if isinstance(retention, int) else None
+                )
+            except Exception:  # noqa: BLE001 -- the next sweep tries again
+                import logging
 
-                    logging.getLogger(__name__).exception(
-                        "Failed to erase expired Claude sessions"
-                    )
+                logging.getLogger(__name__).exception(
+                    "Failed to erase expired Claude sessions"
+                )
             await asyncio.sleep(interval_s)
 
     def _write_turn_items(self, ctx: HandlerContext, response: ChatResponse) -> None:
@@ -1013,7 +1036,15 @@ class AgentApp(FastAPI):
                     # in the middle of someone's chat. asyncio.to_thread copies
                     # the context, so current_context, the turn's span and the
                     # tool-event buffer are all visible inside the thread.
-                    result = await asyncio.to_thread(call)
+                    ctx._handler_returned.clear()
+
+                    def call_in_thread() -> Any:
+                        try:
+                            return call()
+                        finally:
+                            ctx._handler_returned.set()
+
+                    result = await asyncio.to_thread(call_in_thread)
                 if inspect.isawaitable(result):
                     # a sync function that returned a coroutine: it has not
                     # started, so awaiting it here runs it on the loop
@@ -1622,6 +1653,9 @@ class AgentApp(FastAPI):
             # not erase what the agent knows about the person. Forgetting that
             # is a separate, explicit action (the /subjects routes below).
             assert self.memory is not None
+            # Every store is erased before any failure is reported: one store's
+            # outage must not leave another's copy behind until it is over.
+            failures: list[AgentError] = []
             try:
                 await asyncio.to_thread(self.memory.clear, conversation_id)
                 await asyncio.to_thread(
@@ -1631,7 +1665,7 @@ class AgentApp(FastAPI):
                 # A database outage answered 204 and the conversation was still
                 # there on the next read. Erasure is the one operation where an
                 # unreported failure is worse than an error.
-                return _error_response(
+                failures.append(
                     AgentError(
                         f"the conversation could not be deleted: {err}",
                         code="memory_erase_failed",
@@ -1648,10 +1682,10 @@ class AgentApp(FastAPI):
                     _erase, _conversation_session_id(conversation_id, self._private)
                 )
             except OSError as err:
-                return _error_response(
+                failures.append(
                     AgentError(
-                        "the conversation was deleted but its Claude session "
-                        f"transcript could not be removed: {err}",
+                        "the conversation's Claude session transcript could not "
+                        f"be removed: {err}",
                         code="session_erase_failed",
                         status_code=500,
                         retryable=True,
@@ -1665,18 +1699,20 @@ class AgentApp(FastAPI):
                 )
             except Exception as err:  # noqa: BLE001 -- answered, not swallowed
                 # 204 here told the caller their data was gone while copies of
-                # it were still searchable. The transcript is deleted either
-                # way; what failed is the erasure the caller actually cares
-                # about, so it is reported rather than logged.
-                return _error_response(
+                # it were still searchable, so it is reported rather than logged.
+                failures.append(
                     AgentError(
-                        "the conversation was deleted but its searchable copies "
-                        f"could not be removed: {err}",
+                        "the conversation's searchable copies could not be "
+                        f"removed: {err}",
                         code="vector_purge_failed",
                         status_code=500,
                         retryable=True,
                     )
                 )
+            if failures:
+                if len(failures) > 1:
+                    failures[0].message = "; ".join(f.message for f in failures)
+                return _error_response(failures[0])
             return JSONResponse(status_code=204, content=None)
 
         @self.delete("/v1/conversations/{conversation_id}/summary")
@@ -1845,6 +1881,10 @@ class AgentApp(FastAPI):
 
                 response = run._response()
                 completed = response
+                # Saved before the client hears the run finished: a client that
+                # sends its next message at once would otherwise start a turn
+                # on the session before this one is in it.
+                await self._save_sessions(ctx)
                 yield stream._finished(
                     response,
                     subject=ctx.subject if ctx.has_subject else None,

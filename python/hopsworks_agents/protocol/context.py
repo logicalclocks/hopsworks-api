@@ -18,6 +18,7 @@ import contextlib
 import json
 import logging
 import os
+import threading
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
@@ -182,6 +183,11 @@ class HandlerContext:
         self._claude_sessions: dict[str, tuple[Any, float | None]] = {}
         # Sessions of an agent without memory: run once, then dropped.
         self._ephemeral_claude_sessions: set[str] = set()
+        # Set while no `def` handler of this turn runs in a worker thread: its
+        # sessions are saved only once it has returned, since a client that
+        # hangs up does not stop the thread or the CLI it is running.
+        self._handler_returned = threading.Event()
+        self._handler_returned.set()
 
     @property
     def history(self) -> list[Turn]:
@@ -522,7 +528,9 @@ class HandlerContext:
         from .harness_sessions import (
             ClaudeSession,
             SessionUnavailable,
+            _claim,
             _conversation_session_id,
+            _release,
             _restore,
         )
         from .models import AgentError
@@ -532,10 +540,26 @@ class HandlerContext:
             self._ephemeral_claude_sessions.add(session_id)
             return ClaudeSession(session_id, False, cwd)
         session_id = _conversation_session_id(self.conversation_id, self._private)
+        if session_id in self._claude_sessions:
+            # Asked again in the same turn: the same session, restored once.
+            return ClaudeSession(
+                session_id, self._claude_sessions[session_id][0].resumed, cwd
+            )
+        if not _claim(session_id):
+            # Two CLI processes on one transcript would interleave their turns
+            # in the copy that is saved.
+            raise AgentError(
+                "This conversation is still answering an earlier message; "
+                "try again when it is done.",
+                code="conversation_busy",
+                status_code=409,
+                retryable=True,
+            )
         retention = self._message_retention()
         try:
             opened = _restore(session_id, retention)
         except SessionUnavailable as err:
+            _release(session_id)
             self.logger.warning("Claude session unavailable: %s", err)
             raise AgentError(
                 "This conversation's session could not be read; try again.",
@@ -543,16 +567,18 @@ class HandlerContext:
                 status_code=503,
                 retryable=True,
             ) from err
-        if session_id not in self._claude_sessions:
-            # A session that resumed nothing may still be given the history in
-            # its prompt, so its content is as old as the oldest message memory
-            # holds: its retention runs from then, not from this turn.
-            first_written = (
-                self._oldest_message_time()
-                if not opened.resumed and retention is not None
-                else None
-            )
-            self._claude_sessions[session_id] = (opened, first_written)
+        except BaseException:
+            _release(session_id)
+            raise
+        # A session that resumed nothing may still be given the history in its
+        # prompt, so its content is as old as the oldest message memory holds:
+        # its retention runs from then, not from this turn.
+        first_written = (
+            self._oldest_message_time()
+            if not opened.resumed and retention is not None
+            else None
+        )
+        self._claude_sessions[session_id] = (opened, first_written)
         return ClaudeSession(session_id, opened.resumed, cwd)
 
     def _oldest_message_time(self) -> float | None:
@@ -592,14 +618,30 @@ class HandlerContext:
 
     def _save_claude_sessions(self) -> None:
         """Copy every session this turn ran in to HopsFS, and drop the ones kept nowhere."""
-        from .harness_sessions import _discard_ephemeral, _save
+        from .harness_sessions import _discard_ephemeral, _release, _save
 
-        for session_id, (opened, first_written) in sorted(
-            self._claude_sessions.items()
-        ):
-            _save(session_id, opened, first_written)
-        for session_id in sorted(self._ephemeral_claude_sessions):
+        retention = self._message_retention()
+        sessions, self._claude_sessions = self._claude_sessions, {}
+        ephemeral, self._ephemeral_claude_sessions = (
+            self._ephemeral_claude_sessions,
+            set(),
+        )
+        for session_id, (opened, first_written) in sorted(sessions.items()):
+            try:
+                _save(session_id, opened, first_written, retention)
+            finally:
+                _release(session_id)
+        for session_id in sorted(ephemeral):
             _discard_ephemeral(session_id)
+
+    def _release_claude_sessions(self) -> None:
+        """Give up this turn's sessions without saving them, for a handler that is still running."""
+        from .harness_sessions import _release
+
+        sessions, self._claude_sessions = self._claude_sessions, {}
+        self._ephemeral_claude_sessions = set()
+        for session_id in sessions:
+            _release(session_id)
 
     @public
     def system_context(

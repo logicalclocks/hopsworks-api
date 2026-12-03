@@ -324,6 +324,8 @@ It puts the latest transcript back before the turn, and `AgentApp` saves it when
 HopsFS publishes a commit with a rename that fails when it already exists, so of two replicas answering the same conversation at once exactly one save is kept; the other turn is logged and stays in managed memory only.
 Deleting the conversation publishes a deletion marker and removes the copies, so a turn running at the time cannot bring it back.
 The message retention applies from when the session's oldest content was written, including history given to a session that resumed nothing, and expired sessions are erased hourly from startup on; a stopped deployment erases them when it starts.
+Each commit carries its expiry, so a deployment redeployed without memory still erases them; the sessions of a deleted deployment stay in `Resources/agent_sessions/<deployment id>/` until removed by hand.
+A second turn of a conversation that is still answering on the same pod is refused with a retryable 409 (`conversation_busy`).
 An agent without memory gets a new session each turn that is kept nowhere.
 A stored transcript that cannot be read fails the turn with a retryable 503 (`session_unavailable`).
 

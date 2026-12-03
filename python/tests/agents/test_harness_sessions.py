@@ -26,6 +26,7 @@ def cluster(tmp_path, monkeypatch):
     monkeypatch.setenv("DEPLOYMENT_NAME", "advisor")
     monkeypatch.setattr(hs, "_known", {})
     monkeypatch.setattr(hs, "_private_remotes", set())
+    monkeypatch.setattr(hs, "_busy", set())
 
     class Cluster:
         def __init__(self):
@@ -176,21 +177,37 @@ class TestResume:
         assert turn("three").resumed is True
         assert cluster.stored(session.session_id) == ["one", "two from a", "three"]
 
-    def test_a_turn_saves_over_what_it_opened_not_what_the_process_saw_last(
-        self, cluster
-    ):
-        # Two turns of one conversation in one process: the second to end opened
-        # the same commit as the first, so its save is refused.
+    def test_a_second_turn_on_the_same_pod_waits_for_the_first(self, cluster):
+        # Two CLI processes on one transcript would interleave their turns in
+        # the copy saved, so the second turn is turned away while the first runs.
         session = turn("one")
-        first, second = ctx_for(), ctx_for()
-        s1, s2 = first.claude_session(), second.claude_session()
-        cli_turn(s1, "two")
+        first = ctx_for()
+        cli_turn(first.claude_session(), "two")
+
+        with pytest.raises(AgentError) as busy:
+            ctx_for().claude_session()
+        assert busy.value.status_code == 409
+        assert busy.value.code == "conversation_busy"
+        assert busy.value.retryable is True
+
         first._save_claude_sessions()
-        cli_turn(s2, "three")
+        assert turn("three").resumed is True
+        assert cluster.stored(session.session_id) == ["one", "two", "three"]
 
-        second._save_claude_sessions()
+    def test_a_turn_that_failed_to_restore_frees_the_session(
+        self, cluster, monkeypatch
+    ):
+        turn("one")
+        cluster.restart("a")
+        real = hs._copy_private
+        monkeypatch.setattr(
+            hs, "_copy_private", lambda s, t: (_ for _ in ()).throw(OSError("EIO"))
+        )
+        with pytest.raises(AgentError):
+            ctx_for().claude_session()
+        monkeypatch.setattr(hs, "_copy_private", real)
 
-        assert cluster.latest(session.session_id).revision == 2
+        assert turn("two").resumed is True
 
     def test_a_long_working_directory_still_restores(self, cluster):
         # The CLI shortens a long project folder name in its own way; the restore
@@ -236,6 +253,7 @@ class TestNothingToResume:
         )
         path.parent.mkdir(parents=True)
         path.write_text(json.dumps({"type": "summary", "summary": "x"}) + "\n")
+        ctx._save_claude_sessions()
 
         again = ctx_for().claude_session()
 
@@ -588,3 +606,179 @@ class TestStorage:
 
         assert hs._remote_dir() is None
         assert turn("two").resumed is True
+
+
+class TestPublishOutcomes:
+    """A rename whose reply was lost: the mount retries it and the retry sees its own result."""
+
+    def _landing_then(self, monkeypatch, outcome):
+        real = hs._rename_no_replace
+
+        def lands_then_reports(source, target):
+            assert real(source, target)
+            if outcome == "raise":
+                raise FileNotFoundError(2, "No such file or directory", str(source))
+            return False
+
+        monkeypatch.setattr(hs, "_rename_no_replace", lands_then_reports)
+
+    @pytest.mark.parametrize("outcome", ["raise", "refused"])
+    def test_a_publish_that_landed_is_kept(self, cluster, monkeypatch, outcome):
+        session = turn("one")
+        with pytest.MonkeyPatch.context() as patch:
+            self._landing_then(patch, outcome)
+            turn("two")
+        cluster.restart("a")
+        hs._known.clear()
+
+        assert turn("three").resumed is True
+        assert cluster.stored(session.session_id) == ["one", "two", "three"]
+
+    def test_a_commit_whose_copy_is_gone_starts_the_session_over(self, cluster):
+        # Not a 503 on every turn: the conversation goes on from the history.
+        session = turn("one")
+        commit = cluster.latest(session.session_id)
+        shutil.rmtree(cluster.remote / session.session_id / commit.data)
+        cluster.restart("a")
+        hs._known.clear()
+
+        again = turn("two")
+
+        assert again.resumed is False
+        assert turn("three").resumed is True
+        assert cluster.stored(session.session_id) == ["two", "three"]
+
+    def test_an_erasure_leaves_a_copy_saved_over_its_marker(self, cluster, monkeypatch):
+        # Between the marker and the removal another replica starts the
+        # conversation again: its copy is a new conversation and stays.
+        session = turn("one")
+        real = hs._publish
+
+        def publish(folder, revision, body):
+            published = real(folder, revision, body)
+            if published and body.get("deleted"):
+                # Replica b, another process: a copy, then the next commit.
+                data = folder / "data-from-b"
+                data.mkdir()
+                (data / "transcript.jsonl").write_text(
+                    json.dumps({"type": "user", "text": "new on b"}) + "\n"
+                )
+                real(folder, revision + 1, {"data": data.name, "created": time.time()})
+            return published
+
+        monkeypatch.setattr(hs, "_publish", publish)
+        hs._erase(session.session_id)
+
+        assert cluster.stored(session.session_id) == ["new on b"]
+
+
+class TestDeletionAfterTheMarkerIsForgotten:
+    def test_a_replicas_old_copy_does_not_come_back(self, cluster):
+        # The reviewer's probe: a replica's cached copy must not match a
+        # session started again once the deleted one's folder is gone.
+        session = turn("SECRET from before the delete")  # on a
+        cluster.replica("b")
+        hs._erase(session.session_id)
+        shutil.rmtree(cluster.remote / session.session_id)  # as the sweep does
+        turn("new start")  # on b, revision 1 again
+        cluster.replica("a")
+
+        again = turn("next")
+
+        assert cluster.stored(session.session_id) == ["new start", "next"]
+        assert again.resumed is True
+
+
+class TestOnlySessionDeploymentsAreTouched:
+    def test_a_delete_writes_nothing_for_an_agent_without_sessions(self, cluster):
+        hs._erase(hs._session_id("1025", "never-used"))
+
+        assert not cluster.remote.exists()
+
+    def test_a_delete_fences_a_first_turn_of_this_process(self, cluster):
+        ctx = ctx_for()
+        session = ctx.claude_session()  # nothing stored anywhere yet
+
+        hs._erase(session.session_id)
+
+        assert cluster.latest(session.session_id).deleted is True
+
+
+class TestUnreadableMount:
+    @pytest.fixture
+    def broken(self, tmp_path, monkeypatch):
+        import errno
+
+        monkeypatch.delenv(hs.SESSIONS_DIR_ENV, raising=False)
+        monkeypatch.setenv("DEPLOYMENT_ID", "1025")
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+        monkeypatch.setattr(hs, "_known", {})
+        monkeypatch.setattr(hs, "_busy", set())
+        monkeypatch.setattr(hs, "HOPSFS_MOUNT", str(tmp_path / "hopsfs"))
+        real = os.stat
+
+        def stat_(path, *args, **kwargs):
+            if str(path) == str(tmp_path / "hopsfs"):
+                raise OSError(errno.ENOTCONN, "Transport endpoint is not connected")
+            return real(path, *args, **kwargs)
+
+        monkeypatch.setattr(hs.os, "stat", stat_)
+
+    def test_a_turn_is_a_retryable_503(self, broken):
+        with pytest.raises(AgentError) as raised:
+            ctx_for().claude_session()
+
+        assert raised.value.status_code == 503
+
+    def test_a_delete_fails_rather_than_pretending(self, broken):
+        with pytest.raises(OSError):
+            hs._erase(hs._session_id("1025", "conv_1"))
+
+
+class TestSweepWithoutMemory:
+    def test_the_expiry_saved_with_a_session_still_applies(self, cluster):
+        memory = InMemoryAgentMemory()
+        memory._message_retention = 2
+        session = turn("one", memory=memory)
+        commit = cluster.latest(session.session_id)
+        assert abs(commit.expires - (commit.created + 2 * 86400)) < 1
+        _age(cluster, session.session_id, 3)
+        path = cluster.remote / session.session_id / hs._commit_name(commit.revision)
+        body = json.loads(path.read_text())
+        body["expires"] = time.time() - 86400
+        path.write_text(json.dumps(body))
+
+        # Redeployed without memory: no retention now.
+        assert hs._prune(None) == 1
+        assert cluster.latest(session.session_id).deleted is True
+
+    def test_a_first_save_that_died_leaves_nothing_after_a_while(self, cluster):
+        folder = cluster.remote / "dead-session"
+        orphan = folder / "data-0123"
+        orphan.mkdir(parents=True)
+        (orphan / "transcript.jsonl").write_text("x")
+        old = time.time() - 2 * hs._ORPHAN_SECONDS
+        os.utime(orphan, (old, old))
+
+        hs._prune(None)
+
+        assert not folder.exists()
+
+
+class TestSymbolicLinks:
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX links")
+    def test_a_link_in_the_side_files_is_not_followed(self, cluster, tmp_path):
+        secret = tmp_path / "secret.txt"
+        secret.write_text("not the session's")
+        ctx = ctx_for()
+        session = ctx.claude_session()
+        path = cli_turn(session, "one")
+        side = path.parent / session.session_id
+        side.mkdir()
+        (side / "tool-1.txt").write_text("x")
+        (side / "leak.txt").symlink_to(secret)
+        ctx._save_claude_sessions()
+
+        commit = cluster.latest(session.session_id)
+        stored = cluster.remote / session.session_id / commit.data / "side"
+        assert sorted(p.name for p in stored.iterdir()) == ["tool-1.txt"]
