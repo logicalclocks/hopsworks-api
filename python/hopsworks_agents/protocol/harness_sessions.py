@@ -50,9 +50,8 @@ SESSIONS_DIR_ENV = "HOPSWORKS_AGENT_SESSIONS_DIR"
 
 #: Fixed, so one deployment's conversation maps to the same session id in every process.
 _SESSION_NAMESPACE = uuid.UUID("5d3c3d62-4a5e-4c55-9a3e-7f0a6f2b9c11")
-#: The CLI's project folder that restored transcripts are put in.
-#: The CLI finds a session to resume in any of its project folders, so this need not match the working directory.
-_RESTORED_PROJECT = "-hopsworks-agent-sessions"
+#: The longest project folder name the CLI uses as is; a longer one is cut and given a hash of the path.
+_PROJECT_NAME_LIMIT = 200
 #: Transcript lines that hold the conversation, as opposed to metadata.
 _CONVERSATION_TYPES = frozenset({"user", "assistant"})
 
@@ -176,6 +175,47 @@ def _remote_dir() -> Path | None:
 
 def _claude_home() -> Path:
     return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+
+
+def _base36(number: int) -> str:
+    digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    out = ""
+    while True:
+        number, rest = divmod(number, 36)
+        out = digits[rest] + out
+        if number == 0:
+            return out
+
+
+def _project_folder(cwd: str | None) -> Path:
+    """The CLI's project folder for a working directory, where it writes a new session and looks for one to resume.
+
+    The bundled CLI of claude-agent-sdk 0.2.123 (CLI 2.1.215) resumes a session only from this folder, so a restored transcript goes here rather than into a folder of its own.
+    The CLI runs in the directory itself, so its name is of the path with symbolic links resolved.
+    """
+    return (
+        _claude_home()
+        / "projects"
+        / _project_name(os.path.realpath(cwd or os.getcwd()))
+    )
+
+
+def _project_name(path: str) -> str:
+    """The CLI's name for a working directory's project folder.
+
+    Every UTF-16 unit that is not an ASCII letter or digit becomes `-`; a name over 200 characters is cut there and given the path's Java-style string hash in base 36.
+    """
+    raw = path.encode("utf-16-le", "surrogatepass")
+    units = [raw[i] | raw[i + 1] << 8 for i in range(0, len(raw), 2)]
+    name = "".join(chr(u) if u < 128 and chr(u).isalnum() else "-" for u in units)
+    if len(name) > _PROJECT_NAME_LIMIT:
+        digest = 0
+        for unit in units:
+            digest = (digest * 31 + unit) & 0xFFFFFFFF
+        if digest >= 1 << 31:
+            digest -= 1 << 32
+        name = f"{name[:_PROJECT_NAME_LIMIT]}-{_base36(abs(digest))}"
+    return name
 
 
 def _local_transcripts(session_id: str) -> list[Path]:
@@ -519,10 +559,12 @@ def _expired(commit: _Commit, retention_days: int | None) -> bool:
 # region Restore, save, erase
 
 
-def _restore(session_id: str, retention_days: int | None = None) -> _Opened:
+def _restore(
+    session_id: str, retention_days: int | None = None, cwd: str | None = None
+) -> _Opened:
     """Make the session's latest transcript available to the CLI, and say what the turn opened.
 
-    The local copy is used when it is the stored copy this replica last restored or saved; otherwise the stored one replaces it.
+    The local copy is used when it is the stored copy this replica last restored or saved and it is in the project folder of `cwd` (the process's working directory when None); otherwise the stored one replaces it there.
     A local copy this process cannot vouch for is dropped: it may be of a conversation deleted since.
     A commit whose copy is gone, and stays gone, is a session lost: the turn starts over and saves over that commit, rather than failing every turn of the conversation.
 
@@ -552,13 +594,13 @@ def _restore(session_id: str, retention_days: int | None = None) -> _Opened:
                 revision = _erase_locked(session_id, remote, fence=True)
                 _known[key] = ""
                 return _Opened(False, revision, None)
-            local = _local_transcripts(session_id)
-            if local and known == commit.data:
+            target = _project_folder(cwd) / f"{session_id}.jsonl"
+            if known == commit.data and target.is_file():
                 return _Opened(
                     _resumable_local(session_id), commit.revision, commit.created
                 )
             try:
-                _install(folder / commit.data, session_id, local[-1] if local else None)
+                _install(folder / commit.data, session_id, target)
             except FileNotFoundError:
                 again = _latest(folder)
                 if again is not None and again.revision == commit.revision:
@@ -582,18 +624,18 @@ def _restore(session_id: str, retention_days: int | None = None) -> _Opened:
         )
 
 
-def _install(data: Path, session_id: str, replacing: Path | None) -> None:
-    """Put a stored copy where the CLI finds it, its side files first, so that it is never there without them.
+def _install(data: Path, session_id: str, target: Path) -> None:
+    """Put a stored copy at `target`, its side files first, so that it is never there without them.
+
+    Every other local copy of the session is removed first: it is older, and a CLI that looks in every project folder could resume it instead.
 
     Raises:
         FileNotFoundError: The copy was removed while it was read.
         SessionUnavailable: It could not be read or installed for another reason.
     """
-    target = replacing or (
-        _claude_home() / "projects" / _RESTORED_PROJECT / f"{session_id}.jsonl"
-    )
     side = target.parent / session_id
     try:
+        _discard_local(session_id)
         _remove(side)
         _copy_tree_private(data / _SIDE_FILES, side)
         _copy_private(data / _TRANSCRIPT, target)

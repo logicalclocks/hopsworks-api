@@ -557,7 +557,7 @@ class HandlerContext:
             )
         retention = self._message_retention()
         try:
-            opened = _restore(session_id, retention)
+            opened = _restore(session_id, retention, cwd)
         except SessionUnavailable as err:
             _release(session_id)
             self.logger.warning("Claude session unavailable: %s", err)

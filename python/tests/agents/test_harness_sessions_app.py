@@ -1,6 +1,8 @@
 """Claude sessions through AgentApp: saved when the turn ends, erased with the conversation."""
 
 import json
+import os
+import re
 
 import pytest
 from fastapi.testclient import TestClient
@@ -18,19 +20,20 @@ def remote(tmp_path, monkeypatch):
     monkeypatch.setattr(hs, "_known", {})
     monkeypatch.setattr(hs, "_private_remotes", set())
     monkeypatch.setattr(hs, "_busy", set())
+    (tmp_path / "workspace").mkdir()
+    monkeypatch.chdir(tmp_path / "workspace")
     return remote
 
 
 def _cli(session, text):
-    """The CLI's part of a turn, on the files it reads and writes."""
-    projects = hs._claude_home() / "projects"
-    found = sorted(projects.glob(f"*/{session.session_id}.jsonl"))
+    """The CLI's part of a turn, on the files it reads and writes: it resumes only from its working directory's project folder."""
+    project = re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(os.getcwd()))
+    assert len(project) <= 200, "the CLI would cut and hash this name"
+    path = hs._claude_home() / "projects" / project / f"{session.session_id}.jsonl"
     if "resume" in session.options:
-        assert found
-        path = found[0]
+        assert path.exists(), "No conversation found with session ID"
     else:
-        assert not found
-        path = projects / "-workspace-app" / f"{session.session_id}.jsonl"
+        assert not path.exists()
         path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a") as transcript:
         transcript.write(json.dumps({"type": "user", "text": text}) + "\n")

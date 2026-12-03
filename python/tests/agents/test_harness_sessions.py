@@ -1,8 +1,9 @@
 """Claude sessions kept on HopsFS, with the CLI simulated on the files it reads and writes.
 
-The CLI is simulated independently of the module's own path helpers: it writes a new session under its working directory's project folder (named however it likes), and on a resume appends to the transcript wherever it finds it.
+The CLI is simulated independently of the module's own path helpers, as the bundled CLI 2.1.215 (claude-agent-sdk 0.2.123) behaves: it writes a new session in its working directory's project folder, and resumes one only from that folder.
 """
 
+import array
 import json
 import os
 import shutil
@@ -55,6 +56,9 @@ def cluster(tmp_path, monkeypatch):
             folder = remote / session_id
             return sorted(p.name for p in folder.iterdir()) if folder.exists() else []
 
+    workspace = tmp_path / "workspace" / "app"
+    workspace.mkdir(parents=True)
+    monkeypatch.chdir(workspace)
     cluster = Cluster()
     cluster.replica("a")
     return cluster
@@ -64,15 +68,36 @@ def _lines(path):
     return [json.loads(line)["text"] for line in path.read_text().splitlines()]
 
 
-def cli_turn(session, text, project="-workspace-app"):
-    """What the CLI does with these options: a new transcript, or one more line in the resumed one."""
-    home = hs._claude_home() / "projects"
+def cli_project(path):
+    """The project folder name the CLI gives a working directory, written apart from the module's."""
+    units = array.array("H", path.encode("utf-16-le"))
+    name = "".join("-" if u > 127 or not chr(u).isalnum() else chr(u) for u in units)
+    if len(name) <= 200:
+        return name
+    digest = 0
+    for unit in units:
+        digest = ((digest << 5) - digest + unit) % 2**32
+    digest = abs(digest - 2**32 if digest >= 2**31 else digest)
+    return name[:200] + "-" + base36(digest)
+
+
+def base36(number):
+    alphabet = "0123456789abcdefghijklmnopqrstuvwxyz"
+    return (base36(number // 36) if number >= 36 else "") + alphabet[number % 36]
+
+
+def cli_turn(session, text):
+    """What the CLI does with these options: a new transcript, or one more line in the resumed one, in its working directory's project folder."""
+    cwd = os.path.realpath(session.options.get("cwd") or os.getcwd())
+    path = (
+        hs._claude_home()
+        / "projects"
+        / cli_project(cwd)
+        / f"{session.session_id}.jsonl"
+    )
     if "resume" in session.options:
-        found = sorted(home.glob(f"*/{session.session_id}.jsonl"))
-        assert found, "No conversation found with session ID"
-        path = found[0]
+        assert path.exists(), "No conversation found with session ID"
     else:
-        path = home / project / f"{session.session_id}.jsonl"
         assert not path.exists(), "Session ID is already in use"
         path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a") as transcript:
@@ -209,18 +234,59 @@ class TestResume:
 
         assert turn("two").resumed is True
 
-    def test_a_long_working_directory_still_restores(self, cluster):
-        # The CLI shortens a long project folder name in its own way; the restore
-        # does not need to reproduce it, since the CLI finds a session in any
-        # project folder.
-        ctx = ctx_for()
-        session = ctx.claude_session()
-        cli_turn(session, "one", project="-" + "d" * 200 + "-o7taua")
-        ctx._save_claude_sessions()
+    def test_a_long_working_directory_still_restores(self, cluster, tmp_path):
+        # The CLI cuts a long project folder name and appends a hash of the path.
+        long = tmp_path / ("d" * 120) / ("e" * 120)
+        long.mkdir(parents=True)
+
+        def long_turn(text):
+            ctx = ctx_for()
+            session = ctx.claude_session(cwd=str(long))
+            cli_turn(session, text)
+            ctx._save_claude_sessions()
+            return session
+
+        session = long_turn("one")
         cluster.restart("a")
 
-        assert turn("two").resumed is True
+        assert long_turn("two").resumed is True
         assert cluster.stored(session.session_id) == ["one", "two"]
+
+    def test_a_restored_transcript_is_where_the_cli_looks(self, cluster):
+        session = turn("one")
+        cluster.restart("a")
+        # A copy in another project folder, as an earlier version restored it, goes.
+        stray = hs._claude_home() / "projects" / "-hopsworks-agent-sessions"
+        stray.mkdir(parents=True)
+        (stray / f"{session.session_id}.jsonl").write_text("stale\n")
+
+        assert turn("two").resumed is True
+        assert sorted(
+            p.parent.name
+            for p in (hs._claude_home() / "projects").glob(
+                f"*/{session.session_id}.jsonl"
+            )
+        ) == [cli_project(os.path.realpath(os.getcwd()))]
+
+    @pytest.mark.parametrize(
+        ("path", "name"),
+        [
+            # Names the bundled CLI 2.1.215 gave these working directories.
+            (
+                "/private/tmp/claude-501/s/321833888065/scratchpad/cli2/a",
+                "-private-tmp-claude-501-s-321833888065-scratchpad-cli2-a",
+            ),
+            (
+                "/private/tmp/claude-501/s/321833888065/scratchpad/cli2/" + "x" * 230,
+                "-private-tmp-claude-501-s-321833888065-scratchpad-cli2-"
+                + "x" * 145
+                + "-9rqhqw",
+            ),
+        ],
+    )
+    def test_project_folder_names_match_the_cli(self, path, name):
+        assert cli_project(path) == name
+        assert hs._project_name(path) == name
 
     def test_side_files_travel_with_the_transcript(self, cluster):
         ctx = ctx_for()
