@@ -10,7 +10,6 @@ import asyncio
 import json
 import os
 import sys
-import termios
 from types import SimpleNamespace
 from unittest import mock
 
@@ -23,6 +22,12 @@ from hopsworks.cli.main import cli
 from hopsworks.project import Project
 from hopsworks_common import client
 from websockets.exceptions import ConnectionClosed
+
+
+try:
+    import termios
+except ImportError:  # Windows has no POSIX terminals.
+    termios = None
 
 
 class _Socket:
@@ -84,6 +89,8 @@ def test_pump_renders_output_and_stops_at_the_shells_exit(monkeypatch, capsysbin
 @pytest.fixture
 def pty_stdin(monkeypatch):
     """Make stdin a real tty; yield (master fd, slave fd)."""
+    if termios is None:
+        pytest.skip("Windows has no pseudo-terminal.")
     master, slave = os.openpty()
     stdin = open(slave, closefd=False)  # noqa: SIM115 - closed below
     monkeypatch.setattr(sys, "stdin", stdin)

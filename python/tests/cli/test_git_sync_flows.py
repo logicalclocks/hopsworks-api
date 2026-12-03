@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 from unittest import mock
@@ -39,6 +40,7 @@ def test_git_that_cannot_start_reads_as_a_failure(monkeypatch):
     assert git_sync._git(["status"]) == (1, "")
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no POSIX file modes")
 def test_generate_key_creates_a_private_ssh_dir(tmp_path, monkeypatch):
     key = tmp_path / ".ssh" / "new_key"
 
@@ -303,7 +305,8 @@ def test_saved_prefs_merge_into_the_gitsync_table(tmp_home):
     git_sync._save_prefs(answer="always", key_file=None)
     git_sync._save_prefs(method="ssh")
     assert git_sync._prefs() == {"answer": "always", "method": "ssh"}
-    assert oct(git_sync.config.CONFIG_PATH.stat().st_mode & 0o777) == "0o600"
+    if os.name != "nt":  # Windows has no POSIX file modes.
+        assert oct(git_sync.config.CONFIG_PATH.stat().st_mode & 0o777) == "0o600"
 
 
 def test_saving_a_pref_replaces_an_unreadable_file(tmp_home):
