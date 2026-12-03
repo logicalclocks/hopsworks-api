@@ -137,7 +137,16 @@ class VectorDbClient:
         k=10,
         filter: Filter | Logic = None,
         options=None,
+        ef_search: int | None = None,
+        max_distance: float | None = None,
+        min_score: float | None = None,
+        rescore: bool | None = None,
+        oversample_factor: float | None = None,
+        exact: bool = False,
     ):
+        self._check_search_options(
+            k, ef_search, max_distance, min_score, rescore, oversample_factor, exact
+        )
         if not feature:
             if not self._embedding_features:
                 raise ValueError("embedding col is not defined.")
@@ -170,23 +179,74 @@ class VectorDbClient:
             ),
         }
 
+        radial = max_distance is not None or min_score is not None
+        search_options = {
+            "ef_search": ef_search,
+            "max_distance": max_distance,
+            "min_score": min_score,
+            "rescore": rescore,
+            "oversample_factor": oversample_factor,
+        }
+        search_options = {
+            name: value for name, value in search_options.items() if value is not None
+        }
+
         def search(knn_k):
-            return self._knn_search(
-                opensearch_client,
-                embedding_feature.feature_group.feature_store_id,
-                index_name,
-                col_name,
-                {"vector": embedding, "k": knn_k},
-                filter_clauses,
-                body,
-                options,
-            )
+            try:
+                if exact:
+                    return self._exact_search(
+                        opensearch_client,
+                        index_name,
+                        col_name,
+                        embedding,
+                        embedding_feature.similarity_function_type,
+                        filter_clauses,
+                        body,
+                        options,
+                        max_distance,
+                        min_score,
+                    )
+                return self._knn_search(
+                    opensearch_client,
+                    embedding_feature.feature_group.feature_store_id,
+                    index_name,
+                    col_name,
+                    self._knn_clause(
+                        embedding,
+                        knn_k,
+                        ef_search,
+                        max_distance,
+                        min_score,
+                        rescore,
+                        oversample_factor,
+                    ),
+                    filter_clauses,
+                    body,
+                    options,
+                )
+            except VectorDatabaseException as e:
+                # The project index probes the largest k on purpose and expects this refusal back.
+                if (
+                    search_options
+                    and e.reason != VectorDatabaseException.REQUESTED_K_TOO_LARGE
+                    and isinstance(e.__cause__, RequestError)
+                ):
+                    raise FeatureStoreException(
+                        f"The vector database refused the search with {', '.join(search_options)}: "
+                        f"{self._opensearch_reason(e.__cause__)}. "
+                        "max_distance and min_score need OpenSearch 2.14 or later, ef_search 2.16, "
+                        "rescore and oversample_factor 2.17."
+                    ) from e
+                raise
 
         results = search(k)
 
         # When using project index (`embedding_feature.embedding_index.col_prefix` is not empty), sometimes the total number of result returned is less than k. Possible reason is that when using project index, some embedding columns have null value if the row is from a different feature group. And opensearch filter out the result where embedding is null after retrieving the top k results. So search 3 times more data if it is using project index and size of result is not k.
+        # A radial or exact search has no k nearest to widen: it returns every match within the bound, up to `size`.
         if (
             embedding_feature.embedding_index.col_prefix
+            and not radial
+            and not exact
             and len(results["hits"]["hits"]) != k
         ):
             # Get the max number of results allowed to request if it is not available.
@@ -226,6 +286,147 @@ class VectorDbClient:
             )
             for item in results["hits"]["hits"]
         ]
+
+    # OpenSearch's names of the similarity functions, for the exact k-NN script.
+    _script_space_types = {
+        "l2_norm": "l2",
+        "cosine": "cosinesimil",
+        "dot_product": "innerproduct",
+    }
+
+    @staticmethod
+    def _check_search_options(
+        k: int | None,
+        ef_search: int | None,
+        max_distance: float | None,
+        min_score: float | None,
+        rescore: bool | None,
+        oversample_factor: float | None,
+        exact: bool,
+    ) -> None:
+        """Refuse combinations of search options that OpenSearch cannot run, before sending the search."""
+        if max_distance is not None and min_score is not None:
+            raise ValueError("Pass either max_distance or min_score, not both.")
+        if (max_distance is not None or min_score is not None) and not k:
+            raise ValueError(
+                "A radial search with max_distance or min_score needs k, the most results to return."
+            )
+        if ef_search is not None and ef_search < 1:
+            raise ValueError(f"ef_search must be at least 1, got {ef_search}.")
+        if oversample_factor is not None:
+            if rescore is False:
+                raise ValueError(
+                    "oversample_factor rescores the candidates, so it cannot be combined with rescore=False."
+                )
+            if oversample_factor < 1:
+                raise ValueError(
+                    f"oversample_factor must be at least 1, got {oversample_factor}."
+                )
+        if exact:
+            approximate_only = [
+                name
+                for name, value in (
+                    ("ef_search", ef_search),
+                    ("rescore", rescore),
+                    ("oversample_factor", oversample_factor),
+                )
+                if value is not None
+            ]
+            if approximate_only:
+                raise ValueError(
+                    f"{', '.join(approximate_only)} tune the approximate search and cannot be combined with exact=True."
+                )
+
+    @staticmethod
+    def _knn_clause(
+        embedding,
+        k: int,
+        ef_search: int | None,
+        max_distance: float | None,
+        min_score: float | None,
+        rescore: bool | None,
+        oversample_factor: float | None,
+    ) -> dict[str, Any]:
+        """The knn clause of an approximate search: the k nearest, or a radial search when a bound is given."""
+        knn: dict[str, Any] = {"vector": embedding}
+        # OpenSearch takes exactly one of k, max_distance and min_score.
+        if max_distance is not None:
+            knn["max_distance"] = max_distance
+        elif min_score is not None:
+            knn["min_score"] = min_score
+        else:
+            knn["k"] = k
+        if ef_search is not None:
+            knn["method_parameters"] = {"ef_search": ef_search}
+        if oversample_factor is not None:
+            knn["rescore"] = {"oversample_factor": oversample_factor}
+        elif rescore is not None:
+            knn["rescore"] = rescore
+        return knn
+
+    @staticmethod
+    def _distance_to_score(similarity_function_type: str, distance: float) -> float:
+        """The k-NN score of a document at `distance` in OpenSearch's distance space, which bounds an exact search as `max_distance` bounds a radial one.
+
+        Verified against OpenSearch 3.8, whose exact and approximate searches give a document the same score.
+        """
+        if similarity_function_type == "cosine":
+            # distance is 1 - cosine similarity, from 0 to 2
+            return 1 - distance / 2
+        # l2_norm: distance is the squared L2 distance; dot_product: distance is the negated inner product
+        return 1 - distance if distance < 0 else 1 / (1 + distance)
+
+    def _exact_search(
+        self,
+        opensearch_client: ProjectOpenSearchClient,
+        index_name: str,
+        col_name: str,
+        embedding,
+        similarity_function_type: str,
+        filter_clauses: list[dict[str, Any]],
+        body: dict[str, Any],
+        options: dict[str, Any] | None,
+        max_distance: float | None,
+        min_score: float | None,
+    ) -> dict[str, Any]:
+        """Score every document that passes the filters against `embedding`, instead of walking the HNSW graph.
+
+        It returns the true nearest neighbors, so it is the reference to measure the recall of an approximate search against, and is the faster search when the filters leave few documents.
+        """
+        exact_body = {
+            **body,
+            "query": {
+                "script_score": {
+                    "query": {"bool": {"filter": filter_clauses}},
+                    "script": {
+                        "source": "knn_score",
+                        "lang": "knn",
+                        "params": {
+                            "field": col_name,
+                            "query_value": embedding,
+                            "space_type": self._script_space_types.get(
+                                similarity_function_type, "l2"
+                            ),
+                        },
+                    },
+                }
+            },
+        }
+        if max_distance is not None:
+            min_score = self._distance_to_score(similarity_function_type, max_distance)
+        if min_score is not None:
+            exact_body["min_score"] = min_score
+        return opensearch_client._search(
+            body=exact_body, index=index_name, options=options
+        )
+
+    @staticmethod
+    def _opensearch_reason(error: RequestError) -> str:
+        info = error.info.get("error") if isinstance(error.info, dict) else None
+        if isinstance(info, dict):
+            root_causes = info.get("root_cause") or [info]
+            return str(root_causes[0].get("reason", error.error))
+        return str(error.error)
 
     def _knn_search(
         self,
