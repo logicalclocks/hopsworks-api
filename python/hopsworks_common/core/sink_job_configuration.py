@@ -91,15 +91,20 @@ class FullLoadConfig:
         self,
         source_cursor_field: str | None = None,
         initial_value: str | None = None,
+        append: bool | None = None,
     ):
         self._source_cursor_field = source_cursor_field
         self._initial_value = initial_value
+        self._append = append
 
     def to_dict(self):
-        return {
+        out = {
             "sourceCursorField": self._source_cursor_field,
             "initialValue": self._initial_value,
         }
+        if self._append is not None:
+            out["append"] = self._append
+        return out
 
     @classmethod
     def from_response_json(cls, json_dict):
@@ -107,7 +112,18 @@ class FullLoadConfig:
         return cls(
             source_cursor_field=json_decamelized.get("source_cursor_field"),
             initial_value=json_decamelized.get("initial_value"),
+            append=json_decamelized.get("append"),
         )
+
+    @public
+    @property
+    def append(self) -> bool | None:
+        """True: each run appends what the source returns, and the feature group keeps earlier rows. None or False: each run replaces the feature group."""
+        return self._append
+
+    @append.setter
+    def append(self, append: bool | None) -> None:
+        self._append = append
 
     @public
     @property
@@ -136,6 +152,7 @@ class LoadingConfig:
         source_cursor_field: str | None = None,
         initial_value: str | None = None,
         rest_filter_param: str | None = None,
+        append: bool | None = None,
     ):
         if isinstance(loading_strategy, LoadingStrategy):
             self._loading_strategy = loading_strategy
@@ -153,9 +170,17 @@ class LoadingConfig:
                 "loading_strategy must be a LoadingStrategy or str, "
                 f"got {type(loading_strategy).__name__}."
             )
+        if append is not None and self._loading_strategy != LoadingStrategy.FULL_LOAD:
+            raise ValueError("append goes with the FULL_LOAD loading strategy only.")
         self._source_cursor_field = source_cursor_field
         self._initial_value = initial_value
         self._rest_filter_param = rest_filter_param
+        self._append = append
+
+    @property
+    def append(self) -> bool | None:
+        """With FULL_LOAD: True appends each run, and the feature group keeps earlier rows; give it a primary key that includes a column that differs per run, or rows of the same key are replaced. None or False replaces the feature group each run."""
+        return self._append
 
     def to_dict(self):
         incremental_config = None
@@ -207,6 +232,8 @@ class LoadingConfig:
                 "sourceCursorField": self._source_cursor_field,
                 "initialValue": self._initial_value,
             }
+            if self._append is not None:
+                full_load_config["append"] = self._append
             if all(value is None for value in full_load_config.values()):
                 full_load_config = None
 
@@ -225,6 +252,7 @@ class LoadingConfig:
         source_cursor_field = None
         initial_value = None
         rest_filter_param = None
+        append = None
         if incremental_config:
             source_cursor_field = incremental_config.get("source_cursor_field")
             rest_filter_param = incremental_config.get("rest_filter_param")
@@ -235,6 +263,7 @@ class LoadingConfig:
         elif full_load_config:
             source_cursor_field = full_load_config.get("source_cursor_field")
             initial_value = full_load_config.get("initial_value")
+            append = full_load_config.get("append")
 
         return cls(
             loading_strategy=json_decamelized.get(
@@ -243,6 +272,7 @@ class LoadingConfig:
             source_cursor_field=source_cursor_field,
             initial_value=initial_value,
             rest_filter_param=rest_filter_param,
+            append=append,
         )
 
     def to_json(self):
