@@ -129,6 +129,7 @@ def get_accessible_feature_stores(ctx: click.Context) -> list[Any]:
             "Could not list the feature stores shared with this project (%s); "
             "only its own is used.",
             exc,
+            always=True,
         )
         stores = [own]
     own_id = getattr(own, "id", None)

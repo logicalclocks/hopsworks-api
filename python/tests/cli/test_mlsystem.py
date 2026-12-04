@@ -520,6 +520,9 @@ def test_delete_removes_the_code_last_and_a_retry_after_it_finishes(
 ):
     from hopsworks.cli import teardown
 
+    # No other system whose system.yaml cannot be read, which would keep the code and the entry.
+    monkeypatch.setattr(ml_system_api, "_list", lambda factory=None: SYSTEMS[:1])
+
     monkeypatch.setattr(teardown.Deleter, "delete", lambda self, asset: "gone")
     removed = []
     monkeypatch.setattr(ml_system_api, "_remove", removed.append)
@@ -1089,6 +1092,9 @@ def test_failed_ml_directory_cleanup_keeps_its_record_for_the_same_delete(
     monkeypatch, logged_in, system_dir
 ):
     from hopsworks.cli import teardown
+
+    # No other system whose system.yaml cannot be read, which would keep the code and the entry.
+    monkeypatch.setattr(ml_system_api, "_list", lambda factory=None: SYSTEMS[:1])
 
     spec = system_dir / "system.yaml"
     original = spec.read_bytes()

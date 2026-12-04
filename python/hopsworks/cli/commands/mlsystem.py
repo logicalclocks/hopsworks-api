@@ -310,6 +310,19 @@ def _local_dir(entry: dict) -> Path | None:
     return mount / found[3]
 
 
+def _directory_slug(directory: Path) -> str:
+    """The slug a system names its assets with: its directory's name.
+
+    A root directory has none, and an empty slug would make every name look like the system's.
+    """
+    if not directory.name:
+        raise click.ClickException(
+            f"{directory} has no name to tell the system's assets by; "
+            "move the system into a directory of its own"
+        )
+    return directory.name
+
+
 def _checkout_root(
     entry: dict, directory: Path | None
 ) -> tuple[str, Path | None, tuple[str, str, str] | None]:
@@ -516,8 +529,11 @@ def system_delete(
     run stops at the first failure. Then the
     repository (with --repo; only the system's branch when the repository holds
     other builds), the code directory and the registry entry, so after a failure
-    the system is still listed and the same command can be run again. Without
-    --assets only the registry entry goes and the code is kept.
+    the system is still listed and the same command can be run again. While the
+    system.yaml of another registered system cannot be read, its feature groups,
+    feature views and data sources are kept, and so are the repository, the code
+    and the registry entry that record them. Without --assets only the registry
+    entry goes and the code is kept.
 
     Args:
         ctx: Click context.
@@ -543,8 +559,10 @@ def system_delete(
     kept: list[str] = []
     doc: dict = {}
     peers: dict[str, tuple[str, dict | None]] | None = None
+    # The systems whose system.yaml must be read before the record of what is kept can go.
+    waiting_on: list[str] = []
     directory = path or _local_dir(entry)
-    slug = directory.name if directory else str(entry.get("name"))
+    slug = _directory_slug(directory) if directory else str(entry.get("name"))
     under_lease = assets and directory is not None and directory.exists()
     if assets:
         if directory is not None:
@@ -580,6 +598,8 @@ def system_delete(
             others = _docs_of(peers)
             deleter = teardown.Deleter(project, other_slugs=tuple(others))
             planned, kept = teardown.plan(doc, slug, others)
+            if teardown.held_back(doc, slug, others):
+                waiting_on = teardown.unread(others)
             code_path = (entry.get("pathToCode") or "").rstrip("/")
             for asset in planned:
                 location = f"/Projects/{project.name}/{asset.name}"
@@ -593,7 +613,12 @@ def system_delete(
                     )
                     continue
                 steps.append((str(asset), lambda a=asset: deleter.delete(a)))
-            if repo:
+            if waiting_on:
+                kept.append(
+                    "kept the repository, code directory and registry entry: "
+                    "they record what is kept"
+                )
+            elif repo:
                 found = teardown.repo_of(doc)
                 label = f"repository {found[1]}/{found[2]}" if found else "repository"
                 steps.append(
@@ -608,15 +633,20 @@ def system_delete(
                         ),
                     )
                 )
-            steps.append(
-                (f"code directory {directory}", lambda: teardown.delete_code(directory))
+            if not waiting_on:
+                steps.append(
+                    (
+                        f"code directory {directory}",
+                        lambda: teardown.delete_code(directory),
+                    )
+                )
+    if not waiting_on:
+        steps.append(
+            (
+                f"registry entry {entry.get('name')}",
+                lambda: ml_system_api._remove(entry["id"]) or "deleted",
             )
-    steps.append(
-        (
-            f"registry entry {entry.get('name')}",
-            lambda: ml_system_api._remove(entry["id"]) or "deleted",
         )
-    )
 
     if not output.JSON_MODE:
         click.echo(f"Deleting {entry.get('name')} ({entry.get('pathToCode')}):")
@@ -659,6 +689,13 @@ def system_delete(
         raise click.ClickException(
             f"stopped at {failed}; {entry.get('name')} is still registered, so run the same delete again once that is fixed"
         )
+    if waiting_on:
+        raise click.ClickException(
+            f"kept what the system.yaml of {', '.join(waiting_on)} may use, as listed above, and "
+            f"{entry.get('name')} stays registered with its system.yaml, which records it. "
+            "Run the same delete again once that system.yaml can be read here, or delete "
+            f"what is kept yourself and then run `hops factory system remove {entry['id']}`."
+        )
     kept = (
         ""
         if assets
@@ -673,6 +710,22 @@ def _holder(peers: dict[str, tuple[str, dict | None]], location: str) -> str | N
         if origin.rstrip("/") == location or origin.startswith(f"{location}/"):
             return slug
     return None
+
+
+def _plan_inputs(peers: dict[str, tuple[str, dict | None]]) -> tuple:
+    """What the delete's plan takes from the other systems: their origins and repositories, what they claim, and which cannot be read.
+
+    The rest of a peer's system.yaml, such as the phases a running build rewrites, does not change the plan.
+    """
+    from hopsworks.cli import teardown
+
+    docs = _docs_of(peers)
+    repositories = {
+        slug: ((doc or {}).get("system") or (doc or {}).get("layer") or {}).get("repo")
+        for slug, doc in docs.items()
+    }
+    origins = {slug: origin for slug, (origin, _) in peers.items()}
+    return origins, repositories, teardown.claims(docs), teardown.unread(docs)
 
 
 def _run_as_planned(
@@ -699,10 +752,9 @@ def _run_as_planned(
             raise click.ClickException(
                 "The system definition changed while planning cleanup. Run the command again."
             )
-        if (
-            peers is not None
-            and _other_systems(entry, directory, removing_code=True) != peers
-        ):
+        if peers is not None and _plan_inputs(
+            _other_systems(entry, directory, removing_code=True)
+        ) != _plan_inputs(peers):
             raise click.ClickException(
                 "The registered systems changed while planning cleanup. Run the command again."
             )
@@ -1038,7 +1090,9 @@ def system_delete_assets(
             doc,
             list(jobs),
             list(tables),
-            _owned_check(doc, directory.name, _other_docs(entry, directory)),
+            _owned_check(
+                doc, _directory_slug(directory), _other_docs(entry, directory)
+            ),
         )
 
 

@@ -276,6 +276,11 @@ def _references(doc: dict) -> set[Asset]:
         named_source = path[-1:] == ("connector",) or path == ("ingestion", "sources")
         if named_source and isinstance(node.get("name"), str):
             found.add(Asset("data source", node["name"]))
+        # An existing connector chosen as a data source is recorded by its name alone.
+        if path == ("requirements", "data_sources") and isinstance(
+            node.get("connector"), str
+        ):
+            found.add(Asset("data source", node["connector"]))
     return found
 
 
@@ -305,6 +310,28 @@ def unread(others: dict[str, dict | None]) -> list[str]:
         Their slugs.
     """
     return [other for other, other_doc in others.items() if other_doc is None]
+
+
+def held_back(doc: dict, slug: str, others: dict[str, dict | None]) -> list[Asset]:
+    """The assets of the system `slug` that `plan` keeps only because another system's system.yaml cannot be read.
+
+    Args:
+        doc: The parsed system.yaml.
+        slug: The system.
+        others: Every other registered system's system.yaml, None where it cannot be read, by slug.
+
+    Returns:
+        The assets.
+    """
+    if not unread(others):
+        return []
+    claimed = claims(others)
+    return [
+        asset
+        for asset in inventory(doc, slug)
+        if asset.kind in SHARED_KINDS
+        and not _claim_owner(claimed, asset.kind, asset.name, asset.version)
+    ]
 
 
 def plan(

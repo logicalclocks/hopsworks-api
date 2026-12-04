@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from types import SimpleNamespace
 from unittest import mock
 
@@ -65,18 +66,23 @@ def test_list_shows_only_the_store_featurestore_names(mock_project, monkeypatch)
     assert "No feature store 'nope' is accessible" in result.output
 
 
-def test_shared_stores_that_cannot_be_listed_are_reported(mock_project, monkeypatch):
+@pytest.mark.parametrize("mode", [[], ["--json"]], ids=["text", "json"])
+def test_shared_stores_that_cannot_be_listed_are_reported(
+    mock_project, monkeypatch, mode
+):
     from hsfs.core.feature_store_api import FeatureStoreApi
 
     monkeypatch.setattr(
         FeatureStoreApi, "_get_all", mock.Mock(side_effect=RuntimeError("HTTP 500"))
     )
-    result = invoke("fg", "list")
+    result = invoke(*mode, "fg", "list")
     assert result.exit_code == 0, result.output
     assert (
         "Could not list the feature stores shared with this project (HTTP 500)"
         in result.stderr
     )
+    if mode:
+        json.loads(result.stdout)
 
 
 def test_a_group_only_in_one_shared_store_resolves_there(mock_project, monkeypatch):
@@ -597,6 +603,55 @@ def test_insert_reads_the_basic_iso_form(fg, monkeypatch, pandas_version):
     assert list(fg.insert.call_args.args[0]["ts"]) == [
         pd.Timestamp("2024-01-02 12:34:56")
     ]
+
+
+@pytest.mark.parametrize(
+    ("text", "stored"),
+    [
+        ("2024", "2024-01-01"),
+        ("2024-01", "2024-01-01"),
+        ("2024-01-02T10", "2024-01-02 10:00"),
+        ("2024-01-02 10+02", "2024-01-02 08:00"),
+        ("20240102T10", "2024-01-02 10:00"),
+    ],
+)
+def test_insert_reads_an_iso_time_that_stops_early(fg, text, stored):
+    fg.columns = [Feature("ts", "timestamp")]
+    fg.insert.return_value = (None, None)
+    result = invoke("fg", "insert", "txn", input=json.dumps([{"ts": text}]))
+    assert result.exit_code == 0, result.output
+    assert list(fg.insert.call_args.args[0]["ts"]) == [pd.Timestamp(stored)]
+
+
+@pytest.mark.parametrize("text", ["2024-01-02Z", "20240102-0130"])
+def test_insert_refuses_an_offset_without_a_time(fg, text):
+    """An offset belongs to a time: pandas cannot read these, or reads the offset as the time."""
+    fg.columns = [Feature("ts", "timestamp")]
+    result = invoke("fg", "insert", "txn", input=json.dumps([{"ts": text}]))
+    assert result.exit_code == 1
+    assert "is not an ISO 8601 timestamp" in result.output
+    fg.insert.assert_not_called()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a Windows file name cannot hold a colon")
+def test_insert_reads_a_local_file_whose_name_looks_like_a_url_chain(fg, tmp_path):
+    fg.columns = [Feature("id", "bigint")]
+    fg.insert.return_value = (None, None)
+    path = tmp_path / "x::y.json"
+    path.write_bytes(b'[{"id": 42}]')
+    result = invoke("fg", "insert", "txn", "--file", str(path))
+    assert result.exit_code == 0, result.output
+    assert list(fg.insert.call_args.args[0]["id"]) == [42]
+
+
+@pytest.mark.parametrize("suffix", [".gz", ".bz2", ".xz", ".zip"])
+def test_insert_refuses_a_file_its_suffix_misnames(fg, tmp_path, suffix):
+    path = tmp_path / f"rows.json{suffix}"
+    path.write_bytes(b'[{"id": 42}]')
+    result = invoke("fg", "insert", "txn", "--file", str(path))
+    assert result.exit_code == 1
+    assert f"Cannot read {path}" in result.output
+    fg.insert.assert_not_called()
 
 
 def test_insert_reads_a_compressed_json_file(fg, tmp_path):

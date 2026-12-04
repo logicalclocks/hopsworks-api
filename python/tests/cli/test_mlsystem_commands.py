@@ -437,6 +437,69 @@ def test_partial_cleanup_needs_the_system_yaml_under_the_lease(
     project.get_feature_store.assert_not_called()
 
 
+def test_a_delete_keeps_the_record_of_what_an_unread_system_may_use(
+    project, registry, home, monkeypatch
+):
+    """A system in another repository cannot be read here, so its feature group is kept, and so are the system.yaml and entry that record it."""
+    entries, removed = registry
+    doc = {"data": {"feature_group": "sales_orders", "version": 1}}
+    sales = _system(home, "sales", doc, entries, 7)
+    entries.append({"id": 9, "pathToCode": "https://github.com/acme/hops-churn.git"})
+    deleted = []
+    monkeypatch.setattr(
+        teardown.Deleter, "delete", lambda self, a: deleted.append(str(a)) or "deleted"
+    )
+    done = CliRunner().invoke(
+        cli, ["factory", "system", "delete", "7", "--assets", "--yes"]
+    )
+    assert done.exit_code == 1
+    assert (
+        "kept feature group sales_orders v1: cannot read the system.yaml of churn"
+        in done.output
+    )
+    assert "sales stays registered with its system.yaml" in done.output
+    assert deleted == [
+        "jobs sales-* (any not named above)",
+        "directory Resources/sales",
+    ]
+    assert (sales / "system.yaml").is_file() and removed == []
+
+
+def test_a_system_in_a_root_directory_has_no_name_to_tell_its_assets_by():
+    with pytest.raises(click.ClickException, match="no name to tell"):
+        mlsystem._directory_slug(Path(Path.cwd().anchor))
+
+
+@pytest.mark.parametrize(
+    ("change", "stops"),
+    [
+        ({"phases": {"train": "running"}}, False),
+        ({"data": {"feature_group": "sales_orders", "version": 1}}, True),
+    ],
+    ids=["a-build-step", "a-claim"],
+)
+def test_the_recheck_under_the_lease_stops_only_for_what_the_plan_reads(
+    project, registry, home, monkeypatch, change, stops
+):
+    entries, removed = registry
+    _system(home, "sales", {"system": {}}, entries, 7)
+    reporting = _system(home, "reporting", {"system": {}}, entries, 9)
+    monkeypatch.setattr(teardown.Deleter, "delete", lambda self, a: "deleted")
+
+    def another_system_changes(*args, **kwargs):
+        (reporting / "system.yaml").write_text(yaml.safe_dump({"system": {}, **change}))
+
+    monkeypatch.setattr(click, "confirm", another_system_changes)
+    done = CliRunner().invoke(cli, ["factory", "system", "delete", "7", "--assets"])
+    if stops:
+        assert done.exit_code == 1
+        assert "The registered systems changed while planning cleanup" in done.output
+        assert removed == []
+    else:
+        assert done.exit_code == 0, done.output
+        assert removed == [7]
+
+
 def test_a_resources_directory_holding_another_system_is_kept(
     project, registry, home, monkeypatch
 ):

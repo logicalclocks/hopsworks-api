@@ -878,18 +878,22 @@ def _json_input(file_path: str | None) -> str:
         The text.
 
     Raises:
-        click.ClickException: If the input is not UTF-8.
+        click.ClickException: If the file cannot be read or decompressed, or the input is not UTF-8.
     """
     import fsspec  # noqa: PLC0415 - only a file needs it
 
+    source = file_path or "Standard input"
     try:
-        if file_path:
-            with fsspec.open(file_path, "rb", compression="infer") as stream:
-                return stream.read().decode("utf-8-sig")
-        return sys.stdin.read()
+        if not file_path:
+            return sys.stdin.read()
+        # The local file system, which does not read `::` in a name as a chain of URLs.
+        local = fsspec.filesystem("file")
+        with local.open(path=file_path, mode="rb", compression="infer") as stream:
+            return stream.read().decode("utf-8-sig")
     except UnicodeDecodeError as exc:
-        source = file_path or "Standard input"
         raise click.ClickException(f"{source} is not UTF-8 text: {exc}") from exc
+    except Exception as exc:  # noqa: BLE001 - each decompressor raises its own error
+        raise click.ClickException(f"Cannot read {source}: {exc}") from exc
 
 
 def _conform_to_schema(df: Any, fg: Any, epoch_unit: str | None = None) -> Any:
@@ -1060,10 +1064,13 @@ def _boolean(value: Any) -> bool:
     raise ValueError(f"{value!r} is not a boolean")
 
 
-# The extended form, 2024-01-02T12:34:56, or the basic one, 20240102T123456, with an optional offset.
+# ISO 8601 as pandas reads it: a year, a month or a day (2024, 2024-01, 2024-01-02, 20240102),
+# or a day and a time from the hour on (2024-01-02T12, 2024-01-02 12:34:56.789, 20240102T123456)
+# with an optional offset.
 _ISO8601 = re.compile(
-    r"(\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?)?"
-    r"|\d{8}(T\d{4}(\d{2}(\.\d+)?)?)?)"
+    r"\d{4}(-\d{2}(-\d{2})?)?|\d{8}"
+    r"|(\d{4}-\d{2}-\d{2}[T ]\d{2}(:\d{2}(:\d{2}(\.\d+)?)?)?"
+    r"|\d{8}T\d{2}(\d{2}(\d{2}(\.\d+)?)?)?)"
     r"(Z|[+-]\d{2}(:?\d{2})?)?"
 )
 

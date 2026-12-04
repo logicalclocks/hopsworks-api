@@ -299,8 +299,11 @@ def _epoch_millis_text(value: Any) -> str:
         native = pd.Timedelta(value).asm8
     else:
         native = pd.Timestamp(value).asm8
-    unit = np.datetime_data(native.dtype)[0]
-    ticks = int(native.astype("int64"))
+    return _millis_text(int(native.astype("int64")), np.datetime_data(native.dtype)[0])
+
+
+def _millis_text(ticks: int, unit: str) -> str:
+    """`ticks` of the NumPy time unit `unit` as milliseconds, keeping every fractional digit."""
     if unit == "s":
         return str(ticks * 1000)
     digits = _SUB_MILLISECOND_DIGITS[unit]
@@ -311,43 +314,77 @@ def _epoch_millis_text(value: Any) -> str:
     return f"{sign}{whole}.{fraction:0{digits}d}"
 
 
-def _exact_json_records(frame: Any, names: list[str], separator: str) -> str:
-    """Encode records whose decimals, timestamps or nested values need special handling."""
+def _exact_json(value: Any) -> str:
+    """The JSON text of one value that needs special handling: a decimal, a time, or a nested value."""
     from datetime import date, timedelta
     from decimal import Decimal
 
     import numpy as np
     import pandas as pd
 
-    def encode(value: Any) -> str:
-        if isinstance(value, Decimal):
-            return str(value) if value.is_finite() else "null"
-        if isinstance(value, np.ndarray):
-            return encode(list(value) if value.ndim else value[()])
-        if isinstance(value, (list, tuple)):
-            items = [encode(item) for item in value]
-            return "[" + ",".join(items) + "]"
-        if isinstance(value, dict):
-            members = [json.dumps(str(k)) + ":" + encode(v) for k, v in value.items()]
-            return "{" + ",".join(members) + "}"
-        if value is None or pd.isna(value):
-            return "null"
-        if isinstance(value, (date, np.datetime64, timedelta, np.timedelta64)):
-            return _epoch_millis_text(value)
-        if isinstance(value, np.generic):
-            value = value.item()
-        if isinstance(value, float) and not np.isfinite(value):
-            return "null"
-        if isinstance(value, bytes):
-            value = value.decode("utf-8")
-        return json.dumps(value, default=str, allow_nan=False)
+    if isinstance(value, Decimal):
+        return str(value) if value.is_finite() else "null"
+    if isinstance(value, np.ndarray):
+        return _exact_json(list(value) if value.ndim else value[()])
+    if isinstance(value, (list, tuple)):
+        return "[" + ",".join(_exact_json(item) for item in value) + "]"
+    if isinstance(value, dict):
+        members = [json.dumps(str(k)) + ":" + _exact_json(v) for k, v in value.items()]
+        return "{" + ",".join(members) + "}"
+    if value is None or pd.isna(value):
+        return "null"
+    if isinstance(value, (date, np.datetime64, timedelta, np.timedelta64)):
+        return _epoch_millis_text(value)
+    if isinstance(value, np.generic):
+        value = value.item()
+    if isinstance(value, float) and not np.isfinite(value):
+        return "null"
+    if isinstance(value, bytes):
+        value = value.decode("utf-8")
+    return json.dumps(value, default=str, allow_nan=False)
 
+
+# What pandas writes before the value of a one-column record named "v".
+_ONE_VALUE_PREFIX = '{"v":'
+
+
+def _column_json(series: Any) -> list[str]:
+    """The JSON text of each value of `series`, value by value only where pandas cannot write the column exactly."""
+    import numpy as np
+
+    kind = _column_kind(series)
+    if kind in _PANDAS_EXACT_KINDS:
+        records = series.to_frame("v").to_json(orient="records", lines=True)
+        lines = records.removesuffix("\n").split("\n")
+        start = len(_ONE_VALUE_PREFIX)
+        return [line[start:-1] for line in lines]
+    if kind == "f":
+        # Python's encoder keeps every digit of a float, where pandas keeps 15.
+        values = series.to_numpy(dtype="float64", na_value=np.nan).tolist()
+        finite = [value if math.isfinite(value) else None for value in values]
+        return _COMPACT_JSON.encode(finite)[1:-1].split(",")
+    if kind in ("M", "m"):
+        # pandas 1 has no `unit`: its times are in nanoseconds.
+        unit = getattr(series.dt, "unit", "ns")
+        missing = series.isna().tolist()
+        ticks = series.array.asi8.tolist()
+        return [
+            "null" if gone else _millis_text(tick, unit)
+            for tick, gone in zip(ticks, missing, strict=True)
+        ]
+    return [_exact_json(value) for value in series]
+
+
+def _exact_json_records(frame: Any, names: list[str], separator: str) -> str:
+    """Encode records with columns that need special handling, encoding the others as pandas does."""
     keys = [json.dumps(name) + ":" for name in names]
-    records = []
-    for row in frame.itertuples(index=False, name=None):
-        members = [key + encode(value) for key, value in zip(keys, row, strict=True)]
-        records.append("{" + ",".join(members) + "}")
-    return separator.join(records)
+    columns = [
+        [key + text for text in _column_json(series)]
+        for key, (_, series) in zip(keys, frame.items(), strict=True)
+    ]
+    return separator.join(
+        "{" + ",".join(members) + "}" for members in zip(*columns, strict=True)
+    )
 
 
 # How many rows are encoded at a time, which bounds the memory of a large export.
@@ -385,17 +422,18 @@ def _with_whole_millis(frame: Any) -> Any:
     return whole
 
 
-def _column_kinds(frame: Any) -> set[str]:
-    """The NumPy kind of each column, or for an object column the inferred type of its values."""
+def _column_kind(series: Any) -> str:
+    """The NumPy kind of a column, or for an object column the inferred type of its values."""
     import pandas as pd
 
-    kinds = set()
-    for _, series in frame.items():
-        if series.dtype.kind == "O":
-            kinds.add(pd.api.types.infer_dtype(series, skipna=True))
-        else:
-            kinds.add(series.dtype.kind)
-    return kinds
+    if series.dtype.kind == "O":
+        return pd.api.types.infer_dtype(series, skipna=True)
+    return series.dtype.kind
+
+
+def _column_kinds(frame: Any) -> set[str]:
+    """The kind of each column, as `_column_kind` tells it."""
+    return {_column_kind(series) for _, series in frame.items()}
 
 
 def _float_records_json(chunk: Any, names: list[str], lines: bool) -> str:
@@ -737,14 +775,15 @@ def info(msg: str, *args: Any) -> None:
     sys.stderr.write((msg % args if args else msg) + "\n")
 
 
-def warn(msg: str, *args: Any) -> None:
-    """Print a warning; silent in JSON mode.
+def warn(msg: str, *args: Any, always: bool = False) -> None:
+    """Print a warning to standard error; silent in JSON mode unless `always`.
 
     Args:
         msg: Printf-style format string.
         *args: Values substituted into ``msg``.
+        always: Print it in JSON mode too, for a warning that the output is incomplete.
     """
-    if JSON_MODE:
+    if JSON_MODE and not always:
         return
     sys.stderr.write(_wrap(_YELLOW, msg % args if args else msg) + "\n")
 

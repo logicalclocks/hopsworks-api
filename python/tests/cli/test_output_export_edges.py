@@ -280,3 +280,30 @@ def test_whole_millisecond_times_take_the_fast_json_encoder(tmp_path):
         '[{"x":0.1,"at":1773730800123,"took":1500,"fine":1773730800123.456000},'
         '{"x":2.5,"at":null,"took":2000,"fine":null}]'
     )
+
+
+def test_only_the_columns_that_need_it_are_encoded_value_by_value(
+    tmp_path, monkeypatch
+):
+    frame = pd.DataFrame(
+        {
+            "id": [1, 2],
+            "name": ["a", None],
+            "x": [0.1 + 0.2, float("nan")],
+            "price": [Decimal("1.10"), None],
+            "fine": pd.to_datetime(["2026-03-17 07:00:00.123456", None]),
+        }
+    )
+    encoded = []
+    exact = output._exact_json
+    monkeypatch.setattr(
+        output, "_exact_json", lambda value: encoded.append(value) or exact(value)
+    )
+    path = tmp_path / "out.json"
+    output.write_dataframe(frame, str(path))
+    assert encoded == [Decimal("1.10"), None]
+    assert path.read_text() == (
+        '[{"id":1,"name":"a","x":0.30000000000000004,"price":1.10,'
+        '"fine":1773730800123.456000},'
+        '{"id":2,"name":null,"x":null,"price":null,"fine":null}]'
+    )
