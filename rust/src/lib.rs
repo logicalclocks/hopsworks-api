@@ -13,7 +13,7 @@
 //   limitations under the License.
 
 //! Native code for hopsworks-api: the Avro encoding of the Kafka insert and, outside Windows, its
-//! producer.
+//! producer, and feature vector reads through the RonDB REST server.
 //!
 //! The Avro payloads and message keys are those `hsfs.core.kafka_engine` builds row by row with
 //! fastavro; hopsworks-api keeps the headers and everything else about the write.
@@ -23,11 +23,14 @@ pub mod encoder;
 #[cfg(not(windows))]
 pub mod kafka;
 pub mod key;
+pub mod rest;
 
 #[cfg(feature = "python")]
 mod python;
 #[cfg(all(feature = "python", not(windows)))]
 mod python_kafka;
+#[cfg(feature = "python")]
+mod python_rest;
 
 use arrow::array::RecordBatch;
 

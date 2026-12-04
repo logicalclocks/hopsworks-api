@@ -33,6 +33,7 @@ from typing import (
 
 import pandas as pd
 from hopsworks_common import client, tracing
+from hopsworks_common.core import native
 from hopsworks_common.core.constants import (
     HAS_AVRO,
     HAS_FAST_AVRO,
@@ -265,6 +266,9 @@ class VectorServer:
         self.__required_feature_names: set[str] | None = None
         # One prepared projection per output shape, which the transform and on-demand flags select between.
         self.__rest_projections: dict[tuple[bool, bool], tuple[int, ...] | None] = {}
+        self.__native_reads: dict[
+            tuple[bool, bool], online_store_rest_client_engine._NativeRead | None
+        ] = {}
         self.__all_feature_groups_online: bool | None = None
         self._feature_view_logging_enabled: bool = False
         self._skip_feature_decoding_fg_ids = skip_feature_decoding_fg_ids or set()
@@ -390,6 +394,7 @@ class VectorServer:
         # Built from the names above, so it cannot outlive them.
         self.__required_feature_names = None
         self.__rest_projections = {}
+        self.__native_reads = {}
 
         self._fetch_inference_helpers_for_transformations = (
             self._requires_inference_helpers_for_transformations()
@@ -508,6 +513,7 @@ class VectorServer:
         )
         # Prepared against the engine's view of the row, so it belongs to the engine that was just built.
         self.__rest_projections = {}
+        self.__native_reads = {}
         # This logic needs to move to the above engine init
         online_store_rest_client._init_or_reset_online_store_rest_client(
             optional_config=config_rest_client,
@@ -606,20 +612,28 @@ class VectorServer:
         `timeout` bounds the online read in seconds, as a deadline for the whole of it.
         """
         steps = self._feature_vector_steps(*args, **kwargs)
-        rondb_entry, choice, allow_missing, logging_data, projection = next(steps)
+        rondb_entry, choice, allow_missing, logging_data, projection, native_read = (
+            next(steps)
+        )
         use_rest = self._single_lookup_arguments(rondb_entry, choice)
         if use_rest is None:
             serving_vector = {}
         elif use_rest:
             if _logger.isEnabledFor(logging.DEBUG):
                 _logger.debug("_get_feature_vector Online REST client")
-            serving_vector = self.rest_client_engine._get_single_feature_vector(
-                rondb_entry,
-                drop_missing=not allow_missing,
-                return_type=self.rest_client_engine.RETURN_TYPE_FEATURE_VALUE_DICT,
-                timeout=timeout,
-                projection=projection,
-            )
+            serving_vector = online_store_rest_client_engine._NOT_NATIVE
+            if native_read is not None:
+                serving_vector = self.rest_client_engine._native_read(
+                    rondb_entry, not allow_missing, native_read, timeout=timeout
+                )
+            if serving_vector is online_store_rest_client_engine._NOT_NATIVE:
+                serving_vector = self.rest_client_engine._get_single_feature_vector(
+                    rondb_entry,
+                    drop_missing=not allow_missing,
+                    return_type=self.rest_client_engine.RETURN_TYPE_FEATURE_VALUE_DICT,
+                    timeout=timeout,
+                    projection=projection,
+                )
         else:
             if _logger.isEnabledFor(logging.DEBUG):
                 _logger.debug("_get_feature_vector Online SQL client")
@@ -639,20 +653,32 @@ class VectorServer:
         `timeout` bounds the read in seconds, as for [`_get_feature_vector`][].
         """
         steps = self._feature_vector_steps(*args, **kwargs)
-        rondb_entry, choice, allow_missing, logging_data, projection = next(steps)
+        rondb_entry, choice, allow_missing, logging_data, projection, native_read = (
+            next(steps)
+        )
         use_rest = self._single_lookup_arguments(rondb_entry, choice)
         if use_rest is None:
             serving_vector = {}
         elif use_rest:
             # The REST client blocks, for up to the whole timeout when every connection is taken, so it runs on a worker thread rather than on the caller's loop.
-            serving_vector = await asyncio.to_thread(
-                self.rest_client_engine._get_single_feature_vector,
-                rondb_entry,
-                drop_missing=not allow_missing,
-                return_type=self.rest_client_engine.RETURN_TYPE_FEATURE_VALUE_DICT,
-                timeout=timeout,
-                projection=projection,
-            )
+            serving_vector = online_store_rest_client_engine._NOT_NATIVE
+            if native_read is not None:
+                serving_vector = await asyncio.to_thread(
+                    self.rest_client_engine._native_read,
+                    rondb_entry,
+                    not allow_missing,
+                    native_read,
+                    timeout=timeout,
+                )
+            if serving_vector is online_store_rest_client_engine._NOT_NATIVE:
+                serving_vector = await asyncio.to_thread(
+                    self.rest_client_engine._get_single_feature_vector,
+                    rondb_entry,
+                    drop_missing=not allow_missing,
+                    return_type=self.rest_client_engine.RETURN_TYPE_FEATURE_VALUE_DICT,
+                    timeout=timeout,
+                    projection=projection,
+                )
         else:
             serving_vector = await _bounded(
                 self.sql_client._get_single_feature_vector_async(
@@ -727,16 +753,23 @@ class VectorServer:
             passed_features=passed_features,
             vector_db_features=vector_db_features,
         )
+        reads_rest = (
+            len(rondb_entry) > 0 and online_client_choice == self.DEFAULT_REST_CLIENT
+        )
+        projection_arguments = {
+            "transform": transform,
+            "on_demand_features": on_demand_features,
+            "passed_features": passed_features,
+            "vector_db_features": vector_db_features,
+            "logging_meta_data": logging_meta_data,
+        }
         projection = (
-            self._prepared_rest_projection(
-                transform=transform,
-                on_demand_features=on_demand_features,
-                passed_features=passed_features,
-                vector_db_features=vector_db_features,
-                logging_meta_data=logging_meta_data,
-            )
-            if len(rondb_entry) > 0 and online_client_choice == self.DEFAULT_REST_CLIENT
+            self._prepared_rest_projection(**projection_arguments)
+            if reads_rest
             else None
+        )
+        native_read = (
+            self._prepared_native_read(**projection_arguments) if reads_rest else None
         )
         # The one suspension point, as for the batch: the driver fetches and hands the
         # rows back, and everything below assembles them. What goes out is everything the
@@ -747,9 +780,12 @@ class VectorServer:
             allow_missing,
             logging_data,
             projection,
+            native_read,
         )
         # A projection the engine could not use comes back as the usual mapping, which the general assembly below completes.
-        projected = projection is not None and not isinstance(serving_vector, dict)
+        projected = (
+            projection is not None or native_read is not None
+        ) and not isinstance(serving_vector, dict)
 
         self._raise_transformation_warnings(
             transform=transform, on_demand_features=on_demand_features
@@ -825,20 +861,38 @@ class VectorServer:
         `timeout` bounds the online read in seconds, as a deadline for the whole of it.
         """
         steps = self._feature_vectors_steps(*args, **kwargs)
-        rondb_entries, choice, allow_missing, logging_data, projection = next(steps)
+        (
+            rondb_entries,
+            choice,
+            allow_missing,
+            logging_data,
+            projection,
+            native_read,
+            arrow,
+        ) = next(steps)
         use_rest = self._batch_lookup_arguments(rondb_entries, choice)
         if use_rest is None:
             batch_results = []
         elif use_rest:
             if _logger.isEnabledFor(logging.DEBUG):
                 _logger.debug("get_batch_feature_vector Online REST client")
-            batch_results = self.rest_client_engine._get_batch_feature_vectors(
-                entries=rondb_entries,
-                drop_missing=not allow_missing,
-                return_type=self.rest_client_engine.RETURN_TYPE_FEATURE_VALUE_DICT,
-                timeout=timeout,
-                projection=projection,
-            )
+            batch_results = online_store_rest_client_engine._NOT_NATIVE
+            if native_read is not None:
+                batch_results = self.rest_client_engine._native_read(
+                    rondb_entries,
+                    not allow_missing,
+                    native_read,
+                    arrow=arrow,
+                    timeout=timeout,
+                )
+            if batch_results is online_store_rest_client_engine._NOT_NATIVE:
+                batch_results = self.rest_client_engine._get_batch_feature_vectors(
+                    entries=rondb_entries,
+                    drop_missing=not allow_missing,
+                    return_type=self.rest_client_engine.RETURN_TYPE_FEATURE_VALUE_DICT,
+                    timeout=timeout,
+                    projection=projection,
+                )
         else:
             if _logger.isEnabledFor(logging.DEBUG):
                 _logger.debug("_get_batch_feature_vectors through SQL client")
@@ -862,20 +916,39 @@ class VectorServer:
         `timeout` bounds the read in seconds, as for [`_get_feature_vectors`][].
         """
         steps = self._feature_vectors_steps(*args, **kwargs)
-        rondb_entries, choice, allow_missing, logging_data, projection = next(steps)
+        (
+            rondb_entries,
+            choice,
+            allow_missing,
+            logging_data,
+            projection,
+            native_read,
+            arrow,
+        ) = next(steps)
         use_rest = self._batch_lookup_arguments(rondb_entries, choice)
         if use_rest is None:
             batch_results = []
         elif use_rest:
             # Off the loop, as for the single vector: the REST client blocks.
-            batch_results = await asyncio.to_thread(
-                self.rest_client_engine._get_batch_feature_vectors,
-                entries=rondb_entries,
-                drop_missing=not allow_missing,
-                return_type=self.rest_client_engine.RETURN_TYPE_FEATURE_VALUE_DICT,
-                timeout=timeout,
-                projection=projection,
-            )
+            batch_results = online_store_rest_client_engine._NOT_NATIVE
+            if native_read is not None:
+                batch_results = await asyncio.to_thread(
+                    self.rest_client_engine._native_read,
+                    rondb_entries,
+                    not allow_missing,
+                    native_read,
+                    arrow=arrow,
+                    timeout=timeout,
+                )
+            if batch_results is online_store_rest_client_engine._NOT_NATIVE:
+                batch_results = await asyncio.to_thread(
+                    self.rest_client_engine._get_batch_feature_vectors,
+                    entries=rondb_entries,
+                    drop_missing=not allow_missing,
+                    return_type=self.rest_client_engine.RETURN_TYPE_FEATURE_VALUE_DICT,
+                    timeout=timeout,
+                    projection=projection,
+                )
         else:
             batch_results, _ = await _bounded(
                 self.sql_client._get_batch_feature_vectors_async(
@@ -999,17 +1072,30 @@ class VectorServer:
             else:
                 skipped_empty_entries.append(idx)
 
+        reads_rest = (
+            len(rondb_entries) > 0 and online_client_choice == self.DEFAULT_REST_CLIENT
+        )
+        projection_arguments = {
+            "transform": transform,
+            "on_demand_features": on_demand_features,
+            "passed_features": passed_features,
+            "vector_db_features": vector_db_features,
+            "logging_meta_data": logging_meta_data,
+        }
         projection = (
-            self._prepared_rest_projection(
-                transform=transform,
-                on_demand_features=on_demand_features,
-                passed_features=passed_features,
-                vector_db_features=vector_db_features,
-                logging_meta_data=logging_meta_data,
-            )
-            if len(rondb_entries) > 0
-            and online_client_choice == self.DEFAULT_REST_CLIENT
+            self._prepared_rest_projection(**projection_arguments)
+            if reads_rest
             else None
+        )
+        native_read = (
+            self._prepared_native_read(**projection_arguments) if reads_rest else None
+        )
+        # Arrow only when every entry is looked up, so the batch is the result as it stands.
+        arrow = (
+            native_read is not None
+            and not skipped_empty_entries
+            and (return_type or "").lower() in ("pandas", "polars")
+            and (HAS_POLARS or return_type.lower() == "pandas")
         )
         # The one suspension point. Everything above prepares the lookup and everything
         # below assembles its rows; only the fetch itself differs between the blocking
@@ -1022,9 +1108,13 @@ class VectorServer:
             allow_missing,
             logging_data,
             projection,
+            native_read,
+            arrow,
         )
+        if arrow and not isinstance(batch_results, list):
+            return self._frame_from_arrow(batch_results, return_type.lower())
         # The engine drops the projection for the whole batch when any row could not be read by position, so one row answers for all.
-        projected = projection is not None and not (
+        projected = (projection is not None or native_read is not None) and not (
             batch_results and isinstance(batch_results[0], dict)
         )
 
@@ -1200,6 +1290,81 @@ class VectorServer:
         if shape not in self.__rest_projections:
             self.__rest_projections[shape] = self._rest_row_projection(target_columns)
         return self.__rest_projections[shape]
+
+    def _prepared_native_read(
+        self,
+        transform: bool,
+        on_demand_features: bool,
+        passed_features: Any,
+        vector_db_features: Any,
+        logging_meta_data: LoggingMetaData | None,
+    ) -> online_store_rest_client_engine._NativeRead | None:
+        """What hopsworks-native needs to read this request's vectors by position, or `None` when they are not read through it.
+
+        The requests `_prepared_rest_projection` takes, and also those it refuses only because a returned feature is a timestamp: hopsworks-native parses the timestamps the REST server sends, as the timestamp handler does.
+        """
+        if (
+            native._module("read") is None
+            or self._rest_client_engine is None
+            or _supplies_values(passed_features)
+            or _supplies_values(vector_db_features)
+            or logging_meta_data is not None
+            or (transform and self._model_dependent_transformation_functions)
+            or (on_demand_features and self._on_demand_transformation_functions)
+        ):
+            return None
+        shape = (bool(transform), bool(on_demand_features))
+        if shape not in self.__native_reads:
+            self.__native_reads[shape] = self._native_read_plan(
+                self._output_columns(transform, on_demand_features)
+            )
+        return self.__native_reads[shape]
+
+    def _native_read_plan(
+        self, target_columns: list[str]
+    ) -> online_store_rest_client_engine._NativeRead | None:
+        """The positions, types and names of `target_columns`, or `None` when a value handler other than the timestamp one applies to one of them."""
+        timestamps = {f.name for f in self._features if f.type == "timestamp"}
+        handled = self.feature_to_handle_if_rest
+        if any(name in handled and name not in timestamps for name in target_columns):
+            return None
+        positions = self._rest_row_projection(target_columns)
+        if positions is None:
+            return None
+        types = self._rest_client_engine.response_types
+        return online_store_rest_client_engine._NativeRead(
+            positions=positions,
+            types=tuple(types[p] for p in positions),
+            names=tuple(target_columns),
+        )
+
+    @staticmethod
+    def _frame_from_arrow(batch: Any, return_type: str) -> Any:
+        """The DataFrame `_handle_feature_vector_return_type` builds from the same vectors, from their Arrow columns.
+
+        Complex features stay Python lists and dicts in pandas, as they are in a frame built from rows, rather than the arrays pyarrow would make of them.
+        """
+        if return_type == "polars":
+            return pl.from_arrow(batch)
+        import pyarrow as pa
+
+        try:
+            frame = batch.to_pandas(coerce_temporal_nanoseconds=True)
+        except pa.ArrowInvalid:
+            # A timestamp beyond the nanosecond range, which a frame built from rows keeps.
+            return pd.DataFrame(
+                [list(row.values()) for row in batch.to_pylist()],
+                columns=batch.schema.names,
+            )
+        for i, field in enumerate(batch.schema):
+            if pa.types.is_nested(field.type):
+                frame.isetitem(
+                    i,
+                    pd.Series(
+                        batch.column(i).to_pylist(), dtype=object, index=frame.index
+                    ),
+                )
+        return frame
 
     def _output_columns(self, transform: bool, on_demand_features: bool) -> list[str]:
         """The columns a call with these flags returns, in order.
@@ -1734,10 +1899,12 @@ class VectorServer:
                 rows = [[None] * len(column_names)]
             else:
                 rows = feature_vectorz if batch else [feature_vectorz]
+            # Not strict: the REST server writes a whole-number double inside an array without a fraction, so a column of doubles can hold ints.
             feature_vector = pl.DataFrame(
                 rows,
                 schema=column_names if not inference_helper else None,
                 orient="row",
+                strict=False,
             )
         else:
             raise ValueError(

@@ -92,6 +92,7 @@ fn encode_rows(
 fn hopsworks_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(encode_rows, module)?)?;
     module.add_class::<EncodedRows>()?;
+    module.add_class::<crate::python_rest::RestClient>()?;
     module.add(
         "UnsupportedByRust",
         module.py().get_type::<UnsupportedByRust>(),

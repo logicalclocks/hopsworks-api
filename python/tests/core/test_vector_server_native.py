@@ -1,0 +1,595 @@
+#
+#   Copyright 2026 Hopsworks AB
+#
+#   Licensed under the Apache License, Version 2.0 (the "License");
+#   you may not use this file except in compliance with the License.
+#   You may obtain a copy of the License at
+#
+#       http://www.apache.org/licenses/LICENSE-2.0
+#
+#   Unless required by applicable law or agreed to in writing, software
+#   distributed under the License is distributed on an "AS IS" BASIS,
+#   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#   See the License for the specific language governing permissions and
+#   limitations under the License.
+#
+"""hopsworks-native's feature vector reads against the Python REST engine they replace.
+
+A stand-in server answers from rows the RonDB REST server returned for a feature of every type
+it serves, and each read is made with hopsworks-native and without it.
+"""
+
+from __future__ import annotations
+
+import datetime
+import json
+import threading
+import types
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+from hopsworks_common import client
+from hopsworks_common.client import online_store_rest_client
+from hopsworks_common.client.exceptions import RestAPIError
+from hopsworks_common.core.constants import HAS_HOPSWORKS_NATIVE, HAS_POLARS
+from hsfs import feature, feature_group, serving_key, training_dataset_feature
+from hsfs.core import online_store_rest_client_engine, vector_server
+
+
+if HAS_POLARS:
+    import polars.testing
+
+
+pytestmark = pytest.mark.skipif(
+    not HAS_HOPSWORKS_NATIVE, reason="hopsworks-native is not installed"
+)
+
+FIXTURE = json.loads(
+    (
+        Path(__file__).parents[1] / "fixtures" / "rdrs_feature_vector_fixtures.json"
+    ).read_text()
+)
+FEATURES = FIXTURE["features"]
+ROWS = FIXTURE["rows"]
+FG_ID = 30
+
+# The Avro types of the complex features, which their decoders are built from.
+COMPLEX_AVRO = {
+    "f_arr_int": {"type": "array", "items": ["null", "int"]},
+    "f_arr_double": {"type": "array", "items": ["null", "double"]},
+    "f_arr_str": {"type": "array", "items": ["null", "string"]},
+    "f_arr_arr": {
+        "type": "array",
+        "items": ["null", {"type": "array", "items": ["null", "long"]}],
+    },
+    "f_struct": {
+        "type": "record",
+        "name": "f_struct_struct",
+        "fields": [
+            {"name": "a", "type": ["null", "int"]},
+            {"name": "b", "type": ["null", "string"]},
+            {
+                "name": "c",
+                "type": ["null", {"type": "array", "items": ["null", "double"]}],
+            },
+        ],
+    },
+}
+
+
+class _RdrsStandIn(BaseHTTPRequestHandler):
+    """Answers as the RonDB REST server does, from the recorded rows: a key it has no row for is MISSING with a 404 read.
+
+    The key 503 gets a 503, and the key 302 a redirect to another host; `requests` records the path of every POST.
+    """
+
+    protocol_version = "HTTP/1.1"
+    requests: list[str] = []
+    # The recorded columns it answers with, a view's features.
+    features = FEATURES
+
+    def log_message(self, *args):
+        pass
+
+    def _send(self, body, status=200, headers=()):
+        payload = json.dumps(body).encode()
+        self.send_response(status)
+        for name, value in headers:
+            self.send_header(name, value)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def do_GET(self):
+        self._send({})
+
+    def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        _RdrsStandIn.requests.append(self.path)
+        entries = request["entries"]
+        ids = {
+            e.get("id") for e in (entries if isinstance(entries, list) else [entries])
+        }
+        if 503 in ids:
+            self._send({"message": "unavailable"}, status=503)
+            return
+        if 302 in ids:
+            self._send({}, status=302, headers=[("Location", "http://login.example/")])
+            return
+        detailed = request["options"]["includeDetailedStatus"]
+
+        kept = [i for i, f in enumerate(FEATURES) if f in _RdrsStandIn.features]
+
+        def answer(entry):
+            row = ROWS.get(str(entry.get("id")))
+            if row is not None:
+                row = [row[i] for i in kept]
+            if row is None:
+                missing = [entry.get("id")] + [None] * (len(kept) - 1)
+                return (
+                    missing,
+                    "MISSING",
+                    [{"featureGroupId": FG_ID, "httpStatus": 404}],
+                )
+            return row, "COMPLETE", [{"featureGroupId": FG_ID, "httpStatus": 200}]
+
+        if self.path.endswith("/batch_feature_store"):
+            answers = [answer(entry) for entry in request["entries"]]
+            body = {
+                "features": [a[0] for a in answers],
+                "metadata": [],
+                "status": [a[1] for a in answers],
+            }
+            if detailed:
+                body["detailedStatus"] = [a[2] for a in answers]
+        else:
+            row, status, read = answer(request["entries"])
+            body = {"features": row, "metadata": [], "status": status}
+            if detailed:
+                body["detailedStatus"] = read
+        self._send(body)
+
+
+@pytest.fixture
+def rdrs():
+    _RdrsStandIn.requests.clear()
+    _RdrsStandIn.features = FEATURES
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _RdrsStandIn)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield server.server_address[1]
+    server.shutdown()
+
+
+@pytest.fixture
+def server(rdrs, monkeypatch):
+    """A vector server over the recorded feature view, reading through the REST client from the stand-in."""
+    return _vector_server(rdrs, monkeypatch, FEATURES)
+
+
+@pytest.fixture
+def server_without_decimal(rdrs, monkeypatch):
+    """The same over the view without its decimal feature, whose batches come back as Arrow."""
+    features = [f for f in FEATURES if not f[1].lower().startswith("decimal")]
+    _RdrsStandIn.features = features
+    return _vector_server(rdrs, monkeypatch, features)
+
+
+def _vector_server(rdrs, monkeypatch, view_features):
+    import hopsworks_common.connection
+
+    monkeypatch.setattr(hopsworks_common.connection, "_hsfs_engine_type", "python")
+    monkeypatch.delenv("HOPSWORKS_DISABLE_NATIVE", raising=False)
+    monkeypatch.setattr(client, "_is_external", lambda: False)
+    singleton = online_store_rest_client.OnlineStoreRestClientSingleton
+    monkeypatch.setattr(singleton, "_check_hopsworks_connection", lambda self: None)
+    monkeypatch.setattr(
+        singleton,
+        "_get_default_dynamic_parameters_config",
+        lambda self: {
+            singleton.HOST: "127.0.0.1",
+            singleton.PORT: rdrs,
+            singleton.CA_CERTS: None,
+        },
+    )
+    monkeypatch.setattr(online_store_rest_client, "_online_store_rest_client", None)
+
+    fg = feature_group.FeatureGroup(
+        name="types_probe",
+        version=1,
+        featurestore_id=1,
+        primary_key=["id"],
+        features=[feature.Feature(name, type_) for name, type_ in view_features],
+        online_enabled=True,
+        id=FG_ID,
+    )
+    fg._subject = {
+        "id": 1,
+        "schema": json.dumps(
+            {
+                "type": "record",
+                "name": "types_probe_1",
+                "namespace": "test_featurestore.db",
+                "fields": [{"name": "id", "type": ["null", "long"]}]
+                + [{"name": n, "type": ["null", t]} for n, t in COMPLEX_AVRO.items()],
+            }
+        ),
+    }
+    features = [
+        training_dataset_feature.TrainingDatasetFeature(
+            name=name,
+            type=type_,
+            index=i,
+            featuregroup=fg,
+            feature_group_feature_name=name,
+        )
+        for i, (name, type_) in enumerate(view_features)
+    ]
+    view = types.SimpleNamespace(
+        name="types_probe_nomap",
+        version=1,
+        features=features,
+        labels=[],
+        logging_enabled=False,
+        transformation_functions=[],
+        _on_demand_transformation_functions=[],
+        query=types.SimpleNamespace(_left_feature_group=fg),
+        get_parent_feature_groups=lambda: types.SimpleNamespace(accessible=[fg]),
+    )
+    server = vector_server.VectorServer(
+        feature_store_id=1,
+        features=features,
+        serving_keys=[
+            serving_key.ServingKey(feature_name="id", join_index=0, feature_group=fg)
+        ],
+        feature_store_name="test_featurestore",
+        feature_view_name=view.name,
+        feature_view_version=1,
+    )
+    server._init_serving(
+        view,
+        training_dataset_version=None,
+        external=False,
+        init_sql_client=False,
+        init_rest_client=True,
+        reset_rest_client=True,
+        config_rest_client={"api_key": "key", "use_ssl": False, "verify_certs": False},
+        default_client="rest",
+    )
+    return server
+
+
+def _record_native_reads(server, monkeypatch):
+    """The list every result of the engine's native read is appended to."""
+    engine = server.rest_client_engine
+    read = engine._native_read
+    results = []
+
+    def recorded(*args, **kwargs):
+        results.append(read(*args, **kwargs))
+        return results[-1]
+
+    monkeypatch.setattr(engine, "_native_read", recorded)
+    return results
+
+
+def _outcome(call):
+    try:
+        return call()
+    except Exception as e:  # noqa: BLE001 - an error is compared as a result
+        return e
+
+
+def _both_ways(server, mocker, monkeypatch, call):
+    """What `call` returns or raises without hopsworks-native and with it, and what each native read returned."""
+    monkeypatch.setenv("HOPSWORKS_DISABLE_NATIVE", "1")
+    python = _outcome(call)
+    monkeypatch.delenv("HOPSWORKS_DISABLE_NATIVE")
+    native_results = _record_native_reads(server, monkeypatch)
+    rust = _outcome(call)
+    assert native_results, "the read did not go through hopsworks-native"
+    assert all(
+        r is not online_store_rest_client_engine._NOT_NATIVE for r in native_results
+    )
+    return python, rust, native_results
+
+
+def _assert_same_values(rust, python):
+    """Equal, and the same Python type for every feature of every vector."""
+    assert rust == python
+    rust_rows = rust if rust and isinstance(rust[0], list) else [rust]
+    python_rows = python if python and isinstance(python[0], list) else [python]
+    for r, p in zip(rust_rows, python_rows, strict=True):
+        if r is None:
+            continue
+        assert [type(v) for v in r] == [type(v) for v in p]
+
+
+def _assert_same(rust, python, return_type):
+    if isinstance(python, Exception) or isinstance(rust, Exception):
+        # numpy cannot hold the ragged arrays of this view, with hopsworks-native or without.
+        assert type(rust) is type(python)
+        assert str(rust) == str(python)
+    elif return_type == "list":
+        _assert_same_values(rust, python)
+    elif return_type == "pandas":
+        pd.testing.assert_frame_equal(rust, python)
+    elif return_type == "polars":
+        polars.testing.assert_frame_equal(rust, python)
+    else:
+        assert rust.dtype == python.dtype
+        assert rust.tolist() == python.tolist()
+
+
+RETURN_TYPES = ["list", "pandas", "numpy"] + (["polars"] if HAS_POLARS else [])
+PRESENT = [0, 1, 3, 7, 12, 30]
+
+
+@pytest.mark.parametrize("return_type", RETURN_TYPES)
+@pytest.mark.parametrize("allow_missing", [False, True])
+@pytest.mark.parametrize(
+    "keys", [PRESENT, [0, 999999, 3], [7]], ids=["present", "one_missing", "all_null"]
+)
+def test_a_batch_reads_as_the_python_engine_reads_it(
+    server, mocker, monkeypatch, keys, allow_missing, return_type
+):
+    def call():
+        return server._get_feature_vectors(
+            entries=[{"id": i} for i in keys],
+            return_type=return_type,
+            allow_missing=allow_missing,
+            vector_db_features=[],
+            force_rest_client=True,
+        )
+
+    python, rust, _ = _both_ways(server, mocker, monkeypatch, call)
+
+    _assert_same(rust, python, return_type)
+
+
+@pytest.mark.parametrize("return_type", RETURN_TYPES)
+@pytest.mark.parametrize("allow_missing", [False, True])
+@pytest.mark.parametrize("key", [3, 7, 999999], ids=["present", "all_null", "missing"])
+def test_a_single_vector_reads_as_the_python_engine_reads_it(
+    server, mocker, monkeypatch, key, allow_missing, return_type
+):
+    def call():
+        return server._get_feature_vector(
+            entry={"id": key},
+            return_type=return_type,
+            allow_missing=allow_missing,
+            vector_db_features=None,
+            force_rest_client=True,
+        )
+
+    python, rust, _ = _both_ways(server, mocker, monkeypatch, call)
+
+    _assert_same(rust, python, return_type)
+
+
+@pytest.mark.parametrize("return_type", ["pandas"] + (["polars"] if HAS_POLARS else []))
+def test_a_frame_is_built_from_arrow(
+    server_without_decimal, mocker, monkeypatch, return_type
+):
+    import pyarrow as pa
+
+    server = server_without_decimal
+
+    def call():
+        return server._get_feature_vectors(
+            entries=[{"id": i} for i in PRESENT],
+            return_type=return_type,
+            vector_db_features=[],
+            force_rest_client=True,
+        )
+
+    python, rust, native_results = _both_ways(server, mocker, monkeypatch, call)
+
+    assert isinstance(native_results[0], pa.RecordBatch)
+    _assert_same(rust, python, return_type)
+
+
+@pytest.mark.parametrize("return_type", ["pandas"] + (["polars"] if HAS_POLARS else []))
+def test_a_frame_with_a_decimal_is_built_from_python_values(
+    server, mocker, monkeypatch, return_type
+):
+    """A decimal keeps the type json gives it, int or float, as the frame of the Python engine does."""
+
+    def call():
+        return server._get_feature_vectors(
+            entries=[{"id": i} for i in PRESENT],
+            return_type=return_type,
+            vector_db_features=[],
+            force_rest_client=True,
+        )
+
+    python, rust, native_results = _both_ways(server, mocker, monkeypatch, call)
+
+    assert isinstance(native_results[0], list)
+    _assert_same(rust, python, return_type)
+
+
+def test_floats_the_server_writes_as_whole_numbers_are_floats(server, monkeypatch):
+    """The server writes 0.0 as 0, which json reads as an int."""
+    monkeypatch.setenv("HOPSWORKS_DISABLE_NATIVE", "1")
+    vector = server._get_feature_vector(
+        entry={"id": 0},
+        return_type="list",
+        vector_db_features=None,
+        force_rest_client=True,
+    )
+    names = [name for name, _ in FEATURES]
+
+    for name in ("f_float", "f_double"):
+        assert type(vector[names.index(name)]) is float, name
+
+
+def test_an_integral_decimal_is_left_exact():
+    assert online_store_rest_client_engine._float_coercer("decimal(20,0)") is None
+    assert (
+        online_store_rest_client_engine._float_coercer("array<decimal(20,0)>") is None
+    )
+
+
+def test_passed_features_are_read_without_native(server, mocker, monkeypatch):
+    monkeypatch.delenv("HOPSWORKS_DISABLE_NATIVE", raising=False)
+    spy = mocker.spy(server.rest_client_engine, "_native_read")
+
+    server._get_feature_vectors(
+        entries=[{"id": 3}],
+        return_type="list",
+        passed_features=[{"f_int": 5}],
+        vector_db_features=[],
+        force_rest_client=True,
+    )
+
+    spy.assert_not_called()
+
+
+def test_numpy_keys_are_read_through_urllib3(server, mocker, monkeypatch):
+    """The Python client's encoder has rules of its own for numpy values, so a numpy key goes its way."""
+    monkeypatch.delenv("HOPSWORKS_DISABLE_NATIVE", raising=False)
+    native_results = _record_native_reads(server, monkeypatch)
+
+    vectors = server._get_feature_vectors(
+        entries=[{"id": np.int32(3)}],
+        return_type="list",
+        vector_db_features=[],
+        force_rest_client=True,
+    )
+
+    assert native_results == [online_store_rest_client_engine._NOT_NATIVE]
+    assert vectors[0][0] == 3
+
+
+@pytest.mark.parametrize("key", [503, 302])
+def test_an_error_status_is_raised_without_sending_the_read_again(server, key):
+    """A redirect is not followed either, as urllib3 does not follow it, so the API key reaches no other host."""
+    with pytest.raises(RestAPIError) as error:
+        server._get_feature_vectors(
+            entries=[{"id": key}],
+            return_type="list",
+            vector_db_features=[],
+            force_rest_client=True,
+        )
+
+    assert str(key) in str(error.value)
+    assert len(_RdrsStandIn.requests) == 1
+    assert _RdrsStandIn.requests[0].endswith("/batch_feature_store")
+
+
+def test_a_native_read_waits_for_a_connection_slot(server):
+    rest = online_store_rest_client._get_instance()
+    slots = rest._connection_slots
+    for _ in range(rest._max_connections):
+        slots.acquire()
+    try:
+        with pytest.raises(TimeoutError, match="waiting for one of"):
+            server._get_feature_vector(
+                entry={"id": 3},
+                return_type="list",
+                vector_db_features=None,
+                force_rest_client=True,
+                timeout=0.2,
+            )
+    finally:
+        for _ in range(rest._max_connections):
+            slots.release()
+
+
+def test_a_decimal_beyond_64_bits_is_read_exactly(server, mocker, monkeypatch):
+    names = [name for name, _ in FEATURES]
+    row = list(ROWS["3"])
+    row[names.index("f_decimal")] = 2**64 + 1
+    monkeypatch.setitem(ROWS, "998", row)
+    row[0] = 998
+
+    def call():
+        return server._get_feature_vector(
+            entry={"id": 998},
+            return_type="list",
+            vector_db_features=None,
+            force_rest_client=True,
+        )
+
+    python, rust, _ = _both_ways(server, mocker, monkeypatch, call)
+
+    assert rust == python
+    assert rust[names.index("f_decimal")] == 2**64 + 1
+
+
+def test_a_key_hopsworks_native_refuses_takes_no_connection_slot(server):
+    rest = online_store_rest_client._get_instance()
+    slots = rest._connection_slots
+    for _ in range(rest._max_connections):
+        slots.acquire()
+    try:
+        result = server.rest_client_engine._native_read(
+            {"id": np.int64(3)}, False, None, timeout=5.0
+        )
+    finally:
+        for _ in range(rest._max_connections):
+            slots.release()
+
+    assert result is online_store_rest_client_engine._NOT_NATIVE
+
+
+@pytest.mark.parametrize("return_type", ["pandas"] + (["polars"] if HAS_POLARS else []))
+def test_a_struct_with_other_fields_than_declared_is_read_as_rows(
+    server_without_decimal, mocker, monkeypatch, return_type
+):
+    """The rows keep the fields the server sent, where Arrow would keep the declared ones."""
+    server = server_without_decimal
+    names = [name for name, _ in FEATURES]
+    row = list(ROWS["3"])
+    row[names.index("f_struct")] = {"a": 3, "b": "x3", "c": [4.5], "d": 1}
+    monkeypatch.setitem(ROWS, "3", row)
+
+    def call():
+        return server._get_feature_vectors(
+            entries=[{"id": 3}],
+            return_type=return_type,
+            vector_db_features=[],
+            force_rest_client=True,
+        )
+
+    python, rust, native_results = _both_ways(server, mocker, monkeypatch, call)
+
+    assert isinstance(native_results[0], list)
+    _assert_same(rust, python, return_type)
+
+
+def test_a_timestamp_beyond_nanoseconds_builds_the_frame_from_rows():
+    import pyarrow as pa
+
+    late = datetime.datetime(2500, 1, 1)
+    batch = pa.RecordBatch.from_pydict(
+        {"id": [1], "ts": pa.array([late], pa.timestamp("us"))}
+    )
+
+    frame = vector_server.VectorServer._frame_from_arrow(batch, "pandas")
+
+    pd.testing.assert_frame_equal(
+        frame, pd.DataFrame([[1, late]], columns=["id", "ts"])
+    )
+
+
+def test_platform_trust_reads_through_urllib3(server):
+    rest = online_store_rest_client._get_instance()
+    rest._current_config[rest.VERIFY_CERTS] = True
+    rest._current_config[rest.CA_CERTS] = None
+
+    assert rest._native_client() is None
+
+
+def test_a_timeout_that_is_no_duration_is_refused():
+    import hopsworks_native
+
+    with pytest.raises(ValueError, match="not a duration"):
+        hopsworks_native.RestClient(
+            "http://127.0.0.1:1/0.1.0", [], False, None, -1.0, 1
+        )

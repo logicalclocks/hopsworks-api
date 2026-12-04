@@ -1,0 +1,423 @@
+// Copyright (c) 2026, Hopsworks AB. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+//! Feature vector reads through the RonDB REST server.
+//!
+//! What `hsfs.core.online_store_rest_client_engine` does with a response, done in Rust: the
+//! request, the JSON, and the decision whether its rows can be read by position. A response
+//! that cannot is handed back as its body, so the Python engine reads it as it always has.
+
+use std::time::Duration;
+
+use chrono::{NaiveDate, NaiveDateTime};
+use serde::Deserialize;
+use serde_json::Value;
+
+/// A feature's type as far as reading its value back matters.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FeatureType {
+    /// boolean, tinyint, smallint, int, bigint. A top-level boolean is a TINYINT online, sent as 0 or 1.
+    Integer,
+    /// float, double: a JSON number, which is a float even when the server writes it as an integer.
+    Floating,
+    Text,
+    /// Sent base64 encoded.
+    Binary,
+    /// Sent as `YYYY-MM-DD`.
+    Date,
+    /// Sent as `YYYY-MM-DD HH:MM:SS`, with up to six fractional digits.
+    Timestamp,
+    /// A boolean inside a complex feature, which the server decodes from Avro.
+    Boolean,
+    List(Box<FeatureType>),
+    Struct(Vec<(String, FeatureType)>),
+    Map(Box<FeatureType>, Box<FeatureType>),
+    /// Passed through as the JSON gives it, as a decimal is: an integral decimal stays an exact int.
+    Other,
+}
+
+/// Parse a Hopsworks offline type such as `array<struct<a:int,b:string>>`.
+///
+/// `nested` is false for the feature itself and true inside a complex type, where the server
+/// writes the value the Avro decoding gave it rather than the online column's encoding.
+pub fn parse_feature_type(text: &str, nested: bool) -> FeatureType {
+    let t = text.trim();
+    let lower = t.to_ascii_lowercase();
+    if let Some(inner) = strip_outer(t, "array") {
+        return FeatureType::List(Box::new(parse_feature_type(inner, true)));
+    }
+    if let Some(inner) = strip_outer(t, "map") {
+        let parts = split_top_level(inner);
+        if parts.len() == 2 {
+            return FeatureType::Map(
+                Box::new(parse_feature_type(parts[0], true)),
+                Box::new(parse_feature_type(parts[1], true)),
+            );
+        }
+        return FeatureType::Other;
+    }
+    if let Some(inner) = strip_outer(t, "struct") {
+        let mut fields = Vec::new();
+        for part in split_top_level(inner) {
+            match part.split_once(':') {
+                Some((name, ty)) => {
+                    fields.push((name.trim().to_string(), parse_feature_type(ty, true)))
+                }
+                None => return FeatureType::Other,
+            }
+        }
+        return FeatureType::Struct(fields);
+    }
+    match lower.as_str() {
+        "boolean" if nested => FeatureType::Boolean,
+        "boolean" | "tinyint" | "smallint" | "int" | "integer" | "bigint" => FeatureType::Integer,
+        "float" | "double" => FeatureType::Floating,
+        "string" => FeatureType::Text,
+        "binary" => FeatureType::Binary,
+        "date" => FeatureType::Date,
+        "timestamp" => FeatureType::Timestamp,
+        _ => FeatureType::Other,
+    }
+}
+
+fn strip_outer<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let open = name.len();
+    if text.len() > open + 1
+        && text[..open].eq_ignore_ascii_case(name)
+        && text.as_bytes()[open] == b'<'
+        && text.ends_with('>')
+    {
+        Some(&text[open + 1..text.len() - 1])
+    } else {
+        None
+    }
+}
+
+/// Split on the commas that are not inside `<...>` or `(...)`.
+fn split_top_level(text: &str) -> Vec<&str> {
+    let (mut depth, mut start, mut parts) = (0i32, 0, Vec::new());
+    for (i, c) in text.char_indices() {
+        match c {
+            '<' | '(' => depth += 1,
+            '>' | ')' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(&text[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&text[start..]);
+    parts
+}
+
+/// The status of one feature group read behind a row.
+#[derive(Deserialize)]
+pub struct ReadStatus {
+    #[serde(rename = "httpStatus")]
+    pub http_status: i64,
+}
+
+#[derive(Deserialize)]
+pub struct BatchResponse {
+    pub features: Vec<Option<Vec<Value>>>,
+    #[serde(rename = "detailedStatus", default)]
+    pub detailed_status: Option<Vec<Option<Vec<ReadStatus>>>>,
+}
+
+#[derive(Deserialize)]
+pub struct SingleResponse {
+    pub features: Option<Vec<Value>>,
+    #[serde(rename = "detailedStatus", default)]
+    pub detailed_status: Option<Vec<ReadStatus>>,
+}
+
+/// Whether every row of a batch can be read by position, as `_is_projectable_batch` decides.
+///
+/// `row_width` is the number of values a full row carries, one per served feature and helper.
+pub fn batch_is_projectable(
+    response: &BatchResponse,
+    row_width: usize,
+    drop_missing: bool,
+) -> bool {
+    if !response
+        .features
+        .iter()
+        .all(|row| row.as_ref().is_none_or(|r| r.len() == row_width))
+    {
+        return false;
+    }
+    if !drop_missing {
+        return true;
+    }
+    match &response.detailed_status {
+        Some(statuses) if statuses.len() == response.features.len() => statuses.iter().all(|s| {
+            s.as_ref()
+                .is_some_and(|s| s.iter().all(|s| s.http_status == 200))
+        }),
+        _ => false,
+    }
+}
+
+/// Whether a single row can be read by position, as `_convert_rdrs_response_to_feature_value_row` decides.
+pub fn single_is_projectable(
+    response: &SingleResponse,
+    row_width: usize,
+    drop_missing: bool,
+) -> bool {
+    if response
+        .features
+        .as_ref()
+        .is_some_and(|row| row.len() != row_width)
+    {
+        return false;
+    }
+    if !drop_missing {
+        return true;
+    }
+    match &response.detailed_status {
+        Some(statuses) => statuses.iter().all(|s| s.http_status == 200),
+        // The Python engine raises for a row it was asked to check without statuses, so leave it the error.
+        None => response.features.is_none(),
+    }
+}
+
+/// `YYYY-MM-DD`, or `None` for any other shape.
+pub fn parse_date(s: &str) -> Option<NaiveDate> {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    NaiveDate::from_ymd_opt(
+        digits(&b[0..4])? as i32,
+        digits(&b[5..7])?,
+        digits(&b[8..10])?,
+    )
+}
+
+/// `YYYY-MM-DD HH:MM:SS` with up to six fractional digits, or `None` for any other shape.
+pub fn parse_timestamp(s: &str) -> Option<NaiveDateTime> {
+    let b = s.as_bytes();
+    if b.len() < 19 || b[10] != b' ' || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let micros = match &b[19..] {
+        [] => 0,
+        [b'.', fraction @ ..] if (1..=6).contains(&fraction.len()) => {
+            digits(fraction)? * 10u32.pow(6 - fraction.len() as u32)
+        }
+        _ => return None,
+    };
+    parse_date(&s[..10])?.and_hms_micro_opt(
+        digits(&b[11..13])?,
+        digits(&b[14..16])?,
+        digits(&b[17..19])?,
+        micros,
+    )
+}
+
+fn digits(b: &[u8]) -> Option<u32> {
+    b.iter().try_fold(0u32, |n, c| {
+        c.is_ascii_digit().then(|| n * 10 + u32::from(c - b'0'))
+    })
+}
+
+/// Why a request produced no response body to read.
+#[derive(Debug)]
+pub enum RestError {
+    /// The server answered with a status other than 200.
+    Status(u16, Vec<u8>),
+    Timeout(String),
+    Transport(String),
+}
+
+/// One RonDB REST server, with its connections kept open between calls.
+pub struct Client {
+    agent: ureq::Agent,
+    batch_url: String,
+    single_url: String,
+    auth: Vec<(String, String)>,
+}
+
+impl Client {
+    /// `timeout` bounds each connection attempt and each read, as the Python client's configured timeout does.
+    pub fn new(
+        base_url: &str,
+        headers: Vec<(String, String)>,
+        verify: bool,
+        ca_pem: Option<&[u8]>,
+        timeout: Duration,
+        max_idle: usize,
+    ) -> Result<Self, String> {
+        let mut tls = ureq::tls::TlsConfig::builder().disable_verification(!verify);
+        if let (true, Some(pem)) = (verify, ca_pem) {
+            let certs: Vec<_> = ureq::tls::parse_pem(pem)
+                .filter_map(|item| match item {
+                    Ok(ureq::tls::PemItem::Certificate(c)) => Some(c),
+                    _ => None,
+                })
+                .collect();
+            if certs.is_empty() {
+                return Err("the CA file holds no certificate".to_string());
+            }
+            tls = tls.root_certs(ureq::tls::RootCerts::new_with_certs(&certs));
+        }
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            // As the urllib3 path: a redirect is answered as it is, never followed, so the API key
+            // header goes to no other host, and no proxy, which hopsworks-api decided against.
+            .max_redirects(0)
+            .proxy(None)
+            // As urllib3's default: a bound on each connection attempt and each read, so a large
+            // batch whose reads each arrive in time succeeds however long it takes in total.
+            .timeout_connect(Some(timeout))
+            .timeout_per_read(Some(timeout))
+            .timeout_per_write(Some(timeout))
+            .max_idle_connections_per_host(max_idle.max(1))
+            .tls_config(tls.build())
+            .build()
+            .into();
+        let base = base_url.trim_end_matches('/');
+        Ok(Client {
+            agent,
+            batch_url: format!("{base}/batch_feature_store"),
+            single_url: format!("{base}/feature_store"),
+            auth: headers,
+        })
+    }
+
+    /// POST `body` and return the response body of a 200.
+    ///
+    /// `deadline` bounds the whole call, as a timeout passed to a read does in the Python client.
+    pub fn post(
+        &self,
+        batch: bool,
+        body: &[u8],
+        deadline: Option<Duration>,
+    ) -> Result<Vec<u8>, RestError> {
+        let url = if batch {
+            &self.batch_url
+        } else {
+            &self.single_url
+        };
+        let mut request = self
+            .agent
+            .post(url)
+            .header("Content-Type", "application/json");
+        for (name, value) in &self.auth {
+            request = request.header(name, value);
+        }
+        if let Some(d) = deadline {
+            // A caller's timeout bounds the whole call instead, however long the configured one is.
+            request = request
+                .config()
+                .timeout_global(Some(d))
+                .timeout_connect(None)
+                .timeout_per_read(None)
+                .timeout_per_write(None)
+                .build();
+        }
+        let mut response = request.send(body).map_err(transport_error)?;
+        let status = response.status().as_u16();
+        // A 4,000-row batch of embeddings is a few megabytes; the default cap is 10 MB.
+        let body = response
+            .body_mut()
+            .with_config()
+            .limit(1 << 30)
+            .read_to_vec()
+            .map_err(transport_error)?;
+        if status == 200 {
+            Ok(body)
+        } else {
+            Err(RestError::Status(status, body))
+        }
+    }
+}
+
+fn transport_error(error: ureq::Error) -> RestError {
+    match error {
+        ureq::Error::Timeout(t) => {
+            RestError::Timeout(format!("the online store call timed out ({t})"))
+        }
+        other => RestError::Transport(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_nested_types() {
+        use FeatureType::*;
+        assert_eq!(parse_feature_type("boolean", false), Integer);
+        assert_eq!(parse_feature_type("boolean", true), Boolean);
+        assert_eq!(parse_feature_type("DECIMAL(38,18)", false), Other);
+        assert_eq!(
+            parse_feature_type("struct<a:int,b:string,c:array<double>>", false),
+            Struct(vec![
+                ("a".into(), Integer),
+                ("b".into(), Text),
+                ("c".into(), List(Box::new(Floating))),
+            ])
+        );
+        assert_eq!(
+            parse_feature_type("map<string,array<double>>", false),
+            Map(Box::new(Text), Box::new(List(Box::new(Floating))))
+        );
+        assert_eq!(
+            parse_feature_type("array<array<bigint>>", false),
+            List(Box::new(List(Box::new(Integer))))
+        );
+        assert_eq!(parse_feature_type("interval", false), Other);
+    }
+
+    #[test]
+    fn parses_the_shapes_the_server_writes() {
+        let day = NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+        assert_eq!(parse_date("2026-01-02"), Some(day));
+        assert_eq!(parse_date("2026-02-30"), None);
+        assert_eq!(
+            parse_timestamp("2026-01-02 03:04:05"),
+            day.and_hms_opt(3, 4, 5)
+        );
+        assert_eq!(
+            parse_timestamp("2026-01-02 03:04:05.001000"),
+            day.and_hms_micro_opt(3, 4, 5, 1000)
+        );
+        assert_eq!(
+            parse_timestamp("2026-01-02 03:04:05.5"),
+            day.and_hms_micro_opt(3, 4, 5, 500_000)
+        );
+        assert_eq!(parse_timestamp("2026-01-02 24:04:05"), None);
+        assert_eq!(parse_timestamp("2026-01-02T03:04:05"), None);
+        assert_eq!(parse_timestamp("2026-01-02 03:04:05.1234567"), None);
+    }
+
+    #[test]
+    fn a_failed_read_keeps_the_batch_off_the_positional_path() {
+        let ok: BatchResponse = serde_json::from_str(
+            r#"{"features":[[1,"a"],null],"detailedStatus":[[{"httpStatus":200}],[{"httpStatus":200}]]}"#,
+        )
+        .unwrap();
+        assert!(batch_is_projectable(&ok, 2, true));
+        assert!(!batch_is_projectable(&ok, 3, true));
+        let missing: BatchResponse = serde_json::from_str(
+            r#"{"features":[[1,"a"],[2,null]],"detailedStatus":[[{"httpStatus":200}],[{"httpStatus":404}]]}"#,
+        )
+        .unwrap();
+        assert!(!batch_is_projectable(&missing, 2, true));
+        assert!(batch_is_projectable(&missing, 2, false));
+    }
+}

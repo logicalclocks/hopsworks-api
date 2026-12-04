@@ -15,10 +15,11 @@
 #
 """hopsworks-native, the optional Rust extension, and the switch that turns it off part by part.
 
-`HOPSWORKS_DISABLE_NATIVE=1` turns every part off; a comma-separated list such as `HOPSWORKS_DISABLE_NATIVE=produce` turns off only those:
+`HOPSWORKS_DISABLE_NATIVE=1` turns every part off; a comma-separated list such as `HOPSWORKS_DISABLE_NATIVE=produce,read` turns off only those:
 
 - `encode`: the Avro encoding of the Kafka rows of an insert or an online delete, which fastavro does instead.
 - `produce`: their Kafka producer, which confluent-kafka's replaces.
+- `read`: feature vector reads through the RonDB REST server, which urllib3 and the Python engine do instead.
 """
 
 from __future__ import annotations
@@ -39,7 +40,7 @@ if TYPE_CHECKING:
 
 
 _DISABLE_ENV = "HOPSWORKS_DISABLE_NATIVE"
-_PARTS = ("encode", "produce")
+_PARTS = ("encode", "produce", "read")
 
 
 def _module(part: str) -> ModuleType | None:

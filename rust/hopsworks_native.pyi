@@ -62,6 +62,39 @@ class _MockCluster:
     def bootstrap_servers(self) -> str: ...
     def create_topic(self, topic: str, partitions: int = 1) -> None: ...
 
+class RestClient:
+    """A RonDB REST server connection pool, reading feature vectors in Rust."""
+
+    def __init__(
+        self,
+        base_url: str,
+        headers: list[tuple[str, str]],
+        verify: bool,
+        ca_pem: bytes | None,
+        timeout: float,
+        max_idle: int,
+    ) -> None:
+        """`base_url` ends with the API version; `timeout` bounds each connection attempt and read of a call that sets none."""
+
+    def read(
+        self,
+        feature_store: str,
+        feature_view: str,
+        version: int,
+        entries: dict[str, Any] | list[dict[str, Any]],
+        drop_missing: bool,
+        row_width: int,
+        positions: list[int],
+        types: list[str],
+        names: list[str],
+        arrow: bool = False,
+        timeout: float | None = None,
+    ) -> Any:
+        """Read the feature vectors of `entries`, a list of key dictionaries or one for a single vector.
+
+        Returns the vectors read by position (a row is `None` where `drop_missing` drops it), a pyarrow RecordBatch of them with `arrow`, the response body as `bytes` when its rows cannot be read by position, or `(status, body)` for a response other than 200.
+        Raises `UnsupportedByRust` for a key value it does not encode as the Python client would, `TimeoutError` and `ConnectionError`.
+        """
 
 def encode_rows(
     data: Any,
