@@ -12,11 +12,11 @@ Every alert is wired to a *receiver* (the notification channel). List the
 existing ones with ``hops alert receiver list`` and create new ones with
 ``hops alert receiver create`` before attaching an alert to them.
 
-Note: creating and deleting receivers requires the Hopsworks administrator
-role (``HOPS_ADMIN``); a regular project member can list and use receivers
-but not manage them. There is no ``receiver delete`` command because the SDK
-exposes no ``delete_receiver`` method — receivers must be removed by an
-administrator through the cluster admin UI.
+Hopsworks creates no receiver for a project: a project's Data owner creates
+one with ``hops alert receiver create``; any member can list and use them.
+Global receivers are the administrator's (``HOPS_ADMIN``). There is no
+``receiver delete`` command because the SDK exposes no ``delete_receiver``
+method: receivers are removed by an administrator through the cluster admin UI.
 """
 
 from __future__ import annotations
@@ -173,7 +173,7 @@ def alert_create(
     try:
         alert = aa.create_project_alert(receiver, status, severity, service, threshold)
     except Exception as exc:  # noqa: BLE001
-        raise click.ClickException(f"Could not create alert: {exc}") from exc
+        raise _create_error("alert", receiver, exc) from exc
     if output.JSON_MODE:
         output.print_json(alert.to_dict())
         return
@@ -312,6 +312,18 @@ def alert_trigger(
     output.success("✓ Triggered alert %s via %s", name, receiver_name)
 
 
+def _create_error(what: str, receiver: str, exc: Exception) -> click.ClickException:
+    """The error of an alert create; an unknown receiver also names the ones there are."""
+    text = f"Could not create {what}: {exc}"
+    if "Alert receiver not found" in str(exc):
+        text += (
+            f"\nNo receiver named '{receiver}' in this project: `hops alert receiver list`"
+            " shows them. Hopsworks makes none for a project; its Data owner creates one"
+            " with `hops alert receiver create`."
+        )
+    return click.ClickException(text)
+
+
 # region Receivers
 
 
@@ -319,10 +331,10 @@ def alert_trigger(
 def receiver_group() -> None:
     """Alert receiver (notification channel) commands.
 
-    Listing and inspecting receivers is open to any project member. Creating a
-    receiver requires the Hopsworks administrator role (``HOPS_ADMIN``). There
-    is no delete command: the SDK exposes no ``delete_receiver`` method, so
-    receivers must be removed by an administrator through the cluster admin UI.
+    Listing and inspecting receivers is open to any project member. A project
+    has none until its Data owner creates one. There is no delete command: the
+    SDK exposes no ``delete_receiver`` method, so receivers are removed by an
+    administrator through the cluster admin UI.
     """
 
 
@@ -403,10 +415,9 @@ def receiver_create(
 ) -> None:
     """Create an alert receiver. Provide exactly one channel type.
 
-    Requires the Hopsworks administrator role (``HOPS_ADMIN``). A non-admin
-    project member will get a permission error from the backend. Receivers
-    cannot be deleted from the CLI or SDK (no ``delete_receiver`` method);
-    an administrator must remove them through the cluster admin UI.
+    Requires the project's Data owner role. Receivers cannot be deleted from
+    the CLI or SDK (no ``delete_receiver`` method); an administrator removes
+    them through the cluster admin UI.
 
     Args:
         ctx: Click context.
@@ -535,7 +546,7 @@ def job_alert_create(
     try:
         alert = aa.create_job_alert(job_name, receiver, status, severity)
     except Exception as exc:  # noqa: BLE001
-        raise click.ClickException(f"Could not create job alert: {exc}") from exc
+        raise _create_error("job alert", receiver, exc) from exc
     if output.JSON_MODE:
         output.print_json(alert.to_dict())
         return
@@ -605,9 +616,7 @@ def fg_alert_create(
     try:
         alert = aa.create_feature_group_alert(fs_id, fg_id, receiver, status, severity)
     except Exception as exc:  # noqa: BLE001
-        raise click.ClickException(
-            f"Could not create feature group alert: {exc}"
-        ) from exc
+        raise _create_error("feature group alert", receiver, exc) from exc
     if output.JSON_MODE:
         output.print_json(alert.to_dict())
         return
@@ -679,9 +688,7 @@ def fv_alert_create(
             fs_id, fv_name, fv_version, receiver, status, severity
         )
     except Exception as exc:  # noqa: BLE001
-        raise click.ClickException(
-            f"Could not create feature view alert: {exc}"
-        ) from exc
+        raise _create_error("feature view alert", receiver, exc) from exc
     if output.JSON_MODE:
         output.print_json(alert.to_dict())
         return
