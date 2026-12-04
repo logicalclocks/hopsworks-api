@@ -352,7 +352,9 @@ A full dashboard (statistics, monitoring history, data sample) is in
 ## Apps built by `/hops app`
 
 `/hops app` turns a description in natural language into a running app from
-[references/app_skeleton/](references/app_skeleton/):
+[references/app_skeleton/](references/app_skeleton/), a blank frame (`app.py` with `/health`, the page and
+the Trino helpers; `static/` with the look and the icon). A worked app to read is
+[references/app_example/](references/app_example/):
 
 - **Shape.** A `custom` app: `app.py` (FastAPI) serves a JSON API under `/api`
   and a static UI from `static/` (`index.html`, `app.js` as plain ES modules,
@@ -376,7 +378,7 @@ A full dashboard (statistics, monitoring history, data sample) is in
   edge of the Hopsworks app panel. Check the app at about 900px wide.
 - **The description is the module docstring** of `app.py`, updated on every
   edit, so the next edit starts from what the app is now.
-- **Each request reads only what it returns.** The skeleton's routes query the
+- **Each request reads only what it returns.** The example's routes query the
   feature group through Trino: the latest row per entity with
   `ROW_NUMBER() OVER (PARTITION BY <id> ORDER BY <ts> DESC)`, the top k with
   `ORDER BY ... LIMIT ?`, one entity with `WHERE <id> = ? ORDER BY <ts> DESC
