@@ -48,6 +48,7 @@ DASHBOARD = (
     SKILLS / "dashboards" / "hops-superset" / "references" / "dashboard_program.py"
 )
 APP = SKILLS / "dashboards" / "hops-app" / "references" / "app_skeleton"
+APP_EXAMPLE = SKILLS / "dashboards" / "hops-app" / "references" / "app_example"
 TRINO_JS = SKILLS / "dashboards" / "hops-app" / "references" / "trino_js"
 ENTRYPOINTS = [
     TEMPLATE / "src" / "slug_pkg" / "evaluate.py",
@@ -1753,11 +1754,154 @@ def test_the_app_skeleton_serves_health_the_page_and_its_assets():
     assert client.get("/static/app.css").status_code == 200
 
 
-def test_the_app_skeleton_uses_only_relative_urls():
-    script = (APP / "static" / "app.js").read_text(encoding="utf-8")
+def test_the_app_skeleton_renders_an_agent_reply_as_sanitized_markdown():
+    # An app showed an agent's Markdown table as text (HABLE-336). The renderer and the
+    # sanitizer are vendored in static/vendor/, loaded by the page, and the helper sanitizes.
+    vendor = APP / "static" / "vendor"
+    marked = (vendor / "marked.umd.js").read_text(encoding="utf-8")
+    purify = (vendor / "purify.min.js").read_text(encoding="utf-8")
+    assert "marked v18.4.0" in marked and "MIT License" in marked
+    assert "DOMPurify 3.5.1" in purify
+    for licence in (
+        "marked.LICENSE.md",
+        "dompurify.LICENSE.txt",
+        "dompurify.LICENSE-MPL.txt",
+    ):
+        assert (vendor / licence).is_file()
     page = (APP / "static" / "index.html").read_text(encoding="utf-8")
-    assert re.findall(r"getJSON\(\s*[`\"']([^`\"']+)", script)
-    for url in re.findall(r"getJSON\(\s*[`\"']([^`\"']+)", script):
+    assert '<script src="static/vendor/marked.umd.js"></script>' in page
+    assert '<script src="static/vendor/purify.min.js"></script>' in page
+    assert page.index("purify.min.js") < page.index("static/app.js")
+    script = (APP / "static" / "app.js").read_text(encoding="utf-8")
+    helper = script[script.index("export function renderMarkdown(") :]
+    helper = helper[: helper.index("\n}\n")]
+    assert "DOMPurify.sanitize(html" in helper and "marked.parse(" in helper
+    assert (
+        'link.rel = "noopener noreferrer"' in helper
+        and 'link.target = "_blank"' in helper
+    )
+    assert "innerHTML" not in script
+    css = (APP / "static" / "app.css").read_text(encoding="utf-8")
+    assert "font-family: var(--mono)" in _css_rule(css, ".markdown pre")
+    assert "background: var(--bg)" in _css_rule(css, ".markdown pre")
+    # The skill and the playbook send every reply through it.
+    skill = " ".join(
+        (SKILLS / "dashboards" / "hops-app" / "SKILL.md").read_text("utf-8").split()
+    )
+    builder = " ".join((TEMPLATES / "hops-app-builder.md").read_text("utf-8").split())
+    for text in (skill, builder):
+        assert "renderMarkdown(element," in text
+        assert "never as text or through `innerHTML`" in text
+
+
+def test_the_vendored_marked_renders_tables_and_code():
+    sample = "# Deals\n\n| stage | deals |\n|---|---:|\n| won | 40 |\n\n```sql\nSELECT 1\n```\n"
+    done = subprocess.run(
+        [
+            "node",
+            "-e",
+            "const m = require(process.argv[1]);"
+            "process.stdout.write(m.parse(process.argv[2], {async: false, gfm: true}));",
+            str(APP / "static" / "vendor" / "marked.umd.js"),
+            sample,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr[-400:]
+    assert "<h1>Deals</h1>" in done.stdout
+    assert (
+        "<th>stage</th>" in done.stdout and '<td align="right">40</td>' in done.stdout
+    )
+    assert '<pre><code class="language-sql">SELECT 1' in done.stdout
+
+
+def test_the_app_skeleton_shows_nothing_of_another_app():
+    # A copy of the skeleton is served in a preview before the app's own page is written:
+    # it names no app and calls no API route, so it shows no other app and no error.
+    pytest.importorskip("fastapi")
+    from starlette.testclient import TestClient
+
+    app = _load(APP / "app.py", "app_skeleton_blank")
+    routes = {r.path for r in app.app.routes}
+    assert not [r for r in routes if r.startswith("/api")], routes
+    script = (APP / "static" / "app.js").read_text(encoding="utf-8")
+    page = TestClient(app.app).get("/").text
+    # getJSON's own fetch only: nothing calls it.
+    assert script.count("fetch(") == 1
+    assert not re.findall(r"getJSON\(\s*[`\"']", script)
+    assert "<h1" not in page and "aria-busy" in page
+
+
+def _css_rule(css, selector):
+    found = re.search(rf"(?m)^{re.escape(selector)} \{{([^}}]*)\}}", css)
+    assert found, f"app.css has no rule for {selector}"
+    return found.group(1)
+
+
+def test_the_app_skeleton_has_underline_tabs_and_a_question_box():
+    # An app without them invented its own: filled accent buttons as tabs and a
+    # browser-default textarea.
+    css = (APP / "static" / "app.css").read_text(encoding="utf-8")
+    assert "display: flex" in _css_rule(css, ".tabs")
+    tab = _css_rule(css, ".tab")
+    assert "background: none" in tab and "border-bottom: 2px solid transparent" in tab
+    selected = _css_rule(css, '.tab[aria-selected="true"]')
+    assert "border-bottom-color: var(--accent)" in selected
+    assert "background" not in selected
+    assert "outline" in _css_rule(css, ".tab:focus-visible")
+
+    box = _css_rule(css, ".ask")
+    assert "width: 100%" in box and "border: 1px solid var(--line)" in box
+    assert "border-color: var(--accent)" in _css_rule(css, ".ask:focus-within")
+    area = _css_rule(css, ".ask textarea")
+    assert "width: 100%" in area and "field-sizing: content" in area
+    assert re.search(r"min-height: [\d.]+rem", area)
+    assert re.search(r"max-height: [\d.]+rem", area)
+    assert "max-width" not in box + area
+    # A textarea outside the box takes the input look, never the browser's.
+    assert "input, select, textarea {" in css
+
+    # Only tokens: no colour the skeleton did not already have.
+    added = css[css.index(".tabs {") : css.index("table {")]
+    assert not re.findall(r"#[0-9a-fA-F]{3,8}\b|rgba?\(", added)
+
+
+@pytest.mark.parametrize(
+    "script", [APP / "static" / "app.js", TRINO_JS / "static" / "app.js"]
+)
+def test_the_app_skeleton_scripts_select_a_tab_by_click_and_keys(script):
+    text = script.read_text(encoding="utf-8")
+    assert 'setAttribute("aria-selected"' in text and "aria-controls" in text
+    assert "panel.hidden" in text and "tabIndex" in text
+    for key in ("ArrowRight", "ArrowLeft", "Home", "End"):
+        assert key in text
+
+
+def test_the_skills_name_the_tabs_and_the_question_box():
+    skill = (SKILLS / "dashboards" / "hops-app" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    assert "`.tabs`" in skill and "`form.ask`" in skill
+    assert '<div class="tabs" role="tablist"' in skill
+    assert '<button class="tab" role="tab" type="button"' in skill
+    assert 'role="tabpanel"' in skill and 'aria-selected="true"' in skill
+    assert '<form class="ask">' in skill and "<textarea" in skill
+    # A filled button as a tab is named as the wrong way.
+    assert "a filled button is an action, not a tab" in skill
+    builder = (TEMPLATES / "hops-app-builder.md").read_text(encoding="utf-8")
+    assert "underline tabs, the question box" in builder
+
+
+@pytest.mark.parametrize("base", [APP, APP_EXAMPLE])
+def test_the_app_skeleton_and_example_use_only_relative_urls(base):
+    script = (base / "static" / "app.js").read_text(encoding="utf-8")
+    page = (base / "static" / "index.html").read_text(encoding="utf-8")
+    calls = re.findall(r"getJSON\(\s*[`\"']([^`\"']+)", script)
+    assert calls or base == APP
+    for url in calls:
         assert not url.startswith(("/", "http")), url
     for url in re.findall(r'(?:src|href)="([^"]+)"', page):
         assert not url.startswith(("/", "http")), url
@@ -1819,11 +1963,11 @@ def test_trino_env_writes_the_connection_to_a_private_file(tmp_path):
     }
 
 
-def test_the_app_skeleton_ranks_in_the_query_engine_with_bound_values(monkeypatch):
+def test_the_app_example_ranks_in_the_query_engine_with_bound_values(monkeypatch):
     pytest.importorskip("fastapi")
     from starlette.testclient import TestClient
 
-    app = _load(APP / "app.py", "app_skeleton_top")
+    app = _load(APP_EXAMPLE / "app.py", "app_example_top")
     app._cache.clear()
     executed = []
 
@@ -1869,6 +2013,9 @@ def test_the_trino_js_app_queries_on_the_server_and_uses_relative_urls():
         assert not url.startswith(("/", "http")), url
     for url in re.findall(r'(?:src|href)="([^"]+)"', page):
         assert not url.startswith(("/", "http")), url
+    # Copied as the start of a Node app and served in a preview before its own page.
+    assert not re.findall(r"(?:fetch|getJSON)\(\s*[`\"']", script)
+    assert "<h1" not in page and "aria-busy" in page
 
 
 # endregion

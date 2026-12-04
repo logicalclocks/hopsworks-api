@@ -352,7 +352,10 @@ A full dashboard (statistics, monitoring history, data sample) is in
 ## Apps built by `/hops app`
 
 `/hops app` turns a description in natural language into a running app from
-[references/app_skeleton/](references/app_skeleton/):
+[references/app_skeleton/](references/app_skeleton/), a blank frame (`app.py` with `/health`, the page and
+the Trino helpers; `static/` with the look, the icon, and marked and DOMPurify for an agent's
+reply in `static/vendor/`). A worked app to read is
+[references/app_example/](references/app_example/):
 
 - **Shape.** A `custom` app: `app.py` (FastAPI) serves a JSON API under `/api`
   and a static UI from `static/` (`index.html`, `app.js` as plain ES modules,
@@ -374,9 +377,34 @@ A full dashboard (statistics, monitoring history, data sample) is in
   `minmax(0, …)` (`grid-template-columns: minmax(0, 1fr)`): a plain `1fr` or
   implicit column grows to its widest content and pushes the page past the right
   edge of the Hopsworks app panel. Check the app at about 900px wide.
+- **Tabs and the question box come from the skeleton.** Underline tabs (`.tabs`,
+  `.tab`) and the question box (`form.ask`) are copied as they are, never rebuilt
+  from buttons or a bare `textarea`: a filled button is an action, not a tab. The
+  skeleton's `static/app.js` selects a tab on click and on the arrow keys, Home and
+  End, and shows the panel its `aria-controls` names; the app listens for `click`
+  on a tab to load its panel.
+- **An agent's reply is Markdown.** The page shows a reply with
+  `renderMarkdown(element, text)` from the skeleton's `static/app.js` (sanitized
+  Markdown, tables and code included), never as text or through `innerHTML`; an
+  app made before it copies the helper and the skeleton's two vendor `<script>`
+  tags in `index.html`.
+
+  ```html
+  <div class="tabs" role="tablist" aria-label="Views">
+    <button class="tab" role="tab" type="button" id="tab-overview" aria-controls="panel-overview" aria-selected="true">Overview</button>
+    <button class="tab" role="tab" type="button" id="tab-ask" aria-controls="panel-ask" aria-selected="false" tabindex="-1">Ask</button>
+  </div>
+  <div role="tabpanel" id="panel-overview" aria-labelledby="tab-overview"></div>
+  <div role="tabpanel" id="panel-ask" aria-labelledby="tab-ask" hidden>
+    <form class="ask">
+      <textarea name="question" aria-label="Question" placeholder="Ask about the data" required></textarea>
+      <button type="submit">Ask</button>
+    </form>
+  </div>
+  ```
 - **The description is the module docstring** of `app.py`, updated on every
   edit, so the next edit starts from what the app is now.
-- **Each request reads only what it returns.** The skeleton's routes query the
+- **Each request reads only what it returns.** The example's routes query the
   feature group through Trino: the latest row per entity with
   `ROW_NUMBER() OVER (PARTITION BY <id> ORDER BY <ts> DESC)`, the top k with
   `ORDER BY ... LIMIT ?`, one entity with `WHERE <id> = ? ORDER BY <ts> DESC
