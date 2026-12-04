@@ -2714,16 +2714,18 @@ def connector_rows(
         raise click.ClickException(f"Could not read connector '{name}': {exc}") from exc
     source_type = _source_type(sc)
 
-    results: list[dict[str, Any]] = []
-    failed = False
-    for table in tables:
-        result = {
+    results: list[dict[str, Any]] = [
+        {
             "table": table,
             "rows": None,
             "field": _ROW_FIELDS.get(source_type),
             "source_type": source_type,
+            "message": f"{table}: not read (Flight busy)",
         }
-        results.append(result)
+        for table in tables
+    ]
+    failed = False
+    for table, result in zip(tables, results, strict=True):
         if source_type not in _ROW_FIELDS:
             result["message"] = (
                 f"{table}: row count unknown (source type {source_type or '?'} "

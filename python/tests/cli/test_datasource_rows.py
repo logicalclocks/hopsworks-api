@@ -313,7 +313,28 @@ def test_rows_timeout_is_busy_and_exits_non_zero(source, monkeypatch):
     finally:
         silent.close()
     assert result.exit_code == 1
-    assert result.output == "slow: row count unknown (Flight busy)\n"
+    assert result.output == (
+        "slow: row count unknown (Flight busy)\nother: not read (Flight busy)\n"
+    )
+    assert len(silent.accepted) == 1
+
+
+def test_rows_timeout_json_lists_every_table(source, monkeypatch):
+    monkeypatch.setattr(ds, "_ROWS_TIMEOUT_SECONDS", 0.5)
+    source("POSTGRESQL")
+    silent = _Silent()
+    try:
+        _install_client(silent.port)
+        result = CliRunner().invoke(
+            cli, ["--json", "datasource", "rows", "src", "slow", "other"]
+        )
+    finally:
+        silent.close()
+    assert result.exit_code == 1
+    assert [(r["table"], r["rows"]) for r in json.loads(result.output)] == [
+        ("slow", None),
+        ("other", None),
+    ]
     assert len(silent.accepted) == 1
 
 
