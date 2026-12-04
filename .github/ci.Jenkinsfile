@@ -2,6 +2,7 @@ def WORKFLOW_RUN_ID = "0"
 def SHORT_SHA = ""
 def REF_LOADTEST_BRANCH = ""
 def WORKFLOW_RUN_URL = ""
+def HOPSWORKS_WHEEL_URL = ""
 
 pipeline {
   agent {
@@ -16,12 +17,22 @@ pipeline {
         checkout scm
       }
     }
+    // The loadtests install this commit's SDK by the URL of its Linux x86_64 wheel.
+    stage('Wheels') {
+      steps {
+        script {
+          sh 'rm -rf dist && rust/packaging/build.sh dist'
+          HOPSWORKS_WHEEL_URL = sh(script: 'rust/packaging/publish.sh dist "$(git rev-parse HEAD)"', returnStdout: true).trim()
+          echo "Wheel: ${HOPSWORKS_WHEEL_URL}"
+        }
+      }
+    }
     stage('Input parameters') {
       steps {
         script {
           SHORT_SHA = sh(script: "git rev-parse --short HEAD", returnStdout: true).trim()
           echo "Short sha: ${SHORT_SHA}"
-          sh "bash .github/workflow_inputs.sh ${SHORT_SHA}"
+          sh "bash .github/workflow_inputs.sh ${SHORT_SHA} ${HOPSWORKS_WHEEL_URL}"
           REF_LOADTEST_BRANCH = sh(script: "cat inputs.json | jq -r '.ref'", returnStdout: true).trim()
           echo "Ref loadtest branch: ${REF_LOADTEST_BRANCH}"
         }

@@ -1,8 +1,9 @@
-// Java/Scala build for the hsfs SDK jars. Split out of the `hopsworks` freestyle job because
-// main and branch-5.1 need JDK 17 (Spark 4.1, avro 1.12.x) while branch-4.* and branch-5.0
-// stay on the controller's Java 8. The controller has no JDK 17 installation, so the build
-// runs in a container the way clusterj-onlinefs and hopsworks-ee already do; the publish step
-// has to run back on `local`, because /opt/repository is the controller's filesystem.
+// Java/Scala build for the hsfs SDK jars, and the Python SDK's wheels (rust/packaging/). Split out
+// of the `hopsworks` freestyle job because main and branch-5.1 need JDK 17 (Spark 4.1, avro
+// 1.12.x) while branch-4.* and branch-5.0 stay on the controller's Java 8. The controller has no
+// JDK 17 installation, so the build runs in a container the way clusterj-onlinefs and
+// hopsworks-ee already do; the publish step has to run back on `local`, because /opt/repository
+// is the controller's filesystem.
 pipeline {
     agent none
 
@@ -64,12 +65,28 @@ pipeline {
             }
         }
 
+        // The SDK wheels of this commit, which SNAPSHOT images and loadtests install by their URL: the
+        // k8s-base-images run this job starts takes them through <branch>.commit.
+        stage('python wheels') {
+            agent { label 'local' }
+            steps {
+                sh 'rm -rf dist && rust/packaging/build.sh dist'
+                stash name: 'wheels', includes: 'dist/*,rust/packaging/publish.sh'
+                script {
+                    env.SDK_COMMIT = sh(returnStdout: true, script: 'git rev-parse HEAD').trim()
+                    env.SDK_BRANCH = env.GIT_BRANCH.replaceFirst('^origin/', '')
+                }
+            }
+        }
+
         stage('publish') {
             agent { label 'local' }
             options { skipDefaultCheckout() }
             steps {
                 deleteDir()
                 unstash 'artifacts'
+                unstash 'wheels'
+                sh 'bash rust/packaging/publish.sh dist "$SDK_COMMIT" "$SDK_BRANCH"'
                 sh '''
                     set -eu
                     DEST=/opt/repository/master

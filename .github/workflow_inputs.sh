@@ -2,6 +2,7 @@
 set -e
 
 SHORT_SHA=$1
+HOPSWORKS_WHEEL_URL=$2
 echo "" > inputs.yaml
 
 
@@ -60,6 +61,7 @@ hopsworks_api_branch=${ghprbSourceBranch} yq '.inputs.hopsworks_api_branch = str
 loadtest_branch=${loadtest_branch} yq '.inputs.loadtest_head_ref = strenv(loadtest_branch)' -i inputs.yaml
 short_sha=$SHORT_SHA yq '.inputs.short_sha = strenv(short_sha)' -i inputs.yaml
 user_repo_api=${ghprbPullAuthorLogin} yq '.inputs.user_repo_api = strenv(user_repo_api)' -i inputs.yaml
+hopsworks_wheel_url=${HOPSWORKS_WHEEL_URL} yq '.inputs.hopsworks_wheel_url = strenv(hopsworks_wheel_url)' -i inputs.yaml
 
 yq -o=json inputs.yaml > inputs.json
 cat inputs.json

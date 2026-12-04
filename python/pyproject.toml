@@ -72,8 +72,6 @@ hopsworks = "hopsworks.cli.main:main"
 
 [project.optional-dependencies]
 python = [
-    # A release pins hopsworks-native to its own version here, a .dev version does not:
-    # rust/check_version.py prints the line.
     "pyarrow>=17.0,<27",
     "confluent-kafka<=2.15.1",
     "fastavro>=1.4.11,<=1.12.1",
@@ -230,11 +228,6 @@ pre-commit = ["pre-commit"]
 docs = [
     "hopsworks-docs[cli]@git+https://github.com/logicalclocks/logicalclocks.github.io.git; python_version ~= '3.13.0'",
 ]
-
-[tool.uv.sources]
-# When a release pins it, development and CI build it from this repository rather than wait for
-# the wheel that the release tag publishes.
-hopsworks-native = { path = "../rust" }
 
 [tool.uv]
 conflicts = [

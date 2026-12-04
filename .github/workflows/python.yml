@@ -240,9 +240,6 @@ jobs:
           cargo clippy --manifest-path rust/Cargo.toml --features python --all-targets -- -D warnings
           cargo test --manifest-path rust/Cargo.toml
 
-      - name: Check the hopsworks-native version and its pin
-        run: python rust/check_version.py
-
       - name: Install dependencies and hopsworks-native
         run: |
           uv sync --extra dev --project python --reinstall-package hopsworks
