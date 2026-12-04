@@ -768,7 +768,7 @@ class VectorServer:
             if reads_rest
             else None
         )
-        # Not with allow_missing: the general assembly fills a missing row's serving keys from the entry (`_echo_entry_keys`), and a read by position would leave them null.
+        # Not with allow_missing: for a view whose timestamps keep the projection above out, the general assembly fills a missing row's serving keys from the entry (`_echo_entry_keys`), and the native read by position would leave them null.
         native_read = (
             self._prepared_native_read(**projection_arguments)
             if reads_rest and not allow_missing
@@ -1090,7 +1090,7 @@ class VectorServer:
             if reads_rest
             else None
         )
-        # Not with allow_missing: the general assembly fills a missing row's serving keys from the entry (`_echo_entry_keys`), and a read by position would leave them null.
+        # Not with allow_missing: for a view whose timestamps keep the projection above out, the general assembly fills a missing row's serving keys from the entry (`_echo_entry_keys`), and the native read by position would leave them null.
         native_read = (
             self._prepared_native_read(**projection_arguments)
             if reads_rest and not allow_missing

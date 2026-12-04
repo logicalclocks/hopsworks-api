@@ -245,6 +245,8 @@ pub enum RestError {
     Status(u16, Vec<u8>, Vec<(String, String)>),
     /// The call ran out of time while it was connecting.
     ConnectTimeout(String),
+    /// The TLS handshake failed, the server's certificate among the causes.
+    Tls(String),
     Timeout(String),
     Transport(String),
 }
@@ -407,6 +409,17 @@ fn transport_error(error: ureq::Error) -> RestError {
         ureq::Error::Timeout(t) => {
             RestError::Timeout(format!("the online store call timed out ({t})"))
         }
+        ureq::Error::Rustls(_) | ureq::Error::Tls(_) | ureq::Error::Pem(_) => {
+            RestError::Tls(error.to_string())
+        }
+        // rustls reports a failed handshake through the stream, as an io::Error around its own.
+        ureq::Error::Io(ref io)
+            if io
+                .get_ref()
+                .is_some_and(|inner| inner.is::<rustls::Error>()) =>
+        {
+            RestError::Tls(error.to_string())
+        }
         other => RestError::Transport(other.to_string()),
     }
 }
@@ -414,6 +427,32 @@ fn transport_error(error: ureq::Error) -> RestError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_tls_handshake_is_a_tls_error() {
+        // A plain HTTP server reached over https: the handshake reads its answer as a corrupt record.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                use std::io::{Read, Write};
+                let mut request = [0u8; 1024];
+                let _ = stream.read(&mut request);
+                let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
+            }
+        });
+        let client = Client::new(
+            &format!("https://127.0.0.1:{port}/0.1.0"),
+            vec![],
+            false,
+            None,
+            Duration::from_secs(5),
+            1,
+        )
+        .unwrap();
+        let error = client.post(true, b"{}", None).unwrap_err();
+        assert!(matches!(error, RestError::Tls(_)), "{error:?}");
+    }
 
     #[test]
     fn a_single_response_without_features_does_not_parse() {
