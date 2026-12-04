@@ -2621,6 +2621,33 @@ def connector_infer_metadata(
         click.echo(f"Suggested description: {inferred.suggested_description}")
 
 
+@datasource_group.command("platform-intelligence")
+@click.pass_context
+def connector_platform_intelligence(ctx: click.Context) -> None:
+    """Say whether platform intelligence is switched on in this cluster.
+
+    Prints `enabled` or `disabled` and calls no model.
+    `infer-metadata` needs it enabled.
+
+    Args:
+        ctx: Click context.
+    """
+    from hopsworks_common.core.variable_api import VariableApi
+
+    session.get_project(ctx)
+    try:
+        answer = VariableApi()._get_variable("platformIntelligenceEnabled")
+    except Exception as exc:  # noqa: BLE001
+        raise click.ClickException(
+            f"Could not read the platform intelligence setting: {exc}"
+        ) from exc
+    enabled = str(answer).strip().lower() == "true"
+    if output.JSON_MODE:
+        output.print_json({"enabled": enabled})
+        return
+    click.echo("enabled" if enabled else "disabled")
+
+
 # region SharePoint
 #
 # A SharePoint data source is not read as tables: its syncs copy library folders
