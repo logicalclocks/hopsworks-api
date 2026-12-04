@@ -46,7 +46,7 @@ import shutil
 import subprocess
 import sys
 import time
-import unicodedata
+import urllib.parse
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -54,16 +54,30 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
+from hsfs.core.source_sync import (
+    MAX_THROTTLED_S,
+    OWNER_FILE,
+    _atomic_write,
+    _execution_liveness,
+    _latest_seq,
+    _Lease,
+    _LeaseHeld,
+    _project_relative,
+    _safe_name,
+    _SyncError,
+    _unique,
+    _write_state,
+)
+from hsfs.core.source_sync import _read_state as _read_any_state
+
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
-    from typing import Self
 
 
 _logger = logging.getLogger(__name__)
 
 STATE_SCHEMA_VERSION = 3
-LEASE_SUFFIX = ".__lease__"
 STRATEGIES = ("FULL_LOAD", "INCREMENTAL_TIMESTAMP")
 # Messages received in the last minute are left to the next run: the service can still be indexing them.
 RUN_HORIZON_MS = 60_000
@@ -86,23 +100,10 @@ THROTTLE_LOG_INTERVAL_S = 60.0
 MAX_RETRY_AFTER_S = 300.0
 # Attempts at a request that fails on the network or with a server error.
 MAX_ATTEMPTS = 8
-# A run that has waited this long on rate limits fails, so a mailbox the service keeps throttling shows as a failed job.
-MAX_THROTTLED_S = 3600.0
 # Longest wait between two retries of a throttled request.
 MAX_RATE_LIMIT_BACKOFF_S = 64.0
-# A lease whose holder cannot be checked is taken over after this long; no sync runs for a day.
-UNVERIFIABLE_LEASE_MS = 24 * 3600_000
-# A run that finds the lease held by an execution that has recorded no progress for this long fails instead of doing nothing.
-# Twice MAX_THROTTLED_S: a holder still within its throttling allowance is not reported.
-STALLED_LEASE_MS = 2 * int(MAX_THROTTLED_S * 1000)
-# A lease that cannot be read is held for this long after it was created or rewritten: its holder can still be writing it.
-LEASE_WRITE_GRACE_MS = 60_000
-# The holder records its progress in the lease at most this often.
-LEASE_TOUCH_INTERVAL_S = 60.0
 # Bytes per read when a message is streamed to a file.
 DOWNLOAD_CHUNK_BYTES = 1024 * 1024
-# UTF-8 bytes; HopsFS names hold 255, and a write first goes to the name plus a 37-byte temporary suffix.
-MAX_FILENAME_LENGTH = 200
 
 # The feature group's columns, in order, with their feature types.
 # `from`, `to` and `date` are SQL keywords, hence the suffixed names.
@@ -132,16 +133,7 @@ COMPACTION_TARGET_BYTES = 192 * 1024 * 1024
 EVENT_TIME = "internal_date"
 
 
-# Names the data source and feature group whose attachments the path holds; written before the first row or file.
-OWNER_FILE = "_sync_owner.json"
-
-
-class _MailSyncError(Exception):
-    """A sync run that cannot continue; its message is shown in the job log."""
-
-
-class _LeaseHeld(_MailSyncError):
-    """Another execution is syncing the same attachments directory."""
+_MailSyncError = _SyncError
 
 
 class _MailSource(Protocol):
@@ -209,6 +201,10 @@ class _RestClient:
         # Seconds this client has held its requests back for rate limits, overlapping pauses counted once.
         self._throttled_s = 0.0
 
+    def _authorization(self) -> str:
+        """The Authorization header of a request: the access token as a bearer token."""
+        return "Bearer " + self._access_token()
+
     def _access_token(self, renew: bool = False) -> str:
         now_ms = int(self._clock() * 1000)
         if (
@@ -228,20 +224,36 @@ class _RestClient:
         params: dict[str, Any] | None = None,
         raw: bool = False,
         to_file: Path | None = None,
+        max_bytes: int | None = None,
     ) -> Any:
         """GET a resource as parsed JSON, its body bytes with `raw`, or True after streaming its body into `to_file`; None when the service answers 404.
 
-        `path` is appended to the base URL unless it is a whole URL, such as a next-page link, which must be under the client's API root.
+        `path` is appended to the base URL unless it is a whole URL, such as a next-page link; either way the URL must be under the client's API root.
+        A body streamed into `to_file` that grows past `max_bytes` is deleted, and the call returns False.
         A rate-limited request is retried, so a throttled sync slows down, until the run has waited `MAX_THROTTLED_S` on rate limits.
         """
-        if path.startswith("https://"):
-            if not path.startswith(self._api_root):
-                raise _MailSyncError(
-                    f"{self.service} returned a link outside {self._api_root}; the sync does not send its token there"
-                )
-            url = path
-        else:
-            url = self._base_url + path
+        return self._request(
+            "get", path, params=params, raw=raw, to_file=to_file, max_bytes=max_bytes
+        )
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        params: dict[str, Any] | None = None,
+        body: Any = None,
+        raw: bool = False,
+        to_file: Path | None = None,
+        max_bytes: int | None = None,
+        absent: tuple[int, ...] = (404,),
+    ) -> Any:
+        """Send a request as `_get` describes, with `body` as its JSON payload; None when the service answers a status in `absent`."""
+        url = path if path.startswith("https://") else self._base_url + path
+        if not _within(url, self._api_root):
+            raise _MailSyncError(
+                f"{self.service} returned a link outside {self._api_root}; the sync does not send its token there"
+            )
+        payload = {} if body is None else {"json": body}
         renewed = False
         attempt = throttled = -1
         while True:
@@ -250,21 +262,16 @@ class _RestClient:
             if pause > 0:
                 self._sleep(pause)
             try:
-                response = self._session.get(
+                response = getattr(self._session, method)(
                     url,
                     params=params,
-                    headers={
-                        **self._headers,
-                        "Authorization": "Bearer " + self._access_token(),
-                    },
+                    headers={**self._headers, "Authorization": self._authorization()},
                     timeout=(10, 60),
                     stream=to_file is not None,
+                    **payload,
                 )
                 if to_file is not None and response.status_code == 200:
-                    with open(to_file, "wb") as f:
-                        for chunk in response.iter_content(DOWNLOAD_CHUNK_BYTES):
-                            f.write(chunk)
-                    return True
+                    return _stream(response, to_file, max_bytes)
             except OSError as e:
                 if attempt >= MAX_ATTEMPTS - 1:
                     raise _MailSyncError(
@@ -275,7 +282,7 @@ class _RestClient:
             status = response.status_code
             if status == 200:
                 return response.content if raw else response.json()
-            if status == 404:
+            if status in absent:
                 return None
             if status == 401 and not renewed:
                 self._access_token(renew=True)
@@ -343,6 +350,47 @@ class _RestClient:
                 f"{self.service} throttled the sync for over {MAX_THROTTLED_S / 60:.0f} minutes; "
                 "the next run resumes from the last upsert"
             )
+
+
+def _stream(response: Any, to_file: Path, max_bytes: int | None) -> bool:
+    """Write a streamed body into `to_file`; False, with the file deleted, once it passes `max_bytes`."""
+    written = 0
+    with open(to_file, "wb") as f:
+        for chunk in response.iter_content(DOWNLOAD_CHUNK_BYTES):
+            written += len(chunk)
+            if max_bytes is not None and written > max_bytes:
+                break
+            f.write(chunk)
+        else:
+            return True
+    response.close()
+    to_file.unlink(missing_ok=True)
+    return False
+
+
+def _within(url: str, root: str) -> bool:
+    """Whether `url` has the scheme, host and port of `root` and a path at or below root's, so a request to it may carry the token.
+
+    A URL with user info, an unparseable port, or a `.` or `..` path segment, even percent-encoded, is never within.
+    """
+    target, base = urllib.parse.urlsplit(url), urllib.parse.urlsplit(root)
+    try:
+        ports = (target.port or 443, base.port or 443)
+    except ValueError:
+        return False
+    if (
+        target.scheme != "https"
+        or base.scheme != "https"
+        or "@" in target.netloc
+        or (target.hostname or "") != (base.hostname or "")
+        or ports[0] != ports[1]
+    ):
+        return False
+    segments = urllib.parse.unquote(target.path).split("/")
+    if "." in segments or ".." in segments:
+        return False
+    prefix = base.path.rstrip("/")
+    return target.path == prefix or target.path.startswith(prefix + "/")
 
 
 def _retry_after(response: Any) -> float | None:
@@ -432,9 +480,6 @@ _TAG = re.compile(r"<[^>]+>")
 _SCRIPT = re.compile(r"<(script|style)\b.*?</\1>", re.IGNORECASE | re.DOTALL)
 _BLANK_LINES = re.compile(r"\n\s*\n\s*\n+")
 _DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
-_UNSAFE_NAME = re.compile(r"[\x00-\x1f\x7f/\\:*?\"<>|]+")
-# HopsFS keeps inode names in a latin1 column (hops.hdfs_inodes.name), and its mount answers EIO for any other character.
-_NOT_LATIN1 = re.compile(r"[^\x00-\xff]+")
 
 
 def _body_text(parsed: email.message.EmailMessage) -> str:
@@ -465,41 +510,6 @@ def _payload(part: email.message.EmailMessage) -> bytes:
         # A message/rfc822 attachment: keep the attached message as it was sent.
         payload = part.as_bytes()
     return payload
-
-
-def _safe_name(name: str) -> str:
-    """A file name that stays inside its directory and that HopsFS can store, whatever the sender called the attachment."""
-    # Mail clients on macOS send decomposed accents (o + U+0308); composed, most of them are latin1.
-    name = unicodedata.normalize("NFC", name)
-    name = _UNSAFE_NAME.sub("_", _NOT_LATIN1.sub("_", name)).strip(" .")
-    if not name:
-        name = "attachment"
-    if len(name.encode()) > MAX_FILENAME_LENGTH:
-        stem, dot, ext = name.rpartition(".")
-        if dot and len(ext) < 16:
-            name = (
-                _utf8_prefix(stem, MAX_FILENAME_LENGTH - len(ext.encode()) - 1)
-                + "."
-                + ext
-            )
-        else:
-            name = _utf8_prefix(name, MAX_FILENAME_LENGTH)
-    return name
-
-
-def _utf8_prefix(text: str, max_bytes: int) -> str:
-    return text.encode()[:max_bytes].decode(errors="ignore")
-
-
-def _unique(name: str, taken: set[str]) -> str:
-    """`name`, or `name-2`, `name-3`... before its extension when an earlier attachment took it."""
-    candidate, n = name, 1
-    stem, dot, ext = name.rpartition(".")
-    while candidate in taken:
-        n += 1
-        candidate = f"{stem}-{n}.{ext}" if dot and stem else f"{name}-{n}"
-    taken.add(candidate)
-    return candidate
 
 
 # endregion
@@ -543,24 +553,6 @@ def _iso_utc(epoch_ms: int) -> str:
         .isoformat(timespec="milliseconds")
         .replace("+00:00", "Z")
     )
-
-
-def _atomic_write(path: Path, content: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + f".{uuid.uuid4().hex}.tmp")
-    tmp.write_bytes(content)
-    _replace(tmp, path)
-
-
-def _replace(source: Path, target: Path) -> None:
-    try:
-        os.replace(source, target)
-    except OSError:
-        # A FUSE mount that cannot rename over an existing file: remove it first.
-        # Only a retry of the same run reaches this, and it rewrites the same content.
-        if target.exists():
-            target.unlink()
-        os.replace(source, target)
 
 
 # endregion
@@ -775,54 +767,8 @@ class _SyncState:
 
 
 def _read_state(directory: Path, state_dir: str) -> tuple[_SyncState | None, int]:
-    """The newest readable state in `directory / state_dir` and its sequence number; (None, 0) when there is none.
-
-    Raises:
-        _MailSyncError: When state versions exist but none can be read.
-            Starting over would copy the whole mailbox again.
-    """
-    states = directory / state_dir
-    if not states.is_dir():
-        return None, 0
-    versions = sorted(
-        (int(p.stem), p)
-        for p in states.iterdir()
-        if p.suffix == ".json" and p.stem.isdigit()
-    )
-    for seq, path in reversed(versions):
-        try:
-            return _SyncState(**json.loads(path.read_text())), seq
-        except (ValueError, TypeError):
-            _logger.warning("Skipping unreadable sync state %s", path.name)
-    if versions:
-        raise _MailSyncError(
-            f"The sync state in {states} cannot be read; run a full load to rebuild it"
-        )
-    return None, 0
-
-
-def _latest_seq(directory: Path, state_dir: str) -> int:
-    """The sequence number of the newest state version, readable or not; 0 when there is none."""
-    states = directory / state_dir
-    if not states.is_dir():
-        return 0
-    return max(
-        (
-            int(p.stem)
-            for p in states.iterdir()
-            if p.suffix == ".json" and p.stem.isdigit()
-        ),
-        default=0,
-    )
-
-
-def _write_state(directory: Path, state_dir: str, state: _SyncState, seq: int) -> None:
-    """Record `state` as version `seq`; earlier versions are pruned only after it is in place."""
-    states = directory / state_dir
-    _atomic_write(states / f"{seq}.json", json.dumps(state.__dict__).encode())
-    for path in states.iterdir():
-        if path.suffix == ".json" and path.stem.isdigit() and int(path.stem) < seq - 1:
-            path.unlink(missing_ok=True)
+    """The newest readable mail sync state in `directory / state_dir` and its sequence number; (None, 0) when there is none."""
+    return _read_any_state(directory, state_dir, _SyncState)
 
 
 # endregion
@@ -866,132 +812,6 @@ class _SyncConfig:
                 f"Unknown loading strategy {sync_config.loading_strategy}"
             )
         return sync_config
-
-
-class _Lease:
-    """Exclusive use of an attachments directory by one execution, recoverable after that execution dies.
-
-    `is_running(holder)` reports whether the holder recorded in an existing lease still runs, or None when it cannot tell.
-    The holder records its progress with `_touch`, and a run that finds a running holder without progress for `STALLED_LEASE_MS` fails.
-    HopsFS has no hard links, so a claim cannot be written whole and then linked into place: it is created empty, then written, and an unreadable lease counts as held for `LEASE_WRITE_GRACE_MS` after it was last written.
-    Progress rewrites the lease in place, never by replacing the file, so there is no moment without a lease for another run to create one in.
-    """
-
-    def __init__(
-        self,
-        target: Path,
-        holder: str,
-        is_running: Callable[[str], bool | None],
-        clock: Callable[[], float] = time.time,
-    ):
-        self._path = target.with_name(target.name + LEASE_SUFFIX)
-        self._holder = holder
-        self._is_running = is_running
-        self._clock = clock
-        self._since = 0
-        self._touched_at = 0.0
-
-    def __enter__(self) -> Self:
-        for _ in range(3):
-            try:
-                fd = os.open(self._path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            except FileExistsError:
-                if self._take_over_stale():
-                    continue
-                raise _LeaseHeld(
-                    f"Another sync of this mailbox is running; remove {self._path} only if it is not"
-                ) from None
-            self._since = self._now_ms()
-            self._touched_at = self._clock()
-            with os.fdopen(fd, "w") as f:
-                f.write(self._claim())
-            return self
-        raise _MailSyncError(f"Could not take the lease {self._path}")
-
-    def _now_ms(self) -> int:
-        return int(self._clock() * 1000)
-
-    def _claim(self) -> str:
-        return json.dumps(
-            {"holder": self._holder, "since": self._since, "progress": self._now_ms()}
-        )
-
-    def _read(self, path: Path) -> dict | None:
-        try:
-            lease = json.loads(path.read_text())
-        except (OSError, ValueError):
-            return None
-        return lease if isinstance(lease, dict) and lease.get("holder") else None
-
-    def _touch(self, force: bool = False) -> None:
-        """Record that the holder is still making progress, at most every `LEASE_TOUCH_INTERVAL_S` unless `force`.
-
-        Raises:
-            _MailSyncError: When the lease file is gone, so this run no longer holds it.
-        """
-        now = self._clock()
-        if not force and now - self._touched_at < LEASE_TOUCH_INTERVAL_S:
-            return
-        try:
-            fd = os.open(self._path, os.O_WRONLY | os.O_TRUNC)
-        except FileNotFoundError:
-            raise _MailSyncError(
-                f"The lease {self._path} was removed while this run held it; another sync may be writing the same directory"
-            ) from None
-        with os.fdopen(fd, "w") as f:
-            f.write(self._claim())
-        self._touched_at = now
-
-    def _take_over_stale(self) -> bool:
-        """Move a stale lease aside and report True, so the caller claims it again; False when the lease is held.
-
-        Raises:
-            _MailSyncError: When the holder runs but has made no progress for `STALLED_LEASE_MS`.
-        """
-        lease = self._read(self._path)
-        now = self._now_ms()
-        if lease is None:
-            try:
-                created_ms = int(self._path.stat().st_mtime * 1000)
-            except FileNotFoundError:
-                return True
-            if now - created_ms < LEASE_WRITE_GRACE_MS:
-                return False
-            # Its creator stopped between creating and writing it.
-            holder, running, since, progress = None, False, created_ms, created_ms
-        else:
-            holder = lease["holder"]
-            running = self._is_running(holder)
-            since = int(lease.get("since") or 0)
-            progress = int(lease.get("progress") or since)
-        if running and now - progress >= STALLED_LEASE_MS:
-            raise _MailSyncError(
-                f"Execution {holder} holds {self._path} but has recorded no progress for over "
-                f"{STALLED_LEASE_MS // 3600_000} hours; stop it if it is stuck"
-            )
-        if running or (running is None and now - since < UNVERIFIABLE_LEASE_MS):
-            return False
-        _logger.info("Taking over the lease of %s, which no longer runs", holder)
-        # Moved aside rather than removed, so that of two runs taking over the same lease only one succeeds.
-        aside = self._path.with_name(f"{self._path.name}.{uuid.uuid4().hex}.stale")
-        try:
-            os.rename(self._path, aside)
-        except FileNotFoundError:
-            return True
-        moved = self._read(aside)
-        if lease is not None and (
-            moved is None or moved.get("since") != lease.get("since")
-        ):
-            # Another run took the lease over and claimed it between the read above and the move: give it back.
-            os.rename(aside, self._path)
-            return False
-        aside.unlink(missing_ok=True)
-        return True
-
-    def __exit__(self, *exc: object) -> None:
-        lease = self._read(self._path)
-        if lease is not None and lease["holder"] == self._holder:
-            self._path.unlink(missing_ok=True)
 
 
 @dataclass
@@ -1361,33 +1181,12 @@ def _advance(
 # region Job entry point
 
 
-def _project_relative(path: str) -> str:
-    return re.sub(r"^(hdfs://[^/]*)?/Projects/[^/]+/", "", path).strip("/")
-
-
 def _token_provider(connector) -> Callable[[], tuple[str, int | None]]:
     def provide() -> tuple[str, int | None]:
         token = connector.get_access_token()
         return token.token, token.expires_at
 
     return provide
-
-
-def _execution_liveness(project, job_name: str) -> Callable[[str], bool | None]:
-    def is_running(holder: str) -> bool | None:
-        if not holder.isdigit():
-            return None
-        try:
-            job = project.get_job_api().get_job(job_name)
-            for execution in job.get_executions():
-                if str(execution.id) == holder:
-                    return execution.success is None
-            return False
-        except Exception:
-            # Unknown, not stale: the lease then falls back to its age.
-            return None
-
-    return is_running
 
 
 def _main(

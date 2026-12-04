@@ -155,6 +155,8 @@ dev = [
     # Serving metrics and spans are recorded only when the deployment image provides these.
     "prometheus-client==0.26.0",
     "opentelemetry-sdk==1.45.1",
+    # The Confluence sync job converts page bodies with it; the python-feature-pipeline image pins the same version.
+    "markdownify==1.2.4",
 ]
 # The Claude Agent SDK and its instrumentor at the versions the agent image
 # installs, for the tests that run the real instrumentor. Not in dev, to keep

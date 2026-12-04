@@ -106,7 +106,7 @@ class TestGmailConnector:
 
     def test_sync_creates_starts_and_schedules_the_job(self, mocker):
         put = mocker.patch(
-            "hsfs.core.storage_connector_api.StorageConnectorApi._put_mail_sync_job"
+            "hsfs.core.storage_connector_api.StorageConnectorApi._put_sync_job"
         )
         job = mocker.MagicMock()
         get = mocker.patch("hopsworks_common.core.job_api.JobApi.get", return_value=job)
@@ -142,7 +142,7 @@ class TestGmailConnector:
 
     def test_daily_runs_at_midnight_utc(self, mocker):
         mocker.patch(
-            "hsfs.core.storage_connector_api.StorageConnectorApi._put_mail_sync_job"
+            "hsfs.core.storage_connector_api.StorageConnectorApi._put_sync_job"
         )
         job = mocker.MagicMock()
         mocker.patch("hopsworks_common.core.job_api.JobApi.get", return_value=job)
@@ -157,7 +157,7 @@ class TestGmailConnector:
 
     def test_sync_without_start_or_schedule_only_saves_the_job(self, mocker):
         mocker.patch(
-            "hsfs.core.storage_connector_api.StorageConnectorApi._put_mail_sync_job"
+            "hsfs.core.storage_connector_api.StorageConnectorApi._put_sync_job"
         )
         job = mocker.MagicMock()
         mocker.patch("hopsworks_common.core.job_api.JobApi.get", return_value=job)
@@ -170,7 +170,7 @@ class TestGmailConnector:
     )
     def test_sync_refuses_unknown_schedules_and_strategies(self, kwargs, mocker):
         put = mocker.patch(
-            "hsfs.core.storage_connector_api.StorageConnectorApi._put_mail_sync_job"
+            "hsfs.core.storage_connector_api.StorageConnectorApi._put_sync_job"
         )
         with pytest.raises(ValueError):
             _connector().sync(**kwargs)
@@ -178,7 +178,7 @@ class TestGmailConnector:
 
     def test_list_sync_jobs(self, mocker):
         mocker.patch(
-            "hsfs.core.storage_connector_api.StorageConnectorApi._get_mail_sync_jobs",
+            "hsfs.core.storage_connector_api.StorageConnectorApi._get_sync_jobs",
             return_value=[
                 {
                     "jobName": "nightly",

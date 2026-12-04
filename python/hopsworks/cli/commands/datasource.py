@@ -124,6 +124,13 @@ _INFO_FIELDS: dict[str, tuple[tuple[str, str], ...]] = {
         ("Folder name", "folder_name"),
         ("Service account", "service_account_email"),
     ),
+    "CONFLUENCE": (
+        ("Deployment", "deployment"),
+        ("URL", "base_url"),
+        ("Username", "username"),
+        ("Cloud ID", "cloud_id"),
+        ("Credentials set", "credentials_set"),
+    ),
 }
 
 
@@ -730,6 +737,14 @@ def _check_outlook(v: dict[str, Any]) -> str | None:
     return _needs(v, "--auth-type CLIENT_CREDENTIALS", "--client-secret") or _refuses(
         v, "--auth-type CLIENT_CREDENTIALS", "--refresh-token"
     )
+
+
+def _check_confluence(v: dict[str, Any]) -> str | None:
+    if not (v.get(_dest("--url")) or "").lower().startswith("https://"):
+        return "--url takes the https:// URL of the Confluence site or server."
+    if v["deployment"] == "CLOUD":
+        return _needs(v, "--deployment CLOUD", "--username")
+    return _refuses(v, "--deployment DATA_CENTER", "--username")
 
 
 def _check_bigquery(v: dict[str, Any]) -> str | None:
@@ -1651,6 +1666,39 @@ _SPECS: dict[str, _Spec] = {
         ),
         check=_check_outlook,
     ),
+    "confluence": _Spec(
+        "featurestoreConfluenceConnectorDTO",
+        "CONFLUENCE",
+        "Register a Confluence Cloud site or Data Center server. Mirror its spaces into a feature group with `hops datasource sync`.",
+        (
+            _Opt(
+                "--deployment",
+                "deployment",
+                "CLOUD for a Confluence Cloud site, DATA_CENTER for a Confluence Data Center 7.9+ server.",
+                required=True,
+                choices=("CLOUD", "DATA_CENTER"),
+            ),
+            _Opt(
+                "--url",
+                "baseUrl",
+                "Site URL, e.g. https://example.atlassian.net, or the Data Center server URL with its context path.",
+                required=True,
+            ),
+            _Opt(
+                "--username",
+                "username",
+                "Email address of the Cloud account the API token belongs to; Cloud only.",
+            ),
+            _Opt(
+                "--token",
+                "token",
+                "API token (Cloud) or personal access token (Data Center).",
+                required=True,
+                secret=True,
+            ),
+        ),
+        check=_check_confluence,
+    ),
     "bigquery": _Spec(
         "featurestoreBigqueryConnectorDTO",
         "BIGQUERY",
@@ -2331,13 +2379,14 @@ def connector_databases(ctx: click.Context, name: str) -> None:
 @click.argument("name")
 @click.option(
     "--feature-group",
-    help="Feature group to upsert the emails into; defaults to one named after the mailbox, "
-    "e.g. jane_doe_gmails for jane.doe@gmail.com or jane_doe_outlooks for jane.doe@outlook.com.",
+    help="Feature group to upsert into; defaults to one named after the mailbox, "
+    "e.g. jane_doe_gmails for jane.doe@gmail.com or jane_doe_outlooks for jane.doe@outlook.com, "
+    "or <data source>_pages for Confluence.",
 )
 @click.option(
     "--attachments-path",
-    help="Directory inside a dataset for attachment files; defaults to Resources/gmail/<feature group> "
-    "or Resources/outlook/<feature group>.",
+    help="Directory inside a dataset for attachment files; defaults to Resources/gmail/<feature group>, "
+    "Resources/outlook/<feature group> or Resources/confluence/<feature group>.",
 )
 @click.option(
     "--query", help="Gmail search query, as typed in the Gmail search box; Gmail only."
@@ -2354,9 +2403,32 @@ def connector_databases(ctx: click.Context, name: str) -> None:
     type=click.Choice(["INCREMENTAL_TIMESTAMP", "FULL_LOAD"], case_sensitive=False),
     default="INCREMENTAL_TIMESTAMP",
     show_default=True,
-    help="INCREMENTAL_TIMESTAMP adds new messages; FULL_LOAD copies them all again and removes the rest.",
+    help="Gmail and Outlook: INCREMENTAL_TIMESTAMP adds new messages; FULL_LOAD copies them all again and removes the rest.",
 )
 @click.option("--start-date", help="Earliest receive time to copy, e.g. 2026-01-01.")
+@click.option(
+    "--space",
+    "spaces",
+    multiple=True,
+    help="Confluence space key to mirror, e.g. ENG; repeatable, up to 50. "
+    "'hops datasource spaces' lists them.",
+)
+@click.option(
+    "--no-blog-posts", is_flag=True, help="Confluence: copy pages only, not blog posts."
+)
+@click.option(
+    "--no-attachments", is_flag=True, help="Confluence: do not write attachment files."
+)
+@click.option(
+    "--full-load",
+    is_flag=True,
+    help="Confluence: fetch every page on every run instead of the changed ones.",
+)
+@click.option(
+    "--full-refresh-days",
+    type=click.IntRange(1, 90),
+    help="Confluence: days after which an incremental run fetches every page again; 7 by default.",
+)
 @click.option(
     "--schedule",
     type=click.Choice(["hourly", "daily"], case_sensitive=False),
@@ -2364,7 +2436,7 @@ def connector_databases(ctx: click.Context, name: str) -> None:
 )
 @click.option(
     "--job-name",
-    help="Job name; defaults to <data source>_gmail_sync or _outlook_sync.",
+    help="Job name; defaults to <data source>_gmail_sync, _outlook_sync or _confluence_sync.",
 )
 @click.option("--environment", help="Python environment for the job.")
 @click.option(
@@ -2380,46 +2452,103 @@ def connector_sync(
     labels: tuple[str, ...],
     strategy: str,
     start_date: str | None,
+    spaces: tuple[str, ...],
+    no_blog_posts: bool,
+    no_attachments: bool,
+    full_load: bool,
+    full_refresh_days: int | None,
     schedule: str | None,
     job_name: str | None,
     environment: str | None,
     start: bool,
 ) -> None:
-    """Create or update a job that copies a Gmail or Outlook data source into a Delta feature group.
+    """Create or update a job that copies a Gmail, Outlook or Confluence data source into a Delta feature group.
 
     Args:
         ctx: Click context.
-        name: Gmail or Outlook data source name.
+        name: Gmail, Outlook or Confluence data source name.
         feature_group: Feature group name.
         attachments_path: Directory for attachment files.
         query: Gmail search query.
         labels: Gmail label ids or Outlook folder ids; a message in any of them is copied.
-        strategy: INCREMENTAL_TIMESTAMP or FULL_LOAD.
+        strategy: INCREMENTAL_TIMESTAMP or FULL_LOAD, for Gmail and Outlook.
         start_date: Earliest receive time to copy.
+        spaces: Confluence space keys.
+        no_blog_posts: Leave Confluence blog posts out.
+        no_attachments: Write no Confluence attachment files.
+        full_load: Fetch every Confluence page on every run.
+        full_refresh_days: Days after which an incremental Confluence run fetches every page again.
         schedule: hourly or daily.
         job_name: Job name.
         environment: Python environment for the job.
         start: Start a run now when True.
     """
-    from hsfs.storage_connector import OutlookConnector
+    from hsfs.storage_connector import ConfluenceConnector, OutlookConnector
 
+    confluence_flags = {
+        "--space": bool(spaces),
+        "--no-blog-posts": no_blog_posts,
+        "--no-attachments": no_attachments,
+        "--full-load": full_load,
+        "--full-refresh-days": full_refresh_days is not None,
+    }
+    mail_flags = {
+        "--query": bool(query),
+        "--label": bool(labels),
+        "--start-date": bool(start_date),
+        "--strategy": ctx.get_parameter_source("strategy")
+        is not ParameterSource.DEFAULT,
+    }
     fs = session.get_feature_store(ctx)
     try:
         data_source = fs.get_data_source(name)
-        if isinstance(data_source.storage_connector, OutlookConnector):
+        connector = data_source.storage_connector
+        is_confluence = isinstance(connector, ConfluenceConnector)
+        refused = [
+            flag
+            for flag, given in (
+                mail_flags if is_confluence else confluence_flags
+            ).items()
+            if given
+        ]
+        if refused:
+            kind = "Gmail and Outlook" if is_confluence else "Confluence"
+            raise click.ClickException(
+                f"{', '.join(refused)} only applies to {kind} data sources"
+            )
+        if is_confluence:
+            if not spaces:
+                raise click.ClickException(
+                    "Choose the spaces to mirror with --space; 'hops datasource spaces' lists them"
+                )
+            selection = {
+                "spaces": list(spaces),
+                "include_blog_posts": not no_blog_posts,
+                "include_attachments": not no_attachments,
+                "sync_mode": "FULL_LOAD" if full_load else "INCREMENTAL",
+                "full_refresh_days": full_refresh_days or 7,
+            }
+        elif isinstance(connector, OutlookConnector):
             if query:
                 raise click.ClickException(
                     "--query is Gmail only; select Outlook messages with --label folder ids"
                 )
-            selection = {"folders": list(labels)}
+            selection = {
+                "folders": list(labels),
+                "loading_strategy": strategy.upper(),
+                "initial_value": start_date,
+            }
         else:
-            selection = {"query": query, "labels": list(labels)}
+            selection = {
+                "query": query,
+                "labels": list(labels),
+                "loading_strategy": strategy.upper(),
+                "initial_value": start_date,
+            }
         job = data_source.sync(
             feature_group_name=feature_group,
             attachments_path=attachments_path,
             **selection,
-            loading_strategy=strategy.upper(),
-            initial_value=start_date,
             schedule=schedule,
             job_name=job_name,
             environment=environment,
@@ -2436,6 +2565,39 @@ def connector_sync(
         f"Sync job {job.name} saved"
         + (" and running" if start else "")
         + (f", scheduled {schedule}" if schedule else "")
+    )
+
+
+@datasource_group.command("spaces")
+@click.argument("name")
+@click.option("--key", help="A space key, to check that the token can read that space.")
+@click.pass_context
+def connector_spaces(ctx: click.Context, name: str, key: str | None) -> None:
+    """List the Confluence spaces a data source's token can read, which a sync can select.
+
+    Args:
+        ctx: Click context.
+        name: Confluence data source name.
+        key: Space key to look up.
+    """
+    from hsfs.storage_connector import ConfluenceConnector
+
+    fs = session.get_feature_store(ctx)
+    try:
+        sc = fs.get_data_source(name).storage_connector
+        if not isinstance(sc, ConfluenceConnector):
+            raise click.ClickException(f"{name} is not a Confluence data source")
+        spaces = sc.get_spaces(key=key)
+    except click.ClickException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise click.ClickException(f"Could not list spaces: {exc}") from exc
+    if output.JSON_MODE:
+        output.print_json(spaces)
+        return
+    output.print_table(
+        ["KEY", "NAME", "TYPE"],
+        [[s.get("key"), s.get("name"), s.get("type")] for s in spaces],
     )
 
 
@@ -2470,11 +2632,11 @@ def connector_labels(ctx: click.Context, name: str) -> None:
 @click.argument("name")
 @click.pass_context
 def connector_sync_jobs(ctx: click.Context, name: str) -> None:
-    """List the sync jobs of a Gmail or Outlook data source.
+    """List the sync jobs of a Gmail, Outlook or Confluence data source.
 
     Args:
         ctx: Click context.
-        name: Gmail or Outlook data source name.
+        name: Gmail, Outlook or Confluence data source name.
     """
     fs = session.get_feature_store(ctx)
     try:
@@ -2482,7 +2644,7 @@ def connector_sync_jobs(ctx: click.Context, name: str) -> None:
         jobs = sc.list_sync_jobs()
     except AttributeError as exc:
         raise click.ClickException(
-            f"{name} is not a Gmail or Outlook data source"
+            f"{name} is not a Gmail, Outlook or Confluence data source"
         ) from exc
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Could not list sync jobs: {exc}") from exc
@@ -2493,7 +2655,7 @@ def connector_sync_jobs(ctx: click.Context, name: str) -> None:
                     "job": j.job_name,
                     "featureGroup": j.feature_group_name,
                     "attachments": j.path,
-                    "strategy": j.loading_strategy,
+                    "strategy": _sync_strategy(j),
                 }
                 for j in jobs
             ]
@@ -2501,8 +2663,13 @@ def connector_sync_jobs(ctx: click.Context, name: str) -> None:
         return
     output.print_table(
         ["JOB", "FEATURE GROUP", "ATTACHMENTS", "STRATEGY"],
-        [[j.job_name, j.feature_group_name, j.path, j.loading_strategy] for j in jobs],
+        [[j.job_name, j.feature_group_name, j.path, _sync_strategy(j)] for j in jobs],
     )
+
+
+def _sync_strategy(job: Any) -> str | None:
+    """A mail sync job's loading strategy, or a Confluence sync job's mode."""
+    return getattr(job, "loading_strategy", None) or getattr(job, "sync_mode", None)
 
 
 @datasource_group.command("tables")
