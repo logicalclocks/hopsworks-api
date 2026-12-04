@@ -33,6 +33,16 @@ hops datasource list                 # configured connectors
 hops datasource info <connector>     # detail for one
 ```
 
+## Row estimate
+
+`hops datasource rows` prints a table's row count from the source's own statistics (one catalog read per table, never a COUNT), at most 5 tables per command, 20 s each. Name a schema as `schema.table`.
+
+```bash
+hops datasource rows <connector-name> <table>... [--database <db>] [--json]
+```
+
+`row count unknown` (no statistic, a view, a Postgres table never analyzed, a source type without one) means the table may be large. `not found in <connector>` and `(Flight busy)` exit non-zero.
+
 ## Infer metadata (platform intelligence)
 
 Use platform intelligence to (1) select the primary key and event_time columns and (2) write column descriptions for the mounted/ingested feature group. It returns, per column, a suggested snake_case feature name, an offline data type, and a one-line description, plus a suggested primary key and event-time column.

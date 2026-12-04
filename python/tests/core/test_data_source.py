@@ -686,3 +686,27 @@ class TestDataSourceTags:
         ds = data_source.DataSource(table="t")
 
         assert ds.missing_mandatory_tags == []
+
+
+class TestGetMetadataTimeout:
+    def _call(self, mocker, **kwargs):
+        client_mock = MagicMock()
+        client_mock._project_id = 119
+        client_mock._send_request.return_value = [{"n_live_tup": "1"}]
+        mocker.patch("hopsworks_common.client._get_instance", return_value=client_mock)
+        sc = storage_connector.SqlConnector(1, "pg", 67, database_type="POSTGRESQL")
+        ds = data_source.DataSource(table="t", storage_connector=sc)
+        result = data_source_api.DataSourceApi()._get_metadata(ds, **kwargs)
+        return result, client_mock._send_request
+
+    def test_default_sends_no_timeout(self, mocker):
+        result, send = self._call(mocker)
+
+        assert result == [{"n_live_tup": "1"}]
+        assert "timeout" not in send.call_args.kwargs
+
+    def test_timeout_reaches_the_request(self, mocker):
+        _, send = self._call(mocker, timeout=20)
+
+        assert send.call_args.kwargs["timeout"] == 20
+        assert send.call_args.args[1][-2:] == ["data_source", "metadata"]

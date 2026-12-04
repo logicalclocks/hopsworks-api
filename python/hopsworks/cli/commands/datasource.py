@@ -2621,6 +2621,154 @@ def connector_infer_metadata(
         click.echo(f"Suggested description: {inferred.suggested_description}")
 
 
+# The row-count field of the source's own catalog, by source type (the SQL
+# connectors by database type). The backend returns the catalog row as is.
+_ROW_FIELDS = {
+    "BIGQUERY": "row_count",
+    "REDSHIFT": "tbl_rows",
+    "SNOWFLAKE": "ROW_COUNT",
+    "ORACLE": "NUM_ROWS",
+    "POSTGRESQL": "n_live_tup",
+    "CLICKHOUSE": "total_rows",
+    "MYSQL": "TABLE_ROWS",
+}
+_ROWS_MAX_TABLES = 5
+# Flight queues a call for up to 600 s behind a busy slot; a catalog read takes
+# about 1 s, so a call past this is waiting for a slot.
+_ROWS_TIMEOUT_SECONDS = 20
+
+
+def _source_type(sc: Any) -> str:
+    """The row-field key of a connector: its database type for SQL, else its type."""
+    kind = str(getattr(sc, "type", None) or "").upper()
+    if kind == "SQL":
+        kind = str(getattr(sc, "database_type", None) or "").upper()
+    return kind
+
+
+def _field_value(entry: dict[str, Any], field: str) -> Any:
+    lowered = {str(k).lower(): v for k, v in entry.items()}
+    return lowered.get(field.lower())
+
+
+def _row_estimate(source_type: str, metadata: Any) -> tuple[int | None, str | None]:
+    """The row count and the date the source last analyzed the table, from a metadata answer.
+
+    The count is None when the field is missing or not an integer, and for a
+    Postgres table that was never analyzed, whose count of 0 means nothing.
+    """
+    field = _ROW_FIELDS[source_type]
+    entry = metadata[0] if isinstance(metadata, list) else metadata
+    if not isinstance(entry, dict):
+        return None, None
+    analyzed = None
+    if source_type == "POSTGRESQL":
+        analyzed_at = [
+            str(v)
+            for v in (
+                _field_value(entry, "last_analyze"),
+                _field_value(entry, "last_autoanalyze"),
+            )
+            if v
+        ]
+        if not analyzed_at:
+            return None, None
+        analyzed = max(analyzed_at)
+    try:
+        return int(str(_field_value(entry, field)).strip()), analyzed
+    except ValueError:
+        return None, analyzed
+
+
+@datasource_group.command("rows")
+@click.argument("name")
+@click.argument("tables", nargs=-1, required=True)
+@click.option("--database", help="Database the tables live in (connector-dependent).")
+@click.pass_context
+def connector_rows(
+    ctx: click.Context, name: str, tables: tuple[str, ...], database: str | None
+) -> None:
+    """Print a table's row estimate from the source's own statistics.
+
+    One catalog read per table (never a COUNT), at most 5 tables, no retry,
+    20 seconds each. An unknown count (no statistic, a view, a Postgres table
+    never analyzed) means the table may be large. A table not found, or a
+    source too busy to answer, exits non-zero.
+
+    Args:
+        ctx: Click context.
+        name: Connector name.
+        tables: Table names, at most 5; `schema.table` names the schema.
+        database: Database that contains the tables.
+    """
+    import requests
+    from hsfs.core.data_source import DataSource
+    from hsfs.core.data_source_api import DataSourceApi
+
+    if len(tables) > _ROWS_MAX_TABLES:
+        raise click.UsageError(f"At most {_ROWS_MAX_TABLES} tables per command.")
+    fs = session.get_feature_store(ctx)
+    try:
+        sc = fs.get_data_source(name).storage_connector
+    except Exception as exc:  # noqa: BLE001
+        raise click.ClickException(f"Could not read connector '{name}': {exc}") from exc
+    source_type = _source_type(sc)
+
+    results: list[dict[str, Any]] = []
+    failed = False
+    for table in tables:
+        result = {
+            "table": table,
+            "rows": None,
+            "field": _ROW_FIELDS.get(source_type),
+            "source_type": source_type,
+        }
+        results.append(result)
+        if source_type not in _ROW_FIELDS:
+            result["message"] = (
+                f"{table}: row count unknown (source type {source_type or '?'} "
+                "has no row statistic)"
+            )
+            continue
+        group, _, bare = table.rpartition(".")
+        source = DataSource(
+            table=bare, group=group or None, database=database, storage_connector=sc
+        )
+        try:
+            metadata = DataSourceApi()._get_metadata(
+                source, timeout=_ROWS_TIMEOUT_SECONDS
+            )
+        except requests.exceptions.Timeout:
+            result["message"] = f"{table}: row count unknown (Flight busy)"
+            failed = True
+            break
+        except Exception as exc:  # noqa: BLE001
+            raise click.ClickException(f"{table}: metadata failed: {exc}") from exc
+        if not metadata:
+            result["message"] = f"{table}: not found in {name}"
+            failed = True
+            continue
+        rows, analyzed = _row_estimate(source_type, metadata)
+        if rows is None:
+            result["message"] = f"{table}: row count unknown"
+            continue
+        result["rows"] = rows
+        as_of = f", as of {analyzed}" if analyzed else ""
+        result["message"] = (
+            f"{table}: about {rows} rows "
+            f"({result['field']} from the source's statistics{as_of})"
+        )
+
+    if output.JSON_MODE:
+        payload = [{k: v for k, v in r.items() if k != "message"} for r in results]
+        output.print_json(payload[0] if len(payload) == 1 else payload)
+    else:
+        for r in results:
+            click.echo(r["message"])
+    if failed:
+        ctx.exit(1)
+
+
 # region SharePoint
 #
 # A SharePoint data source is not read as tables: its syncs copy library folders

@@ -113,6 +113,7 @@ hops datasource databases acme_snowflake
 hops datasource tables acme_snowflake --database BILLING
 hops datasource preview acme_snowflake                                   # a small sample through the connector
 hops datasource infer-metadata acme_snowflake INVOICES --database BILLING  # primary key, event time, descriptions, when the cluster has it
+hops datasource rows acme_snowflake INVOICES --database BILLING          # row estimate from the source's statistics, never a COUNT
 ```
 
 ## Route 3: a file or a URL
