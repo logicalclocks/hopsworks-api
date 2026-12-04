@@ -801,7 +801,7 @@ def fg_insert(
         if file_path and Path(file_path).suffix.lower() == ".csv":
             df = pd.read_csv(file_path, dtype=str)
         else:
-            data = Path(file_path).read_text() if file_path else sys.stdin.read()
+            data = _json_input(file_path)
             if not data.strip():
                 raise click.ClickException(
                     "No data provided. Pass --file, --generate N, or pipe JSON on stdin."
@@ -828,6 +828,30 @@ def fg_insert(
         output.info("Materialization job: %s", getattr(job, "name", "?"))
     if output.JSON_MODE:
         output.print_json({"rows": len(df), "feature_group": getattr(fg, "name", name)})
+
+
+def _json_input(file_path: str | None) -> str:
+    """The JSON text of `file_path`, or of standard input when there is no file.
+
+    JSON is UTF-8 on every platform, so Windows does not read it in its ANSI code page.
+    A file may start with a byte order mark, which Windows editors write.
+
+    Args:
+        file_path: The JSON file, or None for standard input.
+
+    Returns:
+        The text.
+
+    Raises:
+        click.ClickException: If the input is not UTF-8.
+    """
+    try:
+        if file_path:
+            return Path(file_path).read_text(encoding="utf-8-sig")
+        return sys.stdin.read()
+    except UnicodeDecodeError as exc:
+        source = file_path or "Standard input"
+        raise click.ClickException(f"{source} is not UTF-8 text: {exc}") from exc
 
 
 def _conform_to_schema(df: Any, fg: Any) -> Any:

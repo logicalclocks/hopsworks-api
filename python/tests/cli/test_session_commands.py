@@ -509,6 +509,24 @@ def test_pull_restores_a_transcript_push_renamed_aside(env):
     assert (env.local / "sid1.jsonl").read_text() == "a\nb\n"
 
 
+def test_pull_keeps_the_transcripts_bytes(env):
+    # 🔍 holds the byte 0x8d, which Windows' cp1252 cannot decode; \xff is not UTF-8 at all.
+    transcript = '{"m": "Łódź 🔍 ✓"}\r\n'.encode() + b'{"m": "\xff"}\n'
+    env.stage("sid1", "", baton=None)
+    download = env.store.api.download.side_effect
+
+    def download_bytes(path, local_path=None, **kwargs):
+        if path != f"{env.dest}/sid1.jsonl":
+            return download(path, local_path=local_path, **kwargs)
+        Path(local_path).write_bytes(transcript)
+        return local_path
+
+    env.store.api.download.side_effect = download_bytes
+    result = invoke("session", "pull")
+    assert result.exit_code == 0, result.output
+    assert (env.local / "sid1.jsonl").read_bytes() == transcript
+
+
 def test_pull_text_names_the_parked_side_and_the_git_flow(env):
     env.stage(
         "sid1",

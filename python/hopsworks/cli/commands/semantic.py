@@ -1562,7 +1562,8 @@ def connect_cmd(ctx: click.Context, name: str, ca_path: str | None) -> None:
     """Print how a dbt Semantic Layer client reaches a semantic project: the URLs, and export lines for dbt-sl-sdk.
 
     The export lines go to stdout and the rest to stderr, so
-    `eval "$(hops semantic connect sales)"` sets the variables. The client also needs
+    `eval "$(hops semantic connect sales)"` sets the variables. On Windows they are PowerShell
+    lines, for `hops semantic connect sales | Invoke-Expression`. The client also needs
     the Hopsworks host and an API key with the FEATURESTORE and TRINO scopes.
     GraphQL serves metadata and compileSql; queries run over Arrow Flight SQL (ADBC, JDBC).
 
@@ -1582,7 +1583,15 @@ def connect_cmd(ctx: click.Context, name: str, ca_path: str | None) -> None:
     if info["ca_path"]:
         output.info("CA certificate: %s", info["ca_path"])
     for key, value in info["env"].items():
-        click.echo(f"export {key}={shlex.quote(str(value))}")
+        click.echo(_env_line(key, str(value)))
+
+
+def _env_line(key: str, value: str) -> str:
+    """A line that sets the variable `key` to `value` in the user's shell: PowerShell on Windows."""
+    if output.WINDOWS:
+        quoted = value.replace("'", "''")
+        return f"$env:{key} = '{quoted}'"
+    return f"export {key}={shlex.quote(value)}"
 
 
 # endregion
@@ -2223,7 +2232,13 @@ def _sh(
     """
     try:
         return subprocess.run(
-            args, cwd=cwd, capture_output=True, text=True, timeout=timeout, check=False
+            args,
+            cwd=cwd,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
         )
     except FileNotFoundError:
         return subprocess.CompletedProcess(args, 127, "", f"{args[0]}: not found")

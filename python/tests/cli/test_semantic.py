@@ -8,6 +8,7 @@ from unittest import mock
 import pandas as pd
 import pytest
 from click.testing import CliRunner
+from hopsworks.cli import output
 from hopsworks.cli.main import cli
 from hopsworks_common.client.exceptions import (
     JobExecutionException,
@@ -1224,7 +1225,8 @@ class TestConnect:
         "ca_path": "/tmp/ca dir/ca.pem",
     }
 
-    def test_stdout_is_only_export_lines(self, sales):
+    def test_stdout_is_only_export_lines(self, sales, monkeypatch):
+        monkeypatch.setattr(output, "WINDOWS", False)
         sales.connection_info.return_value = self.INFO
 
         result = _run("connect", "sales", "--ca-path", "/tmp/ca dir/ca.pem")

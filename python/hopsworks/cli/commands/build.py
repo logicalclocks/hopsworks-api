@@ -842,12 +842,16 @@ def _repository_choice(cwd: Path) -> str:
     """
     if _in_hopsworks_home(cwd):
         return "new"
-    origin = subprocess.run(
-        ["git", "-C", str(cwd), "remote", "get-url", "origin"],
-        capture_output=True,
-        text=True,
-        check=False,
-    ).stdout.strip()
+    try:
+        origin = subprocess.run(
+            ["git", "-C", str(cwd), "remote", "get-url", "origin"],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        ).stdout.strip()
+    except OSError:  # No git installed, as is common on Windows.
+        origin = ""
     options = [("A new private GitHub repository", "created when the build starts")]
     if origin:
         options.insert(0, (f"This repository ({origin})", "recommended"))

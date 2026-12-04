@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import tempfile
+import tokenize
 from pathlib import Path
 from typing import Any
 
@@ -96,10 +97,10 @@ def transformation_create(
     if file_path and code:
         raise click.UsageError("Provide --file or --code, not both.")
 
-    source = Path(file_path).read_text() if file_path else (code or "")
     try:
+        source = _read_source(file_path) if file_path else (code or "")
         tree = ast.parse(source)
-    except SyntaxError as exc:
+    except (SyntaxError, UnicodeDecodeError) as exc:
         raise click.ClickException(f"Invalid Python source: {exc}") from exc
 
     fn_name = _single_udf_name(tree)
@@ -159,6 +160,12 @@ def _single_udf_name(tree: ast.Module) -> str:
             f"Multiple @udf functions found ({', '.join(names)}); expected exactly one."
         )
     return names[0]
+
+
+def _read_source(file_path: str) -> str:
+    """Read a Python file as Python does: UTF-8, unless the file declares another encoding."""
+    with tokenize.open(file_path) as source_file:
+        return source_file.read()
 
 
 def _load_udf(source: str, fn_name: str, origin: str) -> Any:

@@ -13,7 +13,7 @@ from hopsworks.cli.commands import analytics, mlsystem
 from hopsworks.cli.main import cli
 from hopsworks_common.core import env_var_api, factory_api
 
-from tests.cli.helpers import run_git
+from tests.cli.helpers import run_git, without_git
 
 
 def _definition(fields: list, **extra) -> dict:
@@ -431,7 +431,12 @@ def test_a_change_with_nothing_to_choose_from_says_so(tmp_path, factory):
     )
 
 
-def test_an_answers_file_change_skips_the_questions(tmp_path, factory):
+@pytest.mark.parametrize("git", [True, False], ids=["git", "no-git"])
+def test_an_answers_file_change_skips_the_questions(
+    tmp_path, factory, monkeypatch, git
+):
+    if not git:
+        without_git(monkeypatch, tmp_path)
     factory.definition = _definition([SLUG], changes=[CHANGE])
     target = _recorded(tmp_path, outputs={"weeks": [{"name": "w1"}]})
     answers = tmp_path / "answers.json"

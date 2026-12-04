@@ -9,7 +9,9 @@ so that stdout contains only the machine-readable payload.
 from __future__ import annotations
 
 import builtins
+import codecs
 import contextlib
+import io
 import json
 import math
 import os
@@ -27,12 +29,38 @@ if TYPE_CHECKING:
 
 JSON_MODE: bool = False
 
+# Whether the CLI runs on Windows, where processes and shells work differently.
+WINDOWS: bool = os.name == "nt"
+
 _RESET = "\033[0m"
 _BOLD = "\033[1m"
 _DIM = "\033[2m"
 _GREEN = "\033[32m"
 _YELLOW = "\033[33m"
 _RED = "\033[31m"
+
+
+def use_utf8_streams() -> None:
+    """Read and write the standard streams as UTF-8, whatever the platform's code page.
+
+    On Windows a stream redirected to a pipe or a file uses the ANSI code page, such as cp1252,
+    which has no arrows or check marks: printing one would fail after the command did its work,
+    and JSON piped in would be misread. A console reads and writes Unicode already, and
+    PYTHONIOENCODING, when set, decides.
+    """
+    if os.environ.get("PYTHONIOENCODING"):
+        return
+    # Standard input skips a byte order mark, which Windows PowerShell 5.1 writes before UTF-8.
+    for stream, encoding in (
+        (sys.stdin, "utf-8-sig"),
+        (sys.stdout, "utf-8"),
+        (sys.stderr, "utf-8"),
+    ):
+        if not isinstance(stream, io.TextIOWrapper):
+            continue
+        if codecs.lookup(stream.encoding).name == "utf-8":
+            continue
+        stream.reconfigure(encoding=encoding, errors=stream.errors)
 
 
 def _tty() -> bool:

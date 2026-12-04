@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import signal
 from unittest import mock
 
 import click
@@ -289,6 +290,7 @@ def test_a_launched_build_replaces_this_process_in_the_layer_directory(
     target.mkdir()
     system_doc.create(target, {"layer": {"kind": "silver"}})
     monkeypatch.delenv("TMUX", raising=False)
+    monkeypatch.setattr(output, "WINDOWS", False)
     monkeypatch.setattr(analytics.shutil, "which", lambda name: f"/bin/{name}")
     chdir, execvpe = mock.Mock(), mock.Mock()
     monkeypatch.setattr(analytics.os, "chdir", chdir)
@@ -301,3 +303,32 @@ def test_a_launched_build_replaces_this_process_in_the_layer_directory(
     assert yaml.safe_load((target / "system.yaml").read_text()) == {
         "layer": {"kind": "silver"}
     }
+
+
+def test_a_launched_build_on_windows_runs_claude_and_exits_with_its_code(
+    tmp_path, monkeypatch
+):
+    target = tmp_path / "orders-silver"
+    target.mkdir()
+    system_doc.create(target, {"layer": {"kind": "silver"}})
+    monkeypatch.delenv("TMUX", raising=False)
+    monkeypatch.setattr(output, "WINDOWS", True)
+    claude = r"C:\npm\claude.cmd"
+    monkeypatch.setattr(analytics.shutil, "which", lambda name: claude)
+    chdir, execvpe = mock.Mock(), mock.Mock()
+    run = mock.Mock(return_value=mock.Mock(returncode=3))
+    handle = mock.Mock()
+    monkeypatch.setattr(analytics.os, "chdir", chdir)
+    monkeypatch.setattr(analytics.os, "execvpe", execvpe)
+    monkeypatch.setattr(analytics.subprocess, "run", run)
+    monkeypatch.setattr(analytics.signal, "signal", handle)
+    with pytest.raises(SystemExit) as exited:
+        analytics._launch(target, True)
+    assert exited.value.code == 3
+    # Ctrl+C reaches both processes on Windows, and is Claude Code's to handle.
+    handle.assert_called_once_with(signal.SIGINT, signal.SIG_IGN)
+    chdir.assert_called_once_with(target)
+    assert run.call_args.args[0] == [claude, "/hops-silver orders-silver"]
+    env = run.call_args.kwargs["env"]
+    assert env[system_doc.TOKEN_ENV] == system_doc.lease(target)["token"]
+    execvpe.assert_not_called()

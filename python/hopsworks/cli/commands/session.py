@@ -116,6 +116,20 @@ def _teleport_root() -> str:
     return f"Users/{username}/teleport"
 
 
+def _read_transcript(path: Path) -> str:
+    """A Claude Code transcript as text.
+
+    Transcripts are UTF-8 on every platform. A byte that is not valid UTF-8 is kept as a surrogate,
+    so `_write_transcript` writes the same bytes back.
+    """
+    return path.read_bytes().decode("utf-8", errors="surrogateescape")
+
+
+def _write_transcript(path: Path, text: str) -> None:
+    """Write text that `_read_transcript` read, as the same bytes and line ends."""
+    path.write_bytes(text.encode("utf-8", errors="surrogateescape"))
+
+
 def _cwd_slug() -> str:
     """Return Claude Code's project-directory slug for the current working dir.
 
@@ -229,7 +243,7 @@ def _local_away(slug: str) -> dict[str, str]:
         for m in d.glob("*.away.json"):
             with contextlib.suppress(Exception):
                 sid = m.name[: -len(".away.json")]
-                out[sid] = json.loads(m.read_text()).get("project", "?")
+                out[sid] = json.loads(m.read_text(encoding="utf-8")).get("project", "?")
     return out
 
 
@@ -247,7 +261,8 @@ def _held_open(path: Path) -> bool | None:
         proc = subprocess.run(
             [lsof, "-t", "--", str(path)],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
             check=False,
         )
@@ -294,7 +309,7 @@ def _write_baton(
     }
     with tempfile.TemporaryDirectory() as tmp:
         p = Path(tmp) / f"{sid}.baton.json"
-        p.write_text(json.dumps(baton))
+        p.write_text(json.dumps(baton), encoding="utf-8")
         try:
             dataset_api.upload(local_path=str(p), upload_path=dest_dir, overwrite=True)
         except Exception:  # noqa: BLE001 - caller warns; local state is already valid
@@ -314,7 +329,7 @@ def _read_remote_json(
         local = Path(tmp) / "sidecar.json"
         try:
             dataset_api.download(remote_path, local_path=str(local), overwrite=True)
-            record = json.loads(local.read_text())
+            record = json.loads(local.read_text(encoding="utf-8"))
             if not isinstance(record, dict):
                 raise ValueError("Expected a JSON object")
             return record
@@ -400,7 +415,7 @@ def _staged_lines_ahead(
             raise click.ClickException(
                 f"Could not read the staged session: {exc}"
             ) from exc
-        remote_lines = local.read_text(errors="ignore").splitlines()
+        remote_lines = _read_transcript(local).splitlines()
     common = 0
     for a, b in zip(local_lines, remote_lines, strict=False):
         if a != b:
@@ -556,7 +571,7 @@ def _upload_manifest(
     """
     with tempfile.TemporaryDirectory() as tmp:
         mpath = Path(tmp) / f"{session_id}.teleport.json"
-        mpath.write_text(json.dumps(manifest))
+        mpath.write_text(json.dumps(manifest), encoding="utf-8")
         try:
             dataset_api.upload(
                 local_path=str(mpath), upload_path=dest_dir, overwrite=True
@@ -847,7 +862,7 @@ def push(
     with tempfile.TemporaryDirectory() as tmp:
         snapshot = Path(tmp) / f"{resolved_id}.jsonl"
         shutil.copyfile(jsonl, snapshot)
-        local_lines = snapshot.read_text(errors="ignore").splitlines()
+        local_lines = _read_transcript(snapshot).splitlines()
         lines = len(local_lines)
         if not force:
             ahead = _staged_lines_ahead(dataset_api, dest_dir, resolved_id, local_lines)
@@ -917,7 +932,8 @@ def push(
                 (jsonl.parent / f"{resolved_id}.away.json").write_text(
                     json.dumps(
                         {"project": project.name, "host": host, "pushed_at": _now()}
-                    )
+                    ),
+                    encoding="utf-8",
                 )
 
     pod_session_dir = f"~/.claude/projects/{slug}"
@@ -1187,7 +1203,7 @@ def pull(
             dataset_api.download(remote_jsonl, local_path=str(scratch), overwrite=True)
         except Exception as exc:  # noqa: BLE001
             raise click.ClickException(f"Failed to pull session: {exc}") from exc
-        remote_text = scratch.read_text(errors="ignore")
+        remote_text = _read_transcript(scratch)
     remote_lines = remote_text.splitlines()
 
     # The local candidate is the resumable copy if present, else the transcript
@@ -1195,7 +1211,7 @@ def pull(
     local_src = (
         local_jsonl if local_jsonl.is_file() else away if away.is_file() else None
     )
-    local_text = local_src.read_text(errors="ignore") if local_src else ""
+    local_text = _read_transcript(local_src) if local_src else ""
     local_lines = local_text.splitlines() if local_src else None
 
     # --- Decide which content wins (axis: divergence).
@@ -1255,9 +1271,9 @@ def pull(
     # The parked sidecar always holds the losing side: local when we take the
     # pod's copy, the pod's copy when we keep local.
     if parked is not None:
-        parked.write_text(local_text if take_remote else remote_text)
+        _write_transcript(parked, local_text if take_remote else remote_text)
     if take_remote:
-        local_jsonl.write_text(remote_text)
+        _write_transcript(local_jsonl, remote_text)
     elif local_src == away:
         away.rename(local_jsonl)
 
@@ -1268,7 +1284,7 @@ def pull(
 
     manifest: dict = {}
     if baton is not None:
-        with local_jsonl.open(errors="ignore") as f:
+        with local_jsonl.open(encoding="utf-8", errors="ignore") as f:
             final_lines = sum(1 for _ in f)
         if not _write_baton(
             dataset_api,
@@ -1308,7 +1324,7 @@ def pull(
         if pushed_at:
             with tempfile.TemporaryDirectory() as tmp:
                 marker = Path(tmp) / f"{session_id}.teleport.json.consumed"
-                marker.write_text(pushed_at)
+                marker.write_text(pushed_at, encoding="utf-8")
                 with contextlib.suppress(Exception):
                     dataset_api.upload(
                         local_path=str(marker), upload_path=dest_dir, overwrite=True

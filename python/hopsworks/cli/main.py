@@ -361,6 +361,7 @@ def cli(
 
 def main() -> None:
     """Console-script entry point referenced by ``pyproject.toml``."""
+    output.use_utf8_streams()
     cli.main(prog_name="hops")
 
 

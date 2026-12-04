@@ -65,7 +65,8 @@ def _git(args: list[str], cwd: str | None = None) -> tuple[int, str]:
             ["git", *args],
             cwd=cwd,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
             check=False,
         )
@@ -153,7 +154,8 @@ def _generate_key(path: Path) -> bool:
                 str(path),
             ],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
             check=False,
         )
@@ -175,7 +177,8 @@ def _gh_add_key(pub: Path) -> bool | None:
         status = subprocess.run(
             [gh, "auth", "status"],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=20,
             check=False,
         )
@@ -184,7 +187,8 @@ def _gh_add_key(pub: Path) -> bool | None:
         proc = subprocess.run(
             [gh, "ssh-key", "add", str(pub), "--title", _NEW_KEY_COMMENT],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
             check=False,
         )
@@ -357,7 +361,8 @@ def _default_key(host: str) -> Path:
         proc = subprocess.run(
             ["ssh", "-G", host],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
             check=False,
         )
@@ -377,7 +382,8 @@ def _key_passphrase_free(key: Path) -> bool:
         proc = subprocess.run(
             ["ssh-keygen", "-y", "-P", "", "-f", str(key)],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
             check=False,
         )
@@ -392,7 +398,8 @@ def _public_key_line(key: Path) -> str | None:
         proc = subprocess.run(
             ["ssh-keygen", "-y", "-P", "", "-f", str(key)],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
             check=False,
         )
@@ -489,7 +496,7 @@ def _stage_key(dataset_api, teleport_user_root: str, key: Path) -> str | None:
                 dataset_api.download(
                     f"{ssh_dir}/{key_name}.pub", local_path=str(local), overwrite=True
                 )
-                staged_pub = local.read_text().strip()
+                staged_pub = local.read_text(encoding="utf-8").strip()
                 if pub_line and staged_pub.split()[:2] != pub_line.split()[:2]:
                     output.warn(
                         "A different key named %s is already staged; keeping it. "
@@ -504,7 +511,8 @@ def _stage_key(dataset_api, teleport_user_root: str, key: Path) -> str | None:
         if pub_line:
             with tempfile.TemporaryDirectory() as tmp:
                 pub = Path(tmp) / f"{key_name}.pub"
-                pub.write_text(pub_line + "\n")
+                # The pod reads it, so its line ends with \n on Windows too.
+                pub.write_text(pub_line + "\n", encoding="utf-8", newline="\n")
                 dataset_api.upload(
                     local_path=str(pub), upload_path=ssh_dir, overwrite=True
                 )
@@ -701,7 +709,7 @@ def maybe_collect(dataset_api, teleport_user_root: str) -> dict | None:
                 "https://github.com/settings/keys (or your provider's SSH keys page):"
             )
             with contextlib.suppress(OSError):
-                output.info("  %s", pub.read_text().strip())
+                output.info("  %s", pub.read_text(encoding="utf-8").strip())
     else:
         default_key = Path(prefs.get("key_file", "")).expanduser()
         if not default_key.is_file():

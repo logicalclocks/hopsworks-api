@@ -310,6 +310,21 @@ def test_generate_rejects_an_invalid_config(api):
     api.generate_chart.assert_not_called()
 
 
+def test_generate_reads_a_config_file_as_utf8(api, tmp_path):
+    api.generate_chart.return_value = {"chart": {"id": 41}}
+    path = tmp_path / "chart.json"
+    config = {"chart_type": "table", "columns": [{"name": "städer"}]}
+    # Windows editors start UTF-8 files with a byte order mark.
+    path.write_bytes(b"\xef\xbb\xbf" + json.dumps(config, ensure_ascii=False).encode())
+    result = CliRunner().invoke(
+        cli,
+        ["--json", "superset", "chart", "generate", "--dataset", "1"]
+        + ["--config", f"@{path}"],
+    )
+    assert result.exit_code == 0, result.output
+    assert api.generate_chart.call_args.args[1]["columns"] == [{"name": "städer"}]
+
+
 @pytest.mark.parametrize("text", ["amount", "x NOT IN ", "x IN a(b"])
 def test_generate_rejects_a_malformed_filter(api, text):
     result = CliRunner().invoke(

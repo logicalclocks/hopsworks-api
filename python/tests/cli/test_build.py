@@ -17,6 +17,8 @@ from hopsworks.cli.commands import analytics, build, mlsystem
 from hopsworks.cli.main import cli
 from hopsworks_common.core import factory_api
 
+from tests.cli.helpers import without_git
+
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -96,7 +98,10 @@ def _doc(target: Path) -> dict:
     return yaml.safe_load((target / "system.yaml").read_text(encoding="utf-8"))
 
 
-def test_an_example_asks_only_where_the_code_goes(tmp_path, monkeypatch, quiet):
+@pytest.mark.parametrize("git", [True, False], ids=["git", "no-git"])
+def test_an_example_asks_only_where_the_code_goes(tmp_path, monkeypatch, quiet, git):
+    if not git:
+        without_git(monkeypatch, tmp_path)
     done = _example(tmp_path, monkeypatch, ["1"], "churn-example")
     assert done.exit_code == 0, done.output
     doc = _doc(tmp_path / "churn-example")

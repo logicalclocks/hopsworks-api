@@ -13,6 +13,8 @@ from hopsworks.cli.commands import analytics, mlsystem
 from hopsworks.cli.main import cli
 from hopsworks_common.core import factory_api
 
+from tests.cli.helpers import without_git
+
 
 def _builtin(name: str) -> dict:
     """A factory whose only question is the slug, so every answer reaches the built-in build `name`."""
@@ -148,9 +150,12 @@ def test_silver_does_not_overwrite_an_existing_layer(tmp_path, monkeypatch):
     assert again.exit_code != 0 and "already holds a system.yaml" in again.output
 
 
+@pytest.mark.parametrize("git", [True, False], ids=["git", "no-git"])
 def test_delete_with_assets_removes_the_job_tables_directory_then_the_entry(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, git
 ):
+    if not git:
+        without_git(monkeypatch, tmp_path)
     target = tmp_path / "customers-silver"
     target.mkdir()
     (target / "system.yaml").write_text(

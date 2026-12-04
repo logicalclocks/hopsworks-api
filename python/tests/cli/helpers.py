@@ -58,6 +58,13 @@ def run_git(repo, *args: str) -> str:
     ).stdout
 
 
+def without_git(monkeypatch, tmp_path) -> None:
+    """Run the test as on a machine without git, as Windows comes."""
+    programs = tmp_path / "programs-without-git"
+    programs.mkdir()
+    monkeypatch.setenv("PATH", str(programs))
+
+
 def use_python_engine(monkeypatch) -> Engine:
     """Make the SDK run on a fresh Python engine, and return it."""
     python_engine = Engine()

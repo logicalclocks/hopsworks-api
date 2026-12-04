@@ -668,7 +668,7 @@ def _json_arg(value: str | None, option: str) -> Any:
 
 def _text_arg(value: str | None) -> str | None:
     if value is not None and value.startswith("@"):
-        return pathlib.Path(value[1:]).read_text()
+        return pathlib.Path(value[1:]).read_text(encoding="utf-8-sig")
     return value
 
 

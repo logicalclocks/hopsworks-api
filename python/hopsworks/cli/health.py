@@ -115,7 +115,12 @@ def _kubectl(*args: str) -> str:
     if not shutil.which("kubectl"):
         return ""
     done = subprocess.run(
-        ["kubectl", *args], capture_output=True, text=True, timeout=60, check=False
+        ["kubectl", *args],
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        check=False,
     )
     return done.stdout if done.returncode == 0 else ""
 
@@ -288,7 +293,8 @@ def summarize(facts: dict, timeout: int = 180) -> str | None:
     Returns:
         The summary, None when Claude is not there or did not answer.
     """
-    if not shutil.which("claude"):
+    claude = shutil.which("claude")
+    if not claude:
         return None
     prompt = (
         "You are writing the summary section of a health report for an ML system or an analytics layer on Hopsworks. "
@@ -301,14 +307,18 @@ def summarize(facts: dict, timeout: int = 180) -> str | None:
         + json.dumps(facts, default=str)
     )
     try:
+        # The prompt goes on standard input. On Windows `claude` may be claude.cmd, which hands its
+        # arguments to cmd.exe, and the facts hold the quotes and ampersands of log lines.
         done = subprocess.run(
-            ["claude", "-p", "--model", "haiku", prompt],
+            [claude, "-p", "--model", "haiku"],
+            input=prompt,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             check=False,
         )
-    except subprocess.TimeoutExpired:
+    except (OSError, subprocess.TimeoutExpired):
         return None
     text = done.stdout.strip() if done.returncode == 0 else ""
     # Only the tags asked for survive; anything else is shown as text.

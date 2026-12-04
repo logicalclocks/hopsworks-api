@@ -13,10 +13,11 @@ import click
 import pytest
 from click.testing import CliRunner
 from hopsworks.cli import session
+from hopsworks.cli.commands import mlsystem
 from hopsworks.cli.main import cli
 from hopsworks_common.core import ml_system_api
 
-from tests.cli.helpers import run_git
+from tests.cli.helpers import run_git, without_git
 
 
 SYSTEMS = [
@@ -1331,3 +1332,10 @@ def test_full_teardown_holds_lease_until_failure_and_releases_it_for_retry(
     assert result.exit_code == 1
     assert "job service unavailable" in result.output
     assert system_doc.lease(tmp_path) is None
+
+
+def test_without_git_code_outside_hopsfs_has_no_location(tmp_path, monkeypatch):
+    without_git(monkeypatch, tmp_path)
+    monkeypatch.setattr(mlsystem, "hopsfs_mount", lambda: None)
+    with pytest.raises(click.ClickException, match="nor in a Git repository"):
+        mlsystem.code_location(tmp_path)

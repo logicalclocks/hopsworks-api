@@ -104,7 +104,7 @@ def _detect_internal() -> tuple[bool, str | None]:
         return False, None
     token_path = Path(secrets_dir) / "token.jwt"
     try:
-        return True, token_path.read_text().strip()
+        return True, token_path.read_text(encoding="utf-8").strip()
     except OSError:
         return True, None
 
@@ -146,7 +146,7 @@ def _migrate_legacy_yaml() -> dict[str, Any]:
 
     data: dict[str, Any] = {}
     try:
-        for raw in LEGACY_YAML_PATH.read_text().splitlines():
+        for raw in LEGACY_YAML_PATH.read_text(encoding="utf-8").splitlines():
             line = raw.strip()
             if not line or line.startswith("#") or ":" not in line:
                 continue

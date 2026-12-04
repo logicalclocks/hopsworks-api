@@ -294,6 +294,28 @@ def test_insert_reads_csv_and_json_files(fg, tmp_path, name, content):
     assert "Materialization job: txn_1_offline_fg_materialization" in result.stderr
 
 
+# Windows editors start UTF-8 files with a byte order mark.
+@pytest.mark.parametrize("bom", [b"", b"\xef\xbb\xbf"], ids=["plain", "bom"])
+def test_insert_reads_a_json_file_as_utf8(fg, tmp_path, bom):
+    fg.columns = [Feature("id", "bigint"), Feature("city", "string")]
+    fg.insert.return_value = (None, None)
+    path = tmp_path / "rows.json"
+    rows = json.dumps([{"id": 1, "city": "Łódź → 日本"}], ensure_ascii=False)
+    path.write_bytes(bom + rows.encode("utf-8"))
+    result = invoke("fg", "insert", "txn", "--file", str(path))
+    assert result.exit_code == 0, result.output
+    assert fg.insert.call_args.args[0]["city"].tolist() == ["Łódź → 日本"]
+
+
+def test_insert_refuses_a_json_file_that_is_not_utf8(fg, tmp_path):
+    path = tmp_path / "rows.json"
+    path.write_bytes('[{"id": 1, "city": "Malmö"}]'.encode("latin-1"))
+    result = invoke("fg", "insert", "txn", "--file", str(path))
+    assert result.exit_code == 1
+    assert f"{path} is not UTF-8 text" in result.output
+    fg.insert.assert_not_called()
+
+
 SCHEMA = [
     Feature("id", "bigint"),
     Feature("amount", "double"),

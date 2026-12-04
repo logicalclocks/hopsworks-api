@@ -816,12 +816,16 @@ def _request_change(
 
 
 def _in_git(target: Path) -> bool:
-    done = subprocess.run(
-        ["git", "-C", str(target), "rev-parse", "--is-inside-work-tree"],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(target), "rev-parse", "--is-inside-work-tree"],
+            check=False,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except OSError:  # No git installed, as is common on Windows.
+        return False
     return done.returncode == 0
 
 

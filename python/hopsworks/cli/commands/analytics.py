@@ -21,6 +21,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -300,7 +301,9 @@ def _layer_repo(repo: Path, answers: dict) -> dict:
     elif answers.get("repo") is None:
         for sibling in sorted(repo.glob("*/system.yaml")):
             try:
-                found = (yaml.safe_load(sibling.read_text()) or {}).get("layer", {})
+                found = (yaml.safe_load(sibling.read_text(encoding="utf-8")) or {}).get(
+                    "layer", {}
+                )
             except (OSError, yaml.YAMLError):
                 continue
             known = (found or {}).get("repo") or {}
@@ -635,7 +638,8 @@ def _launch(target: Path, launch: bool, request: str | None = None) -> None:
 
     slug = target.name
     request = request or f"/hops-silver {slug}"
-    if not launch or not shutil.which("claude"):
+    claude = shutil.which("claude")
+    if not launch or not claude:
         click.echo(
             f"\nBuild it with:  cd {shlex.quote(str(target))} && claude {shlex.quote(request)}"
         )
@@ -654,9 +658,15 @@ def _launch(target: Path, launch: bool, request: str | None = None) -> None:
         return
     # In the system directory, so Claude Code reads its AGENTS.md.
     os.chdir(target)
-    os.execvpe(
-        "claude", ["claude", request], {**os.environ, system_doc.TOKEN_ENV: token}
-    )
+    env = {**os.environ, system_doc.TOKEN_ENV: token}
+    if output.WINDOWS:
+        # Windows has no exec: this process would end at once and give the console back
+        # to the shell while Claude Code still reads it. So Claude Code runs as a child,
+        # and Ctrl+C, which Windows sends to both, only interrupts Claude Code.
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        done = subprocess.run([claude, request], env=env, check=False)
+        raise SystemExit(done.returncode)
+    os.execvpe("claude", ["claude", request], env)
 
 
 def _register(ctx: click.Context, target: Path, name: str, layer: str) -> None:

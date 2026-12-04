@@ -7,6 +7,7 @@ from unittest import mock
 
 import pandas as pd
 import pytest
+from hopsworks.cli import output
 from hopsworks.cli.commands import semantic
 from hopsworks_common.client.exceptions import SemanticLayerException
 from hopsworks_common.core.semantic_layer_api import SemanticLayerApi
@@ -346,6 +347,7 @@ def test_export_run_with_wait_prints_the_outcome(sales, monkeypatch, outcome, sh
 
 
 def test_connect_without_a_ca_path_omits_the_certificate_line(sales, monkeypatch):
+    monkeypatch.setattr(output, "WINDOWS", False)
     info = {
         "environment_id": 7,
         "graphql_url": "https://g",
@@ -359,6 +361,26 @@ def test_connect_without_a_ca_path_omits_the_certificate_line(sales, monkeypatch
     assert result.exit_code == 0, result.output
     assert result.stdout == "export DBT_SL_HOST=h\n"
     assert "CA certificate" not in result.stderr
+
+
+def test_connect_on_windows_prints_powershell_lines(sales, monkeypatch):
+    monkeypatch.setattr(output, "WINDOWS", True)
+    ca = r"C:\Users\o'neil\ca dir\ca.pem"
+    info = {
+        "environment_id": 7,
+        "graphql_url": "https://g",
+        "adbc_url": "grpc+tls://f:1",
+        "jdbc_url": "jdbc:x",
+        "env": {"DBT_SL_HOST": "h", "SSL_CERT_FILE": ca},
+        "ca_path": ca,
+    }
+    stub(monkeypatch, sales, connection_info=info)
+    result = invoke("semantic", "connect", "sales")
+    assert result.exit_code == 0, result.output
+    assert result.stdout.splitlines() == [
+        "$env:DBT_SL_HOST = 'h'",
+        r"$env:SSL_CERT_FILE = 'C:\Users\o''neil\ca dir\ca.pem'",
+    ]
 
 
 # region Test

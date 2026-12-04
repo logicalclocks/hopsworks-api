@@ -97,6 +97,28 @@ def test_create_refuses_both_a_file_and_code(mock_project, tmp_path):
     assert "Provide --file or --code, not both." in result.output
 
 
+def test_create_reads_a_file_in_the_encoding_it_declares(fs, tmp_path):
+    fs.create_transformation_function.return_value = SimpleNamespace(
+        version=1, save=mock.Mock()
+    )
+    source = tmp_path / "tf.py"
+    code = '# -*- coding: latin-1 -*-\n@udf(str)\ndef greet(value):\n    return "Hej då " + value\n'
+    source.write_bytes(code.encode("latin-1"))
+    result = invoke("transformation", "create", "--file", str(source))
+    assert result.exit_code == 0, result.output
+    registered = fs.create_transformation_function.call_args.kwargs
+    assert registered["transformation_function"].function_name == "greet"
+
+
+def test_create_refuses_a_file_that_is_not_in_its_encoding(fs, tmp_path):
+    source = tmp_path / "tf.py"
+    source.write_bytes(_UDF.replace("value + 1", "'Malmö'").encode("latin-1"))
+    result = invoke("transformation", "create", "--file", str(source))
+    assert result.exit_code == 1
+    assert "Invalid Python source" in result.output
+    fs.create_transformation_function.assert_not_called()
+
+
 def test_create_reports_a_missing_import_spec(mock_project, monkeypatch):
     """`spec_from_loader` returns a spec for any name today, so this guards a future change."""
     monkeypatch.setattr(importlib.util, "spec_from_loader", lambda *a, **kw: None)

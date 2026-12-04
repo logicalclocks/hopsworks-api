@@ -155,10 +155,24 @@ def test_kubectl_output_is_its_stdout_only_when_it_succeeds(
             "/bin/claude",
             mock.Mock(return_value=mock.Mock(returncode=1, stdout="<p>x</p>")),
         ),
+        ("/bin/claude", mock.Mock(side_effect=OSError("not a program"))),
     ],
-    ids=["not-installed", "timed-out", "failed"],
+    ids=["not-installed", "timed-out", "failed", "cannot-start"],
 )
 def test_no_summary_without_a_working_claude(monkeypatch, claude, run):
     monkeypatch.setattr(health.shutil, "which", lambda name: claude)
     monkeypatch.setattr(health.subprocess, "run", run)
     assert health.summarize({"counts": {}}) is None
+
+
+def test_the_facts_go_to_claude_on_standard_input(monkeypatch):
+    # On Windows `claude` is claude.cmd, and cmd.exe would read the quotes and ampersands
+    # of log lines in its arguments as its own.
+    claude = r"C:\npm\claude.cmd"
+    monkeypatch.setattr(health.shutil, "which", lambda name: claude)
+    run = mock.Mock(return_value=mock.Mock(returncode=0, stdout="<p>ok</p>"))
+    monkeypatch.setattr(health.subprocess, "run", run)
+    assert health.summarize({"log": 'say "hi" & exit'}) == "<p>ok</p>"
+    assert run.call_args.args[0] == [claude, "-p", "--model", "haiku"]
+    assert '\\"hi\\" & exit' in run.call_args.kwargs["input"]
+    assert run.call_args.kwargs["encoding"] == "utf-8"

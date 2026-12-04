@@ -39,12 +39,16 @@ _GIT_DIRECTORY = "#hopsworks-path=/"
 
 
 def _git_root(path: Path) -> Path | None:
-    result = subprocess.run(
-        ["git", "-C", str(path), "rev-parse", "--show-toplevel"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(path), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except OSError:  # No git installed, as is common on Windows.
+        return None
     return Path(result.stdout.strip()).resolve() if result.returncode == 0 else None
 
 
@@ -89,12 +93,16 @@ def code_location(path: Path, project: str | None = None) -> str:
                     "cannot tell which project this HopsFS mount belongs to"
                 )
             return f"/Projects/{name}/{relative.as_posix()}"
-    origin = subprocess.run(
-        ["git", "-C", str(resolved), "remote", "get-url", "origin"],
-        capture_output=True,
-        text=True,
-        check=False,
-    ).stdout.strip()
+    try:
+        origin = subprocess.run(
+            ["git", "-C", str(resolved), "remote", "get-url", "origin"],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        ).stdout.strip()
+    except OSError:  # No git installed, as is common on Windows.
+        origin = ""
     if not origin:
         raise click.ClickException(
             f"{resolved} is neither in the project's HopsFS nor in a Git repository with an origin"

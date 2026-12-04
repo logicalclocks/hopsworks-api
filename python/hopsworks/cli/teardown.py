@@ -638,7 +638,8 @@ def _ssh_authority(host: str, port: int | None, user: str | None) -> str:
             config = subprocess.run(
                 [*args, "--", destination],
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=True,
                 timeout=10,
             )
@@ -710,7 +711,8 @@ def _github(host: str, method: str, route: str) -> tuple[int, Any]:
         done = subprocess.run(
             ["gh", "api", "--hostname", host, "-X", method, "-i", route],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         head, _, body = done.stdout.partition("\r\n\r\n")
@@ -724,7 +726,8 @@ def _github(host: str, method: str, route: str) -> tuple[int, Any]:
             ["git", "credential", "fill"],
             input=f"protocol=https\nhost={host}\n\n",
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         ).stdout
         token = dict(
@@ -771,7 +774,8 @@ def _git(
         ["git", *helper, *args],
         cwd=directory if directory and directory.is_dir() else None,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=120,
         check=False,
         env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
