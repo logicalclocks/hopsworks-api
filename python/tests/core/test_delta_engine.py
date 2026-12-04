@@ -2985,6 +2985,26 @@ class TestDeltaEngineGlueSync:
         # Assert
         spark_session.sql.assert_not_called()
 
+    def test_spark_connect_refuses_a_catalog_write_before_writing(self, mocker):
+        _patch_apis(mocker)
+        _patch_client(mocker, is_external=False)
+        fg = _make_fg("gs://bucket/fg_1")
+        fg.data_source.catalog = mock.MagicMock()
+        fg.data_source.catalog.name = "glue"
+        engine = DeltaEngine(
+            feature_store_id=1,
+            feature_store_name="fs",
+            feature_group=fg,
+            spark_session=mock.MagicMock(),
+            spark_context=None,
+        )
+        dataset = mock.MagicMock()
+
+        with pytest.raises(FeatureStoreException, match="catalog glue"):
+            engine._write_delta_dataset(dataset, {})
+
+        dataset.write.assert_not_called()
+
 
 def test_commit_properties_become_a_delta_application_transaction(monkeypatch):
     import sys

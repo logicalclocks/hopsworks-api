@@ -793,6 +793,13 @@ class DeltaEngine:
 
     def _write_delta_dataset(self, dataset, write_options, operation="upsert"):
         partition_transforms._require_writable(self._feature_group)
+        catalog = getattr(self._feature_group.data_source, "catalog", None)
+        if catalog is not None and self._spark_context is None:
+            # _sync_glue_catalog skips Spark Connect, so the files would land unregistered in the catalog.
+            raise FeatureStoreException(
+                f"Spark Connect does not register Delta tables in catalog {catalog.name}, "
+                f"so feature group {self._feature_group.name} needs a classic Spark session or the Python engine."
+            )
         location = self._feature_group.prepare_spark_location()
         if write_options is None:
             write_options = {}

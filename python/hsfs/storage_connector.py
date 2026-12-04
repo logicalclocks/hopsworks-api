@@ -7237,6 +7237,12 @@ class GlueConnector(StorageConnector):
         if storage.region:
             options["s3.region"] = storage.region
         options.update(_s3_file_io_credentials(storage))
+        endpoint = getattr(storage, "endpoint", None)
+        if endpoint:
+            options["s3.endpoint"] = endpoint
+            options["s3.force-virtual-addressing"] = (
+                "false" if storage.path_style_access else "true"
+            )
         return options
 
 
