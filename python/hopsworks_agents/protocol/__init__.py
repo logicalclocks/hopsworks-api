@@ -50,6 +50,7 @@ if TYPE_CHECKING:  # pragma: no cover - for type checkers only
     from .app import AgentApp
     from .context import HandlerContext
     from .embeddings import load_sentence_transformer, register_sentence_transformer
+    from .harness_sessions import ClaudeSession
     from .memory import (
         ChatMemory,
         InMemoryAgentMemory,
@@ -103,6 +104,7 @@ _EXPORTS: dict[str, str] = {
     "RemoteEvent": "a2a_client",
     "remote_agent": "a2a_client",
     "HandlerContext": "context",
+    "ClaudeSession": "harness_sessions",
     "ChatMemory": "memory",
     "InMemoryAgentMemory": "memory",
     "ManagedMemoryService": "memory",
