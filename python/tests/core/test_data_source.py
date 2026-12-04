@@ -265,17 +265,14 @@ class TestDataSourceCatalog:
         assert "catalog" not in ds.to_dict()
         assert ds._hydrated_catalog() is None
 
-    def test_a_new_catalog_is_hydrated_again(self):
-        first, second = MagicMock(), MagicMock()
-        ds = data_source.DataSource(catalog=first)
+    def test_catalog_is_refetched_on_every_use(self):
+        catalog = MagicMock()
+        ds = data_source.DataSource(catalog=catalog)
 
         ds._hydrated_catalog()
         ds._hydrated_catalog()
-        ds.catalog = second
-        ds._hydrated_catalog()
 
-        first._refetch.assert_called_once_with()
-        second._refetch.assert_called_once_with()
+        assert catalog._refetch.call_count == 2
 
 
 class TestInferredMetadata:

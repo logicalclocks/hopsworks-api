@@ -2523,3 +2523,16 @@ class TestIcebergCatalogDataSource:
             "s3.region": "b",
             "type": "glue",
         }
+
+
+def test_catalog_table_location_literal_is_escaped(mocker):
+    spark = mocker.MagicMock()
+    iceberg_engine = _make_engine(mocker, spark_session=spark)
+    dataset = mocker.MagicMock()
+    dataset.schema.fields = []
+
+    iceberg_engine._create_iceberg_table_catalog(
+        dataset, "glue.db.t", location="s3://bucket/it's"
+    )
+
+    assert spark.sql.call_args.args[0].endswith(" LOCATION 's3://bucket/it\\'s'")

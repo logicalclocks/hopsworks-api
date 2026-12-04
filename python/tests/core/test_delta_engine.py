@@ -3735,3 +3735,22 @@ class TestDeltaEngineGlueSyncPaths:
         engine._sync_glue_catalog("s3://bucket/t")
 
         for_fg.assert_not_called()
+
+
+def test_empty_delta_rs_table_registers_in_glue(mocker):
+    _patch_apis(mocker)
+    _patch_client(mocker, is_external=False)
+    engine = DeltaEngine(
+        feature_store_id=1,
+        feature_store_name="fs",
+        feature_group=_make_fg("gs://bucket/db.db/t"),
+        spark_session=None,
+        spark_context=None,
+    )
+    engine._feature_group.features = []
+    mocker.patch.object(engine, "_write_delta_rs_dataset")
+    sync = mocker.patch.object(engine, "_sync_glue_catalog")
+
+    engine._save_empty_delta_table_python()
+
+    sync.assert_called_once_with("gs://bucket/db.db/t")
