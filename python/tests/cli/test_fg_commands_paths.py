@@ -395,6 +395,42 @@ def test_insert_reads_an_epoch_number_in_the_unit_it_fits(fg, epoch, stored):
     assert list(fg.insert.call_args.args[0]["ts"]) == [pd.Timestamp(stored)]
 
 
+def test_insert_reads_the_epoch_numbers_of_a_column_in_one_unit(fg):
+    """1970-01-02 in milliseconds would fit as seconds, but the column's other value does not."""
+    fg.columns = [Feature("ts", "timestamp")]
+    fg.insert.return_value = (None, None)
+    rows = [{"ts": 86400000}, {"ts": 1704067200000}]
+    result = invoke("fg", "insert", "txn", input=json.dumps(rows))
+    assert result.exit_code == 0, result.output
+    assert list(fg.insert.call_args.args[0]["ts"]) == [
+        pd.Timestamp("1970-01-02"),
+        pd.Timestamp("2024-01-01"),
+    ]
+
+
+def test_insert_reads_a_fraction_of_a_millisecond_exactly(fg):
+    """A float would land a microsecond early on the SDK's truncation to microseconds."""
+    fg.columns = [Feature("ts", "timestamp")]
+    fg.insert.return_value = (None, None)
+    result = invoke("fg", "insert", "txn", input='[{"ts": 1704067200123.457}]')
+    assert result.exit_code == 0, result.output
+    assert list(fg.insert.call_args.args[0]["ts"]) == [
+        pd.Timestamp("2024-01-01 00:00:00.123457")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("number", "stored"),
+    [("9007199254740993.0", 2**53 + 1), ("9.007199254740993e15", 2**53 + 1)],
+)
+def test_insert_keeps_a_large_integer_written_with_a_fraction_exact(fg, number, stored):
+    fg.columns = [Feature("id", "bigint")]
+    fg.insert.return_value = (None, None)
+    result = invoke("fg", "insert", "txn", input=f'[{{"id": {number}}}]')
+    assert result.exit_code == 0, result.output
+    assert list(fg.insert.call_args.args[0]["id"]) == [stored]
+
+
 def test_insert_fills_a_feature_from_a_csv_header_with_a_space(fg, tmp_path):
     """The SDK matches `user id` to the feature `user_id`, so the CLI types it as that feature."""
     fg.columns = [Feature("user_id", "bigint"), Feature("v", "double")]
@@ -411,11 +447,17 @@ def test_insert_fills_a_feature_from_a_csv_header_with_a_space(fg, tmp_path):
         ({"id": 1.5}, "Column 'id' does not hold bigint values"),
         ({"flag": "maybe"}, "Column 'flag' does not hold boolean values"),
         ({"ts": "yesterday"}, "Column 'ts' does not hold timestamp values"),
+        # Day or month first: pandas 1 would guess.
+        ({"ts": "01/02/2024"}, "Column 'ts' does not hold timestamp values"),
+        ('{"id": 1.0000000000000001}', "1.0000000000000001 is not a whole number"),
+        ('{"ratio": 3.5e38}', "3.5e38 is out of range for float32"),
+        ('{"amount": 1e400}', "1e400 is out of range for float64"),
     ],
 )
 def test_insert_refuses_values_its_schema_cannot_hold(fg, row, message):
-    fg.columns = SCHEMA
-    result = invoke("fg", "insert", "txn", input=json.dumps([row]))
+    fg.columns = [*SCHEMA, Feature("ratio", "float")]
+    rows = f"[{row}]" if isinstance(row, str) else json.dumps([row])
+    result = invoke("fg", "insert", "txn", input=rows)
     assert result.exit_code == 1
     assert message in result.output
     fg.insert.assert_not_called()
@@ -516,6 +558,40 @@ def test_derive_refuses_groups_it_cannot_resolve(mock_project, args, code, messa
     result = invoke("fg", "derive", "enriched", "--primary-key", "id", *args)
     assert result.exit_code == code, result.output
     assert message in result.output
+    fs.create_feature_group.assert_not_called()
+
+
+def test_derive_reads_its_parents_from_the_named_store(mock_project, monkeypatch):
+    own = _groups(mock_project, {"events": _fg(name="events")})
+    shared = mock.MagicMock()
+    shared.name = "shared"
+    events = _fg(name="events")
+    shared.get_feature_groups.return_value = [events]
+    monkeypatch.setattr(
+        session, "get_accessible_feature_stores", lambda ctx: [own, shared]
+    )
+    result = invoke(
+        "fg", "--featurestore", "shared", "derive", "enriched", "--base", "events",
+        "--primary-key", "id",
+    )  # fmt: skip
+    assert result.exit_code == 0, result.output
+    assert own.create_feature_group.call_args.kwargs["parents"] == [events]
+    own.create_feature_group.return_value.insert.assert_called_once_with(
+        events.select_all.return_value.read.return_value
+    )
+
+
+def test_derive_refuses_a_store_the_project_cannot_reach(mock_project, monkeypatch):
+    fs = _groups(mock_project, {"events": _fg()})
+    monkeypatch.setattr(session, "get_accessible_feature_stores", lambda ctx: [fs])
+    result = invoke(
+        "fg", "--featurestore", "elsewhere", "derive", "enriched", "--base", "events",
+        "--primary-key", "id",
+    )  # fmt: skip
+    assert result.exit_code == 1
+    assert "Feature store 'elsewhere' is not accessible from this project." in (
+        result.output
+    )
     fs.create_feature_group.assert_not_called()
 
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 import builtins
 import codecs
 import contextlib
+import functools
 import io
 import json
 import math
@@ -58,7 +59,7 @@ def use_utf8_streams() -> None:
     ):
         if not isinstance(stream, io.TextIOWrapper):
             continue
-        if codecs.lookup(stream.encoding).name == "utf-8":
+        if codecs.lookup(stream.encoding).name == codecs.lookup(encoding).name:
             continue
         stream.reconfigure(encoding=encoding, errors=stream.errors)
 
@@ -480,26 +481,79 @@ def _declared_arrow_type(offline_type: str | None) -> Any:
         return None
 
 
+def _restored_type(inferred: Any, declared: Any) -> Any:
+    """The declared type where pandas lost the inferred one, keeping what the data holds.
+
+    Only the null parts of a struct or a list take their declared type: the data's own field
+    names stay, since the SDK declares struct fields in lower case.
+    """
+    import pyarrow as pa
+
+    if pa.types.is_null(inferred):
+        return declared
+    if pa.types.is_struct(inferred) and pa.types.is_struct(declared):
+        by_name = {field.name.lower(): field.type for field in declared}
+        return pa.struct(
+            [
+                field.with_type(_restored_type(field.type, by_name[field.name.lower()]))
+                if field.name.lower() in by_name
+                else field
+                for field in inferred
+            ]
+        )
+    if pa.types.is_list(inferred) and pa.types.is_list(declared):
+        return pa.list_(_restored_type(inferred.value_type, declared.value_type))
+    if pa.types.is_nested(inferred):
+        return inferred
+    return declared
+
+
+def _schema_by_column(frame: Any, declared: Callable[[], dict[str, str]]) -> Any:
+    """Arrow's schema of `frame`, inferred column by column, with the declared type of a column Arrow cannot infer.
+
+    Arrow Flight reads a map as a list of key and value pairs, which Arrow does not infer as a map.
+    """
+    import pyarrow as pa
+
+    fields = []
+    for name in frame.columns:
+        try:
+            column = pa.Schema.from_pandas(frame[[name]], preserve_index=False)
+            fields.append(column.field(0))
+        except (pa.ArrowInvalid, pa.ArrowTypeError):
+            dtype = _declared_arrow_type(declared().get(name))
+            if dtype is None:
+                raise
+            fields.append(pa.field(name, dtype))
+    return pa.schema(fields)
+
+
 def _parquet_schema(frame: Any, parquet_features: Callable | None, empty: bool) -> Any:
     """Fill pandas' missing type information from the projected feature declarations."""
     import pyarrow as pa
 
-    schema = pa.Schema.from_pandas(frame, preserve_index=False)
+    @functools.cache
+    def declared() -> dict[str, str]:
+        if parquet_features is None:
+            return {}
+        return {f.name: f.type for f in parquet_features() if f.type}
+
+    try:
+        original = pa.Schema.from_pandas(frame, preserve_index=False)
+    except (pa.ArrowInvalid, pa.ArrowTypeError):
+        original = None
+    schema = original if original is not None else _schema_by_column(frame, declared)
     if parquet_features is None:
         return schema if empty else None
-    original = schema
-    missing = _columns_to_retype(frame, schema, empty)
-    if missing:
-        types = {f.name: f.type for f in parquet_features() if f.type}
-        for index in missing:
-            field = schema.field(index)
-            dtype = _declared_arrow_type(types.get(field.name))
-            if dtype is None:
-                continue
-            # The SDK's "timestamp" omits the physical unit and timezone.
-            if pa.types.is_timestamp(dtype) and pa.types.is_timestamp(field.type):
-                continue
-            schema = schema.set(index, field.with_type(dtype))
+    for index in _columns_to_retype(frame, schema, empty):
+        field = schema.field(index)
+        dtype = _declared_arrow_type(declared().get(field.name))
+        if dtype is None:
+            continue
+        # The SDK's "timestamp" omits the physical unit and timezone.
+        if pa.types.is_timestamp(dtype) and pa.types.is_timestamp(field.type):
+            continue
+        schema = schema.set(index, field.with_type(_restored_type(field.type, dtype)))
     return schema if empty or schema != original else None
 
 

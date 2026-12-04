@@ -643,6 +643,27 @@ def _pod_holds(
     return _staged_push_landed(dataset_api, dest_dir, session_id, manifest)
 
 
+def _refuse_to_replace_landed(
+    dataset_api, dest_dir: str, session_id: str, project_id: int
+) -> None:
+    """Refuse a push over a session a terminal has landed.
+
+    Mirroring pull: a live pod that has landed this session holds the canonical copy and may carry appends never pulled.
+    Re-pushing the laptop's copy would overwrite the transport and, when the pod lands it, `cp -f` the pod's live transcript too, silently destroying that work.
+    A fork writes to the same staging paths and needs the same check.
+    """
+    baton = _read_baton(dataset_api, dest_dir, session_id)
+    holder = (baton or {}).get("holder", "")
+    if _pod_holds(dataset_api, dest_dir, session_id, holder, project_id):
+        raise click.ClickException(
+            f"A live pod holds this session ({holder}); it may have work you "
+            f"have not pulled. `hops session stop && hops session pull` first "
+            f"to bring it back, or `push --force` to overwrite the pod's copy "
+            f"(its un-pulled work is lost)."
+        )
+    _refuse_landed_fork(dataset_api, dest_dir, session_id)
+
+
 def _staged_push_landed(
     dataset_api, dest_dir: str, session_id: str, manifest: dict | None
 ) -> bool:
@@ -824,23 +845,8 @@ def push(
     dataset_api = project.get_dataset_api()
     dest_dir = f"{_teleport_root()}/{slug}"
 
-    # Ownership gate, mirroring pull: a live pod that has landed this session
-    # holds the canonical copy and may carry appends never pulled. Re-pushing
-    # the laptop's copy would overwrite the transport and, when the pod lands
-    # it, `cp -f` the pod's live transcript too -- silently destroying that
-    # work.
-    # A fork writes to the same staging paths and needs the same check.
     if not force:
-        baton = _read_baton(dataset_api, dest_dir, resolved_id)
-        holder = (baton or {}).get("holder", "")
-        if _pod_holds(dataset_api, dest_dir, resolved_id, holder, project.id):
-            raise click.ClickException(
-                f"A live pod holds this session ({holder}); it may have work you "
-                f"have not pulled. `hops session stop && hops session pull` first "
-                f"to bring it back, or `push --force` to overwrite the pod's copy "
-                f"(its un-pulled work is lost)."
-            )
-        _refuse_landed_fork(dataset_api, dest_dir, resolved_id)
+        _refuse_to_replace_landed(dataset_api, dest_dir, resolved_id, project.id)
 
     # Git sync runs first: it is the interactive part (consent, key prompt,
     # commit+push offer), so it must finish before any store mutation. A None
@@ -865,6 +871,8 @@ def push(
         local_lines = _read_transcript(snapshot).splitlines()
         lines = len(local_lines)
         if not force:
+            # A terminal may have landed the session while git sync waited for an answer.
+            _refuse_to_replace_landed(dataset_api, dest_dir, resolved_id, project.id)
             ahead = _staged_lines_ahead(dataset_api, dest_dir, resolved_id, local_lines)
             if ahead:
                 raise click.ClickException(

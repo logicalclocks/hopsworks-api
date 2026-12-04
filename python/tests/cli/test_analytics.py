@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 
+import click
 import pytest
 import yaml
 from click.testing import CliRunner
@@ -1202,6 +1203,28 @@ def test_partial_cleanup_rejects_an_invalid_table_version(tmp_path, monkeypatch,
     assert done.exit_code == 2
     assert "--table" in done.output
     assert events == []
+
+
+@pytest.mark.parametrize(
+    ("recorded", "expected"), [(None, 1), (3, 3), (2.0, 2), ("2", 2)]
+)
+def test_a_table_version_is_the_whole_number_the_layer_records(recorded, expected):
+    table = (
+        {"name": "orders"}
+        if recorded is None
+        else {"name": "orders", "version": recorded}
+    )
+    assert analytics.table_version(table) == expected
+
+
+@pytest.mark.parametrize("recorded", [1.9, True, 0, -1, 0.0, "1.9", "", None])
+def test_a_table_version_that_is_not_a_whole_number_of_at_least_1_is_refused(recorded):
+    with pytest.raises(click.ClickException) as refused:
+        analytics.table_version({"name": "orders", "version": recorded})
+    assert refused.value.message == (
+        f"Table orders records version {recorded!r}, "
+        "which is not a whole number of at least 1."
+    )
 
 
 def test_a_layer_takes_the_repository_of_the_layer_sharing_its_work_tree(tmp_path):

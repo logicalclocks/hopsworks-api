@@ -1196,6 +1196,46 @@ def test_branch_cleanup_replaces_only_an_origin_of_another_repository(
     assert git.call_args.args[-1] == used
 
 
+@pytest.mark.parametrize(
+    ("on_github", "outcome"),
+    [
+        (["hops/churn"], "deleted"),
+        (
+            ["hops/churn", "hops/other-build"],
+            "deleted hops/churn; kept org/hops-churn, which holds other builds",
+        ),
+    ],
+)
+def test_a_mirror_origin_does_not_decide_that_the_repository_holds_one_build(
+    monkeypatch, tmp_path, on_github, outcome
+):
+    from hopsworks.cli import teardown
+
+    mirror, recorded = "/srv/mirrors/churn.git", "https://github.com/org/hops-churn.git"
+    heads = {mirror: ["hops/churn"], recorded: on_github}
+    calls = []
+
+    def git(directory, *args, host=None):
+        calls.append(args)
+        if args[:2] == ("remote", "get-url"):
+            return SimpleNamespace(stdout=mirror, stderr="", returncode=0)
+        if args[0] == "ls-remote":
+            listed = "".join(f"0\trefs/heads/{b}\n" for b in heads[args[-1]])
+            return SimpleNamespace(stdout=listed, stderr="", returncode=0)
+        return SimpleNamespace(stdout="", stderr="", returncode=0)
+
+    monkeypatch.setattr(teardown, "_git", git)
+    github = mock.Mock(return_value=(204, None))
+    monkeypatch.setattr(teardown, "_github", github)
+    doc = {"system": {"repo": {"url": recorded, "branch": "hops/churn"}}}
+    assert teardown.delete_repo(doc, "churn", "p", tmp_path) == outcome
+    if outcome == "deleted":
+        github.assert_called_once_with("github.com", "DELETE", "repos/org/hops-churn")
+    else:
+        github.assert_not_called()
+        assert calls[-1] == ("push", recorded, "--delete", "hops/churn")
+
+
 def test_nested_registration_refuses_ambiguous_legacy_entry_and_reuses_matching_directory(
     monkeypatch,
 ):

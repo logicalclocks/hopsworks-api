@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import json
 import random
+import re
 import sys
+from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -406,6 +408,19 @@ def _get_fg(
     label = f"'{name}'" if version is None else f"'{name}' version {version}"
     raise click.ClickException(
         f"Feature group {label} not found in any accessible feature store."
+    )
+
+
+def _source_store(ctx: click.Context) -> Any:
+    """The feature store `hops fg --featurestore` names, or the project's own."""
+    name = ctx.meta.get("fg_featurestore")
+    if name is None:
+        return session.get_feature_store(ctx)
+    for fs in session.get_accessible_feature_stores(ctx):
+        if getattr(fs, "name", None) == name:
+            return fs
+    raise click.ClickException(
+        f"Feature store '{name}' is not accessible from this project."
     )
 
 
@@ -806,7 +821,7 @@ def fg_insert(
                 raise click.ClickException(
                     "No data provided. Pass --file, --generate N, or pipe JSON on stdin."
                 )
-            df = pd.DataFrame(json.loads(data), dtype=object)
+            df = pd.DataFrame(json.loads(data, parse_float=_json_float), dtype=object)
         df = _conform_to_schema(df, fg).infer_objects()
 
     options: dict[str, Any] = {"write_options": None}
@@ -915,28 +930,69 @@ def _as_feature_type(values: Any, feature_type: str) -> Any:
         return pd.array(each(_exact_int), dtype=_INTEGER_DTYPES[feature_type])
     if feature_type in ("double", "float"):
         dtype = "float64" if feature_type == "double" else "float32"
-        return pd.Series(each(float), index=values.index, dtype=dtype)
+        return pd.Series(each(_float_in(dtype)), index=values.index, dtype=dtype)
     if feature_type == "boolean":
         return pd.array(each(_boolean), dtype="boolean")
     if feature_type == "string":
         return pd.Series(each(str), index=values.index, dtype=object)
     if feature_type in ("timestamp", "date"):
+        texts = _timestamp_texts(each(lambda value: value))
         # A timestamp on a whole second comes without a fraction, so the format pandas 2 infers from the first row does not fit every row.
-        # Its "ISO8601" format accepts both; pandas 1 has no such format and parses each ISO 8601 string on its own.
-        iso8601 = (
-            {"format": "ISO8601"} if int(pd.__version__.split(".")[0]) >= 2 else {}
-        )
-        stamps = pd.to_datetime(
-            pd.Series(each(_timestamp_text), index=values.index), **iso8601
-        )
+        # Its "ISO8601" format accepts both. Pandas 1 has no such format, and would read 01/02/2024 by guessing which is the day.
+        if int(pd.__version__.split(".")[0]) >= 2:
+            iso8601 = {"format": "ISO8601"}
+        else:
+            iso8601 = {}
+            for text in texts:
+                if text is not None and not _ISO8601.fullmatch(text):
+                    raise ValueError(f"{text!r} is not an ISO 8601 timestamp")
+        stamps = pd.to_datetime(pd.Series(texts, index=values.index), **iso8601)
         return stamps.dt.date if feature_type == "date" else stamps
     return values
 
 
+class _JsonFloat(float):
+    """A JSON number with a fraction or an exponent, which also keeps the digits it was written with.
+
+    A float holds 53 bits, so `9007199254740993.0` would otherwise reach an integer feature as 9007199254740992.
+    """
+
+    text: str
+
+
+def _json_float(text: str) -> float:
+    number = _JsonFloat(text)
+    number.text = text
+    return number
+
+
+def _written(value: Any) -> str:
+    """A value as it was written: a JSON number with its own digits."""
+    return getattr(value, "text", None) or str(value)
+
+
 def _exact_int(value: Any) -> int:
-    if isinstance(value, float) and not value.is_integer():
-        raise ValueError(f"{value!r} is not a whole number")
+    if isinstance(value, float):
+        exact = Decimal(_written(value))
+        if not exact.is_finite() or exact != exact.to_integral_value():
+            raise ValueError(f"{_written(value)} is not a whole number")
+        return int(exact)
     return int(value)
+
+
+def _float_in(dtype: str) -> Callable[[Any], float]:
+    """`float`, refusing a finite value that `dtype` cannot hold rather than storing it as infinity."""
+    import numpy as np  # noqa: PLC0415 - numpy import cost is high
+
+    largest = float(np.finfo(dtype).max)
+
+    def convert(value: Any) -> float:
+        number = float(value)
+        if abs(number) > largest and Decimal(_written(value)).is_finite():
+            raise ValueError(f"{_written(value)} is out of range for {dtype}")
+        return number
+
+    return convert
 
 
 def _boolean(value: Any) -> bool:
@@ -950,26 +1006,47 @@ def _boolean(value: Any) -> bool:
     raise ValueError(f"{value!r} is not a boolean")
 
 
-# The units `pandas.read_json` tries for an epoch number, in its order.
-_EPOCH_UNITS = ("s", "ms", "us", "ns")
+# The units `pandas.read_json` tries for epoch numbers, in its order, in nanoseconds.
+_EPOCH_UNITS = {"s": 10**9, "ms": 10**6, "us": 10**3, "ns": 1}
+
+_ISO8601 = re.compile(
+    r"\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?)?(Z|[+-]\d{2}(:?\d{2})?)?"
+)
 
 
-def _timestamp_text(value: Any) -> str:
-    """A timestamp as ISO 8601 text.
+def _timestamp_texts(values: list[Any]) -> list[str | None]:
+    """The timestamps of a column as ISO 8601 text, None where one is missing.
 
-    A JSON number is read in the first epoch unit that gives a timestamp pandas can hold, as `pandas.read_json` does.
+    The epoch numbers of a column are read in one unit, as `pandas.read_json` reads them: the first in which pandas can hold every one.
     So epoch seconds read as seconds, and the epoch milliseconds a JSON export writes read back exactly, being too large to be seconds.
+    Numbers are converted with their written digits, so a fraction of a millisecond is not rounded.
     """
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        import pandas as pd  # noqa: PLC0415 - pandas import cost is high
+    import pandas as pd  # noqa: PLC0415 - pandas import cost is high
 
-        for unit in _EPOCH_UNITS:
-            try:
-                return pd.to_datetime(value, unit=unit).isoformat()
-            except (OverflowError, pd.errors.OutOfBoundsDatetime):
-                continue
-        raise ValueError(f"{value!r} is out of range for an epoch timestamp")
-    return str(value)
+    numbers = {
+        index: Decimal(_written(value))
+        for index, value in enumerate(values)
+        if isinstance(value, (int, float)) and not isinstance(value, bool)
+    }
+    lowest, highest = pd.Timestamp.min.value, pd.Timestamp.max.value
+    unit = next(
+        (
+            nanoseconds
+            for nanoseconds in _EPOCH_UNITS.values()
+            if all(lowest <= n * nanoseconds <= highest for n in numbers.values())
+        ),
+        None,
+    )
+    if unit is None:
+        raise ValueError("its epoch numbers are out of range for a timestamp")
+    texts: list[str | None] = []
+    for index, value in enumerate(values):
+        if index in numbers:
+            nanoseconds = int((numbers[index] * unit).to_integral_value())
+            texts.append(pd.Timestamp(nanoseconds).isoformat())
+        else:
+            texts.append(None if value is None else str(value))
+    return texts
 
 
 @fg_group.command("derive")
@@ -1012,9 +1089,11 @@ def fg_derive(
         online: Whether to enable online storage.
         description: Free-form description.
     """
+    # The parents come from the store `hops fg --featurestore` names; the derived group goes in the project's own.
     fs = session.get_feature_store(ctx)
+    source = _source_store(ctx)
     try:
-        base = versions.feature_group(fs, base_fg, None)
+        base = versions.feature_group(source, base_fg, None)
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Base FG '{base_fg}' not found: {exc}") from exc
     if base is None:
@@ -1025,7 +1104,7 @@ def fg_derive(
     for raw in joins:
         spec = _parse_join(raw)
         try:
-            other = versions.feature_group(fs, spec.fg_name, spec.version)
+            other = versions.feature_group(source, spec.fg_name, spec.version)
         except Exception as exc:  # noqa: BLE001
             raise click.ClickException(
                 f"Joined FG '{spec.fg_name}' not found: {exc}"

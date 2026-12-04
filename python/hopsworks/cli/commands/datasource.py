@@ -53,7 +53,9 @@ def _data_source(ctx: click.Context, name: str) -> Any:
     return ds
 
 
-def _table(ds: Any, name: str, table: str, database: str | None) -> Any:
+def _table(
+    ds: Any, name: str, table: str, database: str | None, schema: str | None = None
+) -> Any:
     """The table *table* of data source *name*, as the source lists it.
 
     A listed table carries the database and schema the source needs to read it.
@@ -62,13 +64,29 @@ def _table(ds: Any, name: str, table: str, database: str | None) -> Any:
         tables = ds.get_tables(database=database) or []
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Could not list tables: {exc}") from exc
-    match = next((t for t in tables if t.table == table), None)
-    if match is None:
+    matches = [
+        t
+        for t in tables
+        if t.table == table and (schema is None or getattr(t, "group", None) == schema)
+    ]
+    if not matches:
         raise click.ClickException(
             f"Table '{table}' not found in connector '{name}'"
             + (f" / database '{database}'" if database else "")
+            + (f" / schema '{schema}'" if schema else "")
         )
-    return match
+    if len(matches) > 1:
+        names = ", ".join(
+            sorted(
+                ".".join(part for part in (t.database, t.group, t.table) if part)
+                for t in matches
+            )
+        )
+        raise click.ClickException(
+            f"Several tables are named '{table}' in connector '{name}': {names}. "
+            "Choose one with --schema."
+        )
+    return matches[0]
 
 
 @datasource_group.command("list")
@@ -2323,12 +2341,13 @@ def connector_delete(ctx: click.Context, name: str, yes: bool, keep_data: bool) 
                 "groups of a deleted data source; it needs Hopsworks 5.3 or later."
             )
     # The backend answers the delete of an unknown name as a success.
-    # The connector is read as the backend sends it, so that one of a type this client cannot read can still be deleted.
+    # The connector is read as the backend sends it, so that one of a type this client cannot read can still be deleted,
+    # and without credentials, which the delete does not need and a user may not be allowed to assume a role for.
     from hsfs.core import storage_connector_api
 
     try:
         found = storage_connector_api.StorageConnectorApi()._get_response(
-            getattr(fs, "id", None), name
+            getattr(fs, "id", None), name, temporary_credentials=False
         )
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(
@@ -2584,9 +2603,17 @@ def connector_tables(ctx: click.Context, name: str, database: str | None) -> Non
 @click.argument("name")
 @click.argument("table")
 @click.option("--database", help="Database the table lives in (connector-dependent).")
+@click.option(
+    "--schema",
+    help="Schema (on BigQuery, dataset) of the table, when several hold one by its name.",
+)
 @click.pass_context
 def connector_preview(
-    ctx: click.Context, name: str, table: str, database: str | None
+    ctx: click.Context,
+    name: str,
+    table: str,
+    database: str | None,
+    schema: str | None,
 ) -> None:
     """Show the first rows of a table read through a data source.
 
@@ -2595,8 +2622,9 @@ def connector_preview(
         name: Data source name.
         table: Table to preview, as `hops datasource tables` lists it.
         database: Database that contains the table.
+        schema: Schema that contains the table.
     """
-    source = _table(_data_source(ctx, name), name, table, database)
+    source = _table(_data_source(ctx, name), name, table, database, schema)
     try:
         data = source.get_data()
     except Exception as exc:  # noqa: BLE001
@@ -2609,6 +2637,19 @@ def connector_preview(
         from hopsworks_common import util
 
         # The backend lowercases a column's name in the rows only, and the SDK also turns its spaces into underscores.
+        same_key: dict[str, list[str]] = {}
+        for cell in rows[0] if rows else []:
+            key = util._autofix_feature_name(cell["value0"])
+            same_key.setdefault(key, []).append(cell["value0"])
+        clashes = [names for names in same_key.values() if len(names) > 1]
+        if clashes:
+            listed = "; ".join(
+                " and ".join(repr(n) for n in names) for names in clashes
+            )
+            raise click.ClickException(
+                f"Columns {listed} have the same name in JSON rows; "
+                "preview without --json to see each."
+            )
         records = []
         for row in rows:
             records.append(
@@ -2634,9 +2675,17 @@ def connector_preview(
 @click.argument("name")
 @click.argument("table")
 @click.option("--database", help="Database the table lives in (connector-dependent).")
+@click.option(
+    "--schema",
+    help="Schema (on BigQuery, dataset) of the table, when several hold one by its name.",
+)
 @click.pass_context
 def connector_infer_metadata(
-    ctx: click.Context, name: str, table: str, database: str | None
+    ctx: click.Context,
+    name: str,
+    table: str,
+    database: str | None,
+    schema: str | None,
 ) -> None:
     """Use platform intelligence to infer feature metadata for a table.
 
@@ -2651,10 +2700,11 @@ def connector_infer_metadata(
         name: Connector name.
         table: Table name to infer metadata for.
         database: Database that contains the table.
+        schema: Schema that contains the table.
     """
     from hopsworks_common.client.exceptions import PlatformIntelligenceException
 
-    match = _table(_data_source(ctx, name), name, table, database)
+    match = _table(_data_source(ctx, name), name, table, database, schema)
     try:
         inferred = match.infer_metadata()
     except PlatformIntelligenceException as exc:

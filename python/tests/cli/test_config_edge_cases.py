@@ -106,3 +106,44 @@ def test_logout_of_a_profile_without_host(tmp_home):
 @pytest.mark.parametrize("name", [None, 3, ("password",)])
 def test_a_non_string_name_is_not_secret(name):
     assert redact.is_secret_name(name) is False
+
+
+def test_a_config_update_waits_for_the_one_in_progress(tmp_home):
+    import threading
+
+    from hopsworks.cli import git_sync
+
+    config.save(config.HopsConfig(host="https://a.example", api_key="k"))
+    with config._locked():
+        writer = threading.Thread(target=git_sync._save_prefs, kwargs={"answer": "y"})
+        writer.start()
+        writer.join(0.3)
+        assert writer.is_alive()
+        config._write_toml(
+            {**config._read_toml(config.CONFIG_PATH), "work": {"host": "https://b"}}
+        )
+    writer.join(5)
+    saved = config._read_toml(config.CONFIG_PATH)
+    assert saved["default"]["host"] == "https://a.example"
+    assert saved["work"] == {"host": "https://b"}
+    assert saved["gitsync"] == {"answer": "y"}
+    assert sorted(p.name for p in config.CONFIG_PATH.parent.iterdir()) == [".hops.toml"]
+
+
+def test_a_config_lock_left_by_a_dead_writer_is_taken_over(tmp_home):
+    lock = config.CONFIG_PATH.with_name(".hops.toml.lock")
+    lock.touch()
+    old = lock.stat().st_mtime - config._STALE_LOCK_SECONDS - 1
+    os.utime(lock, (old, old))
+    config.save(config.HopsConfig(host="https://a.example", api_key="k"))
+    assert config.load().host == "https://a.example"
+    assert not lock.exists()
+
+
+def test_a_config_lock_held_too_long_is_reported(tmp_home):
+    config.CONFIG_PATH.with_name(".hops.toml.lock").touch()
+    with (
+        pytest.raises(TimeoutError, match="held by another hops command"),
+        config._locked(wait=0.1),
+    ):
+        pass

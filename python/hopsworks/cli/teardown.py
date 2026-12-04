@@ -804,10 +804,32 @@ def _remote_for(doc: dict, found: tuple[str, str, str], directory: Path | None) 
     # Git resolves an origin this parser does not understand, so it is used as is.
     if remote and git_repository(remote) in (None, found):
         return remote
+    return _recorded_remote(doc, found)
+
+
+def _recorded_remote(doc: dict, found: tuple[str, str, str]) -> str:
+    """The remote of the repository `found`, as system.yaml records it."""
     host, owner, name = found
     if host.startswith("ssh://"):
         return doc["system"]["repo"]["url"]
     return f"https://{host}/{owner}/{name}.git"
+
+
+def _branches(
+    directory: Path | None, remote: str, found: tuple[str, str, str]
+) -> list[str] | None:
+    """The branches of `remote`, None when the repository is gone."""
+    host, owner, name = found
+    listed = _git(directory, "ls-remote", "--heads", remote, host=host)
+    if listed.returncode != 0:
+        if re.search(r"not found|does not exist", listed.stderr, re.IGNORECASE):
+            return None
+        raise RuntimeError(f"could not read {owner}/{name}: {listed.stderr.strip()}")
+    return [
+        line.split("refs/heads/", 1)[1]
+        for line in listed.stdout.splitlines()
+        if "refs/heads/" in line
+    ]
 
 
 def _is_within(branch: str, parent: str) -> bool:
@@ -869,27 +891,29 @@ def delete_repo(
     own = str(((doc.get("system") or {}).get("repo") or {}).get("branch") or "")
     if None in peer_branches or own in peer_branches:
         return f"kept {owner}/{name}; another registered system shares the repository and may use its branches"
-    remote = _remote_for(doc, found, directory)
-    listed = _git(directory, "ls-remote", "--heads", remote, host=host)
-    if listed.returncode != 0:
-        if re.search(r"not found|does not exist", listed.stderr, re.IGNORECASE):
-            return "gone"
-        raise RuntimeError(f"could not read {owner}/{name}: {listed.stderr.strip()}")
-    branches = [
-        line.split("refs/heads/", 1)[1]
-        for line in listed.stdout.splitlines()
-        if "refs/heads/" in line
-    ]
-    # Only branches the build cut are ever deleted: an example that works on
-    # the default branch deletes its repository or nothing.
-    mine = _own_branches(branches, own, peer_branches)
-    others = [b for b in branches if b.startswith("hops/") and b not in mine]
     # GitHub repository names are case-insensitive, and a project name may have capitals.
     alone = re.fullmatch(
         rf"hops-{re.escape(slug)}(-{re.escape(project)}(-\d+)?)?",
         name,
         re.IGNORECASE,
     )
+    remote = _remote_for(doc, found, directory)
+    branches = _branches(directory, remote, found)
+    if branches is None:
+        return "gone"
+    # Only branches the build cut are ever deleted: an example that works on
+    # the default branch deletes its repository or nothing.
+    mine = _own_branches(branches, own, peer_branches)
+    others = [b for b in branches if b.startswith("hops/") and b not in mine]
+    if alone and not peer_branches and not others and git_repository(remote) is None:
+        # An origin this parser cannot read, such as a local mirror, may lack
+        # branches the recorded repository holds, so that repository decides.
+        remote = _recorded_remote(doc, found)
+        branches = _branches(directory, remote, found)
+        if branches is None:
+            return "gone"
+        mine = _own_branches(branches, own, peer_branches)
+        others = [b for b in branches if b.startswith("hops/") and b not in mine]
     if peer_branches or others or not alone:
         if not mine:
             if own in branches:

@@ -12,12 +12,15 @@ set. The SDK uses the mounted ``token.jwt`` or, in a serving pod, ``api.key``.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import logging
 import os
 import sys
+import tempfile
+import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 
 if sys.version_info >= (3, 11):
@@ -26,6 +29,10 @@ else:  # pragma: no cover - 3.10 path
     import tomli as tomllib
 
 import tomli_w
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 
 _logger = logging.getLogger(__name__)
@@ -109,17 +116,63 @@ def _detect_internal() -> tuple[bool, str | None]:
         return True, None
 
 
+# A write holds the lock for milliseconds; one this old was left by a dead writer.
+_STALE_LOCK_SECONDS = 30.0
+
+
+@contextlib.contextmanager
+def _locked(wait: float = 10.0) -> Iterator[None]:
+    """Hold the config file's lock, so one read-modify-replace of it ends before the next one reads it.
+
+    The lock is a file created exclusively next to the config file, which works on every platform.
+
+    Args:
+        wait: How many seconds to wait for another writer.
+
+    Raises:
+        TimeoutError: Another writer held the lock for longer than `wait`.
+    """
+    lock = CONFIG_PATH.with_name(CONFIG_PATH.name + ".lock")
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+            break
+        except FileExistsError:
+            with contextlib.suppress(FileNotFoundError):
+                if time.time() - lock.stat().st_mtime > _STALE_LOCK_SECONDS:
+                    lock.unlink()
+                    continue
+            if time.monotonic() > deadline:
+                raise TimeoutError(
+                    f"{lock} is held by another hops command; try again"
+                ) from None
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            lock.unlink()
+
+
 def _write_toml(content: dict[str, Any]) -> None:
     """Replace the config file with ``content``, readable by its owner alone.
 
-    The file is created aside with mode 0o600 and renamed over the old one.
+    The file is created aside, with mode 0o600 and a name no other writer uses, and renamed over the old one.
     So the key is never readable by others, even when the old file was.
+    Hold `_locked` from reading the file until this returns, or a concurrent update is lost.
     """
-    tmp = CONFIG_PATH.with_suffix(CONFIG_PATH.suffix + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as f:
-        tomli_w.dump(content, f)
-    os.replace(tmp, CONFIG_PATH)
+    fd, tmp = tempfile.mkstemp(
+        dir=CONFIG_PATH.parent, prefix=f"{CONFIG_PATH.name}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "wb") as f:
+            tomli_w.dump(content, f)
+        os.replace(tmp, CONFIG_PATH)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+        raise
 
 
 def _read_toml(path: Path) -> dict[str, Any]:
@@ -301,7 +354,6 @@ def save(cfg: HopsConfig, profile: str = "default") -> None:
         cfg: The config object to persist.
         profile: TOML table to write into.
     """
-    existing = _read_toml(CONFIG_PATH)
     verification = cfg.hostname_verification
     if not (cfg.hostname_verification_explicit or verification):
         # A saved value counts as an explicit choice, so the default False is left out.
@@ -315,11 +367,12 @@ def save(cfg: HopsConfig, profile: str = "default") -> None:
         "feature_store_id": cfg.feature_store_id,
         "hostname_verification": verification,
     }
-    existing[profile] = {
-        key: value for key, value in values.items() if value is not None
-    }
-
-    _write_toml(existing)
+    with _locked():
+        existing = _read_toml(CONFIG_PATH)
+        existing[profile] = {
+            key: value for key, value in values.items() if value is not None
+        }
+        _write_toml(existing)
 
 
 def clear(profile: str = "default") -> None:
@@ -328,10 +381,11 @@ def clear(profile: str = "default") -> None:
     Args:
         profile: TOML table to remove.
     """
-    existing = _read_toml(CONFIG_PATH)
-    if profile in existing:
-        del existing[profile]
-    if not existing:
-        CONFIG_PATH.unlink(missing_ok=True)
-        return
-    _write_toml(existing)
+    with _locked():
+        existing = _read_toml(CONFIG_PATH)
+        if profile in existing:
+            del existing[profile]
+        if not existing:
+            CONFIG_PATH.unlink(missing_ok=True)
+            return
+        _write_toml(existing)

@@ -48,7 +48,7 @@ def test_a_table_version_another_layer_cannot_state_stops_the_delete(kind):
         teardown.claims({"orders-bronze": doc})
     assert refused.value.message == (
         "Cannot verify the assets of orders-bronze: "
-        "Table orders records version None, which is not a whole number."
+        "Table orders records version None, which is not a whole number of at least 1."
     )
 
 

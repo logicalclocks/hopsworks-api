@@ -277,6 +277,60 @@ def test_a_lease_adopted_from_the_caller_is_kept_after_a_failed_delete(
     assert system_doc.lease(directory)["token"] == token
 
 
+def test_partial_cleanup_waits_for_another_builds_lease(project, registry, home):
+    entries, _ = registry
+    directory = _system(home, "churn", {"system": {}}, entries, 7)
+    other_build = system_doc.acquire(directory)["token"]
+    done = CliRunner().invoke(
+        cli, ["factory", "system", "delete-assets", "7", "--job", "churn-train"]
+    )
+    assert done.exit_code == 4, done.output
+    assert "being built" in done.output
+    project.get_job_api.return_value.get_job.assert_not_called()
+    assert system_doc.lease(directory)["token"] == other_build
+
+
+@pytest.mark.parametrize("adopted", [False, True])
+def test_partial_cleanup_holds_the_lease_while_it_deletes(
+    project, registry, home, monkeypatch, adopted
+):
+    entries, _ = registry
+    directory = _system(home, "churn", {"system": {}}, entries, 7)
+    if adopted:
+        token = system_doc.acquire(directory)["token"]
+        monkeypatch.setenv(system_doc.TOKEN_ENV, token)
+    held = []
+    job = project.get_job_api.return_value.get_job.return_value
+    job.delete.side_effect = lambda: held.append(system_doc.lease(directory))
+    done = CliRunner().invoke(
+        cli, ["factory", "system", "delete-assets", "7", "--job", "churn-train"]
+    )
+    assert done.exit_code == 0, done.output
+    assert held[0] is not None
+    # A lease adopted from the build that ran this stays the build's.
+    assert (system_doc.lease(directory) is not None) is adopted
+
+
+def test_partial_cleanup_leaves_the_jobs_of_a_more_specific_system(
+    project, registry, home
+):
+    entries, _ = registry
+    _system(home, "sales", {"system": {}}, entries, 7)
+    _system(home, "sales-eu", {"system": {}}, entries, 9)
+    job = project.get_job_api.return_value.get_job.return_value
+    done = CliRunner().invoke(
+        cli, ["factory", "system", "delete-assets", "7", "--job", "sales-eu-train"]
+    )
+    assert done.exit_code == 1
+    assert "carries the name of the system sales-eu" in done.output
+    job.delete.assert_not_called()
+    done = CliRunner().invoke(
+        cli, ["factory", "system", "delete-assets", "7", "--job", "sales-train"]
+    )
+    assert done.exit_code == 0, done.output
+    job.delete.assert_called_once()
+
+
 def test_a_registry_removal_failing_after_the_code_is_gone_says_how_to_retry(
     project, registry, home, monkeypatch
 ):

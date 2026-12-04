@@ -151,6 +151,13 @@ def test_delete_sends_the_delete_request(fs, send, stored, args, stdin):
     )
 
 
+def test_delete_looks_the_source_up_without_its_credentials(fs, send, stored):
+    """Vending them assumes the source's IAM role, which the user may not be allowed to, and the delete does not need them."""
+    result = invoke("datasource", "delete", "s3_src", "--yes")
+    assert result.exit_code == 0, result.output
+    stored.assert_called_once_with(67, "s3_src", temporary_credentials=False)
+
+
 def test_delete_declined_sends_nothing(fs, send, stored):
     result = invoke("datasource", "delete", "s3_src", input="n\n")
     assert result.exit_code == 1
@@ -359,6 +366,79 @@ def test_preview_of_an_unknown_table_names_it(data_source, args, message):
     result = invoke("datasource", "preview", "sf", *args)
     assert result.exit_code == 1
     assert message in result.output
+
+
+def _in_schemas(data_source, *schemas):
+    """A table named orders in each of `schemas` of the database proj, each read back as its own rows."""
+    listed = _listed(
+        data_source,
+        *[
+            ("orders", DataSourceData.from_response_json(_one_row("v", schema)))
+            for schema in schemas
+        ],
+    )
+    for table, schema in zip(listed, schemas, strict=True):
+        table.database, table.group = "proj", schema
+    return listed
+
+
+def _one_row(column, value):
+    return {
+        "features": [{"name": column, "type": "string"}],
+        "preview": {"preview": [{"values": [{"value0": column, "value1": value}]}]},
+    }
+
+
+def test_preview_refuses_a_table_name_several_schemas_hold(data_source):
+    _in_schemas(data_source, "daily", "archive")
+    result = invoke("datasource", "preview", "sf", "orders")
+    assert result.exit_code == 1
+    assert (
+        "Several tables are named 'orders' in connector 'sf': "
+        "proj.archive.orders, proj.daily.orders. Choose one with --schema."
+    ) in result.output
+
+
+def test_preview_reads_the_table_of_the_named_schema(data_source):
+    _in_schemas(data_source, "daily", "archive")
+    result = invoke(
+        "--json", "datasource", "preview", "sf", "orders", "--schema", "archive"
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["rows"] == [{"v": "archive"}]
+
+
+def test_infer_metadata_reads_the_table_of_the_named_schema(data_source):
+    daily, archive = _in_schemas(data_source, "daily", "archive")
+    invoke("datasource", "infer-metadata", "sf", "orders", "--schema", "archive")
+    archive.infer_metadata.assert_called_once_with()
+    daily.infer_metadata.assert_not_called()
+
+
+def test_preview_json_refuses_columns_that_read_as_one_name(data_source):
+    """Rows key a value by the SDK's feature name, so the second column would hide the first."""
+    reply = {
+        "features": [
+            {"name": "Order Date", "type": "string"},
+            {"name": "order_date", "type": "string"},
+        ],
+        "preview": {
+            "preview": [
+                {
+                    "values": [
+                        {"value0": "order date", "value1": "A"},
+                        {"value0": "order_date", "value1": "B"},
+                    ]
+                }
+            ]
+        },
+    }
+    _listed(data_source, ("orders", DataSourceData.from_response_json(reply)))
+    result = invoke("--json", "datasource", "preview", "sf", "orders")
+    assert result.exit_code == 1
+    assert (
+        "Columns 'order date' and 'order_date' have the same name in JSON rows"
+    ) in result.output
 
 
 @pytest.mark.parametrize(

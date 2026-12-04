@@ -103,6 +103,13 @@ def test_redirected_streams_are_utf8(monkeypatch):
     assert sys.stderr.encoding == "utf-8"
 
 
+def test_utf8_stdin_skips_a_byte_order_mark(monkeypatch):
+    monkeypatch.delenv("PYTHONIOENCODING", raising=False)
+    monkeypatch.setattr(sys, "stdin", _redirected("utf-8", "\ufeff[1]".encode()))
+    output.use_utf8_streams()
+    assert sys.stdin.read() == "[1]"
+
+
 def test_pythonioencoding_decides_the_stream_encoding(monkeypatch):
     monkeypatch.setenv("PYTHONIOENCODING", "cp1252")
     stdout = _redirected("cp1252")

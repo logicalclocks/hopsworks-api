@@ -929,8 +929,7 @@ def system_delete_assets(
         tables: The feature groups to delete, as NAME or NAME:VERSION.
         path: The system's directory.
     """
-    import yaml
-    from hopsworks.cli import teardown
+    from hopsworks.cli import system_doc, teardown
     from hopsworks.cli.commands import analytics
 
     project = session.get_project(ctx)
@@ -944,14 +943,20 @@ def system_delete_assets(
         raise click.ClickException(
             f"cannot read the system.yaml of {entry.get('name')}; pass its directory with --path"
         )
-    doc = yaml.safe_load(spec.read_text(encoding="utf-8")) or {}
-    analytics.delete_assets(
-        ctx,
-        doc,
-        list(jobs),
-        list(tables),
-        _owned_check(doc, directory.name, _other_docs(entry, directory)),
-    )
+    # A build holding the lease may be rewriting system.yaml; a build that runs this passes its token in HOPS_LEASE_TOKEN.
+    token = system_doc.acquire(directory)["token"]
+    try:
+        doc = system_doc.read(directory)[0]
+        analytics.delete_assets(
+            ctx,
+            doc,
+            list(jobs),
+            list(tables),
+            _owned_check(doc, directory.name, _other_docs(entry, directory)),
+        )
+    finally:
+        if token != os.environ.get(system_doc.TOKEN_ENV):
+            system_doc.release(directory, token)
 
 
 def _check_path(path: Path, entry: dict, project: Any) -> None:
@@ -1013,5 +1018,21 @@ def _owned_check(doc: dict, slug: str, others: dict[str, dict]):
             raise click.ClickException(
                 f"{kind} {name} is not in {slug}'s system.yaml and does not carry its name; nothing was deleted"
             )
+        else:
+            # `sales-eu-train` carries `sales`, but it is the system sales-eu's.
+            other = next(
+                (
+                    o
+                    for o in others
+                    if o != slug
+                    and teardown.derives(o, slug)
+                    and teardown.derives(name, o)
+                ),
+                None,
+            )
+            if other:
+                raise click.ClickException(
+                    f"{kind} {name} carries the name of the system {other}; nothing was deleted"
+                )
 
     return check

@@ -1078,6 +1078,29 @@ def test_repeated_push_replaces_a_fork_that_never_landed(
     assert replaced["mode"] == ("fork" if "--fork" in second_push else "push")
 
 
+def test_a_fork_landing_while_git_sync_asks_stops_the_push(tmp_path, monkeypatch):
+    runner, ds, slug = _push_setup(tmp_path, monkeypatch, landed=False)
+    first = runner.invoke(session.session_group, ["push", "--fork", "--no-open"])
+    assert first.exit_code == 0, first.output
+    manifest = f"{_ROOT}/{slug}/sid1.teleport.json"
+    stamp = json.loads(ds._files[manifest])["pushed_at"]
+
+    def land_while_asking(*args, **kwargs):
+        ds._files[f"{_ROOT}/{slug}/sid1.landed.json"] = {"pushed_at": stamp}
+
+    monkeypatch.setattr(session.git_sync, "maybe_collect", land_while_asking)
+    staged = {
+        path: ds._files[path] for path in (manifest, f"{_ROOT}/{slug}/sid1.jsonl")
+    }
+    writes = list(ds.uploads)
+
+    second = runner.invoke(session.session_group, ["push", "--no-open"])
+    assert second.exit_code == 1
+    assert "fork of this session has landed" in second.output
+    assert {path: ds._files[path] for path in staged} == staged
+    assert ds.uploads == writes
+
+
 def test_unreadable_fork_acknowledgement_keeps_the_fork_protected(
     tmp_path, monkeypatch
 ):

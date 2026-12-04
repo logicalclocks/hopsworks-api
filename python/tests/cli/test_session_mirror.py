@@ -64,7 +64,10 @@ class _Socket:
 
 
 def test_pump_renders_output_and_stops_at_the_shells_exit(monkeypatch, capsysbinary):
-    monkeypatch.setattr(session.shutil, "get_terminal_size", lambda fb: (80, 24))
+    # This is the shutil module pytest's own reporter asks, by keyword, while the test runs.
+    monkeypatch.setattr(
+        session.shutil, "get_terminal_size", lambda fallback=None: (80, 24)
+    )
     ws = _Socket(
         [
             "plain bytes ",
@@ -94,7 +97,9 @@ def pty_stdin(monkeypatch):
     master, slave = os.openpty()
     stdin = open(slave, closefd=False)  # noqa: SIM115 - closed below
     monkeypatch.setattr(sys, "stdin", stdin)
-    monkeypatch.setattr(session.shutil, "get_terminal_size", lambda fb: (100, 30))
+    monkeypatch.setattr(
+        session.shutil, "get_terminal_size", lambda fallback=None: (100, 30)
+    )
     yield master, slave
     stdin.close()
     os.close(master)

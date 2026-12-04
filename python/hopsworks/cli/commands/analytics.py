@@ -936,15 +936,23 @@ def table_version(table: dict) -> int:
         The version.
 
     Raises:
-        click.ClickException: If the recorded version is not a whole number.
+        click.ClickException: If the recorded version is not a whole number of at least 1.
     """
-    try:
-        return int(table.get("version", 1))
-    except (TypeError, ValueError) as exc:
-        raise click.ClickException(
-            f"Table {table.get('name')} records version {table.get('version')!r}, "
-            "which is not a whole number."
-        ) from exc
+    recorded = table.get("version", 1)
+    # int() would read 1.9 as 1 and true as 1, naming a version the layer does not record.
+    version = None
+    if isinstance(recorded, float) and recorded.is_integer():
+        version = int(recorded)
+    elif isinstance(recorded, int) and not isinstance(recorded, bool):
+        version = recorded
+    elif isinstance(recorded, str) and recorded.strip().isdecimal():
+        version = int(recorded)
+    if version is not None and version >= 1:
+        return version
+    raise click.ClickException(
+        f"Table {table.get('name')} records version {recorded!r}, "
+        "which is not a whole number of at least 1."
+    )
 
 
 def layer_tables(doc: dict) -> list[dict]:

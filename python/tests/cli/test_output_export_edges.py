@@ -116,3 +116,54 @@ def test_declared_types_fill_an_empty_parquet_schema_where_the_sdk_can_convert_t
     assert schema.field("ts").type == pa.timestamp("ns", tz="UTC")
     assert schema.field("shape").type == pa.null()
     assert schema.field("n").type == pa.int64()
+
+
+def test_a_populated_struct_keeps_its_field_names_and_values(tmp_path):
+    """The SDK declares struct fields in lower case, which the data need not use."""
+    frame = pd.DataFrame({"details": [{"CustomerID": 7}, {"CustomerID": 8}]})
+    path = tmp_path / "out.parquet"
+    output.write_dataframe(
+        frame,
+        str(path),
+        parquet_features=lambda: [
+            TrainingDatasetFeature("details", "struct<CustomerID:bigint>")
+        ],
+    )
+    assert pq.read_table(path).column("details").to_pylist() == [
+        {"CustomerID": 7},
+        {"CustomerID": 8},
+    ]
+
+
+def test_only_the_null_fields_of_a_struct_take_their_declared_type(tmp_path):
+    frame = pd.DataFrame({"details": [{"CustomerID": 7, "Note": None}]})
+    path = tmp_path / "out.parquet"
+    output.write_dataframe(
+        frame,
+        str(path),
+        parquet_features=lambda: [
+            TrainingDatasetFeature("details", "struct<CustomerID:bigint,Note:string>")
+        ],
+    )
+    table = pq.read_table(path)
+    assert table.schema.field("details").type == pa.struct(
+        [("CustomerID", pa.int64()), ("Note", pa.string())]
+    )
+    assert table.column("details").to_pylist() == [{"CustomerID": 7, "Note": None}]
+
+
+def test_a_map_read_as_key_value_pairs_takes_its_declared_type(tmp_path):
+    """Arrow Flight reads a map into pandas as a list of pairs, which Arrow cannot infer."""
+    frame = pd.DataFrame({"id": [1], "colors": [[("red", 7), ("blue", 9)]]})
+    path = tmp_path / "out.parquet"
+    output.write_dataframe(
+        frame,
+        str(path),
+        parquet_features=lambda: [
+            TrainingDatasetFeature("id", "bigint"),
+            TrainingDatasetFeature("colors", "map<string,int>"),
+        ],
+    )
+    table = pq.read_table(path)
+    assert table.schema.field("colors").type == pa.map_(pa.string(), pa.int32())
+    assert table.column("colors").to_pylist() == [[("red", 7), ("blue", 9)]]
