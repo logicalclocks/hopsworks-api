@@ -6973,6 +6973,8 @@ class GlueConnector(StorageConnector):
     type = StorageConnector.GLUE
     GLUE_CATALOG_IMPL = "org.apache.iceberg.aws.glue.GlueCatalog"
     GLUE_IO_IMPL = "org.apache.iceberg.aws.s3.S3FileIO"
+    # Reads gs:// through the GCS connector that the storage data source configures on Hadoop.
+    HADOOP_IO_IMPL = "org.apache.iceberg.hadoop.HadoopFileIO"
     DEFAULT_CATALOG_NAME = "glue_catalog"
     # PyIceberg identifies the AWS Glue catalog by type rather than impl class.
     PYICEBERG_CATALOG_TYPE = "glue"
@@ -6992,6 +6994,7 @@ class GlueConnector(StorageConnector):
         database: str | None = None,
         table: str | None = None,
         arguments: list[dict[str, Any]] | dict[str, Any] | None = None,
+        catalog_id: str | None = None,
         **kwargs,
     ) -> None:
         super().__init__(id, name, description, featurestore_id)
@@ -7003,6 +7006,8 @@ class GlueConnector(StorageConnector):
         self._region = region
         self._database = database
         self._table = table
+        # The AWS account whose Glue Data Catalog holds the tables, when it is not the credentials' own.
+        self._catalog_id = catalog_id
         self._arguments = (
             {opt["name"]: opt["value"] for opt in arguments} if arguments else {}
         )
@@ -7090,6 +7095,7 @@ class GlueConnector(StorageConnector):
                 "region": self._region,
                 "database": self._database,
                 "table": self._table,
+                "catalogId": self._catalog_id,
                 "arguments": [
                     {"name": k, "value": v} for k, v in self._arguments.items()
                 ],
@@ -7135,14 +7141,26 @@ class GlueConnector(StorageConnector):
         }
 
     @public
-    def catalog_options(self, warehouse: str | None = None) -> dict[str, str]:
+    def catalog_options(
+        self,
+        warehouse: str | None = None,
+        storage_connector: StorageConnector | None = None,
+    ) -> dict[str, str]:
         """Return Iceberg catalog properties for committing through the Glue Data Catalog.
 
         The returned properties configure the Iceberg `GlueCatalog` and its
-        `S3FileIO`, including the connector's S3 credentials.
+        FileIO.
+        Without `storage_connector` the table files are on S3 and read with
+        `S3FileIO` and this connector's credentials.
+        With an [`S3Connector`][hsfs.storage_connector.S3Connector], `S3FileIO`
+        uses that data source's credentials and endpoint instead.
+        With a [`GcsConnector`][hsfs.storage_connector.GcsConnector], the files
+        are read with `HadoopFileIO`, so prepare Spark with
+        [`GcsConnector.prepare_spark`][hsfs.storage_connector.GcsConnector.prepare_spark]
+        first.
         Pass these together with the `iceberg.catalog` write option (prefixed
         with `iceberg.catalog.`) to register the table in the Glue Data Catalog
-        on write while the data stays on S3.
+        on write while the data stays in the storage data source.
 
         Hopsworks routes Glue feature groups through the Glue catalog
         automatically, so passing these options manually is only needed for
@@ -7162,29 +7180,42 @@ class GlueConnector(StorageConnector):
             ```
 
         Parameters:
-            warehouse: S3 warehouse location for the catalog; defaults to the catalog's configured location.
+            warehouse: Warehouse location for the catalog; defaults to the catalog's configured location.
+            storage_connector: The S3 or GCS data source holding the table files, when it is not this connector.
 
         Returns:
             A dictionary of Iceberg Glue catalog properties.
         """
-        options = {
-            "catalog-impl": self.GLUE_CATALOG_IMPL,
-            "io-impl": self.GLUE_IO_IMPL,
-        }
+        storage = storage_connector or self
+        options = {"catalog-impl": self.GLUE_CATALOG_IMPL}
         if self._region:
             options["client.region"] = self._region
+        if self._catalog_id:
+            options["glue.id"] = self._catalog_id
         if warehouse:
             options["warehouse"] = warehouse
-        if self._access_key:
-            options["s3.access-key-id"] = self._access_key
-        if self._secret_key:
-            options["s3.secret-access-key"] = self._secret_key
-        if self._session_token:
-            options["s3.session-token"] = self._session_token
+        if storage.type == StorageConnector.GCS:
+            options["io-impl"] = self.HADOOP_IO_IMPL
+            return options
+        options["io-impl"] = self.GLUE_IO_IMPL
+        options.update(_s3_file_io_credentials(storage))
+        endpoint = getattr(storage, "endpoint", None)
+        if endpoint:
+            options["s3.endpoint"] = endpoint
+            options["s3.path-style-access"] = str(
+                bool(storage.path_style_access)
+            ).lower()
+        if storage.region and storage.region != self._region:
+            # client.region also sets the S3 client's region, so the bucket's own region needs cross-region access.
+            options["s3.cross-region-access-enabled"] = "true"
         return options
 
     @public
-    def pyiceberg_catalog_options(self, warehouse: str | None = None) -> dict[str, str]:
+    def pyiceberg_catalog_options(
+        self,
+        warehouse: str | None = None,
+        storage_connector: StorageConnector | None = None,
+    ) -> dict[str, str]:
         """Return PyIceberg catalog properties for the Glue Data Catalog.
 
         PyIceberg identifies the catalog by `type` rather than by the
@@ -7193,29 +7224,47 @@ class GlueConnector(StorageConnector):
         [`catalog_options`][hsfs.storage_connector.GlueConnector.catalog_options]
         Spark properties cannot be reused.
         Use these when reading or writing a Glue table without Spark.
+        With a [`GcsConnector`][hsfs.storage_connector.GcsConnector] as `storage_connector`, PyIceberg reads the files with the service account named by the `GOOGLE_APPLICATION_CREDENTIALS` environment variable, which is process-wide.
 
         Parameters:
-            warehouse: S3 warehouse location for the catalog; defaults to the catalog's configured location.
+            warehouse: Warehouse location for the catalog; defaults to the catalog's configured location.
+            storage_connector: The S3 or GCS data source holding the table files, when it is not this connector.
 
         Returns:
             A dictionary of PyIceberg Glue catalog properties.
         """
+        storage = storage_connector or self
         options = {"type": self.PYICEBERG_CATALOG_TYPE}
         if self._region:
             options["glue.region"] = self._region
-            options["s3.region"] = self._region
+        if self._catalog_id:
+            options["glue.id"] = self._catalog_id
         if warehouse:
             options["warehouse"] = warehouse
         if self._access_key:
-            options["s3.access-key-id"] = self._access_key
             options["glue.access-key-id"] = self._access_key
         if self._secret_key:
-            options["s3.secret-access-key"] = self._secret_key
             options["glue.secret-access-key"] = self._secret_key
         if self._session_token:
-            options["s3.session-token"] = self._session_token
             options["glue.session-token"] = self._session_token
+        if storage.type == StorageConnector.GCS:
+            return options
+        if storage.region:
+            options["s3.region"] = storage.region
+        options.update(_s3_file_io_credentials(storage))
         return options
+
+
+def _s3_file_io_credentials(connector: S3Connector | GlueConnector) -> dict[str, str]:
+    """Return the Iceberg `s3.*` credential properties of an S3 or Glue data source; Spark and PyIceberg share the names."""
+    options = {}
+    if connector.access_key:
+        options["s3.access-key-id"] = connector.access_key
+    if connector.secret_key:
+        options["s3.secret-access-key"] = connector.secret_key
+    if connector.session_token:
+        options["s3.session-token"] = connector.session_token
+    return options
 
 
 @public
