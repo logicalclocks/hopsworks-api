@@ -825,6 +825,16 @@ def test_a_client_built_across_a_reset_is_not_kept(server, monkeypatch, tmp_path
     assert rest._native is None
 
 
+def test_a_client_is_not_built_while_a_reset_is_under_way(server):
+    rest = online_store_rest_client._get_instance()
+    rest._native = None
+    # As _setup_rest_client leaves it until the configuration is complete.
+    rest._native_configuration = None
+
+    assert rest._native_client() is None
+    assert rest._native is None
+
+
 def test_preparing_a_native_read_counts_against_its_timeout(server, monkeypatch):
     import time
 
