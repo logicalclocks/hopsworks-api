@@ -209,6 +209,7 @@ class DeltaEngine:
             fg_commit = self._write_delta_rs_dataset(
                 dataset, write_options=write_options, operation=operation
             )
+            self._sync_glue_catalog(self._feature_group.location)
         fg_commit.validation_id = validation_id
         return self._feature_group_api._commit(self._feature_group, fg_commit)
 
@@ -990,14 +991,15 @@ class DeltaEngine:
         `DeltaCatalog` only works as the session catalog and registering through
         a named catalog raises a null-delegate `NullPointerException`.
 
-        Does nothing when the feature group has no Glue connector or runs under
-        Spark Connect (the schema sync requires JVM bridge access for the Glue
-        client credentials).
+        Does nothing when the feature group has no Glue catalog or runs under
+        Spark Connect.
         """
         from hsfs.core.glue_catalog import GlueCatalog
 
+        if self._spark_session is not None and self._spark_context is None:
+            return
         glue = GlueCatalog._for_feature_group(self._feature_group)
-        if glue is None or self._spark_context is None:
+        if glue is None:
             return
 
         glue._register_delta_table(location)

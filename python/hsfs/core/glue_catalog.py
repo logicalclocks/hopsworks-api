@@ -25,6 +25,10 @@ external engines (Athena, EMR, ...) can find the table by name.
 [`GlueCatalog`][hsfs.core.glue_catalog.GlueCatalog] owns the connector- and
 data-source-derived information common to all three formats plus the shared
 Spark-session orchestration (credentials and catalog configuration).
+A feature group reaches Glue in one of two ways: its data source is a Glue
+data source, which then holds both the catalog and the S3 credentials, or its
+data source names a Glue data source as its `catalog` next to the S3 or GCS
+data source holding the files.
 The format-specific catalog mechanics (how reads, writes, merges and schema
 evolution use the catalog) live in each engine.
 """
@@ -46,42 +50,84 @@ _logger = logging.getLogger(__name__)
 class GlueCatalog:
     """Glue Data Catalog binding for a single feature group.
 
-    Holds the feature group and its Glue connector and derives the catalog name,
-    database, table and warehouse from them.
+    Holds the feature group, its Glue connector and the data source holding the
+    table files, and derives the catalog name, database, table and warehouse
+    from them.
     Obtain one with
     [`GlueCatalog._for_feature_group`][hsfs.core.glue_catalog.GlueCatalog._for_feature_group],
     which returns `None` for feature groups that are not Glue-backed.
     """
 
-    def __init__(self, feature_group: FeatureGroup, connector: sc.StorageConnector):
+    def __init__(
+        self,
+        feature_group: FeatureGroup,
+        connector: sc.GlueConnector,
+        storage: sc.StorageConnector | None = None,
+    ):
         self._feature_group = feature_group
         self._connector = connector
+        self._storage = storage or connector
 
     @classmethod
     def _for_feature_group(cls, feature_group: FeatureGroup) -> GlueCatalog | None:
         """Return a `GlueCatalog` for the feature group, or None if it is not Glue-backed.
 
         Parameters:
-            feature_group: The feature group whose storage connector to inspect.
+            feature_group: The feature group whose data source to inspect.
 
         Returns:
-            A `GlueCatalog` bound to the feature group, or `None` when the feature group has a different connector or none.
+            A `GlueCatalog` bound to the feature group, or `None` when the feature group has neither a Glue catalog nor a Glue data source.
+
+        Raises:
+            hopsworks.client.exceptions.FeatureStoreException: If the data source names a catalog that is not a Glue data source.
         """
+        from hopsworks_common.client.exceptions import FeatureStoreException
         from hsfs import storage_connector as sc
 
+        data_source = feature_group.data_source
+        catalog = data_source.catalog if data_source else None
+        if catalog is not None:
+            if catalog.type != sc.StorageConnector.GLUE:
+                raise FeatureStoreException(
+                    f"Feature group {feature_group.name} names data source "
+                    f"{catalog.name!r} of type {catalog.type} as its catalog; "
+                    "this client supports Glue catalogs only."
+                )
+            return cls(
+                feature_group,
+                data_source._hydrated_catalog(),
+                data_source.storage_connector,
+            )
         connector = feature_group.storage_connector
         if connector is not None and connector.type == sc.StorageConnector.GLUE:
             return cls(feature_group, connector)
         return None
 
     @property
-    def connector(self) -> sc.StorageConnector:
-        """The Glue storage connector backing the feature group."""
+    def connector(self) -> sc.GlueConnector:
+        """The Glue connector holding the catalog's settings and credentials."""
         return self._connector
 
     @property
+    def storage(self) -> sc.StorageConnector:
+        """The data source holding the table files: the Glue connector itself, or the S3 or GCS data source next to the catalog."""
+        return self._storage
+
+    @property
+    def _separate_storage(self) -> bool:
+        return self._storage is not self._connector
+
+    @property
     def catalog_name(self) -> str:
-        """The Spark catalog name used for the Glue Data Catalog."""
+        """The Spark catalog name used for the Glue Data Catalog.
+
+        A catalog over a separate storage data source gets a name per pair, since the session configures each Spark catalog with one FileIO and its credentials.
+        """
+        if self._separate_storage:
+            return (
+                f"{self._connector.DEFAULT_CATALOG_NAME}_"
+                f"{self._connector.id}_{self._storage.id}"
+            )
         return self._connector.DEFAULT_CATALOG_NAME
 
     @property
@@ -152,7 +198,9 @@ class GlueCatalog:
         Returns:
             The connector's Spark catalog options with the warehouse root applied.
         """
-        return self._connector.catalog_options(warehouse=self.warehouse)
+        return self._connector.catalog_options(
+            warehouse=self.warehouse, storage_connector=self._storage
+        )
 
     def _pyiceberg_catalog_properties(self) -> dict[str, str]:
         """Return the PyIceberg catalog properties for the connector, warehouse included.
@@ -164,7 +212,21 @@ class GlueCatalog:
         Returns:
             The connector's PyIceberg catalog options with the warehouse root applied.
         """
-        return self._connector.pyiceberg_catalog_options(warehouse=self.warehouse)
+        return self._connector.pyiceberg_catalog_options(
+            warehouse=self.warehouse, storage_connector=self._storage
+        )
+
+    def _prepare_spark(self, spark_context) -> None:
+        """Prepare the session for the catalog and the storage before the catalog is initialised.
+
+        Sets the Glue credentials on the driver JVM and, for a separate storage data source, its Hadoop configuration, which `HadoopFileIO` reads `gs://` through.
+
+        Parameters:
+            spark_context: The Spark context providing the JVM bridge, or `None` under Spark Connect.
+        """
+        self._set_jvm_credentials(spark_context)
+        if self._separate_storage:
+            self._storage.prepare_spark()
 
     def _set_jvm_credentials(self, spark_context) -> None:
         """Push the connector's AWS credentials into the driver JVM's SDK system properties.
@@ -244,14 +306,16 @@ class GlueCatalog:
         that the Glue Data Catalog accepts verbatim.
 
         Parameters:
-            location: The absolute S3 location of the Delta table.
+            location: The absolute location of the Delta table; `s3a://` is registered as `s3://`, the scheme other engines read.
         """
         from botocore.exceptions import ClientError
 
+        if location.startswith("s3a://"):
+            location = "s3://" + location[len("s3a://") :]
         database, table = self.database_and_table
         columns = [
             {"Name": feature.name, "Type": feature.type}
-            for feature in self._feature_group.features
+            for feature in self._feature_group.columns
         ]
         table_input = {
             "Name": table,
@@ -268,14 +332,23 @@ class GlueCatalog:
         }
 
         client = self._glue_client()
+        catalog_id = (
+            {"CatalogId": self._connector._catalog_id}
+            if self._connector._catalog_id
+            else {}
+        )
         _logger.debug(f"Registering Delta table in Glue as {database}.{table}")
         try:
-            client.create_table(DatabaseName=database, TableInput=table_input)
+            client.create_table(
+                DatabaseName=database, TableInput=table_input, **catalog_id
+            )
         except ClientError as e:
             if e.response.get("Error", {}).get("Code") != "AlreadyExistsException":
                 raise
             # Keep the existing entry current (e.g. schema changes on later writes).
-            client.update_table(DatabaseName=database, TableInput=table_input)
+            client.update_table(
+                DatabaseName=database, TableInput=table_input, **catalog_id
+            )
 
     def _configure_spark_session(
         self,
@@ -286,8 +359,9 @@ class GlueCatalog:
     ) -> None:
         """Prepare the Spark session to use the Glue catalog.
 
-        Sets the Glue metadata credentials on the driver JVM and configures
-        `spark.sql.catalog.<name>.*` from the catalog properties.
+        Sets the Glue metadata credentials on the driver JVM, prepares a separate
+        storage data source, and configures `spark.sql.catalog.<name>.*` from the
+        catalog properties.
         The catalog implementation comes from the properties' `impl` entry when
         present, otherwise from `default_catalog_impl` (Iceberg's `SparkCatalog`
         or Delta's `DeltaCatalog`), and only when the key is not already set.
@@ -298,7 +372,7 @@ class GlueCatalog:
             default_catalog_impl: The catalog implementation class to use when none is configured.
             catalog_properties: The catalog properties to apply; defaults to the connector's catalog options.
         """
-        self._set_jvm_credentials(spark_context)
+        self._prepare_spark(spark_context)
 
         properties = dict(
             self._catalog_properties()

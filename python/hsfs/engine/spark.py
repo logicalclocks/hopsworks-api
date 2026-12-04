@@ -379,7 +379,26 @@ class Engine:
             _logger.warning("Could not drop the inference spine view %s: %s", alias, e)
 
     def _register_external_temporary_table(self, external_fg, alias):
-        if not isinstance(external_fg, fg_mod.SpineGroup):
+        glue = (
+            self._iceberg_glue_catalog(external_fg)
+            if not isinstance(external_fg, fg_mod.SpineGroup)
+            else None
+        )
+        if glue is not None:
+            # Glue holds the table's current metadata pointer; the location has no version-hint.text to read by path.
+            glue._configure_spark_session(
+                self._spark_session,
+                None if self._is_connect else self._spark_context,
+                iceberg_engine.IcebergEngine.ICEBERG_SPARK_CATALOG_IMPL,
+            )
+            external_dataset = (
+                self._spark_session.read.format(
+                    iceberg_engine.IcebergEngine.ICEBERG_SPARK_FORMAT
+                )
+                .options(**(external_fg.options or {}))
+                .table(glue.qualified_name)
+            )
+        elif not isinstance(external_fg, fg_mod.SpineGroup):
             external_dataset = external_fg.data_source.storage_connector.read(
                 external_fg.data_source.query,
                 external_fg.data_format,
@@ -412,6 +431,15 @@ class Engine:
 
         external_dataset.createOrReplaceTempView(alias)
         return external_dataset
+
+    @staticmethod
+    def _iceberg_glue_catalog(external_fg):
+        """Return the Glue catalog binding of an external ICEBERG feature group, or None for any other external feature group."""
+        from hsfs.core.glue_catalog import GlueCatalog
+
+        if (external_fg.data_format or "").upper() != "ICEBERG":
+            return None
+        return GlueCatalog._for_feature_group(external_fg)
 
     def _register_hudi_temporary_table(
         self, hudi_fg_alias, feature_store_id, feature_store_name, read_options
