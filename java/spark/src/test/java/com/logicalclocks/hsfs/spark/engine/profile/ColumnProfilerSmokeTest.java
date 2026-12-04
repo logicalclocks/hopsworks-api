@@ -626,6 +626,42 @@ public class ColumnProfilerSmokeTest {
     }
   }
 
+  @Test
+  void bucketsAColumnHoldingOneLargeValue() throws Exception {
+    // A column holding a single value got KLL buckets of width 1.0 above it.
+    // From 2^53 on, doubles are 2 or more apart, so those edges repeated, and getCDF
+    // rejected them and failed the statistics job for every column.
+    long large = 1L << 53;
+    StructType schema = new StructType(new StructField[]{
+      DataTypes.createStructField("positive", DataTypes.LongType, true),
+      DataTypes.createStructField("negative", DataTypes.LongType, true),
+    });
+    List<Row> rows = new ArrayList<>();
+    for (int i = 0; i < 3; i++) {
+      rows.add(RowFactory.create(large, -large));
+    }
+    Dataset<Row> df = SparkEngine.getInstance().getSparkSession().createDataFrame(rows, schema);
+
+    String json = new ColumnProfiler().profile(df, null, false, true, 20, false, true);
+    JsonNode columns = new ObjectMapper().readTree(json).get("columns");
+
+    for (String name : new String[] {"positive", "negative"}) {
+      double value = name.equals("positive") ? large : -large;
+      JsonNode buckets = findColumn(columns, name).get("kll").get("buckets");
+      Assertions.assertEquals(20, buckets.size(), name + " must have 20 buckets");
+      // Like the numeric histogram: every edge on the one value, all rows in the first bucket.
+      for (JsonNode bucket : buckets) {
+        Assertions.assertEquals(value, bucket.get("low_value").asDouble(), name + ": " + bucket);
+        Assertions.assertEquals(value, bucket.get("high_value").asDouble(), name + ": " + bucket);
+      }
+      Assertions.assertEquals(3, buckets.get(0).get("count").asLong(), name + ": " + buckets);
+      Assertions.assertEquals(1.0, buckets.get(0).get("ratio").asDouble(), name + ": " + buckets);
+      for (int i = 1; i < buckets.size(); i++) {
+        Assertions.assertEquals(0, buckets.get(i).get("count").asLong(), name + ": " + buckets);
+      }
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // Helpers
   // ---------------------------------------------------------------------------
