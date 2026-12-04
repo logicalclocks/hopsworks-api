@@ -462,10 +462,17 @@ class DeploymentSchema:
         Returns:
             `{"serving_keys": {...}, "passed_features": {...}, "request_parameters": {...}, "extra_logging_features": {...}}`.
         """
-        return {
+        split = {
             group: {f.name: row.get(f.name) for f in getattr(self, f"_{group}")}
             for group in GROUPS
         }
+        # The lookup compares and binds keys as the online store holds them; a request sends a
+        # timestamp as an RFC 3339 string or epoch milliseconds and a date as a string or days.
+        split["serving_keys"] = {
+            f.name: _as_stored(f.type, split["serving_keys"][f.name])
+            for f in self._serving_keys
+        }
+        return split
 
     # endregion
 
@@ -780,6 +787,28 @@ def _configured_batch_rows(env_vars: dict[str, str] | None) -> int | None:
 def _max_batch_rows(env_vars: dict[str, str] | None) -> int:
     """The batch limit a deployment's env vars configure, else the default."""
     return _configured_batch_rows(env_vars) or MODEL_SERVING.DEFAULT_MAX_BATCH_ROWS
+
+
+def _as_stored(type_: str | None, value: Any) -> Any:
+    """A validated timestamp or date value as the online store holds it: a naive UTC datetime, or a date."""
+    if type_ in _TIMESTAMP_TYPES and not isinstance(value, bool):
+        if isinstance(value, int):
+            return datetime.datetime.fromtimestamp(
+                value / 1000, tz=datetime.timezone.utc
+            ).replace(tzinfo=None)
+        if isinstance(value, str) and _parses_as_timestamp(value):
+            parsed = datetime.datetime.fromisoformat(
+                value.replace("z", "Z").replace("Z", "+00:00")
+            )
+            if parsed.tzinfo is not None:
+                parsed = parsed.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+            return parsed
+    if type_ in _DATE_TYPES and not isinstance(value, bool):
+        if isinstance(value, int):
+            return datetime.date(1970, 1, 1) + datetime.timedelta(days=value)
+        if isinstance(value, str) and _parses_as_date(value):
+            return datetime.date.fromisoformat(value)
+    return value
 
 
 def _parses_as_timestamp(value: str) -> bool:
