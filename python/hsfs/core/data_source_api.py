@@ -46,11 +46,16 @@ class DataSourceApi:
         storage_connector: sc.StorageConnector,
         path_params: list,
         query_params: dict | None = None,
+        timeout: float | tuple[float, float] | None = None,
     ):
         """A GET on the data source as the caller, whose missing or incomplete provided credentials are the errors worth rephrasing."""
         _client = client._get_instance()
         try:
-            return _client._send_request("GET", path_params, query_params)
+            if timeout is None:
+                return _client._send_request("GET", path_params, query_params)
+            return _client._send_request(
+                "GET", path_params, query_params, timeout=timeout
+            )
         except RestAPIError as err:
             codes = RestAPIError.FeatureStoreErrorCode
             if err.error_code == codes.DATA_SOURCE_CREDENTIALS_NOT_PROVIDED:
@@ -311,7 +316,11 @@ class DataSourceApi:
             self._browse(data_source._storage_connector, path_params, query_params)
         )
 
-    def _get_metadata(self, data_source: ds.DataSource) -> dict:
+    def _get_metadata(
+        self,
+        data_source: ds.DataSource,
+        timeout: float | tuple[float, float] | None = None,
+    ) -> dict:
         _client = client._get_instance()
         path_params = [
             "project",
@@ -326,7 +335,9 @@ class DataSourceApi:
 
         query_params = data_source.to_dict()
 
-        return self._browse(data_source._storage_connector, path_params, query_params)
+        return self._browse(
+            data_source._storage_connector, path_params, query_params, timeout=timeout
+        )
 
     def _infer_metadata(
         self,
