@@ -28,6 +28,13 @@ pyo3::create_exception!(
 
 pyo3::create_exception!(
     hopsworks_native,
+    TlsError,
+    pyo3::exceptions::PyConnectionError,
+    "The TLS handshake with the online store failed, the server's certificate among the causes."
+);
+
+pyo3::create_exception!(
+    hopsworks_native,
     ConnectTimeout,
     pyo3::exceptions::PyTimeoutError,
     "The connection to the online store could not be made in time."
@@ -101,6 +108,7 @@ fn hopsworks_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<EncodedRows>()?;
     module.add_class::<crate::python_rest::RestClient>()?;
     module.add("ConnectTimeout", module.py().get_type::<ConnectTimeout>())?;
+    module.add("TlsError", module.py().get_type::<TlsError>())?;
     module.add(
         "UnsupportedByRust",
         module.py().get_type::<UnsupportedByRust>(),

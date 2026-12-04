@@ -33,7 +33,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDate, PyDateTime, PyDict, PyFloat, PyInt, PyList, PyString};
 use serde_json::{Map, Value};
 
-use crate::python::{ConnectTimeout, UnsupportedByRust};
+use crate::python::{ConnectTimeout, TlsError, UnsupportedByRust};
 use crate::rest::{
     self, BatchResponse, Client, FeatureType, RestError, SingleResponse, parse_date,
     parse_timestamp,
@@ -214,6 +214,7 @@ impl RestClient {
         match read {
             Err(RestError::ConnectTimeout(message)) => Err(ConnectTimeout::new_err(message)),
             Err(RestError::Timeout(message)) => Err(PyTimeoutError::new_err(message)),
+            Err(RestError::Tls(message)) => Err(TlsError::new_err(message)),
             Err(RestError::Transport(message)) => Err(PyConnectionError::new_err(message)),
             Err(RestError::Status(..)) => unreachable!("a status is read, not raised"),
             Ok(Read::Status(status, body, headers)) => {

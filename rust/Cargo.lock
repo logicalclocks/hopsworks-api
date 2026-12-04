@@ -452,6 +452,7 @@ dependencies = [
  "chrono",
  "pyo3",
  "rdkafka",
+ "rustls",
  "serde",
  "serde_json",
  "ureq",

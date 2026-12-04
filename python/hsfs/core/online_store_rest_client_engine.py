@@ -20,6 +20,7 @@ import itertools
 import json
 import logging
 import math
+import time
 from datetime import date, datetime
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -574,16 +575,18 @@ class OnlineStoreRestClientEngine:
 
         Raises:
             TimeoutError: The call ran out of `timeout`, as from the urllib3 path: `requests.exceptions.ConnectTimeout` while connecting, `requests.exceptions.ReadTimeout` after.
-            requests.exceptions.ConnectionError: The server could not be reached in a call with `timeout`, which leaves no time to try urllib3.
+            requests.exceptions.ConnectionError: The server could not be reached in a call with `timeout`, which leaves no time to try urllib3: `requests.exceptions.SSLError` when the TLS handshake failed.
             hopsworks.client.exceptions.RestAPIError: The server answered with a status other than 200, as from the urllib3 path.
         """
+        # Making the client and checking the keys count against the caller's deadline too.
+        started = time.monotonic()
         rest = online_store_rest_client._get_instance()
         native_client = rest._native_client()
         if native_client is None or not _native_sends_keys(entries):
             return _NOT_NATIVE
         import hopsworks_native
 
-        with rest._admission(timeout) as (remaining, deadline, whole_call):
+        with rest._admission(timeout, started) as (remaining, deadline, whole_call):
             rest._raise_if_spent(remaining(), deadline)
             try:
                 with native._bug_report("read"):
@@ -608,7 +611,12 @@ class OnlineStoreRestClientEngine:
             except ConnectionError as e:
                 if whole_call:
                     # Sending again would run past the caller's deadline; urllib3 does not retry either.
-                    raise requests.exceptions.ConnectionError(str(e)) from e
+                    error = (
+                        requests.exceptions.SSLError
+                        if isinstance(e, hopsworks_native.TlsError)
+                        else requests.exceptions.ConnectionError
+                    )
+                    raise error(str(e)) from e
                 _logger.debug("Reading through urllib3: %s", e)
                 return _NOT_NATIVE
             except hopsworks_native.UnsupportedByRust as e:

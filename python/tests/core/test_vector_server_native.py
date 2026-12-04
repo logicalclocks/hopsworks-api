@@ -694,8 +694,9 @@ class _Unreachable:
 @pytest.mark.parametrize(
     ("error", "raised"),
     [
-        (ConnectionError("refused"), requests.exceptions.ConnectionError),
-        (None, requests.exceptions.ConnectTimeout),
+        ("ConnectionError", requests.exceptions.ConnectionError),
+        ("ConnectTimeout", requests.exceptions.ConnectTimeout),
+        ("TlsError", requests.exceptions.SSLError),
     ],
 )
 def test_a_read_with_a_timeout_that_cannot_reach_the_server_raises(
@@ -704,8 +705,7 @@ def test_a_read_with_a_timeout_that_cannot_reach_the_server_raises(
     """No second try through urllib3, which would run past the caller's deadline."""
     import hopsworks_native
 
-    if error is None:
-        error = hopsworks_native.ConnectTimeout("could not connect in time")
+    error = getattr(hopsworks_native, error, ConnectionError)("unreachable")
     rest = online_store_rest_client._get_instance()
     monkeypatch.setattr(rest, "_native_client", lambda: _Unreachable(error))
 
@@ -792,3 +792,53 @@ def test_rows_of_late_timestamps_keep_columns_of_the_same_name():
 
     assert frame.columns.tolist() == ["id", "ts", "id"]
     assert frame.iloc[0].tolist() == [1, late, 2]
+
+
+def test_a_client_built_across_a_reset_is_not_kept(server, monkeypatch, tmp_path):
+    rest = online_store_rest_client._get_instance()
+    rest._current_config[rest.USE_SSL] = True
+    rest._current_config[rest.VERIFY_CERTS] = True
+    rest._current_config[rest.CA_CERTS] = str(tmp_path / "ca.pem")
+    rest._native = None
+
+    class ResetWhileReading:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            # The configuration changes while the CA file is read.
+            rest._native_configuration = object()
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return b""
+
+    monkeypatch.setattr(
+        online_store_rest_client, "open", ResetWhileReading, raising=False
+    )
+
+    rest._native_client()
+
+    assert rest._native is None
+
+
+def test_preparing_a_native_read_counts_against_its_timeout(server, monkeypatch):
+    import time
+
+    def slow(entries):
+        time.sleep(0.3)
+        return True
+
+    monkeypatch.setattr(online_store_rest_client_engine, "_native_sends_keys", slow)
+
+    with pytest.raises(TimeoutError):
+        server._get_feature_vector(
+            entry={"id": 3},
+            return_type="list",
+            vector_db_features=None,
+            force_rest_client=True,
+            timeout=0.2,
+        )

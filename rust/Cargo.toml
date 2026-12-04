@@ -29,6 +29,8 @@ serde = { version = "1", features = ["derive"] }
 # an integer beyond 64 bits exact, as json does.
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "arbitrary_precision"] }
 ureq = { version = "3.5", default-features = false, features = ["rustls"] }
+# ureq's own, to tell a TLS failure it wraps in an io::Error from other transport errors.
+rustls = { version = "0.23", default-features = false }
 
 # The Kafka producer, with librdkafka, OpenSSL, zlib and zstd built from source and linked into the
 # extension; built with cmake, which cross-compiles the aarch64 wheel. Windows goes without it and

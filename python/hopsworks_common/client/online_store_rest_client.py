@@ -267,6 +267,8 @@ class OnlineStoreRestClientSingleton:
         self._auth_header_cache = self._auth_headers()
         # Built from this configuration on first use, and again after it changes.
         self._native = None
+        # Changes with every configuration, so that a client built from an earlier one is not kept.
+        self._native_configuration = object()
 
         assert self._pool is not None, "Online Store REST Client failed to initialise."
         assert self._auth is not None, (
@@ -412,26 +414,32 @@ class OnlineStoreRestClientSingleton:
         ca_certs = self._current_config.get(self.CA_CERTS) if verify else None
         if verify and not ca_certs:
             return None
-        if self._native is None:
-            ca_pem = None
-            if ca_certs:
-                with open(ca_certs, "rb") as f:
-                    ca_pem = f.read()
-            try:
-                with native._bug_report("read"):
-                    self._native = hopsworks_native.RestClient(
-                        self._base_url.url,
-                        list(self._auth_header_cache.items()),
-                        verify,
-                        ca_pem,
-                        self._timeout_seconds,
-                        self._max_connections,
-                    )
-            except ValueError as e:
-                # A CA file urllib3 reads and the native client does not, such as OpenSSL's TRUSTED CERTIFICATE blocks.
-                _logger.debug("Reading through urllib3: %s", e)
-                self._native = False
-        return self._native or None
+        if self._native is not None:
+            return self._native or None
+        # All of one configuration, read before the CA file, which a reset may replace meanwhile.
+        configuration = self._native_configuration
+        arguments = (
+            self._base_url.url,
+            list(self._auth_header_cache.items()),
+            verify,
+        )
+        timeout, max_connections = self._timeout_seconds, self._max_connections
+        ca_pem = None
+        if ca_certs:
+            with open(ca_certs, "rb") as f:
+                ca_pem = f.read()
+        try:
+            with native._bug_report("read"):
+                client = hopsworks_native.RestClient(
+                    *arguments, ca_pem, timeout, max_connections
+                )
+        except ValueError as e:
+            # A CA file urllib3 reads and the native client does not, such as OpenSSL's TRUSTED CERTIFICATE blocks.
+            _logger.debug("Reading through urllib3: %s", e)
+            client = False
+        if configuration is self._native_configuration:
+            self._native = client
+        return client or None
 
     @staticmethod
     def _proxy_auth_headers(proxy: str) -> dict[str, str] | None:
@@ -510,7 +518,7 @@ class OnlineStoreRestClientSingleton:
 
     @contextlib.contextmanager
     def _admission(
-        self, timeout: float | None
+        self, timeout: float | None, started: float | None = None
     ) -> Iterator[tuple[Callable[[], float], float, bool]]:
         """Hold one of the `max_connections` connection slots for a call, the urllib3 one or hopsworks-native's.
 
@@ -521,7 +529,9 @@ class OnlineStoreRestClientSingleton:
             _OnlineStoreTimeout: No slot became free within the deadline.
         """
         # The clock starts before anything the call does, because all of it is time the caller is waiting: admission, preparing the request, the round trip, and reading the body off the socket.
-        started = time.monotonic()
+        # A caller that prepared the request before asking for a slot passes the time it started.
+        if started is None:
+            started = time.monotonic()
         deadline = self._resolve_timeout(timeout)
         whole_call = timeout is not None
 
