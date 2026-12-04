@@ -58,7 +58,7 @@ T=/hopsfs/featurestore/<project>_featurestore.db/<feature group>_1
 5. Report matches with title, space, last update and `web_url`, plus only the text that justifies the answer.
    Say explicitly when nothing matches.
 
-## Examples
+## Queries
 
 Pages by title in a space:
 
@@ -70,88 +70,14 @@ WHERE space_key = 'ENG' AND title ILIKE '%runbook%'
 ORDER BY updated_at DESC LIMIT 20;"
 ```
 
-Pages with a label, under a part of the tree:
-
-```bash
-duckdb -init /opt/duckdb/init.sql -c "
-SELECT title, array_to_string(ancestor_titles, ' / ') AS path, updated_at, web_url
-FROM delta_scan('$T')
-WHERE list_contains(labels, 'architecture')
-  AND list_contains(ancestor_titles, 'Platform')
-ORDER BY title LIMIT 30;"
-```
-
-Text search with a short excerpt:
-
-```bash
-duckdb -init /opt/duckdb/init.sql -c "
-SELECT title, web_url,
-       substr(body, greatest(strpos(lower(body), 'failover') - 300, 1), 900) AS excerpt
-FROM delta_scan('$T')
-WHERE body ILIKE '%failover%'
-ORDER BY updated_at DESC LIMIT 10;"
-```
-
-Recently changed pages and who changed them:
-
-```bash
-duckdb -init /opt/duckdb/init.sql -c "
-SELECT updated_at, last_modified_by, space_key, title, web_url
-FROM delta_scan('$T')
-WHERE updated_at >= now() - INTERVAL 14 DAY
-ORDER BY updated_at DESC LIMIT 30;"
-```
-
-Pages per space and label:
-
-```bash
-duckdb -init /opt/duckdb/init.sql -c "
-SELECT space_key, unnest(labels) AS label, count(*) AS pages
-FROM delta_scan('$T')
-GROUP BY ALL ORDER BY pages DESC LIMIT 30;"
-```
-
-A whole page, once chosen:
-
-```bash
-duckdb -init /opt/duckdb/init.sql -noheader -list -c "
-SELECT body FROM delta_scan('$T') WHERE page_id = '123456';"
-```
-
-Attachments of matching pages; in a terminal `/Projects/<project>/<path>` is `/hopsfs/<path>`:
-
-```bash
-duckdb -init /opt/duckdb/init.sql -c "
-SELECT title, unnest(attachments) AS path
-FROM delta_scan('$T')
-WHERE len(attachments) > 0 AND title ILIKE '%design%'
-LIMIT 20;"
-```
-
-## Ranked full-text search
-
-`ILIKE` is substring search.
-For ranked keyword search, build a BM25 index in a scratch database file once, then query it:
-
-```bash
-duckdb -init /opt/duckdb/init.sql /tmp/wiki.duckdb -c "
-CREATE OR REPLACE TABLE pages AS
-SELECT page_id, space_key, title, web_url, body
-FROM delta_scan('$T');
-PRAGMA create_fts_index('pages', 'page_id', 'title', 'body', overwrite = 1);"
-
-duckdb -init /opt/duckdb/init.sql /tmp/wiki.duckdb -c "
-SELECT space_key, title, web_url, score
-FROM (SELECT *, fts_main_pages.match_bm25(page_id, 'incident escalation policy') AS score FROM pages)
-WHERE score IS NOT NULL ORDER BY score DESC LIMIT 10;"
-```
-
-The scratch file holds a copy of the pages: delete it (`rm /tmp/wiki.duckdb`) when done.
+More query shapes (labels and the page tree, text excerpts, recent edits, counts, a whole page, attachments) and a ranked BM25 search, for when `ILIKE` substring search is not enough, are in [references/queries.md](references/queries.md).
 
 ## Reliability and safety
 
 - Always read through `delta_scan`. Never `read_parquet` the table directory: Delta keeps superseded and compacted-away files until a vacuum, so the same page would appear more than once.
-- The table is as fresh as the last sync run. If a recent edit is missing, say so; `hops job run <sync job> --wait` refreshes it. A label-only or attachment-only change arrives with the next full fetch, at least weekly.
+- The table is as fresh as the last sync run. If a recent edit is missing, say so; `hops job run <sync job> --wait` refreshes it.
+  A label-only or attachment-only change does not move a page's version, so it arrives only with a full fetch, which a `FULL_LOAD` sync job does on every run and an `INCREMENTAL` one once its last full fetch is older than the job's full refresh interval (7 days unless set otherwise, at most 90).
+  So do not claim that labels or attachments are current after an incremental run; `hops datasource sync-jobs <data source>` shows each job's mode.
 - The copy holds what the data source's token could read; page restrictions in Confluence are not carried over, so do not assume a page is visible to everyone in Confluence because it is in the table.
 - `-readonly` does not apply: DuckDB refuses it for an in-memory database. The table mount is read-only, and `delta_scan` only reads.
 - Escape SQL string literals (double single quotes). Never interpolate untrusted text into shell syntax without safe quoting; for complex queries write the SQL to a file and run `duckdb -init /opt/duckdb/init.sql -f query.sql`.

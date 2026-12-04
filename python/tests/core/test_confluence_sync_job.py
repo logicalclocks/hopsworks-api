@@ -208,6 +208,7 @@ class FakeWriter:
                 content_type=r["content_type"],
                 space_key=r["space_key"],
                 space_name=r["space_name"],
+                ancestor_ids=list(r["ancestor_ids"]),
                 ancestor_titles=list(r["ancestor_titles"]),
                 version=r["version"],
                 created_ms=r["created_at"],
@@ -374,6 +375,23 @@ def test_folders_are_named_in_the_page_tree(tmp_path):
     assert (writer.rows["2"]["ancestor_ids"], writer.rows["2"]["ancestor_titles"]) == (
         ["1", "f9"],
         ["Home", "Runbooks"],
+    )
+
+
+def test_a_move_between_folders_the_token_cannot_read_is_fetched(tmp_path):
+    site, writer = FakeConfluence("ENG"), FakeWriter()
+    site.add("2", "ENG", title="Restart", parent="f1", parent_type="folder")
+    _run(tmp_path, site, writer)
+    site.content["2"].parent = "f2"
+
+    result = _run(tmp_path, site, writer, now_ms=NOW_MS + 3600_000)
+
+    assert result.upserted == 1
+    row = writer.rows["2"]
+    assert (row["parent_id"], row["ancestor_ids"], row["ancestor_titles"]) == (
+        "f2",
+        ["f2"],
+        [None],
     )
 
 
@@ -1256,6 +1274,42 @@ def test_cloud_fetch_asks_for_250_ids_at_once_and_skips_the_missing():
     assert page.web_url == f"{SITE}/wiki/spaces/ENG/pages/1"
 
 
+CLOUD_FETCH = (
+    f"{SITE}/wiki/api/v2/pages?id=1&status=current&limit=250&body-format=storage"
+)
+
+
+def _fetched(**overrides):
+    item = {**_item(1), "body": {"storage": {"value": "<p>a</p>"}}, **overrides}
+    return {k: v for k, v in item.items() if v is not None}
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        _fetched(version=None),
+        _fetched(version={"createdAt": "2026-02-02T00:00:00.000Z"}),
+        _fetched(createdAt=None),
+        _fetched(body=None),
+        _fetched(body={"storage": {}}),
+    ],
+)
+def test_cloud_fetch_refuses_a_page_without_its_version_creation_time_or_body(item):
+    source, _ = _cloud({CLOUD_FETCH: [_Response(200, {"results": [item]})]})
+
+    with pytest.raises(c._Incomplete, match="page 1 without"):
+        source._fetch([("1", "page")], ENG)
+
+
+def test_cloud_fetch_keeps_an_empty_body():
+    item = _fetched(body={"storage": {"value": ""}})
+    source, _ = _cloud({CLOUD_FETCH: [_Response(200, {"results": [item]})]})
+
+    (page,) = source._fetch([("1", "page")], ENG)
+
+    assert (page.body_storage, page.version) == ("", 1)
+
+
 RECHECK = f"{SITE}/wiki/api/v2/pages?id=1,2&status=current&limit=250"
 ENG = {"ENG": c._Space("100", "ENG", "Engineering")}
 
@@ -1314,6 +1368,7 @@ _ATTACHMENT = {"id": "att9", "title": "a.bin", "version": {"number": 1}}
         _Response(200, {"_links": {}}),
         _Response(404),
         _Response(200, {"results": [{"title": "no id"}]}),
+        _Response(200, {"results": [{"id": "att8", "title": "no version"}]}),
     ],
 )
 def test_cloud_attachments_that_cannot_be_listed_whole_are_incomplete(second):
@@ -1425,6 +1480,28 @@ def test_an_attachment_redirect_to_the_media_host_carries_no_token(tmp_path):
         (f"{SITE}/wiki/files/att9", "Basic abc"),
         (MEDIA, None),
     ]
+
+
+def test_a_cloud_download_reads_the_listed_version_after_a_new_upload(tmp_path):
+    listing = {
+        "results": [{"id": "att9", "title": "a.bin", "version": {"number": 2}}],
+        "_links": {},
+    }
+    client, adapter = _over_http(
+        {
+            f"{ATTACHMENTS}?limit=250": (200, None, json.dumps(listing).encode()),
+            f"{SITE}{DOWNLOAD}?version=2": (200, None, b"version 2"),
+            f"{SITE}{DOWNLOAD}": (200, None, b"version 3, uploaded since the listing"),
+        }
+    )
+    source = c._CloudSource(client, SITE)
+    page = c._Page("5", "page", "ENG", "Home", 1, 0, None, None, None, None, "")
+
+    (attachment,) = source._attachments(page)
+    assert source._download(attachment, tmp_path / "a.bin")
+
+    assert (tmp_path / "a.bin").read_bytes() == b"version 2"
+    assert adapter.seen[-1] == (f"{SITE}{DOWNLOAD}?version=2", "Basic abc")
 
 
 def test_an_api_call_does_not_follow_a_redirect():
@@ -1677,6 +1754,39 @@ def test_data_center_fetch_keeps_current_pages_of_selected_spaces():
     assert pages[0].web_url == f"{DC}/display/ENG/Home"
 
 
+@pytest.mark.parametrize(
+    "page",
+    [
+        _dc_page(version={"when": "2026-02-02T00:00:00.000Z"}),
+        _dc_page(history={"createdBy": {"userKey": "u1"}}),
+        _dc_page(body={}),
+        _dc_page(body={"storage": {"value": None}}),
+    ],
+)
+def test_data_center_fetch_refuses_a_page_without_its_version_creation_time_or_body(
+    page,
+):
+    spaces = {"ENG": c._Space("1", "ENG", "Engineering")}
+    source, _ = _data_center(
+        {f"{DC}/rest/api/content/10?expand={DC_EXPAND}": [_Response(200, page)]}
+    )
+
+    with pytest.raises(c._Incomplete, match="content 10 without"):
+        source._fetch([("10", "page")], spaces)
+
+
+def test_data_center_fetch_keeps_an_empty_body():
+    spaces = {"ENG": c._Space("1", "ENG", "Engineering")}
+    page = _dc_page(body={"storage": {"value": ""}})
+    source, _ = _data_center(
+        {f"{DC}/rest/api/content/10?expand={DC_EXPAND}": [_Response(200, page)]}
+    )
+
+    (fetched,) = source._fetch([("10", "page")], spaces)
+
+    assert (fetched.body_storage, fetched.version) == ("", 2)
+
+
 def test_data_center_attachments_download_under_the_context_path(tmp_path):
     source, session = _data_center(
         {
@@ -1723,6 +1833,19 @@ def test_data_center_attachments_download_under_the_context_path(tmp_path):
             200,
             {
                 "results": [
+                    {
+                        "id": "att3",
+                        "title": "a.txt",
+                        "_links": {"download": "/download/attachments/10/a.txt"},
+                    }
+                ],
+                "_links": {},
+            },
+        ),
+        _Response(
+            200,
+            {
+                "results": [
                     {"id": "att3", "_links": {"download": "https://x.example/a.txt"}}
                 ]
             },
@@ -1758,6 +1881,28 @@ def test_data_center_recheck_takes_a_page_the_token_may_not_read_as_gone():
     assert source._current(
         [("10", "page"), ("11", "page"), ("12", "page")], spaces
     ) == {"10"}
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"id": "10", "status": "current"},
+        {"id": "10", "status": "current", "space": {}},
+        {"id": "10", "space": {"key": "ENG"}},
+        {"id": "11", "status": "current", "space": {"key": "ENG"}},
+        {"status": "current", "space": {"key": "ENG"}},
+    ],
+)
+def test_data_center_recheck_fails_on_an_answer_without_its_id_status_or_space(
+    answer,
+):
+    spaces = {"ENG": c._Space("1", "ENG", "Engineering")}
+    source, _ = _data_center(
+        {f"{DC}/rest/api/content/10?expand=space": [_Response(200, answer)]}
+    )
+
+    with pytest.raises(c._Incomplete, match="content 10"):
+        source._current([("10", "page")], spaces)
 
 
 def test_data_center_space_the_token_may_not_read_still_fails_the_listing():

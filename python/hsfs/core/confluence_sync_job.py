@@ -202,6 +202,7 @@ class _Indexed:
     content_type: str
     space_key: str
     space_name: str | None
+    ancestor_ids: list[str]
     ancestor_titles: list[str | None]
     version: int
     created_ms: int
@@ -224,7 +225,11 @@ class _Source(Protocol):
     def _fetch(
         self, refs: list[tuple[str, str]], spaces: dict[str, _Space]
     ) -> list[_Page]:
-        """The pages of `refs`, `(id, content_type)` pairs, that are current in one of `spaces`, keyed by space key; the others are left out."""
+        """The pages of `refs`, `(id, content_type)` pairs, that are current in one of `spaces`, keyed by space key; the others are left out.
+
+        Raises:
+            _Incomplete: When a page comes without its version, creation time or storage body, which a row must not be written without.
+        """
 
     def _current(
         self, refs: list[tuple[str, str]], spaces: dict[str, _Space]
@@ -513,29 +518,32 @@ class _CloudSource:
     ) -> list[_Page]:
         pages = []
         for item, space, content_type in self._bulk(refs, spaces, body=True):
-            version = item.get("version") or {}
-            pages.append(
-                _Page(
-                    id=str(item["id"]),
-                    content_type=content_type,
-                    space_key=space.key,
-                    title=item.get("title") or "",
-                    version=int(version.get("number") or 0),
-                    created_ms=_epoch_ms(item.get("createdAt")) or 0,
-                    updated_ms=_epoch_ms(version.get("createdAt")),
-                    author_id=_str_or_none(item.get("authorId")),
-                    last_modified_by_id=_str_or_none(version.get("authorId")),
-                    web_url=_web_url(
-                        self._web, (item.get("_links") or {}).get("webui")
-                    ),
-                    body_storage=((item.get("body") or {}).get("storage") or {}).get(
-                        "value"
+            try:
+                version = item["version"]
+                pages.append(
+                    _Page(
+                        id=str(item["id"]),
+                        content_type=content_type,
+                        space_key=space.key,
+                        title=item.get("title") or "",
+                        version=int(version["number"]),
+                        created_ms=_required_ms(item["createdAt"]),
+                        updated_ms=_epoch_ms(version.get("createdAt")),
+                        author_id=_str_or_none(item.get("authorId")),
+                        last_modified_by_id=_str_or_none(version.get("authorId")),
+                        web_url=_web_url(
+                            self._web, (item.get("_links") or {}).get("webui")
+                        ),
+                        body_storage=_storage_body(item),
+                        parent_id=_str_or_none(item.get("parentId")),
+                        parent_type=item.get("parentType"),
                     )
-                    or "",
-                    parent_id=_str_or_none(item.get("parentId")),
-                    parent_type=item.get("parentType"),
                 )
-            )
+            except (KeyError, TypeError, ValueError, AttributeError):
+                raise _Incomplete(
+                    f"Confluence answered the request for {_plural(content_type)} by id with {content_type} {item['id']} "
+                    "without its version, creation time or storage body"
+                ) from None
         return pages
 
     def _current(
@@ -571,13 +579,15 @@ class _CloudSource:
                 if item.get("status", "current") != "current":
                     continue
                 attachment_id = _checked_id(item["id"])
+                version = int(item["version"]["number"])
                 attachments.append(
                     _Attachment(
                         id=attachment_id,
                         title=item.get("title") or "attachment",
-                        version=int((item.get("version") or {}).get("number") or 1),
+                        version=version,
                         size=item.get("fileSize"),
-                        download=f"/wiki/rest/api/content/{page.id}/child/attachment/{attachment_id}/download",
+                        # Without `version` Confluence serves the latest bytes, which an upload since the listing would put under this version's path.
+                        download=f"/wiki/rest/api/content/{page.id}/child/attachment/{attachment_id}/download?version={version}",
                     )
                 )
             except (KeyError, TypeError, ValueError, AttributeError):
@@ -704,19 +714,30 @@ class _DataCenterSource:
                 ) from None
 
     def _get_content(self, content_id: str, expand: str) -> dict | None:
-        """The content, or None when Confluence has none of that id that the token may read.
+        """The content, or None when Confluence has none of that id that the token may read; `expand` must include `space`.
 
         Raises:
-            _Incomplete: When Confluence answers with something other than an object.
+            _Incomplete: When the answer is not that content with its status, and its space key when it is current, so that it is never taken as evidence that the page is gone.
         """
         content_id = _checked_id(content_id)
         # 403 as 404: a page restricted away from the token has left the copy's selection.
         item = self._client._optional(
             f"/rest/api/content/{content_id}", {"expand": expand}
         )
-        if item is not None and not isinstance(item, dict):
+        if item is None:
+            return None
+        space = item.get("space") if isinstance(item, dict) else None
+        if (
+            not isinstance(item, dict)
+            or str(item.get("id")) != content_id
+            or not isinstance(item.get("status"), str)
+            or (
+                item["status"] == "current"
+                and not (isinstance(space, dict) and isinstance(space.get("key"), str))
+            )
+        ):
             raise _Incomplete(
-                f"Confluence answered the request for content {content_id} with a malformed body"
+                f"Confluence answered the request for content {content_id} without its id, status or space"
             )
         return item
 
@@ -728,43 +749,45 @@ class _DataCenterSource:
             items = list(pool.map(lambda ref: self._get_content(ref[0], expand), refs))
         pages = []
         for item in items:
-            if not item or item.get("status", "current") != "current":
+            if (
+                item is None
+                or item["status"] != "current"
+                or item["space"]["key"] not in spaces
+            ):
                 continue
-            space_key = (item.get("space") or {}).get("key")
-            if space_key not in spaces:
-                continue
-            version = item.get("version") or {}
-            history = item.get("history") or {}
-            created_by = history.get("createdBy") or {}
-            modified_by = version.get("by") or {}
-            ancestors = [
-                (str(a["id"]), a.get("title")) for a in item.get("ancestors") or []
-            ]
-            pages.append(
-                _Page(
-                    id=_checked_id(item["id"]),
-                    content_type=item.get("type") or "page",
-                    space_key=space_key,
-                    title=item.get("title") or "",
-                    version=int(version.get("number") or 0),
-                    created_ms=_epoch_ms(history.get("createdDate")) or 0,
-                    updated_ms=_epoch_ms(version.get("when")),
-                    author_id=_user_id(created_by),
-                    last_modified_by_id=_user_id(modified_by),
-                    web_url=_web_url(
-                        self._web, (item.get("_links") or {}).get("webui")
-                    ),
-                    body_storage=((item.get("body") or {}).get("storage") or {}).get(
-                        "value"
+            try:
+                version, history = item["version"], item["history"]
+                created_by = history.get("createdBy") or {}
+                modified_by = version.get("by") or {}
+                ancestors = [
+                    (str(a["id"]), a.get("title")) for a in item.get("ancestors") or []
+                ]
+                pages.append(
+                    _Page(
+                        id=_checked_id(item["id"]),
+                        content_type=item.get("type") or "page",
+                        space_key=item["space"]["key"],
+                        title=item.get("title") or "",
+                        version=int(version["number"]),
+                        created_ms=_required_ms(history["createdDate"]),
+                        updated_ms=_epoch_ms(version.get("when")),
+                        author_id=_user_id(created_by),
+                        last_modified_by_id=_user_id(modified_by),
+                        web_url=_web_url(
+                            self._web, (item.get("_links") or {}).get("webui")
+                        ),
+                        body_storage=_storage_body(item),
+                        parent_id=ancestors[-1][0] if ancestors else None,
+                        ancestors=ancestors,
+                        labels=_embedded_labels(item),
+                        author=created_by.get("displayName"),
+                        last_modified_by=modified_by.get("displayName"),
                     )
-                    or "",
-                    parent_id=ancestors[-1][0] if ancestors else None,
-                    ancestors=ancestors,
-                    labels=_embedded_labels(item),
-                    author=created_by.get("displayName"),
-                    last_modified_by=modified_by.get("displayName"),
                 )
-            )
+            except (KeyError, TypeError, ValueError, AttributeError):
+                raise _Incomplete(
+                    f"Confluence answered the request for content {item['id']} without its version, creation time or storage body"
+                ) from None
         return pages
 
     def _current(
@@ -775,9 +798,9 @@ class _DataCenterSource:
         return {
             ref_id
             for (ref_id, _), item in zip(refs, items, strict=True)
-            if item
-            and item.get("status", "current") == "current"
-            and (item.get("space") or {}).get("key") in spaces
+            if item is not None
+            and item["status"] == "current"
+            and item["space"]["key"] in spaces
         }
 
     def _labels(self, page: _Page) -> list[str]:
@@ -809,14 +832,14 @@ class _DataCenterSource:
                     _Attachment(
                         id=_checked_id(item["id"]),
                         title=item.get("title") or "attachment",
-                        version=int((item.get("version") or {}).get("number") or 1),
+                        version=int(item["version"]["number"]),
                         size=(item.get("extensions") or {}).get("fileSize"),
                         download=download,
                     )
                 )
             except (KeyError, TypeError, ValueError, AttributeError):
                 raise _Incomplete(
-                    f"Confluence answered the {what} with an item without an id or download link"
+                    f"Confluence answered the {what} with an item without an id, version or download link"
                 ) from None
         return attachments
 
@@ -842,6 +865,31 @@ def _checked_id(value: Any) -> str:
 
 def _str_or_none(value: Any) -> str | None:
     return None if value is None or value == "" else str(value)
+
+
+def _required_ms(value: Any) -> int:
+    """`_epoch_ms` of a time the answer must carry.
+
+    Raises:
+        ValueError: When the time is missing.
+    """
+    ms = _epoch_ms(value)
+    if ms is None:
+        raise ValueError("missing time")
+    return ms
+
+
+def _storage_body(item: dict) -> str:
+    """The storage-format body of a fetched page, which an empty page has as an empty string.
+
+    Raises:
+        KeyError: When the answer carries no body.
+        TypeError: When the body is not a string.
+    """
+    value = item["body"]["storage"]["value"]
+    if not isinstance(value, str):
+        raise TypeError("storage body")
+    return value
 
 
 def _embedded_labels(item: dict) -> list[str] | None:
@@ -1072,6 +1120,7 @@ class _FeatureGroupWriter:
             "content_type",
             "space_key",
             "space_name",
+            "ancestor_ids",
             "ancestor_titles",
             "version",
             "created_at",
@@ -1082,6 +1131,7 @@ class _FeatureGroupWriter:
                 content_type=row["content_type"],
                 space_key=row["space_key"],
                 space_name=row["space_name"],
+                ancestor_ids=list(row["ancestor_ids"] or []),
                 ancestor_titles=list(row["ancestor_titles"] or []),
                 version=int(row["version"] or 0),
                 created_ms=_datetime_ms(row["created_at"]),
@@ -1532,23 +1582,19 @@ class _SyncRun:
         return duplicates
 
     def _changed(self, item: _Listed) -> bool:
-        """Whether a listed page differs from its row in anything the listing shows: version, space, or names derived from other pages."""
+        """Whether a listed page differs from its row in anything the listing shows: version, space, place in the page tree, or names derived from other pages."""
         indexed = self._index.get(item.id)
         if indexed is None:
             return True
         space = self._spaces.get(item.space_key)
+        ancestors = self._ancestors(item.ancestors, item.parent_id, item.parent_type)
         return (
             indexed.version != item.version
             or indexed.content_type != item.content_type
             or indexed.space_key != item.space_key
             or (space is not None and indexed.space_name != space.name)
-            or indexed.ancestor_titles
-            != [
-                title
-                for _, title in self._ancestors(
-                    item.ancestors, item.parent_id, item.parent_type
-                )
-            ]
+            or indexed.ancestor_ids != [i for i, _ in ancestors]
+            or indexed.ancestor_titles != [title for _, title in ancestors]
         )
 
     def _ancestors(
@@ -1746,6 +1792,7 @@ class _SyncRun:
                 content_type=row["content_type"],
                 space_key=row["space_key"],
                 space_name=row["space_name"],
+                ancestor_ids=row["ancestor_ids"],
                 ancestor_titles=row["ancestor_titles"],
                 version=row["version"],
                 created_ms=row["created_at"],
