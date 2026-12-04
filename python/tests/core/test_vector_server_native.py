@@ -820,8 +820,8 @@ def test_a_client_built_across_a_reset_is_not_kept(server, monkeypatch, tmp_path
         online_store_rest_client, "open", ResetWhileReading, raising=False
     )
 
-    rest._native_client()
-
+    # Neither kept nor used: urllib3 sends the request.
+    assert rest._native_client() is None
     assert rest._native is None
 
 

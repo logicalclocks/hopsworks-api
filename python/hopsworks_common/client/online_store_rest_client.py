@@ -210,6 +210,8 @@ class OnlineStoreRestClientSingleton:
             raise ValueError(
                 "optional_config must be a dictionary. See documentation for allowed keys and values."
             )
+        # Replaced here and again once the configuration is complete, so that a native client built while it changes is not used (`_native_client`).
+        self._native_configuration = object()
         if _logger.isEnabledFor(logging.DEBUG):
             _logger.debug("Optional Config: %s", optional_config)
         if not use_current_config:
@@ -267,7 +269,6 @@ class OnlineStoreRestClientSingleton:
         self._auth_header_cache = self._auth_headers()
         # Built from this configuration on first use, and again after it changes.
         self._native = None
-        # Changes with every configuration, so that a client built from an earlier one is not kept.
         self._native_configuration = object()
 
         assert self._pool is not None, "Online Store REST Client failed to initialise."
@@ -437,8 +438,10 @@ class OnlineStoreRestClientSingleton:
             # A CA file urllib3 reads and the native client does not, such as OpenSSL's TRUSTED CERTIFICATE blocks.
             _logger.debug("Reading through urllib3: %s", e)
             client = False
-        if configuration is self._native_configuration:
-            self._native = client
+        if configuration is not self._native_configuration:
+            # The configuration changed while the client was built from it, perhaps half-way: urllib3 sends this request.
+            return None
+        self._native = client
         return client or None
 
     @staticmethod
