@@ -21,6 +21,7 @@ Discovery and queries go to the semantic gateway with the same credential and TL
 
 from __future__ import annotations
 
+import base64
 import datetime
 import json
 import logging
@@ -57,6 +58,8 @@ _GATEWAY_SERVICE_NAME = "semantic-gateway.service"
 _GATEWAY_PORT = 18443
 _GATEWAY_PATH = "semantic-layer/v1"
 _JSON = "application/json"
+_YAML = "application/yaml"
+_PRECONDITION_FAILED = 412
 # The most query history records the control plane answers in one page.
 _HISTORY_PAGE = 1000
 _ARROW_STREAM = "application/vnd.apache.arrow.stream"
@@ -329,18 +332,95 @@ class SemanticLayerApi:
         return semantic_layer.SemanticBuild.from_response_json(response)
 
     def _validate(
-        self, sp: semantic_layer.SemanticProject
+        self,
+        sp: semantic_layer.SemanticProject,
+        files: Mapping[str, str | None] | None = None,
     ) -> semantic_layer.SemanticBuild:
-        """Check the definitions under the root path as a compile would, storing nothing: the result has a status and issues, and no id."""
+        """Check the definitions under the root path as a compile would, storing nothing: the result has a status and issues, and no id.
+
+        `files` are laid over the stored ones: a path relative to the root path to the text to check in its place, or to `None` to check as if the stored file were deleted.
+        """
         _client = client._get_instance()
         response = _client._send_request(
             "POST",
             self._path(sp.id, "validate"),
             headers={"content-type": _JSON},
-            # No unsaved files to lay over the stored ones.
-            data=json.dumps({"files": {}}),
+            data=json.dumps({"files": dict(files or {})}),
         )
         return semantic_layer.SemanticBuild.from_response_json(response)
+
+    def _files(
+        self, sp: semantic_layer.SemanticProject
+    ) -> list[semantic_layer.SemanticFile]:
+        _client = client._get_instance()
+        response = _client._send_request("GET", self._path(sp.id, "files")) or {}
+        return [
+            semantic_layer.SemanticFile.from_response_json(item)
+            for item in response.get("files") or []
+        ]
+
+    def _read_file(
+        self, sp: semantic_layer.SemanticProject, path: str
+    ) -> semantic_layer.SemanticFile:
+        response = self._file_request(sp, "GET", path, "read", stream=True)
+        return semantic_layer.SemanticFile(
+            path=path,
+            size=len(response.content),
+            etag=(response.headers.get("ETag") or "").strip('"') or None,
+            content=response.content.decode("utf-8"),
+        )
+
+    def _save_file(
+        self,
+        sp: semantic_layer.SemanticProject,
+        path: str,
+        content: str,
+        etag: str | None,
+    ) -> semantic_layer.SemanticFile:
+        saved = self._file_request(
+            sp,
+            "PUT",
+            path,
+            "saved",
+            headers={"content-type": _YAML, **_precondition(etag)},
+            data=content.encode("utf-8"),
+        )
+        file = semantic_layer.SemanticFile.from_response_json(saved)
+        file.content = content
+        return file
+
+    def _delete_file(
+        self, sp: semantic_layer.SemanticProject, path: str, etag: str
+    ) -> None:
+        self._file_request(sp, "DELETE", path, "deleted", headers=_precondition(etag))
+
+    def _file_request(
+        self,
+        sp: semantic_layer.SemanticProject,
+        method: str,
+        path: str,
+        done: str,
+        **kwargs: Any,
+    ) -> Any:
+        segments = _file_path_segments(path)
+        _client = client._get_instance()
+        try:
+            return _client._send_request(
+                method,
+                # One URL segment per directory, so that the slashes of the path are not encoded.
+                self._path(sp.id, "files", *segments),
+                **kwargs,
+            )
+        except RestAPIError as err:
+            if err.response.status_code == _PRECONDITION_FAILED:
+                raise _file_conflict(sp, path, done, err.response) from err
+            raise _semantic_layer_error(sp, err.response) from err
+
+    def _artifact(self, build_id: int) -> dict[str, Any]:
+        _client = client._get_instance()
+        return _client._send_request(
+            "GET", ["semantic", "builds", build_id, "artifact"]
+        )
 
     def _get_builds(
         self, sp: semantic_layer.SemanticProject
@@ -715,34 +795,52 @@ class SemanticLayerApi:
     def _sql(self, sp: semantic_layer.SemanticProject, request: dict[str, Any]) -> str:
         return self._gateway_json("POST", sp, "sql", body=request)["sql"]
 
-    def _query(
+    def _execute(
         self,
         sp: semantic_layer.SemanticProject,
         request: dict[str, Any],
         arrow: bool,
-    ) -> pa.Table | dict[str, Any]:
-        """Run a query, returning an Arrow table, or the JSON result when the gateway answers in JSON."""
+    ) -> tuple[pa.Table | dict[str, Any], dict[str, Any]]:
+        """Run a query, returning an Arrow table, or the JSON result when the gateway answers in JSON, and what the gateway said about the run.
+
+        The second value has `sql`, `build_id`, `stale`, `truncated`, `cache` and `served_from`, as [`SemanticQueryResult`][hopsworks_common.semantic_layer.SemanticQueryResult] documents them; one the gateway did not send is `None`.
+        """
         response = self._gateway_request(
             "POST", sp, "query", body=request, accept=_ARROW_STREAM if arrow else _JSON
         )
-        if response.headers.get("Content-Type", "").startswith(_ARROW_STREAM):
-            _warn_if_stale(
-                sp,
-                response.headers.get("X-Semantic-Stale"),
-                response.headers.get("X-Semantic-Build"),
-            )
+        headers = response.headers
+        answered = {
+            "cache": headers.get("X-Semantic-Cache"),
+            "served_from": headers.get("X-Semantic-Served-From"),
+        }
+        if headers.get("Content-Type", "").startswith(_ARROW_STREAM):
+            build_id = headers.get("X-Semantic-Build")
+            _warn_if_stale(sp, headers.get("X-Semantic-Stale"), build_id)
             table = _read_arrow_stream(sp, response)
             # An Arrow stream cannot flag truncation, so a result that fills the cap may have been cut.
             # An older gateway sends no cap.
-            max_rows = response.headers.get("X-Semantic-Max-Rows")
-            if max_rows and table.num_rows >= int(max_rows):
+            max_rows = headers.get("X-Semantic-Max-Rows")
+            at_cap = bool(max_rows) and table.num_rows >= int(max_rows)
+            if at_cap:
                 _logger.warning(
                     "The result of the query on semantic project '%s' may be cut at the "
                     "gateway's row limit of %s rows; add a limit, filters or fewer group-bys.",
                     sp.name,
                     max_rows,
                 )
-            return table
+            truncated = _flag(headers.get("X-Semantic-Truncated"))
+            if at_cap:
+                truncated = True
+            elif truncated is None and max_rows:
+                # The gateway sends the header only when the result was cut, and the result is below the cap.
+                truncated = False
+            answered.update(
+                sql=_decoded(sp, "X-Semantic-Sql-Base64", headers, _base64_text),
+                build_id=_decoded(sp, "X-Semantic-Build", headers, int),
+                stale=_flag(headers.get("X-Semantic-Stale")),
+                truncated=truncated,
+            )
+            return table, answered
         result = _json_of(sp, response)
         if result.get("truncated"):
             _logger.warning(
@@ -751,7 +849,13 @@ class SemanticLayerApi:
                 sp.name,
                 result.get("rowCount"),
             )
-        return result
+        answered.update(
+            sql=result.get("sql"),
+            build_id=result.get("buildId"),
+            stale=_flag(result.get("stale")),
+            truncated=_flag(result.get("truncated")),
+        )
+        return result, answered
 
     # endregion
 
@@ -762,6 +866,63 @@ def _json_of(
     result = response.json() or {}
     _warn_if_stale(sp, result.get("stale"), result.get("buildId"))
     return result
+
+
+def _flag(value: Any) -> bool | None:
+    """A boolean the gateway sent, as a JSON boolean or a header; `None` when it sent none."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.lower() in ("true", "false"):
+        return value.lower() == "true"
+    return None
+
+
+def _base64_text(value: str) -> str:
+    return base64.b64decode(value, validate=True).decode("utf-8")
+
+
+def _decoded(
+    sp: semantic_layer.SemanticProject,
+    header: str,
+    headers: Mapping[str, str],
+    decode: Callable[[str], Any],
+) -> Any:
+    """A header the rows do not depend on, decoded; `None`, with a warning, when it is absent or malformed."""
+    value = headers.get(header)
+    if not value:
+        return None
+    try:
+        return decode(value)
+    except ValueError:
+        _logger.warning(
+            "Semantic project '%s' answered with a malformed %s header, which is ignored: %r",
+            sp.name,
+            header,
+            value,
+        )
+        return None
+
+
+def _file_path_segments(path: str) -> list[str]:
+    """The URL segments of a definition file's path.
+
+    Raises:
+        ValueError: Unless `path` is relative, names a `.yml` or `.yaml` file, has no empty, `.` or `..` component, and has none of `:`, a backslash, `%`, `;` and control characters.
+    """
+    problem = None
+    if not isinstance(path, str) or not path:
+        problem = "is empty"
+    elif path.startswith("/"):
+        problem = "must be relative to the root path"
+    elif any(c in ":\\%;" or ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in path):
+        problem = "must not contain ':', '\\', '%', ';' or a control character"
+    elif any(part in ("", ".", "..") for part in path.split("/")):
+        problem = "must not have an empty, '.' or '..' component"
+    elif not path.lower().endswith((".yml", ".yaml")):
+        problem = "must name a .yml or .yaml file"
+    if problem is not None:
+        raise ValueError(f"File path {path!r} {problem}.")
+    return path.split("/")
 
 
 def _warn_if_stale(
@@ -797,6 +958,41 @@ def _semantic_layer_error(
         message,
         status_code=response.status_code,
         error_code=code,
+        error_msg=error_msg,
+        usr_msg=usr_msg,
+    )
+
+
+def _precondition(etag: str | None) -> dict[str, str]:
+    """The header that makes a save create a file only if it is absent (`None`), or a save or delete apply only to the version `etag` names (`*` for any)."""
+    if etag is None:
+        return {"If-None-Match": "*"}
+    if etag == "*":
+        return {"If-Match": "*"}
+    return {"If-Match": '"' + etag.strip('"') + '"'}
+
+
+def _file_conflict(
+    sp: semantic_layer.SemanticProject,
+    path: str,
+    done: str,
+    response: requests.Response,
+) -> SemanticLayerException:
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    if not isinstance(body, dict):
+        body = {}
+    error_msg = body.get("errorMsg") or response.reason
+    usr_msg = body.get("usrMsg")
+    return SemanticLayerException(
+        f"File '{path}' of semantic project '{sp.name}' was not {done}: "
+        f"{usr_msg or error_msg} "
+        "The file is not the version the etag names, or exists already for a create. "
+        "Read it again and repeat the change on what it holds now.",
+        status_code=response.status_code,
+        error_code=body.get("errorCode"),
         error_msg=error_msg,
         usr_msg=usr_msg,
     )

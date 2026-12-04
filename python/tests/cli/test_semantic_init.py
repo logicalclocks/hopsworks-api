@@ -196,6 +196,7 @@ class TestScaffold:
         assert "measures" not in model and "defaults" not in model
         assert _by_name(model["dimensions"])["country"]["type"] == "categorical"
         assert "the feature group has no event time" in files["models/semantic.yml"]
+        assert "A measure added here has no time" in files["models/semantic.yml"]
         assert "# metrics:" not in files["models/semantic.yml"]
 
     def test_an_event_time_that_is_not_a_time_gives_no_measures(self):
@@ -207,6 +208,9 @@ class TestScaffold:
         assert (
             "event time ts is not a timestamp or date" in files["models/semantic.yml"]
         )
+        # The compiler refuses a measure without agg_time_dimension over such an event time.
+        assert "needs agg_time_dimension" in files["models/semantic.yml"]
+        assert "has no time" not in files["models/semantic.yml"]
 
     def test_a_composite_or_missing_key_makes_the_model_its_own_primary_entity(self):
         lines = _fg(

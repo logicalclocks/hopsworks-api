@@ -129,7 +129,8 @@ metrics:
 Rules that keep a compile valid:
 - **Names** are unique, lower snake case of at least two characters, never a time grain, `metric_time` or an SQL keyword ([references/naming.md](references/naming.md)); a group-by is addressed as `<entity>__<dimension>` (`order__status`, `customer__country`), and every metric's time axis as `metric_time`.
 - **Joins** follow entities, at most two hops, and never fan out: `orders` reaches `customer__country` through the `customer` entity because `customers` has it as its primary entity.
-- **Time dimensions** need `type_params.time_granularity`; every measure needs an `agg_time_dimension`, its own, from `defaults`, or else the FG `event_time`.
+- **Time dimensions** need `type_params.time_granularity`; a measure aggregates by its `agg_time_dimension`, its own, from `defaults`, or else the FG `event_time`.
+- **A table without a date of its own.** On a line-item table whose date is its parent's, set `agg_time_dimension: <entity>__<time dimension>`, such as `order__order_date` on order lines: `metric_time` then reads the parent's date, through that one to-one entity. A measure of a model with no time dimension at all, such as a product count, needs none and has no time: its metrics answer totals and group-bys but refuse `metric_time`, a time range, cumulative windows and offsets. Both in [references/feature-groups.md](references/feature-groups.md).
 - **Metric types:** simple, ratio, derived, cumulative (`window`, `grain_to_date`) and conversion metrics, derived inputs with `offset_window`/`offset_to_grain`, `fill_nulls_with`, `join_to_timespine`, custom granularities, semi-additive measures, SCD type II dimensions, `Metric(...)` in a filter, and `saved_queries:`. YAML for each: [references/metric-types.md](references/metric-types.md).
 - **Time spine:** cumulative metrics, offsets, `join_to_timespine` and custom granularities need the feature group `time_spine_day`, written once with `hops semantic time-spine create --start 2020-01-01 --end 2030-12-31` and declared as a dbt time spine model; without it such a metric fails the compile with `TIME_SPINE`.
 - **Aggregations:** `sum`, `count`, `count_distinct`, `min`, `max`, `average`, `sum_boolean` and `percentile` with `agg_params: {percentile: <0..1>, use_approximate_percentile: true}`; Trino has only approximate continuous percentiles, so an exact or discrete one is a `METRIC` compile error.
@@ -154,6 +155,7 @@ hops semantic update sales --path Jupyter/analytics/dbt_v2     # a new root path
 - **Invalid builds never serve.** Queries keep the last valid build and log that the answer is stale. Fix the issues listed by `compile --wait` and compile again.
 - **Deployment modes.** `FOLLOW` (default) serves every new valid build, for a developer's own clone. `PINNED` (`--mode PINNED`) serves one build until `hops semantic promote <name> <build id>`, for a production project.
 - `--path` is relative to the project root; `/hopsfs/...` paths from a terminal and absolute `/Projects/<project>/...` paths also work.
+- **Edit from code.** `sales.validate({"models/draft.yml": text})` checks unsaved files laid over the stored ones as a compile would, storing nothing; `list_files()`, `read_file(path)`, `save_file(path, text, etag=...)` and `delete_file(path, etag)` change the stored files, a save creating only when the file is absent (no `etag`) or replacing only the version read (its `etag`), and raising with status 412 otherwise; then `compile()`. Keep an unconfirmed draft out of the root path, since the staleness check compiles whatever is stored there.
 - **UI editor.** **Edit definitions** on the semantic project's page edits the YAML in the browser and validates the unsaved buffers as a compile would; Save does not compile. A save is refused (412) when the file changed since it was opened, so an agent editing the same files never silently loses a human's edit, or the other way round. The editor is read only for a git-backed project (edit in git and pull), one compiled from `semantic_manifest.json`, and members who cannot write the root path or are not Data Owner or Data Scientist.
 
 ## Discover
@@ -205,6 +207,12 @@ df = sales.query(
     dataframe_type="pandas",                                 # or polars, pyarrow, python
 )
 sql = sales.sql(metrics=["revenue"], group_by=["metric_time__month"])
+
+result = sales.execute(metrics=["revenue"], group_by=["customer__country"])   # the same query, with how it was answered
+result.rows, result.sql, result.build_id, result.truncated, result.cache, result.served_from
+
+rows = sales.query(group_by=["order", "order__status"], apply_group_by=False, limit=100)   # no metrics: every row, not distinct values; metric_time would repeat each row per period
+artifact = sales.get_artifact()   # the build's source files, and the feature group and columns behind each semantic model
 ```
 
 A saved query is a named query from the YAML; `--group-by`, `--order-by` and `--limit` replace its own (`--group-by ""` for its totals), and `--where` adds to its filters:
@@ -219,6 +227,7 @@ df = sales.query(saved_query="revenue_by_country", limit=10)   # its own metrics
 ```
 
 - A metric with `requires_metric_time` (`hops semantic metrics <name> --json`), a cumulative metric with a window or grain-to-date or a derived metric with an offset, must be grouped by `metric_time`.
+- A metric with no `queryable_granularities` has no time: leave `metric_time` and `time_range` out, and filter on a date dimension by its name, such as `order__order_date`, when one is reachable.
 - Queries run on Trino as the caller's own `<project>__<user>` principal, so they see exactly what that member can read.
 - The gateway caps a result at 1,000,000 rows by default; add a `limit` or narrow the query.
 - A repeated query may come from the gateway's result cache, which drops a result once a feature group it reads has a new commit; access changes reach it within a minute. `--no-cache` (`read_cache=False`) runs it on Trino.
