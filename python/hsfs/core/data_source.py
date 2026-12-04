@@ -145,8 +145,6 @@ class DataSource:
             if isinstance(catalog, dict)
             else catalog
         )
-        # The backend returns the catalog as a reference without settings or credentials.
-        self._catalog_hydrated = False
 
     @classmethod
     def from_response_json(
@@ -317,13 +315,14 @@ class DataSource:
     @catalog.setter
     def catalog(self, catalog: sc.StorageConnector | None) -> None:
         self._catalog = catalog
-        self._catalog_hydrated = False
 
     def _hydrated_catalog(self) -> sc.StorageConnector | None:
-        """Return the catalog with its settings and credentials, fetching them once per data source."""
-        if self._catalog is not None and not self._catalog_hydrated:
+        """Return the catalog with current settings and credentials.
+
+        The backend returns the catalog as a reference without either, and temporary credentials expire, so each call fetches them.
+        """
+        if self._catalog is not None:
             self._catalog._refetch()
-            self._catalog_hydrated = True
         return self._catalog
 
     @public

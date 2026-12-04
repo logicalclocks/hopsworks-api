@@ -1424,6 +1424,7 @@ class DeltaEngine:
         empty_arrow_table = pyarrow_schema.empty_table()
 
         self._write_delta_rs_dataset(empty_arrow_table, write_options=write_options)
+        self._sync_glue_catalog(self._feature_group.location)
 
     def _save_empty_table(self, write_options=None):
         if self._spark_session is not None:
