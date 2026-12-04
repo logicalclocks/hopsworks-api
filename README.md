@@ -203,7 +203,7 @@
 | python/hopsworks\_common/core/dataset.py                                         |       31 |       14 |     55% |33-37, 41-44, 48, 52, 56, 60, 64 |
 | python/hopsworks\_common/core/dataset\_api.py                                    |      392 |      208 |     47% |108-170, 224, 233, 240, 245, 248-282, 306-372, 394, 419-422, 425, 494-498, 528, 543-544, 558, 571-573, 587, 632, 637, 647-655, 704, 771-789, 815-833, 851-874, 906-925, 946-963, 979-994, 1010-1014, 1043-1095, 1114, 1138, 1162-1174, 1188-1198, 1224-1225 |
 | python/hopsworks\_common/core/env\_var\_api.py                                   |       59 |        1 |     98% |       254 |
-| python/hopsworks\_common/core/environment\_api.py                                |       73 |       14 |     81% |164-169, 202-207, 273-283 |
+| python/hopsworks\_common/core/environment\_api.py                                |       73 |       14 |     81% |165-170, 203-208, 274-284 |
 | python/hopsworks\_common/core/execution\_api.py                                  |       75 |       19 |     75% |68, 95-106, 111-117, 125-134, 137-147, 150-160 |
 | python/hopsworks\_common/core/execution\_pod\_log.py                             |       41 |        2 |     95% |   81, 102 |
 | python/hopsworks\_common/core/factory\_api.py                                    |       21 |       10 |     52% |29-30, 35, 40-41, 46-47, 58, 64, 74 |
