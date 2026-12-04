@@ -21,7 +21,7 @@ pipeline {
     stage('Wheels') {
       steps {
         script {
-          sh 'rm -rf dist && rust/packaging/build.sh dist'
+          sh 'rm -rf dist && CACHE_SCOPE=pr rust/packaging/build.sh dist'
           HOPSWORKS_WHEEL_URL = sh(script: 'rust/packaging/publish.sh dist "$(git rev-parse HEAD)"', returnStdout: true).trim()
           echo "Wheel: ${HOPSWORKS_WHEEL_URL}"
         }
@@ -41,7 +41,8 @@ pipeline {
     stage('Post webhook') {
       steps {
         script {
-          def dispatch_response = sh(script: """curl -L -X POST -H "Accept: application/vnd.github+json" \
+          // --fail: a refused dispatch fails the build rather than leave the next stage to find another run.
+          def dispatch_response = sh(script: """curl -f -L -X POST -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer ${GITHUB_TOKEN}" \
             -H "X-GitHub-Api-Version: 2022-11-28" \
             -d @inputs.json \

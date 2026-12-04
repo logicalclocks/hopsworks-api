@@ -9,7 +9,12 @@
 # fails unless pip picks the native wheel for Linux x86_64 and hopsworks_native imports from it on the
 # oldest and newest Python the SDK supports.
 #
-# usage: rust/packaging/build.sh <out dir>
+# usage: [CACHE_SCOPE=<name>] rust/packaging/build.sh <out dir>
+#
+# CACHE_SCOPE names the Docker volume that keeps the Rust toolchain and the downloaded crates between
+# builds, one per trust level: pull requests, whose code runs in the build container as root, must
+# not reach the volume a release builds with. Compiled output is never kept, so a checkout can never
+# take another's.
 set -euo pipefail
 
 OUT=${1:?usage: rust/packaging/build.sh <out dir>}
@@ -22,8 +27,7 @@ MANYLINUX=quay.io/pypa/manylinux2014_x86_64@sha256:8519110f0fe4b92533ca2a75f9207
 PYTHON_BUILD=python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 PYTHON_OLDEST=python:3.10-slim@sha256:6ff506466f8b1e981719b468cc0023b8ef000b983cdec0eafe119d01f379e31d
 PYTHON_NEWEST=python:3.14-slim@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604
-# Toolchain, crates and build output, kept between builds on the agent.
-CACHE_VOLUME=hopsworks-native-wheels
+CACHE_VOLUME=hopsworks-native-wheels-${CACHE_SCOPE:-local}
 
 if [ "$(uname -m)" != x86_64 ]; then
     echo "builds the Linux x86_64 wheel natively, so it runs on an x86_64 agent" >&2
@@ -54,8 +58,8 @@ mkdir "$WORK/native"
 docker run --rm -v "$ROOT:/src:ro" -v "$WORK/native:/out" -v "$CACHE_VOLUME:/cache" \
     -e OWNER="$OWNER" -e RUST_VERSION="$RUST_VERSION" -e MATURIN_VERSION="$MATURIN_VERSION" \
     -e CMAKE_VERSION="$CMAKE_VERSION" "$MANYLINUX" bash -euc '
-    export CARGO_HOME=/cache/cargo RUSTUP_HOME=/cache/rustup CARGO_TARGET_DIR=/cache/target
-    export PATH=/cache/cargo/bin:/cache/tools/bin:$PATH
+    export CARGO_HOME=/cache/cargo RUSTUP_HOME=/cache/rustup CARGO_TARGET_DIR=/tmp/target
+    export PATH=/cache/cargo/bin:/tmp/tools/bin:$PATH
     # librdkafka needs cmake 3.5 or later, which CentOS 7 does not package; OpenSSL needs perl.
     yum install -q -y perl-core perl-IPC-Cmd > /dev/null
     if [ ! -x /cache/cargo/bin/rustup ]; then
@@ -63,10 +67,10 @@ docker run --rm -v "$ROOT:/src:ro" -v "$WORK/native:/out" -v "$CACHE_VOLUME:/cac
     fi
     rustup toolchain install "$RUST_VERSION" --profile minimal
     rustup default "$RUST_VERSION"
-    /opt/python/cp312-cp312/bin/python -m venv /cache/tools
-    /cache/tools/bin/pip install --quiet "maturin==$MATURIN_VERSION" "cmake==$CMAKE_VERSION"
+    /opt/python/cp312-cp312/bin/python -m venv /tmp/tools
+    /tmp/tools/bin/pip install --quiet "maturin==$MATURIN_VERSION" "cmake==$CMAKE_VERSION"
     maturin build --release --locked --compatibility manylinux2014 --manifest-path /src/rust/Cargo.toml --out /out
-    /cache/tools/bin/python /src/rust/packaging/licenses.py x86_64-unknown-linux-gnu /out/THIRD_PARTY_LICENSES
+    /tmp/tools/bin/python /src/rust/packaging/licenses.py x86_64-unknown-linux-gnu /out/THIRD_PARTY_LICENSES
     chown -R "$OWNER" /out'
 
 echo "=== bundle"

@@ -70,7 +70,7 @@ pipeline {
         stage('python wheels') {
             agent { label 'local' }
             steps {
-                sh 'rm -rf dist && rust/packaging/build.sh dist'
+                sh 'rm -rf dist && CACHE_SCOPE=branches rust/packaging/build.sh dist'
                 stash name: 'wheels', includes: 'dist/*,rust/packaging/publish.sh'
                 script {
                     env.SDK_COMMIT = sh(returnStdout: true, script: 'git rev-parse HEAD').trim()
@@ -86,7 +86,6 @@ pipeline {
                 deleteDir()
                 unstash 'artifacts'
                 unstash 'wheels'
-                sh 'bash rust/packaging/publish.sh dist "$SDK_COMMIT" "$SDK_BRANCH"'
                 sh '''
                     set -eu
                     DEST=/opt/repository/master
@@ -102,6 +101,9 @@ pipeline {
                        "$DEST/hsfs_utils/hsfs-utils-$POM_VERSION.jar"
                     cp utils/python/hsfs_utils.py "$DEST/hsfs_utils/hsfs_utils-$POM_VERSION.py"
                 '''
+                // Last, so that <branch>.commit names a commit only once everything an image of it
+                // installs is published.
+                sh 'bash rust/packaging/publish.sh dist "$SDK_COMMIT" "$SDK_BRANCH"'
             }
         }
     }
