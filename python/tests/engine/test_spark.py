@@ -2002,6 +2002,7 @@ class TestSpark:
 
         fg = mocker.MagicMock()
         fg.prepare_spark_location.return_value = "hopsfs://nn/fs.db/fg_1"
+        fg.data_source.catalog = None
         f = feature.Feature(name="f", type="int")
         f1 = feature.Feature(name="col_1", type="string")
         f2 = feature.Feature(name="col_2", type="timestamp")
@@ -2044,6 +2045,7 @@ class TestSpark:
 
         fg = mocker.MagicMock()
         fg.prepare_spark_location.return_value = "hopsfs://nn/fs.db/fg_1"
+        fg.data_source.catalog = None
         fg.columns = [feature.Feature(name="f", type="int")]
 
         # Act
