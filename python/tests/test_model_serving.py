@@ -1321,6 +1321,81 @@ class TestDeployAgentFrameworkAndChatConfig:
         assert policy["long_term"] is True
         assert policy["summarize"] == {"provider": "anthropic"}
 
+    def test_claude_agents_in_a_kept_session_folds_nothing(
+        self, ms, mocker, stub_apis, tmp_path
+    ):
+        # The session on HopsFS carries the conversation, so a summary would go unread.
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text(
+            self.AGENT_APP.format(framework="claude_agents")
+            + "\ndef options(ctx):\n    return ctx.claude_session().options\n"
+        )
+
+        # Act
+        predictor = self._deploy(ms, mocker, script)
+
+        # Assert
+        policy = predictor._memory.to_dict()
+        assert policy["long_term"] is True
+        assert policy.get("summarize") is None
+
+    def test_an_unrelated_claude_session_attribute_changes_nothing(
+        self, ms, mocker, stub_apis, tmp_path
+    ):
+        # Only the handler-context helper of a Claude agent counts.
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text(
+            self.AGENT_APP.format(framework="openai_agents")
+            + "\nclass Holder:\n    def __init__(self):\n        self.claude_session = None\n"
+            + "\ndef read(holder):\n    return holder.claude_session\n"
+        )
+
+        # Act
+        predictor = self._deploy(ms, mocker, script)
+
+        # Assert
+        assert predictor._memory.to_dict()["summarize"] == {"provider": "openai"}
+
+    def test_a_claude_session_run_in_a_thread_folds_nothing(
+        self, ms, mocker, stub_apis, tmp_path
+    ):
+        # The skill's form: the helper handed to to_thread rather than called.
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text(
+            self.AGENT_APP.format(framework="claude_agents")
+            + "\nimport asyncio\n"
+            + "\nasync def options(ctx):\n"
+            + "    return (await asyncio.to_thread(ctx.claude_session)).options\n"
+        )
+
+        # Act
+        predictor = self._deploy(ms, mocker, script)
+
+        # Assert
+        assert predictor._memory.to_dict().get("summarize") is None
+
+    def test_a_claude_session_attribute_only_read_changes_nothing(
+        self, ms, mocker, stub_apis, tmp_path
+    ):
+        # A Claude agent on fresh sessions, with an attribute of that name read
+        # and never called: it still folds with Anthropic.
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text(
+            self.AGENT_APP.format(framework="claude_agents")
+            + "\ndef read(settings):\n    return settings.claude_session\n"
+            + "\nflag = config.claude_session\n"
+        )
+
+        # Act
+        predictor = self._deploy(ms, mocker, script)
+
+        # Assert
+        assert predictor._memory.to_dict()["summarize"] == {"provider": "anthropic"}
+
     def test_openai_agents_folds_with_openai(self, ms, mocker, stub_apis, tmp_path):
         # Arrange
         script = tmp_path / "agent.py"
