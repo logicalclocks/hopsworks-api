@@ -739,14 +739,21 @@ def _dataframe_to_arrow(
         # The same for the categories of a categorical key, such as str enums.
         return None
     if any(
-        pa.types.is_timestamp(table.column(name).type)
-        and table.column(name).type.tz is not None
+        pa.types.is_timestamp(_value_type(table.column(name).type))
+        and _value_type(table.column(name).type).tz is not None
         for name in feature_group.primary_key
         if name in table.column_names
     ):
         # The row loop keys a row with str() of each timestamp, whose offset is what the column's own timezone implementation computes: pytz rounds historical offsets to the minute and knows no transitions after 2037.
         return None
     complex_features = set(feature_group.get_complex_features())
+    if is_pandas and any(
+        dataframe[name].dtype == object and _arrow_map_type(fields[name]) is not None
+        for name in table.column_names
+        if name in complex_features
+    ):
+        # The map conversion takes the schema's types, so pyarrow coerces values fastavro refuses, such as bytes for a string or True for a double, and reads a list of pairs as a map.
+        return None
     if is_pandas and any(
         dataframe[name].dtype == object
         and _has_exact_leaves(fields[name])
@@ -794,6 +801,13 @@ def _pandas_column_to_arrow(series: pd.Series, avro_type: Any) -> pa.Array:
         # pyarrow reads NaN as null when converting from pandas, but the row loop hands fastavro a NaN, which it writes as one.
         return pa.array(series.to_numpy(), from_pandas=False)
     return pa.Array.from_pandas(series)
+
+
+def _value_type(arrow_type: pa.DataType) -> pa.DataType:
+    """The type of the values, through a dictionary encoding."""
+    import pyarrow as pa
+
+    return arrow_type.value_type if pa.types.is_dictionary(arrow_type) else arrow_type
 
 
 def _has_exact_leaves(avro_type: Any) -> bool:
