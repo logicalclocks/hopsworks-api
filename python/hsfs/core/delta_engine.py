@@ -1104,6 +1104,10 @@ class DeltaEngine:
         connector = self._feature_group.storage_connector
         if connector is None or connector.type == sc.StorageConnector.HOPSFS:
             return {}
+        if getattr(self._feature_group.data_source, "catalog", None) is not None:
+            # The catalog binding refetches the storage data source only after the write, too late for credentials
+            # that expired since the feature group was fetched.
+            connector._refetch()
         if connector.type == sc.StorageConnector.S3:
             opts = {}
             if connector.access_key:

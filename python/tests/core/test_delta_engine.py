@@ -3289,6 +3289,31 @@ class TestDeltaRsStorageOptionsS3:
         )
         return engine._get_delta_rs_storage_options()
 
+    def test_catalog_feature_group_refetches_its_storage_before_reading_credentials(
+        self, mocker
+    ):
+        from hsfs import storage_connector
+
+        refetch = mocker.patch.object(storage_connector.S3Connector, "_refetch")
+        _patch_client(mocker, is_external=False)
+        _patch_apis(mocker)
+        fg = _make_fg("s3://landing/fg")
+        fg.data_source.catalog = mock.MagicMock()
+        fg.storage_connector = storage_connector.S3Connector(
+            id=1, name="s3", featurestore_id=1, bucket="landing", access_key="ak"
+        )
+        engine = DeltaEngine(
+            feature_store_id=1,
+            feature_store_name="fs",
+            feature_group=fg,
+            spark_session=None,
+            spark_context=None,
+        )
+
+        engine._get_delta_rs_storage_options()
+
+        refetch.assert_called_once_with()
+
     def test_aws_data_source_gets_only_credentials_and_region(self, mocker):
         assert self._options(mocker) == {
             "AWS_ACCESS_KEY_ID": "ak",
