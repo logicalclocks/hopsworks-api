@@ -529,6 +529,20 @@ class TestErasure:
         assert cluster.latest(session.session_id).deleted is True
         assert ctx_for().claude_session().resumed is False
 
+    def test_a_second_delete_fences_a_first_turn_too(self, cluster):
+        # The turn opened no commit; two deletes later, revision 1 is free again.
+        ctx = ctx_for()
+        running = ctx.claude_session()
+        hs._erase(running.session_id)
+        hs._erase(running.session_id)
+        cli_turn(running, "one")
+
+        ctx._save_claude_sessions()
+
+        assert cluster.latest(running.session_id).deleted is True
+        assert [n for n in cluster.kept(running.session_id) if "data-" in n] == []
+        assert ctx_for().claude_session().resumed is False
+
     def test_an_earlier_commit_that_cannot_be_read_is_kept_for_a_retry(self, cluster):
         session = turn("one")
         folder = cluster.remote / session.session_id

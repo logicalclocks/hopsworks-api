@@ -673,6 +673,14 @@ def _landed(folder: Path, revision: int, data: str) -> bool:
     return commit is not None and commit.data == data
 
 
+def _superseded(folder: Path, revision: int) -> bool:
+    """Whether a commit newer than ``revision`` exists; False when the folder cannot be listed."""
+    try:
+        return any(other > revision for other in _revisions(folder))
+    except OSError:
+        return False
+
+
 def _save(
     session_id: str,
     opened: _Opened,
@@ -736,6 +744,12 @@ def _save(
             published = None
         if published is not True and _landed(folder, revision, data.name):
             published = True
+        if published and _superseded(folder, revision):
+            # Landed behind a newer commit, such as a second delete's marker that
+            # unlinked the first: a commit nobody reads, with a copy kept for it.
+            with contextlib.suppress(OSError):
+                (folder / _commit_name(revision)).unlink()
+            published = False
         if published is None:
             with contextlib.suppress(OSError):
                 _remove(data)
