@@ -806,6 +806,17 @@ def test_panels_become_quotes_and_other_macros_their_body():
     assert "More" not in markdown and "toc" not in markdown
 
 
+def test_status_lozenges_keep_their_label():
+    markdown = _md(
+        "<table><tbody><tr><th>Step</th><th>State</th></tr><tr><td><p>Deploy</p></td><td><p>"
+        '<ac:structured-macro ac:name="status"><ac:parameter ac:name="colour">Green</ac:parameter>'
+        '<ac:parameter ac:name="title">DONE</ac:parameter></ac:structured-macro>'
+        '</p></td></tr></tbody></table><p><ac:structured-macro ac:name="status" /></p>'
+    )
+    assert "| Deploy | [DONE] |" in markdown
+    assert "Green" not in markdown and "[]" not in markdown
+
+
 def test_links_point_at_confluence_or_the_copied_files():
     markdown = _md(
         '<p><ac:link><ri:page ri:content-title="Other page" /><ac:plain-text-link-body><![CDATA[other]]></ac:plain-text-link-body></ac:link> '

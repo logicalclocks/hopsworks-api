@@ -771,6 +771,11 @@ def _to_markdown(
             pre.append(code)
             macro.replace_with(pre)
             continue
+        if name == "status":
+            title = macro.find("ac:parameter", attrs={"ac:name": "title"})
+            label = title.get_text().strip() if title is not None else ""
+            macro.replace_with(f"[{label}]" if label else "")
+            continue
         body = macro.find("ac:rich-text-body")
         if body is not None:
             wrapper = soup.new_tag("blockquote" if name in _PANELS else "div")
