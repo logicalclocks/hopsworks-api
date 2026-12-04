@@ -479,6 +479,19 @@ def test_native_rows_match_fastavro_loop(case):
             {"id": "long", "b": "bytes"},
             ["id"],
         ),
+        # A key at a historical offset of -00:44:30, which str() writes as the timezone implementation has it.
+        (
+            pd.DataFrame(
+                {
+                    "t": pd.Series(
+                        pd.to_datetime(["1971-06-01T00:00:00Z"])
+                    ).dt.tz_convert("Africa/Monrovia"),
+                    "s": ["a"],
+                }
+            ),
+            {"t": TIMESTAMP, "s": "string"},
+            ["t"],
+        ),
     ],
 )
 def test_native_rows_fall_back_outside_what_they_reproduce(df, fields, primary_key):

@@ -406,22 +406,21 @@ impl RowProducer {
         }
     }
 
+    /// Raise the delivery failures reported since the last check, once, as confluent-kafka's delivery
+    /// callback raises each failed row once: a later write or flush of the producer goes on, so that
+    /// finalizing a multi-part insert after a failure can end it.
     fn check_deliveries(&self) -> Result<(), ProduceError> {
         let context = self.producer.context();
-        if context.failed.load(Ordering::Relaxed) == 0 {
+        let mut first_error = context.first_error.lock().unwrap();
+        if context.failed.swap(0, Ordering::Relaxed) == 0 {
             return Ok(());
         }
-        let (message, code) = context
-            .first_error
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or_else(|| {
-                (
-                    format!("Failed to deliver a row to topic '{}'", self.topic),
-                    None,
-                )
-            });
+        let (message, code) = first_error.take().unwrap_or_else(|| {
+            (
+                format!("Failed to deliver a row to topic '{}'", self.topic),
+                None,
+            )
+        });
         Err(ProduceError::Delivery(message, code))
     }
 }
@@ -673,6 +672,24 @@ mod tests {
             config(&[("debug", "broker")]),
             RDKafkaLogLevel::Debug as i32
         );
+    }
+
+    #[test]
+    fn a_delivery_failure_is_raised_once() {
+        let config = [
+            ("bootstrap.servers".to_string(), "127.0.0.1:1".to_string()),
+            ("message.timeout.ms".to_string(), "100".to_string()),
+        ];
+        let producer = RowProducer::new(&config, "fg", Duration::ZERO).unwrap();
+        producer
+            .produce("1", b"row", OwnedHeaders::new(), &mut no_progress)
+            .unwrap();
+        let error = producer.flush(None, &mut no_progress).unwrap_err();
+        let ProduceError::Delivery(_, code) = error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(code, Some(RDKafkaErrorCode::MessageTimedOut as i32));
+        producer.flush(None, &mut no_progress).unwrap();
     }
 
     #[test]
