@@ -147,6 +147,15 @@ class TestCatalogProperties:
         assert options["s3.path-style-access"] == "true"
         assert "s3.cross-region-access-enabled" not in options
 
+    def test_pyiceberg_properties_carry_the_storage_endpoint(self):
+        storage = _s3(endpoint="https://s3.example.com:9021", path_style_access=True)
+        binding = GlueCatalog._for_feature_group(_fg(storage, catalog=_glue()))
+
+        options = binding._pyiceberg_catalog_properties()
+
+        assert options["s3.endpoint"] == "https://s3.example.com:9021"
+        assert options["s3.force-virtual-addressing"] == "false"
+
     def test_pyiceberg_properties_allow_s3_storage_without_keys(self):
         # PyIceberg takes the Glue keys as glue.* properties, so the default chain serves only the files.
         storage = _s3(access_key=None, secret_key=None)
