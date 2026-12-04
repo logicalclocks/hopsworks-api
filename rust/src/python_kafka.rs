@@ -100,7 +100,7 @@ fn with_progress<T: Send>(
     });
     result.map_err(|error| match error {
         ProduceError::Config(message) => UnsupportedByRust::new_err(message),
-        ProduceError::Delivery(message) => KafkaDeliveryError::new_err(message),
+        ProduceError::Delivery(message, code) => KafkaDeliveryError::new_err((message, code)),
         ProduceError::Timeout(message) => PyTimeoutError::new_err(message),
         ProduceError::Stopped => stop.take().expect("a stop carries its Python error"),
     })

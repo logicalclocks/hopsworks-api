@@ -4930,16 +4930,14 @@ class FeatureGroup(FeatureGroupBase):
             Note that the first call to `multi_part_insert` initiates the context and be sure to finalize it.
             The `finalize_multi_part_insert` is a blocking call that returns once all rows have been transmitted.
         """
-        try:
-            if self._kafka_producer is not None:
-                kafka_engine._flush_producer(self._kafka_producer)
-        finally:
-            # A failed delivery still ends the insert: the next one starts with a new producer.
+        # Cleared only once the flush succeeds, so that a failed or interrupted one can be retried.
+        if self._kafka_producer is not None:
+            kafka_engine._flush_producer(self._kafka_producer)
             self._kafka_producer = None
-            self._feature_writers = None
-            self._writer = None
-            self._kafka_headers = None
-            self._multi_part_insert = False
+        self._feature_writers = None
+        self._writer = None
+        self._kafka_headers = None
+        self._multi_part_insert = False
 
     @public
     def insert_stream(
