@@ -175,6 +175,14 @@ jobs:
           uv cache clean hopsworks
           uv sync --extra dev --project python --reinstall-package hopsworks
 
+      # The real Claude instrumentor at the agent image's versions, in one job
+      # only, which then fails rather than skips the cases that need it.
+      - name: Install the Claude Agent SDK
+        if: matrix.python-version == '3.13'
+        run: |
+          uv sync --extra dev --extra dev-claude-agents --project python --reinstall-package hopsworks
+          echo "HOPSWORKS_REQUIRE_CLAUDE_SDK=1" >> $GITHUB_ENV
+
       - name: Display Python version
         run: python --version
 
