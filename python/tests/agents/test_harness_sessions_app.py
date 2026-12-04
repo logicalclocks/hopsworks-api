@@ -288,3 +288,44 @@ def test_a_blocking_handler_is_saved_once_it_returns(remote):
     asyncio.run(app._save_sessions(ctx))
 
     assert _stored(remote) == ["written late"]
+
+
+def test_an_interrupted_run_is_saved_before_the_question_goes_out(remote, monkeypatch):
+    # A client that answers at once must find the session free and this turn in it.
+    from hopsworks_agents.protocol import agui
+
+    order = []
+    real_save, real_interrupted = hs._save, agui.RunStream._interrupted
+
+    def save(*args, **kwargs):
+        order.append("saved")
+        return real_save(*args, **kwargs)
+
+    def interrupted(self, *args, **kwargs):
+        order.append("asked")
+        return real_interrupted(self, *args, **kwargs)
+
+    monkeypatch.setattr(hs, "_save", save)
+    monkeypatch.setattr(agui.RunStream, "_interrupted", interrupted)
+    app = AgentApp(memory=InMemoryAgentMemory())
+
+    @app.chat
+    def chat(request, ctx):
+        _cli(ctx.claude_session(), request.text)
+        ctx.interrupt("Go on?", key="go")
+        return "done"
+
+    TestClient(app).post(
+        "/v1/run",
+        json={
+            "threadId": "conv_app",
+            "runId": "r",
+            "messages": [{"id": "m", "role": "user", "content": "one"}],
+            "tools": [],
+            "context": [],
+            "forwardedProps": {},
+        },
+    )
+
+    assert order == ["saved", "asked"]
+    assert hs._busy == set()

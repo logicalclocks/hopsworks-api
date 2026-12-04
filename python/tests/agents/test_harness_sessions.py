@@ -403,6 +403,51 @@ class TestRestoreFailures:
 
         assert hs._local_transcripts(session.session_id) == []
 
+    def test_a_side_folder_that_cannot_be_listed_fails_the_turn(
+        self, cluster, monkeypatch
+    ):
+        ctx = ctx_for()
+        session = ctx.claude_session()
+        path = cli_turn(session, "one")
+        (path.parent / session.session_id / "subagents").mkdir(parents=True)
+        (path.parent / session.session_id / "subagents" / "agent-1.jsonl").write_text(
+            "x"
+        )
+        ctx._save_claude_sessions()
+        cluster.restart("a")
+        real = os.scandir
+
+        def scandir(path="."):
+            if str(path).startswith(str(cluster.remote)) and "subagents" in str(path):
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path)
+
+        monkeypatch.setattr(hs.os, "scandir", scandir)
+
+        with pytest.raises(AgentError) as raised:
+            ctx_for().claude_session()
+
+        assert raised.value.status_code == 503
+        assert hs._local_transcripts(session.session_id) == []
+
+    def test_a_session_folder_that_cannot_be_listed_fails_the_turn(
+        self, cluster, monkeypatch
+    ):
+        session = turn("one")
+        real = os.listdir
+
+        def listdir(path="."):
+            if str(path) == str(cluster.remote / session.session_id):
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path)
+
+        monkeypatch.setattr(hs.os, "listdir", listdir)
+
+        with pytest.raises(AgentError) as raised:
+            ctx_for().claude_session()
+
+        assert raised.value.status_code == 503
+
     def test_an_unreadable_commit_fails_the_turn(self, cluster):
         session = turn("one")
         commit = cluster.latest(session.session_id)
@@ -470,6 +515,30 @@ class TestErasure:
 
         assert cluster.latest(session.session_id).deleted is True
         assert hs._local_transcripts(session.session_id) == []
+
+    def test_a_second_delete_fences_a_turn_opened_after_the_first(self, cluster):
+        session = turn("one")
+        hs._erase(session.session_id)
+        ctx = ctx_for()
+        running = ctx.claude_session()  # opens the first deletion marker
+        hs._erase(session.session_id)
+        cli_turn(running, "two")  # the turn goes on writing
+
+        ctx._save_claude_sessions()
+
+        assert cluster.latest(session.session_id).deleted is True
+        assert ctx_for().claude_session().resumed is False
+
+    def test_an_earlier_commit_that_cannot_be_read_is_kept_for_a_retry(self, cluster):
+        session = turn("one")
+        folder = cluster.remote / session.session_id
+        (folder / hs._commit_name(0)).write_text("{not json")
+
+        with pytest.raises(OSError):
+            hs._erase(session.session_id)
+
+        assert hs._commit_name(0) in cluster.kept(session.session_id)
+        assert cluster.latest(session.session_id).deleted is True
 
     def test_a_restarted_worker_with_its_disk_does_not_resume_a_deleted_one(
         self, cluster
@@ -568,6 +637,45 @@ class TestRetentionClock:
         session = turn("one", memory=memory)
 
         assert abs(cluster.latest(session.session_id).created - time.time()) < 60
+
+
+class TestAfterTheTurnEnded:
+    def test_a_turn_that_ended_before_its_handler_asked_opens_nothing(self, cluster):
+        ctx = ctx_for()
+        assert ctx._close_claude_sessions_if_none() is True
+
+        with pytest.raises(AgentError) as raised:
+            ctx.claude_session()
+
+        assert raised.value.code == "turn_ended"
+        # The conversation is free for the next turn.
+        assert turn("next").resumed is False
+
+    def test_a_turn_that_ended_during_the_restore_frees_the_session(
+        self, cluster, monkeypatch
+    ):
+        ctx = ctx_for()
+        real = hs._restore
+
+        def restore(*args, **kwargs):
+            opened = real(*args, **kwargs)
+            ctx._release_claude_sessions()  # the client hung up meanwhile
+            return opened
+
+        monkeypatch.setattr(hs, "_restore", restore)
+
+        with pytest.raises(AgentError) as raised:
+            ctx.claude_session()
+
+        assert raised.value.code == "turn_ended"
+        assert hs._busy == set()
+
+    def test_without_memory_too(self, cluster):
+        ctx = ctx_for(memory=None)
+        ctx._release_claude_sessions()
+
+        with pytest.raises(AgentError):
+            ctx.claude_session()
 
 
 class TestWithoutMemory:

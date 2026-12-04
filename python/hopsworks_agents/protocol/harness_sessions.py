@@ -332,7 +332,13 @@ def _copy_tree_private(source: Path, target: Path) -> None:
     """
     if source.is_symlink() or not source.is_dir():
         return
-    for root, folders, files in os.walk(source, followlinks=False):
+
+    def unlisted(err: OSError) -> None:
+        # os.walk skips a folder it cannot list; a copy without it is a smaller
+        # session that the next save would store over the complete one.
+        raise err
+
+    for root, folders, files in os.walk(source, onerror=unlisted, followlinks=False):
         folders.sort()
         for name in sorted(files):
             path = Path(root, name)
@@ -466,9 +472,12 @@ def _latest(folder: Path) -> _Commit | None:
     """The session's newest commit, None when it was never saved.
 
     Raises:
-        SessionUnavailable: The commit exists but could not be read.
+        SessionUnavailable: The commit exists, or the folder, but could not be read.
     """
-    revisions = _revisions(folder)
+    try:
+        revisions = _revisions(folder)
+    except OSError as err:
+        raise SessionUnavailable(f"{folder}: {err}") from err
     return _read_commit(folder, revisions[-1]) if revisions else None
 
 
@@ -797,9 +806,8 @@ def _erase_locked(session_id: str, remote: Path | None, fence: bool) -> int | No
             commit = _latest(folder)
         except SessionUnavailable as err:
             raise OSError(errno.EIO, str(err)) from err
-        if commit is not None and commit.deleted:
-            revision = commit.revision
-            break
+        # A new marker even over a deletion marker: a turn that opened the
+        # earlier one would otherwise save the next revision over this delete.
         revision = commit.revision + 1 if commit is not None else 1
         _private_remote(remote)
         _private_dirs(folder)
@@ -813,19 +821,28 @@ def _erase_locked(session_id: str, remote: Path | None, fence: bool) -> int | No
     # conversation under the same id, saved over the marker, and stays.
     named: set[str] = set()
     newer: set[str] = set()
+    unread: set[int] = set()
     for other in _revisions(folder):
         if other == revision:
             continue
-        with contextlib.suppress(SessionUnavailable):
+        try:
             found = _read_commit(folder, other)
-            if found is not None and found.data:
-                (named if other < revision else newer).add(found.data)
+        except SessionUnavailable:
+            unread.add(other)
+            continue
+        if found is not None and found.data:
+            (named if other < revision else newer).add(found.data)
     for name in named - newer:
         _remove(folder / name)
     for old in _revisions(folder):
-        if old < revision:
+        # A commit that could not be read stays, so a retry finds its copy.
+        if old < revision and old not in unread:
             (folder / _commit_name(old)).unlink()
     _sweep_orphans(folder, keep=newer)
+    if any(old < revision for old in unread):
+        raise OSError(
+            errno.EIO, f"session {session_id}: an earlier commit could not be read"
+        )
     return revision
 
 

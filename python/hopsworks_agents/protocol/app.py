@@ -847,7 +847,9 @@ class AgentApp(FastAPI):
 
         A `def` handler goes on in its worker thread after a client hangs up, with the CLI still writing the transcript, so the copy waits for it.
         """
-        if not (ctx._claude_sessions or ctx._ephemeral_claude_sessions):
+        if ctx._close_claude_sessions_if_none():
+            # A handler that opens a session after this is refused rather than
+            # left holding the conversation with nothing to release it.
             return
         import logging
 
@@ -1854,6 +1856,10 @@ class AgentApp(FastAPI):
                             if unrecorded is not None:
                                 yield stream._error(unrecorded, trace_id=trace_id)
                                 return
+                            # Saved before the question goes out, as a finished
+                            # run is: a client that resumes at once would find
+                            # the session still held, or the turn not in it.
+                            await self._save_sessions(ctx)
                             yield stream._interrupted(payload, trace_id=trace_id)
                             return
                         if kind == "tool_event":
