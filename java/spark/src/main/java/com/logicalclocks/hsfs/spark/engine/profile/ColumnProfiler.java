@@ -365,8 +365,8 @@ public class ColumnProfiler {
    * <p>Checked literally, edge by edge, because every shortcut has a hole: a finite range
    * can overflow to infinity, a finite width can underflow to zero, and a width that is
    * finite and positive can still be smaller than the spacing of doubles at {@code min}, so
-   * that later edges round onto earlier ones. A zero range is fine: the histogram emits a
-   * single bin for it and the bucket grid falls back to a width of 1.
+   * that later edges round onto earlier ones. A zero range is fine: the histogram and the
+   * buckets put every edge on the one value and all its rows in the first bin.
    * No bins is no grid, so histogram_bins=0 yields an empty histogram.
    */
   static boolean hasUsableBinGrid(double min, double max, int bins) {
