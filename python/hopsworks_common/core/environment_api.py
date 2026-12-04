@@ -127,7 +127,8 @@ class EnvironmentApi:
         headers = {"content-type": "application/json"}
         data = {
             "name": name,
-            "baseImage": {"name": base_environment_name, "description": description},
+            "description": description,
+            "baseImage": {"name": base_environment_name},
         }
         env = environment.Environment.from_response_json(
             _client._send_request(

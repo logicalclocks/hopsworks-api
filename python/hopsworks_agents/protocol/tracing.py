@@ -396,11 +396,53 @@ def _instrument(framework: str, provider: Any) -> bool:
             )
     elif framework == FRAMEWORK_CLAUDE_AGENTS:
         try:
+            import claude_agent_sdk
             from openinference.instrumentation.claude_agent_sdk import (
                 ClaudeAgentSDKInstrumentor,
             )
 
-            ClaudeAgentSDKInstrumentor().instrument(tracer_provider=provider)
+            instrumentor = ClaudeAgentSDKInstrumentor()
+            previous = claude_agent_sdk.query
+            config = None
+            if getattr(instrumentor, "is_instrumented_by_opentelemetry", False):
+                # What the earlier instrument() was configured with, such as
+                # hide_inputs: instrumenting again without it would export what
+                # the agent chose to redact.
+                config = _instrumentation_config(instrumentor)
+                if config is None:
+                    # An instrumentor version that keeps it elsewhere: taking over
+                    # with the defaults could drop that redaction, so leave the
+                    # earlier instrumentation as it is.
+                    log.warning(
+                        "The Claude Agent SDK was already instrumented, and its "
+                        "configuration cannot be read; leaving that instrumentation "
+                        "in place, so its spans keep going to the earlier tracer "
+                        "provider rather than to the deployment's"
+                    )
+                    return True
+                # Instrumented earlier with a provider of its own: a second
+                # instrument() keeps that provider, and the turn's model calls and
+                # tokens went there while the deployment's exporter got the turn
+                # span alone.
+                log.warning(
+                    "The Claude Agent SDK was already instrumented; instrumenting it "
+                    "again with the deployment's tracer provider"
+                )
+                instrumentor.uninstrument()
+            if config is None:
+                instrumentor.instrument(tracer_provider=provider)
+            else:
+                instrumentor.instrument(tracer_provider=provider, config=config)
+            traced = claude_agent_sdk.query
+            # The wrapper keeps the function it wraps.
+            original = getattr(traced, "__wrapped__", None)
+            if original is not None:
+                # A name bound before this setup holds the original, or the earlier
+                # instrumentation's wrapper, which no longer reaches this provider.
+                stale = {id(original): original, id(previous): previous}
+                stale.pop(id(traced), None)
+                rebound = _rebind_early_imports(list(stale.values()), traced)
+                _restore_on_uninstrument(instrumentor, rebound, original, traced)
             return True
         except ImportError:
             log.warning(
@@ -411,3 +453,85 @@ def _instrument(framework: str, provider: Any) -> bool:
             )
     # 'custom': provider only — the agent instruments itself
     return False
+
+
+def _instrumentation_config(instrumentor: Any) -> Any:
+    """The `TraceConfig` an OpenInference instrumentor was instrumented with, None when it cannot say.
+
+    OpenInference keeps it on the tracer it built (`_tracer._self_config` in openinference-instrumentation-claude-agent-sdk 0.1.7).
+    """
+    try:
+        return getattr(getattr(instrumentor, "_tracer", None), "_self_config", None)
+    except Exception:  # noqa: BLE001 -- a private attribute; without it the defaults apply
+        return None
+
+
+def _rebind_early_imports(stale: list[Any], traced: Any) -> list[tuple[Any, str]]:
+    """Point every module global still holding one of ``stale`` at ``traced``.
+
+    The Claude Agent SDK instrumentor traces ``query()`` by replacing the module attribute when the AgentApp is built.
+    An agent that imported ``query`` by name at the top of its module bound the original before that.
+    Every turn it ran was then untraced: the trace held the turn span alone, with no tool calls and no tokens.
+    The other frameworks' instrumentors hook a class or a registry, so import order does not matter for them.
+
+    Returns a weak reference to each module rebound with the name, so that they can be put back without keeping an unloaded module alive.
+    """
+    import sys
+    import types
+    import weakref
+
+    stale_ids = {id(value) for value in stale if value is not traced}
+    if not stale_ids:
+        return []
+    rebound = []
+    for module in list(sys.modules.values()):
+        # The real type, not isinstance: that reads __class__ through the object, and a lazy proxy registered as a module may resolve its target there.
+        if not issubclass(type(module), types.ModuleType):
+            continue
+        try:
+            # Read past the module's own attribute access, since a module deferred by importlib's LazyLoader runs on its first attribute read.
+            # Such a module has not run yet, so it holds no import of query, and a dependency failing to load there must not stop tracing setup.
+            namespace = object.__getattribute__(module, "__dict__")
+            # A snapshot, since another thread may import into the namespace while it is read.
+            items = list(namespace.items())
+            reference = weakref.ref(module)
+        except Exception:  # noqa: BLE001 -- one odd module must not stop tracing setup
+            continue
+        for name, value in items:
+            if id(value) in stale_ids:
+                namespace[name] = traced
+                rebound.append((reference, name))
+    if rebound:
+        log.info("Traced %d early import(s) of claude_agent_sdk.query", len(rebound))
+    return rebound
+
+
+def _restore_on_uninstrument(
+    instrumentor: Any, rebound: list[tuple[Any, str]], original: Any, traced: Any
+) -> None:
+    """Put the rebound names back when the instrumentor is uninstrumented.
+
+    The instrumentor restores the SDK's own exports, but it has no record of the names rebound here.
+    Without this, those names kept exporting spans after tracing was turned off.
+    The instrumentor is a singleton, so the hook is set on the instance every caller gets.
+    """
+    if not rebound:
+        return
+    uninstrument = instrumentor._uninstrument
+
+    def _uninstrument(**kwargs: Any) -> None:
+        try:
+            uninstrument(**kwargs)
+        finally:
+            for reference, name in rebound:
+                module = reference()
+                if module is None:  # unloaded and collected since
+                    continue
+                namespace = object.__getattribute__(module, "__dict__")
+                # A name the agent has since pointed elsewhere is left alone.
+                if namespace.get(name) is traced:
+                    namespace[name] = original
+            rebound.clear()
+            vars(instrumentor).pop("_uninstrument", None)
+
+    instrumentor._uninstrument = _uninstrument

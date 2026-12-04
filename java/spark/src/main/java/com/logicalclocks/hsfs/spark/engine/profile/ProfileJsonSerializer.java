@@ -22,6 +22,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.datasketches.kll.KllDoublesSketch;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -240,21 +241,17 @@ class ProfileJsonSerializer {
    * rejects split points that do not strictly increase; ColumnProfiler.hasUsableBinGrid
    * checks that with the same {@code min + i * binWidth} formula used below, so the two
    * must change together.
+   *
+   * <p>A sketch holding a single value has a width of 0, so every edge sits on that value.
+   * Like the numeric histogram, all its rows go to the first bucket.
    */
   private static List<Map<String, Object>> buildKllBuckets(KllDoublesSketch sketch) {
     double minValue = sketch.getMinItem();
     double maxValue = sketch.getMaxItem();
     long totalRows = sketch.getN();
     int numBuckets = KLL_BUCKETS;
-    double range = maxValue - minValue;
-    double binWidth = range > 0 ? range / numBuckets : 1.0;
-
-    double[] splitPoints = new double[numBuckets - 1];
-    for (int ii = 0; ii < numBuckets - 1; ii++) {
-      splitPoints[ii] = minValue + (ii + 1) * binWidth;
-    }
-
-    double[] cdf = sketch.getCDF(splitPoints);
+    double binWidth = (maxValue - minValue) / numBuckets;
+    double[] cdf = cumulativeFractions(sketch, minValue, binWidth, numBuckets);
 
     List<Map<String, Object>> buckets = new ArrayList<Map<String, Object>>(numBuckets);
     for (int ii = 0; ii < numBuckets; ii++) {
@@ -272,6 +269,26 @@ class ProfileJsonSerializer {
       buckets.add(bucket);
     }
     return buckets;
+  }
+
+  /**
+   * Fraction of the sketch's weight at or below each bucket's upper edge.
+   *
+   * <p>A width of 0 puts every split point on the one value the sketch holds, and getCDF
+   * rejects repeated split points, so that case is answered without it.
+   */
+  private static double[] cumulativeFractions(KllDoublesSketch sketch, double minValue,
+      double binWidth, int numBuckets) {
+    if (binWidth == 0.0) {
+      double[] cdf = new double[numBuckets];
+      Arrays.fill(cdf, 1.0);
+      return cdf;
+    }
+    double[] splitPoints = new double[numBuckets - 1];
+    for (int ii = 0; ii < numBuckets - 1; ii++) {
+      splitPoints[ii] = minValue + (ii + 1) * binWidth;
+    }
+    return sketch.getCDF(splitPoints);
   }
 
   private List<Double> toDoubleList(double[] arr) {
