@@ -409,6 +409,17 @@ def _instrument(framework: str, provider: Any) -> bool:
                 # hide_inputs: instrumenting again without it would export what
                 # the agent chose to redact.
                 config = _instrumentation_config(instrumentor)
+                if config is None:
+                    # An instrumentor version that keeps it elsewhere: taking over
+                    # with the defaults could drop that redaction, so leave the
+                    # earlier instrumentation as it is.
+                    log.warning(
+                        "The Claude Agent SDK was already instrumented, and its "
+                        "configuration cannot be read; leaving that instrumentation "
+                        "in place, so its spans keep going to the earlier tracer "
+                        "provider rather than to the deployment's"
+                    )
+                    return True
                 # Instrumented earlier with a provider of its own: a second
                 # instrument() keeps that provider, and the turn's model calls and
                 # tokens went there while the deployment's exporter got the turn

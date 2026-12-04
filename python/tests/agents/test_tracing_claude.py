@@ -1,6 +1,8 @@
+import importlib
 import importlib.abc
 import importlib.machinery
 import importlib.util
+import os
 import sys
 import types
 
@@ -52,8 +54,11 @@ def fake_claude(monkeypatch):
             if not self._on:
                 self._on = True
                 self.provider = tracer_provider
-                # Like OpenInference: the config lives on the tracer it builds.
-                self._tracer = types.SimpleNamespace(_self_config=config)
+                # Like OpenInference: the config lives on the tracer it builds,
+                # a default one when none is passed.
+                self._tracer = types.SimpleNamespace(
+                    _self_config=config if config is not None else DEFAULT_CONFIG
+                )
                 sdk.query = _Wrapper(sdk.query)
 
         def uninstrument(self):
@@ -81,7 +86,18 @@ def _agent_module(monkeypatch, name, **attrs):
     return module
 
 
+def _installed(name):
+    """Import ``name``, skipping the case when it is missing.
+
+    The CI job that installs the Claude extra sets `HOPSWORKS_REQUIRE_CLAUDE_SDK`, and there a missing package fails the case instead.
+    """
+    if os.environ.get("HOPSWORKS_REQUIRE_CLAUDE_SDK"):
+        return importlib.import_module(name)
+    return pytest.importorskip(name)
+
+
 HOPSWORKS_PROVIDER = object()
+DEFAULT_CONFIG = object()
 
 
 def _instrument():
@@ -218,6 +234,24 @@ class TestClaudeQueryImportedEarly:
         assert instrumentor.provider is HOPSWORKS_PROVIDER
         assert instrumentor._tracer._self_config is config
 
+    def test_an_earlier_instrumentation_whose_config_cannot_be_read_is_kept(
+        self, fake_claude, caplog
+    ):
+        # Taking over with the defaults could export what the earlier config
+        # redacted, so the earlier instrumentation stays as it is.
+        fake_claude.instrumentor().instrument(tracer_provider="the agent's own")
+        earlier_wrapper = fake_claude.query
+        del fake_claude.instrumentor()._tracer
+
+        with caplog.at_level("WARNING", logger=tracing.log.name):
+            assert _instrument() is True
+
+        instrumentor = fake_claude.instrumentor()
+        assert instrumentor.provider == "the agent's own"
+        assert fake_claude.query is earlier_wrapper
+        assert "cannot be read" in caplog.text
+        instrumentor.uninstrument()
+
     def test_a_module_whose_class_cannot_be_read_is_skipped(
         self, fake_claude, monkeypatch
     ):
@@ -270,11 +304,9 @@ class TestWithTheRealInstrumentor:
     """The Claude Agent SDK and its instrumentor as installed, with the CLI mocked out."""
 
     def test_query_and_turn_reach_the_deployments_exporter_together(self, monkeypatch):
-        sdk = pytest.importorskip("claude_agent_sdk")
-        instrumentation = pytest.importorskip(
-            "openinference.instrumentation.claude_agent_sdk"
-        )
-        pytest.importorskip("opentelemetry.sdk")
+        sdk = _installed("claude_agent_sdk")
+        instrumentation = _installed("openinference.instrumentation.claude_agent_sdk")
+        _installed("opentelemetry.sdk")
         from fastapi.testclient import TestClient
         from hopsworks_agents.protocol import AgentApp
         from opentelemetry.sdk.trace import TracerProvider
@@ -348,11 +380,9 @@ class TestWithTheRealInstrumentor:
         assert own_exporter.get_finished_spans() == ()
 
     def test_an_earlier_hide_inputs_still_applies(self, monkeypatch):
-        sdk = pytest.importorskip("claude_agent_sdk")
-        instrumentation = pytest.importorskip(
-            "openinference.instrumentation.claude_agent_sdk"
-        )
-        pytest.importorskip("opentelemetry.sdk")
+        sdk = _installed("claude_agent_sdk")
+        instrumentation = _installed("openinference.instrumentation.claude_agent_sdk")
+        _installed("opentelemetry.sdk")
         import asyncio
 
         from openinference.instrumentation import TraceConfig
