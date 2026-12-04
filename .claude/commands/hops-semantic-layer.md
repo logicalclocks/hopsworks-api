@@ -66,7 +66,7 @@ The cumulative and year-over-year metrics need the day time spine: unless `hops 
 Register the dbt project in `semantic_project.path` as the semantic project `semantic_project.name`: `hops semantic create <name> --path "$(pwd)/<semantic_project.path>"`, then `hops semantic compile <name> --wait`.
 An `INVALID` build lists each issue at its file and line: fix the definitions, record why in `decisions`, and compile again.
 Then `hops semantic test <name>`, which runs every metric once on Trino and exits 1 on any failure.
-Record `outputs.semantic_project` (`name`, `id` from `hops semantic show <name>`, the serving `build`, and the number of `metrics` from `hops semantic metrics <name>`).
+Record `outputs.semantic_project` (`name`, `id` from `hops --json semantic show <name>`, the serving `build`, the number of `metrics` from `hops semantic metrics <name>`, and `created: true` when a build of this layer created it).
 
 ### verify
 

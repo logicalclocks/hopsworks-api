@@ -97,6 +97,10 @@ def mock_project(authed_config):
         # A logged-in session has a client; these tests have none, and run as
         # if inside the cluster unless a test says otherwise.
         mock.patch("hopsworks_common.client._is_external", return_value=False),
+        # No feature store is shared with the project.
+        mock.patch(
+            "hsfs.core.feature_store_api.FeatureStoreApi._get_all", return_value=[]
+        ),
     ):
         yield project
 

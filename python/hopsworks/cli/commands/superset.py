@@ -102,11 +102,12 @@ def superset_dataset_create(
     if description is not None:
         # Superset refuses a description on create, so it is set on the new dataset.
         try:
-            api.update_dataset(_id(result), description=description)
+            updated = api.update_dataset(_id(result), description=description)
         except Exception as exc:  # noqa: BLE001
             raise click.ClickException(
                 f"Created dataset {_id(result)}, but could not set its description: {exc}"
             ) from exc
+        result = _with_update(result, updated)
     if output.JSON_MODE:
         output.print_json(result)
         return
@@ -535,6 +536,14 @@ def _render(payload: Any, columns: list[str]) -> None:
         return
     rows = [[str(item.get(col, "")) for col in columns] for item in items]
     output.print_table([c.upper() for c in columns], rows)
+
+
+def _with_update(created: Any, updated: Any) -> Any:
+    """The reply to a create with the fields a later update saved, which Superset's reply to the update holds."""
+    if not isinstance(created, dict) or not isinstance(updated, dict):
+        return created
+    fields = {**(created.get("result") or {}), **(updated.get("result") or {})}
+    return {**created, "result": fields}
 
 
 def _id(payload: Any) -> Any:

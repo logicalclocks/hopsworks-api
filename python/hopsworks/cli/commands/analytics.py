@@ -664,7 +664,11 @@ def _launch(target: Path, launch: bool, request: str | None = None) -> None:
         # to the shell while Claude Code still reads it. So Claude Code runs as a child,
         # and Ctrl+C, which Windows sends to both, only interrupts Claude Code.
         signal.signal(signal.SIGINT, signal.SIG_IGN)
-        done = subprocess.run([claude, request], env=env, check=False)
+        try:
+            done = subprocess.run([claude, request], env=env, check=False)
+        finally:
+            # The build ends with Claude Code.
+            system_doc.release_acquired(target, token)
         raise SystemExit(done.returncode)
     os.execvpe("claude", ["claude", request], env)
 
@@ -1103,21 +1107,33 @@ def _check_semantic_project_id(record: dict, semantic: Any) -> None:
     _check_service_id("semantic project", record, semantic.id)
 
 
+def _created_services(services: dict) -> dict:
+    """The services the layer created: a semantic project only when its record says the build created it."""
+    created = {}
+    for (kind, name), record in services.items():
+        if kind == "semantic project" and record.get("created") is not True:
+            output.info(
+                f"kept semantic project {name}: system.yaml does not record that this layer created it"
+            )
+            continue
+        created[kind, name] = record
+    return created
+
+
 def _delete_semantic_outputs(project: Any, services: dict) -> None:
     from hopsworks.cli.commands.app import _app_job_id
-    from hopsworks_common import client
 
     # Verify all project IDs before removing the app that serves them.
-    paths = []
+    api = project.get_semantic_layer_api()
+    checked = []
     for (kind, name), record in services.items():
         if kind != "semantic project":
             continue
-        api = project.get_semantic_layer_api()
         semantic = api.get_project(name)
         if semantic is None:
             continue
         _check_semantic_project_id(record, semantic)
-        paths.append(api._path(semantic.id))
+        checked.append(semantic.id)
 
     for (kind, name), record in services.items():
         if kind != "app":
@@ -1127,8 +1143,9 @@ def _delete_semantic_outputs(project: Any, services: dict) -> None:
             _check_service_id(kind, record, _app_job_id(app))
             app.delete()
 
-    for path in paths:
-        client._get_instance()._send_request("DELETE", path)
+    # By the checked id, so a project created under the same name since is kept.
+    for semantic_id in checked:
+        api._delete_by_id(semantic_id)
 
 
 def _source_tables(doc: dict, *, whole_layer: bool) -> set[tuple[str, int]]:
@@ -1221,7 +1238,7 @@ def delete_assets(
                 f"{fg.name} v{fg.version} is {why}; a system never deletes it"
             )
         found.append(fg)
-    services = semantic_outputs(doc) if whole_layer else {}
+    services = _created_services(semantic_outputs(doc)) if whole_layer else {}
     if check is not None:
         for service_kind, name in services:
             check(service_kind, name)

@@ -468,6 +468,38 @@ class TestDataSourceApiInferMetadata:
         body = json.loads(captured["data"])
         assert [c["name"] for c in body["columns"]] == ["USER_ID", "Order Date"]
 
+    @pytest.mark.parametrize(
+        ("names", "sent"),
+        [
+            (["id", "status"], {"id": ["17", None], "status": ["active", "pending"]}),
+            # Two features with one name: their cells are taken by position.
+            (["id", "ID"], {"id": ["active", "pending"], "ID": ["17", None]}),
+        ],
+        ids=["by-name", "by-position"],
+    )
+    def test_infer_metadata_samples_each_column_from_its_own_cells(self, names, sent):
+        # A document store's row holds only its own document's fields, in its own order.
+        preview_data = dsd.DataSourceData(
+            features=[feature.Feature(name=name, type="string") for name in names],
+            preview=[
+                {
+                    "values": [
+                        {"value0": "status", "value1": "active"},
+                        {"value0": "id", "value1": "17"},
+                    ]
+                },
+                {"values": [{"value0": "status", "value1": "pending"}]},
+            ],
+        )
+        rest = MagicMock(_project_id=1)
+        rest._send_request.return_value = {"features": [], "suggestedPrimaryKey": []}
+
+        with patch("hsfs.core.data_source_api.client._get_instance", return_value=rest):
+            data_source_api.DataSourceApi()._infer_metadata(MagicMock(), preview_data)
+
+        body = json.loads(rest._send_request.call_args.kwargs["data"])
+        assert {c["name"]: c["values"] for c in body["columns"]} == sent
+
     def _make_rest_api_error(self, error_code: int) -> RestAPIError:
         # Build a real RestAPIError without going through HTTP — we just need
         # the parsed-error-object path to set self.error_code to our value.

@@ -51,6 +51,34 @@ def _stores(monkeypatch, **groups_by_store):
     return stores
 
 
+def test_list_shows_only_the_store_featurestore_names(mock_project, monkeypatch):
+    own, partner = _stores(monkeypatch, own={}, partner={})
+    own.get_feature_groups.side_effect = None
+    own.get_feature_groups.return_value = [_fg(name="mine")]
+    partner.get_feature_groups.side_effect = None
+    partner.get_feature_groups.return_value = [_fg(name="theirs")]
+    result = invoke("--json", "fg", "--featurestore", "partner", "list")
+    assert result.exit_code == 0, result.output
+    assert [row["NAME"] for row in json.loads(result.stdout)] == ["theirs"]
+    result = invoke("fg", "--featurestore", "nope", "list")
+    assert result.exit_code == 1
+    assert "No feature store 'nope' is accessible" in result.output
+
+
+def test_shared_stores_that_cannot_be_listed_are_reported(mock_project, monkeypatch):
+    from hsfs.core.feature_store_api import FeatureStoreApi
+
+    monkeypatch.setattr(
+        FeatureStoreApi, "_get_all", mock.Mock(side_effect=RuntimeError("HTTP 500"))
+    )
+    result = invoke("fg", "list")
+    assert result.exit_code == 0, result.output
+    assert (
+        "Could not list the feature stores shared with this project (HTTP 500)"
+        in result.stderr
+    )
+
+
 def test_a_group_only_in_one_shared_store_resolves_there(mock_project, monkeypatch):
     shared = _fg(name="sales")
     _stores(monkeypatch, own={}, partner={"sales": [shared]})
@@ -408,6 +436,33 @@ def test_insert_reads_the_epoch_numbers_of_a_column_in_one_unit(fg):
     ]
 
 
+@pytest.mark.parametrize(
+    ("feature_type", "epoch", "stored"),
+    [
+        ("timestamp", 1000, pd.Timestamp("1970-01-01 00:00:01")),
+        ("date", 5097600000, pd.Timestamp("1970-03-01").date()),
+    ],
+    ids=["timestamp", "date"],
+)
+def test_insert_reads_epoch_numbers_in_the_unit_given(fg, feature_type, epoch, stored):
+    """Without the unit, both numbers fit as seconds and read decades apart."""
+    fg.columns = [Feature("ts", feature_type)]
+    fg.insert.return_value = (None, None)
+    rows = json.dumps([{"ts": epoch}])
+    result = invoke("fg", "insert", "txn", "--epoch-unit", "ms", input=rows)
+    assert result.exit_code == 0, result.output
+    assert list(fg.insert.call_args.args[0]["ts"]) == [stored]
+
+
+def test_insert_refuses_epoch_numbers_out_of_range_in_the_unit_given(fg):
+    fg.columns = [Feature("ts", "timestamp")]
+    rows = json.dumps([{"ts": 1704067200000}])
+    result = invoke("fg", "insert", "txn", "--epoch-unit", "s", input=rows)
+    assert result.exit_code == 1
+    assert "out of range for a timestamp" in result.output
+    fg.insert.assert_not_called()
+
+
 def test_insert_reads_a_fraction_of_a_millisecond_exactly(fg):
     """A float would land a microsecond early on the SDK's truncation to microseconds."""
     fg.columns = [Feature("ts", "timestamp")]
@@ -431,6 +486,30 @@ def test_insert_keeps_a_large_integer_written_with_a_fraction_exact(fg, number, 
     assert list(fg.insert.call_args.args[0]["id"]) == [stored]
 
 
+def test_insert_keeps_the_digits_of_a_number_in_a_string_feature(fg):
+    """`fv get --entry` binds a JSON number by its written digits, so an insert stores those digits."""
+    fg.columns = [Feature("id", "string")]
+    fg.insert.return_value = (None, None)
+    rows = '[{"id": 9007199254740993.0}, {"id": 9007199254740992.0}]'
+    result = invoke("fg", "insert", "txn", input=rows)
+    assert result.exit_code == 0, result.output
+    assert list(fg.insert.call_args.args[0]["id"]) == [
+        "9007199254740993.0",
+        "9007199254740992.0",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("number", "stored"), [("1", True), ("0", False), ("1.0", True), ("0e5", False)]
+)
+def test_insert_takes_a_number_that_is_exactly_0_or_1_as_a_boolean(fg, number, stored):
+    fg.columns = [Feature("flag", "boolean")]
+    fg.insert.return_value = (None, None)
+    result = invoke("fg", "insert", "txn", input=f'[{{"flag": {number}}}]')
+    assert result.exit_code == 0, result.output
+    assert list(fg.insert.call_args.args[0]["flag"]) == [stored]
+
+
 def test_insert_fills_a_feature_from_a_csv_header_with_a_space(fg, tmp_path):
     """The SDK matches `user id` to the feature `user_id`, so the CLI types it as that feature."""
     fg.columns = [Feature("user_id", "bigint"), Feature("v", "double")]
@@ -446,12 +525,21 @@ def test_insert_fills_a_feature_from_a_csv_header_with_a_space(fg, tmp_path):
     [
         ({"id": 1.5}, "Column 'id' does not hold bigint values"),
         ({"flag": "maybe"}, "Column 'flag' does not hold boolean values"),
+        ('{"flag": 0.999999999999999979}', "0.999999999999999979 is not a boolean"),
+        ('{"flag": 1e-500}', "1e-500 is not a boolean"),
+        ({"flag": 2}, "2 is not a boolean"),
         ({"ts": "yesterday"}, "Column 'ts' does not hold timestamp values"),
         # Day or month first: pandas 1 would guess.
         ({"ts": "01/02/2024"}, "Column 'ts' does not hold timestamp values"),
         ('{"id": 1.0000000000000001}', "1.0000000000000001 is not a whole number"),
         ('{"ratio": 3.5e38}', "3.5e38 is out of range for float32"),
         ('{"amount": 1e400}', "1e400 is out of range for float64"),
+        ({"id": True}, "Column 'id' does not hold bigint values: True is not a number"),
+        ({"amount": False}, "Column 'amount' does not hold double values"),
+        (
+            {"code": {"a": 1}},
+            "Column 'code' does not hold string values: {\"a\": 1} is not text",
+        ),
     ],
 )
 def test_insert_refuses_values_its_schema_cannot_hold(fg, row, message):
@@ -461,6 +549,66 @@ def test_insert_refuses_values_its_schema_cannot_hold(fg, row, message):
     assert result.exit_code == 1
     assert message in result.output
     fg.insert.assert_not_called()
+
+
+@pytest.mark.parametrize("ratio", ["3.4028235e+38", "-3.4028235e+38"])
+def test_insert_takes_the_float32_endpoints_its_export_writes(fg, ratio):
+    fg.columns = [Feature("ratio", "float")]
+    fg.insert.return_value = (None, None)
+    result = invoke("fg", "insert", "txn", input=f'[{{"ratio": {ratio}}}]')
+    assert result.exit_code == 0, result.output
+    assert np.isfinite(fg.insert.call_args.args[0]["ratio"].iloc[0])
+
+
+@pytest.mark.parametrize("first", ["naive", "offset"])
+def test_insert_reads_a_naive_timestamp_as_utc_whatever_the_other_rows(fg, first):
+    fg.columns = [Feature("ts", "timestamp")]
+    fg.insert.return_value = (None, None)
+    rows = [{"ts": "2026-03-28T08:00:00"}, {"ts": "2026-03-30T08:00:00+02:00"}]
+    if first == "offset":
+        rows.reverse()
+    result = invoke("fg", "insert", "txn", input=json.dumps(rows))
+    assert result.exit_code == 0, result.output
+    assert sorted(fg.insert.call_args.args[0]["ts"]) == [
+        pd.Timestamp("2026-03-28 08:00"),
+        pd.Timestamp("2026-03-30 06:00"),
+    ]
+
+
+def test_insert_reads_a_date_as_the_day_it_names(fg):
+    fg.columns = [Feature("day", "date")]
+    fg.insert.return_value = (None, None)
+    rows = [{"day": "2026-03-28T23:00:00-05:00"}, {"day": "2026-03-29"}]
+    result = invoke("fg", "insert", "txn", input=json.dumps(rows))
+    assert result.exit_code == 0, result.output
+    assert list(fg.insert.call_args.args[0]["day"]) == [
+        pd.Timestamp("2026-03-28").date(),
+        pd.Timestamp("2026-03-29").date(),
+    ]
+
+
+@pytest.mark.parametrize("pandas_version", ["1.5.3", pd.__version__])
+def test_insert_reads_the_basic_iso_form(fg, monkeypatch, pandas_version):
+    fg.columns = [Feature("ts", "timestamp")]
+    fg.insert.return_value = (None, None)
+    monkeypatch.setattr(pd, "__version__", pandas_version)
+    result = invoke("fg", "insert", "txn", input='[{"ts": "20240102T123456Z"}]')
+    assert result.exit_code == 0, result.output
+    assert list(fg.insert.call_args.args[0]["ts"]) == [
+        pd.Timestamp("2024-01-02 12:34:56")
+    ]
+
+
+def test_insert_reads_a_compressed_json_file(fg, tmp_path):
+    import gzip
+
+    fg.columns = [Feature("id", "bigint")]
+    fg.insert.return_value = (None, None)
+    path = tmp_path / "rows.json.gz"
+    path.write_bytes(gzip.compress(b'[{"id": 42}]'))
+    result = invoke("fg", "insert", "txn", "--file", str(path))
+    assert result.exit_code == 0, result.output
+    assert list(fg.insert.call_args.args[0]["id"]) == [42]
 
 
 def test_insert_leaves_types_it_does_not_convert_to_the_sdk(fg):

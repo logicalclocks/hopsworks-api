@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import posixpath
 import re
 import shlex
@@ -1557,12 +1558,20 @@ def export_run_cmd(ctx: click.Context, name: str, export: str, wait: bool) -> No
 @semantic_group.command("connect")
 @click.argument("name")
 @click.option("--ca-path", help="File to write the cluster's CA certificate to.")
+@click.option(
+    "--shell",
+    type=click.Choice(["posix", "powershell"]),
+    help="The shell the export lines are for. By default PowerShell on Windows, "
+    "except in Git Bash or another shell that sets SHELL, and POSIX elsewhere.",
+)
 @click.pass_context
-def connect_cmd(ctx: click.Context, name: str, ca_path: str | None) -> None:
+def connect_cmd(
+    ctx: click.Context, name: str, ca_path: str | None, shell: str | None
+) -> None:
     """Print how a dbt Semantic Layer client reaches a semantic project: the URLs, and export lines for dbt-sl-sdk.
 
     The export lines go to stdout and the rest to stderr, so
-    `eval "$(hops semantic connect sales)"` sets the variables. On Windows they are PowerShell
+    `eval "$(hops semantic connect sales)"` sets the variables. In PowerShell they are PowerShell
     lines, for `hops semantic connect sales | Invoke-Expression`. The client also needs
     the Hopsworks host and an API key with the FEATURESTORE and TRINO scopes.
     GraphQL serves metadata and compileSql; queries run over Arrow Flight SQL (ADBC, JDBC).
@@ -1571,6 +1580,7 @@ def connect_cmd(ctx: click.Context, name: str, ca_path: str | None) -> None:
         ctx: Click context.
         name: Semantic project name.
         ca_path: Where to write the CA certificate.
+        shell: The shell the export lines are for; guessed when None.
     """
     info = _semantic_project(ctx, name).connection_info(ca_path=ca_path)
     if output.JSON_MODE:
@@ -1582,13 +1592,20 @@ def connect_cmd(ctx: click.Context, name: str, ca_path: str | None) -> None:
     output.info("JDBC (queries): %s", info["jdbc_url"])
     if info["ca_path"]:
         output.info("CA certificate: %s", info["ca_path"])
+    shell = shell or _default_shell()
     for key, value in info["env"].items():
-        click.echo(_env_line(key, str(value)))
+        click.echo(_env_line(key, str(value), shell))
 
 
-def _env_line(key: str, value: str) -> str:
-    """A line that sets the variable `key` to `value` in the user's shell: PowerShell on Windows."""
-    if output.WINDOWS:
+def _default_shell() -> str:
+    """PowerShell on Windows, unless the command runs in a POSIX shell there, such as Git Bash."""
+    in_posix_shell = "MSYSTEM" in os.environ or "SHELL" in os.environ
+    return "powershell" if output.WINDOWS and not in_posix_shell else "posix"
+
+
+def _env_line(key: str, value: str, shell: str) -> str:
+    """A line that sets the variable `key` to `value` in `shell`."""
+    if shell == "powershell":
         quoted = value.replace("'", "''")
         return f"$env:{key} = '{quoted}'"
     return f"export {key}={shlex.quote(value)}"
@@ -2228,7 +2245,7 @@ def _sh(
 
     A program that cannot be run exits 126, a missing one 127 and a timeout 124.
     An unreadable PATH entry turns the lookup of a missing program into a permission error.
-    So a permission error means 126 only when the program is on the PATH, and 127 otherwise.
+    So a permission error means 126 only when a file of that name is on the PATH, and 127 otherwise.
     """
     try:
         return subprocess.run(
@@ -2243,7 +2260,7 @@ def _sh(
     except FileNotFoundError:
         return subprocess.CompletedProcess(args, 127, "", f"{args[0]}: not found")
     except PermissionError:
-        if shutil.which(args[0]) is None:
+        if shutil.which(args[0], mode=os.F_OK) is None:
             return subprocess.CompletedProcess(args, 127, "", f"{args[0]}: not found")
         return subprocess.CompletedProcess(
             args, 126, "", f"{args[0]}: permission denied"

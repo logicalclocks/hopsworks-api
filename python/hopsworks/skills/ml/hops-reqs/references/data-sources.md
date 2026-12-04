@@ -15,6 +15,10 @@ key, event time) and let the user pick.
 - {name: telco_customers, kind: feature_group, version: 1, grain: one row per customer, event_time: snapshot_date, status: present}
 ```
 
+A feature group in a feature store shared with the project also records that
+store, as `feature_store: <store>`. Read it with `hops fg --featurestore <store>`
+and, in pipeline code, through `project.get_feature_store("<store>")`.
+
 The data phase checks it exists, has rows (`hops fg preview <name> --n 5`, a
 bounded read) and that its key and event time match the declared grain.
 

@@ -116,15 +116,27 @@ def _detect_internal() -> tuple[bool, str | None]:
         return True, None
 
 
-# A write holds the lock for milliseconds; one this old was left by a dead writer.
-_STALE_LOCK_SECONDS = 30.0
+def _try_lock(fd: int) -> bool:
+    """Take the operating system's lock on `fd` without waiting; False when another process holds it."""
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
 
 
 @contextlib.contextmanager
 def _locked(wait: float = 10.0) -> Iterator[None]:
     """Hold the config file's lock, so one read-modify-replace of it ends before the next one reads it.
 
-    The lock is a file created exclusively next to the config file, which works on every platform.
+    The lock is the operating system's lock on a file next to the config file, so it ends with the process holding it.
 
     Args:
         wait: How many seconds to wait for another writer.
@@ -133,26 +145,22 @@ def _locked(wait: float = 10.0) -> Iterator[None]:
         TimeoutError: Another writer held the lock for longer than `wait`.
     """
     lock = CONFIG_PATH.with_name(CONFIG_PATH.name + ".lock")
-    deadline = time.monotonic() + wait
-    while True:
-        try:
-            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-            break
-        except FileExistsError:
-            with contextlib.suppress(FileNotFoundError):
-                if time.time() - lock.stat().st_mtime > _STALE_LOCK_SECONDS:
-                    lock.unlink()
-                    continue
-            if time.monotonic() > deadline:
-                raise TimeoutError(
-                    f"{lock} is held by another hops command; try again"
-                ) from None
-            time.sleep(0.05)
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        yield
+        deadline = time.monotonic() + wait
+        while not _try_lock(fd):
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"{lock} is held by another hops command; try again")
+            time.sleep(0.05)
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
     finally:
-        with contextlib.suppress(FileNotFoundError):
-            lock.unlink()
+        os.close(fd)
 
 
 def _write_toml(content: dict[str, Any]) -> None:

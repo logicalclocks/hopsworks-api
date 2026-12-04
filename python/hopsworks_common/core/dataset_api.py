@@ -924,7 +924,9 @@ class DatasetApi:
             The datasets when `path` is the project root, otherwise the inodes in `path`.
         """
         # The backend returns datasets for the project root and inodes below it.
-        # Paths in Hopsworks are POSIX paths on every client, Windows included.
+        # Paths in Hopsworks are POSIX paths, which a Windows user may write with backslashes.
+        if os.name == "nt":
+            path = path.replace("\\", "/")
         normalized_path = posixpath.normpath(path)
         if normalized_path == "/":
             _, items = self._list_dataset_path("", dataset.Dataset, offset, limit)

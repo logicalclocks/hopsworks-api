@@ -81,23 +81,31 @@ def test_list_shows_kind_and_size_of_each_entry(dataset_api):
     ]
 
 
+def _dataset(dataset_id: int, path: str) -> dict:
+    name = path.rsplit("/", 1)[-1]
+    return {
+        "id": dataset_id,
+        "name": name,
+        "datasetType": "DATASET",
+        "attributes": {"path": path},
+    }
+
+
 def test_list_of_the_project_root_shows_its_datasets(dataset_api):
+    """A dataset shared from demo_archive keeps its full path: it is not in demo."""
     dataset_api._list_entries.return_value = Dataset.from_response_json(
         {
             "items": [
-                {
-                    "id": 7,
-                    "name": "Resources",
-                    "datasetType": "DATASET",
-                    "attributes": {"path": "/Projects/demo/Resources"},
-                }
+                _dataset(7, "/Projects/demo/Resources"),
+                _dataset(8, "/Projects/demo_archive/shared"),
             ]
         }
     )
     result = CliRunner().invoke(cli, ["--json", "files", "list"])
     assert result.exit_code == 0, result.output
     assert json.loads(result.output) == [
-        {"NAME": "/Resources", "KIND": "dir", "SIZE": "-"}
+        {"NAME": "/Resources", "KIND": "dir", "SIZE": "-"},
+        {"NAME": "/Projects/demo_archive/shared", "KIND": "dir", "SIZE": "-"},
     ]
     dataset_api._list_entries.assert_called_once_with("/", offset=0, limit=PAGE)
 

@@ -63,7 +63,7 @@ def cluster(tmp_path, monkeypatch, authed_config):
             "spec": yaml.safe_load(FACTORY),
         },
     )
-    state = SimpleNamespace(groups=[], error=None, commands=[], returncode=0)
+    state = SimpleNamespace(groups=[], shared=[], error=None, commands=[], returncode=0)
     project = mock.Mock()
     project.name = "demo"
 
@@ -73,7 +73,7 @@ def cluster(tmp_path, monkeypatch, authed_config):
     def stores(ctx):
         if state.error:
             raise state.error
-        return [store]
+        return [store, *state.shared]
 
     monkeypatch.setattr(session, "require_auth", lambda ctx: None)
     monkeypatch.setattr(session, "get_project", lambda ctx: project)
@@ -258,6 +258,29 @@ def test_a_failed_upload_stops_the_interview(tmp_path, cluster):
     result = _interview(tmp_path, ["1", str(data), ""], slug="late-orders", **ONLY_DATA)
     assert result.exit_code != 0
     assert f"uploading {data} failed" in result.output
+
+
+def test_a_feature_group_of_a_shared_store_is_recorded_with_its_store(
+    tmp_path, cluster
+):
+    cluster.groups = [_group("customers", 1)]
+    shared = mock.Mock(spec=feature_store.FeatureStore)
+    shared.name = "partners_featurestore"
+    shared.get_feature_groups.return_value = [_group("customers", 1)]
+    cluster.shared = [shared]
+    result = _interview(tmp_path, ["2"], slug="churn", **ONLY_DATA)
+    assert result.exit_code == 0, result.output
+    assert "  1. customers v1\n" in result.output
+    assert "  2. customers v1 in partners_featurestore" in result.output
+    assert _doc(tmp_path, "churn")["requirements"]["data_sources"] == [
+        {
+            "name": "customers",
+            "kind": "feature_group",
+            "version": 1,
+            "feature_store": "partners_featurestore",
+            "status": "present",
+        }
+    ]
 
 
 def test_a_data_source_that_is_not_created_is_left_out(tmp_path, cluster):

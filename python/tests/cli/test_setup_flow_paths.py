@@ -191,7 +191,7 @@ def test_a_key_that_does_not_verify_is_not_saved(monkeypatch):
 
 def test_the_same_host_keeps_the_cached_key(monkeypatch):
     config.save(config.HopsConfig(host=HOST, api_key="CACHED.KEY", project="demo"))
-    monkeypatch.setattr(setup_mod, "_cached_key_works", lambda cfg: True)
+    monkeypatch.setattr(setup_mod, "_cached_key_works", lambda cfg, verification: True)
     result = CliRunner().invoke(cli, ["setup", "--host", f"{HOST}/", "--no-scaffold"])
     assert result.exit_code == 0, result.output
     assert "differs from the cached" not in result.output
@@ -215,7 +215,7 @@ def test_a_failed_internal_login_is_reported(monkeypatch, tmp_path):
 
 def _cached_setup(monkeypatch):
     config.save(config.HopsConfig(host=HOST, api_key="CACHED.KEY", project="demo"))
-    monkeypatch.setattr(setup_mod, "_cached_key_works", lambda cfg: True)
+    monkeypatch.setattr(setup_mod, "_cached_key_works", lambda cfg, verification: True)
     return CliRunner().invoke(cli, ["setup"])
 
 

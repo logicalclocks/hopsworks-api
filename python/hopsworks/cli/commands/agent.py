@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import click
-from hopsworks.cli import output, session
+from hopsworks.cli import agent_chat, output, session
 
 
 @click.group("agent")
@@ -306,8 +306,8 @@ def _is_predict_request(payload: dict, config: dict) -> bool:
     return not (mapped and isinstance(message, str))
 
 
-def _discover_chat(agent: Any) -> dict[str, str]:
-    """The chat protocol and path the agent announces in its manifest or OpenAPI paths, else the Hopsworks chat."""
+def _discover_chat(agent: Any) -> dict[str, Any]:
+    """The chat contract the agent announces in its manifest or OpenAPI document, else the Hopsworks chat."""
     from hopsworks_agents.eval.sdk._transport import AgentServingError
     from requests.exceptions import JSONDecodeError
 
@@ -326,13 +326,8 @@ def _discover_chat(agent: Any) -> dict[str, str]:
     routes = manifest.get("endpoints") or {}
     if routes.get("chat") or manifest.get("protocol_version"):
         return {"protocol": "hopsworks", "path": routes.get("chat") or "/v1/chat"}
-    paths = read("openapi.json").get("paths") or {}
-    for path, methods in paths.items():
-        if path.rstrip("/").endswith("/v1/chat/completions") and isinstance(
-            methods.get("post"), dict
-        ):
-            return {"protocol": "openai", "path": path}
-    return {"protocol": "hopsworks", "path": "/v1/chat"}
+    contract = agent_chat.from_openapi(read("openapi.json"))
+    return contract or {"protocol": "hopsworks", "path": "/v1/chat"}
 
 
 def _session_value(value: Any, session_id: str) -> Any:
@@ -356,7 +351,9 @@ def _mapped_chat_request(config: dict, body: dict) -> tuple[str, dict | None, di
     session_id = str(uuid.uuid4())
     params = {}
     for key, value in extra_query.items():
-        params[key] = body.pop(key, _session_value(value, session_id))
+        default = _session_value(value, session_id)
+        is_body_message = key == field and location == "body"
+        params[key] = default if is_body_message else body.pop(key, default)
     if location == "query" and field in body:
         params[field] = body.pop(field)
     for key, value in extra_body.items():

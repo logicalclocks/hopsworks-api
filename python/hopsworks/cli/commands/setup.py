@@ -323,12 +323,16 @@ def setup_cmd(
         and not shared.hostname_verification
     ):
         insecure = True
+    # A key is checked through hopsworks.login(), under the setting --verify,
+    # HOPSWORKS_HOSTNAME_VERIFICATION or the saved config gives, unless --insecure.
+    verification = (shared if shared is not None else cfg).hostname_verification
+    verification = verification and not insecure
 
     if cfg.internal:
         _handle_internal(cfg, no_scaffold)
         return None
 
-    if not force and cfg.is_authenticated() and _cached_key_works(cfg):
+    if not force and cfg.is_authenticated() and _cached_key_works(cfg, verification):
         # Still scaffold: the cached key short-circuit is the path a returning
         # user takes, so skipping it would leave a new repository with no
         # instruction file and would never refresh one after an SDK upgrade.
@@ -369,7 +373,7 @@ def setup_cmd(
         server_key_name = key_name
         # Skip the browser-flow block below by jumping to the verify+save tail.
         return _finalize_setup(
-            host, api_key, project, server_key_name, cfg, no_scaffold
+            host, api_key, project, server_key_name, cfg, verification, no_scaffold
         )
     except requests.RequestException as exc:
         raise _failed(host, exc) from exc
@@ -402,7 +406,9 @@ def setup_cmd(
     if not api_key:
         raise _failed(host, "the server did not return an API key")
 
-    _finalize_setup(host, api_key, project, server_key_name, cfg, no_scaffold)
+    _finalize_setup(
+        host, api_key, project, server_key_name, cfg, verification, no_scaffold
+    )
     return None
 
 
@@ -465,6 +471,7 @@ def _finalize_setup(
     project: str | None,
     server_key_name: str | None,
     cfg: config.HopsConfig,
+    hostname_verification: bool,
     no_scaffold: bool = False,
 ) -> None:
     """Verify the freshly-minted API key, then persist it to ``~/.hops.toml``.
@@ -475,7 +482,12 @@ def _finalize_setup(
     remains unchanged.
     """
     try:
-        auth.verify(host=host, api_key_value=api_key, project=project)
+        auth.verify(
+            host=host,
+            api_key_value=api_key,
+            project=project,
+            hostname_verification=hostname_verification,
+        )
     except Exception as exc:  # noqa: BLE001 - SDK raises a bag of types
         # Nothing is written until the key verifies, so a failure here leaves the
         # previous configuration intact and `hops setup` can simply be run again.
@@ -552,7 +564,7 @@ def _is_ssl_error(exc: BaseException) -> bool:
     return False
 
 
-def _cached_key_works(cfg: config.HopsConfig) -> bool:
+def _cached_key_works(cfg: config.HopsConfig, hostname_verification: bool) -> bool:
     """Report whether the cached key still authenticates, and say so in one line.
 
     A key that no longer works is not a failure of this command: the caller falls
@@ -564,6 +576,7 @@ def _cached_key_works(cfg: config.HopsConfig) -> bool:
             host=cfg.host or "",
             api_key_value=cfg.api_key or "",
             project=cfg.project,
+            hostname_verification=hostname_verification,
         )
     except Exception as exc:  # noqa: BLE001 - SDK raises a bag of types
         output.info(

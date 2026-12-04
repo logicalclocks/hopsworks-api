@@ -109,6 +109,21 @@ def test_dataset_create_sets_the_description_on_the_new_dataset(api):
     api.update_dataset.assert_called_once_with(5, description="Daily sales")
 
 
+def test_dataset_create_json_shows_the_description_it_set(api):
+    api.create_dataset.return_value = {"id": 5, "result": {"table_name": "v"}}
+    api.update_dataset.return_value = {"id": 5, "result": {"description": "Daily"}}
+    result = CliRunner().invoke(
+        cli,
+        ["--json", "superset", "dataset", "create", "--database-id", "1"]
+        + ["--table-name", "v", "--description", "Daily"],
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {
+        "id": 5,
+        "result": {"table_name": "v", "description": "Daily"},
+    }
+
+
 def test_dataset_create_reports_a_description_it_could_not_set(api):
     api.create_dataset.return_value = {"id": 5}
     api.update_dataset.side_effect = RuntimeError("denied")

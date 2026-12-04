@@ -63,6 +63,27 @@ def test_query_verifies_tls_unless_told_not_to(trino_api, verify_args, verify):
     assert trino_api.connect.call_args.kwargs["verify"] is verify
 
 
+@pytest.mark.parametrize(
+    ("verify_args", "verify"), [([], "/cluster/ca.pem"), (["--no-verify"], False)]
+)
+def test_query_verifies_as_told_whatever_requests_ca_bundle_says(
+    trino_api, monkeypatch, verify_args, verify
+):
+    """Requests lets the variable replace a session's verify, and the Trino client sets only that."""
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", "/elsewhere/bundle.pem")
+    trino_api._get_ca_chain_path.side_effect = lambda given: (
+        "/cluster/ca.pem" if given is True else given
+    )
+    _serve(trino_api)
+    result = CliRunner().invoke(cli, [*verify_args, "trino", "query", "select 1"])
+    assert result.exit_code == 0, result.output
+    http = trino_api.connect.call_args.kwargs["http_session"]
+    sent = http.merge_environment_settings(
+        "https://trino.invalid", {}, None, None, None
+    )
+    assert sent["verify"] == verify
+
+
 def test_query_reads_sql_from_a_file(trino_api, tmp_path):
     cursor = _serve(trino_api)
     sql_file = tmp_path / "q.sql"

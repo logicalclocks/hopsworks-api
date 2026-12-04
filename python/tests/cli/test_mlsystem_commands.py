@@ -119,13 +119,23 @@ def test_a_nested_system_reuses_its_entry_among_other_repositories(registry):
     )
 
 
+def test_a_root_checkout_reuses_its_entry_when_its_origin_is_spelled_another_way(
+    registry,
+):
+    entries, _ = registry
+    entries.append({"pathToCode": ORIGIN + ".git"})
+    assert mlsystem._registered_git_location("git@github.com:o/r.git", None) == (
+        ORIGIN + ".git"
+    )
+
+
 def test_a_peer_registered_outside_the_work_tree_is_not_read_from_it(registry, repo):
     entries, _ = registry
     entry = {"id": 1, "pathToCode": ORIGIN + "#hopsworks-path=/churn"}
     entries.extend(
         [entry, {"id": 2, "pathToCode": ORIGIN + "#hopsworks-path=/../outside"}]
     )
-    assert mlsystem._other_systems(entry, repo / "churn") == {"outside": (ORIGIN, {})}
+    assert mlsystem._other_systems(entry, repo / "churn") == {"outside": (ORIGIN, None)}
 
 
 # endregion
@@ -237,11 +247,14 @@ def test_assets_another_system_names_are_listed_as_kept(
     assert removed == [7]
 
 
+@pytest.mark.parametrize("assets_to_delete", [True, False], ids=["assets", "no-assets"])
 def test_a_definition_changed_while_planning_stops_the_delete(
-    project, registry, home, monkeypatch
+    project, registry, home, monkeypatch, assets_to_delete
 ):
     entries, removed = registry
     directory = _system(home, "churn", {"system": {}}, entries, 7)
+    if not assets_to_delete:
+        monkeypatch.setattr(teardown, "plan", lambda doc, slug, others: ([], []))
     acquire = system_doc.acquire
 
     def acquire_after_an_edit(target):
@@ -346,6 +359,178 @@ def test_a_registry_removal_failing_after_the_code_is_gone_says_how_to_retry(
     assert done.exit_code == 1, done.output
     assert "hops factory system remove 7" in done.output
     assert not directory.exists()
+
+
+def test_a_system_registered_inside_it_during_the_prompt_stops_the_delete(
+    project, registry, home, monkeypatch
+):
+    entries, removed = registry
+    sales = _system(home, "sales", {"system": {}}, entries, 7)
+    monkeypatch.setattr(teardown.Deleter, "delete", lambda self, a: "gone")
+
+    def confirm_while_reports_registers(*args, **kwargs):
+        _system(sales, "reports", {"system": {}}, entries, 9)
+        entries[-1]["pathToCode"] = "/Projects/churndemo/Users/meb10000/sales/reports"
+
+    monkeypatch.setattr(click, "confirm", confirm_while_reports_registers)
+    done = CliRunner().invoke(cli, ["factory", "system", "delete", "7", "--assets"])
+    assert done.exit_code == 1
+    assert "also holds the registered system reports" in done.output
+    assert (sales / "reports" / "system.yaml").is_file()
+    assert removed == []
+
+
+def test_a_checkout_moved_during_the_prompt_stops_the_delete(
+    project, registry, home, monkeypatch
+):
+    entries, removed = registry
+    sales = _system(home, "sales", {"system": {}}, entries, 7)
+    deleted = []
+    monkeypatch.setattr(
+        teardown.Deleter, "delete", lambda self, a: deleted.append(a) or "deleted"
+    )
+    monkeypatch.setattr(
+        click, "confirm", lambda *args, **kwargs: sales.rename(home / "moved")
+    )
+    done = CliRunner().invoke(cli, ["factory", "system", "delete", "7", "--assets"])
+    assert done.exit_code == 1
+    assert "moved while the delete waited for confirmation" in done.output
+    assert deleted == [] and removed == []
+
+
+def test_a_delete_run_inside_the_system_directory_names_it(
+    project, registry, home, monkeypatch
+):
+    entries, _ = registry
+    churn = _system(home, "churn", {"system": {}}, entries, 7)
+    monkeypatch.chdir(churn)
+    done = CliRunner().invoke(
+        cli,
+        ["factory", "system", "delete", "7", "--assets", "--path", "."],
+        input="n\n",
+    )
+    assert "directory Resources/churn\n" in done.output
+    done = CliRunner().invoke(
+        cli, ["factory", "system", "delete-assets", "7", "--path", ".", "--job", "etl"]
+    )
+    assert done.exit_code == 1
+    assert "not in churn's system.yaml and does not carry its name" in done.output
+
+
+def test_partial_cleanup_needs_the_system_yaml_under_the_lease(
+    project, registry, home, monkeypatch
+):
+    entries, _ = registry
+    _system(home, "sales", {"system": {}}, entries, 7)
+    acquire = system_doc.acquire
+
+    def acquire_after_the_manifest_went(target):
+        (target / "system.yaml").unlink()
+        return acquire(target)
+
+    monkeypatch.setattr(system_doc, "acquire", acquire_after_the_manifest_went)
+    done = CliRunner().invoke(
+        cli, ["factory", "system", "delete-assets", "7", "--table", "sales_input:1"]
+    )
+    assert done.exit_code == 1
+    assert "cannot read the system.yaml of sales" in done.output
+    project.get_feature_store.assert_not_called()
+
+
+def test_a_resources_directory_holding_another_system_is_kept(
+    project, registry, home, monkeypatch
+):
+    entries, _ = registry
+    _system(home, "orders", {"system": {}}, entries, 7)
+    entries.append(
+        {"id": 9, "pathToCode": "/Projects/churndemo/Resources/orders/reports"}
+    )
+    deleted = []
+    monkeypatch.setattr(
+        teardown.Deleter, "delete", lambda self, a: deleted.append(str(a)) or "deleted"
+    )
+    done = CliRunner().invoke(
+        cli, ["factory", "system", "delete", "7", "--assets", "--yes"]
+    )
+    assert done.exit_code == 0, done.output
+    assert (
+        "kept directory Resources/orders: it holds the registered system reports"
+        in done.output
+    )
+    assert "directory Resources/orders" not in deleted
+
+
+@pytest.mark.parametrize(
+    "peer",
+    [
+        {"directory": "hops-sales-eu", "doc": {"system": {"slug": "sales-eu"}}},
+        {"location": "https://github.com/o/hops-sales-eu.git"},
+    ],
+    ids=["recorded", "repository"],
+)
+def test_another_system_is_known_by_the_slug_it_names_its_assets_with(
+    project, registry, home, peer
+):
+    entries, _ = registry
+    _system(home, "sales", {"system": {}}, entries, 7)
+    if "doc" in peer:
+        _system(home, peer["directory"], peer["doc"], entries, 9)
+    else:
+        entries.append({"id": 9, "pathToCode": peer["location"]})
+    done = CliRunner().invoke(
+        cli, ["factory", "system", "delete-assets", "7", "--job", "sales-eu-train"]
+    )
+    assert done.exit_code == 1
+    assert "carries the name of the system sales-eu" in done.output
+
+
+def test_partial_cleanup_keeps_a_table_a_system_it_cannot_read_may_use(
+    project, registry, home
+):
+    entries, _ = registry
+    _system(home, "sales", {"system": {}}, entries, 7)
+    entries.append({"id": 9, "pathToCode": "https://github.com/o/reporting"})
+    table = project.get_feature_store.return_value.get_feature_group.return_value
+    table.name, table.version = "sales_orders", 1
+    table.get_tags.return_value = {}
+    done = CliRunner().invoke(
+        cli,
+        ["factory", "system", "delete-assets", "7", "--job", "sales-train"]
+        + ["--table", "sales_orders:1"],
+    )
+    assert done.exit_code == 1
+    assert "cannot read the system.yaml of reporting" in done.output
+    table.delete.assert_not_called()
+    project.get_job_api.return_value.get_job.return_value.delete.assert_not_called()
+
+
+def test_a_system_in_hopsfs_is_read_through_the_api_outside_a_terminal(
+    project, registry, tmp_path, monkeypatch
+):
+    from hopsworks_common.core import dataset_api
+
+    entries, _ = registry
+    checkout = tmp_path / "sales"
+    checkout.mkdir()
+    (checkout / "system.yaml").write_text(
+        yaml.safe_dump({"data": {"feature_group": "sales_orders", "version": 1}})
+    )
+    entries.append({"id": 7, "pathToCode": ORIGIN + "#hopsworks-path=/sales"})
+    entries.append({"id": 9, "pathToCode": "/Projects/churndemo/Users/u/reporting"})
+    peer = yaml.safe_dump(
+        {
+            "layer": {"kind": "silver"},
+            "sources": [{"name": "sales_orders", "version": 1}],
+        }
+    )
+    read = mock.Mock(return_value=mock.Mock(content=peer.encode()))
+    monkeypatch.setattr(dataset_api.DatasetApi, "read_content", read)
+    monkeypatch.delenv("HOPSFS_USER_HOME_DIR", raising=False)
+    peers = mlsystem._other_docs(entries[0], checkout)
+    read.assert_called_once_with("/Projects/churndemo/Users/u/reporting/system.yaml")
+    doc = yaml.safe_load((checkout / "system.yaml").read_text())
+    _, kept = teardown.plan(doc, "sales", peers)
+    assert "kept feature group sales_orders v1: reporting names it too" in kept
 
 
 # endregion

@@ -16,9 +16,9 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from hopsworks_common import client
+from hopsworks_common import client, util
 from hopsworks_common.client.exceptions import (
     FeatureStoreException,
     PlatformIntelligenceException,
@@ -345,21 +345,10 @@ class DataSourceApi:
             "infer-metadata",
         ]
 
-        # Backend Row.values is a list of Pair<String, String> rendered as
-        # {"value0": col_name, "value1": cell_value}. Pull out the cell value
-        # at column index i for each row to build per-column samples.
-        preview_rows = preview_data.preview or []
+        features = preview_data.features or []
+        samples = _column_samples(features, preview_data.preview or [])
         columns = []
-        for i, feature in enumerate(preview_data.features or []):
-            values = []
-            for row in preview_rows:
-                row_values = row.get("values") if isinstance(row, dict) else None
-                cell = (
-                    row_values[i]
-                    if isinstance(row_values, list) and i < len(row_values)
-                    else None
-                )
-                values.append(cell.get("value1") if isinstance(cell, dict) else None)
+        for feature, values in zip(features, samples, strict=True):
             # column_name, not name: Feature.__init__ runs the feature-store autofix over `name`
             # (lower-cased, spaces to underscores), and the backend echoes whatever we send back as
             # `originalName`. Sending the sanitized form means a source column called USER_ID or
@@ -420,3 +409,44 @@ class DataSourceApi:
             headers={"content-type": "application/json"},
             data=json.dumps(payload),
         )
+
+
+def _column_samples(features: list, rows: list) -> list[list]:
+    """Each feature's sample values in the preview rows.
+
+    A row is a list of {"value0": column, "value1": value} pairs.
+    A document store's row holds only its own document's fields, in its own order,
+    so cells are matched to features by name, and by position only where two features share a name.
+    """
+    names = [feature.name for feature in features]
+    by_position = len(set(names)) < len(names)
+    samples: list[list] = [[] for _ in features]
+    for row in rows:
+        values = _row_values(_cells(row), names, by_position)
+        for sample, value in zip(samples, values, strict=True):
+            sample.append(value)
+    return samples
+
+
+def _cells(row: Any) -> list[dict]:
+    """The column and value pairs of a preview row."""
+    cells = row.get("values") if isinstance(row, dict) else None
+    if not isinstance(cells, list):
+        return []
+    return [cell if isinstance(cell, dict) else {} for cell in cells]
+
+
+def _row_values(cells: list[dict], names: list[str], by_position: bool) -> list:
+    """The value of each feature named in `names` in one row, None where the row has none."""
+    if by_position:
+        return [
+            cells[index].get("value1") if index < len(cells) else None
+            for index in range(len(names))
+        ]
+    # Feature names are autofixed, as the cells' column names are not.
+    by_name = {}
+    for cell in cells:
+        by_name[util._autofix_feature_name(str(cell.get("value0")))] = cell.get(
+            "value1"
+        )
+    return [by_name.get(name) for name in names]

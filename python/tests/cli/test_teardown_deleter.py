@@ -77,6 +77,43 @@ def test_a_layer_references_only_sources_given_as_mappings():
     assert teardown.Asset("feature group", "orders", 2) in teardown._references(doc)
 
 
+@pytest.mark.parametrize(
+    "peer",
+    [
+        {"ingestion": {"sources": [{"name": "crm", "reused": True}]}},
+        {"data": {"connector": {"name": "crm", "created": False}}},
+    ],
+    ids=["reused-ingestion-source", "connector"],
+)
+def test_a_data_source_another_system_reads_is_kept(peer):
+    doc = {"ingestion": {"sources": [{"name": "crm", "reused": False}]}}
+    planned, kept = teardown.plan(doc, "sales", {"reporting": peer})
+    assert "data source crm" not in [str(a) for a in planned]
+    assert "kept data source crm: reporting names it too" in kept
+
+
+def test_a_system_whose_system_yaml_cannot_be_read_keeps_what_it_may_use():
+    doc = {
+        "app": {"name": "sales-app"},
+        "data": {"feature_group": "sales_orders", "version": 1},
+        "ingestion": {"sources": [{"name": "crm", "reused": False}]},
+    }
+    planned, kept = teardown.plan(doc, "sales", {"reporting": None, "billing": {}})
+    assert [str(a) for a in planned] == [
+        "app sales-app",
+        "jobs sales-* (any not named above)",
+        "directory Resources/sales",
+    ]
+    assert kept == [
+        f"kept {asset}: cannot read the system.yaml of reporting, which may use it"
+        for asset in [
+            "feature group sales_orders v1",
+            "feature group sales_orders (every other version sales made)",
+            "data source crm",
+        ]
+    ]
+
+
 # endregion
 
 # region deleter
@@ -272,6 +309,10 @@ def test_environments_and_directories_are_deleted_when_present(project, present)
         ("ssh://git@-host/o/r", None),
         ("ssh://us%20er@host/o/r", None),
         ("https://ghe.example:8443/o/r.git", ("ghe.example:8443", "o", "r")),
+        (
+            "https://ghe.example/Eng/Hops-Forecast.git",
+            ("ghe.example", "eng", "hops-forecast"),
+        ),
         ("ssh://git@ghe.example:2222/o/r", ("ssh://ghe.example:2222", "o", "r")),
     ],
 )
@@ -455,6 +496,29 @@ def test_a_failed_code_delete_that_kept_the_record_raises(tmp_path, monkeypatch)
     with pytest.raises(PermissionError):
         teardown.delete_code(tmp_path)
     assert (tmp_path / "system.yaml").read_text() == "system: {}\n"
+
+
+def test_a_code_delete_that_fails_part_way_keeps_the_checkout(tmp_path, monkeypatch):
+    (tmp_path / "system.yaml").write_text("system: {}\n")
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "config").write_text('[remote "origin"]\n')
+    (tmp_path / "pipelines").mkdir()
+    (tmp_path / "README.md").write_text("churn\n")
+    rmtree = teardown.shutil.rmtree
+
+    def refuse_pipelines(path, *args, **kwargs):
+        if path.name == "pipelines":
+            raise PermissionError("busy")
+        rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(teardown.shutil, "rmtree", refuse_pipelines)
+    with pytest.raises(PermissionError):
+        teardown.delete_code(tmp_path)
+    assert (tmp_path / ".git" / "config").is_file()
+    assert (tmp_path / "system.yaml").is_file()
+    monkeypatch.setattr(teardown.shutil, "rmtree", rmtree)
+    assert teardown.delete_code(tmp_path) == "deleted"
+    assert not tmp_path.exists()
 
 
 # endregion

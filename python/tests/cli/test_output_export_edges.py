@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import stat
 from decimal import Decimal
 
 import click
+import fsspec
 import numpy as np
 import pandas as pd
 import pyarrow as pa
@@ -167,3 +169,114 @@ def test_a_map_read_as_key_value_pairs_takes_its_declared_type(tmp_path):
     table = pq.read_table(path)
     assert table.schema.field("colors").type == pa.map_(pa.string(), pa.int32())
     assert table.column("colors").to_pylist() == [[("red", 7), ("blue", 9)]]
+
+
+def test_a_list_of_timestamps_keeps_the_unit_of_its_values(tmp_path):
+    moment = np.datetime64("2026-03-17T07:00:00.000", "ms")
+    frame = pd.DataFrame({"times": [np.array([moment])], "note": [None]})
+    path = tmp_path / "out.parquet"
+    output.write_dataframe(
+        frame,
+        str(path),
+        parquet_features=lambda: [
+            TrainingDatasetFeature("times", "array<timestamp>"),
+            TrainingDatasetFeature("note", "string"),
+        ],
+    )
+    assert pq.read_table(path).column("times").to_pylist() == [
+        [pd.Timestamp(moment).to_pydatetime()]
+    ]
+
+
+def test_integers_past_what_floats_hold_stay_floats(tmp_path, capsys):
+    frame = pd.DataFrame({"id": [2.0**53, np.nan]})
+    path = tmp_path / "out.parquet"
+    output.write_dataframe(
+        frame,
+        str(path),
+        parquet_features=lambda: [TrainingDatasetFeature("id", "bigint")],
+    )
+    assert pq.read_table(path).schema.field("id").type == pa.float64()
+    assert "id holds integers past 2**53" in capsys.readouterr().err
+
+
+def test_a_csv_export_to_a_storage_url_keeps_its_line_ends(tmp_path):
+    """On Windows a text stream would turn the CRLF that pandas writes into CR CR LF."""
+    frame = pd.DataFrame({"id": [1, 2], "note": ["one\nline", "two"]})
+    url = f"memory://{tmp_path.name}/notes.csv"
+    output.write_dataframe(frame, url)
+    written = fsspec.filesystem("memory").cat(url)
+    assert b"\r\r" not in written
+    assert pd.read_csv(io.BytesIO(written)).equals(frame)
+
+
+def test_an_export_over_a_hard_linked_file_updates_every_name(tmp_path):
+    path = tmp_path / "data.csv"
+    path.write_text("old\n")
+    other = tmp_path / "current.csv"
+    os.link(path, other)
+    output.write_dataframe(pd.DataFrame({"a": [1]}), str(path))
+    assert path.read_text() == other.read_text() == "a\n1\n"
+    assert path.samefile(other)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a FIFO")
+def test_an_export_to_a_fifo_writes_into_it(tmp_path):
+    import threading
+
+    path = tmp_path / "events.csv"
+    os.mkfifo(path)
+    read = []
+    reader = threading.Thread(target=lambda: read.append(path.read_bytes()))
+    reader.start()
+    output.write_dataframe(pd.DataFrame({"a": [1]}), str(path))
+    reader.join(5)
+    assert read == [b"a\n1\n"]
+    assert stat.S_ISFIFO(os.stat(path).st_mode)
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or os.geteuid() == 0, reason="needs POSIX modes and a non-root user"
+)
+def test_a_read_only_destination_is_refused(tmp_path):
+    path = tmp_path / "out.csv"
+    path.write_text("old\n")
+    path.chmod(0o444)
+    with pytest.raises(click.ClickException, match="is read-only"):
+        output.write_dataframe(pd.DataFrame({"a": [1]}), str(path))
+    assert path.read_text() == "old\n"
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or os.geteuid() == 0, reason="needs POSIX modes and a non-root user"
+)
+def test_a_writable_file_in_a_read_only_directory_is_written(tmp_path):
+    directory = tmp_path / "shared"
+    directory.mkdir()
+    path = directory / "out.csv"
+    path.write_text("old\n")
+    directory.chmod(0o555)
+    try:
+        output.write_dataframe(pd.DataFrame({"a": [1]}), str(path))
+    finally:
+        directory.chmod(0o755)
+    assert path.read_text() == "a\n1\n"
+
+
+def test_whole_millisecond_times_take_the_fast_json_encoder(tmp_path):
+    frame = pd.DataFrame(
+        {
+            "x": [0.1, 2.5],
+            "at": pd.to_datetime(["2026-03-17 07:00:00.123", None], utc=True),
+            "took": pd.to_timedelta(["1500ms", "2s"]),
+            "fine": pd.to_datetime(["2026-03-17 07:00:00.123456", None]),
+        }
+    )
+    whole = output._with_whole_millis(frame)
+    assert output._column_kinds(whole.drop(columns="fine")) == {"f", "i"}
+    path = tmp_path / "out.json"
+    output.write_dataframe(frame, str(path))
+    assert path.read_text() == (
+        '[{"x":0.1,"at":1773730800123,"took":1500,"fine":1773730800123.456000},'
+        '{"x":2.5,"at":null,"took":2000,"fine":null}]'
+    )

@@ -316,7 +316,13 @@ def test_a_launched_build_on_windows_runs_claude_and_exits_with_its_code(
     claude = r"C:\npm\claude.cmd"
     monkeypatch.setattr(analytics.shutil, "which", lambda name: claude)
     chdir, execvpe = mock.Mock(), mock.Mock()
-    run = mock.Mock(return_value=mock.Mock(returncode=3))
+    held = []
+
+    def run(command, env, check):
+        held.append(system_doc.lease(target))
+        return mock.Mock(returncode=3)
+
+    run = mock.Mock(side_effect=run)
     handle = mock.Mock()
     monkeypatch.setattr(analytics.os, "chdir", chdir)
     monkeypatch.setattr(analytics.os, "execvpe", execvpe)
@@ -330,5 +336,27 @@ def test_a_launched_build_on_windows_runs_claude_and_exits_with_its_code(
     chdir.assert_called_once_with(target)
     assert run.call_args.args[0] == [claude, "/hops-silver orders-silver"]
     env = run.call_args.kwargs["env"]
-    assert env[system_doc.TOKEN_ENV] == system_doc.lease(target)["token"]
+    assert env[system_doc.TOKEN_ENV] == held[0]["token"]
+    assert system_doc.lease(target) is None
     execvpe.assert_not_called()
+
+
+def test_a_build_on_windows_leaves_a_lease_adopted_from_its_caller(
+    tmp_path, monkeypatch
+):
+    target = tmp_path / "orders-silver"
+    target.mkdir()
+    system_doc.create(target, {"layer": {"kind": "silver"}})
+    lease = system_doc.acquire(target)
+    monkeypatch.setenv(system_doc.TOKEN_ENV, lease["token"])
+    monkeypatch.delenv("TMUX", raising=False)
+    monkeypatch.setattr(output, "WINDOWS", True)
+    monkeypatch.setattr(analytics.shutil, "which", lambda name: r"C:\npm\claude.cmd")
+    monkeypatch.setattr(analytics.os, "chdir", mock.Mock())
+    monkeypatch.setattr(analytics.signal, "signal", mock.Mock())
+    monkeypatch.setattr(
+        analytics.subprocess, "run", mock.Mock(return_value=mock.Mock(returncode=1))
+    )
+    with pytest.raises(SystemExit):
+        analytics._launch(target, True)
+    assert system_doc.lease(target)["token"] == lease["token"]

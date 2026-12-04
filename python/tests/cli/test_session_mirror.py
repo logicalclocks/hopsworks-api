@@ -128,11 +128,21 @@ def keystrokes(monkeypatch, pty_stdin):
     return script, lambda: os.write(master, b"!")
 
 
+def _settings(fd: int) -> list:
+    """The terminal settings of `fd`, without the state flag PENDIN.
+
+    macOS sets PENDIN itself when canonical mode comes back with input pending, as the readiness byte is.
+    """
+    settings = termios.tcgetattr(fd)
+    settings[3] &= ~termios.PENDIN
+    return settings
+
+
 def test_drive_read_write_forwards_keystrokes_and_detaches_on_ctrl_bracket(
     pty_stdin, keystrokes
 ):
     _, slave = pty_stdin
-    before = termios.tcgetattr(slave)
+    before = _settings(slave)
     script, make_readable = keystrokes
     script.append(b"ls")
 
@@ -148,12 +158,12 @@ def test_drive_read_write_forwards_keystrokes_and_detaches_on_ctrl_bracket(
         {"type": "resize", "cols": 100, "rows": 30},
         {"type": "input", "data": "ls"},
     ]
-    assert termios.tcgetattr(slave) == before
+    assert _settings(slave) == before
 
 
 def test_drive_read_only_discards_keystrokes_but_still_detaches(pty_stdin, keystrokes):
     _, slave = pty_stdin
-    before = termios.tcgetattr(slave)
+    before = _settings(slave)
     script, make_readable = keystrokes
     # A failed read and a plain keystroke change nothing; end of input detaches.
     script.extend([None, b"x", b""])
@@ -161,7 +171,7 @@ def test_drive_read_only_discards_keystrokes_but_still_detaches(pty_stdin, keyst
     with pytest.raises(session._Detach):
         asyncio.run(session._drive(ws, "ro"))
     assert ws.sent == [{"cols": 100, "rows": 30, "mode": "ro"}]
-    assert termios.tcgetattr(slave) == before
+    assert _settings(slave) == before
 
 
 @pytest.fixture

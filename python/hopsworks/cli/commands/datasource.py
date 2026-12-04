@@ -56,7 +56,7 @@ def _data_source(ctx: click.Context, name: str) -> Any:
 def _table(
     ds: Any, name: str, table: str, database: str | None, schema: str | None = None
 ) -> Any:
-    """The table *table* of data source *name*, as the source lists it.
+    """The table *table* of data source *name*, as the source lists it, or the file at that path in an object store.
 
     A listed table carries the database and schema the source needs to read it.
     """
@@ -64,11 +64,7 @@ def _table(
         tables = ds.get_tables(database=database) or []
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Could not list tables: {exc}") from exc
-    matches = [
-        t
-        for t in tables
-        if t.table == table and (schema is None or getattr(t, "group", None) == schema)
-    ]
+    matches = [t for t in tables if _is_table(t, table, schema)]
     if not matches:
         raise click.ClickException(
             f"Table '{table}' not found in connector '{name}'"
@@ -76,17 +72,29 @@ def _table(
             + (f" / schema '{schema}'" if schema else "")
         )
     if len(matches) > 1:
-        names = ", ".join(
-            sorted(
-                ".".join(part for part in (t.database, t.group, t.table) if part)
-                for t in matches
-            )
-        )
+        names = ", ".join(sorted(_table_label(t) for t in matches))
+        files = any(getattr(t, "path", None) for t in matches)
+        hint = "Name one by its path." if files else "Choose one with --schema."
         raise click.ClickException(
-            f"Several tables are named '{table}' in connector '{name}': {names}. "
-            "Choose one with --schema."
+            f"Several tables are named '{table}' in connector '{name}': {names}. {hint}"
         )
     return matches[0]
+
+
+def _is_table(listed: Any, table: str, schema: str | None) -> bool:
+    """Whether a listed table is *table*, by its name or, for a file in an object store, its path."""
+    named = table in (listed.table, getattr(listed, "path", None))
+    return named and (schema is None or getattr(listed, "group", None) == schema)
+
+
+def _table_label(listed: Any) -> str:
+    """A listed table as the user names it: a file by its path, a table by its database, schema and name."""
+    path = getattr(listed, "path", None)
+    if path:
+        return path
+    return ".".join(
+        part for part in (listed.database, listed.group, listed.table) if part
+    )
 
 
 @datasource_group.command("list")
@@ -2620,7 +2628,7 @@ def connector_preview(
     Args:
         ctx: Click context.
         name: Data source name.
-        table: Table to preview, as `hops datasource tables` lists it.
+        table: Table to preview, as `hops datasource tables` lists it, or the path of a file in an object store.
         database: Database that contains the table.
         schema: Schema that contains the table.
     """
@@ -2665,10 +2673,24 @@ def connector_preview(
             }
         )
         return
+    output.print_table([f.name for f in features], _text_rows(features, rows))
+
+
+def _text_rows(features: list, rows: list[list[dict]]) -> list[list]:
+    """The rows' values under the features: by column name, since a document store's row lists only its own fields, in its own order.
+
+    Where two features share a name in the rows, the cells are taken in order.
+    """
+    from hopsworks_common import util
+
+    names = [util._autofix_feature_name(f.name) for f in features]
+    if len(set(names)) < len(names):
+        return [[cell["value1"] for cell in row] for row in rows]
     values = []
     for row in rows:
-        values.append([cell["value1"] for cell in row])
-    output.print_table([f.name for f in features], values)
+        cells = {util._autofix_feature_name(c["value0"]): c["value1"] for c in row}
+        values.append([cells.get(name, "") for name in names])
+    return values
 
 
 @datasource_group.command("infer-metadata")
@@ -2698,7 +2720,7 @@ def connector_infer_metadata(
     Args:
         ctx: Click context.
         name: Connector name.
-        table: Table name to infer metadata for.
+        table: Table name to infer metadata for, or the path of a file in an object store.
         database: Database that contains the table.
         schema: Schema that contains the table.
     """

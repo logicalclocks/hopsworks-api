@@ -365,6 +365,8 @@ def test_connect_without_a_ca_path_omits_the_certificate_line(sales, monkeypatch
 
 def test_connect_on_windows_prints_powershell_lines(sales, monkeypatch):
     monkeypatch.setattr(output, "WINDOWS", True)
+    monkeypatch.delenv("MSYSTEM", raising=False)
+    monkeypatch.delenv("SHELL", raising=False)
     ca = r"C:\Users\o'neil\ca dir\ca.pem"
     info = {
         "environment_id": 7,
@@ -381,6 +383,38 @@ def test_connect_on_windows_prints_powershell_lines(sales, monkeypatch):
         "$env:DBT_SL_HOST = 'h'",
         r"$env:SSL_CERT_FILE = 'C:\Users\o''neil\ca dir\ca.pem'",
     ]
+
+
+@pytest.mark.parametrize(
+    ("windows", "environment", "options", "line"),
+    [
+        (True, {"MSYSTEM": "MINGW64"}, [], "export DBT_SL_HOST=h"),
+        (True, {"SHELL": "/usr/bin/bash"}, [], "export DBT_SL_HOST=h"),
+        (True, {}, ["--shell", "posix"], "export DBT_SL_HOST=h"),
+        (False, {}, ["--shell", "powershell"], "$env:DBT_SL_HOST = 'h'"),
+    ],
+    ids=["git-bash", "shell-set", "posix-asked", "powershell-asked"],
+)
+def test_connect_prints_lines_for_the_shell_it_runs_in_or_is_given(
+    sales, monkeypatch, windows, environment, options, line
+):
+    monkeypatch.setattr(output, "WINDOWS", windows)
+    monkeypatch.delenv("MSYSTEM", raising=False)
+    monkeypatch.delenv("SHELL", raising=False)
+    for key, value in environment.items():
+        monkeypatch.setenv(key, value)
+    info = {
+        "environment_id": 7,
+        "graphql_url": "https://g",
+        "adbc_url": "grpc+tls://f:1",
+        "jdbc_url": "jdbc:x",
+        "env": {"DBT_SL_HOST": "h"},
+        "ca_path": None,
+    }
+    stub(monkeypatch, sales, connection_info=info)
+    result = invoke("semantic", "connect", "sales", *options)
+    assert result.exit_code == 0, result.output
+    assert result.stdout == line + "\n"
 
 
 # region Test

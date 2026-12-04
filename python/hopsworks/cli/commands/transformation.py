@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import io
 import tempfile
 import tokenize
 from pathlib import Path
@@ -111,7 +112,7 @@ def transformation_create(
         # registered UDF, including imports used only on a remote worker.
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "transformation.py"
-            path.write_text(source, encoding="utf-8")
+            path.write_bytes(_as_python_reads_it(source))
             udf = _load_udf(source, fn_name, str(path))
 
     fs = session.get_feature_store(ctx)
@@ -160,6 +161,17 @@ def _single_udf_name(tree: ast.Module) -> str:
             f"Multiple @udf functions found ({', '.join(names)}); expected exactly one."
         )
     return names[0]
+
+
+def _as_python_reads_it(source: str) -> bytes:
+    """`source` encoded as Python decodes a file: in the encoding its coding comment declares, else UTF-8, its newlines unchanged."""
+    try:
+        encoding, _ = tokenize.detect_encoding(
+            io.BytesIO(source.encode("utf-8")).readline
+        )
+        return source.encode(encoding)
+    except (SyntaxError, UnicodeEncodeError) as exc:
+        raise click.ClickException(f"Invalid Python source: {exc}") from exc
 
 
 def _read_source(file_path: str) -> str:

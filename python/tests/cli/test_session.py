@@ -8,7 +8,9 @@ project-directory slug from the cwd, and resolving which session JSONL to push
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 import pytest
 from hopsworks.cli.commands import session
@@ -1060,6 +1062,19 @@ def test_repeated_push_preserves_a_landed_fork(
     assert forced.exit_code == 0, forced.output
 
 
+def test_the_ack_of_a_push_does_not_land_the_next_push_in_the_same_second(
+    monkeypatch,
+):
+    first = datetime(2026, 12, 4, 12, 0, 0, 100000, tzinfo=timezone.utc)
+    clock = mock.Mock(now=mock.Mock(side_effect=[first, first.replace(microsecond=9)]))
+    monkeypatch.setattr(session, "datetime", clock)
+    earlier, later = session._push_stamp(), session._push_stamp()
+    ack = {"pushed_at": earlier}
+    monkeypatch.setattr(session, "_read_remote_json", lambda *args, **kwargs: ack)
+    assert session._landed(None, "/d", "sid", earlier)
+    assert not session._landed(None, "/d", "sid", later)
+
+
 @pytest.mark.parametrize("second_push", [["push"], ["push", "--fork"]])
 def test_repeated_push_replaces_a_fork_that_never_landed(
     tmp_path, monkeypatch, second_push
@@ -1069,7 +1084,7 @@ def test_repeated_push_replaces_a_fork_that_never_landed(
     assert first.exit_code == 0, first.output
     manifest = f"{_ROOT}/{slug}/sid1.teleport.json"
     first_stamp = json.loads(ds._files[manifest])["pushed_at"]
-    monkeypatch.setattr(session, "_now", lambda: "2100-01-01T00:00:00+00:00")
+    monkeypatch.setattr(session, "_push_stamp", lambda: "2100-01-01T00:00:00+00:00")
 
     second = runner.invoke(session.session_group, [*second_push, "--no-open"])
     assert second.exit_code == 0, second.output

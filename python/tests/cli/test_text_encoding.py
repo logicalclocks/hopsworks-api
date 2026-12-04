@@ -20,6 +20,8 @@ CLI_SOURCES = sorted(Path(hopsworks.cli.__file__).parent.rglob("*.py"))
 
 # Modules whose `open` is not a text file's.
 _OTHER_OPENS = {"os", "tokenize", "webbrowser"}
+# Modules whose `open` takes a path and then a mode, as the builtin does.
+_PATH_FIRST_OPENS = {"fsspec"}
 
 
 def _mode(call: ast.Call, position: int) -> ast.expr | None:
@@ -57,6 +59,8 @@ def _uses_locale_encoding(call: ast.Call) -> bool:
         owner = func.value
         if isinstance(owner, ast.Name) and owner.id in _OTHER_OPENS:
             return False
+        if isinstance(owner, ast.Name) and owner.id in _PATH_FIRST_OPENS:
+            return _opens_text_with_locale_encoding(call, mode_position=1)
         return _opens_text_with_locale_encoding(call, mode_position=0)
     if isinstance(func.value, ast.Name) and func.value.id == "subprocess":
         text_mode = any(

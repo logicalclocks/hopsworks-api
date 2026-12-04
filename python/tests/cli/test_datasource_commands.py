@@ -259,7 +259,8 @@ def _listed(data_source, *tables):
     listed = []
     for name, data in tables:
         table = mock.create_autospec(DataSource, instance=True)
-        table.table = name
+        # As a database lists a table: by name, with no path.
+        table.table, table.path = name, None
         table.get_data.return_value = data
         listed.append(table)
     data_source.get_tables.return_value = listed
@@ -344,6 +345,34 @@ def test_preview_shows_the_rows_as_a_table(data_source):
     assert lines[2].split() == ["1", "Oslo"]
 
 
+def test_preview_table_matches_each_cell_to_its_column(data_source):
+    """A document store's row holds only its own fields, in its own order."""
+    reply = {
+        "features": [
+            {"name": "id", "type": "bigint"},
+            {"name": "status", "type": "string"},
+        ],
+        "preview": {
+            "preview": [
+                {
+                    "values": [
+                        {"value0": "status", "value1": "active"},
+                        {"value0": "id", "value1": "17"},
+                    ]
+                },
+                {"values": [{"value0": "status", "value1": "closed"}]},
+            ]
+        },
+    }
+    _listed(data_source, ("docs", DataSourceData.from_response_json(reply)))
+    result = invoke("datasource", "preview", "sf", "docs")
+    assert result.exit_code == 0, result.output
+    lines = result.output.splitlines()
+    assert lines[2].split() == ["17", "active"]
+    assert lines[3].split() == ["closed"]
+    assert lines[3].index("closed") == lines[0].index("status")
+
+
 def test_preview_of_an_empty_reply_has_no_rows(data_source):
     _listed(data_source, ("users", None))
     result = invoke("--json", "datasource", "preview", "sf", "users")
@@ -406,6 +435,40 @@ def test_preview_reads_the_table_of_the_named_schema(data_source):
     )
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout)["rows"] == [{"v": "archive"}]
+
+
+def _files(data_source, *paths):
+    """A file named orders at each of `paths`, as an object store lists it: no database or schema."""
+    listed = _listed(
+        data_source,
+        *[
+            ("orders", DataSourceData.from_response_json(_one_row("v", path)))
+            for path in paths
+        ],
+    )
+    for table, path in zip(listed, paths, strict=True):
+        table.path, table.database, table.group = path, None, None
+    return listed
+
+
+def test_preview_names_the_paths_of_files_that_share_a_name(data_source):
+    _files(data_source, "south/orders.csv", "north/orders.csv")
+    result = invoke("datasource", "preview", "s3", "orders")
+    assert result.exit_code == 1
+    assert (
+        "Several tables are named 'orders' in connector 's3': "
+        "north/orders.csv, south/orders.csv. Name one by its path."
+    ) in result.output
+
+
+def test_preview_and_infer_metadata_read_the_file_at_the_path_given(data_source):
+    north, south = _files(data_source, "north/orders.csv", "south/orders.csv")
+    result = invoke("--json", "datasource", "preview", "s3", "south/orders.csv")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["rows"] == [{"v": "south/orders.csv"}]
+    invoke("datasource", "infer-metadata", "s3", "south/orders.csv")
+    south.infer_metadata.assert_called_once_with()
+    north.infer_metadata.assert_not_called()
 
 
 def test_infer_metadata_reads_the_table_of_the_named_schema(data_source):

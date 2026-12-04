@@ -6,6 +6,7 @@ Deployments are real `hsml` objects; the fakes stop at the SDK calls that do HTT
 from __future__ import annotations
 
 import json
+import uuid
 from unittest import mock
 
 import pytest
@@ -274,9 +275,118 @@ def test_an_openapi_schema_decides_between_openai_and_the_default(
     assert _post(transport)[0] == route
 
 
+def _query_parameter(name: str) -> dict:
+    return {"name": name, "in": "query", "schema": {"type": "string"}}
+
+
+def _json_body(schema: dict) -> dict:
+    return {"requestBody": {"content": {"application/json": {"schema": schema}}}}
+
+
+QUERY_CONTRACT = {
+    "paths": {
+        "/query": {
+            "post": {
+                "parameters": [
+                    _query_parameter("session_id"),
+                    _query_parameter("message"),
+                ]
+            }
+        }
+    }
+}
+REFERENCED_BODY_CONTRACT = {
+    "paths": {"/ask": {"post": _json_body({"$ref": "#/components/schemas/Ask"})}},
+    "components": {
+        "schemas": {
+            "Ask": {
+                "properties": {
+                    "thread_id": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                    "text": {"type": "string"},
+                }
+            }
+        }
+    },
+}
+REQUIRED_STRING_CONTRACT = {
+    "paths": {
+        "/v2/invoke": {
+            "post": _json_body(
+                {
+                    "properties": {"q": {"type": "string"}, "k": {"type": "integer"}},
+                    "required": ["q", "k"],
+                }
+            )
+        }
+    }
+}
+
+
+@pytest.mark.parametrize(
+    ("document", "route", "body", "query"),
+    [
+        (QUERY_CONTRACT, "/query", None, {"message": "hello", "session_id": "S"}),
+        (REFERENCED_BODY_CONTRACT, "/ask", {"text": "hello", "thread_id": "S"}, {}),
+        (REQUIRED_STRING_CONTRACT, "/v2/invoke", {"q": "hello"}, {}),
+    ],
+    ids=["query-string", "referenced-body", "one-required-string"],
+)
+def test_an_openapi_chat_route_gets_its_message_and_a_session(
+    agent, mock_project, document, route, body, query
+):
+    transport = _transport(mock_project, {"openapi.json": document})
+    result = _query("--data", '{"prompt": "hello"}')
+    assert result.exit_code == 0, result.output
+    call = transport.agent_request.call_args_list[-1]
+    assert _post(transport)[0] == route
+    assert _session_shown_as_s(call.kwargs["json"]) == body
+    assert _session_shown_as_s(call.kwargs["params"]) == query
+
+
+def _session_shown_as_s(values: dict | None) -> dict | None:
+    """`values` with the session id, new for each request, shown as "S"."""
+    if values is None:
+        return None
+    shown = dict(values)
+    for key in ("session_id", "thread_id"):
+        if key in shown:
+            uuid.UUID(shown[key])
+            shown[key] = "S"
+    return shown
+
+
+def test_an_openapi_route_that_is_not_chat_style_gets_the_default_route(
+    agent, mock_project
+):
+    document = {"paths": {"/run": QUERY_CONTRACT["paths"]["/query"]}}
+    transport = _transport(mock_project, {"openapi.json": document})
+    result = _query("--data", '{"prompt": "hello"}')
+    assert result.exit_code == 0, result.output
+    assert _post(transport)[0] == "/v1/chat"
+
+
 # endregion
 
 # region Query: the stored contract
+
+
+def test_a_query_default_named_like_the_body_message_leaves_the_message_in_the_body(
+    model_serving, mock_project
+):
+    model_serving.get_deployment.return_value = _deployment(
+        {
+            "protocol": "generic",
+            "path": "/ask",
+            "message_field_name": "input",
+            "message_field_in": "body",
+            "extra_query": {"input": "text"},
+        }
+    )
+    transport = _transport(mock_project)
+    result = _query("--data", '{"prompt": "hello"}')
+    assert result.exit_code == 0, result.output
+    assert _post(transport) == ("/ask", {"input": "hello"})
+    assert transport.agent_request.call_args.kwargs["params"] == {"input": "text"}
 
 
 def test_an_openai_request_with_its_own_messages_is_sent_as_given(

@@ -205,7 +205,9 @@ def test_create_reports_a_config_that_cannot_be_loaded(job_api):
 def test_create_refuses_a_spark_application_of_another_kind(job_api):
     result = _invoke("create", "ingest", "--type", "pyspark", "--app-path", "a.txt")
     assert result.exit_code == 2
-    assert "A Spark application must be a .jar, .py or .ipynb file." in result.output
+    assert (
+        "A PYSPARK application is a .py or .ipynb file, and a SPARK one a .jar file."
+    ) in result.output
     job_api.create_job.assert_not_called()
 
 

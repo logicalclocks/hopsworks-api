@@ -160,27 +160,33 @@ def _job_to_dict(job: Any) -> dict[str, Any]:
 
 # The main class of the backend's default Spark configuration, which runs a Python script.
 _PYTHON_RUNNER = "org.apache.spark.deploy.PythonRunner"
+_SPARK_FILES = {"PYSPARK": (".py", ".ipynb"), "SPARK": (".jar",)}
 
 
-def _set_spark_entry(config: dict, app_path: str, main_class: str | None) -> None:
-    """Set the entry class of a Spark JAR, and refuse an application Spark cannot run."""
+def _set_spark_entry(
+    config: dict, job_type: str, app_path: str, main_class: str | None
+) -> None:
+    """Set the entry class of a Spark JAR, and refuse an application the job type cannot run.
+
+    The backend takes a Spark job's type from its entry class, so a PYSPARK job runs a Python file and a SPARK job a JAR.
+    """
     jar = app_path.endswith(".jar")
+    if main_class is not None and not jar:
+        raise click.BadParameter(
+            "A main class applies only to a Spark JAR.", param_hint="--main-class"
+        )
+    if not app_path.endswith(_SPARK_FILES[job_type]):
+        raise click.UsageError(
+            "A PYSPARK application is a .py or .ipynb file, and a SPARK one a .jar file."
+        )
+    if job_type == "PYSPARK":
+        return
     if main_class is not None:
-        if not jar:
-            raise click.BadParameter(
-                "A main class applies only to a Spark JAR.", param_hint="--main-class"
-            )
         if not main_class.strip():
             raise click.BadParameter(
                 "Specify a JVM entry class for a Spark JAR.", param_hint="--main-class"
             )
         config["mainClass"] = main_class.strip()
-    if not jar:
-        if not app_path.endswith((".py", ".ipynb")):
-            raise click.UsageError(
-                "A Spark application must be a .jar, .py or .ipynb file."
-            )
-        return
     if (config.get("mainClass") or "").strip() in {"", _PYTHON_RUNNER}:
         # The backend treats a JAR with the PythonRunner class as a Python script.
         raise click.UsageError(
@@ -207,7 +213,7 @@ def _job_config(
     if app_args:
         config["defaultArgs"] = app_args
     if job_type.upper() in {"SPARK", "PYSPARK"}:
-        _set_spark_entry(config, app_path, main_class)
+        _set_spark_entry(config, job_type.upper(), app_path, main_class)
     elif main_class is not None:
         raise click.BadParameter(
             "A main class applies only to a Spark JAR.", param_hint="--main-class"

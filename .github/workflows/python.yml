@@ -574,8 +574,9 @@ jobs:
           java-version: "17"
           distribution: "temurin"
 
+      # systemsetup knows no zone named UTC.
       - name: Set Timezone
-        run: sudo systemsetup -settimezone UTC
+        run: sudo ln -sf /usr/share/zoneinfo/UTC /etc/localtime
 
       - uses: actions/checkout@v7
       - name: Copy README

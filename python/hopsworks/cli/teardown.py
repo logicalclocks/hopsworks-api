@@ -85,6 +85,9 @@ ORDER = [
     "directory",
 ]
 
+# What another system can use without carrying the owner's name.
+SHARED_KINDS = frozenset({"feature group", "feature view", "data source"})
+
 
 def _walk(node: Any, path: tuple = ()):
     if isinstance(node, dict):
@@ -257,7 +260,7 @@ def _references(doc: dict) -> set[Asset]:
         elif isinstance(value, list):
             yield from (v for v in value if isinstance(v, str))
 
-    for _path, node in _walk(doc):
+    for path, node in _walk(doc):
         for name in names(node.get("feature_group")):
             found.add(Asset("feature group", name, _version(node.get("version"))))
         for key in ("reads", "parents"):
@@ -269,6 +272,10 @@ def _references(doc: dict) -> set[Asset]:
             found.add(
                 Asset("feature group", node["name"], _version(node.get("version")))
             )
+        # A data source the system reads, whether it created it or reused it.
+        named_source = path[-1:] == ("connector",) or path == ("ingestion", "sources")
+        if named_source and isinstance(node.get("name"), str):
+            found.add(Asset("data source", node["name"]))
     return found
 
 
@@ -288,8 +295,20 @@ def derives(name: str, slug: str) -> bool:
     return re.sub(r"[-_]", "", slug.lower()) in plain
 
 
+def unread(others: dict[str, dict | None]) -> list[str]:
+    """The other systems whose system.yaml cannot be read, so whatever they use is unknown.
+
+    Args:
+        others: Every other registered system's system.yaml, None where it cannot be read, by slug.
+
+    Returns:
+        Their slugs.
+    """
+    return [other for other, other_doc in others.items() if other_doc is None]
+
+
 def plan(
-    doc: dict, slug: str, others: dict[str, dict]
+    doc: dict, slug: str, others: dict[str, dict | None]
 ) -> tuple[list[Asset], list[str]]:
     """The assets to delete for the system `slug`, and why each one left out is kept.
 
@@ -298,22 +317,29 @@ def plan(
     `others` maps every other registered system's slug to its system.yaml: what
     any of them names is never deleted, and an asset whose name does not carry
     `slug` is deleted only where its description names `slug`.
+    While the system.yaml of another system cannot be read, nothing it could use
+    is deleted: no feature group, feature view or data source.
 
     Args:
         doc: The parsed system.yaml.
         slug: The system.
-        others: Every other registered system's system.yaml, by slug.
+        others: Every other registered system's system.yaml, None where it cannot be read, by slug.
 
     Returns:
         The assets to delete, and a line for each asset kept.
     """
     claimed = claims(others)
+    unknown = ", ".join(unread(others))
     assets: list[Asset] = []
     kept: list[str] = []
     for asset in inventory(doc, slug):
         owner = _claim_owner(claimed, asset.kind, asset.name, asset.version)
         if owner:
             kept.append(f"kept {asset}: {owner} names it too")
+        elif unknown and asset.kind in SHARED_KINDS:
+            kept.append(
+                f"kept {asset}: cannot read the system.yaml of {unknown}, which may use it"
+            )
         elif asset.kind == "job" and asset.name.endswith("-*"):
             prefix = asset.name[:-1]
             excluded = frozenset(
@@ -360,11 +386,13 @@ def require_data_owner(project: Any) -> None:
         )
 
 
-def claims(others: dict[str, dict]) -> dict[tuple[str, str], dict[int | None, str]]:
+def claims(
+    others: dict[str, dict | None],
+) -> dict[tuple[str, str], dict[int | None, str]]:
     """Index the versions each system creates or reads.
 
     Args:
-        others: Every other registered system's system.yaml, by slug.
+        others: Every other registered system's system.yaml, None where it cannot be read, by slug.
 
     Returns:
         The claimed assets.
@@ -373,6 +401,8 @@ def claims(others: dict[str, dict]) -> dict[tuple[str, str], dict[int | None, st
 
     claimed: dict[tuple[str, str], dict[int | None, str]] = {}
     for other, other_doc in others.items():
+        if other_doc is None:
+            continue
         try:
             assets = [*inventory(other_doc, other), *_references(other_doc)]
         except click.ClickException as exc:
@@ -700,9 +730,8 @@ def git_repository(url: str) -> tuple[str, str, str] | None:
         host = _ssh_authority(host, port, parsed.username)
     elif port not in (None, 443):
         host = f"{host}:{port}"
-    if host == "github.com":
-        owner, name = owner.lower(), name.lower()
-    return host, owner, name
+    # GitHub, Enterprise Server too, ignores the case of owner and repository names.
+    return host, owner.lower(), name.lower()
 
 
 def _github(host: str, method: str, route: str) -> tuple[int, Any]:
@@ -788,7 +817,9 @@ def _peer_branches(
     """The branches other systems in the repository `found` record, with None for one that records no branch."""
     branches: set[str | None] = set()
     for origin, peer in peers:
-        record = (peer.get("system") or peer.get("layer") or {}).get("repo") or {}
+        # A peer whose system.yaml cannot be read counts by its registered origin.
+        known = peer or {}
+        record = (known.get("system") or known.get("layer") or {}).get("repo") or {}
         if git_repository(str(record.get("url") or "")) == found:
             branches.add(record.get("branch") or None)
         elif git_repository(origin) == found:
@@ -960,12 +991,20 @@ def delete_code(directory: Path | None) -> str:
     """
     if directory is None or not directory.exists():
         return "gone"
-    # rmtree may unlink system.yaml before it fails on an unreadable subdirectory.
-    # Keep the ownership record so the operation can be repeated.
+    # A removal that fails part way must leave the ownership record and, in a
+    # checkout, the git remote that identifies the system, so it can be repeated:
+    # those go last, and system.yaml is written back if the last step fails.
     spec = directory / "system.yaml"
     recorded = spec.read_bytes()
     mode = spec.stat().st_mode & 0o777
     try:
+        for child in directory.iterdir():
+            if child.name in {".git", "system.yaml"}:
+                continue
+            if child.is_dir() and not child.is_symlink():
+                shutil.rmtree(child)
+            else:
+                child.unlink()
         shutil.rmtree(directory)
     except OSError:
         if directory.is_dir() and not spec.exists():

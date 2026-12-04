@@ -16,6 +16,7 @@ import io
 import json
 import math
 import os
+import shutil
 import stat
 import sys
 import tempfile
@@ -356,6 +357,34 @@ _PANDAS_EXACT_KINDS = frozenset({"i", "u", "b", "U", "string", "empty", "boolean
 _COMPACT_JSON = json.JSONEncoder(separators=(",", ":"), allow_nan=False)
 
 
+def _with_whole_millis(frame: Any) -> Any:
+    """`frame` with each time column whose values are whole milliseconds as epoch milliseconds, which any encoder writes exactly."""
+    import numpy as np
+    import pandas as pd
+
+    per_milli = {"ms": 1, "us": 1_000, "ns": 1_000_000}
+    converted = {}
+    for name, series in frame.items():
+        if series.dtype.kind not in "mM":
+            continue
+        ticks = series.array.asi8
+        missing = series.isna().to_numpy()
+        unit = getattr(series.dt, "unit", "ns")
+        if unit == "s":
+            millis = ticks * 1000
+        elif np.any(ticks[~missing] % per_milli[unit]):
+            continue
+        else:
+            millis = ticks // per_milli[unit]
+        converted[name] = pd.arrays.IntegerArray(np.where(missing, 0, millis), missing)
+    if not converted:
+        return frame
+    whole = frame.copy(deep=False)
+    for name, millis in converted.items():
+        whole[name] = millis
+    return whole
+
+
 def _column_kinds(frame: Any) -> set[str]:
     """The NumPy kind of each column, or for an object column the inferred type of its values."""
     import pandas as pd
@@ -397,6 +426,7 @@ def _encode_chunk(chunk: Any, kinds: set[str], names: list[str], lines: bool) ->
 def _write_frame_json(frame: Any, path: Path | TextIO, *, lines: bool) -> None:
     """Write JSON in batches, preserving exact numbers and fractional milliseconds."""
     names = _record_columns(frame)
+    frame = _with_whole_millis(frame)
     kinds = _column_kinds(frame)
     separator = "\n" if lines else ","
     destination = (
@@ -431,17 +461,42 @@ def _export_destination(path: str, suffix: str):
             # The filesystem discards its buffered write if serialization fails.
             with fs.transaction:
                 mode = "wb" if suffix == ".parquet" else "w"
-                kwargs = {} if mode == "wb" else {"encoding": "utf-8"}
+                # The writers end their own lines, as pandas does with the platform's line separator.
+                kwargs = {} if mode == "wb" else {"encoding": "utf-8", "newline": ""}
                 with fs.open(target, mode, **kwargs) as stream:
                     yield stream
             return
         path = target
     destination = Path(path).resolve()
-    with tempfile.TemporaryDirectory(dir=destination.parent) as directory:
+    if destination.exists() and not destination.is_file():
+        # A FIFO or a device such as /dev/stdout is written to as it is.
+        yield destination
+        return
+    if destination.exists() and not os.access(destination, os.W_OK):
+        raise PermissionError(f"{destination} is read-only")
+    try:
+        beside = tempfile.TemporaryDirectory(dir=destination.parent)
+    except PermissionError:
+        # A writable file in a directory that is not is staged elsewhere and copied into.
+        with tempfile.TemporaryDirectory() as directory:
+            staged = Path(directory) / destination.name
+            yield staged
+            shutil.copyfile(staged, destination)
+        return
+    with beside as directory:
         staged = Path(directory) / destination.name
         yield staged
-        if destination.exists():
-            staged.chmod(stat.S_IMODE(destination.stat().st_mode))
+        _put_in_place(staged, destination)
+
+
+def _put_in_place(staged: Path, destination: Path) -> None:
+    """Move a finished export to `destination`, writing through a file with other names, so they show it too."""
+    if not destination.exists():
+        os.replace(staged, destination)
+    elif destination.stat().st_nlink > 1:
+        shutil.copyfile(staged, destination)
+    else:
+        staged.chmod(stat.S_IMODE(destination.stat().st_mode))
         os.replace(staged, destination)
 
 
@@ -468,6 +523,11 @@ def _type_may_be_lost(series: Any, field: Any) -> bool:
     return series.dtype.kind == "f" and series.hasnans
 
 
+def _past_exact_floats(series: Any) -> bool:
+    """Whether a float column holds a value past 2**53, where floats no longer hold every integer."""
+    return series.dtype.kind == "f" and bool((series.abs() >= 2**53).any())
+
+
 def _declared_arrow_type(offline_type: str | None) -> Any:
     """The Arrow type of a feature's declared offline type, None without one that converts."""
     from hopsworks_common.client.exceptions import FeatureStoreException
@@ -491,6 +551,9 @@ def _restored_type(inferred: Any, declared: Any) -> Any:
 
     if pa.types.is_null(inferred):
         return declared
+    # The SDK's "timestamp" omits the physical unit and timezone.
+    if pa.types.is_timestamp(inferred) and pa.types.is_timestamp(declared):
+        return inferred
     if pa.types.is_struct(inferred) and pa.types.is_struct(declared):
         by_name = {field.name.lower(): field.type for field in declared}
         return pa.struct(
@@ -550,8 +613,12 @@ def _parquet_schema(frame: Any, parquet_features: Callable | None, empty: bool) 
         dtype = _declared_arrow_type(declared().get(field.name))
         if dtype is None:
             continue
-        # The SDK's "timestamp" omits the physical unit and timezone.
-        if pa.types.is_timestamp(dtype) and pa.types.is_timestamp(field.type):
+        if pa.types.is_integer(dtype) and _past_exact_floats(frame.iloc[:, index]):
+            warn(
+                "%s holds integers past 2**53, which were read as floats and may be "
+                "rounded; it is written as floats.",
+                field.name,
+            )
             continue
         schema = schema.set(index, field.with_type(_restored_type(field.type, dtype)))
     return schema if empty or schema != original else None

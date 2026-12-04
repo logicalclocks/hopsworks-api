@@ -94,7 +94,7 @@ For each job, run one window of its cadence (`hops job run <slug>-silver-<cadenc
 Run `hops factory system status <slug>` and fix anything it flags.
 **Semantic layer.**
 If the dbt project in `dbt/` contains `semantic_models:`, register and test `<layer>_silver` as described in the Semantic layer section of **hops-analytics** `references/gold-marts.md`.
-Record the project ID from `hops --json semantic show <name>` in `outputs.semantic_project.id`.
+Record its `id` from `hops --json semantic show <layer>_silver` in `outputs.semantic_project.id`, and `created: true` there when a build of this layer created it with `hops semantic create`.
 Set `outputs.applied_spec` to the spec just built (`sources` names and versions, `tasks`, `extra_tasks`, `engine`, `schedule`, `layer.lifecycle`, `history`, `deletes`, `schema_changes`, `late_data`, `quality`, `freshness`), set `layer.status: built`, and report the silver tables, the job, its schedule and the checks, in a few lines.
 
 ### apply

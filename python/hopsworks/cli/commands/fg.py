@@ -27,6 +27,10 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 
+# The units `pandas.read_json` tries for epoch numbers, in its order, in nanoseconds.
+_EPOCH_UNITS = {"s": 10**9, "ms": 10**6, "us": 10**3, "ns": 1}
+
+
 @click.group("fg")
 @click.option("--featurestore", help="Look up existing feature groups in this store.")
 @click.pass_context
@@ -50,7 +54,7 @@ def fg_group(ctx: click.Context, featurestore: str | None) -> None:
 )
 @click.pass_context
 def fg_list(ctx: click.Context, fg_types: tuple[str, ...]) -> None:
-    """List feature groups across every feature store the project can access.
+    """List feature groups across every feature store the project can access, or the one `hops fg --featurestore` names.
 
     Includes feature groups in shared feature stores (as the UI does). The
     STORE column shows which feature store each one lives in. ACCESS is your
@@ -63,6 +67,13 @@ def fg_list(ctx: click.Context, fg_types: tuple[str, ...]) -> None:
         fg_types: Types to keep; all when empty.
     """
     stores = session.get_accessible_feature_stores(ctx)
+    chosen = ctx.meta.get("fg_featurestore")
+    if chosen:
+        stores = [fs for fs in stores if getattr(fs, "name", None) == chosen]
+        if not stores:
+            raise click.ClickException(
+                f"No feature store {chosen!r} is accessible from this project."
+            )
     rows = []
     for fs in stores:
         for fg in fs.get_feature_groups():
@@ -778,6 +789,12 @@ def fg_create_external(
 @click.option(
     "--online", is_flag=True, help="Write to online store only (skip offline backfill)."
 )
+@click.option(
+    "--epoch-unit",
+    type=click.Choice(list(_EPOCH_UNITS)),
+    help="The unit of epoch numbers in timestamp and date columns, such as ms for a file "
+    "the CLI exported; by default each column's is the first unit that holds every one.",
+)
 @click.pass_context
 def fg_insert(
     ctx: click.Context,
@@ -786,6 +803,7 @@ def fg_insert(
     file_path: str | None,
     generate: int | None,
     online: bool,
+    epoch_unit: str | None,
 ) -> None:
     """Insert rows into a feature group from a file, stdin, or synthetic data.
 
@@ -796,6 +814,7 @@ def fg_insert(
         file_path: CSV or JSON file path. When omitted, read JSON from stdin.
         generate: Generate N synthetic rows instead.
         online: Write to the online store only.
+        epoch_unit: The unit of epoch numbers in time columns; inferred per column when None.
     """
     fg = _get_fg(ctx, name, version)
     if _fg_type_label(fg) == "spine":
@@ -822,7 +841,7 @@ def fg_insert(
                     "No data provided. Pass --file, --generate N, or pipe JSON on stdin."
                 )
             df = pd.DataFrame(json.loads(data, parse_float=_json_float), dtype=object)
-        df = _conform_to_schema(df, fg).infer_objects()
+        df = _conform_to_schema(df, fg, epoch_unit).infer_objects()
 
     options: dict[str, Any] = {"write_options": None}
     if online:
@@ -849,7 +868,8 @@ def _json_input(file_path: str | None) -> str:
     """The JSON text of `file_path`, or of standard input when there is no file.
 
     JSON is UTF-8 on every platform, so Windows does not read it in its ANSI code page.
-    A file may start with a byte order mark, which Windows editors write.
+    A file may start with a byte order mark, which Windows editors write, and
+    one named `.gz`, `.bz2`, `.xz`, `.zip` or `.zst` is decompressed, as pandas does.
 
     Args:
         file_path: The JSON file, or None for standard input.
@@ -860,16 +880,19 @@ def _json_input(file_path: str | None) -> str:
     Raises:
         click.ClickException: If the input is not UTF-8.
     """
+    import fsspec  # noqa: PLC0415 - only a file needs it
+
     try:
         if file_path:
-            return Path(file_path).read_text(encoding="utf-8-sig")
+            with fsspec.open(file_path, "rb", compression="infer") as stream:
+                return stream.read().decode("utf-8-sig")
         return sys.stdin.read()
     except UnicodeDecodeError as exc:
         source = file_path or "Standard input"
         raise click.ClickException(f"{source} is not UTF-8 text: {exc}") from exc
 
 
-def _conform_to_schema(df: Any, fg: Any) -> Any:
+def _conform_to_schema(df: Any, fg: Any, epoch_unit: str | None = None) -> Any:
     """Type the columns of a CSV or JSON load as the feature group's schema declares them.
 
     Neither format carries the types a feature group needs: CSV cells are text, and JSON has no timestamps and turns nullable integers and booleans into floats.
@@ -878,6 +901,7 @@ def _conform_to_schema(df: Any, fg: Any) -> Any:
     Args:
         df: The loaded rows.
         fg: The feature group the rows go into.
+        epoch_unit: The unit of epoch numbers in time columns; inferred per column when None.
 
     Returns:
         The rows, with each schema column converted to its feature type.
@@ -897,7 +921,7 @@ def _conform_to_schema(df: Any, fg: Any) -> Any:
         if feature_type is None:
             continue
         try:
-            df[column] = _as_feature_type(df[column], feature_type)
+            df[column] = _as_feature_type(df[column], feature_type, epoch_unit)
         except (TypeError, ValueError, OverflowError) as exc:
             raise click.ClickException(
                 f"Column '{column}' does not hold {feature_type} values: {exc}"
@@ -915,7 +939,9 @@ _TRUE = {"true", "1", "1.0", "yes"}
 _FALSE = {"false", "0", "0.0", "no"}
 
 
-def _as_feature_type(values: Any, feature_type: str) -> Any:
+def _as_feature_type(
+    values: Any, feature_type: str, epoch_unit: str | None = None
+) -> Any:
     """One column converted to a Hopsworks feature type; types the conversion does not know pass through."""
     import pandas as pd  # noqa: PLC0415 - pandas import cost is high
 
@@ -934,21 +960,32 @@ def _as_feature_type(values: Any, feature_type: str) -> Any:
     if feature_type == "boolean":
         return pd.array(each(_boolean), dtype="boolean")
     if feature_type == "string":
-        return pd.Series(each(str), index=values.index, dtype=object)
+        return pd.Series(each(_text), index=values.index, dtype=object)
     if feature_type in ("timestamp", "date"):
-        texts = _timestamp_texts(each(lambda value: value))
-        # A timestamp on a whole second comes without a fraction, so the format pandas 2 infers from the first row does not fit every row.
-        # Its "ISO8601" format accepts both. Pandas 1 has no such format, and would read 01/02/2024 by guessing which is the day.
-        if int(pd.__version__.split(".")[0]) >= 2:
-            iso8601 = {"format": "ISO8601"}
-        else:
-            iso8601 = {}
-            for text in texts:
-                if text is not None and not _ISO8601.fullmatch(text):
-                    raise ValueError(f"{text!r} is not an ISO 8601 timestamp")
-        stamps = pd.to_datetime(pd.Series(texts, index=values.index), **iso8601)
-        return stamps.dt.date if feature_type == "date" else stamps
+        texts = _timestamp_texts(each(lambda value: value), epoch_unit)
+        return _as_times(pd.Series(texts, index=values.index), feature_type)
     return values
+
+
+def _as_times(texts: Any, feature_type: str) -> Any:
+    """ISO 8601 texts as timestamps, or as the calendar days they name.
+
+    A timestamp without an offset is in UTC, as the SDK takes one, and one with
+    an offset keeps its instant, whatever the other rows hold. A date is the day
+    each value names, in its own offset.
+    """
+    import pandas as pd  # noqa: PLC0415 - pandas import cost is high
+
+    # Other formats are refused: pandas would read 01/02/2024 by guessing which is the day.
+    for text in texts:
+        if text is not None and not _ISO8601.fullmatch(text):
+            raise ValueError(f"{text!r} is not an ISO 8601 timestamp")
+    if feature_type == "date":
+        days = [None if t is None else pd.Timestamp(t).date() for t in texts]
+        return pd.Series(days, index=texts.index, dtype=object)
+    # Each value on its own: pandas 2 reads one format from the first row, and its "ISO8601" format gives a naive value the first row's offset.
+    mixed = {"format": "mixed"} if int(pd.__version__.split(".")[0]) >= 2 else {}
+    return pd.to_datetime(texts, utc=True, **mixed).dt.tz_localize(None)
 
 
 class _JsonFloat(float):
@@ -972,6 +1009,8 @@ def _written(value: Any) -> str:
 
 
 def _exact_int(value: Any) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{value} is not a number")
     if isinstance(value, float):
         exact = Decimal(_written(value))
         if not exact.is_finite() or exact != exact.to_integral_value():
@@ -984,20 +1023,35 @@ def _float_in(dtype: str) -> Callable[[Any], float]:
     """`float`, refusing a finite value that `dtype` cannot hold rather than storing it as infinity."""
     import numpy as np  # noqa: PLC0415 - numpy import cost is high
 
-    largest = float(np.finfo(dtype).max)
-
     def convert(value: Any) -> float:
+        if isinstance(value, bool):
+            raise ValueError(f"{value} is not a number")
         number = float(value)
-        if abs(number) > largest and Decimal(_written(value)).is_finite():
+        with np.errstate(over="ignore"):
+            held = np.dtype(dtype).type(number)
+        if np.isinf(held) and Decimal(_written(value)).is_finite():
             raise ValueError(f"{_written(value)} is out of range for {dtype}")
         return number
 
     return convert
 
 
+def _text(value: Any) -> str:
+    """A string feature's value: text, or a number as it was written."""
+    if isinstance(value, (bool, dict, list)):
+        raise ValueError(f"{json.dumps(value)} is not text")
+    return _written(value)
+
+
 def _boolean(value: Any) -> bool:
     if isinstance(value, bool):
         return value
+    if isinstance(value, (int, float)):
+        # By the digits written, which a float may have rounded to 0 or 1.
+        number = Decimal(_written(value))
+        if number in (0, 1):
+            return number == 1
+        raise ValueError(f"{_written(value)} is not a boolean")
     text = str(value).strip().lower()
     if text in _TRUE:
         return True
@@ -1006,19 +1060,20 @@ def _boolean(value: Any) -> bool:
     raise ValueError(f"{value!r} is not a boolean")
 
 
-# The units `pandas.read_json` tries for epoch numbers, in its order, in nanoseconds.
-_EPOCH_UNITS = {"s": 10**9, "ms": 10**6, "us": 10**3, "ns": 1}
-
+# The extended form, 2024-01-02T12:34:56, or the basic one, 20240102T123456, with an optional offset.
 _ISO8601 = re.compile(
-    r"\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?)?(Z|[+-]\d{2}(:?\d{2})?)?"
+    r"(\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?)?"
+    r"|\d{8}(T\d{4}(\d{2}(\.\d+)?)?)?)"
+    r"(Z|[+-]\d{2}(:?\d{2})?)?"
 )
 
 
-def _timestamp_texts(values: list[Any]) -> list[str | None]:
+def _timestamp_texts(values: list[Any], unit: str | None = None) -> list[str | None]:
     """The timestamps of a column as ISO 8601 text, None where one is missing.
 
-    The epoch numbers of a column are read in one unit, as `pandas.read_json` reads them: the first in which pandas can hold every one.
-    So epoch seconds read as seconds, and the epoch milliseconds a JSON export writes read back exactly, being too large to be seconds.
+    The epoch numbers of a column are read in `unit`, or without one as `pandas.read_json` reads them: in the first unit in which pandas can hold every one.
+    So epoch seconds read as seconds, and the epoch milliseconds a JSON export writes read back exactly, being too large to be seconds,
+    except for times within about 106 days of 1970, which only `unit` tells apart.
     Numbers are converted with their written digits, so a fraction of a millisecond is not rounded.
     """
     import pandas as pd  # noqa: PLC0415 - pandas import cost is high
@@ -1029,20 +1084,21 @@ def _timestamp_texts(values: list[Any]) -> list[str | None]:
         if isinstance(value, (int, float)) and not isinstance(value, bool)
     }
     lowest, highest = pd.Timestamp.min.value, pd.Timestamp.max.value
-    unit = next(
+    candidates = [_EPOCH_UNITS[unit]] if unit else list(_EPOCH_UNITS.values())
+    scale = next(
         (
             nanoseconds
-            for nanoseconds in _EPOCH_UNITS.values()
+            for nanoseconds in candidates
             if all(lowest <= n * nanoseconds <= highest for n in numbers.values())
         ),
         None,
     )
-    if unit is None:
+    if scale is None:
         raise ValueError("its epoch numbers are out of range for a timestamp")
     texts: list[str | None] = []
     for index, value in enumerate(values):
         if index in numbers:
-            nanoseconds = int((numbers[index] * unit).to_integral_value())
+            nanoseconds = int((numbers[index] * scale).to_integral_value())
             texts.append(pd.Timestamp(nanoseconds).isoformat())
         else:
             texts.append(None if value is None else str(value))

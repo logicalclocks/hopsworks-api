@@ -1325,7 +1325,10 @@ def test_blueprint_collision_preserves_local_work_before_copying(
 
 @pytest.mark.parametrize(
     "record",
-    [{"name": "sales", "id": 9}, {"name": "sales", "build": 31}],
+    [
+        {"name": "sales", "id": 9, "created": True},
+        {"name": "sales", "build": 31, "created": True},
+    ],
     ids=["recorded-id", "legacy-name"],
 )
 def test_semantic_teardown_deletes_deployed_outputs_and_retries_partial_failure(
@@ -1460,7 +1463,7 @@ def test_semantic_project_recreated_under_same_name_stops_before_app_delete(
     doc = {
         "layer": {"kind": "semantic"},
         "outputs": {
-            "semantic_project": {"name": "revenue", "id": 9},
+            "semantic_project": {"name": "revenue", "id": 9, "created": True},
             "app": {"name": "sales-chat"},
         },
     }
@@ -1580,8 +1583,8 @@ def test_partial_gold_cleanup_preserves_dimension_used_by_another_mart(
     assert events.count("fg dim_customer") == 1
 
 
-SALES_PROJECT = {"semantic_project": {"name": "sales", "id": 9}}
-CHURN_PROJECT = {"semantic_project": {"name": "churn", "id": 12}}
+SALES_PROJECT = {"semantic_project": {"name": "sales", "id": 9, "created": True}}
+CHURN_PROJECT = {"semantic_project": {"name": "churn", "id": 12, "created": True}}
 
 
 @pytest.mark.parametrize(
@@ -1603,21 +1606,30 @@ def test_full_cleanup_deletes_each_recorded_semantic_project(
 ):
     from unittest.mock import Mock
 
-    from hopsworks_common import client
-
     project = Mock()
     monkeypatch.setattr(session, "get_project", lambda ctx: project)
     api = project.get_semantic_layer_api.return_value
     ids = {"sales": 9, "churn": 12}
     api.get_project.side_effect = lambda name: SimpleNamespace(id=ids[name])
-
-    def path(project_id):
-        return ["project", 7, "semantic", "projects", project_id]
-
-    api._path.side_effect = path
-    transport = Mock()
-    monkeypatch.setattr(client, "_get_instance", lambda: transport)
     doc = {**recorded, "semantic_project": {"name": "draft"}}
     analytics.delete_assets(None, doc, [], [], whole_layer=True)
-    calls = transport._send_request.call_args_list
-    assert [call.args[1][-1] for call in calls] == deleted
+    assert [call.args[0] for call in api._delete_by_id.call_args_list] == deleted
+
+
+@pytest.mark.parametrize(
+    "record",
+    [{"name": "sales_orders", "id": 5}, {"name": "sales_orders", "build": 77}],
+    ids=["id", "build"],
+)
+def test_a_semantic_project_the_layer_reused_is_kept(monkeypatch, capsys, record):
+    from unittest.mock import Mock
+
+    project = Mock()
+    monkeypatch.setattr(session, "get_project", lambda ctx: project)
+    doc = {
+        "layer": {"kind": "gold"},
+        "marts": [{"name": "orders", "semantic_project": record}],
+    }
+    analytics.delete_assets(None, doc, [], [], whole_layer=True)
+    project.get_semantic_layer_api.return_value._delete_by_id.assert_not_called()
+    assert "kept semantic project sales_orders" in capsys.readouterr().err

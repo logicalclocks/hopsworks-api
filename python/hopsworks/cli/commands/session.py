@@ -232,6 +232,11 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _push_stamp() -> str:
+    """The time of a push, to the microsecond: the pod's ack echoes it, so each push needs its own."""
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
+
 def _local_away(slug: str) -> dict[str, str]:
     """Return ``{session_id: project}`` for sessions handed off from this directory.
 
@@ -540,7 +545,7 @@ def _build_manifest(
         "slug": slug,
         "cwd": str(Path.cwd()),
         "host": socket.gethostname(),
-        "pushed_at": _now(),
+        "pushed_at": _push_stamp(),
         "mode": mode,
         "model": model,
         "prompt": prompt,

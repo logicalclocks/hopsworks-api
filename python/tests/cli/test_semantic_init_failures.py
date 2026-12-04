@@ -168,7 +168,7 @@ def test_a_program_that_cannot_start_exits_as_in_a_shell(
     monkeypatch, error, found, code, message
 ):
     monkeypatch.setattr(semantic.subprocess, "run", mock.Mock(side_effect=error))
-    monkeypatch.setattr(semantic.shutil, "which", lambda _program: found)
+    monkeypatch.setattr(semantic.shutil, "which", lambda _program, mode: found)
     result = semantic._sh(["gh", "auth", "status"])
     assert result.returncode == code
     assert result.stderr == message

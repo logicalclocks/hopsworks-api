@@ -66,6 +66,38 @@ def test_inline_code_is_registered_from_a_source_file(fs):
     assert registered["transformation_function"].function_name == "plus_one"
 
 
+def test_inline_code_in_a_declared_encoding_keeps_its_text(fs):
+    code = (
+        "# coding: latin-1\n@udf(str)\ndef greet(value):\n    return 'café ' + value\n"
+    )
+    result = invoke("transformation", "create", "--code", code)
+    assert result.exit_code == 0, result.output
+    registered = fs.create_transformation_function.call_args.kwargs
+    assert "'café ' + value" in registered["transformation_function"]._function_source
+
+
+@pytest.mark.parametrize(
+    ("source", "staged"),
+    [
+        ("name = 'café'\r\n", "name = 'café'\r\n".encode()),
+        ("# coding: latin-1\nname = 'café'\n", "# coding: latin-1\nname = 'café'\n".encode("latin-1")),
+    ],
+    ids=["utf-8-with-crlf", "latin-1"],
+)  # fmt: skip
+def test_inline_code_is_staged_as_python_reads_it(source, staged):
+    from hopsworks.cli.commands import transformation
+
+    assert transformation._as_python_reads_it(source) == staged
+
+
+def test_inline_code_its_declared_encoding_cannot_hold_is_refused(fs):
+    code = "# coding: latin-1\n@udf(str)\ndef price(value):\n    return '€' + value\n"
+    result = invoke("transformation", "create", "--code", code)
+    assert result.exit_code == 1
+    assert "Invalid Python source" in result.output
+    fs.create_transformation_function.assert_not_called()
+
+
 def test_a_failed_registration_is_a_clean_error(fs):
     fs.create_transformation_function.side_effect = RuntimeError("exists")
     result = invoke("transformation", "create", "--code", _UDF)

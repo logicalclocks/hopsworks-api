@@ -209,6 +209,31 @@ def test_a_spark_job_without_a_usable_main_class_is_refused(
     dataset.upload.assert_not_called()
 
 
+@pytest.mark.parametrize("command", ["create", "deploy"])
+@pytest.mark.parametrize(
+    ("kind", "filename", "extra"),
+    [
+        ("PYSPARK", "train.jar", ["--main-class", "com.acme.Train"]),
+        ("PYSPARK", "train.jar", []),
+        ("SPARK", "train.py", []),
+    ],
+    ids=["pyspark-jar-with-a-class", "pyspark-jar", "spark-script"],
+)
+def test_a_spark_job_of_the_other_spark_type_is_refused(
+    mock_project, tmp_path, monkeypatch, command, kind, filename, extra
+):
+    """The backend takes the type from the entry class, so it would record the other type."""
+    result, writes, dataset = _submit_spark_job(
+        mock_project, tmp_path, monkeypatch, command, kind, filename, extra, {}
+    )
+    assert result.exit_code == 2, result.output
+    assert (
+        "A PYSPARK application is a .py or .ipynb file, and a SPARK one a .jar file."
+    ) in result.output
+    assert writes == []
+    dataset.upload.assert_not_called()
+
+
 def _materialization_job(mock_project, last_status: str) -> Job:
     """A materialization job whose last execution ended in `last_status`, and whose next one is 16."""
     job = Job(1, "events_offline_fg_materialization", 0, {}, "PYTHON", "user")

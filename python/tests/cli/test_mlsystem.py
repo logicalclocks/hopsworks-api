@@ -270,6 +270,7 @@ def test_a_failed_delete_keeps_the_system_registered_and_a_rerun_finishes(
         return "deleted"
 
     monkeypatch.setattr(teardown.Deleter, "delete", delete)
+    monkeypatch.setattr(ml_system_api, "_list", lambda factory=None: SYSTEMS[:1])
     monkeypatch.setattr(ml_system_api, "_remove", removed.append)
     args = ["factory", "system", "delete", "7", "--assets", "--yes"]
     first = CliRunner().invoke(cli, args)
@@ -600,7 +601,9 @@ def test_register_keeps_the_recorded_factory_unless_another_is_named(
     (tmp_path / "system.yaml").write_text(
         "factory: {name: telco, version: 3, digest: abc}\n"
     )
-    monkeypatch.setattr(mlsystem, "code_location", lambda path, project: str(path))
+    monkeypatch.setattr(
+        mlsystem, "code_location", lambda path, project: "/Projects/p/Users/u/telco"
+    )
     sent = mock.Mock(return_value={})
     monkeypatch.setattr(ml_system_api, "_register", sent)
     mlsystem.register(mock.Mock(), tmp_path, "Telco", given)

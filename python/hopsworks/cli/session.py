@@ -11,7 +11,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 import click
-from hopsworks.cli import auth, config
+from hopsworks.cli import auth, config, output
 
 
 if TYPE_CHECKING:
@@ -124,7 +124,12 @@ def get_accessible_feature_stores(ctx: click.Context) -> list[Any]:
 
     try:
         stores = FeatureStoreApi()._get_all()
-    except Exception:  # noqa: BLE001 - degrade to just the project store
+    except Exception as exc:  # noqa: BLE001 - degrade to just the project store
+        output.warn(
+            "Could not list the feature stores shared with this project (%s); "
+            "only its own is used.",
+            exc,
+        )
         stores = [own]
     own_id = getattr(own, "id", None)
     ordered = [own] + [s for s in stores if getattr(s, "id", None) != own_id]

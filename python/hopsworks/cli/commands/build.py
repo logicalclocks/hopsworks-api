@@ -95,7 +95,8 @@ class _Prefetch(threading.Thread):
         cfg = session.get_config(ctx)
         self.host = cfg.host or ""
         self.project = cfg.project or ""
-        self.feature_groups: list[tuple[str, int]] = []
+        # Each feature group's name, version, and the shared store it is in, None in the project's own.
+        self.feature_groups: list[tuple[str, int, str | None]] = []
         self.error: str | None = None
 
     def run(self) -> None:
@@ -103,9 +104,12 @@ class _Prefetch(threading.Thread):
             session.require_auth(self.ctx)
             project = session.get_project(self.ctx)
             self.project = self.project or getattr(project, "name", "")
-            for fs in session.get_accessible_feature_stores(self.ctx):
+            stores = session.get_accessible_feature_stores(self.ctx)
+            for index, fs in enumerate(stores):
+                # The project's own store comes first.
+                store = fs.name if index else None
                 for fg in fs.get_feature_groups():
-                    self.feature_groups.append((fg.name, fg.version))
+                    self.feature_groups.append((fg.name, fg.version, store))
         except (Exception, SystemExit) as exc:  # noqa: BLE001 - reported, not fatal
             self.error = str(exc)
 
@@ -544,15 +548,13 @@ def _data(ctx: click.Context, system: _System, prefetch: _Prefetch) -> None:
         "Generate synthetic data",
         "Add a new data source",
     ]
-    options = [f"{name} v{version}" for name, version in groups] + extra
-    default = [i for i, (name, _) in enumerate(groups) if name in suggested]
+    options = [_group_label(*group) for group in groups] + extra
+    default = [i for i, (name, _, _) in enumerate(groups) if name in suggested]
     if not groups:
         default = [len(options) - 2]
     for i in _choose_many("Which data should it learn from?", options, default):
         if i < len(groups):
-            name, version = groups[i]
-            source = {"name": name, "kind": "feature_group", "version": version}
-            source["status"] = "present"
+            source = _feature_group_source(*groups[i])
         elif options[i] == extra[0]:
             source = _files(system)
         elif options[i] == extra[1]:
@@ -563,6 +565,21 @@ def _data(ctx: click.Context, system: _System, prefetch: _Prefetch) -> None:
                 continue
         system.put("requirements.data_sources", source, append=True)
     system.save()
+
+
+def _group_label(name: str, version: int, store: str | None) -> str:
+    """A feature group as the data question offers it, with the shared store it is in."""
+    label = f"{name} v{version}"
+    return f"{label} in {store}" if store else label
+
+
+def _feature_group_source(name: str, version: int, store: str | None) -> dict:
+    """A feature group as `requirements.data_sources` records it, with the shared store it is in."""
+    source = {"name": name, "kind": "feature_group", "version": version}
+    if store:
+        source["feature_store"] = store
+    source["status"] = "present"
+    return source
 
 
 def _files(system: _System) -> dict:

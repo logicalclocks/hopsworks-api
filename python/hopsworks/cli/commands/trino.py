@@ -19,6 +19,7 @@ import math
 from typing import TYPE_CHECKING, Any
 
 import click
+import requests
 from hopsworks.cli import output, session
 
 
@@ -63,9 +64,26 @@ def _connect(ctx: click.Context, catalog: str | None, schema: str | None) -> Any
     cfg = session.get_config(ctx)
     verify = cfg.hostname_verification if cfg.hostname_verification_explicit else True
     try:
-        return api.connect(catalog=cat, schema=sch, verify=verify)
+        http = _VerifyingSession()
+        http.verify = api._get_ca_chain_path(verify)
+        return api.connect(catalog=cat, schema=sch, verify=verify, http_session=http)
     except Exception as exc:  # noqa: BLE001 - SDK raises a mix of types
         raise click.ClickException(f"Trino connect failed: {exc}") from exc
+
+
+class _VerifyingSession(requests.Session):
+    """A session whose own `verify` wins over REQUESTS_CA_BUNDLE, as a request's `verify` does.
+
+    The Trino client sets `verify` only on its session, and requests lets REQUESTS_CA_BUNDLE replace a session's `verify`, so `--no-verify` would verify again.
+    """
+
+    def merge_environment_settings(self, url, proxies, stream, verify, cert):
+        settings = super().merge_environment_settings(
+            url, proxies, stream, verify, cert
+        )
+        if verify is None:
+            settings["verify"] = self.verify
+        return settings
 
 
 def _column_names(cursor: Any) -> list[str]:
