@@ -777,6 +777,7 @@ class ModelServing:
                 own, so code always wins over it.
                 When omitted, an agent that builds an `AgentApp` and has no stored policy gets one with every tier on: working memory, long-term memory with search, and short-term memory folded by the model provider its code uses.
                 The provider is the framework's own for `openai_agents` and `claude_agents`, and otherwise the single one of OpenAI and Anthropic the source imports.
+                An agent that runs in a Claude session kept on HopsFS (`ctx.claude_session()`) gets no summarizer, since the session carries the conversation.
                 No summarizer is set when the provider is unclear or the source points a client at an endpoint of its own (`base_url`, Azure, Bedrock, Vertex), so a summary is never sent somewhere the agent's own calls do not go; name one in a [`DeploymentMemoryConfig`][hsml.deployment_memory_config.DeploymentMemoryConfig] then.
                 A git source is not read: it gets the default only when `chat_config` names the `hopsworks` contract, and without a summarizer.
                 A redeploy that omits it keeps the stored policy, one that switches memory off included.
@@ -1368,10 +1369,20 @@ def _build_and_install_package(ds_api, env, package_dir: str, agent_dir: str) ->
 
         runner_local = os.path.join(build_dir, "runner.py")
         with open(runner_local, "w") as f:
-            f.write(
-                f"import runpy\nrunpy.run_module({module_name!r}, run_name='__main__')\n"
-            )
+            f.write(_runner_source(module_name))
         return ds_api.upload(runner_local, agent_dir, overwrite=True)
+
+
+def _runner_source(module_name: str) -> str:
+    """The script a package agent runs as: its package's `__main__.py`, as `python -m` would run it.
+
+    `alter_sys=True` registers the running `__main__.py` as `sys.modules["__main__"]`, as `python -m` does.
+    Without it the module is in no `sys.modules` entry, so a name it imported before building the `AgentApp` (Claude's `query`) is never reached when tracing rebinds early imports.
+    """
+    return (
+        "import runpy\n"
+        f"runpy.run_module({module_name!r}, run_name='__main__', alter_sys=True)\n"
+    )
 
 
 def _find_runnable_module(wheel_path: str) -> str:
@@ -1629,6 +1640,43 @@ def _imported_modules(node: ast.AST) -> list[str]:
     return []
 
 
+def _calls_claude_session(node: ast.AST) -> bool:
+    """Whether a function calls a handler context's `claude_session`.
+
+    Called on one of the function's parameters, as `ctx.claude_session()`, or handed by it to a call, as `to_thread(ctx.claude_session)`.
+    An attribute of that name read off anything else, or only read, is not the helper.
+    """
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return False
+    arguments = node.args
+    params = {
+        a.arg
+        for a in (
+            *arguments.posonlyargs,
+            *arguments.args,
+            *arguments.kwonlyargs,
+            *(x for x in (arguments.vararg, arguments.kwarg) if x is not None),
+        )
+    }
+
+    def is_helper(value: ast.AST) -> bool:
+        return (
+            isinstance(value, ast.Attribute)
+            and value.attr == "claude_session"
+            and isinstance(value.value, ast.Name)
+            and value.value.id in params
+        )
+
+    for inner in ast.walk(node):
+        if isinstance(inner, ast.Call) and (
+            is_helper(inner.func)
+            or any(is_helper(a) for a in inner.args)
+            or any(is_helper(k.value) for k in inner.keywords)
+        ):
+            return True
+    return False
+
+
 def _detect_summarizer_provider(entry_abs: str, framework: str | None) -> str | None:
     """The provider that may fold a local agent's conversation summary by default.
 
@@ -1636,8 +1684,10 @@ def _detect_summarizer_provider(entry_abs: str, framework: str | None) -> str | 
     The provider is the one the framework is tied to, or else the single one of OpenAI and Anthropic the source imports; two detect none rather than one picked.
     A summarizer builds a client of its own for that provider's public API, so this fails closed: a source that points a client anywhere else, unpacks a client's arguments where they cannot be read, routes through a proxy library, or has a module that cannot be read detects none.
     A missing summarizer only keeps turns verbatim; a wrong one sends the conversation to a service the agent itself does not use.
+    An agent that runs in a Claude session kept on HopsFS (`ctx.claude_session()`) gets none: the session carries the conversation and the CLI compacts it itself, so a summary would be paid for and never read.
     """
     providers = set()
+    reads_claude_session = imports_claude_sdk = False
     for path in _agent_source_files(entry_abs):
         tree = _parse_source(path)
         if tree is None:
@@ -1645,10 +1695,20 @@ def _detect_summarizer_provider(entry_abs: str, framework: str | None) -> str | 
         for node in ast.walk(tree):
             if _routes_elsewhere(node):
                 return None
+            if _calls_claude_session(node):
+                reads_claude_session = True
             for module in _imported_modules(node):
+                if module == "claude_agent_sdk" or module.startswith(
+                    "claude_agent_sdk."
+                ):
+                    imports_claude_sdk = True
                 for prefix, provider in _LLM_PROVIDER_IMPORTS.items():
                     if module == prefix or module.startswith(prefix + "."):
                         providers.add(provider)
+    if reads_claude_session and (
+        framework == "claude_agents" or (framework is None and imports_claude_sdk)
+    ):
+        return None
     if framework in _AGENT_FRAMEWORK_PROVIDERS:
         return _AGENT_FRAMEWORK_PROVIDERS[framework]
     return providers.pop() if len(providers) == 1 else None

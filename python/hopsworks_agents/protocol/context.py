@@ -14,9 +14,12 @@ SSE.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
+import threading
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 from hopsworks_apigen import public
@@ -26,6 +29,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, MutableMapping
 
     from .evaluation import EvalTrial
+    from .harness_sessions import ClaudeSession
     from .memory import ChatMemory, Turn
     from .models import ChatRequest, ResumeAnswer
 
@@ -174,6 +178,21 @@ class HandlerContext:
             answer.interrupt_id: answer for answer in getattr(request, "resume", [])
         }
         self._interrupts_asked = 0
+        # The Claude sessions this turn ran in, copied to HopsFS when it ends.
+        # With what each restored, and when its content was first written.
+        self._claude_sessions: dict[str, tuple[Any, float | None]] = {}
+        # Sessions of an agent without memory: run once, then dropped.
+        self._ephemeral_claude_sessions: set[str] = set()
+        # Set when the turn has ended and its sessions were saved or released:
+        # a handler still running after a hang-up then opens no session, since
+        # nothing would save or release it. Read and set under the lock.
+        self._claude_sessions_closed = False
+        self._claude_sessions_lock = threading.Lock()
+        # Set while no `def` handler of this turn runs in a worker thread: its
+        # sessions are saved only once it has returned, since a client that
+        # hangs up does not stop the thread or the CLI it is running.
+        self._handler_returned = threading.Event()
+        self._handler_returned.set()
 
     @property
     def history(self) -> list[Turn]:
@@ -476,6 +495,187 @@ class HandlerContext:
         list and came back from their episodic search as things they had said.
         """
         return self.conversation_id if self._in_trial else self.subject
+
+    @public
+    def claude_session(self, *, cwd: str | None = None) -> ClaudeSession:
+        """This conversation's Claude Agent SDK session, kept on HopsFS between turns.
+
+        The Claude CLI keeps a session as a file on the pod's disk, which a restart, a scale to zero or a new revision starts without.
+        This gives the conversation a session id of its own, puts its latest transcript back from HopsFS before the turn, and copies it to HopsFS when the turn ends.
+        Deleting the conversation deletes the transcript too, and the deployment's message retention applies to it.
+
+        Spread the result's `options` into the `ClaudeAgentOptions` of the `query()` that answers the user, and only that one.
+        A nested `query()`, such as an analyst the coordinator calls as a tool, runs in a session of its own.
+        When the result's `resumed` is false, give the model `history` in the prompt: the session has none of the earlier turns.
+
+        An agent without memory gets a new session every turn, kept nowhere, so it stays stateless.
+
+        Example:
+            ```python
+            session = await asyncio.to_thread(ctx.claude_session)
+            options = ClaudeAgentOptions(**session.options, system_prompt=SYSTEM, tools=[])
+            prompt = request.text if session.resumed else with_history(ctx.history, request.text)
+            async for message in query(prompt=prompt, options=options):
+                ...
+            ```
+
+        Parameters:
+            cwd: The working directory the CLI runs in, when the agent sets one; it is then part of `options`, so do not pass `cwd` to `ClaudeAgentOptions` as well.
+
+        Returns:
+            The session, with the options to run in it and whether it carries the earlier turns.
+
+        Raises:
+            AgentError: The stored transcript exists but could not be read (status 503, retryable); answering without it would lose the conversation.
+                Also when the conversation is still answering an earlier message (status 409, retryable), or when the turn has already ended, such as after the client hung up (status 409).
+        """
+        import uuid
+
+        from .harness_sessions import (
+            ClaudeSession,
+            SessionUnavailable,
+            _claim,
+            _conversation_session_id,
+            _release,
+            _restore,
+        )
+        from .models import AgentError
+
+        turn_over = AgentError(
+            "This turn has ended; its session is no longer open.",
+            code="turn_ended",
+            status_code=409,
+        )
+        if self.memory is None:
+            session_id = str(uuid.uuid4())
+            with self._claude_sessions_lock:
+                if self._claude_sessions_closed:
+                    raise turn_over
+                self._ephemeral_claude_sessions.add(session_id)
+            return ClaudeSession(session_id, False, cwd)
+        if self._claude_sessions_closed:
+            raise turn_over
+        session_id = _conversation_session_id(self.conversation_id, self._private)
+        if session_id in self._claude_sessions:
+            # Asked again in the same turn: the same session, restored once.
+            return ClaudeSession(
+                session_id, self._claude_sessions[session_id][0].resumed, cwd
+            )
+        if not _claim(session_id):
+            # Two CLI processes on one transcript would interleave their turns
+            # in the copy that is saved.
+            raise AgentError(
+                "This conversation is still answering an earlier message; "
+                "try again when it is done.",
+                code="conversation_busy",
+                status_code=409,
+                retryable=True,
+            )
+        retention = self._message_retention()
+        try:
+            opened = _restore(session_id, retention, cwd)
+        except SessionUnavailable as err:
+            _release(session_id)
+            self.logger.warning("Claude session unavailable: %s", err)
+            raise AgentError(
+                "This conversation's session could not be read; try again.",
+                code="session_unavailable",
+                status_code=503,
+                retryable=True,
+            ) from err
+        except BaseException:
+            _release(session_id)
+            raise
+        # A session that resumed nothing may still be given the history in its
+        # prompt, so its content is as old as the oldest message memory holds:
+        # its retention runs from then, not from this turn.
+        first_written = (
+            self._oldest_message_time()
+            if not opened.resumed and retention is not None
+            else None
+        )
+        with self._claude_sessions_lock:
+            if not self._claude_sessions_closed:
+                self._claude_sessions[session_id] = (opened, first_written)
+                return ClaudeSession(session_id, opened.resumed, cwd)
+        # The turn ended while the session was restored: it would stay claimed,
+        # and every later turn of the conversation on this pod refused.
+        _release(session_id)
+        raise turn_over
+
+    def _oldest_message_time(self) -> float | None:
+        """When the oldest message memory holds for this conversation was written, None when it cannot say."""
+        from .scope import _scoped, _ScopedMemory
+
+        memory, key = self.memory, self.conversation_id
+        if isinstance(memory, _ScopedMemory):
+            # Past the wrapper: transcript() is not scoped by it.
+            memory, key = memory._inner, _scoped(key)
+        transcript = getattr(memory, "transcript", None)
+        if transcript is None:
+            return None
+        try:
+            rows = transcript(key)
+        except Exception:  # noqa: BLE001 -- retention then runs from this turn
+            self.logger.warning(
+                "Could not read when this conversation started", exc_info=True
+            )
+            return None
+        times = []
+        for row in rows:
+            created = row.get("created_at") if isinstance(row, dict) else None
+            if not isinstance(created, str):
+                continue
+            with contextlib.suppress(ValueError):
+                moment = datetime.fromisoformat(created)
+                if moment.tzinfo is None:
+                    moment = moment.replace(tzinfo=timezone.utc)
+                times.append(moment.timestamp())
+        return min(times) if times else None
+
+    def _message_retention(self) -> int | None:
+        """How many days the memory keeps a message, which the session transcript follows."""
+        days = getattr(self.memory, "_message_retention", None)
+        return days if isinstance(days, int) else None
+
+    def _close_claude_sessions_if_none(self) -> bool:
+        """End the turn's sessions when it opened none, so a handler still running opens none after this; whether it did."""
+        with self._claude_sessions_lock:
+            if self._claude_sessions or self._ephemeral_claude_sessions:
+                return False
+            self._claude_sessions_closed = True
+            return True
+
+    def _save_claude_sessions(self) -> None:
+        """Copy every session this turn ran in to HopsFS, and drop the ones kept nowhere."""
+        from .harness_sessions import _discard_ephemeral, _release, _save
+
+        retention = self._message_retention()
+        with self._claude_sessions_lock:
+            self._claude_sessions_closed = True
+            sessions, self._claude_sessions = self._claude_sessions, {}
+            ephemeral, self._ephemeral_claude_sessions = (
+                self._ephemeral_claude_sessions,
+                set(),
+            )
+        for session_id, (opened, first_written) in sorted(sessions.items()):
+            try:
+                _save(session_id, opened, first_written, retention)
+            finally:
+                _release(session_id)
+        for session_id in sorted(ephemeral):
+            _discard_ephemeral(session_id)
+
+    def _release_claude_sessions(self) -> None:
+        """Give up this turn's sessions without saving them, for a handler that is still running."""
+        from .harness_sessions import _release
+
+        with self._claude_sessions_lock:
+            self._claude_sessions_closed = True
+            sessions, self._claude_sessions = self._claude_sessions, {}
+            self._ephemeral_claude_sessions = set()
+        for session_id in sessions:
+            _release(session_id)
 
     @public
     def system_context(

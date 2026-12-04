@@ -316,6 +316,33 @@ embed = load_sentence_transformer("all-MiniLM-L6-v2")  # from the registry, the 
 tools use. An unregistered model still comes from the hub, with a warning;
 `fallback=False` makes it an error for pods that must stay offline.
 
+### Claude Agent SDK sessions kept on HopsFS
+
+The Claude CLI keeps a session as a transcript on the pod's disk, which a restart or a scale to zero loses.
+`ctx.claude_session()` gives each conversation a session id of its own and keeps its transcript on HopsFS, under `Resources/agent_sessions/<deployment id>/<session id>/`; the deployment's folder is readable by the deployment's owner alone.
+It puts the latest transcript back before the turn, and `AgentApp` saves it when the turn ends, failed turns included, as the next numbered commit after the one the turn restored.
+HopsFS publishes a commit with a rename that fails when it already exists, so of two replicas answering the same conversation at once exactly one save is kept; the other turn is logged and stays in managed memory only.
+Deleting the conversation publishes a deletion marker and removes the copies, so a turn running at the time cannot bring it back.
+The message retention applies from when the session's oldest content was written, including history given to a session that resumed nothing, and expired sessions are erased hourly from startup on; a stopped deployment erases them when it starts.
+Each commit carries its expiry, so a deployment redeployed without memory still erases them.
+Deleting the deployment removes its folder, `Resources/agent_sessions/<deployment id>/` (the backend does it, since no pod is left).
+A second turn of a conversation that is still answering on the same pod is refused with a retryable 409 (`conversation_busy`).
+An agent without memory gets a new session each turn that is kept nowhere.
+A stored transcript that cannot be read fails the turn with a retryable 503 (`session_unavailable`).
+
+```python
+session = await asyncio.to_thread(ctx.claude_session)
+options = ClaudeAgentOptions(**session.options, system_prompt=SYSTEM, tools=[])
+prompt = request.text if session.resumed else with_history(await ctx.ahistory(), request.text)
+async for message in query(prompt=prompt, options=options):
+    ...
+```
+
+Use the options for the `query()` that answers the user only: a nested one (an analyst called as a tool) is a run of its own.
+`resumed` is false on a first turn and when the transcript was lost, and then the history goes in the prompt instead.
+Without a HopsFS mount (an agent run locally) the transcripts stay on local disk.
+A deployment that calls `claude_session()` gets no summarizer by default, since the session carries the conversation.
+
 ### Telling the traces who a conversation was with
 
 An agent that asks for a customer key learns who it is talking to *during* the
