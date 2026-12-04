@@ -5,6 +5,9 @@ from typing import Any
 class UnsupportedByRust(NotImplementedError):
     """The data or schema is outside what the native encoder reproduces byte for byte."""
 
+class ConnectTimeout(TimeoutError):
+    """The connection to the online store could not be made in time."""
+
 class EncodedRows(Iterator[tuple[list[bytes], list[str]]]):
     """The encoded rows of one write, in chunks of `(payloads, keys)`."""
 
@@ -95,8 +98,8 @@ class RestClient:
     ) -> Any:
         """Read the feature vectors of `entries`, a list of key dictionaries or one for a single vector.
 
-        Returns the vectors read by position (a row is `None` where `drop_missing` drops it), a pyarrow RecordBatch of them with `arrow`, the response body as `bytes` when its rows cannot be read by position, or `(status, body)` for a response other than 200.
-        Raises `UnsupportedByRust` for a key value it does not encode as the Python client would, `TimeoutError` and `ConnectionError`.
+        Returns the vectors read by position (a row is `None` where `drop_missing` drops it), a pyarrow RecordBatch of them with `arrow`, the response body as `bytes` when its rows cannot be read by position, or `(status, body, headers)` for a response other than 200.
+        Raises `UnsupportedByRust` for a key value it does not encode as the Python client would, `ConnectTimeout` when it could not connect in time, `TimeoutError` when the call ran out of time after, and `ConnectionError`.
         """
 
 def encode_rows(

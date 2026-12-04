@@ -118,7 +118,8 @@ def _get_kafka_resources(
     Producer, dict[str, bytes], dict[str, Callable[..., bytes]], Callable[..., bytes] :
 ]:
     # this function is a caching wrapper around _init_kafka_resources
-    if feature_group._multi_part_insert and feature_group._kafka_producer:
+    # `is not None`: a producer with an empty queue has a length of 0.
+    if feature_group._multi_part_insert and feature_group._kafka_producer is not None:
         return (
             feature_group._kafka_producer,
             feature_group._kafka_headers,
@@ -606,7 +607,12 @@ def _native_delivery_errors(progress_bar: tqdm | None = None):
     except hopsworks_native.KafkaDeliveryError as e:
         if progress_bar is not None:
             progress_bar.colour = "RED"
-        raise FeatureStoreException(str(e)) from e
+        message, code = e.args
+        exception = FeatureStoreException(message)
+        if code is not None and HAS_CONFLUENT_KAFKA:
+            # As `_delivery_error`, so that a caller branching on the error code still can.
+            raise exception from KafkaException(KafkaError(code))
+        raise exception from e
 
 
 def _progress_callback(progress_bar: tqdm | None) -> Callable[[int], None] | None:
@@ -670,6 +676,9 @@ def _dataframe_to_arrow(
         field["name"]: field["type"]
         for field in json.loads(feature_group.avro_schema)["fields"]
     }
+    if any(name not in dataframe.columns for name in feature_group.primary_key):
+        # The row loop raises KeyError for it.
+        return None
     names = feature_group.primary_key if primary_key_only else list(fields)
     names = [name for name in names if name in dataframe.columns]
     is_pandas = HAS_PANDAS and isinstance(dataframe, pd.DataFrame)
@@ -681,6 +690,16 @@ def _dataframe_to_arrow(
             for name in names
         )
     ):
+        return None
+    if is_pandas and any(
+        dataframe[name].dtype == object
+        and _is_avro_bytes(fields[name])
+        and not all(
+            isinstance(v, (bytes, bytearray)) or v is None for v in dataframe[name]
+        )
+        for name in names
+    ):
+        # fastavro refuses a str for bytes, where pyarrow would encode it.
         return None
     try:
         if is_pandas:
@@ -710,6 +729,18 @@ def _dataframe_to_arrow(
     ):
         # The row loop keys a row with str() of the objects in the column, which pyarrow's values do not always spell back: datetimes with offsets, a date written to a date feature, or a str enum, whose str() is its name.
         return None
+    if is_pandas and any(
+        isinstance(dataframe[name].dtype, pd.CategoricalDtype)
+        and not all(
+            type(c) in (str, int, float, bool) for c in dataframe[name].dtype.categories
+        )
+        for name in feature_group.primary_key
+    ):
+        # The same for the categories of a categorical key, such as str enums.
+        return None
+    if any(_has_naive_nested_timestamp(field.type) for field in table.schema):
+        # fastavro writes a datetime without a timezone in the client's local time, and the row loop leaves one inside an array or a struct as it is.
+        return None
     if primary_key_only:
         # An absent complex feature is an error, as it is for `_encode_complex_features`, but a delete fills it with None.
         for name in feature_group.get_complex_features():
@@ -721,7 +752,9 @@ def _dataframe_to_arrow(
 def _pandas_column_to_arrow(series: pd.Series, avro_type: Any) -> pa.Array:
     import pyarrow as pa
 
-    if isinstance(series.dtype, pd.ArrowDtype):
+    # pandas 1.5 added ArrowDtype.
+    arrow_dtype = getattr(pd, "ArrowDtype", None)
+    if arrow_dtype is not None and isinstance(series.dtype, arrow_dtype):
         # Already Arrow. Taken through Python objects, its nulls become pd.NA, which pyarrow refuses for a list or a map.
         return pa.array(series.array)
     map_type = _arrow_map_type(avro_type)
@@ -743,6 +776,41 @@ def _pandas_column_to_arrow(series: pd.Series, avro_type: Any) -> pa.Array:
         # pyarrow reads NaN as null when converting from pandas, but the row loop hands fastavro a NaN, which it writes as one.
         return pa.array(series.to_numpy(), from_pandas=False)
     return pa.Array.from_pandas(series)
+
+
+def _is_avro_bytes(avro_type: Any) -> bool:
+    branches = avro_type if isinstance(avro_type, list) else [avro_type]
+    return any(
+        branch == "bytes"
+        or (
+            isinstance(branch, dict)
+            and branch.get("type") == "bytes"
+            and "logicalType" not in branch
+        )
+        for branch in branches
+    )
+
+
+def _has_naive_nested_timestamp(arrow_type: pa.DataType, nested: bool = False) -> bool:
+    import pyarrow as pa
+
+    if pa.types.is_timestamp(arrow_type):
+        return nested and arrow_type.tz is None
+    if pa.types.is_map(arrow_type):
+        return _has_naive_nested_timestamp(
+            arrow_type.key_type, True
+        ) or _has_naive_nested_timestamp(arrow_type.item_type, True)
+    if (
+        pa.types.is_list(arrow_type)
+        or pa.types.is_large_list(arrow_type)
+        or pa.types.is_fixed_size_list(arrow_type)
+    ):
+        return _has_naive_nested_timestamp(arrow_type.value_type, True)
+    if pa.types.is_struct(arrow_type):
+        return any(
+            _has_naive_nested_timestamp(field.type, True) for field in arrow_type
+        )
+    return False
 
 
 def _is_avro_date(avro_type: Any) -> bool:

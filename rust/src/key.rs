@@ -31,7 +31,7 @@ use arrow::datatypes::{
     DataType, Date32Type, Date64Type, Int64Type, TimeUnit, TimestampMicrosecondType,
     TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UInt64Type,
 };
-use chrono::{DateTime, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, NaiveDate, Offset, TimeZone, Utc};
 
 use crate::{Result, unsupported};
 
@@ -208,7 +208,8 @@ impl KeyColumn {
     }
 }
 
-// datetime.__str__: "YYYY-MM-DD HH:MM:SS[.ffffff]+HH:MM".
+// datetime.__str__: "YYYY-MM-DD HH:MM:SS[.ffffff]+HH:MM[:SS]", the seconds of the offset only when
+// it has some, as historical local mean times do.
 fn push_python_datetime<T: TimeZone>(datetime: &DateTime<T>, key: &mut String)
 where
     T::Offset: std::fmt::Display,
@@ -218,7 +219,13 @@ where
     if micros != 0 {
         let _ = write!(key, ".{micros:06}");
     }
-    let _ = write!(key, "{}", datetime.format("%:z"));
+    let offset = datetime.offset().fix().local_minus_utc();
+    let sign = if offset < 0 { '-' } else { '+' };
+    let offset = offset.unsigned_abs();
+    let _ = write!(key, "{sign}{:02}:{:02}", offset / 3600, offset / 60 % 60);
+    if !offset.is_multiple_of(60) {
+        let _ = write!(key, ":{:02}", offset % 60);
+    }
 }
 
 #[cfg(test)]
@@ -298,5 +305,27 @@ mod tests {
         );
         assert_eq!(key_of(&batch, &["zoned"], 0), "2024-01-02 04:04:05+01:00");
         assert_eq!(key_of(&batch, &["day"], 0), "2024-01-02");
+    }
+
+    #[test]
+    fn an_offset_with_seconds_keeps_them() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "zoned",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("Africa/Monrovia".into())),
+            false,
+        )]));
+        // 1971-06-01 00:00:00 UTC, when Monrovia's offset was -00:44:30.
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(
+                TimestampMicrosecondArray::from(vec![44_582_400_000_000])
+                    .with_timezone("Africa/Monrovia"),
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            key_of(&batch, &["zoned"], 0),
+            "1971-05-31 23:15:30-00:44:30"
+        );
     }
 }

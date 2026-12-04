@@ -23,6 +23,7 @@ import math
 from datetime import date, datetime
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+import requests
 from hopsworks_common.client import online_store_rest_client
 from hopsworks_common.core import native
 from hsfs import training_dataset_feature as td_feature_mod
@@ -568,11 +569,12 @@ class OnlineStoreRestClientEngine:
 
         It takes one of the client's `max_connections` connection slots, as the urllib3 path does, and its time goes against the same deadline.
 
-        Returns `_NOT_NATIVE` when hopsworks-native is not in use, refuses a key value or cannot reach the server.
+        Returns `_NOT_NATIVE` when hopsworks-native is not in use, refuses a key value, or cannot reach the server in a call without `timeout`.
         The caller then sends the request through urllib3, which reports a failure as it always has.
 
         Raises:
-            TimeoutError: The call ran out of `timeout`, as from the urllib3 path.
+            TimeoutError: The call ran out of `timeout`, as from the urllib3 path: `requests.exceptions.ConnectTimeout` while connecting, `requests.exceptions.ReadTimeout` after.
+            requests.exceptions.ConnectionError: The server could not be reached in a call with `timeout`, which leaves no time to try urllib3.
             hopsworks.client.exceptions.RestAPIError: The server answered with a status other than 200, as from the urllib3 path.
         """
         rest = online_store_rest_client._get_instance()
@@ -599,13 +601,21 @@ class OnlineStoreRestClientEngine:
                         # Without a caller's timeout, the native client bounds each connection attempt and read with the configured one.
                         timeout=remaining() if whole_call else None,
                     )
+            except hopsworks_native.ConnectTimeout as e:
+                raise online_store_rest_client._OnlineStoreConnectTimeout(str(e)) from e
             except TimeoutError as e:
                 raise online_store_rest_client._OnlineStoreTimeout(str(e)) from e
-            except (ConnectionError, hopsworks_native.UnsupportedByRust) as e:
+            except ConnectionError as e:
+                if whole_call:
+                    # Sending again would run past the caller's deadline; urllib3 does not retry either.
+                    raise requests.exceptions.ConnectionError(str(e)) from e
+                _logger.debug("Reading through urllib3: %s", e)
+                return _NOT_NATIVE
+            except hopsworks_native.UnsupportedByRust as e:
                 _logger.debug("Reading through urllib3: %s", e)
                 return _NOT_NATIVE
         if isinstance(result, tuple):
-            status, body = result
+            status, body, headers = result
             api = self._online_store_rest_client_api
             endpoint = (
                 api.SINGLE_VECTOR_ENDPOINT
@@ -614,7 +624,7 @@ class OnlineStoreRestClientEngine:
             )
             # Raises the RestAPIError the urllib3 path raises, rather than sending the request again.
             api._handle_rdrs_feature_store_response(
-                rest._native_response([endpoint], status, body)
+                rest._native_response([endpoint], status, body, headers)
             )
         if not isinstance(result, bytes):
             return result

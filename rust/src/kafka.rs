@@ -36,7 +36,8 @@ pub enum ProduceError {
     /// librdkafka refused the configuration; hopsworks-api produces with confluent-kafka instead.
     Config(String),
     /// A row was not delivered, or librdkafka refused to produce it: the write is incomplete.
-    Delivery(String),
+    /// Carries librdkafka's error code, which confluent-kafka's `KafkaError.code()` gives.
+    Delivery(String, Option<i32>),
     /// Rows were still undelivered when the flush timed out.
     Timeout(String),
     /// The progress callback asked to stop.
@@ -47,7 +48,7 @@ impl std::fmt::Display for ProduceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ProduceError::Config(message)
-            | ProduceError::Delivery(message)
+            | ProduceError::Delivery(message, _)
             | ProduceError::Timeout(message) => f.write_str(message),
             ProduceError::Stopped => f.write_str("stopped"),
         }
@@ -61,19 +62,18 @@ impl std::error::Error for ProduceError {}
 pub struct Deliveries {
     delivered: AtomicU64,
     failed: AtomicU64,
-    first_error: Mutex<Option<String>>,
+    first_error: Mutex<Option<(String, Option<i32>)>>,
 }
 
 impl ClientContext for Deliveries {
     // confluent-kafka leaves librdkafka's own log callback in place, which writes to stderr; the
-    // rdkafka crate hands the lines to the `log` crate, which nothing here reads.
+    // rdkafka crate hands the lines to the `log` crate, which nothing here reads. librdkafka calls
+    // this only for lines within `log_level` (see `log_level`).
     fn log(&self, level: RDKafkaLogLevel, fac: &str, log_message: &str) {
-        if (level as i32) <= RDKafkaLogLevel::Warning as i32 {
-            eprintln!(
-                "%{}|{}|hopsworks-native| {}",
-                level as i32, fac, log_message
-            );
-        }
+        eprintln!(
+            "%{}|{}|hopsworks-native| {}",
+            level as i32, fac, log_message
+        );
     }
 
     // librdkafka also logs what it reports as an error event, so this would print it twice.
@@ -92,10 +92,9 @@ impl ProducerContext for Deliveries {
                 self.failed.fetch_add(1, Ordering::Relaxed);
                 let mut first_error = self.first_error.lock().unwrap();
                 if first_error.is_none() {
-                    *first_error = Some(delivery_error(
-                        error,
-                        message.topic(),
-                        Some(message.partition()),
+                    *first_error = Some((
+                        delivery_error(error, message.topic(), Some(message.partition())),
+                        error_code(error),
                     ));
                 }
             }
@@ -121,6 +120,72 @@ fn delivery_error(error: &KafkaError, topic: &str, partition: Option<i32>) -> St
         "Failed to deliver row{location}: {error}.{hint} The insert is incomplete - this row was \
          not written to the online feature store."
     )
+}
+
+fn error_code(error: &KafkaError) -> Option<i32> {
+    error.rdkafka_error_code().map(|code| code as i32)
+}
+
+/// librdkafka 2.16's configuration aliases (`_RK_C_ALIAS` in rdkafka_conf.c) and the property each
+/// names.
+const ALIASES: &[(&str, &str)] = &[
+    ("bootstrap.servers", "metadata.broker.list"),
+    ("max.in.flight", "max.in.flight.requests.per.connection"),
+    ("sasl.mechanism", "sasl.mechanisms"),
+    (
+        "sasl.oauthbearer.client.credentials.client.id",
+        "sasl.oauthbearer.client.id",
+    ),
+    (
+        "sasl.oauthbearer.client.credentials.client.secret",
+        "sasl.oauthbearer.client.secret",
+    ),
+    ("max.partition.fetch.bytes", "fetch.message.max.bytes"),
+    ("linger.ms", "queue.buffering.max.ms"),
+    ("retries", "message.send.max.retries"),
+    ("compression.type", "compression.codec"),
+    ("acks", "request.required.acks"),
+    ("delivery.timeout.ms", "message.timeout.ms"),
+    ("enable.auto.commit", "auto.commit.enable"),
+];
+
+fn canonical(key: &str) -> &str {
+    ALIASES
+        .iter()
+        .find(|(alias, _)| *alias == key)
+        .map_or(key, |(_, property)| property)
+}
+
+/// `config` as librdkafka applies it, one entry per property, the later of an alias and its
+/// property winning as with confluent-kafka. rdkafka's `ClientConfig` keeps a HashMap, so of two
+/// names for one property it would apply them in no particular order.
+fn client_config(config: &[(String, String)]) -> ClientConfig {
+    let mut client_config = ClientConfig::new();
+    for (key, value) in config {
+        client_config.set(canonical(key), value);
+    }
+    // rdkafka sets the client's log level after creating it, from the `log` crate's level, which
+    // nothing here enables: librdkafka would then drop what `log_level` and `debug` ask for.
+    let log_level = if client_config.get("debug").is_some() {
+        RDKafkaLogLevel::Debug
+    } else {
+        match client_config
+            .get("log_level")
+            .and_then(|v| v.parse::<i32>().ok())
+        {
+            Some(i32::MIN..=0) => RDKafkaLogLevel::Emerg,
+            Some(1) => RDKafkaLogLevel::Alert,
+            Some(2) => RDKafkaLogLevel::Critical,
+            Some(3) => RDKafkaLogLevel::Error,
+            Some(4) => RDKafkaLogLevel::Warning,
+            Some(5) => RDKafkaLogLevel::Notice,
+            // librdkafka's default.
+            None | Some(6) => RDKafkaLogLevel::Info,
+            Some(_) => RDKafkaLogLevel::Debug,
+        }
+    };
+    client_config.set_log_level(log_level);
+    client_config
 }
 
 /// The headers of the records of one write.
@@ -159,22 +224,26 @@ impl RowProducer {
     /// The topic's metadata is fetched up front, for at most `metadata_timeout`: librdkafka drops
     /// its bootstrap connection once it has learnt the brokers, and a record produced to a topic it
     /// has not looked up yet waits for the next topic scan, a second later. A cluster that does not
-    /// answer in time is left to fail the write as it would with confluent-kafka.
+    /// answer in time is left to fail the write as it would with confluent-kafka; the wait is no
+    /// longer than `message.timeout.ms`, which bounds the write with confluent-kafka.
     pub fn new(
         config: &[(String, String)],
         topic: &str,
         metadata_timeout: Duration,
     ) -> Result<Self, ProduceError> {
-        let mut client_config = ClientConfig::new();
-        for (key, value) in config {
-            client_config.set(key, value);
-        }
+        let client_config = client_config(config);
         let producer: BaseProducer<Deliveries> = client_config
             .create_with_context(Deliveries::default())
             .map_err(|error| ProduceError::Config(error.to_string()))?;
-        let _ = producer
-            .client()
-            .fetch_metadata(Some(topic), metadata_timeout);
+        let message_timeout = client_config
+            .get("message.timeout.ms")
+            .and_then(|ms| ms.parse::<u64>().ok())
+            .filter(|ms| *ms > 0)
+            .map(Duration::from_millis);
+        let _ = producer.client().fetch_metadata(
+            Some(topic),
+            message_timeout.map_or(metadata_timeout, |timeout| timeout.min(metadata_timeout)),
+        );
         Ok(Self {
             producer,
             topic: topic.to_string(),
@@ -281,11 +350,10 @@ impl RowProducer {
                     }
                 }
                 Err((error, _)) => {
-                    return Err(ProduceError::Delivery(delivery_error(
-                        &error,
-                        &self.topic,
-                        None,
-                    )));
+                    return Err(ProduceError::Delivery(
+                        delivery_error(&error, &self.topic, None),
+                        error_code(&error),
+                    ));
                 }
             }
         }
@@ -305,11 +373,19 @@ impl RowProducer {
             match self.producer.flush(Timeout::After(Duration::ZERO)) {
                 Ok(()) => {
                     self.check_deliveries()?;
-                    let _ = progress(self.delivered());
+                    // The last report is where a Ctrl-C during the write reaches the caller.
+                    if progress(self.delivered()).is_break() {
+                        return Err(ProduceError::Stopped);
+                    }
                     return Ok(());
                 }
                 Err(KafkaError::Flush(RDKafkaErrorCode::OperationTimedOut)) => {}
-                Err(error) => return Err(ProduceError::Delivery(error.to_string())),
+                Err(error) => {
+                    return Err(ProduceError::Delivery(
+                        error.to_string(),
+                        error_code(&error),
+                    ));
+                }
             }
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 self.check_deliveries()?;
@@ -335,13 +411,18 @@ impl RowProducer {
         if context.failed.load(Ordering::Relaxed) == 0 {
             return Ok(());
         }
-        let message = context
+        let (message, code) = context
             .first_error
             .lock()
             .unwrap()
             .clone()
-            .unwrap_or_else(|| format!("Failed to deliver a row to topic '{}'", self.topic));
-        Err(ProduceError::Delivery(message))
+            .unwrap_or_else(|| {
+                (
+                    format!("Failed to deliver a row to topic '{}'", self.topic),
+                    None,
+                )
+            });
+        Err(ProduceError::Delivery(message, code))
     }
 }
 
@@ -494,13 +575,14 @@ mod tests {
         let error = producer
             .produce("1", &[0; 2000], OwnedHeaders::new(), &mut no_progress)
             .unwrap_err();
-        let ProduceError::Delivery(message) = error else {
+        let ProduceError::Delivery(message, code) = error else {
             panic!("{error:?}");
         };
         assert!(
             message.contains("maximum message size accepted by the broker"),
             "{message}"
         );
+        assert_eq!(code, Some(RDKafkaErrorCode::MessageSizeTooLarge as i32));
     }
 
     #[test]
@@ -543,9 +625,68 @@ mod tests {
         producer
             .produce_rows(&mut rows(vec![1]), &headers, None, &mut no_progress)
             .unwrap();
-        // The flush reports once it is done, and a break there is too late to stop anything.
-        producer
+        // confluent-kafka's flush raises what its last delivery report raised, a KeyboardInterrupt
+        // included, even though every row was delivered.
+        let error = producer
             .flush(None, &mut |_| ControlFlow::Break(()))
-            .unwrap();
+            .unwrap_err();
+        assert!(matches!(error, ProduceError::Stopped), "{error:?}");
+    }
+
+    #[test]
+    fn the_later_of_an_alias_and_its_property_wins() {
+        let pairs = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+            list.iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let config = client_config(&pairs(&[
+            ("bootstrap.servers", "first:9092"),
+            ("metadata.broker.list", "second:9092"),
+            ("linger.ms", "5"),
+        ]));
+        assert_eq!(config.get("metadata.broker.list"), Some("second:9092"));
+        assert_eq!(config.get("bootstrap.servers"), None);
+        assert_eq!(config.get("queue.buffering.max.ms"), Some("5"));
+        let config = client_config(&pairs(&[
+            ("metadata.broker.list", "first:9092"),
+            ("bootstrap.servers", "second:9092"),
+        ]));
+        assert_eq!(config.get("metadata.broker.list"), Some("second:9092"));
+    }
+
+    #[test]
+    fn the_log_level_is_the_configured_one() {
+        let config = |list: &[(&str, &str)]| {
+            client_config(
+                &list
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect::<Vec<_>>(),
+            )
+            .log_level as i32
+        };
+        assert_eq!(config(&[]), RDKafkaLogLevel::Info as i32);
+        assert_eq!(config(&[("log_level", "3")]), RDKafkaLogLevel::Error as i32);
+        assert_eq!(config(&[("log_level", "7")]), RDKafkaLogLevel::Debug as i32);
+        assert_eq!(
+            config(&[("debug", "broker")]),
+            RDKafkaLogLevel::Debug as i32
+        );
+    }
+
+    #[test]
+    fn the_metadata_wait_is_no_longer_than_the_message_timeout() {
+        let config = [
+            ("bootstrap.servers".to_string(), "127.0.0.1:1".to_string()),
+            ("message.timeout.ms".to_string(), "200".to_string()),
+        ];
+        let started = Instant::now();
+        RowProducer::new(&config, "fg", Duration::from_secs(10)).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
     }
 }

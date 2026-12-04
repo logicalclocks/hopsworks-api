@@ -1175,23 +1175,27 @@ class TestFeatureGroup:
         assert fg.stream is False
 
 
-def test_finalize_multi_part_insert_ends_the_insert_when_a_row_was_not_delivered(
-    mocker,
-):
+def test_finalize_multi_part_insert_keeps_the_insert_when_the_flush_fails(mocker):
     fg = feature_group.FeatureGroup(
         name="test", version=1, featurestore_id=99, primary_key=[], partition_key=[]
     )
     fg._multi_part_insert = True
-    fg._kafka_producer = mocker.Mock()
+    producer = mocker.Mock()
+    fg._kafka_producer = producer
     fg._kafka_headers = {"projectId": b"1"}
-    mocker.patch(
+    flush = mocker.patch(
         "hsfs.core.kafka_engine._flush_producer",
-        side_effect=FeatureStoreException("Failed to deliver row"),
+        side_effect=[FeatureStoreException("Failed to deliver row"), None],
     )
 
     with pytest.raises(FeatureStoreException, match="Failed to deliver row"):
         fg.finalize_multi_part_insert()
 
+    # A retry flushes the same producer, as confluent-kafka's flush did before.
+    assert fg._kafka_producer is producer
+    assert fg._multi_part_insert
+    fg.finalize_multi_part_insert()
+    assert flush.call_count == 2
     assert fg._kafka_producer is None
     assert fg._kafka_headers is None
     assert not fg._multi_part_insert

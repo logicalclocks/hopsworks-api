@@ -29,7 +29,7 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pytest
-from confluent_kafka import Consumer
+from confluent_kafka import Consumer, KafkaError
 from hopsworks_common.client.exceptions import FeatureStoreException
 from hopsworks_common.core.constants import HAS_HOPSWORKS_NATIVE, HAS_POLARS
 from hsfs import feature, feature_group
@@ -461,10 +461,64 @@ def test_native_rows_match_fastavro_loop(case):
             {"x": "double", "s": "string"},
             ["x"],
         ),
+        # The row loop raises KeyError for a missing key column.
+        (
+            pd.DataFrame({"s": ["a", "b"]}),
+            {"id": "long", "s": "string"},
+            ["id"],
+        ),
+        # A categorical key of str enums: str() of each is its name, while pyarrow reads its value.
+        (
+            pd.DataFrame({"r": pd.Categorical([_Region.EAST]), "s": ["a"]}),
+            {"r": "string", "s": "string"},
+            ["r"],
+        ),
+        # fastavro refuses a str for bytes, where pyarrow would encode it.
+        (
+            pd.DataFrame({"id": [1, 2], "b": pd.Series(["abc", b"def"], dtype=object)}),
+            {"id": "long", "b": "bytes"},
+            ["id"],
+        ),
     ],
 )
 def test_native_rows_fall_back_outside_what_they_reproduce(df, fields, primary_key):
     assert kafka_engine._native_rows(_feature_group(fields, primary_key), df) is None
+
+
+def test_native_rows_leave_a_delete_without_its_key_columns_to_the_row_loop():
+    fg = _feature_group({"id": "long", "s": "string"}, ["id"])
+    df = pd.DataFrame({"s": ["a", "b"]})
+    assert kafka_engine._native_rows(fg, df, primary_key_only=True) is None
+
+
+def test_native_rows_leave_naive_timestamps_in_an_array_to_fastavro():
+    # fastavro writes them in the client's local time.
+    fg = _feature_group(
+        {"id": "long", "ts": _nullable(_array(TIMESTAMP))},
+        ["id"],
+        complex_types={"ts": "array<timestamp>"},
+    )
+    df = pd.DataFrame({"id": [1], "ts": [[datetime.datetime(2026, 1, 1, 19, 32)]]})
+    assert kafka_engine._native_rows(fg, df) is None
+
+
+def test_native_rows_work_on_pandas_without_arrow_dtypes(monkeypatch):
+    # pandas 1.5 added ArrowDtype.
+    monkeypatch.delattr(pd, "ArrowDtype")
+    fg = _feature_group({"id": "long"}, ["id"])
+    assert len(_native_rows(fg, pd.DataFrame({"id": [1]}))) == 1
+
+
+def test_a_multi_part_insert_keeps_a_producer_with_an_empty_queue(mocker):
+    fg = _feature_group({"id": "long"}, ["id"])
+    fg._multi_part_insert = True
+    producer = mocker.MagicMock()
+    producer.__len__.return_value = 0
+    fg._kafka_producer = producer
+    init = mocker.patch("hsfs.core.kafka_engine._init_kafka_resources")
+
+    assert kafka_engine._get_kafka_resources(fg, {})[0] is producer
+    init.assert_not_called()
 
 
 def test_native_rows_write_the_date_of_each_datetime_in_its_own_timezone():
@@ -778,10 +832,12 @@ def test_native_producer_reports_a_row_over_the_message_size(kafka):
 
     with pytest.raises(
         FeatureStoreException, match="maximum message size accepted by the broker"
-    ):
+    ) as raised:
         python.Engine()._write_dataframe_kafka(
             fg, df, {"kafka_producer_config": {"message.max.bytes": 1000}}, None
         )
+    # The code is where confluent-kafka's delivery errors keep it.
+    assert raised.value.__cause__.args[0].code() == KafkaError.MSG_SIZE_TOO_LARGE
 
 
 @needs_producer
