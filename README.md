@@ -226,8 +226,8 @@
 | python/hopsworks\_common/core/keywords\_api.py                                   |       48 |        0 |    100% |           |
 | python/hopsworks\_common/core/library\_api.py                                    |       35 |        4 |     89% |     41-54 |
 | python/hopsworks\_common/core/ml\_system\_api.py                                 |       36 |        1 |     97% |        96 |
-| python/hopsworks\_common/core/opensearch.py                                      |      283 |       57 |     80% |63, 94-109, 172, 325-328, 332-338, 343-350, 414-416, 425, 502-537, 580-583, 588-600, 641 |
-| python/hopsworks\_common/core/opensearch\_api.py                                 |       54 |       15 |     72% |62-73, 86-87, 113-114, 135-140 |
+| python/hopsworks\_common/core/opensearch.py                                      |      340 |       13 |     96% |69, 119, 197, 469, 570, 586-590, 678-679, 688, 742-743, 747 |
+| python/hopsworks\_common/core/opensearch\_api.py                                 |       80 |       13 |     84% |126-137, 150-151, 209-214 |
 | python/hopsworks\_common/core/project\_api.py                                    |       67 |       31 |     54% |39-43, 54-64, 76-79, 90-94, 108-115, 192-198, 201-204 |
 | python/hopsworks\_common/core/project\_members\_api.py                           |       79 |        1 |     99% |       104 |
 | python/hopsworks\_common/core/rest.py                                            |       18 |        1 |     94% |        63 |
@@ -549,7 +549,7 @@
 | python/hsml/utils/schema/tensor.py                                               |        8 |        0 |    100% |           |
 | python/hsml/utils/schema/tensor\_schema.py                                       |       34 |        0 |    100% |           |
 | python/hsml/version.py                                                           |        2 |        2 |      0% |     17-22 |
-| **TOTAL**                                                                        | **63413** | **13427** | **79%** |           |
+| **TOTAL**                                                                        | **63496** | **13381** | **79%** |           |
 
 
 ## Setup coverage badge
