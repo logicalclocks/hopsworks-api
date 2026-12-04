@@ -2,7 +2,6 @@
 set -e
 
 SHORT_SHA=$1
-HOPSWORKS_WHEEL_URL=$2
 echo "" > inputs.yaml
 
 
@@ -61,20 +60,6 @@ hopsworks_api_branch=${ghprbSourceBranch} yq '.inputs.hopsworks_api_branch = str
 loadtest_branch=${loadtest_branch} yq '.inputs.loadtest_head_ref = strenv(loadtest_branch)' -i inputs.yaml
 short_sha=$SHORT_SHA yq '.inputs.short_sha = strenv(short_sha)' -i inputs.yaml
 user_repo_api=${ghprbPullAuthorLogin} yq '.inputs.user_repo_api = strenv(user_repo_api)' -i inputs.yaml
-# GitHub refuses a dispatch with an input the workflow does not declare, so only a loadtest branch
-# whose e2e_small declares it gets the wheel; any other installs the SDK from the PR's branch. A failed
-# lookup fails the job, rather than test the branch where the wheel was meant.
-if [ -n "${HOPSWORKS_WHEEL_URL}" ]; then
-  workflow=$(curl -fsSL --retry 3 \
-    -H "Accept: application/vnd.github.raw+json" \
-    -H "Authorization: Bearer ${GITHUB_TOKEN}" \
-    -H "X-GitHub-Api-Version: 2022-11-28" \
-    "https://api.github.com/repos/logicalclocks/loadtest/contents/.github/workflows/e2e_small.yaml?ref=${loadtest_base_ref}")
-  declared=$(yq '.on.workflow_dispatch.inputs | has("hopsworks_wheel_url")' <<< "${workflow}")
-  if [ "${declared}" = "true" ]; then
-    hopsworks_wheel_url=${HOPSWORKS_WHEEL_URL} yq '.inputs.hopsworks_wheel_url = strenv(hopsworks_wheel_url)' -i inputs.yaml
-  fi
-fi
 
 yq -o=json inputs.yaml > inputs.json
 cat inputs.json

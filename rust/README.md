@@ -64,9 +64,7 @@ The extension is built for Linux x86_64 only, the one platform the Jenkins agent
 
 | Jenkins job | Branches | Publishes |
 | --- | --- | --- |
-| `hopsworks-pypi` (`Jenkinsfile`) | `branch-*` | every file to PyPI, after all of them are built and checked: `packaging/publish.sh` keeps them under the commit first, and `packaging/pypi_publish.sh` uploads the kept files PyPI lacks, refusing a version whose files on PyPI another build made |
-| `hopsworks-spark-4.1` (`.github/java.Jenkinsfile`) | `main`, release branches | every file to `https://repo.hops.works/master/hopsworks/<commit>/`, then `<branch>.commit` names the commit |
-| `hopsworks-api-workflows` (`.github/ci.Jenkinsfile`) | pull requests | every file to `https://repo.hops.works/master/hopsworks/<commit>/`, and the Linux x86_64 wheel's URL to the loadtests, when the loadtest branch's e2e_small takes it |
+| `hopsworks-pypi` (`Jenkinsfile`) | `branch-*` | every file to PyPI, after all of them are built and checked |
+| `hopsworks-spark-4.1` (`.github/java.Jenkinsfile`) | `main`, release branches | every file to `https://repo.hops.works/master/hopsworks/<Maven version>/`, overwritten like the hsfs jars |
 
-`packaging/publish.sh` writes a commit's folder once and never changes it, so a SNAPSHOT image or a loadtest that installed a wheel by its URL gets the same file again from an exported environment.
 The crate's own version, `0.0.0`, is never released: the wheels carry the hopsworks version.

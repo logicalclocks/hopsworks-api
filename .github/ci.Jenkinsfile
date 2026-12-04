@@ -2,7 +2,6 @@ def WORKFLOW_RUN_ID = "0"
 def SHORT_SHA = ""
 def REF_LOADTEST_BRANCH = ""
 def WORKFLOW_RUN_URL = ""
-def HOPSWORKS_WHEEL_URL = ""
 
 pipeline {
   agent {
@@ -17,22 +16,12 @@ pipeline {
         checkout scm
       }
     }
-    // The loadtests install this commit's SDK by the URL of its Linux x86_64 wheel.
-    stage('Wheels') {
-      steps {
-        script {
-          sh 'rm -rf dist && CACHE_SCOPE=pr rust/packaging/build.sh dist'
-          HOPSWORKS_WHEEL_URL = sh(script: 'rust/packaging/publish.sh dist "$(git rev-parse HEAD)"', returnStdout: true).trim()
-          echo "Wheel: ${HOPSWORKS_WHEEL_URL}"
-        }
-      }
-    }
     stage('Input parameters') {
       steps {
         script {
           SHORT_SHA = sh(script: "git rev-parse --short HEAD", returnStdout: true).trim()
           echo "Short sha: ${SHORT_SHA}"
-          sh "bash .github/workflow_inputs.sh ${SHORT_SHA} ${HOPSWORKS_WHEEL_URL}"
+          sh "bash .github/workflow_inputs.sh ${SHORT_SHA}"
           REF_LOADTEST_BRANCH = sh(script: "cat inputs.json | jq -r '.ref'", returnStdout: true).trim()
           echo "Ref loadtest branch: ${REF_LOADTEST_BRANCH}"
         }
@@ -41,8 +30,7 @@ pipeline {
     stage('Post webhook') {
       steps {
         script {
-          // --fail: a refused dispatch fails the build rather than leave the next stage to find another run.
-          def dispatch_response = sh(script: """curl -f -L -X POST -H "Accept: application/vnd.github+json" \
+          def dispatch_response = sh(script: """curl -L -X POST -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer ${GITHUB_TOKEN}" \
             -H "X-GitHub-Api-Version: 2022-11-28" \
             -d @inputs.json \

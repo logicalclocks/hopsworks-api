@@ -12,16 +12,15 @@
 # usage: [CACHE_SCOPE=<name>] rust/packaging/build.sh <out dir>
 #
 # CACHE_SCOPE names the Docker volume that keeps the Rust toolchain and the downloaded crates between
-# builds, one per trust level: pull requests, whose code runs in the build container as root, must
-# not reach the volume a release builds with. Compiled output is never kept, so a checkout can never
-# take another's.
+# builds: Jenkins keeps one for releases and one for the main and release branch builds. Compiled
+# output is never kept, so a checkout can never take another's.
 set -euo pipefail
 
 OUT=${1:?usage: rust/packaging/build.sh <out dir>}
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 RUST_VERSION=1.100.1
 MATURIN_VERSION=1.16.0
-CMAKE_VERSION=3.31.6
+CMAKE_VERSION=3.31.10
 # glibc 2.17, so that Amazon Linux 2 (EMR 6) and the other glibc 2.17 to 2.27 systems get it too.
 MANYLINUX=quay.io/pypa/manylinux2014_x86_64@sha256:8519110f0fe4b92533ca2a75f9207491ca15cca74a26937de3e21897d9f5f7ab
 PYTHON_BUILD=python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
