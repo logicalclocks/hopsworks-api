@@ -195,24 +195,7 @@ class GlueCatalog:
 
         Returns:
             The connector's Spark catalog options with the warehouse root applied.
-
-        Raises:
-            hopsworks.client.exceptions.FeatureStoreException: If a separate S3 storage data source has no access key.
-                `S3FileIO` would then fall back to the JVM's default AWS credentials, which hold the catalog's.
         """
-        from hopsworks_common.client.exceptions import FeatureStoreException
-        from hsfs import storage_connector as sc
-
-        if (
-            self._separate_storage
-            and self._storage.type == sc.StorageConnector.S3
-            and not (self._storage.access_key and self._storage.secret_key)
-        ):
-            raise FeatureStoreException(
-                f"S3 data source {self._storage.name} has no access key, so Spark would read the files of "
-                f"{self.identifier} with the AWS credentials of catalog {self._connector.name}. "
-                "Use an S3 data source with access keys or temporary credentials as the storage of a Glue catalog."
-            )
         return self._connector.catalog_options(
             warehouse=self.warehouse, storage_connector=self._storage
         )
@@ -238,7 +221,28 @@ class GlueCatalog:
 
         Parameters:
             spark_context: The Spark context providing the JVM bridge, or `None` under Spark Connect.
+
+        Raises:
+            hopsworks.client.exceptions.FeatureStoreException: For a separate storage data source, under Spark Connect, where the catalog's credentials cannot reach the Glue client, or with an S3 storage data source that has no access key, since `S3FileIO` would then fall back to the JVM's default AWS credentials, which hold the catalog's.
         """
+        from hopsworks_common.client.exceptions import FeatureStoreException
+        from hsfs import storage_connector as sc
+
+        if self._separate_storage and spark_context is None:
+            raise FeatureStoreException(
+                f"Spark Connect cannot pass the credentials of catalog {self._connector.name} to the Glue client, "
+                f"so {self.identifier} needs a classic Spark session or the Python engine."
+            )
+        if (
+            self._separate_storage
+            and self._storage.type == sc.StorageConnector.S3
+            and not (self._storage.access_key and self._storage.secret_key)
+        ):
+            raise FeatureStoreException(
+                f"S3 data source {self._storage.name} has no access key, so Spark would read the files of "
+                f"{self.identifier} with the AWS credentials of catalog {self._connector.name}. "
+                "Use an S3 data source with access keys or temporary credentials as the storage of a Glue catalog."
+            )
         self._set_jvm_credentials(spark_context)
         if self._separate_storage:
             self._storage.prepare_spark()
