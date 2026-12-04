@@ -20,6 +20,7 @@ import copy
 import logging
 import math
 import os
+import posixpath
 import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -906,7 +907,8 @@ class DatasetApi:
         _client = client._get_instance()
         # Normalize path so we can check if the path refers to the root or not
         # That is needed as different backend entities are returned depending on if it is a top level dataset or a subdirectory
-        normalized_path = os.path.normpath(path)
+        # A Hopsworks path is POSIX on every client OS; os.path would turn / into \ on Windows.
+        normalized_path = posixpath.normpath(path)
         if normalized_path == "/":
             normalized_path = ""
             cls = dataset.Dataset

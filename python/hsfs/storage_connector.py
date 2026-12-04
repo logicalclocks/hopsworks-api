@@ -1275,7 +1275,7 @@ class StorageConnector(ABC):
             An object containing the suggested feature renames, types, descriptions, primary key, event time, and feature group description.
 
         Raises:
-            hopsworks.client.exceptions.PlatformIntelligenceException: If platform intelligence is not enabled on the cluster, or the LLM call fails.
+            hopsworks.client.exceptions.PlatformIntelligenceException: If platform intelligence is not available to the project, its credential for the LLM Gateway cannot be made, or the LLM call fails.
             hopsworks.client.exceptions.DataSourceException: If the schema fetch failed for the data source, or it returned no data to infer from.
         """
         if preview_data is None:
