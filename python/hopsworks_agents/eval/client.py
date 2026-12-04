@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 from hopsworks_agents.protocol import conventions
 
+from ._retry import _until_admitted
 from .runner import _AGENT_REPORTED_FAILURE, AgentResponse
 
 
@@ -163,11 +164,14 @@ class HopsworksAgentClient:
             payload["context"] = context
         started = time.monotonic()
         try:
-            response = self._session.post(
-                f"{self._base_url()}{self._chat_path}",
-                json=payload,
-                headers={"traceparent": traceparent, "baggage": baggage},
-                timeout=timeout_s,
+            response = _until_admitted(
+                lambda: self._session.post(
+                    f"{self._base_url()}{self._chat_path}",
+                    json=payload,
+                    headers={"traceparent": traceparent, "baggage": baggage},
+                    timeout=timeout_s,
+                ),
+                what="agent turn",
             )
         except Exception as err:  # noqa: BLE001 — classified by the runner
             return AgentResponse(
@@ -282,12 +286,15 @@ class HopsworksAgentClient:
                 )
             else:
                 resume.append({"interrupt_id": interrupt_id, "status": "cancelled"})
-        return self._session.post(
-            f"{self._base_url()}{self._chat_path}",
-            json={"conversation_id": conversation_id, "resume": resume},
-            # the same trace: the pause and the answer are one trial
-            headers={"traceparent": traceparent, "baggage": baggage},
-            timeout=timeout_s,
+        return _until_admitted(
+            lambda: self._session.post(
+                f"{self._base_url()}{self._chat_path}",
+                json={"conversation_id": conversation_id, "resume": resume},
+                # the same trace: the pause and the answer are one trial
+                headers={"traceparent": traceparent, "baggage": baggage},
+                timeout=timeout_s,
+            ),
+            what="resumed agent turn",
         )
 
     # ── the trace ───────────────────────────────────────────────────────────

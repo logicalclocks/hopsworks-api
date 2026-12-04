@@ -21,6 +21,7 @@ import logging
 import os
 import re
 import sys
+import threading
 import warnings
 import weakref
 from typing import TYPE_CHECKING
@@ -159,6 +160,9 @@ class Connection:
         self._model_serving_api_cache = None
         self._serving_defaults_loaded = False
         self._serving_defaults_loading = False
+        # Reentrant: the load reads the serving settings through the client
+        # getters, which call back into the load on the same thread.
+        self._serving_defaults_lock = threading.RLock()
 
         self._connect()
 
@@ -499,43 +503,48 @@ class Connection:
         ``client._load_serving_defaults``) rather than during login, so a caller
         that never deploys a model pays neither the requests nor the import.
         """
-        if (
-            self._serving_defaults_loaded
-            or self._serving_defaults_loading
-            or not self._connected
-            or not self._project
-        ):
-            return
-        # Loading reads the serving settings itself (via the client getters), so
-        # the in-progress flag stops that recursion; ``loaded`` is only set once
-        # the load succeeded, or was deliberately skipped, so a transient error
-        # leaves the next call free to retry.
-        self._serving_defaults_loading = True
-        try:
-            serving_available = self._variable_api._get_data_science_profile_enabled()
-            if serving_available:
-                try:
-                    # istio client, default resources,...
-                    self._model_serving_api._load_default_configuration()
-                except RestAPIError as e:
-                    if e.response.error_code == 403 and e.error_code == 320004:
-                        print(
-                            'The used API key does not include "SERVING" scope, the related functionality will be disabled.'
-                        )
-                        _logger.debug(f"The ignored exception: {e}")
-                        serving_available = False
-                    else:
-                        raise e
-            if not serving_available:
-                # Serving is off for this session: give the getters definite
-                # values (no KServe, no instance limits, no Knative domain)
-                # instead of None.
-                client._set_kserve_installed(False)
-                client._set_serving_num_instances_limits([-1, -1])
-                client._set_knative_domain("")
-            self._serving_defaults_loaded = True
-        finally:
-            self._serving_defaults_loading = False
+        # Other threads wait here until the load ends, instead of seeing the
+        # in-progress flag and going on without the istio client.
+        with self._serving_defaults_lock:
+            if (
+                self._serving_defaults_loaded
+                or self._serving_defaults_loading
+                or not self._connected
+                or not self._project
+            ):
+                return
+            # Loading reads the serving settings itself (via the client getters), so
+            # the in-progress flag stops that recursion; ``loaded`` is only set once
+            # the load succeeded, or was deliberately skipped, so a transient error
+            # leaves the next call free to retry.
+            self._serving_defaults_loading = True
+            try:
+                serving_available = (
+                    self._variable_api._get_data_science_profile_enabled()
+                )
+                if serving_available:
+                    try:
+                        # istio client, default resources,...
+                        self._model_serving_api._load_default_configuration()
+                    except RestAPIError as e:
+                        if e.response.error_code == 403 and e.error_code == 320004:
+                            print(
+                                'The used API key does not include "SERVING" scope, the related functionality will be disabled.'
+                            )
+                            _logger.debug(f"The ignored exception: {e}")
+                            serving_available = False
+                        else:
+                            raise e
+                if not serving_available:
+                    # Serving is off for this session: give the getters definite
+                    # values (no KServe, no instance limits, no Knative domain)
+                    # instead of None.
+                    client._set_kserve_installed(False)
+                    client._set_serving_num_instances_limits([-1, -1])
+                    client._set_knative_domain("")
+                self._serving_defaults_loaded = True
+            finally:
+                self._serving_defaults_loading = False
 
     def _close(self) -> None:
         """Close a connection gracefully.
@@ -567,8 +576,9 @@ class Connection:
         self._feature_store_api = None
         self._model_registry_api = None
         self._model_serving_api = None
-        self._serving_defaults_loaded = False
-        self._serving_defaults_loading = False
+        with self._serving_defaults_lock:
+            self._serving_defaults_loaded = False
+            self._serving_defaults_loading = False
         self._connected = False
         _logger.info("Connection closed.")
 

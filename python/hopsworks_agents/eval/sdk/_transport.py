@@ -40,6 +40,9 @@ class AgentServingError(EvalApiError):
     code is what a caller branches on -- "the agent declined" reads differently
     from "the agent broke" -- so it travels as an attribute rather than only
     inside the message.
+
+    ``retry_after`` is the seconds a 429's ``Retry-After`` header asked for, or
+    None when it sent none.
     """
 
     def __init__(
@@ -49,11 +52,13 @@ class AgentServingError(EvalApiError):
         *,
         code: str = "",
         retryable: bool = False,
+        retry_after: int | None = None,
     ):
         super().__init__(message)
         self.status = status
         self.code = code
         self.retryable = retryable
+        self.retry_after = retry_after
 
 
 def _stream_lines(response: Any) -> Any:
@@ -75,15 +80,29 @@ def _refusal(response: Any) -> AgentServingError:
     agent itself -- the case the protocol defines an envelope for -- reached the
     caller as a bare "HTTP 409", with the agent's own message and the code they
     were meant to branch on dropped.
+
+    A 429 without an agent envelope is a rate limit in front of the agent, so
+    the turn never ran and is retryable. The ingress limit (nginx
+    ``limit_req``) answers with an HTML page and no ``Retry-After``, so
+    ``retry_after`` is usually None: callers back off on their own, with a
+    bounded, jittered wait.
     """
     status = int(getattr(response, "status_code", 0) or 0)
-    fallback = f"HTTP {status}"
+    if status == 429:
+        limited = {
+            "retryable": True,
+            "retry_after": _retry_after(getattr(response, "headers", None)),
+        }
+        fallback = "rate limited (HTTP 429)"
+    else:
+        limited = {}
+        fallback = f"HTTP {status}"
     try:
         body = response.json()
     except ValueError:
-        return AgentServingError(fallback, status)
+        return AgentServingError(fallback, status, **limited)
     if not isinstance(body, dict):
-        return AgentServingError(fallback, status)
+        return AgentServingError(fallback, status, **limited)
     detail = body.get("detail")
     if isinstance(detail, dict):
         message = str(detail.get("message") or "") or fallback
@@ -97,10 +116,16 @@ def _refusal(response: Any) -> AgentServingError:
     if isinstance(detail, str) and detail.strip():
         # FastAPI's own refusals (a 422 from request validation, say) put a
         # plain string here.
-        return AgentServingError(detail, status)
+        return AgentServingError(detail, status, **limited)
     return AgentServingError(
-        body.get("usrMsg") or body.get("errorMsg") or fallback, status
+        body.get("usrMsg") or body.get("errorMsg") or fallback, status, **limited
     )
+
+
+def _retry_after(headers: Any) -> int | None:
+    """``Retry-After`` in whole seconds; None when absent or an HTTP date."""
+    value = str((headers or {}).get("Retry-After") or "").strip()
+    return int(value) if value.isdigit() else None
 
 
 class Transport:
