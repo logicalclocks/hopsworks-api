@@ -638,6 +638,8 @@ class TestDeployAgentPackage:
         )
         # The runner contains the runpy invocation for the package.
         assert "runpy.run_module('my_agent'" in captured["content"]
+        # Registered as __main__, so tracing reaches the names it imported.
+        assert "alter_sys=True" in captured["content"]
         assert "run_name='__main__'" in captured["content"]
 
     def test_wheel_basename_return_is_resolved_against_build_dir(
