@@ -440,13 +440,20 @@ class IcebergEngine:
         "hour": "hours",
     }
 
-    def _create_iceberg_table_catalog(self, dataset, qualified: str) -> None:
+    def _create_iceberg_table_catalog(
+        self, dataset, qualified: str, location: str | None = None
+    ) -> None:
         """Create the catalog table with the feature group's partition spec via DDL.
 
         Spark's `CREATE TABLE ... PARTITIONED BY` DDL grammar cannot express
         `void` transforms, partition-field aliases, or a sort order; those
         are rejected rather than silently dropped, so an accepted API
         argument never disappears depending on the creation path.
+
+        Parameters:
+            dataset: The dataset whose schema the table takes.
+            qualified: The catalog-qualified table name.
+            location: Where to create the table; the catalog's warehouse layout decides when omitted.
         """
         for t in self._partition_spec_transforms():
             if t.name == partition_transforms.VOID or t.alias:
@@ -481,6 +488,11 @@ class IcebergEngine:
         )
         if clauses:
             statement += f" PARTITIONED BY ({', '.join(clauses)})"
+        if location:
+            # The backend recorded this location for the feature group and deletes the files there.
+            escaped = location.replace("\\", "\\\\").replace("'", "\\'")
+            statement += f" LOCATION '{escaped}'"
+        if clauses:
             statement += " TBLPROPERTIES ('write.distribution-mode'='hash')"
         _logger.debug(f"Creating Iceberg catalog table: {statement}")
         self._spark_session.sql(statement)
@@ -692,13 +704,17 @@ class IcebergEngine:
         glue = self._glue_catalog()
         if glue is not None:
             # The Glue metadata client authenticates via the JVM SDK chain.
-            glue._set_jvm_credentials(self._spark_context)
+            glue._prepare_spark(self._spark_context)
         self._configure_spark_catalog(catalog_name, catalog_properties)
 
         qualified = f"{catalog_name}.{identifier}"
         _logger.debug(f"Writing Iceberg dataset through catalog table {qualified}")
         if not spark.catalog.tableExists(qualified):
-            self._create_iceberg_table_catalog(dataset, qualified)
+            self._create_iceberg_table_catalog(
+                dataset,
+                qualified,
+                location=self._require_absolute_location() if glue else None,
+            )
             dataset.writeTo(qualified).append()
         elif operation == "insert":
             dataset.writeTo(qualified).append()
@@ -1336,11 +1352,7 @@ class IcebergEngine:
         else:
             glue = self._glue_catalog()
             if glue is not None:
-                from pyiceberg.catalog import load_catalog
-
-                catalog = load_catalog(
-                    glue.catalog_name, **glue._pyiceberg_catalog_properties()
-                )
+                catalog = self._load_glue_pyiceberg_catalog(glue)
                 table = catalog.load_table(glue.identifier)
             else:
                 self._setup_pyiceberg()
@@ -2049,7 +2061,7 @@ class IcebergEngine:
         glue = self._glue_catalog()
         create_location = None
         if glue is not None:
-            catalog_properties = glue._pyiceberg_catalog_properties()
+            catalog_properties = self._glue_pyiceberg_properties(glue)
             # Register the table at the feature group's own S3 location instead
             # of letting PyIceberg derive it from the catalog warehouse, which
             # would place a new table at a wrong (possibly local) path.
@@ -2106,15 +2118,37 @@ class IcebergEngine:
             rows_deleted=rows_deleted,
         )
 
+    def _glue_pyiceberg_properties(
+        self, glue: glue_catalog.GlueCatalog
+    ) -> dict[str, str]:
+        """Return the PyIceberg properties of a Glue catalog: its Glue settings over the storage data source's FileIO settings.
+
+        The storage settings also expose a GCS service account through `GOOGLE_APPLICATION_CREDENTIALS` and add the checksum workaround for S3 endpoints.
+        """
+        return {
+            **self._get_pyiceberg_properties(),
+            **glue._pyiceberg_catalog_properties(),
+        }
+
+    def _load_glue_pyiceberg_catalog(self, glue: glue_catalog.GlueCatalog):
+        from pyiceberg.catalog import load_catalog
+
+        return load_catalog(glue.catalog_name, **self._glue_pyiceberg_properties(glue))
+
     @_uses_pyiceberg
     def _delete_pyiceberg_record(
         self, delete_df
     ) -> feature_group_commit.FeatureGroupCommit:
-        self._setup_pyiceberg()
-        location = self._get_pyiceberg_location()
-
-        catalog = self._make_pyiceberg_catalog()
-        version, table = self._load_pyiceberg_table(catalog, location)
+        glue = self._glue_catalog()
+        version = location = None
+        if glue is not None:
+            # The table's current metadata is the one Glue points at; version-hint.text is not maintained.
+            table = self._load_glue_pyiceberg_catalog(glue).load_table(glue.identifier)
+        else:
+            self._setup_pyiceberg()
+            location = self._get_pyiceberg_location()
+            catalog = self._make_pyiceberg_catalog()
+            version, table = self._load_pyiceberg_table(catalog, location)
         if table is None:
             raise FeatureStoreException(
                 f"Feature group {self._feature_group.name} is not ICEBERG enabled."
@@ -2126,7 +2160,8 @@ class IcebergEngine:
         remaining = existing.join(deletes, keys=merge_keys, join_type="left anti")
 
         table.overwrite(remaining.select(existing.column_names))
-        self._publish_hadoop_metadata(table, location, (version or 0) + 1)
+        if glue is None:
+            self._publish_hadoop_metadata(table, location, (version or 0) + 1)
 
         fg_commit = self._build_fg_commit(
             self._pyiceberg_snapshots(table),

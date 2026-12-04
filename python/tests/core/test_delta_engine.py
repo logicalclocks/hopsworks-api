@@ -67,6 +67,8 @@ def _make_fg(location: str):
     # the clustered-writer guards short-circuit; tests set these explicitly.
     fg.partitioned_by = None
     fg.clustered_by = None
+    # A data source without a catalog, as most feature groups have.
+    fg.data_source.catalog = None
     return fg
 
 
@@ -2915,13 +2917,13 @@ class TestDeltaEngineGlueSync:
             storage_connector=connector, database="ralfsglue", table="fg_1"
         )
         fg.storage_connector = connector
-        fg.features = [
+        fg.columns = [
             mock.MagicMock(name="id", type="bigint"),
             mock.MagicMock(name="text", type="string"),
         ]
         # MagicMock's ``name`` kwarg names the mock; set the attribute explicitly.
-        fg.features[0].name = "id"
-        fg.features[1].name = "text"
+        fg.columns[0].name = "id"
+        fg.columns[1].name = "text"
         return fg
 
     def test_sync_glue_catalog_registers_table(self, mocker):
@@ -2982,6 +2984,26 @@ class TestDeltaEngineGlueSync:
 
         # Assert
         spark_session.sql.assert_not_called()
+
+    def test_spark_connect_refuses_a_catalog_write_before_writing(self, mocker):
+        _patch_apis(mocker)
+        _patch_client(mocker, is_external=False)
+        fg = _make_fg("gs://bucket/fg_1")
+        fg.data_source.catalog = mock.MagicMock()
+        fg.data_source.catalog.name = "glue"
+        engine = DeltaEngine(
+            feature_store_id=1,
+            feature_store_name="fs",
+            feature_group=fg,
+            spark_session=mock.MagicMock(),
+            spark_context=None,
+        )
+        dataset = mock.MagicMock()
+
+        with pytest.raises(FeatureStoreException, match="catalog glue"):
+            engine._write_delta_dataset(dataset, {})
+
+        dataset.write.assert_not_called()
 
 
 def test_commit_properties_become_a_delta_application_transaction(monkeypatch):
@@ -3250,6 +3272,31 @@ class TestDeltaRsStorageOptionsS3:
             spark_context=None,
         )
         return engine._get_delta_rs_storage_options()
+
+    def test_catalog_feature_group_refetches_its_storage_before_reading_credentials(
+        self, mocker
+    ):
+        from hsfs import storage_connector
+
+        refetch = mocker.patch.object(storage_connector.S3Connector, "_refetch")
+        _patch_client(mocker, is_external=False)
+        _patch_apis(mocker)
+        fg = _make_fg("s3://landing/fg")
+        fg.data_source.catalog = mock.MagicMock()
+        fg.storage_connector = storage_connector.S3Connector(
+            id=1, name="s3", featurestore_id=1, bucket="landing", access_key="ak"
+        )
+        engine = DeltaEngine(
+            feature_store_id=1,
+            feature_store_name="fs",
+            feature_group=fg,
+            spark_session=None,
+            spark_context=None,
+        )
+
+        engine._get_delta_rs_storage_options()
+
+        refetch.assert_called_once_with()
 
     def test_aws_data_source_gets_only_credentials_and_region(self, mocker):
         assert self._options(mocker) == {
@@ -3576,3 +3623,57 @@ class TestDeltaRsLog:
         log([None, 77])
 
         assert engine._has_data() is True
+
+
+class TestDeltaEngineGlueSyncPaths:
+    def test_delta_rs_write_registers_the_table_in_glue(self, mocker):
+        _patch_apis(mocker)
+        _patch_client(mocker, is_external=False)
+        engine = DeltaEngine(
+            feature_store_id=1,
+            feature_store_name="fs",
+            feature_group=_make_fg("gs://bucket/db.db/t"),
+            spark_session=None,
+            spark_context=None,
+        )
+        mocker.patch.object(engine, "_write_delta_rs_dataset")
+        sync = mocker.patch.object(engine, "_sync_glue_catalog")
+
+        engine._save_delta_fg(mock.MagicMock(), write_options=None)
+
+        sync.assert_called_once_with("gs://bucket/db.db/t")
+
+    def test_spark_connect_skips_the_glue_registration(self, mocker):
+        _patch_apis(mocker)
+        _patch_client(mocker, is_external=False)
+        engine = DeltaEngine(
+            feature_store_id=1,
+            feature_store_name="fs",
+            feature_group=_make_fg("s3://bucket/t"),
+            spark_session=mock.MagicMock(),
+            spark_context=None,
+        )
+        for_fg = mocker.patch("hsfs.core.glue_catalog.GlueCatalog._for_feature_group")
+
+        engine._sync_glue_catalog("s3://bucket/t")
+
+        for_fg.assert_not_called()
+
+
+def test_empty_delta_rs_table_registers_in_glue(mocker):
+    _patch_apis(mocker)
+    _patch_client(mocker, is_external=False)
+    engine = DeltaEngine(
+        feature_store_id=1,
+        feature_store_name="fs",
+        feature_group=_make_fg("gs://bucket/db.db/t"),
+        spark_session=None,
+        spark_context=None,
+    )
+    engine._feature_group.features = []
+    mocker.patch.object(engine, "_write_delta_rs_dataset")
+    sync = mocker.patch.object(engine, "_sync_glue_catalog")
+
+    engine._save_empty_delta_table_python()
+
+    sync.assert_called_once_with("gs://bucket/db.db/t")

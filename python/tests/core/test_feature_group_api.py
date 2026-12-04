@@ -180,6 +180,44 @@ class TestFeatureGroupApi:
         )
 
     @staticmethod
+    def _save_with_catalog(mocker, backend_version, response_catalog):
+        client_mock = Mock()
+        client_mock._project_id = 119
+        mocker.patch("hopsworks_common.client._get_instance", return_value=client_mock)
+        mocker.patch(
+            "hopsworks_common.client._get_connection",
+            return_value=mocker.Mock(backend_version=backend_version),
+        )
+        fg = Mock(feature_store_id=67)
+        fg.name = "fg"
+        fg.data_source.catalog = Mock()
+        fg.update_from_response_json.return_value.data_source.catalog = response_catalog
+        return client_mock._send_request, fg
+
+    def test_save_with_a_catalog_refuses_a_backend_older_than_5_3(self, mocker):
+        send_request, fg = self._save_with_catalog(mocker, "5.2.4", None)
+
+        with pytest.raises(FeatureStoreException, match="5.2.4"):
+            feature_group_api.FeatureGroupApi()._save(fg)
+
+        send_request.assert_not_called()
+
+    def test_save_with_a_catalog_the_backend_dropped_raises(self, mocker):
+        send_request, fg = self._save_with_catalog(mocker, None, None)
+
+        with pytest.raises(FeatureStoreException, match="without the catalog"):
+            feature_group_api.FeatureGroupApi()._save(fg)
+
+        send_request.assert_called_once()
+
+    def test_save_with_a_catalog_returns_the_saved_feature_group(self, mocker):
+        _, fg = self._save_with_catalog(mocker, "5.3.0", Mock())
+
+        saved = feature_group_api.FeatureGroupApi()._save(fg)
+
+        assert saved is fg.update_from_response_json.return_value
+
+    @staticmethod
     def _delete(mocker, backend_version="5.3.0", **kwargs):
         client_mock = Mock()
         client_mock._project_id = 119

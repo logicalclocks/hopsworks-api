@@ -57,6 +57,9 @@ class Client:
     # GenericErrorCode.TOO_MANY_REQUESTS: the backend's rate limiter refused the request before any resource ran, so it is safe to resend.
     RATE_LIMITED_ERROR_CODE = 120015
     RATE_LIMITED_RETRY_BUDGET_SECONDS = 60
+    # The backend refuses a feature group whose data source has a catalog to a client that does not declare it.
+    CAPABILITIES_HEADER = "X-Hopsworks-Client-Capabilities"
+    CAPABILITIES = "catalog"
 
     APIKEY_FILE = "api.key"
     REST_ENDPOINT = "REST_ENDPOINT"
@@ -173,7 +176,7 @@ class Client:
         request = requests.Request(
             method,
             url=url,
-            headers=headers,
+            headers={self.CAPABILITIES_HEADER: self.CAPABILITIES, **(headers or {})},
             data=data,
             params=query_params,
             auth=self._auth,

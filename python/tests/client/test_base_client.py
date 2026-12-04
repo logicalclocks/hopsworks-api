@@ -126,6 +126,36 @@ class TestBaseClient:
         assert budgets == [4, 2]
         assert now[0] == 3
 
+    @pytest.mark.parametrize(
+        ("headers", "expected"),
+        [
+            (None, {Client.CAPABILITIES_HEADER: "catalog"}),
+            (
+                {"Content-Type": "application/json"},
+                {
+                    Client.CAPABILITIES_HEADER: "catalog",
+                    "Content-Type": "application/json",
+                },
+            ),
+        ],
+    )
+    def test_every_request_declares_the_client_capabilities(
+        self, mocker, headers, expected
+    ):
+        client = self._init_test_client()
+        client._base_url = "https://example.test"
+        sent = []
+
+        def send(prepared, **kwargs):
+            sent.append(prepared.headers)
+            return self._ok_response()
+
+        mocker.patch("requests.sessions.Session.send", side_effect=send)
+
+        client._send_request("GET", ["variables", "versions"], headers=headers)
+
+        assert {name: sent[0][name] for name in expected} == expected
+
     @changes_environ
     def test_valid_token_no_retires(self, mocker):
         # Arrange

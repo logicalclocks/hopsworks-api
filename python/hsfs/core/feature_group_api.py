@@ -52,7 +52,18 @@ class FeatureGroupApi:
 
         Returns:
             updated metadata object of the feature group
+
+        Raises:
+            hopsworks.client.exceptions.FeatureStoreException: If the data source names a catalog and the backend predates catalogs, before the request when its version is known and after it otherwise.
         """
+        data_source = feature_group_instance.data_source
+        has_catalog = data_source is not None and data_source.catalog is not None
+        backend_version = client._backend_before_5_3() if has_catalog else None
+        if backend_version:
+            raise FeatureStoreException(
+                f"Hopsworks {backend_version} cannot store the catalog of a data source, "
+                "so the feature group would use the storage data source alone; catalogs need Hopsworks 5.3 or later."
+            )
         _client = client._get_instance()
         path_params = [
             "project",
@@ -70,7 +81,7 @@ class FeatureGroupApi:
             ]
         }
         headers = {"content-type": "application/json"}
-        return feature_group_instance.update_from_response_json(
+        saved = feature_group_instance.update_from_response_json(
             _client._send_request(
                 "POST",
                 path_params,
@@ -79,6 +90,14 @@ class FeatureGroupApi:
                 query_params=query_params,
             ),
         )
+        if has_catalog and (
+            saved.data_source is None or saved.data_source.catalog is None
+        ):
+            raise FeatureStoreException(
+                f"Hopsworks created feature group {saved.name} v{saved.version} without the catalog of its data source, "
+                "so this backend predates catalogs; delete the feature group, no data was written to it."
+            )
+        return saved
 
     @decorators._catch_not_found(
         "hsfs.feature_group.FeatureGroupBase", fallback_return=[]
