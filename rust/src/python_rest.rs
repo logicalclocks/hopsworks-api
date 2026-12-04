@@ -33,7 +33,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDate, PyDateTime, PyDict, PyFloat, PyInt, PyList, PyString};
 use serde_json::{Map, Value};
 
-use crate::python::UnsupportedByRust;
+use crate::python::{ConnectTimeout, UnsupportedByRust};
 use crate::rest::{
     self, BatchResponse, Client, FeatureType, RestError, SingleResponse, parse_date,
     parse_timestamp,
@@ -51,8 +51,8 @@ pub struct RestClient {
 enum Read {
     /// The server's body as it came: the rows cannot be read by position, or one of their values is not in a shape this reads.
     Raw(Vec<u8>),
-    /// A non-200 response.
-    Status(u16, Vec<u8>),
+    /// A non-200 response, with its headers.
+    Status(u16, Vec<u8>, Vec<(String, String)>),
     /// The rows, with the body they came in for a value that turns out not to be readable.
     Rows(Vec<Option<Vec<Value>>>, Vec<u8>),
     Single(Option<Vec<Value>>, Vec<u8>),
@@ -182,7 +182,9 @@ impl RestClient {
             };
             let body = match client.post(!single, &body, remaining) {
                 Ok(body) => body,
-                Err(RestError::Status(status, body)) => return Ok(Read::Status(status, body)),
+                Err(RestError::Status(status, body, headers)) => {
+                    return Ok(Read::Status(status, body, headers));
+                }
                 Err(other) => return Err(other),
             };
             Ok(if single {
@@ -210,12 +212,15 @@ impl RestClient {
         });
 
         match read {
+            Err(RestError::ConnectTimeout(message)) => Err(ConnectTimeout::new_err(message)),
             Err(RestError::Timeout(message)) => Err(PyTimeoutError::new_err(message)),
             Err(RestError::Transport(message)) => Err(PyConnectionError::new_err(message)),
             Err(RestError::Status(..)) => unreachable!("a status is read, not raised"),
-            Ok(Read::Status(status, body)) => Ok((status, PyBytes::new(py, &body))
-                .into_pyobject(py)?
-                .into_any()),
+            Ok(Read::Status(status, body, headers)) => {
+                Ok((status, PyBytes::new(py, &body), headers)
+                    .into_pyobject(py)?
+                    .into_any())
+            }
             Ok(Read::Raw(body)) => Ok(PyBytes::new(py, &body).into_any()),
             Ok(Read::Arrow(batch)) => batch.to_pyarrow(py),
             Ok(Read::Single(row, body)) => {

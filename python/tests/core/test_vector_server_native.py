@@ -31,6 +31,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+import requests
 from hopsworks_common import client
 from hopsworks_common.client import online_store_rest_client
 from hopsworks_common.client.exceptions import RestAPIError
@@ -83,11 +84,12 @@ COMPLEX_AVRO = {
 class _RdrsStandIn(BaseHTTPRequestHandler):
     """Answers as the RonDB REST server does, from the recorded rows: a key it has no row for is MISSING with a 404 read.
 
-    The key 503 gets a 503, and the key 302 a redirect to another host; `requests` records the path of every POST.
+    The key 503 gets a 503, the key 302 a redirect to another host, and the key 500 a 200 whose body has no features; `requests` records the path of every POST and `headers` its headers.
     """
 
     protocol_version = "HTTP/1.1"
     requests: list[str] = []
+    headers: list[dict[str, str]] = []
     # The recorded columns it answers with, a view's features.
     features = FEATURES
 
@@ -110,6 +112,8 @@ class _RdrsStandIn(BaseHTTPRequestHandler):
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         _RdrsStandIn.requests.append(self.path)
+        # ureq writes header names in lower case.
+        _RdrsStandIn.headers.append({k.lower(): v for k, v in self.headers.items()})
         entries = request["entries"]
         ids = {
             e.get("id") for e in (entries if isinstance(entries, list) else [entries])
@@ -119,6 +123,9 @@ class _RdrsStandIn(BaseHTTPRequestHandler):
             return
         if 302 in ids:
             self._send({}, status=302, headers=[("Location", "http://login.example/")])
+            return
+        if 500 in ids:
+            self._send({"status": "ERROR"})
             return
         detailed = request["options"]["includeDetailedStatus"]
 
@@ -157,6 +164,7 @@ class _RdrsStandIn(BaseHTTPRequestHandler):
 @pytest.fixture
 def rdrs():
     _RdrsStandIn.requests.clear()
+    _RdrsStandIn.headers.clear()
     _RdrsStandIn.features = FEATURES
     server = ThreadingHTTPServer(("127.0.0.1", 0), _RdrsStandIn)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -329,19 +337,19 @@ RETURN_TYPES = ["list", "pandas", "numpy"] + (["polars"] if HAS_POLARS else [])
 PRESENT = [0, 1, 3, 7, 12, 30]
 
 
+# allow_missing reads through the Python engine (test_allow_missing_reads_through_the_python_engine).
 @pytest.mark.parametrize("return_type", RETURN_TYPES)
-@pytest.mark.parametrize("allow_missing", [False, True])
 @pytest.mark.parametrize(
     "keys", [PRESENT, [0, 999999, 3], [7]], ids=["present", "one_missing", "all_null"]
 )
 def test_a_batch_reads_as_the_python_engine_reads_it(
-    server, mocker, monkeypatch, keys, allow_missing, return_type
+    server, mocker, monkeypatch, keys, return_type
 ):
     def call():
         return server._get_feature_vectors(
             entries=[{"id": i} for i in keys],
             return_type=return_type,
-            allow_missing=allow_missing,
+            allow_missing=False,
             vector_db_features=[],
             force_rest_client=True,
         )
@@ -352,16 +360,15 @@ def test_a_batch_reads_as_the_python_engine_reads_it(
 
 
 @pytest.mark.parametrize("return_type", RETURN_TYPES)
-@pytest.mark.parametrize("allow_missing", [False, True])
 @pytest.mark.parametrize("key", [3, 7, 999999], ids=["present", "all_null", "missing"])
 def test_a_single_vector_reads_as_the_python_engine_reads_it(
-    server, mocker, monkeypatch, key, allow_missing, return_type
+    server, mocker, monkeypatch, key, return_type
 ):
     def call():
         return server._get_feature_vector(
             entry={"id": key},
             return_type=return_type,
-            allow_missing=allow_missing,
+            allow_missing=False,
             vector_db_features=None,
             force_rest_client=True,
         )
@@ -480,6 +487,8 @@ def test_an_error_status_is_raised_without_sending_the_read_again(server, key):
     assert str(key) in str(error.value)
     assert len(_RdrsStandIn.requests) == 1
     assert _RdrsStandIn.requests[0].endswith("/batch_feature_store")
+    if key == 302:
+        assert error.value.response.headers["Location"] == "http://login.example/"
 
 
 def test_a_native_read_waits_for_a_connection_slot(server):
@@ -580,6 +589,7 @@ def test_a_timestamp_beyond_nanoseconds_builds_the_frame_from_rows():
 
 def test_platform_trust_reads_through_urllib3(server):
     rest = online_store_rest_client._get_instance()
+    rest._current_config[rest.USE_SSL] = True
     rest._current_config[rest.VERIFY_CERTS] = True
     rest._current_config[rest.CA_CERTS] = None
 
@@ -593,3 +603,192 @@ def test_a_timeout_that_is_no_duration_is_refused():
         hopsworks_native.RestClient(
             "http://127.0.0.1:1/0.1.0", [], False, None, -1.0, 1
         )
+
+
+def test_on_demand_features_are_computed_whenever_transform_asks(server, mocker):
+    """`transform` computes on-demand features too, so neither read by position may skip them."""
+    server._on_demand_transformation_functions = [mocker.Mock()]
+    arguments = {
+        "transform": True,
+        "on_demand_features": False,
+        "passed_features": None,
+        "vector_db_features": None,
+        "logging_meta_data": None,
+    }
+
+    assert server._prepared_native_read(**arguments) is None
+    assert server._prepared_rest_projection(**arguments) is None
+
+
+def test_allow_missing_reads_through_the_python_engine(server, monkeypatch):
+    """It fills a missing row's serving keys from the entry, which a read by position would leave null."""
+    native_reads = _record_native_reads(server, monkeypatch)
+
+    vector = server._get_feature_vector(
+        entry={"id": 997},
+        return_type="list",
+        vector_db_features=None,
+        force_rest_client=True,
+        allow_missing=True,
+    )
+
+    assert vector[0] == 997
+    assert native_reads == []
+
+
+def test_a_feature_without_a_type_reads_through_the_python_engine(server, monkeypatch):
+    engine = server.rest_client_engine
+    monkeypatch.setattr(
+        type(engine),
+        "response_types",
+        property(lambda self: [None] * len(self._is_inference_helpers_list)),
+    )
+
+    assert server._native_read_plan(server._output_columns(True, True)) is None
+
+
+def test_a_body_without_features_raises_as_without_native(server, monkeypatch):
+    def call():
+        return _outcome(
+            lambda: server._get_feature_vector(
+                entry={"id": 500},
+                return_type="list",
+                vector_db_features=None,
+                force_rest_client=True,
+            )
+        )
+
+    monkeypatch.setenv("HOPSWORKS_DISABLE_NATIVE", "1")
+    python = call()
+    monkeypatch.delenv("HOPSWORKS_DISABLE_NATIVE")
+    rust = call()
+
+    assert isinstance(python, KeyError)
+    assert type(rust) is type(python)
+    assert [h["user-agent"].split("/")[0] for h in _RdrsStandIn.headers] == [
+        "python-urllib3",
+        "ureq",
+    ]
+
+
+def test_the_request_asks_for_an_uncompressed_body(server):
+    server._get_feature_vector(
+        entry={"id": 3},
+        return_type="list",
+        vector_db_features=None,
+        force_rest_client=True,
+    )
+
+    assert _RdrsStandIn.headers[-1]["user-agent"].startswith("ureq/")
+    assert _RdrsStandIn.headers[-1]["accept-encoding"] == "identity"
+
+
+class _Unreachable:
+    def __init__(self, error):
+        self._error = error
+
+    def read(self, *args, **kwargs):
+        raise self._error
+
+
+@pytest.mark.parametrize(
+    ("error", "raised"),
+    [
+        (ConnectionError("refused"), requests.exceptions.ConnectionError),
+        (None, requests.exceptions.ConnectTimeout),
+    ],
+)
+def test_a_read_with_a_timeout_that_cannot_reach_the_server_raises(
+    server, monkeypatch, error, raised
+):
+    """No second try through urllib3, which would run past the caller's deadline."""
+    import hopsworks_native
+
+    if error is None:
+        error = hopsworks_native.ConnectTimeout("could not connect in time")
+    rest = online_store_rest_client._get_instance()
+    monkeypatch.setattr(rest, "_native_client", lambda: _Unreachable(error))
+
+    with pytest.raises(raised):
+        server._get_feature_vector(
+            entry={"id": 3},
+            return_type="list",
+            vector_db_features=None,
+            force_rest_client=True,
+            timeout=5,
+        )
+    assert _RdrsStandIn.requests == []
+
+
+def test_a_read_without_a_timeout_that_cannot_reach_the_server_tries_urllib3(
+    server, monkeypatch
+):
+    rest = online_store_rest_client._get_instance()
+    monkeypatch.setattr(
+        rest, "_native_client", lambda: _Unreachable(ConnectionError("refused"))
+    )
+
+    vector = server._get_feature_vector(
+        entry={"id": 3},
+        return_type="list",
+        vector_db_features=None,
+        force_rest_client=True,
+    )
+
+    assert vector[0] == 3
+    assert len(_RdrsStandIn.requests) == 1
+
+
+def test_a_ca_file_the_native_client_cannot_take_reads_through_urllib3(
+    server, tmp_path
+):
+    ca = tmp_path / "ca.pem"
+    ca.write_text(
+        "-----BEGIN TRUSTED CERTIFICATE-----\nAAAA\n-----END TRUSTED CERTIFICATE-----\n"
+    )
+    rest = online_store_rest_client._get_instance()
+    rest._current_config[rest.USE_SSL] = True
+    rest._current_config[rest.VERIFY_CERTS] = True
+    rest._current_config[rest.CA_CERTS] = str(ca)
+    rest._native = None
+
+    assert rest._native_client() is None
+
+
+def test_plain_http_does_not_read_the_ca_file(server, tmp_path):
+    rest = online_store_rest_client._get_instance()
+    rest._current_config[rest.USE_SSL] = False
+    rest._current_config[rest.VERIFY_CERTS] = True
+    rest._current_config[rest.CA_CERTS] = str(tmp_path / "gone.pem")
+    rest._native = None
+
+    assert rest._native_client() is not None
+
+
+def test_a_frame_with_nested_values_builds_on_pandas_without_isetitem(monkeypatch):
+    import pyarrow as pa
+
+    # pandas 1.5 added isetitem.
+    monkeypatch.delattr(pd.DataFrame, "isetitem")
+    batch = pa.RecordBatch.from_pydict(
+        {"id": [1, 2], "xs": pa.array([[3, -3, None], []], pa.list_(pa.int64()))}
+    )
+
+    frame = vector_server.VectorServer._frame_from_arrow(batch, "pandas")
+
+    assert frame["xs"].tolist() == [[3, -3, None], []]
+
+
+def test_rows_of_late_timestamps_keep_columns_of_the_same_name():
+    import pyarrow as pa
+
+    late = datetime.datetime(2500, 1, 1)
+    batch = pa.RecordBatch.from_arrays(
+        [pa.array([1]), pa.array([late], pa.timestamp("us")), pa.array([2])],
+        names=["id", "ts", "id"],
+    )
+
+    frame = vector_server.VectorServer._frame_from_arrow(batch, "pandas")
+
+    assert frame.columns.tolist() == ["id", "ts", "id"]
+    assert frame.iloc[0].tolist() == [1, late, 2]

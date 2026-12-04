@@ -400,12 +400,15 @@ class OnlineStoreRestClientSingleton:
     def _native_client(self) -> Any | None:
         """The hopsworks-native client for this configuration, or `None` to send requests through urllib3.
 
-        `None` when hopsworks-native is not installed or is turned off, when requests go through a proxy, which the native client does not support, and when certificates are verified against the platform's trust store rather than a configured CA file: the native client would trust its own bundled roots instead.
+        `None` when hopsworks-native is not installed or is turned off, when requests go through a proxy, which the native client does not support, when certificates are verified against the platform's trust store rather than a configured CA file, as the native client would trust its own bundled roots instead, and when the native client cannot take the CA file.
         """
         hopsworks_native = native._module("read")
         if hopsworks_native is None or self._proxied:
             return None
-        verify = bool(self._current_config[self.VERIFY_CERTS])
+        # Plain HTTP verifies nothing, so a CA file left in the configuration is never read.
+        verify = bool(self._current_config[self.USE_SSL]) and bool(
+            self._current_config[self.VERIFY_CERTS]
+        )
         ca_certs = self._current_config.get(self.CA_CERTS) if verify else None
         if verify and not ca_certs:
             return None
@@ -414,16 +417,21 @@ class OnlineStoreRestClientSingleton:
             if ca_certs:
                 with open(ca_certs, "rb") as f:
                     ca_pem = f.read()
-            with native._bug_report("read"):
-                self._native = hopsworks_native.RestClient(
-                    self._base_url.url,
-                    list(self._auth_header_cache.items()),
-                    verify,
-                    ca_pem,
-                    self._timeout_seconds,
-                    self._max_connections,
-                )
-        return self._native
+            try:
+                with native._bug_report("read"):
+                    self._native = hopsworks_native.RestClient(
+                        self._base_url.url,
+                        list(self._auth_header_cache.items()),
+                        verify,
+                        ca_pem,
+                        self._timeout_seconds,
+                        self._max_connections,
+                    )
+            except ValueError as e:
+                # A CA file urllib3 reads and the native client does not, such as OpenSSL's TRUSTED CERTIFICATE blocks.
+                _logger.debug("Reading through urllib3: %s", e)
+                self._native = False
+        return self._native or None
 
     @staticmethod
     def _proxy_auth_headers(proxy: str) -> dict[str, str] | None:
@@ -578,12 +586,17 @@ class OnlineStoreRestClientSingleton:
         return response
 
     def _native_response(
-        self, path_params: list[str], status: int, content: bytes
+        self,
+        path_params: list[str],
+        status: int,
+        content: bytes,
+        headers: list[tuple[str, str]] = (),
     ) -> requests.Response:
         """The `requests.Response` `_send_request` returns for a response hopsworks-native got, so that callers raise the same error for it."""
         response = requests.Response()
         response.status_code = status
         response.reason = http.client.responses.get(status)
+        response.headers.update(headers)
         response.url = self._endpoint_url(path_params)
         response.encoding = "utf-8"
         response._content = content

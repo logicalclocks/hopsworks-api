@@ -26,6 +26,13 @@ pyo3::create_exception!(
     "The data or schema is outside what the native encoder reproduces byte for byte."
 );
 
+pyo3::create_exception!(
+    hopsworks_native,
+    ConnectTimeout,
+    pyo3::exceptions::PyTimeoutError,
+    "The connection to the online store could not be made in time."
+);
+
 /// The encoded rows of one write, in chunks of `(payloads, keys)`.
 #[pyclass(module = "hopsworks_native")]
 pub(crate) struct EncodedRows {
@@ -93,6 +100,7 @@ fn hopsworks_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(encode_rows, module)?)?;
     module.add_class::<EncodedRows>()?;
     module.add_class::<crate::python_rest::RestClient>()?;
+    module.add("ConnectTimeout", module.py().get_type::<ConnectTimeout>())?;
     module.add(
         "UnsupportedByRust",
         module.py().get_type::<UnsupportedByRust>(),

@@ -23,6 +23,8 @@ use std::time::Duration;
 use chrono::{NaiveDate, NaiveDateTime};
 use serde::Deserialize;
 use serde_json::Value;
+use ureq::unversioned::resolver::DefaultResolver;
+use ureq::unversioned::transport::{ConnectionDetails, Connector, DefaultConnector, Transport};
 
 /// A feature's type as far as reading its value back matters.
 #[derive(Clone, Debug, PartialEq)]
@@ -138,6 +140,9 @@ pub struct BatchResponse {
 
 #[derive(Deserialize)]
 pub struct SingleResponse {
+    // Required, so that a body without it fails to parse and goes to the Python engine, which raises
+    // for it; null is a missing row.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub features: Option<Vec<Value>>,
     #[serde(rename = "detailedStatus", default)]
     pub detailed_status: Option<Vec<ReadStatus>>,
@@ -236,10 +241,37 @@ fn digits(b: &[u8]) -> Option<u32> {
 /// Why a request produced no response body to read.
 #[derive(Debug)]
 pub enum RestError {
-    /// The server answered with a status other than 200.
-    Status(u16, Vec<u8>),
+    /// The server answered with a status other than 200, with this body and these headers.
+    Status(u16, Vec<u8>, Vec<(String, String)>),
+    /// The call ran out of time while it was connecting.
+    ConnectTimeout(String),
     Timeout(String),
     Transport(String),
+}
+
+/// ureq's connector, reporting any timeout while it connects as a connect timeout.
+///
+/// Under a caller's deadline ureq reports the whole-call timeout whatever it was doing; urllib3 tells
+/// a connection it could not make in time from a response that did not come. ureq calls this only
+/// for a new connection, never for one it takes from its pool.
+#[derive(Debug)]
+struct Connecting(DefaultConnector);
+
+impl Connector<()> for Connecting {
+    type Out = Box<dyn Transport>;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        chained: Option<()>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        self.0
+            .connect(details, chained)
+            .map_err(|error| match error {
+                ureq::Error::Timeout(_) => ureq::Error::Timeout(ureq::Timeout::Connect),
+                other => other,
+            })
+    }
 }
 
 /// One RonDB REST server, with its connections kept open between calls.
@@ -273,7 +305,7 @@ impl Client {
             }
             tls = tls.root_certs(ureq::tls::RootCerts::new_with_certs(&certs));
         }
-        let agent: ureq::Agent = ureq::Agent::config_builder()
+        let config = ureq::Agent::config_builder()
             .http_status_as_error(false)
             // As the urllib3 path: a redirect is answered as it is, never followed, so the API key
             // header goes to no other host, and no proxy, which hopsworks-api decided against.
@@ -285,9 +317,15 @@ impl Client {
             .timeout_per_read(Some(timeout))
             .timeout_per_write(Some(timeout))
             .max_idle_connections_per_host(max_idle.max(1))
+            // ureq also caps the pool as a whole, at 10 by default.
+            .max_idle_connections(max_idle.max(1))
             .tls_config(tls.build())
-            .build()
-            .into();
+            .build();
+        let agent = ureq::Agent::with_parts(
+            config,
+            Connecting(DefaultConnector::new()),
+            DefaultResolver::default(),
+        );
         let base = base_url.trim_end_matches('/');
         Ok(Client {
             agent,
@@ -314,7 +352,10 @@ impl Client {
         let mut request = self
             .agent
             .post(url)
-            .header("Content-Type", "application/json");
+            .header("Content-Type", "application/json")
+            // As urllib3 sends: a gateway in front of the server would otherwise compress the body,
+            // which this does not decode.
+            .header("Accept-Encoding", "identity");
         for (name, value) in &self.auth {
             request = request.header(name, value);
         }
@@ -330,6 +371,17 @@ impl Client {
         }
         let mut response = request.send(body).map_err(transport_error)?;
         let status = response.status().as_u16();
+        let headers = if status == 200 {
+            Vec::new()
+        } else {
+            response
+                .headers()
+                .iter()
+                .filter_map(|(name, value)| {
+                    Some((name.as_str().to_string(), value.to_str().ok()?.to_string()))
+                })
+                .collect()
+        };
         // A 4,000-row batch of embeddings is a few megabytes; the default cap is 10 MB.
         let body = response
             .body_mut()
@@ -340,13 +392,18 @@ impl Client {
         if status == 200 {
             Ok(body)
         } else {
-            Err(RestError::Status(status, body))
+            Err(RestError::Status(status, body, headers))
         }
     }
 }
 
 fn transport_error(error: ureq::Error) -> RestError {
     match error {
+        ureq::Error::Timeout(t @ (ureq::Timeout::Connect | ureq::Timeout::Resolve)) => {
+            RestError::ConnectTimeout(format!(
+                "could not connect to the online store in time ({t})"
+            ))
+        }
         ureq::Error::Timeout(t) => {
             RestError::Timeout(format!("the online store call timed out ({t})"))
         }
@@ -357,6 +414,14 @@ fn transport_error(error: ureq::Error) -> RestError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_single_response_without_features_does_not_parse() {
+        // The Python engine raises for it; a null row is a missing one.
+        assert!(serde_json::from_str::<SingleResponse>(r#"{"status":"ERROR"}"#).is_err());
+        let missing: SingleResponse = serde_json::from_str(r#"{"features":null}"#).unwrap();
+        assert!(missing.features.is_none());
+    }
 
     #[test]
     fn parses_nested_types() {

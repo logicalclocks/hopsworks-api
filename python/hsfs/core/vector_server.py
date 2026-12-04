@@ -768,8 +768,11 @@ class VectorServer:
             if reads_rest
             else None
         )
+        # Not with allow_missing: the general assembly fills a missing row's serving keys from the entry (`_echo_entry_keys`), and a read by position would leave them null.
         native_read = (
-            self._prepared_native_read(**projection_arguments) if reads_rest else None
+            self._prepared_native_read(**projection_arguments)
+            if reads_rest and not allow_missing
+            else None
         )
         # The one suspension point, as for the batch: the driver fetches and hands the
         # rows back, and everything below assembles them. What goes out is everything the
@@ -1087,8 +1090,11 @@ class VectorServer:
             if reads_rest
             else None
         )
+        # Not with allow_missing: the general assembly fills a missing row's serving keys from the entry (`_echo_entry_keys`), and a read by position would leave them null.
         native_read = (
-            self._prepared_native_read(**projection_arguments) if reads_rest else None
+            self._prepared_native_read(**projection_arguments)
+            if reads_rest and not allow_missing
+            else None
         )
         # Arrow only when every entry is looked up, so the batch is the result as it stands.
         arrow = (
@@ -1278,7 +1284,11 @@ class VectorServer:
             or _supplies_values(vector_db_features)
             or logging_meta_data is not None
             or (transform and self._model_dependent_transformation_functions)
-            or (on_demand_features and self._on_demand_transformation_functions)
+            # `transform` computes on-demand features too, as `_assemble_feature_vector` does.
+            or (
+                (transform or on_demand_features)
+                and self._on_demand_transformation_functions
+            )
         ):
             return None
         target_columns = self._output_columns(transform, on_demand_features)
@@ -1310,7 +1320,11 @@ class VectorServer:
             or _supplies_values(vector_db_features)
             or logging_meta_data is not None
             or (transform and self._model_dependent_transformation_functions)
-            or (on_demand_features and self._on_demand_transformation_functions)
+            # `transform` computes on-demand features too, as `_assemble_feature_vector` does.
+            or (
+                (transform or on_demand_features)
+                and self._on_demand_transformation_functions
+            )
         ):
             return None
         shape = (bool(transform), bool(on_demand_features))
@@ -1332,6 +1346,9 @@ class VectorServer:
         if positions is None:
             return None
         types = self._rest_client_engine.response_types
+        if any(types[p] is None for p in positions):
+            # A feature built without its optional type, which the Python engine decodes as it comes.
+            return None
         return online_store_rest_client_engine._NativeRead(
             positions=positions,
             types=tuple(types[p] for p in positions),
@@ -1344,26 +1361,30 @@ class VectorServer:
 
         Complex features stay Python lists and dicts in pandas, as they are in a frame built from rows, rather than the arrays pyarrow would make of them.
         """
-        if return_type == "polars":
-            return pl.from_arrow(batch)
         import pyarrow as pa
 
+        if return_type == "polars":
+            # Older polars (0.20) takes a table but not a record batch.
+            return pl.from_arrow(pa.Table.from_batches([batch]))
         try:
             frame = batch.to_pandas(coerce_temporal_nanoseconds=True)
         except pa.ArrowInvalid:
             # A timestamp beyond the nanosecond range, which a frame built from rows keeps.
+            # By position, so that columns of the same name all stay.
+            columns = [batch.column(i).to_pylist() for i in range(batch.num_columns)]
             return pd.DataFrame(
-                [list(row.values()) for row in batch.to_pylist()],
-                columns=batch.schema.names,
+                list(zip(*columns, strict=True)), columns=batch.schema.names
             )
         for i, field in enumerate(batch.schema):
             if pa.types.is_nested(field.type):
-                frame.isetitem(
-                    i,
-                    pd.Series(
-                        batch.column(i).to_pylist(), dtype=object, index=frame.index
-                    ),
+                values = pd.Series(
+                    batch.column(i).to_pylist(), dtype=object, index=frame.index
                 )
+                # pandas 1.5 added isetitem.
+                if hasattr(frame, "isetitem"):
+                    frame.isetitem(i, values)
+                else:
+                    frame.iloc[:, i] = values
         return frame
 
     def _output_columns(self, transform: bool, on_demand_features: bool) -> list[str]:
