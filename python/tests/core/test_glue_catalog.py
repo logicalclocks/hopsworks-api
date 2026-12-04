@@ -147,13 +147,6 @@ class TestCatalogProperties:
         assert options["s3.path-style-access"] == "true"
         assert "s3.cross-region-access-enabled" not in options
 
-    def test_spark_properties_refuse_s3_storage_without_keys(self):
-        storage = _s3(access_key=None, secret_key=None)
-        binding = GlueCatalog._for_feature_group(_fg(storage, catalog=_glue()))
-
-        with pytest.raises(FeatureStoreException, match="has no access key"):
-            binding._catalog_properties()
-
     def test_pyiceberg_properties_allow_s3_storage_without_keys(self):
         # PyIceberg takes the Glue keys as glue.* properties, so the default chain serves only the files.
         storage = _s3(access_key=None, secret_key=None)
@@ -219,7 +212,7 @@ class TestPrepareSpark:
         prepare = mocker.patch.object(storage, "prepare_spark")
         binding = GlueCatalog._for_feature_group(_fg(storage, catalog=_glue()))
 
-        binding._prepare_spark(None)
+        binding._prepare_spark(mocker.MagicMock())
 
         prepare.assert_called_once_with()
 
@@ -229,6 +222,34 @@ class TestPrepareSpark:
 
         GlueCatalog._for_feature_group(_fg(glue))._prepare_spark(None)
 
+        prepare.assert_not_called()
+
+
+class TestSparkRefusals:
+    def test_s3_storage_without_keys_is_refused_in_spark(self, mocker):
+        storage = _s3(access_key=None, secret_key=None)
+        mocker.patch.object(storage, "prepare_spark")
+        binding = GlueCatalog._for_feature_group(_fg(storage, catalog=_glue()))
+
+        with pytest.raises(FeatureStoreException, match="has no access key"):
+            binding._prepare_spark(mocker.MagicMock())
+
+    def test_s3_storage_without_keys_builds_properties_for_pyiceberg_writes(self):
+        # The Python write path builds the Spark-shaped write options before it swaps in the PyIceberg ones.
+        storage = _s3(access_key=None, secret_key=None)
+        binding = GlueCatalog._for_feature_group(_fg(storage, catalog=_glue()))
+
+        assert "s3.access-key-id" not in binding._catalog_properties()
+
+    def test_spark_connect_is_refused_for_a_separate_storage(self, mocker):
+        storage = _gcs()
+        prepare = mocker.patch.object(storage, "prepare_spark")
+        binding = GlueCatalog._for_feature_group(
+            _fg(storage, catalog=_glue(), location="gs://bucket/glue_db.db/t")
+        )
+
+        with pytest.raises(FeatureStoreException, match="Spark Connect"):
+            binding._prepare_spark(None)
         prepare.assert_not_called()
 
 
