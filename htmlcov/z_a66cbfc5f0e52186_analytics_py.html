@@ -65,7 +65,7 @@
             <a id="nextFileLink" class="nav" href="z_a66cbfc5f0e52186_app_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.17.5">coverage.py v7.17.5</a>,
-            created at 2026-12-04 13:06 +0000
+            created at 2026-12-04 17:17 +0000
         </p>
         <aside class="hidden">
             <button type="button" class="button_next_chunk" data-shortcut="j"></button>
@@ -1005,7 +1005,7 @@
     <p class="run run2"><span class="n"><a id="t923" href="#t923">923</a></span><span class="t">    <span class="nam">doc</span><span class="op">:</span> <span class="nam">dict</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
     <p class="run run2"><span class="n"><a id="t924" href="#t924">924</a></span><span class="t">    <span class="nam">job_names</span><span class="op">:</span> <span class="nam">list</span><span class="op">[</span><span class="nam">str</span><span class="op">]</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
     <p class="run run2"><span class="n"><a id="t925" href="#t925">925</a></span><span class="t">    <span class="nam">tables</span><span class="op">:</span> <span class="nam">list</span><span class="op">[</span><span class="nam">dict</span><span class="op">]</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t926" href="#t926">926</a></span><span class="t">    <span class="nam">check</span><span class="op">:</span> <span class="nam">Callable</span><span class="op">[</span><span class="op">[</span><span class="nam">str</span><span class="op">,</span> <span class="nam">str</span><span class="op">]</span><span class="op">,</span> <span class="key">None</span><span class="op">]</span> <span class="op">|</span> <span class="key">None</span> <span class="op">=</span> <span class="key">None</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t926" href="#t926">926</a></span><span class="t">    <span class="nam">check</span><span class="op">:</span> <span class="nam">Callable</span><span class="op">[</span><span class="op">...</span><span class="op">,</span> <span class="key">None</span><span class="op">]</span> <span class="op">|</span> <span class="key">None</span> <span class="op">=</span> <span class="key">None</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
     <p class="run run2"><span class="n"><a id="t927" href="#t927">927</a></span><span class="t"><span class="op">)</span> <span class="op">-&gt;</span> <span class="key">None</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t928" href="#t928">928</a></span><span class="t">    <span class="str">&quot;&quot;&quot;Delete some of what a system built: jobs, then feature groups; what is gone is skipped.</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t929" href="#t929">929</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
@@ -1019,8 +1019,8 @@
     <p class="pln"><span class="n"><a id="t937" href="#t937">937</a></span><span class="t"><span class="str">        doc: The system&#x27;s system.yaml.</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t938" href="#t938">938</a></span><span class="t"><span class="str">        job_names: The jobs to delete.</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t939" href="#t939">939</a></span><span class="t"><span class="str">        tables: The feature groups to delete, each `{name, version}`.</span>&nbsp;</span><span class="r"></span></p>
-    <p class="pln"><span class="n"><a id="t940" href="#t940">940</a></span><span class="t"><span class="str">        check: Called with each job&#x27;s and feature group&#x27;s kind and name before anything</span>&nbsp;</span><span class="r"></span></p>
-    <p class="pln"><span class="n"><a id="t941" href="#t941">941</a></span><span class="t"><span class="str">            is deleted; raises to refuse one.</span>&nbsp;</span><span class="r"></span></p>
+    <p class="pln"><span class="n"><a id="t940" href="#t940">940</a></span><span class="t"><span class="str">        check: Called with each job&#x27;s kind and name, and each feature group&#x27;s kind,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="pln"><span class="n"><a id="t941" href="#t941">941</a></span><span class="t"><span class="str">            name and description, before anything is deleted; raises to refuse one.</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t942" href="#t942">942</a></span><span class="t"><span class="str">    &quot;&quot;&quot;</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t943" href="#t943">943</a></span><span class="t">    <span class="nam">project</span> <span class="op">=</span> <span class="nam">session</span><span class="op">.</span><span class="nam">get_project</span><span class="op">(</span><span class="nam">ctx</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t944" href="#t944">944</a></span><span class="t">    <span class="nam">kind</span> <span class="op">=</span> <span class="op">(</span><span class="nam">doc</span><span class="op">.</span><span class="nam">get</span><span class="op">(</span><span class="str">&quot;layer&quot;</span><span class="op">)</span> <span class="key">or</span> <span class="op">{</span><span class="op">}</span><span class="op">)</span><span class="op">.</span><span class="nam">get</span><span class="op">(</span><span class="str">&quot;kind&quot;</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
@@ -1060,7 +1060,7 @@
     <p class="run"><span class="n"><a id="t978" href="#t978">978</a></span><span class="t">        <span class="key">for</span> <span class="nam">job_name</span> <span class="key">in</span> <span class="nam">job_names</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t979" href="#t979">979</a></span><span class="t">            <span class="nam">check</span><span class="op">(</span><span class="str">&quot;job&quot;</span><span class="op">,</span> <span class="nam">job_name</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t980" href="#t980">980</a></span><span class="t">        <span class="key">for</span> <span class="nam">fg</span> <span class="key">in</span> <span class="nam">found</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t981" href="#t981">981</a></span><span class="t">            <span class="nam">check</span><span class="op">(</span><span class="str">&quot;feature group&quot;</span><span class="op">,</span> <span class="nam">fg</span><span class="op">.</span><span class="nam">name</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t981" href="#t981">981</a></span><span class="t">            <span class="nam">check</span><span class="op">(</span><span class="str">&quot;feature group&quot;</span><span class="op">,</span> <span class="nam">fg</span><span class="op">.</span><span class="nam">name</span><span class="op">,</span> <span class="nam">getattr</span><span class="op">(</span><span class="nam">fg</span><span class="op">,</span> <span class="str">&quot;description&quot;</span><span class="op">,</span> <span class="key">None</span><span class="op">)</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t982" href="#t982">982</a></span><span class="t">    <span class="key">for</span> <span class="nam">job_name</span> <span class="key">in</span> <span class="nam">job_names</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t983" href="#t983">983</a></span><span class="t">        <span class="nam">job</span> <span class="op">=</span> <span class="nam">project</span><span class="op">.</span><span class="nam">get_job_api</span><span class="op">(</span><span class="op">)</span><span class="op">.</span><span class="nam">get_job</span><span class="op">(</span><span class="nam">job_name</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t984" href="#t984">984</a></span><span class="t">        <span class="key">if</span> <span class="nam">job</span> <span class="key">is</span> <span class="key">None</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
@@ -1160,7 +1160,7 @@
             <a class="nav" href="z_a66cbfc5f0e52186_app_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.17.5">coverage.py v7.17.5</a>,
-            created at 2026-12-04 13:06 +0000
+            created at 2026-12-04 17:17 +0000
         </p>
     </div>
 </footer>

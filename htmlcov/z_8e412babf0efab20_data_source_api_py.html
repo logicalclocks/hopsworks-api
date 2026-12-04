@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
-    <title>Coverage for python/hsfs/core/data_source_api.py: 54%</title>
+    <title>Coverage for python/hsfs/core/data_source_api.py: 55%</title>
     <link rel="icon" sizes="32x32" href="favicon_32_cb_c827f16f.png">
     <link rel="stylesheet" href="style_cb_4667309f.css" type="text/css">
     <script src="coverage_html_cb_54cfdca1.js" defer></script>
@@ -12,7 +12,7 @@
     <div class="content">
         <h1>
             <span class="text">Coverage for </span><b>python<span class="sep">/</span>hsfs<span class="sep">/</span>core<span class="sep">/</span>data_source_api.py</b>:
-            <span class="pc_cov">54%</span>
+            <span class="pc_cov">55%</span>
         </h1>
         <aside id="help_panel_wrapper">
             <input id="help_panel_state" type="checkbox">
@@ -54,8 +54,8 @@
             </div>
         </aside>
         <h2>
-            <span class="text">125 statements &nbsp;</span>
-            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">68<span class="text"> run</span></button>
+            <span class="text">128 statements &nbsp;</span>
+            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">71<span class="text"> run</span></button>
             <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">57<span class="text"> missing</span></button>
             <button type="button" class="exc show_exc button_toggle_exc" value="exc" data-shortcut="x" title="Toggle lines excluded">4<span class="text"> excluded</span></button>
         </h2>
@@ -65,7 +65,7 @@
             <a id="nextFileLink" class="nav" href="z_8e412babf0efab20_data_source_credentials_api_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.17.5">coverage.py v7.17.5</a>,
-            created at 2026-12-04 13:06 +0000
+            created at 2026-12-04 17:17 +0000
         </p>
         <aside class="hidden">
             <button type="button" class="button_next_chunk" data-shortcut="j"></button>
@@ -116,10 +116,10 @@
     <p class="exc show_exc"><span class="n"><a id="t34" href="#t34">34</a></span><span class="t">    <span class="key">from</span> <span class="nam">hsfs</span> <span class="key">import</span> <span class="nam">storage_connector</span> <span class="key">as</span> <span class="nam">sc</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t35" href="#t35">35</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t36" href="#t36">36</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
-    <p class="pln"><span class="n"><a id="t37" href="#t37">37</a></span><span class="t"><span class="com"># Backend BrewerErrorCode values: range 520000 + the per-code offset, see</span>&nbsp;</span><span class="r"></span></p>
-    <p class="pln"><span class="n"><a id="t38" href="#t38">38</a></span><span class="t"><span class="com"># RESTCodes.java::BrewerErrorCode in hopsworks-rest-utils.</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t39" href="#t39">39</a></span><span class="t"><span class="nam">_BREWER_LLM_NOT_CONFIGURED</span> <span class="op">=</span> <span class="num">520012</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t40" href="#t40">40</a></span><span class="t"><span class="nam">_BREWER_METADATA_INFERENCE_FAILED</span> <span class="op">=</span> <span class="num">520013</span>&nbsp;</span><span class="r"></span></p>
+    <p class="pln"><span class="n"><a id="t37" href="#t37">37</a></span><span class="t"><span class="com"># Backend RESTCodes.PlatformIntelligenceErrorCode values in hopsworks-rest-utils.</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t38" href="#t38">38</a></span><span class="t"><span class="nam">_PI_LLM_NOT_CONFIGURED</span> <span class="op">=</span> <span class="num">520012</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t39" href="#t39">39</a></span><span class="t"><span class="nam">_PI_METADATA_INFERENCE_FAILED</span> <span class="op">=</span> <span class="num">520013</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t40" href="#t40">40</a></span><span class="t"><span class="nam">_PI_GATEWAY_CREDENTIAL_FAILED</span> <span class="op">=</span> <span class="num">520018</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t41" href="#t41">41</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t42" href="#t42">42</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t43" href="#t43">43</a></span><span class="t"><span class="key">class</span> <span class="nam">DataSourceApi</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
@@ -459,49 +459,55 @@
     <p class="run run2"><span class="n"><a id="t377" href="#t377">377</a></span><span class="t">                <span class="nam">data</span><span class="op">=</span><span class="nam">json</span><span class="op">.</span><span class="nam">dumps</span><span class="op">(</span><span class="op">{</span><span class="str">&quot;columns&quot;</span><span class="op">:</span> <span class="nam">columns</span><span class="op">}</span><span class="op">)</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
     <p class="run run2"><span class="n"><a id="t378" href="#t378">378</a></span><span class="t">            <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t379" href="#t379">379</a></span><span class="t">        <span class="key">except</span> <span class="nam">RestAPIError</span> <span class="key">as</span> <span class="nam">err</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="pln"><span class="n"><a id="t380" href="#t380">380</a></span><span class="t">            <span class="com"># Translate the two backend BrewerErrorCodes the inference path</span>&nbsp;</span><span class="r"></span></p>
-    <p class="pln"><span class="n"><a id="t381" href="#t381">381</a></span><span class="t">            <span class="com"># can raise into a typed exception so callers don&#x27;t have to</span>&nbsp;</span><span class="r"></span></p>
-    <p class="pln"><span class="n"><a id="t382" href="#t382">382</a></span><span class="t">            <span class="com"># string-match server messages.</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t383" href="#t383">383</a></span><span class="t">            <span class="key">if</span> <span class="nam">err</span><span class="op">.</span><span class="nam">error_code</span> <span class="op">==</span> <span class="nam">_BREWER_LLM_NOT_CONFIGURED</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="pln"><span class="n"><a id="t380" href="#t380">380</a></span><span class="t">            <span class="com"># Translate the backend codes the inference path can raise into a</span>&nbsp;</span><span class="r"></span></p>
+    <p class="pln"><span class="n"><a id="t381" href="#t381">381</a></span><span class="t">            <span class="com"># typed exception so callers don&#x27;t have to string-match server</span>&nbsp;</span><span class="r"></span></p>
+    <p class="pln"><span class="n"><a id="t382" href="#t382">382</a></span><span class="t">            <span class="com"># messages.</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t383" href="#t383">383</a></span><span class="t">            <span class="key">if</span> <span class="nam">err</span><span class="op">.</span><span class="nam">error_code</span> <span class="op">==</span> <span class="nam">_PI_LLM_NOT_CONFIGURED</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t384" href="#t384">384</a></span><span class="t">                <span class="key">raise</span> <span class="nam">PlatformIntelligenceException</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
     <p class="run run2"><span class="n"><a id="t385" href="#t385">385</a></span><span class="t">                    <span class="nam">PlatformIntelligenceException</span><span class="op">.</span><span class="nam">NOT_CONFIGURED</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t386" href="#t386">386</a></span><span class="t">                    <span class="str">&quot;Platform intelligence is not enabled on this Hopsworks &quot;</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t387" href="#t387">387</a></span><span class="t">                    <span class="str">&quot;cluster: the LLM API key is not configured. Ask the &quot;</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t388" href="#t388">388</a></span><span class="t">                    <span class="str">&quot;cluster admin to set PLATFORM_INTELLIGENCE_LLM_API_KEY.&quot;</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t389" href="#t389">389</a></span><span class="t">                <span class="op">)</span> <span class="key">from</span> <span class="nam">err</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t390" href="#t390">390</a></span><span class="t">            <span class="key">if</span> <span class="nam">err</span><span class="op">.</span><span class="nam">error_code</span> <span class="op">==</span> <span class="nam">_BREWER_METADATA_INFERENCE_FAILED</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t391" href="#t391">391</a></span><span class="t">                <span class="key">raise</span> <span class="nam">PlatformIntelligenceException</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t392" href="#t392">392</a></span><span class="t">                    <span class="nam">PlatformIntelligenceException</span><span class="op">.</span><span class="nam">INFERENCE_FAILED</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t393" href="#t393">393</a></span><span class="t">                    <span class="str">&quot;Platform intelligence call failed while inferring &quot;</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t394" href="#t394">394</a></span><span class="t">                    <span class="fst">f&quot;</span><span class="fst">metadata: </span><span class="op">{</span><span class="nam">err</span><span class="op">}</span><span class="fst">&quot;</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t395" href="#t395">395</a></span><span class="t">                <span class="op">)</span> <span class="key">from</span> <span class="nam">err</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t396" href="#t396">396</a></span><span class="t">            <span class="key">raise</span>&nbsp;</span><span class="r"></span></p>
-    <p class="pln"><span class="n"><a id="t397" href="#t397">397</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t398" href="#t398">398</a></span><span class="t">        <span class="key">return</span> <span class="nam">im</span><span class="op">.</span><span class="nam">InferredMetadata</span><span class="op">.</span><span class="nam">from_response_json</span><span class="op">(</span><span class="nam">response</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="pln"><span class="n"><a id="t399" href="#t399">399</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t400" href="#t400">400</a></span><span class="t">    <span class="key">def</span> <span class="nam">_estimate_ingestion_resources</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t401" href="#t401">401</a></span><span class="t">        <span class="nam">self</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t402" href="#t402">402</a></span><span class="t">        <span class="nam">storage_connector</span><span class="op">:</span> <span class="nam">sc</span><span class="op">.</span><span class="nam">StorageConnector</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t403" href="#t403">403</a></span><span class="t">        <span class="nam">payload</span><span class="op">:</span> <span class="nam">dict</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t404" href="#t404">404</a></span><span class="t">    <span class="op">)</span> <span class="op">-&gt;</span> <span class="nam">dict</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t405" href="#t405">405</a></span><span class="t">        <span class="nam">_client</span> <span class="op">=</span> <span class="nam">client</span><span class="op">.</span><span class="nam">_get_instance</span><span class="op">(</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t406" href="#t406">406</a></span><span class="t">        <span class="nam">path_params</span> <span class="op">=</span> <span class="op">[</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t407" href="#t407">407</a></span><span class="t">            <span class="str">&quot;project&quot;</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t408" href="#t408">408</a></span><span class="t">            <span class="nam">_client</span><span class="op">.</span><span class="nam">_project_id</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t409" href="#t409">409</a></span><span class="t">            <span class="str">&quot;featurestores&quot;</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t410" href="#t410">410</a></span><span class="t">            <span class="nam">storage_connector</span><span class="op">.</span><span class="nam">_featurestore_id</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t411" href="#t411">411</a></span><span class="t">            <span class="str">&quot;storageconnectors&quot;</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t412" href="#t412">412</a></span><span class="t">            <span class="nam">storage_connector</span><span class="op">.</span><span class="nam">_name</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t413" href="#t413">413</a></span><span class="t">            <span class="str">&quot;data_source&quot;</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t414" href="#t414">414</a></span><span class="t">            <span class="str">&quot;estimate-ingestion-resources&quot;</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t415" href="#t415">415</a></span><span class="t">        <span class="op">]</span>&nbsp;</span><span class="r"></span></p>
-    <p class="pln"><span class="n"><a id="t416" href="#t416">416</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t417" href="#t417">417</a></span><span class="t">        <span class="key">return</span> <span class="nam">_client</span><span class="op">.</span><span class="nam">_send_request</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t418" href="#t418">418</a></span><span class="t">            <span class="str">&quot;POST&quot;</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t419" href="#t419">419</a></span><span class="t">            <span class="nam">path_params</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t420" href="#t420">420</a></span><span class="t">            <span class="nam">headers</span><span class="op">=</span><span class="op">{</span><span class="str">&quot;content-type&quot;</span><span class="op">:</span> <span class="str">&quot;application/json&quot;</span><span class="op">}</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t421" href="#t421">421</a></span><span class="t">            <span class="nam">data</span><span class="op">=</span><span class="nam">json</span><span class="op">.</span><span class="nam">dumps</span><span class="op">(</span><span class="nam">payload</span><span class="op">)</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t422" href="#t422">422</a></span><span class="t">        <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t386" href="#t386">386</a></span><span class="t">                    <span class="str">&quot;Platform intelligence is not enabled for this project&quot;</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t387" href="#t387">387</a></span><span class="t">                    <span class="op">+</span> <span class="op">(</span><span class="fst">f&quot;</span><span class="fst">: </span><span class="op">{</span><span class="nam">err</span><span class="op">.</span><span class="nam">user_message</span><span class="op">}</span><span class="fst">&quot;</span> <span class="key">if</span> <span class="nam">err</span><span class="op">.</span><span class="nam">user_message</span> <span class="key">else</span> <span class="str">&quot;.&quot;</span><span class="op">)</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t388" href="#t388">388</a></span><span class="t">                <span class="op">)</span> <span class="key">from</span> <span class="nam">err</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t389" href="#t389">389</a></span><span class="t">            <span class="key">if</span> <span class="nam">err</span><span class="op">.</span><span class="nam">error_code</span> <span class="op">==</span> <span class="nam">_PI_METADATA_INFERENCE_FAILED</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t390" href="#t390">390</a></span><span class="t">                <span class="key">raise</span> <span class="nam">PlatformIntelligenceException</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t391" href="#t391">391</a></span><span class="t">                    <span class="nam">PlatformIntelligenceException</span><span class="op">.</span><span class="nam">INFERENCE_FAILED</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t392" href="#t392">392</a></span><span class="t">                    <span class="str">&quot;Platform intelligence call failed while inferring &quot;</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t393" href="#t393">393</a></span><span class="t">                    <span class="fst">f&quot;</span><span class="fst">metadata: </span><span class="op">{</span><span class="nam">err</span><span class="op">}</span><span class="fst">&quot;</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t394" href="#t394">394</a></span><span class="t">                <span class="op">)</span> <span class="key">from</span> <span class="nam">err</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t395" href="#t395">395</a></span><span class="t">            <span class="key">if</span> <span class="nam">err</span><span class="op">.</span><span class="nam">error_code</span> <span class="op">==</span> <span class="nam">_PI_GATEWAY_CREDENTIAL_FAILED</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t396" href="#t396">396</a></span><span class="t">                <span class="key">raise</span> <span class="nam">PlatformIntelligenceException</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t397" href="#t397">397</a></span><span class="t">                    <span class="nam">PlatformIntelligenceException</span><span class="op">.</span><span class="nam">GATEWAY_CREDENTIAL_FAILED</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t398" href="#t398">398</a></span><span class="t">                    <span class="str">&quot;Platform intelligence could not make the credential for its &quot;</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t399" href="#t399">399</a></span><span class="t">                    <span class="str">&quot;LLM Gateway call&quot;</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t400" href="#t400">400</a></span><span class="t">                    <span class="op">+</span> <span class="op">(</span><span class="fst">f&quot;</span><span class="fst">: </span><span class="op">{</span><span class="nam">err</span><span class="op">.</span><span class="nam">user_message</span><span class="op">}</span><span class="fst">&quot;</span> <span class="key">if</span> <span class="nam">err</span><span class="op">.</span><span class="nam">user_message</span> <span class="key">else</span> <span class="str">&quot;.&quot;</span><span class="op">)</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t401" href="#t401">401</a></span><span class="t">                <span class="op">)</span> <span class="key">from</span> <span class="nam">err</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t402" href="#t402">402</a></span><span class="t">            <span class="key">raise</span>&nbsp;</span><span class="r"></span></p>
+    <p class="pln"><span class="n"><a id="t403" href="#t403">403</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t404" href="#t404">404</a></span><span class="t">        <span class="key">return</span> <span class="nam">im</span><span class="op">.</span><span class="nam">InferredMetadata</span><span class="op">.</span><span class="nam">from_response_json</span><span class="op">(</span><span class="nam">response</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="pln"><span class="n"><a id="t405" href="#t405">405</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t406" href="#t406">406</a></span><span class="t">    <span class="key">def</span> <span class="nam">_estimate_ingestion_resources</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t407" href="#t407">407</a></span><span class="t">        <span class="nam">self</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t408" href="#t408">408</a></span><span class="t">        <span class="nam">storage_connector</span><span class="op">:</span> <span class="nam">sc</span><span class="op">.</span><span class="nam">StorageConnector</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t409" href="#t409">409</a></span><span class="t">        <span class="nam">payload</span><span class="op">:</span> <span class="nam">dict</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t410" href="#t410">410</a></span><span class="t">    <span class="op">)</span> <span class="op">-&gt;</span> <span class="nam">dict</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t411" href="#t411">411</a></span><span class="t">        <span class="nam">_client</span> <span class="op">=</span> <span class="nam">client</span><span class="op">.</span><span class="nam">_get_instance</span><span class="op">(</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t412" href="#t412">412</a></span><span class="t">        <span class="nam">path_params</span> <span class="op">=</span> <span class="op">[</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis mis2 show_mis"><span class="n"><a id="t413" href="#t413">413</a></span><span class="t">            <span class="str">&quot;project&quot;</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis mis2 show_mis"><span class="n"><a id="t414" href="#t414">414</a></span><span class="t">            <span class="nam">_client</span><span class="op">.</span><span class="nam">_project_id</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis mis2 show_mis"><span class="n"><a id="t415" href="#t415">415</a></span><span class="t">            <span class="str">&quot;featurestores&quot;</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis mis2 show_mis"><span class="n"><a id="t416" href="#t416">416</a></span><span class="t">            <span class="nam">storage_connector</span><span class="op">.</span><span class="nam">_featurestore_id</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis mis2 show_mis"><span class="n"><a id="t417" href="#t417">417</a></span><span class="t">            <span class="str">&quot;storageconnectors&quot;</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis mis2 show_mis"><span class="n"><a id="t418" href="#t418">418</a></span><span class="t">            <span class="nam">storage_connector</span><span class="op">.</span><span class="nam">_name</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis mis2 show_mis"><span class="n"><a id="t419" href="#t419">419</a></span><span class="t">            <span class="str">&quot;data_source&quot;</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis mis2 show_mis"><span class="n"><a id="t420" href="#t420">420</a></span><span class="t">            <span class="str">&quot;estimate-ingestion-resources&quot;</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis mis2 show_mis"><span class="n"><a id="t421" href="#t421">421</a></span><span class="t">        <span class="op">]</span>&nbsp;</span><span class="r"></span></p>
+    <p class="pln"><span class="n"><a id="t422" href="#t422">422</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t423" href="#t423">423</a></span><span class="t">        <span class="key">return</span> <span class="nam">_client</span><span class="op">.</span><span class="nam">_send_request</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis mis2 show_mis"><span class="n"><a id="t424" href="#t424">424</a></span><span class="t">            <span class="str">&quot;POST&quot;</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis mis2 show_mis"><span class="n"><a id="t425" href="#t425">425</a></span><span class="t">            <span class="nam">path_params</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis mis2 show_mis"><span class="n"><a id="t426" href="#t426">426</a></span><span class="t">            <span class="nam">headers</span><span class="op">=</span><span class="op">{</span><span class="str">&quot;content-type&quot;</span><span class="op">:</span> <span class="str">&quot;application/json&quot;</span><span class="op">}</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis mis2 show_mis"><span class="n"><a id="t427" href="#t427">427</a></span><span class="t">            <span class="nam">data</span><span class="op">=</span><span class="nam">json</span><span class="op">.</span><span class="nam">dumps</span><span class="op">(</span><span class="nam">payload</span><span class="op">)</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis mis2 show_mis"><span class="n"><a id="t428" href="#t428">428</a></span><span class="t">        <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
 </main>
 <footer>
     <div class="content">
@@ -511,7 +517,7 @@
             <a class="nav" href="z_8e412babf0efab20_data_source_credentials_api_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.17.5">coverage.py v7.17.5</a>,
-            created at 2026-12-04 13:06 +0000
+            created at 2026-12-04 17:17 +0000
         </p>
     </div>
 </footer>
