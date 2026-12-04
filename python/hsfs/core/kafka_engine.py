@@ -738,6 +738,13 @@ def _dataframe_to_arrow(
     ):
         # The same for the categories of a categorical key, such as str enums.
         return None
+    if is_pandas and any(
+        _offsets_have_seconds(dataframe[name])
+        for name in feature_group.primary_key
+        if isinstance(dataframe[name].dtype, pd.DatetimeTZDtype)
+    ):
+        # str() of a key with a historical offset such as -00:44:30 depends on the timezone implementation: pytz rounds it to the minute, zoneinfo does not.
+        return None
     if any(_has_naive_nested_timestamp(field.type) for field in table.schema):
         # fastavro writes a datetime without a timezone in the client's local time, and the row loop leaves one inside an array or a struct as it is.
         return None
@@ -776,6 +783,24 @@ def _pandas_column_to_arrow(series: pd.Series, avro_type: Any) -> pa.Array:
         # pyarrow reads NaN as null when converting from pandas, but the row loop hands fastavro a NaN, which it writes as one.
         return pa.array(series.to_numpy(), from_pandas=False)
     return pa.Array.from_pandas(series)
+
+
+def _offsets_have_seconds(series: pd.Series) -> bool:
+    """Whether a timezone-aware column has an offset that is not whole minutes, as its own timezone or zoneinfo's of the same name computes it."""
+    import zoneinfo
+
+    utc = series.dt.tz_convert("UTC").dt.tz_localize(None)
+    locals_ = [series.dt.tz_localize(None)]
+    with contextlib.suppress(zoneinfo.ZoneInfoNotFoundError, ValueError, TypeError):
+        locals_.append(
+            series.dt.tz_convert(zoneinfo.ZoneInfo(str(series.dt.tz))).dt.tz_localize(
+                None
+            )
+        )
+    minute = pd.Timedelta(minutes=1)
+    return any(
+        ((local - utc).dropna() % minute != pd.Timedelta(0)).any() for local in locals_
+    )
 
 
 def _is_avro_bytes(avro_type: Any) -> bool:
