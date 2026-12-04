@@ -11,6 +11,7 @@ like ``--help`` measurably slow (~2 s+); deferring keeps them snappy.
 from __future__ import annotations
 
 import importlib
+import json
 import logging
 import re
 import sys
@@ -66,6 +67,36 @@ _LAZY_SUBCOMMANDS: dict[str, str] = {
 _NO_VALID_SCOPE = 320004
 
 
+def _model_server_detail(body: dict) -> dict | None:
+    """The structured error a deployment's model server answers with, also when the inference proxy wraps it in its message."""
+    detail = body.get("detail")
+    if detail is None and isinstance(body.get("usrMsg"), str):
+        try:
+            detail = json.loads(body["usrMsg"]).get("detail")
+        except (ValueError, AttributeError):
+            return None
+    if isinstance(detail, dict) and detail.get("code"):
+        return detail
+    return None
+
+
+def _model_server_text(detail: dict) -> str:
+    """A model server's error message, followed by what it found wrong in each row."""
+    reasons = [_located_reason(error) for error in detail.get("errors") or []]
+    return "; ".join([detail.get("message") or detail["code"], *reasons])
+
+
+def _located_reason(error: dict) -> str:
+    """One `{"row", "field", "reason"}` error as `row 0, x: reason`, leaving out what it does not name."""
+    where = []
+    if error.get("row") is not None:
+        where.append(f"row {error['row']}")
+    if error.get("field"):
+        where.append(str(error["field"]))
+    reason = str(error.get("reason"))
+    return f"{', '.join(where)}: {reason}" if where else reason
+
+
 def _explain_rest_error(exc: BaseException | None) -> str | None:
     """Reduce a REST failure to the one line a user can act on.
 
@@ -74,7 +105,8 @@ def _explain_rest_error(exc: BaseException | None) -> str | None:
     untouched. A semantic layer error already reads as that one line. A missing
     API key scope names the scope the endpoint wanted and how to grant it; every
     other REST error keeps the status, the error code and the server's own user
-    message and drops the URL and raw body that ``str(exc)`` carries.
+    message and drops the URL and raw body that ``str(exc)`` carries. A model
+    server's error keeps its code, its message and the reason for each row.
     """
     from hopsworks_common.client import (
         exceptions,  # noqa: PLC0415 - loaded once the SDK has raised
@@ -98,6 +130,10 @@ def _explain_rest_error(exc: BaseException | None) -> str | None:
         or getattr(response, "reason", "")
         or ""
     )
+    served = _model_server_detail(body)
+    if served is not None:
+        code = served["code"]
+        detail = _model_server_text(served)
     if code == _NO_VALID_SCOPE:
         wanted = re.search(r"\[([^\]]+)\]", detail)
         scopes = [s.strip() for s in wanted.group(1).split(",")] if wanted else []
