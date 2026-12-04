@@ -738,12 +738,23 @@ def _dataframe_to_arrow(
     ):
         # The same for the categories of a categorical key, such as str enums.
         return None
-    if is_pandas and any(
-        _offsets_have_seconds(dataframe[name])
+    if any(
+        pa.types.is_timestamp(table.column(name).type)
+        and table.column(name).type.tz is not None
         for name in feature_group.primary_key
-        if isinstance(dataframe[name].dtype, pd.DatetimeTZDtype)
+        if name in table.column_names
     ):
-        # str() of a key with a historical offset such as -00:44:30 depends on the timezone implementation: pytz rounds it to the minute, zoneinfo does not.
+        # The row loop keys a row with str() of each timestamp, whose offset is what the column's own timezone implementation computes: pytz rounds historical offsets to the minute and knows no transitions after 2037.
+        return None
+    complex_features = set(feature_group.get_complex_features())
+    if is_pandas and any(
+        dataframe[name].dtype == object
+        and _has_exact_leaves(fields[name])
+        and not _round_trips(dataframe[name], table.column(name))
+        for name in table.column_names
+        if name in complex_features
+    ):
+        # pyarrow coerces some values inside lists, structs and maps that fastavro refuses, such as a str in a nested bytes field or 1.9 in a map of longs.
         return None
     if any(_has_naive_nested_timestamp(field.type) for field in table.schema):
         # fastavro writes a datetime without a timezone in the client's local time, and the row loop leaves one inside an array or a struct as it is.
@@ -785,22 +796,31 @@ def _pandas_column_to_arrow(series: pd.Series, avro_type: Any) -> pa.Array:
     return pa.Array.from_pandas(series)
 
 
-def _offsets_have_seconds(series: pd.Series) -> bool:
-    """Whether a timezone-aware column has an offset that is not whole minutes, as its own timezone or zoneinfo's of the same name computes it."""
-    import zoneinfo
+def _has_exact_leaves(avro_type: Any) -> bool:
+    """Whether a complex feature holds ints, longs or bytes somewhere, values pyarrow may coerce on the way in."""
+    if isinstance(avro_type, list):
+        return any(_has_exact_leaves(branch) for branch in avro_type)
+    if isinstance(avro_type, str):
+        return avro_type in ("int", "long", "bytes")
+    if not isinstance(avro_type, dict):
+        return False
+    kind = avro_type.get("type")
+    if kind == "record":
+        return any(_has_exact_leaves(field["type"]) for field in avro_type["fields"])
+    if kind == "array":
+        return _has_exact_leaves(avro_type["items"])
+    if kind == "map":
+        return _has_exact_leaves(avro_type["values"])
+    return _has_exact_leaves(kind)
 
-    utc = series.dt.tz_convert("UTC").dt.tz_localize(None)
-    locals_ = [series.dt.tz_localize(None)]
-    with contextlib.suppress(zoneinfo.ZoneInfoNotFoundError, ValueError, TypeError):
-        locals_.append(
-            series.dt.tz_convert(zoneinfo.ZoneInfo(str(series.dt.tz))).dt.tz_localize(
-                None
-            )
-        )
-    minute = pd.Timedelta(minutes=1)
-    return any(
-        ((local - utc).dropna() % minute != pd.Timedelta(0)).any() for local in locals_
-    )
+
+def _round_trips(series: pd.Series, column: pa.ChunkedArray) -> bool:
+    """Whether pyarrow kept every value of `series` as it was."""
+    try:
+        return bool(column.to_pylist() == series.tolist())
+    except (TypeError, ValueError):
+        # A numpy array among the values, whose comparison has no single truth value.
+        return False
 
 
 def _is_avro_bytes(avro_type: Any) -> bool:

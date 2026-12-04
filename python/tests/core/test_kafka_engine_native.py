@@ -215,8 +215,8 @@ def _pandas_timestamp_keys():
         }
     )
     fields = {"ts": TIMESTAMP, "ts_tz": TIMESTAMP, "f32": "float"}
-    # A floating-point key goes through fastavro (see the fallback cases).
-    return df, _feature_group(fields, ["ts", "ts_tz"])
+    # A floating-point or a timezone-aware key goes through fastavro (see the fallback cases).
+    return df, _feature_group(fields, ["ts"])
 
 
 def _pandas_complex():
@@ -342,7 +342,7 @@ def _polars_frame():
         "inner": _struct("inner", {"a": "long", "b": "string"}),
     }
     complex_types = {"values": "array<bigint>", "inner": "struct<a:bigint,b:string>"}
-    return df, _feature_group(fields, ["id", "name", "ts_ns"], complex_types)
+    return df, _feature_group(fields, ["id", "name", "ts"], complex_types)
 
 
 NATIVE_CASES = {
@@ -479,6 +479,19 @@ def test_native_rows_match_fastavro_loop(case):
             {"id": "long", "b": "bytes"},
             ["id"],
         ),
+        # A timezone-aware key after 2037, where pytz knows no daylight saving time and zoneinfo does.
+        (
+            pd.DataFrame(
+                {
+                    "t": pd.Series(
+                        pd.to_datetime(["2045-06-01T00:00:00Z"])
+                    ).dt.tz_convert("Europe/Stockholm"),
+                    "s": ["a"],
+                }
+            ),
+            {"t": TIMESTAMP, "s": "string"},
+            ["t"],
+        ),
         # A key at a historical offset of -00:44:30, which str() writes as the timezone implementation has it.
         (
             pd.DataFrame(
@@ -502,6 +515,33 @@ def test_native_rows_leave_a_delete_without_its_key_columns_to_the_row_loop():
     fg = _feature_group({"id": "long", "s": "string"}, ["id"])
     df = pd.DataFrame({"s": ["a", "b"]})
     assert kafka_engine._native_rows(fg, df, primary_key_only=True) is None
+
+
+@pytest.mark.parametrize(
+    ("value", "avro_type", "complex_type"),
+    [
+        # fastavro refuses the str in a bytes field, which pyarrow would encode.
+        (
+            [{"b": b"abc"}, {"b": "def"}],
+            _struct("s", {"b": _nullable("bytes")}),
+            "struct<b:binary>",
+        ),
+        # fastavro refuses 1.9 for a long, which pyarrow would truncate.
+        (
+            [{"a": 1}, {"a": 1.9}],
+            {"type": "map", "values": _nullable("long")},
+            "map<string,bigint>",
+        ),
+    ],
+)
+def test_native_rows_leave_values_pyarrow_coerces_to_fastavro(
+    value, avro_type, complex_type
+):
+    fg = _feature_group(
+        {"id": "long", "c": avro_type}, ["id"], complex_types={"c": complex_type}
+    )
+    df = pd.DataFrame({"id": [1, 2], "c": value})
+    assert kafka_engine._native_rows(fg, df) is None
 
 
 def test_native_rows_leave_naive_timestamps_in_an_array_to_fastavro():
