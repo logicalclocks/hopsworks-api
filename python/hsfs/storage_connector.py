@@ -7184,6 +7184,7 @@ class GlueConnector(StorageConnector):
             return options
         options["io-impl"] = self.GLUE_IO_IMPL
         options.update(_s3_file_io_credentials(storage))
+        options.update(_s3_file_io_encryption(storage))
         endpoint = getattr(storage, "endpoint", None)
         if endpoint:
             options["s3.endpoint"] = endpoint
@@ -7244,6 +7245,22 @@ class GlueConnector(StorageConnector):
                 "false" if storage.path_style_access else "true"
             )
         return options
+
+
+def _s3_file_io_encryption(connector: S3Connector | GlueConnector) -> dict[str, str]:
+    """Return the Iceberg `s3.sse.*` properties for an S3 data source's server-side encryption.
+
+    `S3FileIO` writes with these instead of the `fs.s3a.*` settings that `prepare_spark` sets for Hadoop.
+    """
+    algorithm = getattr(connector, "server_encryption_algorithm", None)
+    if algorithm == "AES256":
+        return {"s3.sse.type": "s3"}
+    if algorithm == "SSE-KMS":
+        options = {"s3.sse.type": "kms"}
+        if connector.server_encryption_key:
+            options["s3.sse.key"] = connector.server_encryption_key
+        return options
+    return {}
 
 
 def _s3_file_io_credentials(connector: S3Connector | GlueConnector) -> dict[str, str]:

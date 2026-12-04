@@ -147,6 +147,28 @@ class TestCatalogProperties:
         assert options["s3.path-style-access"] == "true"
         assert "s3.cross-region-access-enabled" not in options
 
+    @pytest.mark.parametrize(
+        "algorithm, key, expected",
+        [
+            ("AES256", None, {"s3.sse.type": "s3"}),
+            (
+                "SSE-KMS",
+                "arn:aws:kms:eu-north-1:1:key/k",
+                {"s3.sse.type": "kms", "s3.sse.key": "arn:aws:kms:eu-north-1:1:key/k"},
+            ),
+            (None, None, {}),
+        ],
+    )
+    def test_spark_properties_carry_the_storage_encryption(
+        self, algorithm, key, expected
+    ):
+        storage = _s3(server_encryption_algorithm=algorithm, server_encryption_key=key)
+        binding = GlueCatalog._for_feature_group(_fg(storage, catalog=_glue()))
+
+        options = binding._catalog_properties()
+
+        assert {k: v for k, v in options.items() if k.startswith("s3.sse.")} == expected
+
     def test_pyiceberg_properties_carry_the_storage_endpoint(self):
         storage = _s3(endpoint="https://s3.example.com:9021", path_style_access=True)
         binding = GlueCatalog._for_feature_group(_fg(storage, catalog=_glue()))
