@@ -15,6 +15,7 @@
 #
 
 import pytest
+from hopsworks_common.client.exceptions import DataSourceException
 from hsfs import storage_connector
 from hsfs.core import data_source as ds
 from hsfs.storage_connector import ConfluenceConnector, ConfluenceSyncJobConfig
@@ -79,6 +80,19 @@ def test_get_spaces_follows_the_cursor(mocker):
     assert [s["key"] for s in _connector().get_spaces()] == ["ENG", "OPS"]
     assert [c.args[3] for c in get.call_args_list] == [None, "c2"]
     assert get.call_args_list[0].args[:2] == (67, "eng wiki")
+
+
+def test_get_spaces_stops_when_a_cursor_comes_back(mocker):
+    mocker.patch(
+        f"{API}._get_confluence_spaces",
+        side_effect=[
+            {"items": [{"key": "ENG"}], "next": "c2"},
+            {"items": [{"key": "OPS"}], "next": "c3"},
+            {"items": [{"key": "ENG"}], "next": "c2"},
+        ],
+    )
+    with pytest.raises(DataSourceException, match="cursor"):
+        _connector().get_spaces()
 
 
 def test_sync_sends_the_spaces_and_options(mocker):

@@ -73,12 +73,13 @@ class _LeaseHeld(_SyncError):
 
 
 def _safe_name(name: str) -> str:
-    """A file name that stays inside its directory and that HopsFS can store, whatever the source called the file."""
+    """A file name that stays inside its directory and that HopsFS can store, whatever the source called the file.
+
+    The name it returns comes back unchanged from a second call.
+    """
     # Mail clients on macOS send decomposed accents (o + U+0308); composed, most of them are latin1.
     name = unicodedata.normalize("NFC", name)
     name = _UNSAFE_NAME.sub("_", _NOT_LATIN1.sub("_", name)).strip(" .")
-    if not name:
-        name = "attachment"
     if len(name.encode()) > MAX_FILENAME_LENGTH:
         stem, dot, ext = name.rpartition(".")
         if dot and len(ext) < 16:
@@ -88,8 +89,9 @@ def _safe_name(name: str) -> str:
                 + ext
             )
         else:
-            name = _utf8_prefix(name, MAX_FILENAME_LENGTH)
-    return name
+            # The cut can leave a trailing space or dot, which a second call would strip.
+            name = _utf8_prefix(name, MAX_FILENAME_LENGTH).rstrip(" .")
+    return name or "attachment"
 
 
 def _utf8_prefix(text: str, max_bytes: int) -> str:

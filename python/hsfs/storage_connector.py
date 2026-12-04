@@ -8299,7 +8299,10 @@ class ConfluenceConnector(StorageConnector):
     @public
     @property
     def cloud_id(self) -> str | None:
-        """Id of the Cloud site, set by Hopsworks the first time it reaches the site."""
+        """Id of the Cloud site, or `None`.
+
+        Hopsworks records it only when the site refused the token and Hopsworks went through Atlassian's API gateway instead, which scoped and service-account tokens need.
+        """
         return self._cloud_id
 
     @public
@@ -8363,9 +8366,11 @@ class ConfluenceConnector(StorageConnector):
 
         Raises:
             hopsworks.client.exceptions.RestAPIError: If Confluence refuses the stored token or cannot be reached.
+            hopsworks.client.exceptions.DataSourceException: If the server returns a cursor it returned before, which would list the same spaces forever.
         """
         spaces: list[dict[str, Any]] = []
         cursor = None
+        seen: set[str] = set()
         while True:
             page = self._storage_connector_api._get_confluence_spaces(
                 self._featurestore_id, self._name, key, cursor
@@ -8374,6 +8379,11 @@ class ConfluenceConnector(StorageConnector):
             cursor = page.get("next")
             if not cursor:
                 return spaces
+            if cursor in seen:
+                raise DataSourceException(
+                    f"Listing the spaces of {self._name} returned a cursor it had returned before; try again later"
+                )
+            seen.add(cursor)
 
     @public
     def sync(

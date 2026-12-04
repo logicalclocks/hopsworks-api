@@ -131,6 +131,7 @@ PARTITION_KEY = ["day"]
 # Compacted files aim for 100 to 250 MB; delta-rs packs a day's files into files of at most this size.
 COMPACTION_TARGET_BYTES = 192 * 1024 * 1024
 EVENT_TIME = "internal_date"
+_REASON = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 
 
 _MailSyncError = _SyncError
@@ -262,21 +263,23 @@ class _RestClient:
             if pause > 0:
                 self._sleep(pause)
             try:
-                response = getattr(self._session, method)(
+                response = self._send(
+                    method,
                     url,
+                    to_file is not None,
                     params=params,
                     headers={**self._headers, "Authorization": self._authorization()},
                     timeout=(10, 60),
-                    stream=to_file is not None,
                     **payload,
                 )
                 if to_file is not None and response.status_code == 200:
                     return _stream(response, to_file, max_bytes)
             except OSError as e:
                 if attempt >= MAX_ATTEMPTS - 1:
+                    # Unchained: a transport error's message carries the URL, which for a download can be a signed one.
                     raise _MailSyncError(
                         f"{self.service} unreachable: {type(e).__name__}"
-                    ) from e
+                    ) from None
                 self._backoff(attempt, None)
                 continue
             status = response.status_code
@@ -297,11 +300,20 @@ class _RestClient:
                 self._backoff(attempt, _retry_after(response))
                 continue
             raise _MailSyncError(
-                f"{self.service} returned HTTP {status}: {self._error_reason(response)}"
+                f"{self.service} returned HTTP {status}: {self._reason(response)}"
             )
+
+    def _send(self, method: str, url: str, stream: bool, **kwargs: Any) -> Any:
+        """Send one request through the session, which follows redirects and drops the Authorization header when the host changes."""
+        return getattr(self._session, method)(url, stream=stream, **kwargs)
 
     def _is_rate_limit(self, status: int, response: Any) -> bool:
         return status == 429
+
+    def _reason(self, response: Any) -> str:
+        """`_error_reason` when it reads as a code, else "unknown": an error body can echo text such as a URL, and this goes into logs and messages."""
+        reason = str(self._error_reason(response))
+        return reason if _REASON.fullmatch(reason) else "unknown"
 
     def _error_reason(self, response: Any) -> str:
         try:
@@ -322,7 +334,7 @@ class _RestClient:
                 "%s is throttling the sync (HTTP %d %s); %d retries so far",
                 self.service,
                 status,
-                self._error_reason(response),
+                self._reason(response),
                 self._throttled,
             )
             self._throttle_logged_at = now

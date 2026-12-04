@@ -24,6 +24,7 @@ Every run lists the id and version of every page of the spaces, compares the lis
 A page still current in one of the spaces, moved there during the scan, is kept; the rest are removed.
 Confluence offers a token no feed of deletions, so the listing is how deletions, archiving, lost access and moves out of the spaces are found.
 A run that cannot list a space to its end upserts what it fetched, removes nothing and fails.
+A page whose labels or attachments cannot be listed to their end keeps its last copy, and the run fails once it has done the rest, so the next run fetches the page again.
 A change of labels or attachments alone does not move a page's version, so an incremental run fetches every page again once the last full fetch is older than the job's `fullRefreshDays`.
 
 Confluence is read with the Authorization header the backend hands out for the data source, which is never logged, and neither is page content.
@@ -90,6 +91,10 @@ UPSERT_BATCH = 1000
 UPSERT_BATCH_BYTES = 16 * 1024 * 1024
 # Attachments larger than this are left out and counted in `attachments_skipped`.
 MAX_ATTACHMENT_BYTES = 512 * 1024 * 1024
+# Cloud answers an attachment download with a redirect to this host, whose URL serves the file without the token.
+CLOUD_MEDIA_HOST = "api.media.atlassian.com"
+MAX_REDIRECTS = 5
+_REDIRECT_STATUSES = (301, 302, 303, 307, 308)
 # The table is compacted after this many runs that upserted or removed rows.
 COMPACT_EVERY_RUNS = 24
 COMPACTION_TARGET_BYTES = 192 * 1024 * 1024
@@ -123,7 +128,13 @@ PRIMARY_KEY = ["page_id"]
 EVENT_TIME = "created_at"
 # Confluence ids are digits on Cloud and on Data Center, attachment ids `att` and digits on Cloud; they name directories.
 _ID = re.compile(r"[A-Za-z0-9]{1,64}")
+# A download in progress, next to the file it becomes.
+_PARTIAL = re.compile(r"\.[0-9a-f]{32}\.part")
 _BLANK_LINES = re.compile(r"\n\s*\n\s*\n+")
+
+
+class _Incomplete(_SyncError):
+    """Confluence answered a collection without showing all of it: a page missing or malformed, or a continuation that repeats, leaves the API base or makes no progress."""
 
 
 # region Model
@@ -218,11 +229,25 @@ class _Source(Protocol):
     def _current(
         self, refs: list[tuple[str, str]], spaces: dict[str, _Space]
     ) -> set[str]:
-        """The ids of `refs` that are current in one of `spaces`, read without their bodies."""
+        """The ids of `refs` that are current in one of `spaces`, read without their bodies.
 
-    def _labels(self, page: _Page) -> list[str]: ...
+        Raises:
+            _SyncError: When an answer does not show whether every id is current, so that no row is removed on it.
+        """
 
-    def _attachments(self, page: _Page) -> list[_Attachment]: ...
+    def _labels(self, page: _Page) -> list[str]:
+        """Every label of the page.
+
+        Raises:
+            _Incomplete: When the labels cannot be listed to their end.
+        """
+
+    def _attachments(self, page: _Page) -> list[_Attachment]:
+        """Every current attachment of the page.
+
+        Raises:
+            _Incomplete: When the attachments cannot be listed to their end.
+        """
 
     def _download(self, attachment: _Attachment, target: Path) -> bool | None:
         """Stream the attachment into `target`: False when it outgrows `MAX_ATTACHMENT_BYTES`, None when it is gone."""
@@ -246,6 +271,7 @@ class _ConfluenceClient(m._RestClient):
     """Read-only Confluence REST client that sends the Authorization header the backend hands out.
 
     `access_provider` returns `(authorization, None)` and is asked again after a 401, since an edit of the data source can replace the token.
+    No request follows a redirect except a download, which follows each hop that stays under the API base, keeping the header, or that goes to `media_host` over https, without it.
     """
 
     service = "Confluence"
@@ -257,6 +283,7 @@ class _ConfluenceClient(m._RestClient):
         session: Any = None,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.time,
+        media_host: str | None = None,
     ):
         super().__init__(
             api_base.rstrip("/"),
@@ -266,9 +293,47 @@ class _ConfluenceClient(m._RestClient):
             clock,
             headers={"Accept": "application/json"},
         )
+        self._media_host = media_host
 
     def _authorization(self) -> str:
         return self._access_token()
+
+    def _send(self, method: str, url: str, stream: bool, **kwargs: Any) -> Any:
+        response = getattr(self._session, method)(
+            url, stream=stream, allow_redirects=False, **kwargs
+        )
+        if not stream:
+            return response
+        headers = kwargs["headers"]
+        hops = 0
+        while response.status_code in _REDIRECT_STATUSES:
+            location = response.headers.get("Location")
+            response.close()
+            hops += 1
+            if hops > MAX_REDIRECTS:
+                raise _SyncError(
+                    f"{self.service} redirected a download more than {MAX_REDIRECTS} times"
+                )
+            if not location:
+                raise _SyncError(
+                    f"{self.service} redirected a download without saying where"
+                )
+            # Never put the URL in a message: a media URL is itself a credential for the file.
+            url = urllib.parse.urljoin(url, location)
+            if not m._within(url, self._api_root):
+                if self._media_host is None or not _on_host(url, self._media_host):
+                    raise _SyncError(
+                        f"{self.service} redirected a download away from {self._api_root}; the sync does not follow it"
+                    )
+                headers = {k: v for k, v in headers.items() if k != "Authorization"}
+            response = self._session.get(
+                url,
+                headers=headers,
+                timeout=kwargs["timeout"],
+                stream=True,
+                allow_redirects=False,
+            )
+        return response
 
     def _post(self, path: str, body: Any, absent: tuple[int, ...] = (404,)) -> Any:
         return self._request("post", path, body=body, absent=absent)
@@ -309,16 +374,33 @@ def _plural(content_type: str) -> str:
     return "pages" if content_type == "page" else "blogposts"
 
 
-def _results(page: Any, what: str) -> list[dict]:
+def _results(page: Any, what: str) -> list:
     """The results of a page of a collection.
 
     Raises:
-        _SyncError: When the page is missing or has no list of results, so a listing never ends early on a malformed answer.
+        _Incomplete: When the page is missing or has no list of results, so a listing never ends early on a malformed answer.
     """
+    if page is None:
+        raise _Incomplete(f"Confluence no longer has the {what}")
     results = page.get("results") if isinstance(page, dict) else None
     if not isinstance(results, list):
-        raise _SyncError(f"Confluence answered the {what} with no list of results")
+        raise _Incomplete(f"Confluence answered the {what} with no list of results")
     return results
+
+
+def _on_host(url: str, host: str) -> bool:
+    """Whether `url` is an https URL of `host` on the default port, without user info."""
+    parts = urllib.parse.urlsplit(url)
+    try:
+        port = parts.port
+    except ValueError:
+        return False
+    return (
+        parts.scheme == "https"
+        and "@" not in parts.netloc
+        and parts.hostname == host
+        and port in (None, 443)
+    )
 
 
 class _CloudSource:
@@ -347,43 +429,62 @@ class _CloudSource:
                 )
         return None
 
-    def _listing(self, space: _Space, content_type: str) -> Iterator[_Listed]:
-        what = f"listing of the {_plural(content_type)} of space {space.key}"
-        page = self._client._get(
-            f"/wiki/api/v2/spaces/{space.id}/{_plural(content_type)}",
-            {"status": "current", "limit": CLOUD_PAGE_SIZE},
-        )
+    def _paged(
+        self, path: str, params: dict[str, Any] | None, what: str
+    ) -> Iterator[Any]:
+        """Every item of a collection, following its continuation links to the end.
+
+        Raises:
+            _Incomplete: When a page is missing or malformed, or a continuation repeats or is not a path under the API base.
+        """
+        page = self._client._get(path, params)
         followed: set[str] = set()
         while True:
-            if page is None:
-                raise _SyncError(f"Confluence no longer has the {what}")
-            for item in _results(page, what):
-                try:
-                    yield _Listed(
-                        id=_checked_id(item["id"]),
-                        content_type=content_type,
-                        space_key=space.key,
-                        version=int(item["version"]["number"]),
-                        title=item.get("title") or "",
-                        parent_id=_str_or_none(item.get("parentId")),
-                        parent_type=item.get("parentType"),
-                    )
-                except (KeyError, TypeError, ValueError) as e:
-                    raise _SyncError(
-                        f"Confluence answered the {what} with an item without an id or version"
-                    ) from e
+            yield from _results(page, what)
             next_link = (page.get("_links") or {}).get("next")
             if not next_link:
                 return
-            if next_link in followed or not next_link.startswith("/"):
-                raise _SyncError(f"Confluence answered the {what} with a broken link")
+            if (
+                not isinstance(next_link, str)
+                or next_link in followed
+                or not next_link.startswith("/")
+            ):
+                raise _Incomplete(f"Confluence answered the {what} with a broken link")
             followed.add(next_link)
             page = self._client._get(next_link)
+
+    def _listing(self, space: _Space, content_type: str) -> Iterator[_Listed]:
+        what = f"listing of the {_plural(content_type)} of space {space.key}"
+        for item in self._paged(
+            f"/wiki/api/v2/spaces/{space.id}/{_plural(content_type)}",
+            {"status": "current", "limit": CLOUD_PAGE_SIZE},
+            what,
+        ):
+            try:
+                yield _Listed(
+                    id=_checked_id(item["id"]),
+                    content_type=content_type,
+                    space_key=space.key,
+                    version=int(item["version"]["number"]),
+                    title=item.get("title") or "",
+                    parent_id=_str_or_none(item.get("parentId")),
+                    parent_type=item.get("parentType"),
+                )
+            except (KeyError, TypeError, ValueError, AttributeError):
+                raise _Incomplete(
+                    f"Confluence answered the {what} with an item without an id or version"
+                ) from None
 
     def _bulk(
         self, refs: list[tuple[str, str]], spaces: dict[str, _Space], body: bool
     ) -> Iterator[tuple[dict, _Space, str]]:
-        """The current items of `refs` in one of `spaces`, 250 ids per request, with their storage bodies when `body`."""
+        """The current items of `refs` in one of `spaces`, 250 ids per request, with their storage bodies when `body`.
+
+        An id left out of a complete answer is not current, or not readable with the token.
+
+        Raises:
+            _Incomplete: When an answer is missing or malformed, or its continuation cannot be followed.
+        """
         by_id = {space.id: space for space in spaces.values()}
         for content_type in CONTENT_TYPES:
             ids = [_checked_id(i) for i, t in refs if t == content_type]
@@ -392,13 +493,19 @@ class _CloudSource:
                 query = f"id={','.join(chunk)}&status=current&limit={CLOUD_PAGE_SIZE}"
                 if body:
                     query += "&body-format=storage"
-                page = self._client._get(
-                    f"/wiki/api/v2/{_plural(content_type)}?{query}"
-                )
+                what = f"request for {len(chunk)} {_plural(content_type)} by id"
                 wanted = set(chunk)
-                for item in (page or {}).get("results") or []:
-                    space = by_id.get(str(item.get("spaceId")))
-                    if space is not None and str(item.get("id")) in wanted:
+                for item in self._paged(
+                    f"/wiki/api/v2/{_plural(content_type)}?{query}", None, what
+                ):
+                    item_id = item.get("id") if isinstance(item, dict) else None
+                    space_id = item.get("spaceId") if isinstance(item, dict) else None
+                    if item_id is None or space_id is None:
+                        raise _Incomplete(
+                            f"Confluence answered the {what} with an item without an id or space"
+                        )
+                    space = by_id.get(str(space_id))
+                    if space is not None and str(item_id) in wanted:
                         yield item, space, content_type
 
     def _fetch(
@@ -436,47 +543,51 @@ class _CloudSource:
     ) -> set[str]:
         return {str(item["id"]) for item, _, _ in self._bulk(refs, spaces, body=False)}
 
-    def _collection(self, path: str) -> Iterator[dict]:
-        page = self._client._get(path, {"limit": CLOUD_PAGE_SIZE})
-        followed: set[str] = set()
-        while page is not None:
-            yield from page.get("results") or []
-            next_link = (page.get("_links") or {}).get("next")
-            if not next_link or next_link in followed or not next_link.startswith("/"):
-                return
-            followed.add(next_link)
-            page = self._client._get(next_link)
-
     def _labels(self, page: _Page) -> list[str]:
-        return [
-            label["name"]
-            for label in self._collection(
-                f"/wiki/api/v2/{_plural(page.content_type)}/{page.id}/labels"
-            )
-            if label.get("name")
-        ]
+        what = f"labels of {page.content_type} {page.id}"
+        labels = []
+        for label in self._paged(
+            f"/wiki/api/v2/{_plural(page.content_type)}/{page.id}/labels",
+            {"limit": CLOUD_PAGE_SIZE},
+            what,
+        ):
+            if not isinstance(label, dict):
+                raise _Incomplete(
+                    f"Confluence answered the {what} with a malformed item"
+                )
+            if label.get("name"):
+                labels.append(label["name"])
+        return labels
 
     def _attachments(self, page: _Page) -> list[_Attachment]:
+        what = f"attachments of {page.content_type} {page.id}"
         attachments = []
-        for item in self._collection(
-            f"/wiki/api/v2/{_plural(page.content_type)}/{page.id}/attachments"
+        for item in self._paged(
+            f"/wiki/api/v2/{_plural(page.content_type)}/{page.id}/attachments",
+            {"limit": CLOUD_PAGE_SIZE},
+            what,
         ):
-            if item.get("status", "current") != "current":
-                continue
-            attachments.append(
-                _Attachment(
-                    id=_checked_id(item["id"]),
-                    title=item.get("title") or "attachment",
-                    version=int((item.get("version") or {}).get("number") or 1),
-                    size=item.get("fileSize"),
-                    download=f"/wiki/rest/api/content/{page.id}/child/attachment/{item['id']}/download",
+            try:
+                if item.get("status", "current") != "current":
+                    continue
+                attachment_id = _checked_id(item["id"])
+                attachments.append(
+                    _Attachment(
+                        id=attachment_id,
+                        title=item.get("title") or "attachment",
+                        version=int((item.get("version") or {}).get("number") or 1),
+                        size=item.get("fileSize"),
+                        download=f"/wiki/rest/api/content/{page.id}/child/attachment/{attachment_id}/download",
+                    )
                 )
-            )
+            except (KeyError, TypeError, ValueError, AttributeError):
+                raise _Incomplete(
+                    f"Confluence answered the {what} with an item without an id or version"
+                ) from None
         return attachments
 
     def _download(self, attachment: _Attachment, target: Path) -> bool | None:
-        # Confluence answers with a redirect to Atlassian's media host, which serves the file without the token:
-        # requests drops the Authorization header when the host changes.
+        # Confluence answers with a redirect to the media host, which the client follows without the token.
         return self._client._get(
             attachment.download, to_file=target, max_bytes=MAX_ATTACHMENT_BYTES
         )
@@ -542,53 +653,72 @@ class _DataCenterSource:
             space.get("name") or space["key"],
         )
 
-    def _listing(self, space: _Space, content_type: str) -> Iterator[_Listed]:
-        what = f"listing of the {_plural(content_type)} of space {space.key}"
+    def _paged(self, path: str, params: dict[str, Any], what: str) -> Iterator[Any]:
+        """Every item of a collection, read page by page from offset 0 until a page has no next link.
+
+        Raises:
+            _Incomplete: When a page is missing or malformed, or is empty but says there is more.
+        """
         start = 0
         while True:
             page = self._client._get(
-                "/rest/api/content",
-                {
-                    "spaceKey": space.key,
-                    "type": content_type,
-                    "status": "current",
-                    "expand": "version,ancestors",
-                    "start": start,
-                    "limit": DATA_CENTER_PAGE_SIZE,
-                },
+                path, {**params, "start": start, "limit": DATA_CENTER_PAGE_SIZE}
             )
-            if page is None:
-                raise _SyncError(f"Confluence no longer has the {what}")
             results = _results(page, what)
-            for item in results:
-                try:
-                    ancestors = [
-                        (_checked_id(a["id"]), a.get("title"))
-                        for a in item.get("ancestors") or []
-                    ]
-                    yield _Listed(
-                        id=_checked_id(item["id"]),
-                        content_type=content_type,
-                        space_key=space.key,
-                        version=int(item["version"]["number"]),
-                        title=item.get("title") or "",
-                        parent_id=ancestors[-1][0] if ancestors else None,
-                        ancestors=ancestors,
-                    )
-                except (KeyError, TypeError, ValueError) as e:
-                    raise _SyncError(
-                        f"Confluence answered the {what} with an item without an id or version"
-                    ) from e
+            yield from results
             if not (page.get("_links") or {}).get("next"):
                 return
             if not results:
-                raise _SyncError(f"Confluence answered the {what} with an empty page")
+                raise _Incomplete(f"Confluence answered the {what} with an empty page")
             start += len(results)
 
+    def _listing(self, space: _Space, content_type: str) -> Iterator[_Listed]:
+        what = f"listing of the {_plural(content_type)} of space {space.key}"
+        for item in self._paged(
+            "/rest/api/content",
+            {
+                "spaceKey": space.key,
+                "type": content_type,
+                "status": "current",
+                "expand": "version,ancestors",
+            },
+            what,
+        ):
+            try:
+                ancestors = [
+                    (_checked_id(a["id"]), a.get("title"))
+                    for a in item.get("ancestors") or []
+                ]
+                yield _Listed(
+                    id=_checked_id(item["id"]),
+                    content_type=content_type,
+                    space_key=space.key,
+                    version=int(item["version"]["number"]),
+                    title=item.get("title") or "",
+                    parent_id=ancestors[-1][0] if ancestors else None,
+                    ancestors=ancestors,
+                )
+            except (KeyError, TypeError, ValueError, AttributeError):
+                raise _Incomplete(
+                    f"Confluence answered the {what} with an item without an id or version"
+                ) from None
+
     def _get_content(self, content_id: str, expand: str) -> dict | None:
-        return self._client._get(
-            f"/rest/api/content/{_checked_id(content_id)}", {"expand": expand}
+        """The content, or None when Confluence has none of that id that the token may read.
+
+        Raises:
+            _Incomplete: When Confluence answers with something other than an object.
+        """
+        content_id = _checked_id(content_id)
+        # 403 as 404: a page restricted away from the token has left the copy's selection.
+        item = self._client._optional(
+            f"/rest/api/content/{content_id}", {"expand": expand}
         )
+        if item is not None and not isinstance(item, dict):
+            raise _Incomplete(
+                f"Confluence answered the request for content {content_id} with a malformed body"
+            )
+        return item
 
     def _fetch(
         self, refs: list[tuple[str, str]], spaces: dict[str, _Space]
@@ -630,14 +760,7 @@ class _DataCenterSource:
                     or "",
                     parent_id=ancestors[-1][0] if ancestors else None,
                     ancestors=ancestors,
-                    labels=[
-                        label["name"]
-                        for label in (
-                            (item.get("metadata") or {}).get("labels") or {}
-                        ).get("results")
-                        or []
-                        if label.get("name")
-                    ],
+                    labels=_embedded_labels(item),
                     author=created_by.get("displayName"),
                     last_modified_by=modified_by.get("displayName"),
                 )
@@ -650,29 +773,38 @@ class _DataCenterSource:
         with ThreadPoolExecutor(max_workers=FETCH_WORKERS) as pool:
             items = list(pool.map(lambda ref: self._get_content(ref[0], "space"), refs))
         return {
-            str(item["id"])
-            for item in items
+            ref_id
+            for (ref_id, _), item in zip(refs, items, strict=True)
             if item
             and item.get("status", "current") == "current"
             and (item.get("space") or {}).get("key") in spaces
         }
 
     def _labels(self, page: _Page) -> list[str]:
-        return page.labels or []
+        """The labels the fetch embedded, or all of them from the label collection when the fetch had only the first page."""
+        if page.labels is not None:
+            return page.labels
+        what = f"labels of {page.content_type} {page.id}"
+        labels = []
+        for label in self._paged(f"/rest/api/content/{page.id}/label", {}, what):
+            if not isinstance(label, dict):
+                raise _Incomplete(
+                    f"Confluence answered the {what} with a malformed item"
+                )
+            if label.get("name"):
+                labels.append(label["name"])
+        return labels
 
     def _attachments(self, page: _Page) -> list[_Attachment]:
+        what = f"attachments of {page.content_type} {page.id}"
         attachments = []
-        start = 0
-        while True:
-            answer = self._client._get(
-                f"/rest/api/content/{page.id}/child/attachment",
-                {"expand": "version", "start": start, "limit": DATA_CENTER_PAGE_SIZE},
-            )
-            results = (answer or {}).get("results") or []
-            for item in results:
-                download = (item.get("_links") or {}).get("download")
-                if not download or not download.startswith("/"):
-                    continue
+        for item in self._paged(
+            f"/rest/api/content/{page.id}/child/attachment", {"expand": "version"}, what
+        ):
+            try:
+                download = item["_links"]["download"]
+                if not download.startswith("/"):
+                    raise ValueError(what)
                 attachments.append(
                     _Attachment(
                         id=_checked_id(item["id"]),
@@ -682,9 +814,11 @@ class _DataCenterSource:
                         download=download,
                     )
                 )
-            if not results or not ((answer or {}).get("_links") or {}).get("next"):
-                return attachments
-            start += len(results)
+            except (KeyError, TypeError, ValueError, AttributeError):
+                raise _Incomplete(
+                    f"Confluence answered the {what} with an item without an id or download link"
+                ) from None
+        return attachments
 
     def _download(self, attachment: _Attachment, target: Path) -> bool | None:
         return self._client._get(
@@ -708,6 +842,19 @@ def _checked_id(value: Any) -> str:
 
 def _str_or_none(value: Any) -> str | None:
     return None if value is None or value == "" else str(value)
+
+
+def _embedded_labels(item: dict) -> list[str] | None:
+    """The labels a Data Center fetch embedded; None when it embedded only their first page, or nothing readable."""
+    labels = (item.get("metadata") or {}).get("labels")
+    if not isinstance(labels, dict):
+        return None
+    links, results = labels.get("_links"), labels.get("results")
+    if (isinstance(links, dict) and links.get("next")) or not isinstance(results, list):
+        return None
+    if not all(isinstance(label, dict) for label in results):
+        return None
+    return [label["name"] for label in results if label.get("name")]
 
 
 def _user_id(user: dict) -> str | None:
@@ -1157,6 +1304,9 @@ class _SyncConfig:
             )
         return sync_config
 
+    def _content_types(self) -> tuple[str, ...]:
+        return CONTENT_TYPES if self.include_blog_posts else ("page",)
+
     def _options(self) -> dict:
         return {
             "spaces": sorted(key.lower() for key in self.spaces),
@@ -1181,6 +1331,8 @@ class _RunResult:
     attachments_written: int = 0
     attachments_skipped: int = 0
     unconverted: int = 0
+    # Pages kept as last copied because their labels or attachments could not be listed whole.
+    incomplete: int = 0
     full: bool = False
     unlisted_spaces: list[str] = field(default_factory=list)
 
@@ -1249,7 +1401,7 @@ class _SyncRun:
                 for item in self._listing.values()
                 if item.id not in duplicates and (full or self._changed(item))
             ]
-            copied = self._copy(wanted, state)
+            found = self._copy(wanted, state)
             if self._result.unlisted_spaces:
                 self._checkpoint(state)
                 raise _SyncError(
@@ -1263,10 +1415,14 @@ class _SyncRun:
                 if page_id not in self._listing
             ]
             unseen += [(i, self._listing[i].content_type) for i in sorted(duplicates)]
-            unseen += [
-                (i, t) for i, t in wanted if i not in copied and i in self._index
-            ]
+            unseen += [(i, t) for i, t in wanted if i not in found and i in self._index]
             self._reconcile(unseen, state)
+            if self._result.incomplete:
+                self._checkpoint(state)
+                raise _SyncError(
+                    f"Could not list the labels or attachments of {self._result.incomplete} pages; "
+                    f"upserted {self._result.upserted} pages and kept the last copy of those, so the next run fetches them again"
+                )
             if full:
                 self._collect_garbage()
                 state.last_full_ms = now_ms
@@ -1344,7 +1500,7 @@ class _SyncRun:
     def _list(self) -> set[str]:
         """List every selected space into `self._listing`, noting the spaces that could not be listed whole; the ids seen twice."""
         duplicates: set[str] = set()
-        types = CONTENT_TYPES if self._config.include_blog_posts else ("page",)
+        types = self._config._content_types()
         for key in self._config.spaces:
             try:
                 space = self._source._space(key)
@@ -1426,11 +1582,12 @@ class _SyncRun:
         return chain
 
     def _copy(self, refs: list[tuple[str, str]], state: _SyncState) -> set[str]:
-        """Fetch the pages of `refs` that are current in a selected space and upsert them; their ids.
+        """Fetch the pages of `refs` that are current in a selected space and upsert them; the ids of those current pages.
 
         Each batch's new attachment files are published before its rows are committed, and the files the rows no longer list are deleted after.
+        A page whose labels or attachments cannot be listed whole keeps its last copy and is counted in `incomplete`.
         """
-        copied: set[str] = set()
+        current: set[str] = set()
         pending: list[dict] = []
         pending_bytes = 0
         chunk_size = CLOUD_PAGE_SIZE
@@ -1447,8 +1604,12 @@ class _SyncRun:
                         if i and (page.author is None or page.last_modified_by is None)
                     }
                 )
-                for row in pool.map(self._row, pages, [names] * len(pages)):
-                    copied.add(row["page_id"])
+                rows = pool.map(self._row, pages, [names] * len(pages))
+                for page, row in zip(pages, rows, strict=True):
+                    current.add(page.id)
+                    if row is None:
+                        self._result.incomplete += 1
+                        continue
                     pending.append(row)
                     pending_bytes += len(json.dumps(row).encode())
                     if (
@@ -1459,12 +1620,26 @@ class _SyncRun:
                         pending, pending_bytes = [], 0
         if pending:
             self._commit(pending, state)
-        return copied
+        return current
 
-    def _row(self, page: _Page, names: dict[str, str]) -> dict:
-        """The feature group row of a fetched page, writing its attachment files first; runs on the fetch workers."""
-        labels = page.labels if page.labels is not None else self._source._labels(page)
-        paths, files, skipped = self._publish_attachments(page)
+    def _row(self, page: _Page, names: dict[str, str]) -> dict | None:
+        """The feature group row of a fetched page, writing its attachment files first; runs on the fetch workers.
+
+        None, with nothing written, when the page's labels or attachments cannot be listed whole: a row with fewer would drop files that still exist.
+        """
+        try:
+            labels = (
+                page.labels if page.labels is not None else self._source._labels(page)
+            )
+            attachments = (
+                self._source._attachments(page)
+                if self._config.include_attachments
+                else []
+            )
+        except _Incomplete as e:
+            _logger.warning("Keeping the last copy of page %s: %s", page.id, e)
+            return None
+        paths, files, skipped = self._publish_attachments(page, attachments)
         ancestors = self._ancestors(page.ancestors, page.parent_id, page.parent_type)
         try:
             body = _to_markdown(
@@ -1515,15 +1690,13 @@ class _SyncRun:
         }
 
     def _publish_attachments(
-        self, page: _Page
+        self, page: _Page, attachments: list[_Attachment]
     ) -> tuple[dict[str, str], list[str], int]:
         """Write the page's attachments under their immutable paths; their full paths by attachment name and as a sorted list, and how many were left out."""
-        if not self._config.include_attachments:
-            return {}, [], 0
         paths: dict[str, str] = {}
         files: list[str] = []
         skipped = 0
-        for attachment in self._source._attachments(page):
+        for attachment in attachments:
             relative = f"{page.id}/{attachment.id}/{attachment.version}/{_safe_name(attachment.title)}"
             target = self._target / relative
             if not target.exists():
@@ -1582,15 +1755,20 @@ class _SyncRun:
         self._clean_up(state)
 
     def _reconcile(self, unseen: list[tuple[str, str]], state: _SyncState) -> None:
-        """Ask Confluence about the pages the listing did not show: upsert those current in a selected space, remove the rows and files of the rest."""
+        """Ask Confluence about the pages the listing did not show: upsert those current in a selected space, remove the rows and files of the rest.
+
+        A page of a content type the job no longer selects is removed without asking.
+        """
         if not unseen:
             return
-        self._result.rechecked = len(unseen)
+        types = self._config._content_types()
+        selected = [ref for ref in unseen if ref[1] in types]
+        self._result.rechecked = len(selected)
         current = set()
-        for chunk in _chunks(unseen, CLOUD_PAGE_SIZE):
+        for chunk in _chunks(selected, CLOUD_PAGE_SIZE):
             self._progress()
             current |= self._source._current(chunk, self._spaces)
-        kept = self._copy([ref for ref in unseen if ref[0] in current], state)
+        kept = self._copy([ref for ref in selected if ref[0] in current], state)
         gone = sorted(
             {
                 page_id
@@ -1622,30 +1800,33 @@ class _SyncRun:
             _SyncError: For a path outside the job's path, which the run never deletes.
         """
         prefix = self._prefix + "/"
-        if not full_path.startswith(prefix):
-            raise _SyncError(
-                f"Not deleting {full_path!r}: it is not a file of this sync"
-            )
         relative = full_path[len(prefix) :]
-        parts = relative.split("/")
-        if (
-            len(parts) != 4
-            or not all(_ID.fullmatch(p) for p in parts[:3])
-            or parts[3] != _safe_name(parts[3])
-        ):
+        if not full_path.startswith(prefix) or not _attachment_file(relative):
             raise _SyncError(
                 f"Not deleting {full_path!r}: it is not a file of this sync"
             )
         return relative
 
     def _clean_up(self, state: _SyncState) -> None:
-        """Delete the recorded obsolete files that no row lists any more, with the directories they leave empty."""
-        if not state.cleanup:
+        """Delete the recorded obsolete files that no row lists any more, with the directories they leave empty.
+
+        An entry that does not name an attachment file under the job's path, which a state file edited or damaged outside the job can hold, is skipped.
+        """
+        entries = state.cleanup if isinstance(state.cleanup, list) else [state.cleanup]
+        if not entries:
             return
         listed = {p for indexed in self._index.values() for p in indexed.attachments}
-        for relative in state.cleanup:
-            if f"{self._prefix}/{relative}" not in listed:
+        refused = 0
+        for relative in entries:
+            if not isinstance(relative, str) or not _attachment_file(relative):
+                refused += 1
+            elif f"{self._prefix}/{relative}" not in listed:
                 self._delete(relative)
+        if refused:
+            _logger.warning(
+                "Skipped %d recorded deletions that name no attachment file of this sync",
+                refused,
+            )
         state.cleanup = []
         self._checkpoint(state)
 
@@ -1661,19 +1842,23 @@ class _SyncRun:
             directory = directory.parent
 
     def _collect_garbage(self) -> None:
-        """Delete the attachment files no row lists, such as those a run published before failing to commit its rows."""
+        """Delete the attachment files no row lists, such as those a run published before failing to commit its rows, and downloads a killed run left.
+
+        Only files laid out as `<page id>/<attachment id>/<version>/<file name>` are considered; anything else under the path is left alone.
+        """
         listed = {p for indexed in self._index.values() for p in indexed.attachments}
         removed = 0
         for page_dir in list(self._target.iterdir()) if self._target.is_dir() else []:
             if not page_dir.is_dir() or not _ID.fullmatch(page_dir.name):
                 continue
             for path in page_dir.glob("*/*/*"):
+                relative = path.relative_to(self._target).as_posix()
                 if (
                     path.is_file()
-                    and f"{self._prefix}/{path.relative_to(self._target).as_posix()}"
-                    not in listed
+                    and _attachment_file(relative, partial=True)
+                    and f"{self._prefix}/{relative}" not in listed
                 ):
-                    self._delete(path.relative_to(self._target).as_posix())
+                    self._delete(relative)
                     removed += 1
             self._progress()
         if removed:
@@ -1691,6 +1876,22 @@ class _SyncRun:
 def _clean(text: str) -> str:
     """`text` without unpaired surrogates, which JSON from Confluence can carry and Parquet cannot store."""
     return text.encode("utf-8", "replace").decode("utf-8")
+
+
+def _attachment_file(relative: str, partial: bool = False) -> bool:
+    """Whether a path relative to the job's path is laid out as an attachment file, `<page id>/<attachment id>/<version>/<file name>`, the name as `_safe_name` writes it.
+
+    With `partial`, the name of a download in progress counts too.
+    """
+    parts = relative.split("/")
+    return (
+        len(parts) == 4
+        and all(_ID.fullmatch(p) for p in parts[:3])
+        and (
+            parts[3] == _safe_name(parts[3])
+            or (partial and _PARTIAL.fullmatch(parts[3]) is not None)
+        )
+    )
 
 
 # endregion
@@ -1743,7 +1944,9 @@ def _main(argv: list[str] | None = None) -> None:
         )
     access = connector._access()
     client = _ConfluenceClient(
-        access["apiBaseUrl"], _access_provider(connector, access["authorization"])
+        access["apiBaseUrl"],
+        _access_provider(connector, access["authorization"]),
+        media_host=CLOUD_MEDIA_HOST if connector.deployment == "CLOUD" else None,
     )
     source = (
         _CloudSource(client, connector.base_url)

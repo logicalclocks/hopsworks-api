@@ -18,13 +18,17 @@ from __future__ import annotations
 
 import io
 import json
+import logging
+import traceback
 import unicodedata
 from dataclasses import dataclass, field
 
 import pytest
+import requests
 from hsfs.core import confluence_sync_job as c
 from hsfs.core import mail_sync_job as m
 from hsfs.core import source_sync
+from requests.adapters import BaseAdapter
 
 
 NOW_MS = 1_780_000_000_000
@@ -66,6 +70,8 @@ class FakeConfluence:
         self.folders: dict[str, tuple[str, str | None, str | None]] = {}
         self.denied: set[str] = set()
         self.broken_listing: set[str] = set()
+        # Page ids whose attachments Confluence answers without showing all of them.
+        self.incomplete_attachments: set[str] = set()
         # Called with the space key once its listing has been read, to change the site in the middle of a scan.
         self.after_listing = lambda key: None
         self.fetched: list[str] = []
@@ -147,6 +153,10 @@ class FakeConfluence:
         return list(self.content[page.id].labels)
 
     def _attachments(self, page):
+        if page.id in self.incomplete_attachments:
+            raise c._Incomplete(
+                f"Confluence answered the attachments of page {page.id} with a broken link"
+            )
         return [
             c._Attachment(
                 a_id, title, version, len(data), f"{page.id}:{a_id}:{version}"
@@ -495,6 +505,20 @@ def test_blog_posts_can_be_left_out(tmp_path):
     assert "4" not in writer.rows and len(writer.rows) == 3
 
 
+def test_blog_posts_left_out_after_a_run_with_them_are_removed(tmp_path):
+    site, writer = _site(), FakeWriter()
+    _run(tmp_path, site, writer)
+    site.fetched.clear()
+
+    result = _run(
+        tmp_path, site, writer, now_ms=NOW_MS + 3600_000, includeBlogPosts=False
+    )
+
+    assert (result.rechecked, result.removed) == (0, 1)
+    assert writer.removes == [["4"]] and set(writer.rows) == {"1", "2", "3"}
+    assert "4" not in site.fetched
+
+
 def test_changed_options_force_a_full_fetch(tmp_path):
     site, writer = _site(), FakeWriter()
     _run(tmp_path, site, writer)
@@ -685,6 +709,89 @@ def test_a_full_fetch_deletes_files_no_row_lists(tmp_path):
     assert _file(tmp_path, "2", "att5", 1, "diagram.png").exists()
 
 
+def test_a_full_fetch_leaves_files_outside_the_attachment_layout(tmp_path):
+    site, writer = _site(), FakeWriter()
+    _run(tmp_path, site, writer)
+    foreign = [
+        _file(tmp_path, "2", "att5", "v_1", "notes.txt"),
+        _file(tmp_path, "2", "att5", 1, " notes.txt"),
+    ]
+    partial = _file(tmp_path, "2", "att7", 1, f".{'0' * 32}.part")
+    for path in [*foreign, partial]:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x")
+
+    _run(tmp_path, site, writer, now_ms=NOW_MS + 7 * DAY)
+
+    assert all(path.exists() for path in foreign)
+    assert not partial.exists()
+
+
+def test_recorded_deletions_outside_the_attachment_layout_are_skipped(tmp_path, caplog):
+    site, writer = _site(), FakeWriter()
+    _run(tmp_path, site, writer)
+    outside = tmp_path / "outside.txt"
+    absolute = tmp_path / "Resources" / "absolute.txt"
+    for path in (outside, absolute):
+        path.write_text("keep")
+    states = tmp_path / PATH / c.STATE_DIR
+    latest = max(
+        (p for p in states.iterdir() if p.suffix == ".json"), key=lambda p: int(p.stem)
+    )
+    state = json.loads(latest.read_text())
+    state["cleanup"] = [
+        "../../../outside.txt",
+        str(absolute),
+        "2/att5/1/../../../../../outside.txt",
+        7,
+    ]
+    latest.write_text(json.dumps(state))
+
+    with caplog.at_level(logging.WARNING):
+        _run(tmp_path, site, writer, now_ms=NOW_MS + 3600_000)
+
+    assert outside.read_text() == "keep" and absolute.read_text() == "keep"
+    assert "Skipped 4 recorded deletions" in caplog.text
+    assert _file(tmp_path, "2", "att5", 1, "diagram.png").exists()
+
+
+def test_a_page_whose_attachments_cannot_be_listed_whole_keeps_its_last_copy(
+    tmp_path,
+):
+    site, writer = _site(), FakeWriter()
+    _run(tmp_path, site, writer)
+    before = dict(writer.rows["2"])
+    site.content["2"].version, site.content["2"].body = 2, "<p>new</p>"
+    site.incomplete_attachments.add("2")
+
+    with pytest.raises(
+        source_sync._SyncError, match="labels or attachments of 1 pages"
+    ):
+        _run(tmp_path, site, writer, now_ms=NOW_MS + 3600_000)
+
+    assert writer.rows["2"] == before and writer.removes == []
+    assert _file(tmp_path, "2", "att5", 1, "diagram.png").exists()
+
+    site.incomplete_attachments.clear()
+    _run(tmp_path, site, writer, now_ms=NOW_MS + 7200_000)
+
+    assert (writer.rows["2"]["version"], writer.rows["2"]["body"]) == (2, "new")
+    assert writer.rows["2"]["attachments"] == before["attachments"]
+
+
+def test_a_full_fetch_with_a_page_left_incomplete_is_repeated(tmp_path):
+    site, writer = _site(), FakeWriter()
+    _run(tmp_path, site, writer)
+    site.incomplete_attachments.add("2")
+
+    with pytest.raises(source_sync._SyncError, match="next run fetches them again"):
+        _run(tmp_path, site, writer, now_ms=NOW_MS + 7 * DAY)
+    site.incomplete_attachments.clear()
+    result = _run(tmp_path, site, writer, now_ms=NOW_MS + 7 * DAY + 3600_000)
+
+    assert result.full and result.upserted == 4
+
+
 def test_attachments_over_the_limit_are_counted_not_written(tmp_path, monkeypatch):
     monkeypatch.setattr(c, "MAX_ATTACHMENT_BYTES", 4)
     site, writer = _site(), FakeWriter()
@@ -722,6 +829,26 @@ def test_attachment_names_become_names_hopsfs_can_store(tmp_path):
     )
     for name in names:
         name.encode("latin-1")
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "a" * 199 + " " + "b" * 10,
+        "a" * 199 + "." + "b" * 20,
+        "a" * 198 + " ." + "b" * 20,
+        "é" * 99 + "x " + "y" * 10,
+        "x" + "é" * 100 + " tail",
+        "a" * 190 + " " * 20 + ".txt",
+        "x" * 300 + ".txt",
+    ],
+)
+def test_a_name_cut_at_the_byte_limit_is_stable(name):
+    safe = source_sync._safe_name(name)
+
+    assert source_sync._safe_name(safe) == safe
+    assert len(safe.encode()) <= source_sync.MAX_FILENAME_LENGTH
+    assert not safe.endswith((" ", "."))
 
 
 def test_the_table_is_compacted_every_24_writing_runs(tmp_path):
@@ -888,23 +1015,40 @@ class _Session:
     def __init__(self, routes):
         self.routes = {url: list(answers) for url, answers in routes.items()}
         self.requests = []
+        self.follows_redirects = []
 
-    def _answer(self, method, url, params, headers, json_body=None):
+    def _answer(self, method, url, params, headers, json_body, allow_redirects):
         query = "&".join(f"{k}={v}" for k, v in (params or {}).items())
         full = f"{url}?{query}" if query else url
         self.requests.append((method, full, headers, json_body))
+        self.follows_redirects.append(allow_redirects)
         answers = self.routes.get(full)
         if not answers:
             raise AssertionError(f"unexpected request {method} {full}")
         return answers.pop(0) if len(answers) > 1 else answers[0]
 
-    def get(self, url, params=None, headers=None, timeout=None, stream=False):
-        return self._answer("GET", url, params, headers)
+    def get(
+        self,
+        url,
+        params=None,
+        headers=None,
+        timeout=None,
+        stream=False,
+        allow_redirects=True,
+    ):
+        return self._answer("GET", url, params, headers, None, allow_redirects)
 
     def post(
-        self, url, params=None, headers=None, timeout=None, stream=False, json=None
+        self,
+        url,
+        params=None,
+        headers=None,
+        timeout=None,
+        stream=False,
+        json=None,
+        allow_redirects=True,
     ):
-        return self._answer("POST", url, params, headers, json)
+        return self._answer("POST", url, params, headers, json, allow_redirects)
 
 
 def _cloud(routes, base=SITE, sleeps=None):
@@ -915,8 +1059,55 @@ def _cloud(routes, base=SITE, sleeps=None):
         session=session,
         sleep=(sleeps.append if sleeps is not None else lambda s: None),
         clock=lambda: NOW_MS / 1000,
+        media_host=c.CLOUD_MEDIA_HOST,
     )
     return c._CloudSource(client, SITE), session
+
+
+class _Adapter(BaseAdapter):
+    """Answers each URL from `routes` with `(status, location, body)`, or raises the exception given, recording every request's URL and Authorization header."""
+
+    def __init__(self, routes):
+        super().__init__()
+        self.routes = routes
+        self.seen = []
+
+    def send(self, request, **kwargs):
+        self.seen.append((request.url, request.headers.get("Authorization")))
+        answer = self.routes[request.url]
+        if isinstance(answer, Exception):
+            raise answer
+        status, location, body = answer
+        response = requests.Response()
+        response.request, response.url, response.status_code = (
+            request,
+            request.url,
+            status,
+        )
+        if location:
+            response.headers["Location"] = location
+        response.raw = io.BytesIO(body)
+        return response
+
+    def close(self):
+        pass
+
+
+def _over_http(routes, base=SITE, media_host=c.CLOUD_MEDIA_HOST):
+    """A client on a real requests session whose transport answers from `routes`, so redirects behave as in a job."""
+    adapter = _Adapter(routes)
+    session = requests.Session()
+    session.trust_env = False
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    client = c._ConfluenceClient(
+        base,
+        lambda: ("Basic abc", None),
+        session=session,
+        sleep=lambda s: None,
+        media_host=media_host,
+    )
+    return client, adapter
 
 
 def _item(i, version=1, parent=None, space_id="100"):
@@ -1065,6 +1256,87 @@ def test_cloud_fetch_asks_for_250_ids_at_once_and_skips_the_missing():
     assert page.web_url == f"{SITE}/wiki/spaces/ENG/pages/1"
 
 
+RECHECK = f"{SITE}/wiki/api/v2/pages?id=1,2&status=current&limit=250"
+ENG = {"ENG": c._Space("100", "ENG", "Engineering")}
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        _Response(404),
+        _Response(200, {"size": 0}),
+        _Response(200, {"results": [{"id": "1"}]}),
+        _Response(
+            200, {"results": [_item(1)], "_links": {"next": "https://x.example/n"}}
+        ),
+    ],
+)
+def test_cloud_recheck_fails_on_an_answer_that_does_not_show_every_id(answer):
+    source, _ = _cloud({RECHECK: [answer]})
+
+    with pytest.raises(source_sync._SyncError):
+        source._current([("1", "page"), ("2", "page")], ENG)
+
+
+def test_cloud_recheck_follows_the_continuation():
+    next_link = "/wiki/api/v2/pages?id=1,2&status=current&limit=250&cursor=n2"
+    source, _ = _cloud(
+        {
+            RECHECK: [
+                _Response(200, {"results": [_item(1)], "_links": {"next": next_link}})
+            ],
+            f"{SITE}{next_link}": [_Response(200, {"results": [_item(2)]})],
+        }
+    )
+
+    assert source._current([("1", "page"), ("2", "page")], ENG) == {"1", "2"}
+
+
+def test_cloud_recheck_refuses_a_repeated_continuation():
+    next_link = "/wiki/api/v2/pages?cursor=n2"
+    page = {"results": [_item(1)], "_links": {"next": next_link}}
+    source, _ = _cloud(
+        {RECHECK: [_Response(200, page)], f"{SITE}{next_link}": [_Response(200, page)]}
+    )
+
+    with pytest.raises(source_sync._SyncError, match="broken link"):
+        source._current([("1", "page"), ("2", "page")], ENG)
+
+
+ATTACHMENTS = f"{SITE}/wiki/api/v2/pages/5/attachments"
+_ATTACHMENT = {"id": "att9", "title": "a.bin", "version": {"number": 1}}
+
+
+@pytest.mark.parametrize(
+    "second",
+    [
+        _Response(200, {"results": [], "_links": {"next": "/wiki/api/v2/a?cursor=2"}}),
+        _Response(200, {"_links": {}}),
+        _Response(404),
+        _Response(200, {"results": [{"title": "no id"}]}),
+    ],
+)
+def test_cloud_attachments_that_cannot_be_listed_whole_are_incomplete(second):
+    source, _ = _cloud(
+        {
+            f"{ATTACHMENTS}?limit=250": [
+                _Response(
+                    200,
+                    {
+                        "results": [_ATTACHMENT],
+                        "_links": {"next": "/wiki/api/v2/a?cursor=2"},
+                    },
+                )
+            ],
+            f"{SITE}/wiki/api/v2/a?cursor=2": [second],
+        }
+    )
+    page = c._Page("5", "page", "ENG", "Home", 1, 0, None, None, None, None, "")
+
+    with pytest.raises(c._Incomplete):
+        source._attachments(page)
+
+
 def test_cloud_requests_are_retried_after_429():
     sleeps = []
     spaces = {"ENG": c._Space("100", "ENG", "Engineering")}
@@ -1128,51 +1400,143 @@ def test_a_folder_the_token_cannot_read_has_no_title():
     assert source._folder("77") is None
 
 
+DOWNLOAD = "/wiki/rest/api/content/5/child/attachment/att9/download"
+MEDIA = "https://api.media.atlassian.com/file/f1/binary?token=s3cr3t"
+
+
+def _attachment(download=DOWNLOAD):
+    return c._Attachment("att9", "a.bin", 1, 10, download)
+
+
 def test_an_attachment_redirect_to_the_media_host_carries_no_token(tmp_path):
-    import requests
-    from requests.adapters import BaseAdapter
-
-    seen = []
-
-    class Adapter(BaseAdapter):
-        def send(self, request, **kwargs):
-            seen.append((request.url, request.headers.get("Authorization")))
-            response = requests.Response()
-            response.request, response.url = request, request.url
-            if request.url.startswith(SITE):
-                response.status_code = 302
-                response.headers["Location"] = (
-                    "https://api.media.atlassian.com/file/f1/binary?token=t"
-                )
-                response.raw = io.BytesIO(b"")
-            else:
-                response.status_code = 200
-                response.raw = io.BytesIO(b"file-bytes")
-            return response
-
-        def close(self):
-            pass
-
-    session = requests.Session()
-    session.trust_env = False
-    session.mount("https://", Adapter())
-    client = c._ConfluenceClient(SITE, lambda: ("Basic abc", None), session=session)
-    source = c._CloudSource(client, SITE)
-    attachment = c._Attachment(
-        "att9",
-        "a.bin",
-        1,
-        10,
-        "/wiki/rest/api/content/5/child/attachment/att9/download",
+    client, adapter = _over_http(
+        {
+            f"{SITE}{DOWNLOAD}": (302, "/wiki/files/att9", b""),
+            f"{SITE}/wiki/files/att9": (302, MEDIA, b""),
+            MEDIA: (200, None, b"file-bytes"),
+        }
     )
 
-    assert source._download(attachment, tmp_path / "a.bin") is True
+    assert c._CloudSource(client, SITE)._download(_attachment(), tmp_path / "a.bin")
 
     assert (tmp_path / "a.bin").read_bytes() == b"file-bytes"
-    assert seen == [
-        (f"{SITE}/wiki/rest/api/content/5/child/attachment/att9/download", "Basic abc"),
-        ("https://api.media.atlassian.com/file/f1/binary?token=t", None),
+    assert adapter.seen == [
+        (f"{SITE}{DOWNLOAD}", "Basic abc"),
+        (f"{SITE}/wiki/files/att9", "Basic abc"),
+        (MEDIA, None),
     ]
+
+
+def test_an_api_call_does_not_follow_a_redirect():
+    client, adapter = _over_http(
+        {
+            f"{SITE}/wiki/api/v2/pages/1": (302, f"{SITE}/wiki/api/v2/pages/2", b""),
+            f"{SITE}/wiki/api/v2/pages/2": (200, None, b"{}"),
+        }
+    )
+
+    with pytest.raises(source_sync._SyncError, match="HTTP 302"):
+        client._get("/wiki/api/v2/pages/1")
+
+    assert [url for url, _ in adapter.seen] == [f"{SITE}/wiki/api/v2/pages/1"]
+
+
+@pytest.mark.parametrize(
+    ("base", "media_host", "location"),
+    [
+        (SITE, c.CLOUD_MEDIA_HOST, "https://files.example.com/f1?token=s3cr3t"),
+        (SITE, c.CLOUD_MEDIA_HOST, "http://api.media.atlassian.com/f1?token=s3cr3t"),
+        (SITE, c.CLOUD_MEDIA_HOST, "https://api.media.atlassian.com:8443/f1"),
+        ("https://wiki.example.com/confluence", None, MEDIA),
+        ("https://wiki.example.com/confluence", None, "/other/a.bin"),
+        ("https://wiki.example.com/confluence", None, "/confluencex/a.bin"),
+    ],
+)
+def test_a_download_redirect_off_the_api_base_is_refused(
+    tmp_path, base, media_host, location
+):
+    target = (
+        location
+        if location.startswith("http")
+        else "https://wiki.example.com" + location
+    )
+    client, adapter = _over_http(
+        {f"{base}/download/a.bin": (302, location, b""), target: (200, None, b"x")},
+        base=base,
+        media_host=media_host,
+    )
+
+    with pytest.raises(source_sync._SyncError, match="redirected a download away"):
+        client._get("/download/a.bin", to_file=tmp_path / "a.bin")
+
+    assert [url for url, _ in adapter.seen] == [f"{base}/download/a.bin"]
+    assert not (tmp_path / "a.bin").exists()
+
+
+def test_a_download_stops_after_too_many_redirects(tmp_path):
+    hops = {f"{SITE}/wiki/r{i}": (302, f"/wiki/r{i + 1}", b"") for i in range(10)}
+    client, _ = _over_http(hops)
+
+    with pytest.raises(source_sync._SyncError, match="more than 5 times"):
+        client._get("/wiki/r0", to_file=tmp_path / "a.bin")
+
+
+def test_a_failed_media_download_puts_no_url_in_its_error_or_the_log(tmp_path, caplog):
+    client, _ = _over_http(
+        {
+            f"{SITE}{DOWNLOAD}": (302, MEDIA, b""),
+            MEDIA: requests.ConnectionError(
+                "HTTPSConnectionPool(host='api.media.atlassian.com', port=443): "
+                "Max retries exceeded with url: /file/f1/binary?token=s3cr3t"
+            ),
+        }
+    )
+
+    with (
+        caplog.at_level(logging.DEBUG),
+        pytest.raises(source_sync._SyncError) as raised,
+    ):
+        c._CloudSource(client, SITE)._download(_attachment(), tmp_path / "a.bin")
+
+    assert str(raised.value) == "Confluence unreachable: ConnectionError"
+    assert raised.value.__cause__ is None and raised.value.__suppress_context__
+    text = "".join(traceback.format_exception(raised.value)) + caplog.text
+    for secret in ("s3cr3t", "token=", "api.media"):
+        assert secret not in text
+
+
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        (
+            {"errors": [{"code": "INVALID_REQUEST_PARAMETER"}]},
+            "INVALID_REQUEST_PARAMETER",
+        ),
+        ({"errors": [{"code": "see https://evil.example/?token=s3cr3t"}]}, "unknown"),
+        ({"statusCode": 400, "message": "No page at /x?token=s3cr3t"}, "400"),
+        ({"reason": "Bad Request at /rest/api?os_authType=s3cr3t"}, "unknown"),
+        ({"reason": "x" * 65}, "unknown"),
+    ],
+)
+def test_an_error_body_reaches_messages_and_logs_only_as_a_code(caplog, body, reason):
+    source, _ = _cloud(
+        {
+            f"{SITE}/wiki/api/v2/pages/1": [
+                _Response(429, body, headers={"Retry-After": "1"}),
+                _Response(400, body),
+            ]
+        }
+    )
+
+    with (
+        caplog.at_level(logging.INFO),
+        pytest.raises(source_sync._SyncError) as raised,
+    ):
+        source._client._get("/wiki/api/v2/pages/1")
+
+    assert str(raised.value) == f"Confluence returned HTTP 400: {reason}"
+    assert f"(HTTP 429 {reason})" in caplog.text
+    assert "s3cr3t" not in caplog.text + str(raised.value)
 
 
 def test_a_download_that_outgrows_the_limit_is_deleted(tmp_path, monkeypatch):
@@ -1255,9 +1619,10 @@ def test_data_center_listing_refuses_an_empty_page_that_says_there_is_more():
         list(source._listing(eng, "page"))
 
 
-def test_data_center_fetch_keeps_current_pages_of_selected_spaces():
-    spaces = {"ENG": c._Space("1", "ENG", "Engineering")}
-    expand = "body.storage,version,history,ancestors,metadata.labels,space"
+DC_EXPAND = "body.storage,version,history,ancestors,metadata.labels,space"
+
+
+def _dc_page(**overrides):
     page = {
         "id": "10",
         "type": "page",
@@ -1278,6 +1643,14 @@ def test_data_center_fetch_keeps_current_pages_of_selected_spaces():
         "metadata": {"labels": {"results": [{"name": "ops"}]}},
         "_links": {"webui": "/display/ENG/Home"},
     }
+    page.update(overrides)
+    return page
+
+
+def test_data_center_fetch_keeps_current_pages_of_selected_spaces():
+    spaces = {"ENG": c._Space("1", "ENG", "Engineering")}
+    expand = DC_EXPAND
+    page = _dc_page()
     source, _ = _data_center(
         {
             f"{DC}/rest/api/content/10?expand={expand}": [_Response(200, page)],
@@ -1337,6 +1710,100 @@ def test_data_center_attachments_download_under_the_context_path(tmp_path):
     assert source._download(attachment, tmp_path / "a.txt") is True
     assert (tmp_path / "a.txt").read_bytes() == b"abc"
     assert session.requests[-1][2]["Authorization"] == "Bearer pat"
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        _Response(200, {"_links": {}}),
+        _Response(200, {"results": [], "_links": {"next": "/rest/api/x?start=0"}}),
+        _Response(404),
+        _Response(200, {"results": [{"id": "att3", "title": "a.txt"}], "_links": {}}),
+        _Response(
+            200,
+            {
+                "results": [
+                    {"id": "att3", "_links": {"download": "https://x.example/a.txt"}}
+                ]
+            },
+        ),
+    ],
+)
+def test_data_center_attachments_that_cannot_be_listed_whole_are_incomplete(answer):
+    source, _ = _data_center(
+        {
+            f"{DC}/rest/api/content/10/child/attachment?expand=version&start=0&limit=100": [
+                answer
+            ]
+        }
+    )
+    page = c._Page("10", "page", "ENG", "Home", 1, 0, None, None, None, None, "")
+
+    with pytest.raises(c._Incomplete):
+        source._attachments(page)
+
+
+def test_data_center_recheck_takes_a_page_the_token_may_not_read_as_gone():
+    spaces = {"ENG": c._Space("1", "ENG", "Engineering")}
+    source, _ = _data_center(
+        {
+            f"{DC}/rest/api/content/10?expand=space": [_Response(200, _dc_page())],
+            f"{DC}/rest/api/content/11?expand=space": [
+                _Response(403, {"statusCode": 403})
+            ],
+            f"{DC}/rest/api/content/12?expand=space": [_Response(404)],
+        }
+    )
+
+    assert source._current(
+        [("10", "page"), ("11", "page"), ("12", "page")], spaces
+    ) == {"10"}
+
+
+def test_data_center_space_the_token_may_not_read_still_fails_the_listing():
+    eng = c._Space("1", "ENG", "Engineering")
+    params = "spaceKey=ENG&type=page&status=current&expand=version,ancestors"
+    source, _ = _data_center(
+        {
+            f"{DC}/rest/api/content?{params}&start=0&limit=100": [
+                _Response(403, {"statusCode": 403})
+            ]
+        }
+    )
+
+    with pytest.raises(source_sync._SyncError, match="HTTP 403"):
+        list(source._listing(eng, "page"))
+
+
+def test_data_center_labels_past_the_first_page_are_read():
+    spaces = {"ENG": c._Space("1", "ENG", "Engineering")}
+    labels = {
+        "results": [{"name": "a"}],
+        "_links": {"next": "/rest/api/content/10/label?next=true&limit=1&start=1"},
+    }
+    source, _ = _data_center(
+        {
+            f"{DC}/rest/api/content/10?expand={DC_EXPAND}": [
+                _Response(200, _dc_page(metadata={"labels": labels}))
+            ],
+            f"{DC}/rest/api/content/10/label?start=0&limit=100": [
+                _Response(
+                    200,
+                    {
+                        "results": [{"name": "a"}, {"name": "b"}],
+                        "_links": {"next": "/rest/api/content/10/label?start=2"},
+                    },
+                )
+            ],
+            f"{DC}/rest/api/content/10/label?start=2&limit=100": [
+                _Response(200, {"results": [{"name": "c"}], "_links": {}})
+            ],
+        }
+    )
+
+    (page,) = source._fetch([("10", "page")], spaces)
+
+    assert source._labels(page) == ["a", "b", "c"]
 
 
 @pytest.mark.parametrize(
