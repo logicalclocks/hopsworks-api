@@ -92,6 +92,8 @@ class Deployment:
         self._predictor = predictor
         self._description = description
         self._project_namespace = project_namespace
+        # What the backend said about the last save or rollback, such as a restart it needed; None otherwise.
+        self._notice = None
 
         if self._predictor is None:
             raise ModelServingException("A predictor is required")
@@ -1266,6 +1268,7 @@ class Deployment:
             name=self._predictor._name,
             description=self._predictor._description,
         )
+        self._notice = json_dict.get("notice") if isinstance(json_dict, dict) else None
         return self
 
     def json(self):
