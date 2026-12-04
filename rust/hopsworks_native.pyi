@@ -62,7 +62,6 @@ class _MockCluster:
     def bootstrap_servers(self) -> str: ...
     def create_topic(self, topic: str, partitions: int = 1) -> None: ...
 
-
 def encode_rows(
     data: Any,
     avro_schema: str,
