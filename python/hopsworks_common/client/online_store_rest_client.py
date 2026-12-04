@@ -210,8 +210,8 @@ class OnlineStoreRestClientSingleton:
             raise ValueError(
                 "optional_config must be a dictionary. See documentation for allowed keys and values."
             )
-        # Replaced here and again once the configuration is complete, so that a native client built while it changes is not used (`_native_client`).
-        self._native_configuration = object()
+        # None while the configuration changes and a new token once it is complete, so that a native client built from a configuration half-way is not used (`_native_client`).
+        self._native_configuration = None
         if _logger.isEnabledFor(logging.DEBUG):
             _logger.debug("Optional Config: %s", optional_config)
         if not use_current_config:
@@ -419,6 +419,9 @@ class OnlineStoreRestClientSingleton:
             return self._native or None
         # All of one configuration, read before the CA file, which a reset may replace meanwhile.
         configuration = self._native_configuration
+        if configuration is None:
+            # A reset is under way: urllib3 sends this request.
+            return None
         arguments = (
             self._base_url.url,
             list(self._auth_header_cache.items()),

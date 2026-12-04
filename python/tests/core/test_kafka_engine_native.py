@@ -225,7 +225,6 @@ def _pandas_complex():
             "id": [1, 2, 3, 4],
             "scores": [np.array([1.0, np.nan]), None, [], [3.0, None]],
             "tags": [["a", None], ["b"], None, []],
-            "attrs": [{"x": 1.0, "y": None}, {}, None, {"z": -2.0}],
             "person": [
                 {"first": "a", "age": 3},
                 None,
@@ -244,14 +243,12 @@ def _pandas_complex():
         "id": "long",
         "scores": _array("double"),
         "tags": _array("string"),
-        "attrs": {"type": "map", "values": _nullable("double")},
         "person": _struct("person", {"first": "string", "age": "int"}),
         "events": _array(_struct("events", {"k": "string", "v": "long"})),
     }
     complex_types = {
         "scores": "array<double>",
         "tags": "array<string>",
-        "attrs": "map<string,double>",
         "person": "struct<first:string,age:int>",
         "events": "array<struct<k:string,v:bigint>>",
     }
@@ -492,6 +489,28 @@ def test_native_rows_match_fastavro_loop(case):
             {"t": TIMESTAMP, "s": "string"},
             ["t"],
         ),
+        # The same through a dictionary encoding of Arrow-backed timestamps.
+        (
+            pd.DataFrame(
+                {
+                    "t": pd.Series(
+                        pd.arrays.ArrowExtensionArray(
+                            pa.array(
+                                [
+                                    datetime.datetime(
+                                        2045, 6, 1, tzinfo=datetime.timezone.utc
+                                    )
+                                ],
+                                pa.timestamp("ns", "America/New_York"),
+                            ).dictionary_encode()
+                        )
+                    ),
+                    "s": ["a"],
+                }
+            ),
+            {"t": TIMESTAMP, "s": "string"},
+            ["t"],
+        ),
         # A key at a historical offset of -00:44:30, which str() writes as the timezone implementation has it.
         (
             pd.DataFrame(
@@ -529,6 +548,24 @@ def test_native_rows_leave_a_delete_without_its_key_columns_to_the_row_loop():
         # fastavro refuses 1.9 for a long, which pyarrow would truncate.
         (
             [{"a": 1}, {"a": 1.9}],
+            {"type": "map", "values": _nullable("long")},
+            "map<string,bigint>",
+        ),
+        # A pandas object map column goes to fastavro whatever it holds: the typed map conversion
+        # takes bytes for a string, True for a double, and a list of pairs for a map, all of which
+        # fastavro refuses.
+        (
+            [{"a": "x"}, {"a": b"hello"}],
+            {"type": "map", "values": _nullable("string")},
+            "map<string,string>",
+        ),
+        (
+            [{"a": 1.0}, {"a": True}],
+            {"type": "map", "values": _nullable("double")},
+            "map<string,double>",
+        ),
+        (
+            [[("a", 1), ("a", 2)], {"a": 3}],
             {"type": "map", "values": _nullable("long")},
             "map<string,bigint>",
         ),
