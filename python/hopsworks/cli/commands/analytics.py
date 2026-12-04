@@ -923,7 +923,7 @@ def delete_assets(
     doc: dict,
     job_names: list[str],
     tables: list[dict],
-    check: Callable[[str, str], None] | None = None,
+    check: Callable[..., None] | None = None,
 ) -> None:
     """Delete some of what a system built: jobs, then feature groups; what is gone is skipped.
 
@@ -937,8 +937,8 @@ def delete_assets(
         doc: The system's system.yaml.
         job_names: The jobs to delete.
         tables: The feature groups to delete, each `{name, version}`.
-        check: Called with each job's and feature group's kind and name before anything
-            is deleted; raises to refuse one.
+        check: Called with each job's kind and name, and each feature group's kind,
+            name and description, before anything is deleted; raises to refuse one.
     """
     project = session.get_project(ctx)
     kind = (doc.get("layer") or {}).get("kind")
@@ -978,7 +978,7 @@ def delete_assets(
         for job_name in job_names:
             check("job", job_name)
         for fg in found:
-            check("feature group", fg.name)
+            check("feature group", fg.name, getattr(fg, "description", None))
     for job_name in job_names:
         job = project.get_job_api().get_job(job_name)
         if job is None:
