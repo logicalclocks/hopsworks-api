@@ -25,10 +25,9 @@ external engines (Athena, EMR, ...) can find the table by name.
 [`GlueCatalog`][hsfs.core.glue_catalog.GlueCatalog] owns the connector- and
 data-source-derived information common to all three formats plus the shared
 Spark-session orchestration (credentials and catalog configuration).
-A feature group reaches Glue in one of two ways: its data source is a Glue
-data source, which then holds both the catalog and the S3 credentials, or its
-data source names a Glue data source as its `catalog` next to the S3 or GCS
-data source holding the files.
+A feature group reaches Glue in one of two ways.
+Its data source is a Glue data source, which then holds both the catalog and the S3 credentials.
+Or its data source names a Glue data source as its `catalog` next to the S3 or GCS data source holding the files.
 The format-specific catalog mechanics (how reads, writes, merges and schema
 evolution use the catalog) live in each engine.
 """
@@ -93,11 +92,10 @@ class GlueCatalog:
                     f"{catalog.name!r} of type {catalog.type} as its catalog; "
                     "this client supports Glue catalogs only."
                 )
-            return cls(
-                feature_group,
-                data_source._hydrated_catalog(),
-                data_source.storage_connector,
-            )
+            storage = data_source.storage_connector
+            # The file credentials go into the catalog properties, so they must be current before those are built.
+            storage._refetch()
+            return cls(feature_group, data_source._hydrated_catalog(), storage)
         connector = feature_group.storage_connector
         if connector is not None and connector.type == sc.StorageConnector.GLUE:
             return cls(feature_group, connector)
@@ -197,7 +195,24 @@ class GlueCatalog:
 
         Returns:
             The connector's Spark catalog options with the warehouse root applied.
+
+        Raises:
+            hopsworks.client.exceptions.FeatureStoreException: If a separate S3 storage data source has no access key.
+                `S3FileIO` would then fall back to the JVM's default AWS credentials, which hold the catalog's.
         """
+        from hopsworks_common.client.exceptions import FeatureStoreException
+        from hsfs import storage_connector as sc
+
+        if (
+            self._separate_storage
+            and self._storage.type == sc.StorageConnector.S3
+            and not (self._storage.access_key and self._storage.secret_key)
+        ):
+            raise FeatureStoreException(
+                f"S3 data source {self._storage.name} has no access key, so Spark would read the files of "
+                f"{self.identifier} with the AWS credentials of catalog {self._connector.name}. "
+                "Use an S3 data source with access keys or temporary credentials as the storage of a Glue catalog."
+            )
         return self._connector.catalog_options(
             warehouse=self.warehouse, storage_connector=self._storage
         )

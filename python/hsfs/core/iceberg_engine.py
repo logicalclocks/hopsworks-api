@@ -493,7 +493,8 @@ class IcebergEngine:
             statement += f" PARTITIONED BY ({', '.join(clauses)})"
         if location:
             # The backend recorded this location for the feature group and deletes the files there.
-            statement += f" LOCATION '{location}'"
+            escaped = location.replace("\\", "\\\\").replace("'", "\\'")
+            statement += f" LOCATION '{escaped}'"
         if clauses:
             statement += " TBLPROPERTIES ('write.distribution-mode'='hash')"
         _logger.debug(f"Creating Iceberg catalog table: {statement}")

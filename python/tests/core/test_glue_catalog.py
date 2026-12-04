@@ -69,7 +69,7 @@ def _fg(storage, catalog=None, location="s3://bucket/prefix/glue_db.db/t"):
 
 @pytest.fixture(autouse=True)
 def refetch(mocker):
-    return mocker.patch.object(storage_connector.GlueConnector, "_refetch")
+    return mocker.patch.object(storage_connector.StorageConnector, "_refetch")
 
 
 class TestForFeatureGroup:
@@ -98,13 +98,14 @@ class TestForFeatureGroup:
         with pytest.raises(FeatureStoreException, match="Glue catalogs only"):
             GlueCatalog._for_feature_group(_fg(_s3(), catalog=_s3(id=21)))
 
-    def test_catalog_reference_is_hydrated_once(self, refetch):
+    def test_catalog_and_storage_are_refetched_for_each_binding(self, refetch):
         fg = _fg(_s3(), catalog=_glue())
 
         GlueCatalog._for_feature_group(fg)
         GlueCatalog._for_feature_group(fg)
 
-        refetch.assert_called_once()
+        # Temporary credentials expire, so every binding takes current ones for both.
+        assert refetch.call_count == 4
 
     def test_catalog_name_differs_per_storage(self):
         glue = _glue()
@@ -145,6 +146,23 @@ class TestCatalogProperties:
         assert options["s3.endpoint"] == "https://s3.example.com:9021"
         assert options["s3.path-style-access"] == "true"
         assert "s3.cross-region-access-enabled" not in options
+
+    def test_spark_properties_refuse_s3_storage_without_keys(self):
+        storage = _s3(access_key=None, secret_key=None)
+        binding = GlueCatalog._for_feature_group(_fg(storage, catalog=_glue()))
+
+        with pytest.raises(FeatureStoreException, match="has no access key"):
+            binding._catalog_properties()
+
+    def test_pyiceberg_properties_allow_s3_storage_without_keys(self):
+        # PyIceberg takes the Glue keys as glue.* properties, so the default chain serves only the files.
+        storage = _s3(access_key=None, secret_key=None)
+        binding = GlueCatalog._for_feature_group(_fg(storage, catalog=_glue()))
+
+        options = binding._pyiceberg_catalog_properties()
+
+        assert "s3.access-key-id" not in options
+        assert options["glue.access-key-id"] == "glue-ak"
 
     def test_spark_properties_read_gcs_through_hadoop(self):
         binding = GlueCatalog._for_feature_group(
