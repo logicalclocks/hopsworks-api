@@ -1,5 +1,7 @@
 # hopsworks-native
 
+`pip install "hopsworks[python]"` of a hopsworks release installs it, at the same version, on CPython for Linux (x86_64, aarch64), macOS and Windows (x86_64).
+
 Native code for the `hopsworks` Python client: the encoding of feature group rows for Kafka, and feature vector reads through the RonDB REST server.
 
 When `hopsworks-native` is installed, a Python engine insert into an online feature group (`FeatureGroup.insert`, `FeatureGroup.multi_part_insert`) and an online delete encode the rows in Rust instead of with fastavro row by row.
@@ -47,3 +49,10 @@ uv run --project python pytest python/tests/core/test_vector_server_native.py  #
 
 `cargo test` builds without the `python` feature, so it needs no Python installation to link against.
 Building needs cmake and perl as well, for the librdkafka and OpenSSL it builds from source; the producer tests run against librdkafka's mock cluster, so neither needs a broker.
+
+## Versions and releases
+
+Its version is the hopsworks version.
+A release bumps `Cargo.toml` with `python/hopsworks_common/version.py` and pins hopsworks-native in the `python` extra of `python/pyproject.toml`; the release tag publishes the wheels (`.github/workflows/native-wheels.yml`).
+A `.dev` version does not pin it, so an install of hopsworks from git comes without it; `uv sync` builds it from this directory wherever it is a dependency (`[tool.uv.sources]`).
+`check_version.py` checks all of this and prints the pin line a release needs.

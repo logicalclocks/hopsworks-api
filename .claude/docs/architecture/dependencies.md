@@ -36,7 +36,10 @@ Outside Windows its `KafkaProducer` produces them too, through the librdkafka it
 Building it needs cmake and perl besides a Rust toolchain and a C compiler, for librdkafka and OpenSSL.
 `hopsworks_common.core.native._module(part)` gives the module, or `None` when it is not installed (`HAS_HOPSWORKS_NATIVE`) or `HOPSWORKS_DISABLE_NATIVE` turns `part` off: `1` turns off every part, a comma-separated list of `encode`, `produce` and `read` only those.
 Every call into it runs inside `native._bug_report(part)`, which raises a panic, pyo3's `PanicException` (a `BaseException`), as a `FeatureStoreException` naming the setting that turns the part off.
-No extra depends on it yet.
+A release pins it in the `python` extra at the hopsworks version, on the platforms its wheels are built for (CPython on Linux x86_64 and aarch64, macOS, Windows x86_64), and the release tag publishes those wheels (`.github/workflows/native-wheels.yml`).
+A `.dev` version leaves the pin out, since no index carries a `.dev` hopsworks-native: an install of `hopsworks[python]` from git then works with pip and without Rust, and comes without hopsworks-native.
+`rust/check_version.py` fails CI when `rust/Cargo.toml` and `version.py` disagree, when a `.dev` version pins hopsworks-native, or when a release does not pin its own version, and prints the line to add.
+`[tool.uv.sources]` builds it from `rust/` wherever it is a dependency in development and CI.
 Its crates are locked in `rust/Cargo.lock` at the newest versions that build together; `cargo update --manifest-path rust/Cargo.toml --verbose` lists any newer release left out.
 `pyo3` stays on the minor version that the `arrow` release's `pyarrow` feature depends on, since a second `pyo3` cannot be linked into the same extension.
 

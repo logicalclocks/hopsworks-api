@@ -1,0 +1,80 @@
+name: native-wheels
+
+# hopsworks-native wheels for the platforms the `python` extra installs it on. Built for every
+# change to the crate; published to PyPI on a release tag, under the version hopsworks pins.
+#
+# Publishing uses PyPI trusted publishing: the hopsworks-native project on PyPI has to name this
+# repository, this workflow and the `pypi` environment as a trusted publisher.
+
+on:
+  pull_request:
+    paths:
+      - "rust/**"
+      - ".github/workflows/native-wheels.yml"
+  push:
+    tags:
+      - "[0-9]+.[0-9]+.[0-9]+*"
+  workflow_dispatch:
+
+jobs:
+  wheels:
+    name: Wheel ${{ matrix.os }} ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # glibc 2.17, so that Amazon Linux 2 (EMR 6) and the other glibc 2.17 to 2.27 systems,
+          # where pip would otherwise find no wheel for the pin, install it too.
+          - { os: ubuntu-latest, target: x86_64, manylinux: "2014" }
+          - { os: ubuntu-latest, target: aarch64, manylinux: "2014" }
+          - { os: macos-latest, target: aarch64, manylinux: auto }
+          - { os: macos-latest, target: x86_64, manylinux: auto }
+          - { os: windows-latest, target: x64, manylinux: auto }
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check the versions agree
+        if: startsWith(github.ref, 'refs/tags/')
+        run: python rust/check_version.py "${{ github.ref_name }}"
+
+      - name: Build the wheel
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          working-directory: rust
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+          args: --release --out dist
+          # The Kafka producer builds librdkafka with cmake 3.5 or later, which the CentOS 7 of the
+          # x86_64 image does not package, and OpenSSL with perl. The aarch64 cross image is Ubuntu.
+          before-script-linux: |
+            python3 -m pip install --upgrade cmake
+            if command -v yum >/dev/null; then
+              yum install -y perl-core perl-IPC-Cmd
+            else
+              apt-get update && apt-get install -y perl make
+            fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel-${{ matrix.os }}-${{ matrix.target }}
+          path: rust/dist/*.whl
+
+  publish:
+    name: Publish to PyPI
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: wheels
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: wheel-*
+          merge-multiple: true
+          path: dist
+
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          skip-existing: true
