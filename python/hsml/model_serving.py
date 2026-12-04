@@ -1149,6 +1149,7 @@ class ModelServing:
             - `available`: whether the LLM gateway is published on the cluster and switched on for the project; the models are listed either way.
             - `reason`: why the gateway is not available, or `None`.
             - `default_model`: the project default model as `{"source", "id"}`, or `None` when the project has none. A deployment another project shares with this one can be the default, as `{"source": "SHARED", "id": "<owner project>/<deployment>"}`.
+            - `default_inherited`: whether `default_model` is the cluster default model, which a project without a default of its own follows.
             - `default_routable`: whether a call to the model `default` reaches the default model now.
             - `models`: one dict per model with the keys `source` (`PROJECT`, `SHARED` or `EXTERNAL`), `id`, `name`, `gateway_name` (the `model` to send in a request), `owner` (the project sharing a `SHARED` deployment, or the provider of an `EXTERNAL` model), `provider`, `apis` (whether `chat`, `messages` and `responses` can be called through the gateway), `context_window`, `status` (`RUNNING`, `STOPPED` or `UNAVAILABLE`) and `reason` (why it is not `RUNNING`).
 
@@ -1170,6 +1171,7 @@ class ModelServing:
             "available": llms.get("available", False),
             "reason": llms.get("reason"),
             "default_model": llms.get("defaultModel"),
+            "default_inherited": llms.get("defaultInherited", False),
             "default_routable": llms.get("defaultRoutable", False),
             "models": [
                 {

@@ -1156,6 +1156,7 @@ class TestLlmGateway:
                 "available": True,
                 "reason": None,
                 "defaultModel": {"source": "EXTERNAL", "id": "acme/big"},
+                "defaultInherited": True,
                 "defaultRoutable": True,
                 "items": [
                     {
@@ -1192,6 +1193,7 @@ class TestLlmGateway:
         assert llms["available"] is True
         assert llms["reason"] is None
         assert llms["default_model"] == {"source": "EXTERNAL", "id": "acme/big"}
+        assert llms["default_inherited"] is True
         assert llms["default_routable"] is True
         assert llms["models"] == [
             {
@@ -1232,6 +1234,7 @@ class TestLlmGateway:
             "available": False,
             "reason": "Switched off",
             "default_model": None,
+            "default_inherited": False,
             "default_routable": False,
             "models": [],
         }
