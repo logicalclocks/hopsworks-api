@@ -151,3 +151,35 @@ class TestLoadingConfig:
                 "initialValue": "100",
             },
         }
+
+    def test_full_load_append_round_trip(self):
+        config = sink_job_configuration.LoadingConfig(
+            loading_strategy="FULL_LOAD", append=True
+        )
+
+        assert config.to_dict() == {
+            "loadingStrategy": sink_job_configuration.LoadingStrategy.FULL_LOAD.value,
+            "incrementalLoadingConfig": None,
+            "fullLoadConfig": {
+                "sourceCursorField": None,
+                "initialValue": None,
+                "append": True,
+            },
+        }
+        read = sink_job_configuration.LoadingConfig.from_response_json(
+            config.to_dict()
+        )
+        assert read.append is True
+
+    def test_append_only_with_a_full_load(self):
+        with pytest.raises(ValueError, match="FULL_LOAD loading strategy only"):
+            sink_job_configuration.LoadingConfig(
+                loading_strategy="INCREMENTAL_ID", append=True
+            )
+
+    def test_full_load_config_sends_append_only_when_set(self):
+        assert "append" not in sink_job_configuration.FullLoadConfig().to_dict()
+        assert (
+            sink_job_configuration.FullLoadConfig(append=False).to_dict()["append"]
+            is False
+        )
