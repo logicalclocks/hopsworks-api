@@ -328,6 +328,94 @@ def test_insert_reads_csv_and_json_files(fg, tmp_path, name, content):
     assert "Materialization job: txn_1_offline_fg_materialization" in result.stderr
 
 
+def _sdk_types(frame: pd.DataFrame) -> dict[str, str]:
+    """The feature types the SDK derives from `frame` when it checks an insert against the group's schema."""
+    from hsfs.engine import python
+
+    return {f.name: f.type for f in python.Engine()._parse_schema_feature_group(frame)}
+
+
+@pytest.mark.parametrize(
+    ("name", "content"),
+    [
+        ("rows.json", '[{"id": 1, "emb": [1, 0.5, 0.1]}, {"id": 2, "emb": null}]'),
+        ("rows.csv", 'id,emb\n1,"[1, 0.5, 0.1]"\n2,\n'),
+    ],
+    ids=["json", "csv"],
+)
+def test_insert_hands_the_sdk_an_embedding_of_its_declared_type(
+    fg, tmp_path, name, content
+):
+    fg.columns = [Feature("id", "bigint"), Feature("emb", "array<float>")]
+    fg.insert.return_value = (None, None)
+    path = tmp_path / name
+    path.write_text(content)
+    result = invoke("fg", "insert", "txn", "--file", str(path))
+    assert result.exit_code == 0, result.output
+    frame = fg.insert.call_args.args[0]
+    assert _sdk_types(frame)["emb"] == "array<float>"
+    assert frame["emb"][0].tolist() == pytest.approx([1, 0.5, 0.1])
+    assert frame["emb"][1] is None
+
+
+@pytest.mark.parametrize(
+    ("feature_type", "cell", "kept"),
+    [
+        ("array<double>", [1, None, 0.5], [1.0, None, 0.5]),
+        ("array<bigint>", [9007199254740993, None], [9007199254740993, None]),
+        ("array<string>", ["a", None], ["a", None]),
+        ("array<array<float>>", [[1, 2], [0.5]], [[1.0, 2.0], [0.5]]),
+    ],
+)
+def test_insert_hands_the_sdk_other_arrays_of_their_declared_type(
+    fg, feature_type, cell, kept
+):
+    fg.columns = [Feature("id", "bigint"), Feature("values", feature_type)]
+    fg.insert.return_value = (None, None)
+    rows = json.dumps([{"id": 1, "values": cell}])
+    result = invoke("fg", "insert", "txn", input=rows)
+    assert result.exit_code == 0, result.output
+    frame = fg.insert.call_args.args[0]
+    assert _sdk_types(frame)["values"] == feature_type
+    values = frame["values"][0]
+    assert [v.tolist() if isinstance(v, np.ndarray) else v for v in values] == kept
+
+
+@pytest.mark.parametrize(
+    ("cell", "reason"),
+    [
+        ([1, None], "an array<float> holds no null"),
+        ("[1, 2", "Expecting"),
+        (3, "3 is not an array"),
+        (["a"], "'a'"),
+    ],
+)
+def test_insert_refuses_a_value_that_is_no_float_array(fg, cell, reason):
+    fg.columns = [Feature("emb", "array<float>")]
+    rows = json.dumps([{"emb": cell}])
+    result = invoke("fg", "insert", "txn", input=rows)
+    assert result.exit_code == 1
+    assert "Column 'emb' does not hold array<float> values" in result.output
+    assert reason in result.output
+    fg.insert.assert_not_called()
+
+
+def test_insert_refuses_a_vector_of_another_dimension_than_its_embedding(fg):
+    """The vector index drops such a row, while the insert would report it written."""
+    from hsfs import embedding
+
+    fg.columns = [Feature("emb", "array<float>")]
+    fg.embedding_index = embedding.EmbeddingIndex()
+    fg.embedding_index.add_embedding("emb", 4)
+    rows = json.dumps([{"emb": [1, 0, 0, 0]}, {"emb": [1, 0, 0]}])
+    result = invoke("fg", "insert", "txn", input=rows)
+    assert result.exit_code == 1
+    assert "Column 'emb' holds a vector of 3 values; its embedding takes 4." in (
+        result.output
+    )
+    fg.insert.assert_not_called()
+
+
 # Windows editors start UTF-8 files with a byte order mark.
 @pytest.mark.parametrize("bom", [b"", b"\xef\xbb\xbf"], ids=["plain", "bom"])
 def test_insert_reads_a_json_file_as_utf8(fg, tmp_path, bom):
@@ -757,6 +845,20 @@ def test_generated_rows_follow_the_declared_types(fg, monkeypatch):
     assert frame["city"].tolist() == ["val_0", "val_1"]
 
 
+def test_generated_vectors_have_the_dimension_of_their_index(fg):
+    from hsfs import embedding
+
+    fg.features = [Feature("id", "bigint"), Feature("emb", "array<float>")]
+    fg.embedding_index = embedding.EmbeddingIndex()
+    fg.embedding_index.add_embedding("emb", 5)
+    fg.insert.return_value = (None, None)
+    result = invoke("fg", "insert", "txn", "--generate", "2")
+    assert result.exit_code == 0, result.output
+    frame = fg.insert.call_args.args[0]
+    assert _sdk_types(frame)["emb"] == "array<float>"
+    assert [len(vector) for vector in frame["emb"]] == [5, 5]
+
+
 # region Derive
 
 
@@ -921,6 +1023,21 @@ def test_stats_read_failure_is_a_clean_error(fg):
     result = invoke("fg", "stats", "txn")
     assert result.exit_code == 1
     assert "Could not read stats: not computed" in result.output
+
+
+def test_info_shows_the_embedding_index(fg):
+    from hsfs import embedding
+
+    fg.features = [Feature("id", "bigint"), Feature("emb", "array<float>")]
+    fg.embedding_index = embedding.EmbeddingIndex()
+    fg.embedding_index.add_embedding("emb", 4, similarity_function_type="l2_norm")
+    as_json = invoke("--json", "fg", "info", "txn")
+    assert as_json.exit_code == 0, as_json.output
+    assert json.loads(as_json.stdout)["embeddings"] == [
+        {"name": "emb", "dimension": 4, "similarity_function_type": "l2_norm"}
+    ]
+    table = invoke("fg", "info", "txn")
+    assert "emb (4, l2_norm)" in table.output
 
 
 def test_search_returns_scored_rows(fg):

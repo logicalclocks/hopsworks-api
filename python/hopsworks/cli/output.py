@@ -267,7 +267,7 @@ def print_frame(frame: Any, *, format_cell: Callable[[Any], Any] | None = None) 
         if isinstance(value, np.timedelta64):
             return pd.Timedelta(value)
         if isinstance(value, np.generic):
-            value = value.item()
+            value = _python_scalar(value)
         if isinstance(value, float) and not math.isfinite(value):
             return None
         return value
@@ -333,7 +333,7 @@ def _exact_json(value: Any) -> str:
     if isinstance(value, (date, np.datetime64, timedelta, np.timedelta64)):
         return _epoch_millis_text(value)
     if isinstance(value, np.generic):
-        value = value.item()
+        value = _python_scalar(value)
     if isinstance(value, float) and not np.isfinite(value):
         return "null"
     if isinstance(value, bytes):
@@ -432,11 +432,20 @@ def _with_whole_millis(frame: Any) -> Any:
     return whole
 
 
-def _with_shortest_floats(frame: Any) -> Any:
-    """`frame` with each float column narrower than a double as the doubles of its values' shortest decimals.
+def _python_scalar(value: Any) -> Any:
+    """A NumPy scalar as a Python one, and a float narrower than a double as the double of its shortest decimal.
 
-    A float32 0.1 is then written 0.1, as pandas writes it, rather than every digit of its double.
+    A float32 0.1 is then 0.1, as pandas writes it, rather than every digit of its double.
     """
+    import numpy as np
+
+    if isinstance(value, np.floating) and value.dtype.itemsize < 8:
+        return float(str(value))
+    return value.item()
+
+
+def _with_shortest_floats(frame: Any) -> Any:
+    """`frame` with each float column narrower than a double as `_python_scalar` reads its values."""
     import numpy as np
 
     converted = {}
@@ -446,13 +455,37 @@ def _with_shortest_floats(frame: Any) -> Any:
         native = np.dtype(getattr(series.dtype, "numpy_dtype", series.dtype))
         if native.itemsize < 8:
             values = series.to_numpy(dtype=native, na_value=np.nan)
-            converted[name] = np.array([float(str(value)) for value in values])
+            converted[name] = np.array([_python_scalar(value) for value in values])
     if not converted:
         return frame
     shortest = frame.copy(deep=False)
     for name, values in converted.items():
         shortest[name] = values
     return shortest
+
+
+def _with_nested_as_json(frame: Any) -> Any:
+    """`frame` with each array, map or struct as its JSON text, which a CSV cell holds and `hops fg insert` reads back.
+
+    Left to pandas, a NumPy array is written as NumPy prints it, which wraps and elides a long vector.
+    """
+    import numpy as np
+
+    nested = (list, tuple, dict, np.ndarray)
+    converted = {
+        name: [
+            _exact_json(value) if isinstance(value, nested) else value
+            for value in series
+        ]
+        for name, series in frame.items()
+        if series.dtype == object and any(isinstance(value, nested) for value in series)
+    }
+    if not converted:
+        return frame
+    texts = frame.copy(deep=False)
+    for name, values in converted.items():
+        texts[name] = values
+    return texts
 
 
 def _column_kind(series: Any) -> str:
@@ -737,7 +770,7 @@ def write_dataframe(
             frame = frame.head(0)
         with _export_destination(path, suffix) as staged:
             if suffix == ".csv":
-                frame.to_csv(staged, index=False)
+                _with_nested_as_json(frame).to_csv(staged, index=False)
             elif suffix == ".parquet":
                 frame.to_parquet(staged, index=False, **parquet_options)
             else:

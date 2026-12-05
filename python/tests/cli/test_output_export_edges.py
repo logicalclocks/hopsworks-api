@@ -217,6 +217,38 @@ def test_an_exported_float32_keeps_its_shortest_digits(tmp_path, dtype, suffix):
     assert "0.30000000000000004" in written
 
 
+# A vector longer than NumPy prints in full.
+LONG = np.arange(1100, dtype=np.float32) / 10
+
+
+def _vectors() -> pd.DataFrame:
+    """Float32 embeddings as the SDK reads them offline: NumPy arrays in an object column."""
+    return pd.DataFrame(
+        {"id": [1, 2], "emb": [np.array([0.1, 0.2], dtype=np.float32), LONG]}
+    )
+
+
+@pytest.mark.parametrize("suffix", [".json", ".jsonl"])
+def test_an_exported_float32_vector_keeps_its_shortest_digits(tmp_path, suffix):
+    path = tmp_path / f"out{suffix}"
+    output.write_dataframe(_vectors(), str(path))
+    assert '"emb":[0.1,0.2]' in path.read_text()
+
+
+def test_a_printed_float32_vector_keeps_its_shortest_digits(capsys, monkeypatch):
+    monkeypatch.setattr(output, "JSON_MODE", True)
+    output.print_frame(_vectors())
+    assert json.loads(capsys.readouterr().out)[0]["emb"] == [0.1, 0.2]
+
+
+def test_a_csv_export_writes_each_vector_whole_as_json(tmp_path):
+    path = tmp_path / "out.csv"
+    output.write_dataframe(_vectors(), str(path))
+    cells = pd.read_csv(path)["emb"]
+    assert json.loads(cells[0]) == [0.1, 0.2]
+    assert json.loads(cells[1]) == [float(str(value)) for value in LONG]
+
+
 def test_integers_past_what_floats_hold_stay_floats(tmp_path, capsys):
     frame = pd.DataFrame({"id": [2.0**53, np.nan]})
     path = tmp_path / "out.parquet"

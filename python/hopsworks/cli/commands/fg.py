@@ -129,6 +129,13 @@ def fg_info(
         ["Description", output.first_line(getattr(fg, "description", ""))],
         ["Tags", output.format_mapping(output.read_tags(fg))],
     ]
+    embeddings = _embeddings(fg)
+    if embeddings:
+        described = [
+            f"{e['name']} ({e['dimension']}, {e['similarity_function_type']})"
+            for e in embeddings
+        ]
+        rows.append(["Embeddings", ", ".join(described)])
     source = _source_to_dict(fg)
     if source is not None:
         rows += [[_SOURCE_LABELS[k], v or "-"] for k, v in source.items()]
@@ -500,6 +507,7 @@ def _fg_to_dict(fg: Any) -> dict[str, Any]:
         "event_time": getattr(fg, "event_time", None),
         "description": getattr(fg, "description", None),
         "tags": output.read_tags(fg),
+        "embeddings": _embeddings(fg),
         "features": [
             {
                 "name": getattr(f, "name", None),
@@ -511,6 +519,21 @@ def _fg_to_dict(fg: Any) -> dict[str, Any]:
             for f in getattr(fg, "features", []) or []
         ],
     }
+
+
+def _embeddings(fg: Any) -> list[dict[str, Any]]:
+    """The embedding features of the vector index of `fg`, with their dimension and similarity function."""
+    index = getattr(fg, "embedding_index", None)
+    if index is None:
+        return []
+    return [
+        {
+            "name": embedding.name,
+            "dimension": embedding.dimension,
+            "similarity_function_type": embedding.similarity_function_type,
+        }
+        for embedding in index.get_embeddings()
+    ]
 
 
 # region Write commands
@@ -912,7 +935,7 @@ def _conform_to_schema(df: Any, fg: Any, epoch_unit: str | None = None) -> Any:
         The rows, with each schema column converted to its feature type.
 
     Raises:
-        click.ClickException: If a value cannot be read as its feature's type.
+        click.ClickException: If a value cannot be read as its feature's type, or a vector is not of its embedding's dimension.
     """
     from hopsworks_common import util
 
@@ -921,8 +944,12 @@ def _conform_to_schema(df: Any, fg: Any, epoch_unit: str | None = None) -> Any:
         util._autofix_feature_name(f.name): str(f.type).lower()
         for f in fg.columns or []
     }
+    dimensions = {
+        util._autofix_feature_name(e["name"]): e["dimension"] for e in _embeddings(fg)
+    }
     for column in df.columns:
-        feature_type = types.get(util._autofix_feature_name(str(column)))
+        name = util._autofix_feature_name(str(column))
+        feature_type = types.get(name)
         if feature_type is None:
             continue
         try:
@@ -931,7 +958,19 @@ def _conform_to_schema(df: Any, fg: Any, epoch_unit: str | None = None) -> Any:
             raise click.ClickException(
                 f"Column '{column}' does not hold {feature_type} values: {exc}"
             ) from exc
+        _check_dimension(column, df[column], dimensions.get(name))
     return df
+
+
+def _check_dimension(column: str, vectors: Any, dimension: int | None) -> None:
+    """Refuse a vector whose length is not its embedding's dimension, since the vector index drops its row."""
+    if dimension is None:
+        return
+    for vector in vectors:
+        if vector is not None and len(vector) != dimension:
+            raise click.ClickException(
+                f"Column '{column}' holds a vector of {len(vector)} values; its embedding takes {dimension}."
+            )
 
 
 _INTEGER_DTYPES = {
@@ -952,11 +991,8 @@ def _as_feature_type(
     """One column converted to a Hopsworks feature type; types the conversion does not know pass through."""
     import pandas as pd  # noqa: PLC0415 - pandas import cost is high
 
-    def is_missing(value: Any) -> bool:
-        return value is None or (pd.api.types.is_scalar(value) and pd.isna(value))
-
     def each(convert: Callable[[Any], Any]) -> list[Any]:
-        return [None if is_missing(value) else convert(value) for value in values]
+        return [None if _is_missing(value) else convert(value) for value in values]
 
     if feature_type in _INTEGER_DTYPES:
         # Python integers keep values beyond 2**53 exact, where a float column would round them.
@@ -971,7 +1007,52 @@ def _as_feature_type(
     if feature_type in ("timestamp", "date"):
         texts = _timestamp_texts(each(lambda value: value), epoch_unit)
         return _as_times(pd.Series(texts, index=values.index), feature_type)
+    if feature_type.startswith("array<") and feature_type.endswith(">"):
+        element_type = feature_type[len("array<") : -1]
+        arrays = each(lambda value: _array(value, element_type, epoch_unit))
+        return pd.Series(arrays, index=values.index, dtype=object)
     return values
+
+
+def _is_missing(value: Any) -> bool:
+    import pandas as pd  # noqa: PLC0415 - pandas import cost is high
+
+    return value is None or (pd.api.types.is_scalar(value) and pd.isna(value))
+
+
+# Element types a list of Python numbers does not carry, as the SDK reads a list of floats as array<double>; with the NumPy type of each.
+_NUMPY_ELEMENTS = {
+    "float": "float32",
+    "int": "int32",
+    "smallint": "int16",
+    "tinyint": "int8",
+}
+
+
+def _array(value: Any, element_type: str, epoch_unit: str | None) -> Any:
+    """An array feature's value: a JSON array, or its text as a CSV cell holds it, with each element of `element_type`.
+
+    Elements of a type in `_NUMPY_ELEMENTS` make a NumPy array of that type, as the SDK takes an array<float> embedding.
+    Such an array holds no null.
+    """
+    import numpy as np  # noqa: PLC0415 - numpy import cost is high
+    import pandas as pd  # noqa: PLC0415 - pandas import cost is high
+
+    if isinstance(value, str):
+        value = json.loads(value, parse_float=_json_float)
+    if isinstance(value, np.ndarray):
+        value = value.tolist()
+    if not isinstance(value, list):
+        raise ValueError(f"{_written(value)} is not an array")
+    elements = _as_feature_type(
+        pd.Series(value, dtype=object), element_type, epoch_unit
+    )
+    dtype = _NUMPY_ELEMENTS.get(element_type)
+    if dtype is None:
+        return [None if _is_missing(element) else element for element in elements]
+    if any(element is None for element in value):
+        raise ValueError(f"an array<{element_type}> holds no null")
+    return np.asarray(elements, dtype=dtype)
 
 
 def _as_times(texts: Any, feature_type: str) -> Any:
@@ -1766,17 +1847,25 @@ def _generate_dataframe(fg: Any, n: int) -> Any:
     """
     import pandas as pd  # noqa: PLC0415
 
-    data: dict[str, list[Any]] = {}
+    dimensions = {e["name"]: e["dimension"] for e in _embeddings(fg)}
+    data: dict[str, Any] = {}
     for feat in getattr(fg, "features", []) or []:
         name = getattr(feat, "name", None)
         if not name:
             continue
         dtype = str(getattr(feat, "type", "") or "").lower()
-        data[name] = [_synth_value(dtype, i) for i in range(n)]
+        values = [_synth_value(dtype, i, dimensions.get(name, 3)) for i in range(n)]
+        if dtype.startswith("array<"):
+            values = _as_feature_type(pd.Series(values, dtype=object), dtype)
+        data[name] = values
     return pd.DataFrame(data)
 
 
-def _synth_value(dtype: str, i: int) -> Any:
+def _synth_value(dtype: str, i: int, size: int = 3) -> Any:
+    """A synthetic value of `dtype`; an array holds `size` elements."""
+    if dtype.startswith("array<"):
+        element_type = dtype[len("array<") : -1]
+        return [_synth_value(element_type, i) for _ in range(size)]
     if "bigint" in dtype or dtype.startswith("int"):
         return i + 1
     if "double" in dtype or "float" in dtype:
