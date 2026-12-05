@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import base64
 import itertools
-import json
 import logging
 import math
 import time
@@ -622,21 +621,24 @@ class OnlineStoreRestClientEngine:
             except hopsworks_native.UnsupportedByRust as e:
                 _logger.debug("Reading through urllib3: %s", e)
                 return _NOT_NATIVE
+        api = self._online_store_rest_client_api
+        endpoint = (
+            api.SINGLE_VECTOR_ENDPOINT
+            if isinstance(entries, dict)
+            else api.BATCH_VECTOR_ENDPOINT
+        )
         if isinstance(result, tuple):
-            status, body, headers = result
-            api = self._online_store_rest_client_api
-            endpoint = (
-                api.SINGLE_VECTOR_ENDPOINT
-                if isinstance(entries, dict)
-                else api.BATCH_VECTOR_ENDPOINT
-            )
+            status, body, headers, reason = result
             # Raises the RestAPIError the urllib3 path raises, rather than sending the request again.
             api._handle_rdrs_feature_store_response(
-                rest._native_response([endpoint], status, body, headers)
+                rest._native_response([endpoint], status, body, headers, reason)
             )
         if not isinstance(result, bytes):
             return result
-        response = json.loads(result)
+        # Decoded as the urllib3 path decodes it, so that a body that is not JSON raises requests' JSONDecodeError.
+        response = api._handle_rdrs_feature_store_response(
+            rest._native_response([endpoint], 200, result)
+        )
         if isinstance(entries, dict):
             return self._convert_rdrs_response_to_feature_value_row(
                 row_feature_values=response["features"],
