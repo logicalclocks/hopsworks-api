@@ -291,7 +291,7 @@ class OntologyTools:
             system: The ontology system's slug, also its app's name.
 
         Returns:
-            Each document's id, path, kinds (glossary, guide or both, or other, only indexed for search), status and error, its pages with text, scanned, skipped and failed, its passages, and how many of its statements are extracted and certified.
+            Each document's id, path, kinds (glossary, guide or both, or other, only indexed for search), status and error, its pages with text, scanned, skipped and failed, its passages, how many of its statements are extracted and certified, and its link, the file's address in the Hopsworks file browser relative to the Hopsworks host.
         """
         return await _call(system, ontology_api._documents)
 

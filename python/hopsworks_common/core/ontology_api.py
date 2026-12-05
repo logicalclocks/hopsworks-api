@@ -527,7 +527,9 @@ def _documents(app_name: str) -> list[dict[str, Any]]:
     """The documents the system reads, by path.
 
     Returns:
-        One dict per document: `id`, `path`, `name`, `kinds` (an owner's, `kinds_set_by` names who, or its `documents` entry's), `status` (`read` or `failed` with `error`), `format`, `pages`, `pages_with_text`, `pages_scanned`, `pages_skipped`, `pages_failed`, `passages`, `read_at` (each None when the documents feature group cannot be read or the documents job has not read it), `scan_requested`, `scan_requested_by`, `scan_requested_at`, and `items`, its statements counted by state, `rejected` only for a member who may certify.
+        One dict per document: `id`, `path`, `name`, `kinds` (an owner's, `kinds_set_by` names who, or its `documents` entry's), `status` (`read` or `failed` with `error`), `format`, `pages`, `pages_with_text`, `pages_scanned`, `pages_skipped`, `pages_failed`, `passages`, `read_at` (each None when the documents feature group cannot be read or the documents job has not read it), `scan_requested`, `scan_requested_by`, `scan_requested_at`, `items`, its statements counted by state, `rejected` only for a member who may certify, `state`, `extracted_at`, `extraction_version` and `link`.
+        `state` is `indexed`, `pending` while a glossary or guide waits for its statements to be extracted, `failed`, or `removing` when the next documents run takes it out; None when the documents feature group cannot be read.
+        `link` is the file's address in the Hopsworks file browser, relative to the Hopsworks host, `/p/<project id>/settings/fb/path/<folder>?file=<name>`; None when the app cannot read the project id.
 
     Raises:
         hopsworks.client.exceptions.RestAPIError: The app or its proxy refused the request.
