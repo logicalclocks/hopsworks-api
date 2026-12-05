@@ -568,7 +568,7 @@ def _prompt(field: dict, default: Any, label: str) -> Any:
     if kind == "files":
         return _ask_files(options, default if isinstance(default, list) else [], label)
     if kind == "semantic_project":
-        start = default if isinstance(default, dict) else {"create": True}
+        start = _semantic_start(default)
         if click.confirm(
             f"{label}: create a new one", default=start.get("create") is not False
         ):
@@ -670,8 +670,36 @@ def _ask_list(field: dict, start: list, label: str) -> list:
         items.append(item)
 
 
+def _semantic_start(default: Any) -> dict:
+    """The semantic project answer to offer first.
+
+    An older answer, a name as text, opens as the project's semantic project of that name when it has one, else as a new project of that name.
+    """
+    from hopsworks_common.client import exceptions
+
+    if isinstance(default, dict):
+        return default
+    name = default.strip() if isinstance(default, str) else ""
+    if not name:
+        return {"create": True}
+    try:
+        found = (
+            session.get_project(click.get_current_context())
+            .get_semantic_layer_api()
+            .get_project(name)
+        )
+    except exceptions.RestAPIError:
+        found = None
+    if found is None:
+        return {"create": True, "name": name}
+    return {"create": False, "name": found.name, "id": found.id}
+
+
 def _ask_files(kinds: list[str], start: list, label: str) -> list:
-    """Files and directories of the project, each with one of `kinds`; a directory with its subdirectories unless the user says not, and its patterns."""
+    """Files and directories of the project, each with one of `kinds`; a directory with its subdirectories unless the user says not, and its patterns.
+
+    What is not asked here of a preset item, such as an older item's `scan`, `language` or `role_addresses`, is kept as it was; its `kinds` becomes the `kind` asked.
+    """
     items: list[dict] = []
     while True:
         if not click.confirm(
@@ -691,25 +719,27 @@ def _ask_files(kinds: list[str], start: list, label: str) -> list:
             .strip("/")
         )
         kind = factory_spec.file_kind(preset)
-        item = {
-            "path": path,
-            "kind": click.prompt(
-                f"{where}: what it is",
-                type=click.Choice(kinds),
-                default=kind if kind in kinds else None,
-            ),
-        }
+        item = {key: value for key, value in preset.items() if key != "kinds"}
+        item["path"] = path
+        item["kind"] = click.prompt(
+            f"{where}: what it is",
+            type=click.Choice(kinds),
+            default=kind if kind in kinds else None,
+        )
         if not click.confirm(
             f"{where}: a directory?",
             default=preset.get("dir", "." not in path.rsplit("/", 1)[-1]),
         ):
+            item.pop("dir", None)
             items.append(item)
             continue
         item["dir"] = True
-        if not click.confirm(
+        if click.confirm(
             f"{where}: with its subdirectories?",
             default=preset.get("recursive", True),
         ):
+            item.pop("recursive", None)
+        else:
             item["recursive"] = False
         for name, question in (
             ("include", "only files matching"),
@@ -724,6 +754,8 @@ def _ask_files(kinds: list[str], start: list, label: str) -> list:
             patterns = factory_spec.file_patterns(typed)
             if patterns:
                 item[name] = patterns
+            else:
+                item.pop(name, None)
         items.append(item)
 
 

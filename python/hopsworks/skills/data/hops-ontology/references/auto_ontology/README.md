@@ -140,8 +140,9 @@ The app records the `documents` pipeline too when it creates the documents job f
 5. **The documents.** Each `requirements.documents` item, in either shape, needs:
    - a `path` that exists in the project: a directory when the item says `dir: true`, else a file, and in the older shape either;
    - a kind: `kind` `glossary`, `guide`, `both` or `other`, or in the older shape `kinds` `[glossary]`, `[guide]` or both, since the app and every job refuse an `ontology.yaml` entry without one;
-   - patterns below its directory, neither absolute nor with a `..` part;
-   - a place the documents job may read: not `$SYSTEM_DIR` or under it, which holds the system's graph, chats and analytics, nor a directory read with its subdirectories that holds it, and not another member's home under `Users/`, since the job reads as you and every Data owner and Data scientist of the project searches the passages.
+   - patterns below its directory, as Hopsworks and the app check them: none empty, longer than 200 characters, holding a control character, absolute, or with a `..` part;
+   - a plain project path, such as `Resources/wwi_documents`: not starting with `Projects/`, and with no `:`, `%`, backslash, control character, or empty, `.` or `..` part;
+   - a place the documents job may read: not `$SYSTEM_DIR` itself, nor its `relate`, `chats`, `analytics` or `dashboard` directory or anything under them, which hold the system's graph, chats and analytics, nor a directory read with its subdirectories that holds `$SYSTEM_DIR`, and not another member's home under `Users/`, since the job reads as you and every Data owner and Data scientist of the project searches the passages; another directory of the system's, such as `$SYSTEM_DIR/wwi_documents`, may be read.
 
    Set `reqs` `unmet` naming each item that fails.
    Then estimate, from each file's size, the passages a first documents run embeds, which with the embedding model on CPU is the job's cost by far, and how long that takes at the embedding rates the job itself uses:

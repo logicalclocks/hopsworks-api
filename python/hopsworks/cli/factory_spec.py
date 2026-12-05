@@ -72,6 +72,10 @@ PATH = re.compile(r"^[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)*$")
 ENV = re.compile(r"^[A-Z][A-Z0-9_]{0,62}$")
 # A semantic project's name, as the semantic layer takes it.
 SEMANTIC_NAME = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
+# The longest include or exclude pattern of a files item, in characters (code points),
+# and the control characters (Unicode category Cc) none may hold, as hopsworks-ee's Glob refuses them.
+MAX_PATTERN = 200
+CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 # Blocks of system.yaml a phase cannot be named after.
 RESERVED_PHASES = ("system", "factory", "schema_version")
 
@@ -649,9 +653,13 @@ def file_patterns(value: Any) -> list[str] | None:
 
 
 def _pattern_problem(pattern: str) -> str | None:
-    # The documents job matches a pattern against the path below the directory.
-    if not pattern:
+    # hopsworks-ee's Glob.problem, rule for rule: the form, this CLI, the backend and the app refuse the same patterns.
+    if not pattern.strip():
         return "a pattern is empty."
+    if len(pattern) > MAX_PATTERN:
+        return f"a pattern is longer than {MAX_PATTERN} characters."
+    if CONTROL.search(pattern):
+        return f"{CONTROL.sub('?', pattern)} holds a control character."
     if pattern.startswith("/"):
         return f"{pattern} is absolute; patterns match the path below the directory."
     if ".." in pattern.split("/"):

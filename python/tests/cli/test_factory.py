@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -857,6 +858,132 @@ def test_run_asks_for_files_and_a_semantic_project(tmp_path, monkeypatch, logged
         "slug": "wwi-orders",
         "semantic_project": {"create": True, "name": "orders_semantic"},
     }
+
+
+OLDER = {
+    "slug": "wwi-docs",
+    "documents": [
+        {
+            "path": "Resources/wwi_documents",
+            "kinds": ["glossary", "guide"],
+            "scan": True,
+            "include": "*.pdf, *.docx",
+            "exclude": "drafts/*",
+            "language": "en",
+            "role_addresses": ["planering"],
+        },
+        {
+            "path": "Resources/wwi_documents/wwi_codes.xlsx",
+            "kinds": ["glossary"],
+            "scan": False,
+            "include": "*.xlsx",
+            "language": "sv",
+            "role_addresses": ["lager"],
+        },
+    ],
+}
+
+
+@pytest.mark.parametrize(
+    ("semantic_project", "expected"),
+    [
+        ("sales_semantic", {"create": False, "name": "sales_semantic", "id": 2052}),
+        ("orders_semantic", {"create": True, "name": "orders_semantic"}),
+    ],
+)
+def test_reopening_older_answers_keeps_what_is_not_asked(
+    tmp_path, monkeypatch, semantic_project, expected
+):
+    _recording(monkeypatch, tmp_path)
+    older = {**OLDER, "semantic_project": semantic_project}
+    picker = (
+        PICKER
+        + f"presets:\n  - id: older\n    label: Older answers\n    answers: {json.dumps(older)}\n"
+    )
+    monkeypatch.setattr(
+        factory_api, "_get", lambda name, version=None: _definition(picker)
+    )
+    project = mock.Mock()
+    project.get_semantic_layer_api.return_value.get_project.side_effect = lambda name: (
+        SimpleNamespace(id=2052, name=name) if name == "sales_semantic" else None
+    )
+    monkeypatch.setattr(session, "get_project", lambda ctx: project)
+
+    # Every question taken at the preset's answer.
+    done = CliRunner().invoke(
+        cli, ["factory", "run", "doc-picker", "--preset", "older"], input="\n" * 30
+    )
+
+    assert done.exit_code == 0, done.output
+    doc = yaml.safe_load((tmp_path / "wwi-docs" / "system.yaml").read_text())
+    assert doc["requirements"]["documents"] == [
+        {
+            "path": "Resources/wwi_documents",
+            "kind": "both",
+            "dir": True,
+            "scan": True,
+            "include": ["*.pdf", "*.docx"],
+            "exclude": ["drafts/*"],
+            "language": "en",
+            "role_addresses": ["planering"],
+        },
+        {
+            "path": "Resources/wwi_documents/wwi_codes.xlsx",
+            "kind": "glossary",
+            "scan": False,
+            "include": "*.xlsx",
+            "language": "sv",
+            "role_addresses": ["lager"],
+        },
+    ]
+    assert doc["requirements"]["semantic_project"] == expected
+
+
+@pytest.mark.parametrize(
+    ("pattern", "problem"),
+    [
+        ("drafts/*", None),
+        ("orders..pdf", None),
+        ("x" * factory_spec.MAX_PATTERN, None),
+        ("\U0001f4e6" * factory_spec.MAX_PATTERN, None),
+        ("", "is empty"),
+        (" ", "is empty"),
+        ("x" * (factory_spec.MAX_PATTERN + 1), "longer than 200 characters"),
+        ("\U0001f4e6" * (factory_spec.MAX_PATTERN + 1), "longer than 200 characters"),
+        ("a\tb", "control character"),
+        ("a\x7fb", "control character"),
+        ("a\x85b", "control character"),
+        ("/Projects/sales/*", "is absolute"),
+        ("../*", "leaves the directory"),
+        ("orders/../../x", "leaves the directory"),
+    ],
+    ids=[
+        "plain",
+        "dots-in-a-name",
+        "200-characters",
+        "200-emoji",
+        "empty",
+        "blank",
+        "201-characters",
+        "201-emoji",
+        "tab",
+        "delete",
+        "c1-control",
+        "absolute",
+        "climbs-out",
+        "climbs-out-inside",
+    ],
+)
+def test_a_pattern_is_refused_as_the_backend_refuses_it(pattern, problem):
+    item = {"path": "Resources/wwi_documents", "dir": True, "kind": "guide"}
+    found = factory_spec.files_problems(
+        [{**item, "include": [pattern]}], ["guide"], "Documents"
+    )
+    if problem is None:
+        assert found == []
+    else:
+        assert len(found) == 1 and problem in found[0], found
+        assert "\t" not in found[0] and "\x85" not in found[0]
 
 
 def test_create_writes_the_system_and_its_build_command(
