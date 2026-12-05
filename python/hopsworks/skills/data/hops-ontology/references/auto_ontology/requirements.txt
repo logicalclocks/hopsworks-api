@@ -1,6 +1,6 @@
 # The ontology app for the ontology factory, at the commit the build pins: the environment phase uses
 # python-feature-pipeline when its image ships this commit, else installs this file into a clone of it named after the
 # commit. Change the commit here only.
-auto-ontology-server @ git+https://github.com/logicalclocks/ontology-app@c56d47ecf99be9c9b774fff335bbba9111fba702
+auto-ontology-server @ git+https://github.com/logicalclocks/ontology-app@908cdd67cce809ef32c080e7dbb167636b8dd4eb
 # The jobs read the sources through Trino with the hopsworks client's trino extra, which python-feature-pipeline ships.
 trino[sqlalchemy]==0.336.0
