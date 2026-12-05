@@ -413,12 +413,24 @@ def test_files_upload_strips_matching_basename(mock_project, tmp_path):
     )
     assert result.exit_code == 0, result.output
     api.upload.assert_called_with(
-        local_path=str(src), upload_path="Resources", overwrite=False
+        local_path=str(src),
+        upload_path="Resources",
+        overwrite=False,
+        file_name="key.json",
     )
+
+
+def _missing(path):
+    from hopsworks_common.client.exceptions import RestAPIError
+
+    response = mock.MagicMock(status_code=404)
+    response.json.return_value = {"errorCode": 110018, "usrMsg": "not found"}
+    raise RestAPIError("url", response)
 
 
 def test_files_upload_to_directory(mock_project, tmp_path):
     api = mock.MagicMock()
+    api._get.side_effect = _missing
     api.upload.return_value = "Resources/folder/key.json"
     mock_project.get_dataset_api.return_value = api
     src = tmp_path / "key.json"
@@ -426,8 +438,72 @@ def test_files_upload_to_directory(mock_project, tmp_path):
     result = CliRunner().invoke(cli, ["files", "upload", str(src), "Resources/folder"])
     assert result.exit_code == 0, result.output
     api.upload.assert_called_with(
-        local_path=str(src), upload_path="Resources/folder", overwrite=False
+        local_path=str(src),
+        upload_path="Resources/folder",
+        overwrite=False,
+        file_name=None,
     )
+
+
+def test_files_upload_to_a_new_file_name_writes_that_file(mock_project, tmp_path):
+    # `a.json` to `Resources/new/b.json` made b.json a directory holding a.json.
+    api = mock.MagicMock()
+    api._get.side_effect = _missing
+    api.upload.return_value = "Resources/new/b.json"
+    mock_project.get_dataset_api.return_value = api
+    src = tmp_path / "a.json"
+    src.write_text("{}")
+    result = CliRunner().invoke(
+        cli, ["files", "upload", str(src), "Resources/new/b.json"]
+    )
+    assert result.exit_code == 0, result.output
+    api.upload.assert_called_with(
+        local_path=str(src),
+        upload_path="Resources/new",
+        overwrite=False,
+        file_name="b.json",
+    )
+
+
+def test_files_upload_onto_an_existing_file_takes_its_name(mock_project, tmp_path):
+    api = mock.MagicMock()
+    api._get.return_value = {"attributes": {"dir": False, "size": 2}}
+    mock_project.get_dataset_api.return_value = api
+    src = tmp_path / "a.json"
+    src.write_text("{}")
+    result = CliRunner().invoke(
+        cli, ["files", "upload", str(src), "Resources/b", "--overwrite"]
+    )
+    assert result.exit_code == 0, result.output
+    assert api.upload.call_args.kwargs["upload_path"] == "Resources"
+    assert api.upload.call_args.kwargs["file_name"] == "b"
+
+
+def test_files_upload_into_an_existing_directory_with_a_dot(mock_project, tmp_path):
+    api = mock.MagicMock()
+    api._get.return_value = {"attributes": {"dir": True}}
+    mock_project.get_dataset_api.return_value = api
+    src = tmp_path / "a.json"
+    src.write_text("{}")
+    result = CliRunner().invoke(cli, ["files", "upload", str(src), "Resources/v1.2"])
+    assert result.exit_code == 0, result.output
+    assert api.upload.call_args.kwargs["upload_path"] == "Resources/v1.2"
+    assert api.upload.call_args.kwargs["file_name"] is None
+
+
+def test_files_upload_with_a_trailing_slash_goes_into_the_folder(
+    mock_project, tmp_path
+):
+    api = mock.MagicMock()
+    api._get.side_effect = _missing
+    mock_project.get_dataset_api.return_value = api
+    src = tmp_path / "a.json"
+    src.write_text("{}")
+    result = CliRunner().invoke(cli, ["files", "upload", str(src), "Resources/b.json/"])
+    assert result.exit_code == 0, result.output
+    assert api.upload.call_args.kwargs["upload_path"] == "Resources/b.json"
+    assert api.upload.call_args.kwargs["file_name"] is None
+    api._get.assert_not_called()
 
 
 def test_files_remove(mock_project):
