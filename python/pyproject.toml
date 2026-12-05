@@ -119,6 +119,9 @@ dev-no-opt = [
     "typeguard==4.2.1",
     "delta-spark==4.3.1",
     "setuptools; python_version >= '3.12'",
+    # The Confluence sync job converts page bodies with it; the python-feature-pipeline image pins the same version.
+    # Not a dependency of any hopsworks extra, and imported only inside the job's functions.
+    "markdownify==1.2.4",
 ]
 dev-pandas1 = [
     "hopsworks[python,trino,terminal]",
@@ -142,6 +145,8 @@ dev-pandas1 = [
     "pyarrow<26",
     "sqlalchemy<=1.4.48",
     "delta-spark==4.3.1",
+    # The Confluence sync job tests convert page bodies with it, as in dev-no-opt.
+    "markdownify==1.2.4",
 ]
 dev = [
     "hopsworks[dev-no-opt,great-expectations,polars,python,mcp,trino]",
@@ -155,8 +160,6 @@ dev = [
     # Serving metrics and spans are recorded only when the deployment image provides these.
     "prometheus-client==0.26.0",
     "opentelemetry-sdk==1.45.1",
-    # The Confluence sync job converts page bodies with it; the python-feature-pipeline image pins the same version.
-    "markdownify==1.2.4",
 ]
 # The Claude Agent SDK and its instrumentor at the versions the agent image
 # installs, for the tests that run the real instrumentor. Not in dev, to keep

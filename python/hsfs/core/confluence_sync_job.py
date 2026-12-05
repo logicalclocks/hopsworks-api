@@ -128,6 +128,7 @@ PRIMARY_KEY = ["page_id"]
 EVENT_TIME = "created_at"
 # Confluence ids are digits on Cloud and on Data Center, attachment ids `att` and digits on Cloud; they name directories.
 _ID = re.compile(r"[A-Za-z0-9]{1,64}")
+_VERSION = re.compile(r"[0-9]{1,10}")
 # A download in progress, next to the file it becomes.
 _PARTIAL = re.compile(r"\.[0-9a-f]{32}\.part")
 _BLANK_LINES = re.compile(r"\n\s*\n\s*\n+")
@@ -488,7 +489,7 @@ class _CloudSource:
         An id left out of a complete answer is not current, or not readable with the token.
 
         Raises:
-            _Incomplete: When an answer is missing or malformed, or its continuation cannot be followed.
+            _Incomplete: When an answer is missing or malformed, holds an id that was not asked for, or its continuation cannot be followed.
         """
         by_id = {space.id: space for space in spaces.values()}
         for content_type in CONTENT_TYPES:
@@ -509,8 +510,12 @@ class _CloudSource:
                         raise _Incomplete(
                             f"Confluence answered the {what} with an item without an id or space"
                         )
+                    if str(item_id) not in wanted:
+                        raise _Incomplete(
+                            f"Confluence answered the {what} with an id it did not ask for"
+                        )
                     space = by_id.get(str(space_id))
-                    if space is not None and str(item_id) in wanted:
+                    if space is not None:
                         yield item, space, content_type
 
     def _fetch(
@@ -559,12 +564,12 @@ class _CloudSource:
             {"limit": CLOUD_PAGE_SIZE},
             what,
         ):
-            if not isinstance(label, dict):
+            name = _label_name(label)
+            if name is None:
                 raise _Incomplete(
                     f"Confluence answered the {what} with a malformed item"
                 )
-            if label.get("name"):
-                labels.append(label["name"])
+            labels.append(name)
         return labels
 
     def _attachments(self, page: _Page) -> list[_Attachment]:
@@ -667,17 +672,23 @@ class _DataCenterSource:
         """Every item of a collection, read page by page from offset 0 until a page has no next link.
 
         Raises:
-            _Incomplete: When a page is missing or malformed, or is empty but says there is more.
+            _Incomplete: When a page is missing or malformed, is empty but says there is more, or has a next link that is not a string or that an earlier page had.
         """
         start = 0
+        seen: set[str] = set()
         while True:
             page = self._client._get(
                 path, {**params, "start": start, "limit": DATA_CENTER_PAGE_SIZE}
             )
             results = _results(page, what)
             yield from results
-            if not (page.get("_links") or {}).get("next"):
+            # The link is never requested, since the offset is the job's own; a repeated one means the server ignored the offset.
+            next_link = (page.get("_links") or {}).get("next")
+            if not next_link:
                 return
+            if not isinstance(next_link, str) or next_link in seen:
+                raise _Incomplete(f"Confluence answered the {what} with a broken link")
+            seen.add(next_link)
             if not results:
                 raise _Incomplete(f"Confluence answered the {what} with an empty page")
             start += len(results)
@@ -804,18 +815,18 @@ class _DataCenterSource:
         }
 
     def _labels(self, page: _Page) -> list[str]:
-        """The labels the fetch embedded, or all of them from the label collection when the fetch had only the first page."""
+        """The labels the fetch embedded, or all of them from the label collection when the fetch had only the first page or an entry without a name."""
         if page.labels is not None:
             return page.labels
         what = f"labels of {page.content_type} {page.id}"
         labels = []
         for label in self._paged(f"/rest/api/content/{page.id}/label", {}, what):
-            if not isinstance(label, dict):
+            name = _label_name(label)
+            if name is None:
                 raise _Incomplete(
                     f"Confluence answered the {what} with a malformed item"
                 )
-            if label.get("name"):
-                labels.append(label["name"])
+            labels.append(name)
         return labels
 
     def _attachments(self, page: _Page) -> list[_Attachment]:
@@ -893,16 +904,21 @@ def _storage_body(item: dict) -> str:
 
 
 def _embedded_labels(item: dict) -> list[str] | None:
-    """The labels a Data Center fetch embedded; None when it embedded only their first page, or nothing readable."""
+    """The labels a Data Center fetch embedded; None when it embedded only their first page, or anything but named labels."""
     labels = (item.get("metadata") or {}).get("labels")
     if not isinstance(labels, dict):
         return None
     links, results = labels.get("_links"), labels.get("results")
     if (isinstance(links, dict) and links.get("next")) or not isinstance(results, list):
         return None
-    if not all(isinstance(label, dict) for label in results):
-        return None
-    return [label["name"] for label in results if label.get("name")]
+    names = [_label_name(label) for label in results]
+    return None if None in names else names
+
+
+def _label_name(label: Any) -> str | None:
+    """The name of a label entry; None for an entry that is not a label with a name."""
+    name = label.get("name") if isinstance(label, dict) else None
+    return name if isinstance(name, str) and name else None
 
 
 def _user_id(user: dict) -> str | None:
@@ -1933,7 +1949,8 @@ def _attachment_file(relative: str, partial: bool = False) -> bool:
     parts = relative.split("/")
     return (
         len(parts) == 4
-        and all(_ID.fullmatch(p) for p in parts[:3])
+        and all(_ID.fullmatch(p) for p in parts[:2])
+        and _VERSION.fullmatch(parts[2]) is not None
         and (
             parts[3] == _safe_name(parts[3])
             or (partial and _PARTIAL.fullmatch(parts[3]) is not None)

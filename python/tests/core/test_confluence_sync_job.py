@@ -732,6 +732,7 @@ def test_a_full_fetch_leaves_files_outside_the_attachment_layout(tmp_path):
     _run(tmp_path, site, writer)
     foreign = [
         _file(tmp_path, "2", "att5", "v_1", "notes.txt"),
+        _file(tmp_path, "2", "att5", "v1", "notes.txt"),
         _file(tmp_path, "2", "att5", 1, " notes.txt"),
     ]
     partial = _file(tmp_path, "2", "att7", 1, f".{'0' * 32}.part")
@@ -1332,6 +1333,15 @@ def test_cloud_recheck_fails_on_an_answer_that_does_not_show_every_id(answer):
         source._current([("1", "page"), ("2", "page")], ENG)
 
 
+@pytest.mark.parametrize("space_id", ["100", "999"])
+def test_cloud_recheck_fails_on_an_id_it_did_not_ask_for(space_id):
+    answer = {"results": [_item(9, space_id=space_id)]}
+    source, _ = _cloud({RECHECK: [_Response(200, answer)]})
+
+    with pytest.raises(c._Incomplete, match="did not ask for"):
+        source._current([("1", "page"), ("2", "page")], ENG)
+
+
 def test_cloud_recheck_follows_the_continuation():
     next_link = "/wiki/api/v2/pages?id=1,2&status=current&limit=250&cursor=n2"
     source, _ = _cloud(
@@ -1390,6 +1400,21 @@ def test_cloud_attachments_that_cannot_be_listed_whole_are_incomplete(second):
 
     with pytest.raises(c._Incomplete):
         source._attachments(page)
+
+
+@pytest.mark.parametrize("label", [{}, {"name": ""}, {"name": 7}])
+def test_cloud_labels_without_a_name_are_incomplete(label):
+    source, _ = _cloud(
+        {
+            f"{SITE}/wiki/api/v2/pages/5/labels?limit=250": [
+                _Response(200, {"results": [{"name": "a"}, label]})
+            ]
+        }
+    )
+    page = c._Page("5", "page", "ENG", "Home", 1, 0, None, None, None, None, "")
+
+    with pytest.raises(c._Incomplete, match="malformed item"):
+        source._labels(page)
 
 
 def test_cloud_requests_are_retried_after_429():
@@ -1696,6 +1721,27 @@ def test_data_center_listing_refuses_an_empty_page_that_says_there_is_more():
         list(source._listing(eng, "page"))
 
 
+@pytest.mark.parametrize(
+    "next_link", ["/rest/api/content?start=1", {"href": "/rest/api/content?start=1"}]
+)
+def test_data_center_listing_refuses_a_repeated_or_malformed_continuation(next_link):
+    eng = c._Space("1", "ENG", "Engineering")
+    params = "spaceKey=ENG&type=page&status=current&expand=version,ancestors"
+    home = {"id": "10", "title": "Home", "version": {"number": 1}, "ancestors": []}
+    page = {"results": [home], "_links": {"next": next_link}}
+    source, _ = _data_center(
+        {
+            f"{DC}/rest/api/content?{params}&start={start}&limit=100": [
+                _Response(200, page)
+            ]
+            for start in range(3)
+        }
+    )
+
+    with pytest.raises(c._Incomplete, match="broken link"):
+        list(source._listing(eng, "page"))
+
+
 DC_EXPAND = "body.storage,version,history,ancestors,metadata.labels,space"
 
 
@@ -1949,6 +1995,41 @@ def test_data_center_labels_past_the_first_page_are_read():
     (page,) = source._fetch([("10", "page")], spaces)
 
     assert source._labels(page) == ["a", "b", "c"]
+
+
+def test_data_center_labels_with_an_invalid_embedded_entry_are_read_whole():
+    spaces = {"ENG": c._Space("1", "ENG", "Engineering")}
+    embedded = {"results": [{"name": "a"}, {}]}
+    source, _ = _data_center(
+        {
+            f"{DC}/rest/api/content/10?expand={DC_EXPAND}": [
+                _Response(200, _dc_page(metadata={"labels": embedded}))
+            ],
+            f"{DC}/rest/api/content/10/label?start=0&limit=100": [
+                _Response(200, {"results": [{"name": "a"}, {"name": "b"}]})
+            ],
+        }
+    )
+
+    (page,) = source._fetch([("10", "page")], spaces)
+
+    assert page.labels is None
+    assert source._labels(page) == ["a", "b"]
+
+
+@pytest.mark.parametrize("label", [{}, {"name": ""}, {"name": 7}])
+def test_data_center_labels_without_a_name_are_incomplete(label):
+    source, _ = _data_center(
+        {
+            f"{DC}/rest/api/content/10/label?start=0&limit=100": [
+                _Response(200, {"results": [{"name": "a"}, label]})
+            ]
+        }
+    )
+    page = c._Page("10", "page", "ENG", "Home", 1, 0, None, None, None, None, "")
+
+    with pytest.raises(c._Incomplete, match="malformed item"):
+        source._labels(page)
 
 
 @pytest.mark.parametrize(
