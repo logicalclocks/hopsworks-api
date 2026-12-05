@@ -2252,6 +2252,26 @@ class Engine:
             debug_kafka=offline_write_options.get("debug_kafka", False),
         )
 
+    @staticmethod
+    def _produce_encoded_row_kafka(
+        feature_group: FeatureGroup | ExternalFeatureGroup,
+        producer: Any,
+        encoded_row: tuple[bytes, str],
+        headers: dict[str, bytes],
+        acked: Any,
+        offline_write_options: dict[str, Any],
+    ) -> None:
+        payload, key = encoded_row
+        kafka_engine._kafka_produce(
+            producer=producer,
+            key=key,
+            encoded_row=payload,
+            topic_name=feature_group._online_topic_name,
+            headers=headers,
+            acked=acked,
+            debug_kafka=offline_write_options.get("debug_kafka", False),
+        )
+
     def _write_dataframe_kafka(
         self,
         feature_group: FeatureGroup | ExternalFeatureGroup,
@@ -2310,38 +2330,69 @@ class Engine:
             )
         )
 
-        # loop over rows
-        for row, online_flag in zip(
-            self._iter_dataframe_rows(dataframe),
-            online_flags if online_flags is not None else itertools.repeat(None),
-            strict=False,
-        ):
-            # A row the online store has no use for goes to the offline table alone, so
-            # override the destination of the write for that row only.
-            # Rows that do belong online keep the headers of the write: they are the common
-            # case, and leaving the header out of them is what keeps the default insert cheap
-            # on the wire.
-            row_headers = headers
-            if online_flag is not None and not online_flag:
-                if storage == kafka_engine._STORAGE_ONLINE:
-                    # Online-only write — nobody would read the row, so do not produce it.
-                    continue
-                row_headers = offline_row_headers
-
-            self._produce_row_kafka(
-                feature_group,
+        encoded_rows = kafka_engine._prepare_native_rows(feature_group, dataframe)
+        if encoded_rows is not None and kafka_engine._is_native_producer(producer):
+            kafka_engine._produce_native_rows(
                 producer,
-                row,
-                row_headers,
-                feature_writers,
-                writer,
-                acked,
-                offline_write_options,
+                encoded_rows,
+                headers,
+                None
+                if storage == kafka_engine._STORAGE_ONLINE
+                else offline_row_headers,
+                online_flags,
+                progress_bar,
             )
+        else:
+            native_rows = (
+                None
+                if encoded_rows is None
+                else kafka_engine._encoded_row_pairs(encoded_rows)
+            )
+
+            # loop over rows
+            for row, online_flag in zip(
+                self._iter_dataframe_rows(dataframe)
+                if native_rows is None
+                else native_rows,
+                online_flags if online_flags is not None else itertools.repeat(None),
+                strict=False,
+            ):
+                # A row the online store has no use for goes to the offline table alone, so
+                # override the destination of the write for that row only.
+                # Rows that do belong online keep the headers of the write: they are the common
+                # case, and leaving the header out of them is what keeps the default insert cheap
+                # on the wire.
+                row_headers = headers
+                if online_flag is not None and not online_flag:
+                    if storage == kafka_engine._STORAGE_ONLINE:
+                        # Online-only write — nobody would read the row, so do not produce it.
+                        continue
+                    row_headers = offline_row_headers
+
+                if native_rows is None:
+                    self._produce_row_kafka(
+                        feature_group,
+                        producer,
+                        row,
+                        row_headers,
+                        feature_writers,
+                        writer,
+                        acked,
+                        offline_write_options,
+                    )
+                else:
+                    self._produce_encoded_row_kafka(
+                        feature_group,
+                        producer,
+                        row,
+                        row_headers,
+                        acked,
+                        offline_write_options,
+                    )
 
         # make sure producer blocks and everything is delivered
         if not feature_group._multi_part_insert:
-            producer.flush()
+            kafka_engine._flush_producer(producer, progress_bar)
             del producer
             progress_bar.close()
 
@@ -2392,26 +2443,47 @@ class Engine:
 
         row_headers = {**headers, "operation": b"delete"}
 
-        for row in self._iter_dataframe_rows(dataframe):
-            # Build the tombstone from the primary key only: null every non-key
-            # field and keep just the caller's primary-key values. Any other columns
-            # in `delete_df` are ignored for the online delete (OnlineFS deletes by
-            # primary key and discards the values), so a stale or unserializable
-            # non-key value cannot fail the tombstone after the offline delete has
-            # already committed.
-            row = {**fill_values, **{pk: row[pk] for pk in feature_group.primary_key}}
-            self._produce_row_kafka(
-                feature_group,
-                producer,
-                row,
-                row_headers,
-                feature_writers,
-                writer,
-                acked,
-                offline_write_options,
+        # Build the tombstone from the primary key only: null every non-key
+        # field and keep just the caller's primary-key values. Any other columns
+        # in `delete_df` are ignored for the online delete (OnlineFS deletes by
+        # primary key and discards the values), so a stale or unserializable
+        # non-key value cannot fail the tombstone after the offline delete has
+        # already committed.
+        encoded_rows = kafka_engine._prepare_native_rows(
+            feature_group, dataframe, primary_key_only=True
+        )
+        if encoded_rows is not None and kafka_engine._is_native_producer(producer):
+            kafka_engine._produce_native_rows(
+                producer, encoded_rows, row_headers, None, None, progress_bar
             )
+        elif encoded_rows is None:
+            for row in self._iter_dataframe_rows(dataframe):
+                row = {
+                    **fill_values,
+                    **{pk: row[pk] for pk in feature_group.primary_key},
+                }
+                self._produce_row_kafka(
+                    feature_group,
+                    producer,
+                    row,
+                    row_headers,
+                    feature_writers,
+                    writer,
+                    acked,
+                    offline_write_options,
+                )
+        else:
+            for encoded_row in kafka_engine._encoded_row_pairs(encoded_rows):
+                self._produce_encoded_row_kafka(
+                    feature_group,
+                    producer,
+                    encoded_row,
+                    row_headers,
+                    acked,
+                    offline_write_options,
+                )
 
-        producer.flush()
+        kafka_engine._flush_producer(producer, progress_bar)
         del producer
         if progress_bar is not None:
             progress_bar.close()

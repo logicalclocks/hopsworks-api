@@ -28,6 +28,9 @@ avro_not_installed_message = (
     "You will need to restart your kernel if applicable."
 )
 
+# hopsworks-native, the Rust encoder of the Kafka insert
+HAS_HOPSWORKS_NATIVE: bool = importlib.util.find_spec("hopsworks_native") is not None
+
 # Confluent Kafka
 HAS_CONFLUENT_KAFKA: bool = importlib.util.find_spec("confluent_kafka") is not None
 confluent_kafka_not_installed_message = (

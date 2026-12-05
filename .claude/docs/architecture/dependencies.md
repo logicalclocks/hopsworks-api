@@ -28,6 +28,18 @@ Installed with `uv sync --extra <name> ...`.
 - `mcp` — Model Context Protocol server (`hopsworks-mcp` script)
 - `dev` — all of the above plus `pytest`, `ruff`, `docsig`, `pyspark`, `moto`, `delta-spark`, `pre-commit`
 
+## hopsworks-native
+
+`rust/` builds `hopsworks-native`, a Rust extension (PyO3, maturin) released as its own distribution so that `hopsworks` stays pure Python.
+When it is installed, `kafka_engine._native_rows` encodes the rows of a Kafka insert or online delete with it instead of with fastavro.
+Outside Windows its `KafkaProducer` produces them too, through the librdkafka it links (`kafka_engine._init_kafka_producer`), configured as confluent-kafka's producer would be; a configuration it cannot apply, such as a Python callback in `kafka_producer_config`, leaves the write to confluent-kafka.
+Building it needs cmake and perl besides a Rust toolchain and a C compiler, for librdkafka and OpenSSL.
+`hopsworks_common.core.native._module(part)` gives the module, or `None` when it is not installed (`HAS_HOPSWORKS_NATIVE`) or `HOPSWORKS_DISABLE_NATIVE` turns `part` off: `1` turns off every part, a comma-separated list of `encode` and `produce` only those.
+Every call into it runs inside `native._bug_report(part)`, which raises a panic, pyo3's `PanicException` (a `BaseException`), as a `FeatureStoreException` naming the setting that turns the part off.
+No extra depends on it yet.
+Its crates are locked in `rust/Cargo.lock` at the newest versions that build together; `cargo update --manifest-path rust/Cargo.toml --verbose` lists any newer release left out.
+`pyo3` stays on the minor version that the `arrow` release's `pyarrow` feature depends on, since a second `pyo3` cannot be linked into the same extension.
+
 ## Guarding Optional Imports
 
 All optional-package code paths must be guarded.

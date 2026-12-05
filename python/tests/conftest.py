@@ -17,6 +17,8 @@
 import os
 import sys
 
+import pytest
+
 
 pytest_plugins = [
     "tests.fixtures.backend_fixtures",
@@ -32,3 +34,10 @@ os.environ["PYSPARK_DRIVER_PYTHON"] = sys.executable
 if os.name == "nt":
     current_path = os.path.dirname(os.path.realpath(__file__))
     os.environ["HADOOP_HOME"] = current_path + "/data/hadoop/"
+
+
+@pytest.fixture(autouse=True)
+def _fastavro_kafka_encoding(monkeypatch):
+    # Tests of the Kafka insert mock the fastavro row loop, which hopsworks-native would bypass when installed.
+    # tests/core/test_kafka_engine_native.py turns it back on.
+    monkeypatch.setenv("HOPSWORKS_DISABLE_NATIVE", "1")
