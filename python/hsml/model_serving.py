@@ -1328,11 +1328,7 @@ class ModelServing:
         if model == _LLM_DEFAULT_MODEL:
             gateway = self._serving_api._get_llm_gateway()
             if not gateway.get("defaultRoutable"):
-                raise ModelServingException(
-                    _DEFAULT_UNAVAILABLE_MESSAGE
-                    if gateway.get("defaultModel")
-                    else _NO_LLM_MESSAGE
-                )
+                raise ModelServingException(_default_unusable_message(gateway))
         return _build_openai_client(base_url, token=api_key, **kwargs), model
 
     @public
@@ -1361,6 +1357,32 @@ class ModelServing:
 
     def __repr__(self):
         return f"ModelServing(project: {self._project_name!r})"
+
+
+def _default_unusable_message(gateway: dict[str, Any]) -> str:
+    """Say why the model `default` cannot be called, from the state of the project's LLM gateway."""
+    if gateway.get("available") is False:
+        return "The LLM gateway is not published on this cluster: ask a cluster admin to turn it on."
+    if gateway.get("enabled") is False:
+        return (
+            "The LLM gateway is switched off for this project: "
+            "ask a Data Owner to turn it on in the project settings."
+        )
+    reserved = gateway.get("reservedDeployment")
+    if reserved:
+        return (
+            f"The LLM gateway serves nothing in this project while the deployment {reserved} is started, "
+            "because the gateway reserves that name: stop it or recreate it under another name."
+        )
+    default_model = gateway.get("defaultModel")
+    if not default_model:
+        return _NO_LLM_MESSAGE
+    if default_model.get("source") == "EXTERNAL":
+        return (
+            f"The default LLM of this project, the external model {default_model.get('id')}, cannot be called: "
+            "ask a cluster admin to check its provider or change the project default model."
+        )
+    return _DEFAULT_UNAVAILABLE_MESSAGE
 
 
 def _validate_agent_identifier(value: str, field: str) -> None:

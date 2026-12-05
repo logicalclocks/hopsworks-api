@@ -1604,6 +1604,38 @@ class TestWorkloadLlmClient:
 
         assert "The default LLM of this project is unavailable" in str(error.value)
 
+    @pytest.mark.parametrize(
+        ("state", "expected"),
+        [
+            ({"available": False}, "not published on this cluster"),
+            ({"enabled": False}, "switched off for this project"),
+            ({"reservedDeployment": "v1"}, "while the deployment v1 is started"),
+            (
+                {"defaultModel": {"source": "EXTERNAL", "id": "openai/gpt-5"}},
+                "the external model openai/gpt-5, cannot be called",
+            ),
+        ],
+    )
+    def test_default_model_not_routable_names_the_cause(
+        self, ms, mocker, monkeypatch, workload_env, state, expected
+    ):
+        monkeypatch.setenv("HOPSWORKS_LLM_MODEL", "default")
+        mocker.patch.object(
+            ms._serving_api,
+            "_get_llm_gateway",
+            return_value={
+                "defaultModel": {"source": "PROJECT", "id": "qwen"},
+                "defaultRoutable": False,
+                **state,
+            },
+        )
+
+        with pytest.raises(ModelServingException) as error:
+            ms.get_workload_llm_client()
+
+        assert expected in str(error.value)
+        assert "deployment is not running" not in str(error.value)
+
     def test_default_model_with_a_routable_default(
         self, ms, mocker, monkeypatch, stub_openai, main_client, workload_env
     ):
