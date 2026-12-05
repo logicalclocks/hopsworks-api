@@ -565,6 +565,27 @@ def _prompt(field: dict, default: Any, label: str) -> Any:
         )
     if kind == "list":
         return _ask_list(field, default if isinstance(default, list) else [], label)
+    if kind == "files":
+        return _ask_files(options, default if isinstance(default, list) else [], label)
+    if kind == "semantic_project":
+        start = default if isinstance(default, dict) else {"create": True}
+        if click.confirm(
+            f"{label}: create a new one", default=start.get("create") is not False
+        ):
+            name = click.prompt(
+                f"{label}: its name, empty for the system's name with underscores",
+                default=start.get("name") or "",
+                show_default=False,
+                type=str,
+            ).strip()
+            return {"create": True, **({"name": name} if name else {})}
+        name = click.prompt(
+            f"{label}: the name of the project's one (hops semantic list)",
+            default=start.get("name"),
+            type=str,
+        ).strip()
+        ident = click.prompt(f"{label}: its id", default=start.get("id"), type=int)
+        return {"create": False, "name": name, "id": ident}
     if kind == "repository":
         start = default if isinstance(default, dict) else {"create": True}
         if click.confirm("Create new GitHub repo", default=start.get("create", True)):
@@ -646,6 +667,63 @@ def _ask_list(field: dict, start: list, label: str) -> list:
             )
             if value is not None:
                 _put(item, sub.get("key") or sub["id"], value)
+        items.append(item)
+
+
+def _ask_files(kinds: list[str], start: list, label: str) -> list:
+    """Files and directories of the project, each with one of `kinds`; a directory with its subdirectories unless the user says not, and its patterns."""
+    items: list[dict] = []
+    while True:
+        if not click.confirm(
+            f"{label}: add a file or directory?", default=len(items) < len(start)
+        ):
+            return items
+        preset = start[len(items)] if len(items) < len(start) else {}
+        preset = preset if isinstance(preset, dict) else {}
+        where = f"  {label} {len(items) + 1}"
+        path = (
+            click.prompt(
+                f"{where}: path in the project, such as Resources/handbooks",
+                default=preset.get("path"),
+                type=str,
+            )
+            .strip()
+            .strip("/")
+        )
+        kind = factory_spec.file_kind(preset)
+        item = {
+            "path": path,
+            "kind": click.prompt(
+                f"{where}: what it is",
+                type=click.Choice(kinds),
+                default=kind if kind in kinds else None,
+            ),
+        }
+        if not click.confirm(
+            f"{where}: a directory?",
+            default=preset.get("dir", "." not in path.rsplit("/", 1)[-1]),
+        ):
+            items.append(item)
+            continue
+        item["dir"] = True
+        if not click.confirm(
+            f"{where}: with its subdirectories?",
+            default=preset.get("recursive", True),
+        ):
+            item["recursive"] = False
+        for name, question in (
+            ("include", "only files matching"),
+            ("exclude", "leave out files matching"),
+        ):
+            typed = click.prompt(
+                f"{where}: {question} (patterns below it, comma-separated; * also matches /)",
+                default=",".join(factory_spec.file_patterns(preset.get(name)) or []),
+                show_default=False,
+                type=str,
+            )
+            patterns = factory_spec.file_patterns(typed)
+            if patterns:
+                item[name] = patterns
         items.append(item)
 
 

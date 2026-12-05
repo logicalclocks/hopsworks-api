@@ -21,7 +21,7 @@ import time
 from unittest.mock import MagicMock, Mock
 
 import pytest
-from hopsworks_common.client.exceptions import RestAPIError
+from hopsworks_common.client.exceptions import RestAPIError, SemanticLayerException
 from hopsworks_common.core import ontology_api
 
 
@@ -542,6 +542,11 @@ class TestDocuments:
                 "missing permission catalog:edit",
                 "sales refused: your role in the project cannot do this. (missing permission catalog:edit)",
             ),
+            (
+                423,
+                "The ontology is held by sales-documents",
+                "sales refused (HTTP 423): The ontology is held by sales-documents",
+            ),
         ],
     )
     def test_the_apps_refusal_is_given_in_its_own_words(self, status, detail, expected):
@@ -601,6 +606,62 @@ class TestMetrics:
         }
         with pytest.raises(RuntimeError, match="Resources/ontology/hr/semantic"):
             ontology_api._metrics("hr")
+
+    def test_an_adopted_semantic_project_is_found_by_its_generated_header(self, mocker):
+        def project(name, form, generated):
+            found = Mock()
+            found.name = name
+            found.format = form
+            found.root_path = f"hdfs:///Projects/demo/Resources/semantic/{name}"
+            if isinstance(generated, Exception):
+                found.read_file.side_effect = generated
+            else:
+                found.read_file.return_value = Mock(content=generated)
+            return found
+
+        header = (
+            "# Generated from the ontology of system {}. Each publication replaces\n"
+        )
+        missing = SemanticLayerException("models/generated.yml", status_code=404)
+        projects = [
+            project("orders_semantic", "DBT", missing),
+            project("sales_eu_semantic", "DBT", header.format("sales-eu")),
+            project("sales_osi", "OSI", header.format("sales")),
+            project("sales_semantic", "DBT", header.format("sales")),
+        ]
+        mocker.patch(
+            "hopsworks_common.core.ontology_api.semantic_layer_api.SemanticLayerApi"
+        ).return_value.get_projects.return_value = projects
+
+        assert ontology_api._semantic_project("sales") is projects[3]
+        projects[2].read_file.assert_not_called()
+        with pytest.raises(RuntimeError, match="nor one whose models/generated.yml"):
+            ontology_api._semantic_project("sales-us")
+
+
+class TestTerms:
+    def test_a_bulk_action_is_one_post_of_the_ids_with_a_longer_timeout(
+        self, hopsworks_client, mocker
+    ):
+        result = {
+            "done": ["t1"],
+            "skipped": [
+                {"id": "t2", "reason": "It stands for a table; compile makes it again."}
+            ],
+        }
+        request = mocker.patch(
+            "hopsworks_common.core.ontology_api.requests.request",
+            return_value=_response(200, {"data": result}),
+        )
+
+        assert ontology_api._bulk_terms("sales", "remove", ["t1", "t2"]) == result
+        assert request.call_args.args[0] == "POST"
+        assert request.call_args.args[1].endswith("/sales/api/terms/bulk")
+        assert request.call_args.kwargs["json"] == {
+            "action": "remove",
+            "ids": ["t1", "t2"],
+        }
+        assert request.call_args.kwargs["timeout"] > 30
 
 
 class TestCheckpoint:

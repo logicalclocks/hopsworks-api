@@ -788,6 +788,67 @@ def test_documents_kinds_sets_the_kinds_and_reset_gives_back_the_entrys(
     assert unknown.exit_code == 2
 
 
+def test_documents_kinds_reads_a_document_as_other_alone(mock_project, monkeypatch):
+    sent = []
+    monkeypatch.setattr(ontology_api, "_documents", lambda app: DOCUMENTS)
+    monkeypatch.setattr(
+        ontology_api,
+        "_set_kinds",
+        lambda app, document_id, kinds: (
+            sent.append(kinds) or {**DOCUMENTS[0], "kinds": kinds}
+        ),
+    )
+    runner = CliRunner()
+    args = ["ontology", "documents", "kinds", "sales-ontology", "a" * 32]
+
+    other = runner.invoke(cli, [*args, "other"])
+    mixed = runner.invoke(cli, [*args, "other", "guide"])
+
+    assert other.exit_code == 0, other.output
+    assert "is read as other" in other.output
+    assert mixed.exit_code == 2 and "other stands alone" in mixed.output
+    assert sent == [["other"]]
+
+
+@pytest.mark.parametrize(
+    ("action", "said"), [("certify", "Certified"), ("remove", "Removed")]
+)
+def test_terms_certify_and_remove_change_many_terms_in_one_call(
+    mock_project, monkeypatch, action, said
+):
+    asked = []
+    reason = "It stands for a table; compile makes it again."
+    monkeypatch.setattr(
+        ontology_api,
+        "_bulk_terms",
+        lambda app, how, ids: (
+            asked.append((app, how, ids))
+            or {"done": ids[:2], "skipped": [{"id": ids[2], "reason": reason}]}
+        ),
+    )
+
+    done = CliRunner().invoke(
+        cli, ["ontology", "terms", action, "sales-ontology", "t1", "t2", "t3"]
+    )
+
+    assert done.exit_code == 0, done.output
+    assert asked == [("sales-ontology", action, ["t1", "t2", "t3"])]
+    assert f"{said} 2 of 3 Terms of sales-ontology" in done.output
+    assert f"Skipped t3: {reason}" in done.output
+
+
+def test_terms_refuses_more_than_the_app_takes_at_once(mock_project, monkeypatch):
+    monkeypatch.setattr(ontology_api, "_bulk_terms", mock.Mock())
+    ids = [f"t{i}" for i in range(ontology_api.TERMS_BULK_LIMIT + 1)]
+
+    done = CliRunner().invoke(cli, ["ontology", "terms", "certify", "sales", *ids])
+    none = CliRunner().invoke(cli, ["ontology", "terms", "remove", "sales"])
+
+    assert done.exit_code == 2 and "at most 200 Terms at a time" in done.output
+    assert none.exit_code == 2
+    ontology_api._bulk_terms.assert_not_called()
+
+
 @pytest.mark.parametrize("decision", ["certify", "reject"])
 def test_documents_certify_and_reject_decide_the_statement_by_its_kind_and_id(
     mock_project, monkeypatch, decision
@@ -1769,8 +1830,9 @@ APP_DOCUMENTS_KEYS = {
     "language",
     "scan",
     "role_addresses",
+    "recursive",
 }
-APP_DOCUMENT_KINDS = {"glossary", "guide"}
+APP_DOCUMENT_KINDS = {"glossary", "guide", "other"}
 
 
 def _app_refuses(rendered):
@@ -1790,10 +1852,12 @@ def _app_refuses(rendered):
             not isinstance(kinds, list)
             or not kinds
             or not set(kinds) <= APP_DOCUMENT_KINDS
+            or ("other" in kinds and len(set(kinds)) > 1)
         ):
             found.append(f"kinds {kinds!r}")
-        if not isinstance(entry.get("scan", False), bool):
-            found.append("scan must be true or false")
+        for key in ("scan", "recursive"):
+            if not isinstance(entry.get(key, False), bool):
+                found.append(f"{key} must be true or false")
         for key in ("include", "exclude", "role_addresses"):
             value = entry.get(key) or []
             if not isinstance(value, list) or not all(
@@ -1838,6 +1902,38 @@ def test_the_template_renders_documents_entries_the_app_reads():
     assert _app_refuses(rendered) == []
     rendered["documents"][1]["kinds"] = ["glossary", "manual"]
     assert _app_refuses(rendered) == ["kinds ['glossary', 'manual']"]
+    # The files field's items: a directory not read below it, and a file only indexed.
+    rendered["documents"] = [
+        {"path": "Resources/wwi_documents/notices", "kinds": ["other"]},
+        {
+            "path": "Resources/wwi_documents",
+            "kinds": ["glossary", "guide"],
+            "recursive": False,
+            "include": ["*.pdf"],
+            "scan": True,
+            "language": "en",
+        },
+    ]
+    assert _app_refuses(rendered) == []
+    rendered["documents"][0]["kinds"] = ["other", "guide"]
+    rendered["documents"][1]["dir"] = True
+    assert _app_refuses(rendered) == ["kinds ['other', 'guide']", "unknown key dir"]
+
+
+def test_the_templates_adopted_semantic_project_has_the_shape_the_app_reads():
+    # The app takes root and adopted: true together, with the project's name (config._semantic_project).
+    lines = (REF / "ontology.yaml.template").read_text().splitlines()
+    start = lines.index("semantic_project:")
+    block = [lines[start]]
+    for line in lines[start + 1 :]:
+        if not line.startswith(("  ", "  # ")):
+            break
+        block.append(line.replace("  # ", "  ", 1))
+    adopted = yaml.safe_load(
+        re.sub(r"<([^>]+)>", "x", "\n".join(block).replace("  mode:", "  # mode:"))
+    )["semantic_project"]
+
+    assert adopted == {"name": "x", "root": "x", "adopted": True}
 
 
 def test_the_readme_builds_the_documents_after_ingest_and_before_compile():
@@ -1898,10 +1994,10 @@ def test_the_documents_estimate_counts_what_the_job_reads(
         .replace('Path("/hopsfs")', f"Path({str(tmp_path)!r})")
         .replace('"<requirements.embedding_mode>"', '"cpu"')
         .replace(
-            '{"path": "<path>", "include": [], "exclude": []},',
-            '{"path": "Resources/handbooks", "include": [], "exclude": ["drafts/*"]},'
-            '{"path": "Resources/handbooks/guide.md", "include": [], "exclude": []},'
-            '{"path": "Resources/missing", "include": [], "exclude": []},',
+            '{"path": "<path>", "recursive": True, "include": [], "exclude": []},',
+            '{"path": "Resources/handbooks", "recursive": True, "include": [], "exclude": ["drafts/*"]},'
+            '{"path": "Resources/handbooks/guide.md", "recursive": True, "include": [], "exclude": []},'
+            '{"path": "Resources/missing", "recursive": True, "include": [], "exclude": []},',
         )
     )
 
@@ -1915,6 +2011,23 @@ def test_the_documents_estimate_counts_what_the_job_reads(
         "files: {'.xlsx': 2, '.md': 1, '.docx': 1, '.pdf': 1} passages: 12",
         "embedding mode cpu: 1.5 passages a second, about 1 minutes",
     ]
+
+    # Not recursive: the files directly in the directory, none of drafts/.
+    exec(
+        compile(
+            code.replace('"exclude": ["drafts/*"]', '"exclude": []').replace(
+                '"Resources/handbooks", "recursive": True',
+                '"Resources/handbooks", "recursive": False',
+            ),
+            "README.md",
+            "exec",
+        ),
+        {},
+    )
+
+    assert capsys.readouterr().out.splitlines()[1] == (
+        "files: {'.xlsx': 2, '.md': 1, '.docx': 1, '.pdf': 1} passages: 12"
+    )
 
 
 @pytest.fixture

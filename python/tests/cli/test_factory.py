@@ -360,22 +360,14 @@ form:
       title: Documents
       collapsed: true
       fields:
-        - id: documents
-          type: list
-          label: Documents
-          item_label: Documents entry
-          fields:
-            - {id: path, type: text, label: Directory or file, required: true}
-            - {id: kinds, type: multichoice, label: What they are, required: true, options: [glossary, guide]}
-            - {id: scan, type: boolean, label: Scan PDF pages without text, default: false}
-            - {id: include, type: text, label: Only files matching}
-            - {id: exclude, type: text, label: Leave out files matching}
-            - {id: language, type: text, label: Language}
+        - {id: documents, type: files, label: Documents, options: [glossary, guide, both, other]}
+        - {id: documents_scan, type: boolean, label: Scan PDF pages without text, default: false}
+        - {id: documents_language, type: text, label: Language of the documents}
     - id: semantic
       title: Semantic project
       collapsed: true
       fields:
-        - {id: semantic_project, type: text, label: Semantic project name}
+        - {id: semantic_project, type: semantic_project, label: Semantic project}
         - {id: semantic_mode, type: choice, label: Builds served, default: FOLLOW, options: [FOLLOW, PINNED]}
     - id: models
       title: Models
@@ -419,25 +411,129 @@ def test_ontology_is_a_built_in_that_takes_the_planned_form():
     assert factory_spec.text_problems(ONTOLOGY) == []
 
 
-def test_an_ontology_needs_no_documents_and_each_entry_its_path_and_kinds():
+def test_an_ontology_needs_no_documents_and_each_item_its_path_and_kind():
     spec = yaml.safe_load(ONTOLOGY)
     named = {"slug": "sales-ontology"}
 
     assert factory_spec.answer_problems(spec, named) == []
     assert factory_spec.answer_problems(spec, {**named, "documents": []}) == []
-    guide = {"path": "Resources/handbooks", "kinds": ["guide"]}
-    assert factory_spec.answer_problems(spec, {**named, "documents": [guide]}) == []
+    chosen = [
+        {"path": "Resources/wwi_documents/wwi_glossary.pdf", "kind": "glossary"},
+        {"path": "Resources/wwi_documents/wwi_handbook.md", "kind": "both"},
+        {
+            "path": "Resources/wwi_documents/notices",
+            "dir": True,
+            "kind": "other",
+            "recursive": False,
+            "include": ["*.pdf"],
+            "exclude": ["*draft*"],
+        },
+    ]
+    assert factory_spec.answer_problems(spec, {**named, "documents": chosen}) == []
     assert factory_spec.answer_problems(
         spec,
         {
             **named,
-            "documents": [{"path": "Resources/codes.xlsx"}, {"kinds": ["manual"]}],
+            "documents": [
+                {"path": "Resources/wwi_documents/wwi_codes.xlsx"},
+                {"path": "Resources/wwi_documents/wwi_codes.xlsx", "kind": "manual"},
+                {"kind": "guide"},
+                {
+                    "path": "Resources/wwi_documents",
+                    "dir": True,
+                    "kind": "guide",
+                    "recursive": "no",
+                    "include": ["/Projects/demo/*.pdf", ""],
+                    "exclude": ["../*"],
+                },
+            ],
         },
     ) == [
-        "Documents 1: What they are is required.",
-        "Documents 2: Directory or file is required.",
-        "Documents 2: What they are must be some of glossary, guide.",
+        "Documents: choose what Resources/wwi_documents/wwi_codes.xlsx is, glossary, guide, both, other.",
+        "Documents: Resources/wwi_documents/wwi_codes.xlsx is chosen twice.",
+        "Documents: choose what Resources/wwi_documents/wwi_codes.xlsx is, glossary, guide, both, other.",
+        "Documents: an item is not a path in the project.",
+        "Documents: Resources/wwi_documents's recursive must be true or false.",
+        "Documents: Resources/wwi_documents: /Projects/demo/*.pdf is absolute; patterns match the path below the directory.",
+        "Documents: Resources/wwi_documents: a pattern is empty.",
+        "Documents: Resources/wwi_documents: ../* leaves the directory with ..",
     ]
+
+
+def test_documents_answered_before_files_fields_are_still_read():
+    spec = yaml.safe_load(ONTOLOGY)
+    old = [
+        {
+            "path": "Resources/wwi_documents",
+            "kinds": ["glossary", "guide"],
+            "scan": True,
+            "include": "*.pdf, *.docx",
+            "exclude": "drafts/*",
+            "language": "en",
+        },
+        {"path": "Resources/wwi_documents/wwi_codes.xlsx", "kinds": ["glossary"]},
+    ]
+    named = {"slug": "sales-ontology", "semantic_project": "orders_semantic"}
+
+    assert factory_spec.answer_problems(spec, {**named, "documents": old}) == []
+    assert [factory_spec.file_kind(item) for item in old] == ["both", "glossary"]
+    assert factory_spec.file_patterns(old[0]["include"]) == ["*.pdf", "*.docx"]
+    assert factory_spec.answer_problems(
+        spec,
+        {
+            **named,
+            "semantic_project": "Orders Semantic",
+            "documents": [
+                {"path": "Resources/wwi_documents", "kinds": ["other", "guide"]}
+            ],
+        },
+    ) == [
+        "Documents: choose what Resources/wwi_documents is, glossary, guide, both, other.",
+        "Semantic project: Orders Semantic must be lowercase letters, digits and underscores, starting with a letter.",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("value", "problem"),
+    [
+        (None, None),
+        ("", None),
+        ({"create": True}, None),
+        ({"create": True, "name": "orders_semantic"}, None),
+        ({"create": False, "name": "sales_semantic", "id": 2052}, None),
+        ({"create": False, "name": "sales_semantic"}, "name one of the project's"),
+        ({"create": False, "id": 2052}, "name one of the project's"),
+        ({"create": False, "name": "sales_semantic", "id": True}, "name one of"),
+        ({"create": "yes"}, "whether to create"),
+        ({"create": True, "name": "1orders"}, "must be lowercase letters"),
+        (["orders_semantic"], "whether to create"),
+    ],
+)
+def test_a_semantic_project_answer_is_a_new_one_or_one_of_the_projects(value, problem):
+    field = {"id": "semantic_project", "type": "semantic_project", "label": "S"}
+    found = factory_spec._field_problems(field, value, "S")
+    if problem is None:
+        assert found == []
+    else:
+        assert len(found) == 1 and problem in found[0], found
+
+
+@pytest.mark.parametrize("kind", ["files", "semantic_project"])
+def test_files_and_semantic_project_fields_are_top_level_only(kind):
+    field = f"{{id: inner, type: {kind}, label: Inner, options: [glossary]}}"
+    text = REVIEW.replace(
+        "{id: table, type: feature_group, label: Table, required: true}", field
+    )
+    assert f"cannot be a {kind} inside a list." in " ".join(
+        factory_spec.text_problems(text)
+    )
+
+
+def test_a_files_field_needs_options():
+    text = REVIEW.replace(
+        "{id: question, type: textarea,", "{id: question, type: files,"
+    )
+    assert any("options must be" in p for p in factory_spec.text_problems(text))
 
 
 def test_an_ontology_records_its_documents_and_reads_them_between_ingest_and_compile(
@@ -685,6 +781,82 @@ def test_run_asks_each_question_then_resumes_from_system_yaml(
         cli, ["factory", "run", "churn-review", "--preset", "q4"]
     )
     assert preset.exit_code != 0 and "this factory has none" in preset.output
+
+
+PICKER = """\
+apiVersion: hopsworks.ai/factory/v1
+kind: Factory
+name: doc-picker
+title: Documents and a semantic project
+form:
+  sections:
+    - id: basics
+      title: Basics
+      fields:
+        - {id: slug, type: slug, label: Name, required: true}
+        - {id: documents, type: files, label: Documents, options: [glossary, guide, both, other]}
+        - {id: semantic_project, type: semantic_project, label: Semantic project}
+phases:
+  - {key: build, label: Build}
+build:
+  instructions: Build it.
+"""
+
+
+def test_run_asks_for_files_and_a_semantic_project(tmp_path, monkeypatch, logged_in):
+    _recording(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        factory_api, "_get", lambda name, version=None: _definition(PICKER)
+    )
+    typed = [
+        "wwi-docs",
+        "y",  # add a file or directory
+        "Resources/wwi_documents/wwi_glossary.pdf",
+        "glossary",
+        "",  # a directory? no, the name has an extension
+        "y",
+        "Resources/wwi_documents/notices",
+        "other",
+        "",  # a directory? yes
+        "n",  # without its subdirectories
+        "*.pdf",
+        "*draft*, drafts/*",
+        "n",
+        "n",  # not a new semantic project
+        "sales_semantic",
+        "2052",
+    ]
+    done = CliRunner().invoke(
+        cli, ["factory", "run", "doc-picker"], input="\n".join(typed) + "\n"
+    )
+    assert done.exit_code == 0, done.output
+    doc = yaml.safe_load((tmp_path / "wwi-docs" / "system.yaml").read_text())
+    assert doc["requirements"] == {
+        "slug": "wwi-docs",
+        "documents": [
+            {"path": "Resources/wwi_documents/wwi_glossary.pdf", "kind": "glossary"},
+            {
+                "path": "Resources/wwi_documents/notices",
+                "kind": "other",
+                "dir": True,
+                "recursive": False,
+                "include": ["*.pdf"],
+                "exclude": ["*draft*", "drafts/*"],
+            },
+        ],
+        "semantic_project": {"create": False, "name": "sales_semantic", "id": 2052},
+    }
+    new = CliRunner().invoke(
+        cli,
+        ["factory", "run", "doc-picker"],
+        input="\n".join(["wwi-orders", "n", "y", "orders_semantic"]) + "\n",
+    )
+    assert new.exit_code == 0, new.output
+    doc = yaml.safe_load((tmp_path / "wwi-orders" / "system.yaml").read_text())
+    assert doc["requirements"] == {
+        "slug": "wwi-orders",
+        "semantic_project": {"create": True, "name": "orders_semantic"},
+    }
 
 
 def test_create_writes_the_system_and_its_build_command(
