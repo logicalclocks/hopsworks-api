@@ -688,8 +688,11 @@ def file_patterns(value: Any) -> list[str] | None:
 
 def _pattern_problem(pattern: str) -> str | None:
     # hopsworks-ee's Glob.problem, rule for rule: the form, this CLI, the backend and the app refuse the same patterns.
+    # A space is what str.isspace counts, a no-break space too.
     if not pattern.strip():
         return "a pattern is empty."
+    if pattern[0].isspace() or pattern[-1].isspace():
+        return "a pattern starts or ends with a space."
     if len(pattern) > MAX_PATTERN:
         return f"a pattern is longer than {MAX_PATTERN} characters."
     if CONTROL.search(pattern):
