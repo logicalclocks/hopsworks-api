@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -732,6 +733,7 @@ def _ask_files(kinds: list[str], start: list, label: str) -> list:
     """Files and directories of the project, each with one of `kinds`; a directory with its subdirectories unless the user says not, and its patterns.
 
     What is not asked here of a preset item, such as an older item's `scan`, `language` or `role_addresses`, is kept as it was; its `kinds` becomes the `kind` asked.
+    An item answered as a file keeps no `recursive` or patterns, and a pattern list accepted unchanged stays as it was.
     """
     items: list[dict] = []
     while True:
@@ -763,7 +765,8 @@ def _ask_files(kinds: list[str], start: list, label: str) -> list:
             f"{where}: a directory?",
             default=preset.get("dir", "." not in path.rsplit("/", 1)[-1]),
         ):
-            item.pop("dir", None)
+            for key in ("dir", "recursive", "include", "exclude"):
+                item.pop(key, None)
             items.append(item)
             continue
         item["dir"] = True
@@ -778,13 +781,21 @@ def _ask_files(kinds: list[str], start: list, label: str) -> list:
             ("include", "only files matching"),
             ("exclude", "leave out files matching"),
         ):
+            kept = preset.get(name)
+            listed = (
+                isinstance(kept, list) and factory_spec.file_patterns(kept) is not None
+            )
+            shown = ",".join(factory_spec.file_patterns(kept) or [])
             typed = click.prompt(
                 f"{where}: {question} (patterns below it, comma-separated; * also matches /)",
-                default=",".join(factory_spec.file_patterns(preset.get(name)) or []),
+                default=shown,
                 show_default=False,
                 type=str,
             )
-            patterns = factory_spec.file_patterns(typed)
+            # Only typed text separates patterns with commas: a listed pattern may hold one.
+            patterns = (
+                kept if listed and typed == shown else factory_spec.file_patterns(typed)
+            )
             if patterns:
                 item[name] = patterns
             else:
@@ -1056,6 +1067,8 @@ def _create_own(
     answers: dict,
     launch: bool,
 ) -> Path:
+    from hopsworks_common.client import exceptions
+
     name, version = definition["name"], definition["version"]
     slug = factory_spec.slug_of(spec, answers)
     target = Path.cwd() / slug
@@ -1066,6 +1079,7 @@ def _create_own(
             system_doc.check(target)
         _resume(ctx, definition, target, launch)
         return target
+    created = not target.exists()
     target.mkdir(parents=True, exist_ok=True)
     # A blueprint knows its phases' minutes better than the factory: its fixed
     # answers carry them as phase_minutes, which are estimates, not requirements.
@@ -1105,9 +1119,19 @@ def _create_own(
     output.success(f"Recorded in {system_file}")
     try:
         mlsystem.register(ctx, target, slug, name)
-    except Exception as exc:  # noqa: BLE001 - the system is recorded either way
+    except exceptions.RestAPIError as exc:
+        # Resuming skips registration, so a system Hopsworks refused must not stay recorded.
+        if created:
+            shutil.rmtree(target, ignore_errors=True)
+        else:
+            system_file.unlink(missing_ok=True)
         if getattr(exc, "error_code", None) == NEEDS_PLATFORM_INTELLIGENCE:
             raise click.ClickException(_needs_platform_intelligence(name)) from exc
+        raise click.ClickException(
+            f"Hopsworks refused to register {slug}, so it is not recorded: "
+            f"{exc.user_message or exc}"
+        ) from exc
+    except Exception as exc:  # noqa: BLE001 - the system is recorded either way
         output.warn(
             f"Not registered in the project's Factory ({exc}); run `hops factory system register {shlex.quote(str(target))} --factory {name}`."
         )

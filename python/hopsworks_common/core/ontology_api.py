@@ -392,9 +392,12 @@ def _term_metrics(app_name: str, term_id: str) -> dict[str, Any]:
 def _semantic_project(app_name: str) -> Any:
     """The system's semantic project, found by the root the app gives it, which any member of the project can list, or else the existing project the system adopted, whose generated definitions name the system.
 
+    A project whose generated definitions are missing or that the caller cannot read is not the adopted one.
+
     Raises:
         RuntimeError: The project has no semantic project with that root, nor one the system writes.
         hopsworks.client.exceptions.RestAPIError: The semantic layer refused the listing, for example because it is off.
+        hopsworks.client.exceptions.SemanticLayerException: Reading a project's generated definitions failed with a server error.
     """
     root = _SEMANTIC_ROOT.format(app_name)
     projects = semantic_layer_api.SemanticLayerApi().get_projects()
@@ -407,7 +410,9 @@ def _semantic_project(app_name: str) -> Any:
             continue
         try:
             generated = found.read_file(_GENERATED).content or ""
-        except SemanticLayerException:
+        except SemanticLayerException as exc:
+            if (exc.status_code or 0) >= 500:
+                raise
             continue
         if generated.startswith(header):
             return found

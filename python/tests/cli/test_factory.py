@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import click
 import pytest
 import yaml
 from click.testing import CliRunner
@@ -909,24 +910,38 @@ def test_a_factory_that_needs_platform_intelligence_runs_only_where_it_is_set_up
         assert (tmp_path / "wwi-docs" / "system.yaml").is_file()
 
 
+def _refusing(monkeypatch, status, code, message):
+    from hopsworks_common.client.exceptions import RestAPIError
+
+    response = mock.Mock(status_code=status, reason="refused", content=b"x")
+    response.json.return_value = {"errorCode": code, "usrMsg": message}
+
+    def refuse(ctx, target, name=None, factory=None):
+        raise RestAPIError("url", response)
+
+    monkeypatch.setattr(mlsystem, "register", refuse)
+
+
+@pytest.mark.parametrize("existing", [False, True])
 def test_hopsworks_refusing_the_registration_is_said_in_plain_words(
-    tmp_path, monkeypatch, logged_in
+    tmp_path, monkeypatch, logged_in, existing
 ):
-    _recording(monkeypatch, tmp_path)
+    _, launched = _recording(monkeypatch, tmp_path)
     monkeypatch.setattr(
         factory_api, "_get", lambda name, version=None: _definition(PICKER)
     )
+    _refusing(
+        monkeypatch,
+        403,
+        factory.NEEDS_PLATFORM_INTELLIGENCE,
+        "This factory needs Platform Intelligence",
+    )
+    if existing:
+        (tmp_path / "wwi-docs" / "notes").mkdir(parents=True)
 
-    class Refused(Exception):
-        error_code = factory.NEEDS_PLATFORM_INTELLIGENCE
-
-    def refuse(ctx, target, name=None, factory=None):
-        raise Refused("Metadata operation error: error code: 150132")
-
-    monkeypatch.setattr(mlsystem, "register", refuse)
     done = CliRunner().invoke(
         cli,
-        ["factory", "run", "doc-picker", "--no-launch"],
+        ["factory", "run", "doc-picker"],
         input="\n".join(["wwi-docs", "n", "y", ""]) + "\n",
     )
 
@@ -936,6 +951,68 @@ def test_hopsworks_refusing_the_registration_is_said_in_plain_words(
         in done.output
     )
     assert "Metadata operation error" not in done.output
+    assert launched == []
+    # Nothing is left for a retry to resume past the registry's check.
+    assert not (tmp_path / "wwi-docs" / "system.yaml").exists()
+    assert (tmp_path / "wwi-docs" / "notes").is_dir() is existing
+    again = CliRunner().invoke(cli, ["factory", "run", "doc-picker", "wwi-docs"])
+    assert again.exit_code != 0
+    assert "no system 'wwi-docs'" in again.output
+
+
+def test_any_refusal_of_the_registration_leaves_nothing_recorded(
+    tmp_path, monkeypatch, logged_in
+):
+    _, launched = _recording(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        factory_api, "_get", lambda name, version=None: _definition(PICKER)
+    )
+    _refusing(
+        monkeypatch,
+        400,
+        150111,
+        "The factory version or definition digest does not match a stored definition",
+    )
+
+    done = CliRunner().invoke(
+        cli,
+        ["factory", "run", "doc-picker"],
+        input="\n".join(["wwi-docs", "n", "y", ""]) + "\n",
+    )
+
+    assert done.exit_code != 0
+    assert (
+        "Hopsworks refused to register wwi-docs, so it is not recorded: "
+        "The factory version or definition digest does not match"
+    ) in done.output
+    assert launched == []
+    assert not (tmp_path / "wwi-docs").exists()
+
+
+def test_a_registration_that_could_not_be_made_keeps_the_system_recorded(
+    tmp_path, monkeypatch, logged_in
+):
+    _, launched = _recording(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        factory_api, "_get", lambda name, version=None: _definition(PICKER)
+    )
+
+    def unplaced(ctx, target, name=None, factory=None):
+        raise click.ClickException(
+            f"{target} is neither in the project's HopsFS nor in a Git repository with an origin"
+        )
+
+    monkeypatch.setattr(mlsystem, "register", unplaced)
+    done = CliRunner().invoke(
+        cli,
+        ["factory", "run", "doc-picker"],
+        input="\n".join(["wwi-docs", "n", "y", ""]) + "\n",
+    )
+
+    assert done.exit_code == 0, done.output
+    assert "hops factory system register" in done.output
+    assert (tmp_path / "wwi-docs" / "system.yaml").is_file()
+    assert launched == ["/hops-factory-doc-picker wwi-docs"]
 
 
 OLDER = {
@@ -1009,12 +1086,73 @@ def test_reopening_older_answers_keeps_what_is_not_asked(
             "path": "Resources/wwi_documents/wwi_codes.xlsx",
             "kind": "glossary",
             "scan": False,
-            "include": "*.xlsx",
             "language": "sv",
             "role_addresses": ["lager"],
         },
     ]
     assert doc["requirements"]["semantic_project"] == expected
+
+
+def test_a_preset_directory_made_a_file_loses_its_directory_settings_only(
+    tmp_path, monkeypatch, logged_in
+):
+    _recording(monkeypatch, tmp_path)
+    shared = {"scan": True, "language": "sv", "role_addresses": ["lager"]}
+    listed = {
+        "slug": "wwi-docs",
+        "documents": [
+            {
+                "path": "Resources/wwi_documents",
+                "kind": "both",
+                "dir": True,
+                "recursive": False,
+                "include": ["report,final.pdf"],
+                "exclude": ["drafts/*"],
+                **shared,
+            },
+            {
+                "path": "Resources/wwi_documents/handbooks",
+                "kind": "guide",
+                "dir": True,
+                "recursive": False,
+                "include": ["*.pdf"],
+                "exclude": ["drafts/*"],
+                **shared,
+            },
+        ],
+        "semantic_project": {"create": True},
+    }
+    picker = (
+        PICKER
+        + f"presets:\n  - id: listed\n    label: Listed\n    answers: {json.dumps(listed)}\n"
+    )
+    monkeypatch.setattr(
+        factory_api, "_get", lambda name, version=None: _definition(picker)
+    )
+    typed = [
+        "",  # the name
+        *[""] * 7,  # the first directory, every answer the preset's
+        "",  # a second item
+        "Resources/notes.txt",
+        "",  # what it is: guide
+        "n",  # not a directory
+        "",  # no third item
+        "",  # a new semantic project
+        "",  # named after the system
+    ]
+
+    done = CliRunner().invoke(
+        cli,
+        ["factory", "run", "doc-picker", "--preset", "listed", "--no-launch"],
+        input="\n".join(typed) + "\n",
+    )
+
+    assert done.exit_code == 0, done.output
+    doc = yaml.safe_load((tmp_path / "wwi-docs" / "system.yaml").read_text())
+    assert doc["requirements"]["documents"] == [
+        listed["documents"][0],
+        {"path": "Resources/notes.txt", "kind": "guide", **shared},
+    ]
 
 
 @pytest.mark.parametrize(

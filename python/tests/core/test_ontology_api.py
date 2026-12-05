@@ -623,8 +623,10 @@ class TestMetrics:
             "# Generated from the ontology of system {}. Each publication replaces\n"
         )
         missing = SemanticLayerException("models/generated.yml", status_code=404)
+        unreadable = SemanticLayerException("models/generated.yml", status_code=403)
         projects = [
             project("orders_semantic", "DBT", missing),
+            project("stock_semantic", "DBT", unreadable),
             project("sales_eu_semantic", "DBT", header.format("sales-eu")),
             project("sales_osi", "OSI", header.format("sales")),
             project("sales_semantic", "DBT", header.format("sales")),
@@ -633,10 +635,28 @@ class TestMetrics:
             "hopsworks_common.core.ontology_api.semantic_layer_api.SemanticLayerApi"
         ).return_value.get_projects.return_value = projects
 
-        assert ontology_api._semantic_project("sales") is projects[3]
-        projects[2].read_file.assert_not_called()
+        assert ontology_api._semantic_project("sales") is projects[4]
+        projects[3].read_file.assert_not_called()
         with pytest.raises(RuntimeError, match="nor one whose models/generated.yml"):
             ontology_api._semantic_project("sales-us")
+
+    def test_a_failing_read_of_the_generated_file_is_not_taken_for_its_absence(
+        self, mocker
+    ):
+        failing = Mock()
+        failing.name = "orders_semantic"
+        failing.format = "DBT"
+        failing.root_path = "hdfs:///Projects/demo/Resources/semantic/orders_semantic"
+        failing.read_file.side_effect = SemanticLayerException(
+            "models/generated.yml", status_code=503
+        )
+        mocker.patch(
+            "hopsworks_common.core.ontology_api.semantic_layer_api.SemanticLayerApi"
+        ).return_value.get_projects.return_value = [failing]
+
+        with pytest.raises(SemanticLayerException) as raised:
+            ontology_api._metrics("sales")
+        assert raised.value.status_code == 503
 
 
 class TestTerms:
