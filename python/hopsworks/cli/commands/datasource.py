@@ -2640,16 +2640,15 @@ def connector_preview(
     preview = data.preview if data else []
     # Each row holds its cells as {"value0": column, "value1": value}, in the order of the features.
     rows = [row.get("values") or [] for row in preview]
+    clashes = "; ".join(
+        " and ".join(repr(n) for n in names) for names in _same_json_keys(rows)
+    )
     if output.JSON_MODE:
         from hopsworks_common import util
 
-        clashes = _same_json_keys(rows)
         if clashes:
-            listed = "; ".join(
-                " and ".join(repr(n) for n in names) for names in clashes
-            )
             raise click.ClickException(
-                f"Columns {listed} have the same name in JSON rows; "
+                f"Columns {clashes} have the same name in JSON rows; "
                 "preview without --json to see each."
             )
         records = []
@@ -2667,46 +2666,40 @@ def connector_preview(
             }
         )
         return
+    if clashes:
+        output.warn(
+            f"Columns {clashes} have one feature name; a row that holds only some of them shows none."
+        )
     output.print_table([f.name for f in features], _text_rows(features, rows))
 
 
 def _same_json_keys(rows: list[list[dict]]) -> list[list[str]]:
-    """The column names that a row would write under one JSON key, from every row.
+    """The column names that the rows would write under one JSON key.
 
     The backend lowercases a column's name in the rows only, and the SDK also turns its spaces into underscores.
-    A document store's rows each hold their own fields, so any row can hold two such names.
+    A document store's rows each hold their own fields, so two rows can each hold one of two such names.
     """
     from hopsworks_common import util
 
-    clashes: dict[str, list[str]] = {}
+    by_key: dict[str, list[str]] = {}
     for row in rows:
-        same_key: dict[str, list[str]] = {}
         for cell in row:
-            key = util._autofix_feature_name(cell["value0"])
-            same_key.setdefault(key, []).append(cell["value0"])
-        for key, names in same_key.items():
-            if len(names) > 1:
-                known = clashes.setdefault(key, [])
-                known.extend(name for name in names if name not in known)
-    return list(clashes.values())
+            names = by_key.setdefault(util._autofix_feature_name(cell["value0"]), [])
+            if cell["value0"] not in names:
+                names.append(cell["value0"])
+    return [names for names in by_key.values() if len(names) > 1]
 
 
 def _text_rows(features: list, rows: list[list[dict]]) -> list[list]:
-    """The rows' values under the features: by column name, since a document store's row lists only its own fields, in its own order.
-
-    Features that share a name take the cells of that name in a row in order.
-    """
+    """The rows' values under the features: by column name, since a document store's row lists only its own fields, in its own order, as the SDK matches them."""
     from hopsworks_common import util
+    from hsfs.core.data_source_api import _row_values
 
     names = [util._autofix_feature_name(f.name) for f in features]
-    values = []
-    for row in rows:
-        cells: dict[str, list] = {}
-        for cell in row:
-            name = util._autofix_feature_name(cell["value0"])
-            cells.setdefault(name, []).append(cell["value1"])
-        values.append([cells[name].pop(0) if cells.get(name) else "" for name in names])
-    return values
+    return [
+        ["" if value is None else value for value in _row_values(row, names)]
+        for row in rows
+    ]
 
 
 @datasource_group.command("infer-metadata")

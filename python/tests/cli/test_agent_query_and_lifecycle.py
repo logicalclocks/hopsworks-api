@@ -384,6 +384,73 @@ def test_an_openapi_route_that_requires_more_than_a_message_is_passed_over(
     assert _post(transport) == ("/ask/", {"inputs": "hello"})
 
 
+_MESSAGE_BODY = {"properties": {"message": {"type": "string"}}, "required": ["message"]}
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        {
+            "parameters": [{**_query_parameter("message"), "required": True}],
+            "requestBody": {
+                "required": True,
+                "content": {"application/json": {"schema": _MESSAGE_BODY}},
+            },
+        },
+        {
+            **_json_body(_MESSAGE_BODY),
+            "parameters": [
+                {"name": "X-Tenant", "in": "header", "required": True},
+            ],
+        },
+        {
+            "parameters": [
+                {"name": "query", "in": "query", "schema": {"type": "integer"}}
+            ]
+        },
+        {
+            "requestBody": {
+                "content": {
+                    "application/x-www-form-urlencoded": {"schema": _MESSAGE_BODY}
+                }
+            }
+        },
+    ],
+    ids=["message-in-query-and-body", "required-header", "integer-query", "form-only"],
+)
+def test_an_openapi_route_a_mapped_request_cannot_call_is_passed_over(
+    agent, mock_project, operation
+):
+    document = {
+        "paths": {
+            "/chat": {"post": operation},
+            "/ask/": {
+                "post": _json_body({"properties": {"inputs": {"type": "string"}}})
+            },
+        }
+    }
+    transport = _transport(mock_project, {"openapi.json": document})
+    result = _query("--data", '{"inputs": "hello"}')
+    assert result.exit_code == 0, result.output
+    assert _post(transport) == ("/ask/", {"inputs": "hello"})
+
+
+def test_an_openapi_route_with_a_path_parameter_is_passed_over(agent, mock_project):
+    """The request would go to the path's template, which names no route."""
+    document = {
+        "paths": {
+            "/agents/{agent_id}/chat": {"post": _json_body(_MESSAGE_BODY)},
+            "/ask/": {
+                "post": _json_body({"properties": {"inputs": {"type": "string"}}})
+            },
+        }
+    }
+    transport = _transport(mock_project, {"openapi.json": document})
+    result = _query("--data", '{"inputs": "hello"}')
+    assert result.exit_code == 0, result.output
+    assert _post(transport) == ("/ask/", {"inputs": "hello"})
+
+
 def test_an_openapi_route_that_is_not_chat_style_gets_the_default_route(
     agent, mock_project
 ):

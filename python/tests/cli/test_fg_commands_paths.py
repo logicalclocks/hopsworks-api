@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from datetime import date
 from types import SimpleNamespace
 from unittest import mock
 
@@ -196,6 +197,25 @@ def test_create_builds_features_from_the_schema_spec(mock_project):
     assert json.loads(result.stdout)["name"] == "docs"
 
 
+def test_create_reads_types_whose_brackets_hold_commas_and_colons(mock_project):
+    fs = mock_project.get_feature_store.return_value
+    fs.create_feature_group.return_value = _fg(name="docs", version=1, id=5)
+    spec = (
+        "attrs:map<string,string>:Tags, a: b,price:decimal(10,2),"
+        "s:struct<a:int,b:array<string>>,id:bigint"
+    )
+    result = invoke("fg", "create", "docs", "--features", spec)
+    assert result.exit_code == 0, result.output
+    kwargs = fs.create_feature_group.call_args.kwargs
+    assert [(f.name, f.type, f.description) for f in kwargs["features"]] == [
+        ("attrs", "map<string,string>", "Tags"),
+        ("a", "b", None),
+        ("price", "decimal(10,2)", None),
+        ("s", "struct<a:int,b:array<string>>", None),
+        ("id", "bigint", None),
+    ]
+
+
 @pytest.mark.parametrize(
     ("args", "message"),
     [
@@ -203,6 +223,9 @@ def test_create_builds_features_from_the_schema_spec(mock_project):
         (["--embedding", "vec:x"], "Embedding dim must be int"),
         (["--embedding", "vec:3:euclid"], "Embedding metric must be one of"),
         (["--features", "id"], "Feature 'id' must be 'name:type[:description]'"),
+        (["--features", "id,x:int"], "Feature 'id' must be 'name:type[:description]'"),
+        (["--features", "m:map<string,int"], "Type 'map<string,int' does not match"),
+        (["--features", "m:int>,x:int"], "Type 'int>' does not match"),
     ],
 )
 def test_create_rejects_malformed_specs(mock_project, args, message):
@@ -382,10 +405,91 @@ def test_insert_hands_the_sdk_other_arrays_of_their_declared_type(
     assert [v.tolist() if isinstance(v, np.ndarray) else v for v in values] == kept
 
 
+# The Avro types of an online feature group's complex features, by the feature type of an element.
+_AVRO_TYPES = {
+    "boolean": "boolean",
+    "bigint": "long",
+    "int": "int",
+    "smallint": "int",
+    "float": "float",
+}
+
+
+def _avro_schema(feature_type: str) -> list:
+    """The Avro schema of a feature of `feature_type`, every value of which may be null."""
+    if feature_type.startswith("array<"):
+        element = _avro_schema(feature_type[len("array<") : -1])
+        return ["null", {"type": "array", "items": element}]
+    return ["null", _AVRO_TYPES[feature_type]]
+
+
+def _avro_writer(library: str, schema: list):
+    """A complex feature's writer, as the SDK makes one with fastavro or with Apache Avro."""
+    if library == "fastavro":
+        fastavro = pytest.importorskip("fastavro")
+        parsed = fastavro.parse_schema(schema)
+        return lambda record, outf: fastavro.schemaless_writer(outf, parsed, record)
+    import avro.io
+    import avro.schema
+
+    writer = avro.io.DatumWriter(avro.schema.parse(json.dumps(schema)))
+    return lambda record, outf: writer.write(record, avro.io.BinaryEncoder(outf))
+
+
+@pytest.mark.parametrize("library", ["fastavro", "avro"])
+@pytest.mark.parametrize(
+    ("feature_type", "cell"),
+    [
+        ("array<boolean>", [True, False]),
+        ("array<boolean>", [True, None]),
+        ("array<bigint>", [9007199254740993, None]),
+        ("array<int>", [3, 5]),
+        ("array<int>", [3, None, 5]),
+        ("array<smallint>", [3, None]),
+        ("array<float>", [0.5, None]),
+        ("array<array<float>>", [[1, 2], [0.5]]),
+        ("array<array<int>>", [[1, None], [2]]),
+    ],
+)
+def test_insert_hands_the_sdk_arrays_its_avro_writers_take(
+    fg, library, feature_type, cell
+):
+    """An insert writes each array with the group's Avro schema, and Apache Avro takes only Python values."""
+    from hsfs.core import kafka_engine
+    from hsfs.engine import python
+
+    fg.columns = [Feature("values", feature_type)]
+    fg.insert.return_value = (None, None)
+    rows = json.dumps([{"values": cell}, {"values": None}])
+    result = invoke("fg", "insert", "txn", input=rows)
+    assert result.exit_code == 0, result.output
+    frame = fg.insert.call_args.args[0]
+    if feature_type != "array<smallint>":
+        # The SDK reads a NumPy int16 as int, so it refuses an array<smallint> insert whatever the CLI hands it.
+        assert _sdk_types(frame)["values"] == feature_type
+    writers = {"values": _avro_writer(library, _avro_schema(feature_type))}
+    for row in python.Engine._iter_dataframe_rows(frame):
+        kafka_engine._encode_row(writers, lambda record, outf: None, dict(row))
+
+
+def test_insert_refuses_a_null_in_a_vector_of_an_embedding(fg):
+    from hsfs import embedding
+
+    fg.columns = [Feature("emb", "array<float>")]
+    fg.embedding_index = embedding.EmbeddingIndex()
+    fg.embedding_index.add_embedding("emb", 2)
+    result = invoke("fg", "insert", "txn", input=json.dumps([{"emb": [1, None]}]))
+    assert result.exit_code == 1
+    assert (
+        "Column 'emb' holds a vector with a null; its embedding takes 2 numbers."
+        in (result.output)
+    )
+    fg.insert.assert_not_called()
+
+
 @pytest.mark.parametrize(
     ("cell", "reason"),
     [
-        ([1, None], "an array<float> holds no null"),
         ("[1, 2", "Expecting"),
         (3, "3 is not an array"),
         (["a"], "'a'"),
@@ -621,13 +725,38 @@ def test_insert_reads_any_day_in_milliseconds_given(fg):
     ]
 
 
-def test_insert_refuses_epoch_numbers_out_of_range_in_the_unit_given(fg):
-    fg.columns = [Feature("ts", "timestamp")]
-    rows = json.dumps([{"ts": 1704067200000}])
-    result = invoke("fg", "insert", "txn", "--epoch-unit", "s", input=rows)
+@pytest.mark.parametrize(
+    ("feature_type", "unit", "epoch", "years"),
+    [
+        ("timestamp", "s", 1704067200000, "1677 to 2262"),
+        ("timestamp", "ms", 10413792000000, "1677 to 2262"),
+        ("timestamp", "ms", -14831769600000, "1677 to 2262"),
+        ("date", "s", 10**15, "1 to 9999"),
+    ],
+    ids=["seconds", "2300", "1500", "date"],
+)
+def test_insert_refuses_epoch_numbers_out_of_range_in_the_unit_given(
+    fg, feature_type, unit, epoch, years
+):
+    """A timestamp holds only the times pandas holds, while a date holds any day of a datetime."""
+    fg.columns = [Feature("ts", feature_type)]
+    rows = json.dumps([{"ts": epoch}])
+    result = invoke("fg", "insert", "txn", "--epoch-unit", unit, input=rows)
     assert result.exit_code == 1
-    assert "out of range for a timestamp" in result.output
+    assert (
+        f"out of range for a {feature_type}, which holds the years {years}"
+        in result.output
+    )
     fg.insert.assert_not_called()
+
+
+def test_epoch_unit_help_says_what_each_column_holds():
+    result = invoke("fg", "insert", "--help")
+    help_text = " ".join(result.output.split())
+    assert (
+        "a date column of milliseconds after 2262 or before 1677 needs it" in help_text
+    )
+    assert "a timestamp holds only the years 1677 to 2262" in help_text
 
 
 def test_insert_reads_a_fraction_of_a_millisecond_exactly(fg):
@@ -871,27 +1000,49 @@ def test_insert_without_data_on_stdin_is_refused(fg):
 
 
 def test_generated_rows_follow_the_declared_types(fg, monkeypatch):
-    fg.features = [
-        Feature("id", type="bigint"),
-        Feature("score", type="double"),
-        Feature("flag", type="boolean"),
-        Feature("day", type="date"),
-        Feature("city", type="string"),
-        SimpleNamespace(name=None, type="int"),
-    ]
+    """The SDK refuses an insert whose column types are not the group's."""
+    declared = {
+        "id": "bigint",
+        "count": "int",
+        "score": "double",
+        "flag": "boolean",
+        "day": "date",
+        "seen": "timestamp",
+        "city": "string",
+    }
+    fg.features = [Feature(name, type=t) for name, t in declared.items()]
+    fg.features.append(SimpleNamespace(name=None, type="int"))
     fg.insert.return_value = (None, None)
     result = invoke("fg", "insert", "txn", "--generate", "2")
     assert result.exit_code == 0, result.output
     frame = fg.insert.call_args.args[0]
-    assert list(frame.columns) == ["id", "score", "flag", "day", "city"]
+    assert _sdk_types(frame) == declared
     assert frame["id"].tolist() == [1, 2]
     assert frame["score"].between(0, 100).all()
     assert frame["flag"].tolist() == [False, True]
-    assert frame["day"].tolist() == [
-        pd.Timestamp("2026-01-01"),
-        pd.Timestamp("2026-01-02"),
-    ]
+    assert frame["day"].tolist() == [date(2026, 1, 1), date(2026, 1, 2)]
     assert frame["city"].tolist() == ["val_0", "val_1"]
+
+
+@pytest.mark.parametrize(
+    ("feature_type", "largest"), [("tinyint", 127), ("smallint", 32767)]
+)
+def test_generated_small_integers_are_numbers_within_their_type(
+    fg, feature_type, largest
+):
+    fg.features = [
+        Feature("small", type=feature_type),
+        Feature("smalls", type=f"array<{feature_type}>"),
+    ]
+    fg.insert.return_value = (None, None)
+    result = invoke("fg", "insert", "txn", "--generate", "200")
+    assert result.exit_code == 0, result.output
+    frame = fg.insert.call_args.args[0]
+    assert frame["small"].between(1, largest).all()
+    assert frame["small"].tolist()[:2] == [1, 2]
+    assert all(
+        all(1 <= element <= largest for element in array) for array in frame["smalls"]
+    )
 
 
 def test_generated_vectors_have_the_dimension_of_their_index(fg):

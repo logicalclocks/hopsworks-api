@@ -64,6 +64,17 @@ def test_prefer_host_scheme():
     )
     assert f("http://other/x", "https://c.example") == "http://other/x"
     assert f("https://c.example/x", "https://c.example") == "https://c.example/x"
+    # The ingress names the server without the port the user gave.
+    assert f("http://c.example/x", "https://c.example:443") == "https://c.example:443/x"
+    assert f("http://c.example/x", "https://c.example:28181") == (
+        "https://c.example:28181/x"
+    )
+    assert f("http://c.example:28181/x", "https://c.example:28181") == (
+        "https://c.example:28181/x"
+    )
+    assert (
+        f("http://c.example:8080/x", "https://c.example") == "http://c.example:8080/x"
+    )
 
 
 def test_resolve_host_prefers_explicit_flag():

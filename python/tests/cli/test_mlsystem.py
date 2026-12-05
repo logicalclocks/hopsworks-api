@@ -2226,11 +2226,12 @@ def test_failed_ml_directory_cleanup_keeps_its_record_for_the_same_delete(
     args = ["factory", "system", "delete", "Churn next month", "--assets", "--yes"]
     with monkeypatch.context() as patch:
 
-        def partly_remove(path):
-            spec.unlink()
+        def refuse(path):
+            # The record is gone by the last step, which removes the directory itself.
+            assert not spec.exists()
             raise PermissionError("directory busy")
 
-        patch.setattr(teardown.shutil, "rmtree", partly_remove)
+        patch.setattr(type(system_dir), "rmdir", refuse)
         failed = CliRunner().invoke(cli, args)
     assert failed.exit_code != 0
     assert "directory busy" in failed.output
@@ -2446,6 +2447,124 @@ def test_a_peer_leaves_other_versions_to_their_owner():
     assets, _ = teardown.plan(writes, "sales", {"reader": READER})
     groups = [a for a in assets if a.name == "sales" and a.kind == "feature group"]
     assert [group.version for group in groups] == [2]
+
+
+SHOP = "https://github.com/acme/hops-shop.git"
+READS_SALES_TOTAL = (
+    "system: {slug: reader}\n"
+    "requirements:\n"
+    "  data_sources:\n"
+    "    - {kind: feature_group, feature_group: sales_total, version: 1}\n"
+)
+
+
+def _commit(repo: Path, message: str) -> None:
+    run_git(repo, "add", "-A")
+    run_git(
+        repo, "-c", "user.name=t", "-c", "user.email=t@example.com",
+        "commit", "-qm", message,
+    )  # fmt: skip
+
+
+def _shop(tmp_path: Path, origin: str = SHOP) -> Path:
+    """A repository of the systems sales and reader, where reader reads sales_total on its own branch, and sales is checked out."""
+    repo = tmp_path / "shop"
+    (repo / "sales").mkdir(parents=True)
+    (repo / "reader").mkdir()
+    run_git(repo, "init", "-q", "-b", "main")
+    run_git(repo, "remote", "add", "origin", origin)
+    (repo / "sales" / "system.yaml").write_text(
+        "system: {slug: sales}\nfeatures:\n  writes: {feature_group: sales_total, version: 1}\n"
+    )
+    (repo / "reader" / "system.yaml").write_text("system: {slug: reader}\n")
+    _commit(repo, "init")
+    run_git(repo, "switch", "-qc", "hops/reader")
+    (repo / "reader" / "system.yaml").write_text(READS_SALES_TOTAL)
+    _commit(repo, "reader reads sales_total")
+    run_git(repo, "switch", "-q", "main")
+    run_git(repo, "switch", "-qc", "hops/sales")
+    return repo
+
+
+def _shop_entries(origin: str = SHOP) -> list[dict]:
+    return [
+        {"id": 1, "name": "sales", "pathToCode": f"{SHOP}#hopsworks-path=/sales"},
+        {"id": 2, "name": "reader", "pathToCode": f"{origin}#hopsworks-path=/reader"},
+    ]
+
+
+def _plan_of_sales(repo: Path, entries: list[dict], monkeypatch):
+    import yaml
+    from hopsworks.cli import teardown
+
+    monkeypatch.setattr(ml_system_api, "_list", lambda factory=None: entries)
+    peers = mlsystem._other_systems(entries[0], repo / "sales", removing_code=True)
+    others = mlsystem._docs_of(peers)
+    doc = yaml.safe_load((repo / "sales" / "system.yaml").read_text())
+    return others, teardown.plan(doc, "sales", others)
+
+
+@pytest.mark.parametrize("merged", [False, True], ids=["own-branch", "merged"])
+def test_a_peer_in_the_same_checkout_is_read_from_its_own_commits(
+    tmp_path, monkeypatch, merged
+):
+    """The work tree holds the copy of the branch it is on, from before the peer read sales_total."""
+    repo = _shop(tmp_path)
+    if merged:
+        run_git(repo, "switch", "-q", "main")
+        run_git(repo, "merge", "-q", "--ff-only", "hops/reader")
+        run_git(repo, "branch", "-q", "-D", "hops/reader")
+        run_git(repo, "switch", "-q", "hops/sales")
+    others, (assets, kept) = _plan_of_sales(repo, _shop_entries(), monkeypatch)
+    assert others["reader"]["requirements"]["data_sources"]
+    assert "feature group sales_total v1" not in [str(a) for a in assets]
+    assert "kept feature group sales_total v1: reader names it too" in kept
+
+
+def test_a_peer_that_may_be_another_repository_is_not_read_from_this_checkout(
+    tmp_path, monkeypatch
+):
+    """A self-hosted Git server may tell owner names apart by their case."""
+    origin = "https://git.corp/acme/shop.git"
+    repo = _shop(tmp_path, origin)
+    entries = _shop_entries("https://git.corp/ACME/shop.git")
+    entries[0]["pathToCode"] = f"{origin}#hopsworks-path=/sales"
+    others, (_, kept) = _plan_of_sales(repo, entries, monkeypatch)
+    assert others["reader"] is None
+    assert (
+        "kept feature group sales_total v1: cannot read the system.yaml of reader, which may use it"
+        in kept
+    )
+
+
+# A silver layer whose semantic project a gold mart reuses.
+SEMANTIC_SILVER = {
+    "layer": {"kind": "silver"},
+    "outputs": {"semantic_project": {"name": "sales_sem", "id": 9, "created": True}},
+}
+SEMANTIC_GOLD = {
+    "layer": {"kind": "gold"},
+    "marts": [{"name": "m", "semantic_project": {"name": "sales_sem", "id": 9}}],
+}
+
+
+@pytest.mark.parametrize(
+    ("peer", "reason"),
+    [
+        (SEMANTIC_GOLD, "named by the system gold"),
+        (None, "cannot read the system.yaml of gold"),
+    ],
+    ids=["readable", "unreadable"],
+)
+def test_a_peer_protects_a_semantic_project_it_may_reuse(peer, reason):
+    from hopsworks.cli import teardown
+    from hopsworks.cli.commands import mlsystem
+
+    check = mlsystem._owned_check(SEMANTIC_SILVER, "silver", {"gold": peer})
+    with pytest.raises(click.ClickException, match=reason):
+        check("semantic project", "sales_sem")
+    assets, _ = teardown.plan(SEMANTIC_SILVER, "silver", {"gold": peer})
+    assert "semantic project" not in {asset.kind for asset in assets}
 
 
 @pytest.mark.parametrize("contents", ["layer: [", "[]"])

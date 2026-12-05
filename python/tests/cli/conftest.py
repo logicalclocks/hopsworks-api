@@ -39,6 +39,7 @@ def tmp_home(tmp_path, monkeypatch):
         "HOPSWORKS_PROJECT",
         "HOPSWORKS_PROJECT_ID",
         "HOPSWORKS_HOSTNAME_VERIFICATION",
+        "HOPSWORKS_PORT",
         "REST_ENDPOINT",
         "PROJECT_NAME",
         "SECRETS_DIR",

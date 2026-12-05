@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from typing import TYPE_CHECKING, Any
 
 from hopsworks_common import client, util
@@ -421,8 +422,7 @@ def _column_samples(features: list, rows: list) -> list[list]:
     """Each feature's sample values in the preview rows.
 
     A row is a list of {"value0": column, "value1": value} pairs.
-    A document store's row holds only its own document's fields, in its own order, so cells are matched to features by name.
-    Features that share a name take the cells of that name in a row in order.
+    A document store's row holds only its own document's fields, in its own order, so cells are matched to features by name, as `_row_values` matches them.
     """
     names = [feature.name for feature in features]
     samples: list[list] = [[] for _ in features]
@@ -442,10 +442,20 @@ def _cells(row: Any) -> list[dict]:
 
 
 def _row_values(cells: list[dict], names: list[str]) -> list:
-    """The value of each feature named in `names` in one row, None where the row has none."""
-    # Feature names are autofixed, as the cells' column names are not.
+    """The value of each feature named in `names` in one row, None where the row has none.
+
+    Feature names are autofixed, as the cells' column names are not, so columns such as `customer id` and `customer_id` have one feature name.
+    Features that share a name take the cells of that name in order when the row holds one for each.
+    In a row that holds fewer, which feature a cell is of is unknown, and none of them takes it.
+    """
     by_name: dict[str, list] = {}
     for cell in cells:
         name = util._autofix_feature_name(str(cell.get("value0")))
         by_name.setdefault(name, []).append(cell.get("value1"))
-    return [by_name[name].pop(0) if by_name.get(name) else None for name in names]
+    wanted = Counter(names)
+    known = {
+        name: iter(values)
+        for name, values in by_name.items()
+        if len(values) == wanted[name]
+    }
+    return [next(known[name]) if name in known else None for name in names]

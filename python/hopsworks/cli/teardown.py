@@ -30,6 +30,7 @@ code already gone goes straight to the entry.
 from __future__ import annotations
 
 import contextlib
+import errno
 import fnmatch
 import json
 import os
@@ -41,6 +42,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
+from hopsworks.cli import system_doc
 from hopsworks_common.core import ontology_api
 
 
@@ -135,6 +137,7 @@ SHARED_KINDS = frozenset(
         "time spine",
         "catalog",
         "shared environment",
+        "semantic project",
     }
 )
 
@@ -476,7 +479,7 @@ def plan(
     A system made from an example starts with the example's system.yaml, so its
     names alone do not prove it created an asset.
     `others` maps every other registered system's slug to its system.yaml: what any of them names is never deleted, and an asset whose name does not carry `slug` is deleted only where its description names `slug`.
-    While the system.yaml of another system cannot be read, nothing it could use is deleted: no feature group, feature view or data source.
+    While the system.yaml of another system cannot be read, nothing it could use is deleted, such as a feature group, feature view, data source or semantic project.
 
     Args:
         doc: The parsed system.yaml.
@@ -1524,20 +1527,26 @@ def delete_code(directory: Path | None) -> str:
     if directory is None or not directory.exists():
         return "gone"
     # A removal that fails part way must leave the ownership record and, in a
-    # checkout, the git remote that identifies the system, so it can be repeated:
-    # those go last, and system.yaml is written back if the last step fails.
+    # checkout, the git remote that identifies the system, so it can be repeated,
+    # and the build lease, so no build starts writing into the directory meanwhile.
+    # Those go last, once nothing else is left, and system.yaml is written back if a last step fails.
+    last = [".git", "system.yaml", system_doc.LEASE]
     spec = directory / "system.yaml"
     recorded = spec.read_bytes()
     mode = spec.stat().st_mode & 0o777
     try:
-        for child in directory.iterdir():
-            if child.name in {".git", "system.yaml"}:
-                continue
-            if child.is_dir() and not child.is_symlink():
-                shutil.rmtree(child)
-            else:
-                child.unlink()
-        shutil.rmtree(directory)
+        for child in list(directory.iterdir()):
+            if child.name not in last:
+                _remove(child)
+        left = sorted({child.name for child in directory.iterdir()} - set(last))
+        if left:
+            raise OSError(
+                errno.ENOTEMPTY,
+                f"{directory} holds {', '.join(left)}, written while it was deleted",
+            )
+        for name in last:
+            _remove(directory / name)
+        directory.rmdir()
     except OSError:
         if directory.is_dir() and not spec.exists():
             fd = os.open(spec, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode)
@@ -1545,6 +1554,15 @@ def delete_code(directory: Path | None) -> str:
                 document.write(recorded)
         raise
     return "deleted"
+
+
+def _remove(path: Path) -> None:
+    """Delete a file, link or directory tree, if it is there."""
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    else:
+        with contextlib.suppress(FileNotFoundError):
+            path.unlink()
 
 
 # endregion

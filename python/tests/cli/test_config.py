@@ -27,6 +27,7 @@ def tmp_home(tmp_path, monkeypatch):
         "HOPSWORKS_PROJECT",
         "HOPSWORKS_PROJECT_ID",
         "HOPSWORKS_HOSTNAME_VERIFICATION",
+        "HOPSWORKS_PORT",
         "REST_ENDPOINT",
         "PROJECT_NAME",
         "SECRETS_DIR",
@@ -152,6 +153,23 @@ def test_another_port_is_another_host(tmp_home, host):
     config.save(SAVED_LOGIN)
     cfg = config.load(flag_host=host)
     assert (cfg.api_key, cfg.project_id) == (None, None)
+
+
+def test_hopsworks_port_moves_the_connection_to_another_host(tmp_home, monkeypatch):
+    """The SDK connects to `HOPSWORKS_PORT` in place of 443, which the saved key was not used with."""
+    config.save(SAVED_LOGIN)
+    monkeypatch.setenv("HOPSWORKS_PORT", "444")
+    cfg = config.load()
+    assert (cfg.api_key, cfg.project_id) == (None, None)
+
+
+def test_a_login_saved_through_hopsworks_port_names_that_port(tmp_home, monkeypatch):
+    monkeypatch.setenv("HOPSWORKS_PORT", "444")
+    config.save(SAVED_LOGIN)
+    assert config.load().api_key == "a-key"
+    monkeypatch.delenv("HOPSWORKS_PORT")
+    cfg = config.load()
+    assert (cfg.host, cfg.api_key) == ("https://a.example:444", "a-key")
 
 
 def test_internal_mode_detected_from_env(tmp_home, monkeypatch):

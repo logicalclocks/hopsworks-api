@@ -170,21 +170,35 @@ def test_only_the_null_fields_of_a_struct_take_their_declared_type(tmp_path):
     assert table.column("details").to_pylist() == [{"CustomerID": 7, "Note": None}]
 
 
-def test_a_map_read_as_key_value_pairs_takes_its_declared_type(tmp_path):
-    """Arrow Flight reads a map into pandas as a list of pairs, which Arrow cannot infer."""
-    frame = pd.DataFrame({"id": [1], "colors": [[("red", 7), ("blue", 9)]]})
+@pytest.mark.parametrize(
+    ("declared", "pairs", "arrow_type"),
+    [
+        (
+            "map<string,int>",
+            [("red", 7), ("blue", 9)],
+            pa.map_(pa.string(), pa.int32()),
+        ),
+        ("map<string,string>", [("red", "a")], pa.map_(pa.string(), pa.string())),
+        ("map<int,int>", [(1, 2)], pa.map_(pa.int32(), pa.int32())),
+    ],
+)
+def test_a_map_read_as_key_value_pairs_takes_its_declared_type(
+    tmp_path, declared, pairs, arrow_type
+):
+    """Arrow Flight reads a map into pandas as a list of pairs, which Arrow infers as no map."""
+    frame = pd.DataFrame({"id": [1], "colors": [pairs]})
     path = tmp_path / "out.parquet"
     output.write_dataframe(
         frame,
         str(path),
         parquet_features=lambda: [
             TrainingDatasetFeature("id", "bigint"),
-            TrainingDatasetFeature("colors", "map<string,int>"),
+            TrainingDatasetFeature("colors", declared),
         ],
     )
     table = pq.read_table(path)
-    assert table.schema.field("colors").type == pa.map_(pa.string(), pa.int32())
-    assert table.column("colors").to_pylist() == [[("red", 7), ("blue", 9)]]
+    assert table.schema.field("colors").type == arrow_type
+    assert table.column("colors").to_pylist() == [pairs]
 
 
 def test_a_list_of_timestamps_keeps_the_unit_of_its_values(tmp_path):
@@ -247,6 +261,24 @@ def test_a_csv_export_writes_each_vector_whole_as_json(tmp_path):
     cells = pd.read_csv(path)["emb"]
     assert json.loads(cells[0]) == [0.1, 0.2]
     assert json.loads(cells[1]) == [float(str(value)) for value in LONG]
+
+
+def test_a_csv_export_writes_arrow_backed_nested_values_as_json(tmp_path):
+    """A Parquet file read with the pyarrow backend keeps lists and structs as Arrow types."""
+    vectors = pa.array([[0.5, 0.25], None], pa.list_(pa.float32()))
+    details = pa.array([{"x": 1}, None], pa.struct([("x", pa.int64())]))
+    frame = pd.DataFrame(
+        {
+            "emb": pd.Series(vectors, dtype=pd.ArrowDtype(vectors.type)),
+            "details": pd.Series(details, dtype=pd.ArrowDtype(details.type)),
+        }
+    )
+    path = tmp_path / "out.csv"
+    output.write_dataframe(frame, str(path))
+    cells = pd.read_csv(path)
+    assert json.loads(cells["emb"][0]) == [0.5, 0.25]
+    assert json.loads(cells["details"][0]) == {"x": 1}
+    assert cells[["emb", "details"]].iloc[1].isna().all()
 
 
 def test_integers_past_what_floats_hold_stay_floats(tmp_path, capsys):
@@ -375,14 +407,68 @@ def test_arrow_backed_times_are_written_as_epoch_milliseconds(
             "at": arrow([1000, None], pa.timestamp("ms", tz="UTC")),
             "took": arrow([1_500_000, None], pa.duration("us")),
             "fine": arrow([1_000_000_001, None], pa.timestamp("ns")),
+            "day": arrow([19723, None], pa.date32()),
+            "day64": arrow([1704067200000, None], pa.date64()),
         }
     )
     path = tmp_path / f"out{suffix}"
     output.write_dataframe(frame, str(path))
     assert path.read_text() == written.format(
-        '{"at":1000,"took":1500,"fine":1000.000001}',
-        '{"at":null,"took":null,"fine":null}',
+        '{"at":1000,"took":1500,"fine":1000.000001,'
+        '"day":1704067200000,"day64":1704067200000}',
+        '{"at":null,"took":null,"fine":null,"day":null,"day64":null}',
     )
+
+
+@pytest.mark.skipif(
+    int(pd.__version__.split(".")[0]) < 2, reason="pandas 1 reads no Arrow-backed frame"
+)
+def test_arrow_backed_dates_read_from_parquet_are_written_as_epoch_milliseconds(
+    tmp_path,
+):
+    pq.write_table(
+        pa.table({"day": pa.array([19723, None], pa.date32())}), tmp_path / "in.parquet"
+    )
+    frame = pd.read_parquet(tmp_path / "in.parquet", dtype_backend="pyarrow")
+    path = tmp_path / "out.jsonl"
+    output.write_dataframe(frame, str(path))
+    assert path.read_text() == '{"day":1704067200000}\n{"day":null}\n'
+
+
+@pytest.mark.parametrize("suffix", [".json", ".jsonl"])
+def test_an_export_converts_one_chunk_at_a_time_and_writes_what_a_whole_conversion_does(
+    tmp_path, monkeypatch, suffix
+):
+    """Chunks that differ in which conversion applies still write each value as the whole frame does."""
+    frame = pd.DataFrame(
+        {
+            "x": pd.array([0.1, 0.2, None, 0.3, 0.4], dtype="float32"),
+            "at": pd.to_datetime(
+                [
+                    "2026-03-17 07:00:00.000000",
+                    "2026-03-17 07:00:00.001000",
+                    "2026-03-17 07:00:00.000001",
+                    None,
+                    "2026-03-17 07:00:00.002000",
+                ]
+            ),
+            "maybe": [None, None, 0.1 + 0.2, None, 2.5],
+        }
+    )
+    whole = tmp_path / f"whole{suffix}"
+    output.write_dataframe(frame, str(whole))
+    converted = []
+    monkeypatch.setattr(output, "_CHUNK_ROWS", 2)
+    millis = output._with_whole_millis
+    monkeypatch.setattr(
+        output,
+        "_with_whole_millis",
+        lambda chunk: converted.append(len(chunk)) or millis(chunk),
+    )
+    chunked = tmp_path / f"chunked{suffix}"
+    output.write_dataframe(frame, str(chunked))
+    assert converted == [2, 2, 1]
+    assert chunked.read_text() == whole.read_text()
 
 
 def test_only_the_columns_that_need_it_are_encoded_value_by_value(

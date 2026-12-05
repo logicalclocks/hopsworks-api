@@ -101,6 +101,11 @@ def _located_reason(error: object) -> str:
     return f"{', '.join(where)}: {reason}" if where else reason
 
 
+def _text(value: object) -> str | None:
+    """`value` when it is a message, as a model server's plain `error` or `detail` is."""
+    return value if isinstance(value, str) else None
+
+
 def _explain_rest_error(exc: BaseException | None) -> str | None:
     """Reduce a REST failure to the one line a user can act on.
 
@@ -110,7 +115,7 @@ def _explain_rest_error(exc: BaseException | None) -> str | None:
     API key scope names the scope the endpoint wanted and how to grant it; every
     other REST error keeps the status, the error code and the server's own user
     message and drops the URL and raw body that ``str(exc)`` carries.
-    A model server's error keeps its code, its message and the reason for each row.
+    A model server's error keeps its code, its message and the reason for each row, and a plain one its message.
     """
     from hopsworks_common.client import (
         exceptions,  # noqa: PLC0415 - loaded once the SDK has raised
@@ -131,6 +136,8 @@ def _explain_rest_error(exc: BaseException | None) -> str | None:
     detail = (
         body.get("usrMsg")
         or body.get("errorMsg")
+        or _text(body.get("error"))
+        or _text(body.get("detail"))
         or getattr(response, "reason", "")
         or ""
     )

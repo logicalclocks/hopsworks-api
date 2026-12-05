@@ -1,7 +1,7 @@
 """The chat contract of an agent, read from its OpenAPI document as the Hopsworks UI reads it.
 
 An agent that serves `/v1/chat/completions` speaks the OpenAI protocol.
-Otherwise the first chat-style POST route with a message-like string field, in its query string or JSON body, gets a simple mapping, unless the route requires an input the mapping leaves empty.
+Otherwise the first chat-style POST route with a message-like string field, in its query string or JSON body, gets a simple mapping, unless the route requires an input the mapping leaves empty, such as a path parameter.
 """
 
 from __future__ import annotations
@@ -31,7 +31,8 @@ def from_openapi(document: dict) -> dict[str, Any] | None:
         if path.rstrip("/").endswith("/v1/chat/completions"):
             return {"protocol": "openai", "path": path}
     for path, operation in operations.items():
-        if not _CHAT_PATH.search(path.rstrip("/")):
+        # A path parameter is left as its template, which names no route.
+        if "{" in path or not _CHAT_PATH.search(path.rstrip("/")):
             continue
         for mapping in (
             _query_mapping(document, path, operation),
@@ -53,42 +54,45 @@ def _post_operations(document: dict) -> dict[str, dict]:
     return operations
 
 
-def _query_parameters(document: dict, operation: dict) -> list[dict]:
-    """The operation's query parameters that have a name."""
+def _parameters(document: dict, operation: dict) -> list[dict]:
+    """The operation's parameters that have a name."""
     found = []
     for parameter in operation.get("parameters") or []:
         parameter = _resolved(parameter, document)
-        if not isinstance(parameter, dict) or parameter.get("in") != "query":
-            continue
-        if isinstance(parameter.get("name"), str):
+        if isinstance(parameter, dict) and isinstance(parameter.get("name"), str):
             found.append(parameter)
     return found
 
 
 def _fills_every_required_input(document: dict, operation: dict, mapping: dict) -> bool:
-    """Whether a request through `mapping` holds every input the operation requires, so its schema accepts it."""
-    filled = {
-        mapping["message_field_name"],
-        *(mapping.get("extra_query") or {}),
-        *(mapping.get("extra_body") or {}),
-    }
-    required = {
-        parameter["name"]
-        for parameter in _query_parameters(document, operation)
-        if parameter.get("required") is True
-    }
-    if mapping["message_field_in"] == "body":
-        required.update(_body_schema(document, operation).get("required") or [])
-    else:
-        body = _resolved(operation.get("requestBody"), document)
-        if isinstance(body, dict) and body.get("required") is True:
+    """Whether a request through `mapping` holds every input the operation requires, where it requires it, so its schema accepts it."""
+    in_query = mapping["message_field_in"] == "query"
+    query = set(mapping.get("extra_query") or {})
+    body = set(mapping.get("extra_body") or {})
+    (query if in_query else body).add(mapping["message_field_name"])
+    for parameter in _parameters(document, operation):
+        # A request fills only query parameters, and no header or cookie.
+        if parameter.get("required") is True and not (
+            parameter.get("in") == "query" and parameter["name"] in query
+        ):
             return False
-    return required <= filled
+    if in_query:
+        request_body = _resolved(operation.get("requestBody"), document)
+        return not (
+            isinstance(request_body, dict) and request_body.get("required") is True
+        )
+    return set(_body_schema(document, operation).get("required") or []) <= body
 
 
 def _query_mapping(document: dict, path: str, operation: dict) -> dict | None:
-    """The mapping of a message in the query string, with the session id beside it."""
-    names = [parameter["name"] for parameter in _query_parameters(document, operation)]
+    """The mapping of a message in the query string, with the session id beside it; both are text."""
+    names = [
+        parameter["name"]
+        for parameter in _parameters(document, operation)
+        if parameter.get("in") == "query"
+        # OpenAPI 3 types a parameter in its schema, and Swagger 2 on the parameter itself.
+        and _is_string(_resolved(parameter.get("schema", parameter), document))
+    ]
     message = _first_named(names, _MESSAGE_FIELD_NAMES)
     if message is None:
         return None
@@ -136,12 +140,14 @@ def _body_message(schema: dict, properties: dict, strings: list[str]) -> str | N
 
 
 def _body_schema(document: dict, operation: dict) -> dict:
-    """The schema of the operation's JSON request body, or of its first media type."""
+    """The schema of the operation's JSON request body, which is the body a mapped request sends; empty for a route that takes none."""
     body = _resolved(operation.get("requestBody"), document)
     content = body.get("content") if isinstance(body, dict) else None
-    if not isinstance(content, dict) or not content:
+    if not isinstance(content, dict):
         return {}
-    media_type = next((key for key in content if "json" in key), next(iter(content)))
+    media_type = next((key for key in content if "json" in key), None)
+    if media_type is None:
+        return {}
     media = content[media_type]
     schema = (
         _resolved(media.get("schema"), document) if isinstance(media, dict) else None

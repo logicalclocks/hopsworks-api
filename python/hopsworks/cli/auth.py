@@ -98,7 +98,7 @@ def login(
         internal: When True, call ``hopsworks.login()`` with no args so the
             SDK reads its in-pod credentials from environment variables.
         hostname_verification: Whether to verify Hopsworks' TLS certificate; False skips verification (the SDK default).
-            Outside a pod it also wins over ``HOPSWORKS_HOSTNAME_VERIFICATION`` for this login.
+            It also wins over ``HOPSWORKS_HOSTNAME_VERIFICATION`` for this login, inside a pod too.
         ca_bundle: A CA bundle (PEM) to verify the certificate against, as ``hopsworks.login(trust_store_path=...)`` takes it.
 
     Returns:
@@ -116,7 +116,7 @@ def login(
     if ca_bundle:
         kwargs["trust_store_path"] = ca_bundle
     try:
-        with _hostname_verification_env(None if internal else hostname_verification):
+        with _hostname_verification_env(hostname_verification):
             connected = _quiet_login(hopsworks, kwargs)
     except HopsworksSSLClientError as exc:
         if internal:
@@ -168,6 +168,30 @@ def _endpoint(host: str) -> tuple[str, str | None, int]:
     return parsed.scheme, parsed.hostname, port
 
 
+def _connection_endpoint(host: str) -> tuple[str, str | None, int]:
+    """The endpoint the SDK connects to for `host`: ``hopsworks.login()`` replaces port 443 with ``HOPSWORKS_PORT``."""
+    scheme, hostname, port = _endpoint(host)
+    if port == 443 and "HOPSWORKS_PORT" in os.environ:
+        port = int(os.environ["HOPSWORKS_PORT"])
+    return scheme, hostname, port
+
+
+def connection_host(host: str) -> str:
+    """`host` with the port the SDK connects to, when ``HOPSWORKS_PORT`` replaces its own.
+
+    Args:
+        host: Raw or normalized host string.
+
+    Returns:
+        `host`, or its scheme, hostname and the replacing port.
+    """
+    scheme, hostname, port = _connection_endpoint(host)
+    if port == _endpoint(host)[2]:
+        return host
+    netloc = f"[{hostname}]" if ":" in (hostname or "") else hostname
+    return f"{scheme}://{netloc}:{port}"
+
+
 def _check_mounted_credentials(
     internal: bool, host: str | None, api_key: str | None
 ) -> None:
@@ -189,9 +213,7 @@ def _external_options(
 
     ``HOPSWORKS_TRUST_STORE_PATH`` wins over ``ca_bundle``, as it does in ``hopsworks.login()``.
     """
-    _, hostname, port = _endpoint(host)
-    if port == 443 and "HOPSWORKS_PORT" in os.environ:
-        port = int(os.environ["HOPSWORKS_PORT"])
+    _, hostname, port = _connection_endpoint(host)
     return {
         "host": hostname,
         "port": port,

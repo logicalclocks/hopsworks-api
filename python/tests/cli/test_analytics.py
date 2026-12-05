@@ -1283,11 +1283,12 @@ def test_directory_cleanup_failure_preserves_registry_and_can_be_retried(
     target = _layer_dir(tmp_path, {"layer": {"kind": "silver"}})
     with monkeypatch.context() as patch:
 
-        def fail(path):
-            (path / "system.yaml").unlink()
+        def refuse(path):
+            # The record is gone by the last step, which removes the directory itself.
+            assert not (path / "system.yaml").exists()
             raise PermissionError("directory busy")
 
-        patch.setattr(analytics.shutil, "rmtree", fail)
+        patch.setattr(type(target), "rmdir", refuse)
         failed, events = _delete(patch, target, {}, ["--assets"])
     assert failed.exit_code != 0
     assert "directory busy" in failed.output

@@ -382,6 +382,9 @@ def _time_ticks(series: Any) -> tuple[Any, Any, str]:
     import pyarrow as pa
 
     times = series.array.__arrow_array__()
+    if pa.types.is_date(times.type):
+        # A date32 counts days and a date64 milliseconds, at midnight UTC.
+        times = times.cast(pa.timestamp("ms"))
     missing = times.is_null().to_numpy(zero_copy_only=False)
     ticks = times.cast(pa.int64()).fill_null(0).to_numpy()
     return ticks, missing, times.type.unit
@@ -478,7 +481,8 @@ def _with_nested_as_json(frame: Any) -> Any:
             for value in series
         ]
         for name, series in frame.items()
-        if series.dtype == object and any(isinstance(value, nested) for value in series)
+        if (series.dtype == object or _is_arrow_nested(series.dtype))
+        and any(isinstance(value, nested) for value in series)
     }
     if not converted:
         return frame
@@ -486,6 +490,16 @@ def _with_nested_as_json(frame: Any) -> Any:
     for name, values in converted.items():
         texts[name] = values
     return texts
+
+
+def _is_arrow_nested(dtype: Any) -> bool:
+    """Whether `dtype` is an Arrow list, map or struct, whose values pandas yields as lists and dicts."""
+    arrow_type = getattr(dtype, "pyarrow_dtype", None)
+    if arrow_type is None:
+        return False
+    import pyarrow as pa
+
+    return pa.types.is_nested(arrow_type)
 
 
 def _column_kind(series: Any) -> str:
@@ -530,8 +544,6 @@ def _encode_chunk(chunk: Any, kinds: set[str], names: list[str], lines: bool) ->
 def _write_frame_json(frame: Any, path: Path | TextIO, *, lines: bool) -> None:
     """Write JSON in batches, preserving exact numbers and fractional milliseconds."""
     names = _record_columns(frame)
-    frame = _with_shortest_floats(_with_whole_millis(frame))
-    kinds = _column_kinds(frame)
     separator = "\n" if lines else ","
     destination = (
         path.open("w", encoding="utf-8")
@@ -542,8 +554,10 @@ def _write_frame_json(frame: Any, path: Path | TextIO, *, lines: bool) -> None:
         if not lines:
             stream.write("[")
         for offset in range(0, len(frame), _CHUNK_ROWS):
+            # Converted a chunk at a time, so the copies a conversion makes are of one chunk.
             chunk = frame.iloc[offset : offset + _CHUNK_ROWS]
-            text = _encode_chunk(chunk, kinds, names, lines)
+            chunk = _with_shortest_floats(_with_whole_millis(chunk))
+            text = _encode_chunk(chunk, _column_kinds(chunk), names, lines)
             if offset:
                 stream.write(separator)
             stream.write(text)
@@ -669,6 +683,9 @@ def _restored_type(inferred: Any, declared: Any) -> Any:
         )
     if pa.types.is_list(inferred) and pa.types.is_list(declared):
         return pa.list_(_restored_type(inferred.value_type, declared.value_type))
+    # Pandas holds a map as its key and value pairs, which Arrow infers as a list of lists.
+    if pa.types.is_map(declared) and pa.types.is_list(inferred):
+        return declared
     if pa.types.is_nested(inferred):
         return inferred
     return declared

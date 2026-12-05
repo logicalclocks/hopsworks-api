@@ -15,6 +15,7 @@ import contextlib
 import os
 import shlex
 import subprocess
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -345,9 +346,8 @@ def _same_repository(
 
     if other_origin.rstrip("/") == origin.rstrip("/"):
         return True
-    return teardown.may_be_same_repository(
-        teardown.git_repository(other_origin), repository
-    )
+    # Only the same repository is read from this checkout: one that may be it on a host that ignores case may also be another.
+    return teardown.same_repository(teardown.git_repository(other_origin), repository)
 
 
 def _peer_directory(
@@ -367,19 +367,90 @@ def _peer_directory(
     return _local_dir(other)
 
 
-def _manifest_of(other: dict, other_directory: Path | None) -> Path | str | None:
-    """Where another system's system.yaml is: here, in HopsFS, or None in a repository not checked out here."""
+@dataclass(frozen=True)
+class _Committed:
+    """A system.yaml as a commit of a checkout holds it."""
+
+    root: Path
+    ref: str
+    path: str
+
+    def __str__(self) -> str:
+        return f"{self.ref}:{self.path}"
+
+
+def _manifest_of(
+    other: dict, other_directory: Path | None, root: Path | None = None
+) -> Path | _Committed | str | None:
+    """Where another system's system.yaml is: committed in this checkout, here, in HopsFS, or None in a repository not checked out here.
+
+    In this checkout the work tree may hold another branch's copy, so it is read only when no commit holds one.
+    """
+    in_checkout = (
+        root is not None
+        and other_directory is not None
+        and (other_directory == root or root in other_directory.parents)
+    )
+    committed = _committed_manifest(root, other_directory) if in_checkout else None
+    if committed is not None:
+        return committed
     if other_directory is not None:
         return other_directory / "system.yaml"
     location = str(other.get("pathToCode") or "").rstrip("/")
     return f"{location}/system.yaml" if location.startswith("/Projects/") else None
 
 
-def _read_manifest(manifest: Path | str) -> str | None:
-    """The text of `manifest`, a local file or a HopsFS one read through the REST API; None when there is none."""
+def _committed_manifest(root: Path, directory: Path) -> _Committed | None:
+    """Where the system.yaml of the system in `directory` is committed in the checkout at `root`, None when no commit holds one.
+
+    The Factory gives each system its own branch, `hops/<slug>` and later `hops/<slug>/<date>-<instruction>`, so the work tree may hold another branch's copy of it, or none.
+    The newest of the system's branches holds its system.yaml; once they are merged and gone, the default branch does: the remote's, or `main` in a repository without a remote.
+    """
+    path = (directory / "system.yaml").relative_to(root).as_posix()
+    slug = directory.name
+    own = [
+        f"refs/heads/hops/{slug}",
+        f"refs/heads/hops/{slug}/*",
+        f"refs/remotes/*/hops/{slug}",
+        f"refs/remotes/*/hops/{slug}/*",
+    ]
+    for patterns in (own, ["refs/remotes/origin/HEAD", "refs/heads/main"]):
+        for ref in _git_lines(
+            root,
+            "for-each-ref",
+            "--sort=-committerdate",
+            "--format=%(refname)",
+            *patterns,
+        ):
+            if _git_lines(root, "cat-file", "-t", f"{ref}:{path}") == ["blob"]:
+                return _Committed(root, ref, path)
+    return None
+
+
+def _git_lines(root: Path, *args: str) -> list[str]:
+    """The lines git prints for `args` in the checkout at `root`, none when it fails."""
+    result = subprocess.run(
+        ["git", "-C", str(root), *args],
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    return result.stdout.splitlines() if result.returncode == 0 else []
+
+
+def _read_manifest(manifest: Path | _Committed | str) -> str | None:
+    """The text of `manifest`, committed in a checkout, a local file or a HopsFS one read through the REST API; None when there is none."""
     from hopsworks.cli import teardown
     from hopsworks_common.core import dataset_api
 
+    if isinstance(manifest, _Committed):
+        result = subprocess.run(
+            ["git", "-C", str(manifest.root), "show", str(manifest)],
+            capture_output=True,
+            check=True,
+        )
+        return result.stdout.decode("utf-8")
     if isinstance(manifest, Path):
         try:
             return manifest.read_text("utf-8")
@@ -395,7 +466,11 @@ def _read_manifest(manifest: Path | str) -> str | None:
 
 
 def _peer_doc(
-    other: dict, slug: str, other_directory: Path | None, removing: Path | None
+    other: dict,
+    slug: str,
+    other_directory: Path | None,
+    removing: Path | None,
+    root: Path | None = None,
 ) -> dict | None:
     """Another system's system.yaml, None when there is none to read.
 
@@ -412,13 +487,19 @@ def _peer_doc(
             f"{removing} also holds the registered system {other.get('name') or slug} "
             f"(id {other.get('id')}) at {other_directory}."
         )
-    manifest = _manifest_of(other, other_directory)
+    manifest = _manifest_of(other, other_directory, root)
     if manifest is None:
         return None
     try:
         text = _read_manifest(manifest)
         doc = None if text is None else yaml.safe_load(text)
-    except (OSError, UnicodeError, yaml.YAMLError, RestAPIError) as exc:
+    except (
+        OSError,
+        UnicodeError,
+        yaml.YAMLError,
+        RestAPIError,
+        subprocess.CalledProcessError,
+    ) as exc:
         raise click.ClickException(
             f"Cannot verify the assets of {slug} (id {other.get('id')}): "
             f"cannot read {manifest}: {exc}"
@@ -459,7 +540,7 @@ def _other_systems(
             continue
         other_origin = str(other.get("pathToCode") or "").partition(_GIT_DIRECTORY)[0]
         other_directory = _peer_directory(other, root, origin, repository)
-        doc = _peer_doc(other, _entry_slug(other), other_directory, removing)
+        doc = _peer_doc(other, _entry_slug(other), other_directory, removing, root)
         slug = _peer_slug(other, doc, other_directory)
         key = slug if slug not in peers else f"{slug} (id {other.get('id')})"
         peers[key] = other_origin, doc

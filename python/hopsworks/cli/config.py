@@ -68,7 +68,7 @@ class HopsConfig:
     rather than the default. ``hops sql`` reads it to verify the Trino coordinator
     by default while still honouring an explicit ``--no-verify``; the REST/login
     path always uses ``hostname_verification`` directly and stays off by default.
-    ``saved_host`` is the host of the saved login, and ``from_saved`` names the fields that still hold its values, rather than a flag's or the environment's.
+    ``saved_host`` is the host of the saved login, and ``saved`` holds its values of the fields no flag or environment variable set; they apply while the host in use is ``saved_host``.
     ``saved_hostname_verification`` is the setting ``save()`` writes: the saved one, or the one ``hops login`` was given.
     The environment and the root flag change ``hostname_verification`` for one run only.
     """
@@ -85,7 +85,7 @@ class HopsConfig:
     hostname_verification_explicit: bool = False
     saved_hostname_verification: bool | None = None
     saved_host: str | None = None
-    from_saved: set[str] = dataclasses.field(default_factory=set)
+    saved: dict[str, Any] = dataclasses.field(default_factory=dict)
 
     def use_host(self, host: str | None) -> None:
         """Point at ``host``, without the saved login's key, project and ids when the login is another cluster's.
@@ -96,10 +96,9 @@ class HopsConfig:
             host: The host to use.
         """
         self.host = host
-        if self.on_another_host():
-            for name in self.from_saved:
-                setattr(self, name, None)
-            self.from_saved = set()
+        another = self.on_another_host()
+        for name, value in self.saved.items():
+            setattr(self, name, None if another else value)
 
     def on_another_host(self) -> bool:
         """Whether the host in use is not the saved login's.
@@ -107,8 +106,13 @@ class HopsConfig:
         Returns:
             True when both are set and name different clusters.
         """
+        from hopsworks.cli import auth
+
+        # The saved host names the port its key was used with, `HOPSWORKS_PORT` included.
         return bool(
-            self.host and self.saved_host and not _same_host(self.host, self.saved_host)
+            self.host
+            and self.saved_host
+            and auth._connection_endpoint(self.host) != auth._endpoint(self.saved_host)
         )
 
     def override(self, name: str, value: Any) -> None:
@@ -119,7 +123,7 @@ class HopsConfig:
             value: Its value.
         """
         setattr(self, name, value)
-        self.from_saved.discard(name)
+        self.saved.pop(name, None)
 
     def mode(self) -> str:
         """Describe which auth mode the CLI is operating in.
@@ -145,12 +149,6 @@ class HopsConfig:
         if not self.host:
             return False
         return bool(self.api_key)
-
-
-def _same_host(left: str, right: str) -> bool:
-    from hopsworks.cli import auth
-
-    return auth._endpoint(left) == auth._endpoint(right)
 
 
 def _detect_internal() -> tuple[bool, str | None]:
@@ -359,8 +357,10 @@ def load(
         cfg.project_id = file_data.get("project_id")
         cfg.feature_store_id = file_data.get("feature_store_id")
         cfg.saved_host = cfg.host
-        cfg.from_saved = {
-            name for name in _CLUSTER_FIELDS if getattr(cfg, name) is not None
+        cfg.saved = {
+            name: getattr(cfg, name)
+            for name in _CLUSTER_FIELDS
+            if getattr(cfg, name) is not None
         }
         if "hostname_verification" in file_data:
             cfg.hostname_verification = bool(file_data.get("hostname_verification"))
@@ -426,8 +426,10 @@ def save(cfg: HopsConfig, profile: str = "default") -> None:
         cfg: The config object to persist.
         profile: TOML table to write into.
     """
+    from hopsworks.cli import auth
+
     values = {
-        "host": cfg.host,
+        "host": auth.connection_host(cfg.host) if cfg.host else None,
         "api_key": cfg.api_key,
         "api_key_name": cfg.api_key_name,
         "project": cfg.project,

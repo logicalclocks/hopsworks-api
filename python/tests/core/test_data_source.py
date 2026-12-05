@@ -472,12 +472,12 @@ class TestDataSourceApiInferMetadata:
         ("names", "sent"),
         [
             (["id", "status"], {"id": ["17", None], "status": ["active", "pending"]}),
-            # Two features with one name take the cells of that name in order.
-            (["id", "ID"], {"id": ["17", None], "ID": [None, None]}),
+            # The one cell of a name two features share is of either.
+            (["id", "ID"], {"id": [None, None], "ID": [None, None]}),
             (
                 ["id", "ID", "status"],
                 {
-                    "id": ["17", None],
+                    "id": [None, None],
                     "ID": [None, None],
                     "status": ["active", "pending"],
                 },
@@ -507,6 +507,37 @@ class TestDataSourceApiInferMetadata:
 
         body = json.loads(rest._send_request.call_args.kwargs["data"])
         assert {c["name"]: c["values"] for c in body["columns"]} == sent
+
+    def test_infer_metadata_samples_columns_of_one_name_only_where_a_row_holds_each(
+        self,
+    ):
+        preview_data = dsd.DataSourceData(
+            features=[
+                feature.Feature(name="customer id", type="string"),
+                feature.Feature(name="customer_id", type="string"),
+            ],
+            preview=[
+                {
+                    "values": [
+                        {"value0": "customer id", "value1": "A"},
+                        {"value0": "customer_id", "value1": "B"},
+                    ]
+                },
+                {"values": [{"value0": "customer id", "value1": "C"}]},
+                {"values": [{"value0": "customer_id", "value1": "D"}]},
+            ],
+        )
+        rest = MagicMock(_project_id=1)
+        rest._send_request.return_value = {"features": [], "suggestedPrimaryKey": []}
+
+        with patch("hsfs.core.data_source_api.client._get_instance", return_value=rest):
+            data_source_api.DataSourceApi()._infer_metadata(MagicMock(), preview_data)
+
+        body = json.loads(rest._send_request.call_args.kwargs["data"])
+        assert [c["values"] for c in body["columns"]] == [
+            ["A", None, None],
+            ["B", None, None],
+        ]
 
     def _make_rest_api_error(
         self, error_code: int, usr_msg: str | None = None

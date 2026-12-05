@@ -59,12 +59,18 @@ def _prefer_host_scheme(web_url: str, host: str) -> str:
     from that, so the CLI would print an http link to a cluster the user
     reached over https (the browser then redirects, and the page's service
     worker fails on the mixed origin).
+    The ingress names the server without a port, or with the one of ``host``.
     """
     web = urllib.parse.urlsplit(web_url)
     wanted = urllib.parse.urlsplit(host)
-    if web.netloc != wanted.netloc or web.scheme == wanted.scheme:
+    _, _, port = auth._endpoint(host)
+    if (
+        web.scheme == wanted.scheme
+        or web.hostname != wanted.hostname
+        or web.port not in (None, port)
+    ):
         return web_url
-    return urllib.parse.urlunsplit((wanted.scheme,) + web[1:])
+    return urllib.parse.urlunsplit((wanted.scheme, wanted.netloc) + web[2:])
 
 
 def _open_browser(url: str, headless: bool) -> bool:
@@ -324,9 +330,10 @@ def setup_cmd(
     ):
         insecure = True
     # A key is checked through hopsworks.login(), under the setting --verify,
-    # HOPSWORKS_HOSTNAME_VERIFICATION or the saved config gives, unless --insecure.
+    # HOPSWORKS_HOSTNAME_VERIFICATION or the saved config gives, and against
+    # --ca-bundle as the token flow is, unless --insecure.
     verification = (shared if shared is not None else cfg).hostname_verification
-    verification = verification and not insecure
+    verification = (verification or bool(ca_bundle)) and not insecure
 
     if cfg.internal:
         _handle_internal(cfg, no_scaffold)

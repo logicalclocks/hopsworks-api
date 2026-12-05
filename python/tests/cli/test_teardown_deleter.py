@@ -503,6 +503,7 @@ def test_no_code_directory_is_already_gone():
 
 def test_a_failed_code_delete_that_kept_the_record_raises(tmp_path, monkeypatch):
     (tmp_path / "system.yaml").write_text("system: {}\n")
+    (tmp_path / ".git").mkdir()
     monkeypatch.setattr(
         teardown.shutil, "rmtree", mock.Mock(side_effect=PermissionError("busy"))
     )
@@ -530,6 +531,54 @@ def test_a_code_delete_that_fails_part_way_keeps_the_checkout(tmp_path, monkeypa
     assert (tmp_path / ".git" / "config").is_file()
     assert (tmp_path / "system.yaml").is_file()
     monkeypatch.setattr(teardown.shutil, "rmtree", rmtree)
+    assert teardown.delete_code(tmp_path) == "deleted"
+    assert not tmp_path.exists()
+
+
+def test_no_build_starts_while_the_code_is_deleted(tmp_path, monkeypatch):
+    """The build lease goes last, so no build writes into the directory while it is deleted."""
+    from hopsworks.cli import system_doc
+
+    (tmp_path / "system.yaml").write_text("system: {}\n")
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "pipelines").mkdir()
+    rmtree = teardown.shutil.rmtree
+    builds = []
+
+    def start_a_build_then_remove(path, *args, **kwargs):
+        try:
+            system_doc.acquire(tmp_path, token="")
+            builds.append(f"started during {path.name}")
+        except system_doc.LeaseHeld:
+            builds.append(f"refused during {path.name}")
+        rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(teardown.shutil, "rmtree", start_a_build_then_remove)
+    with system_doc.holding(tmp_path):
+        assert teardown.delete_code(tmp_path) == "deleted"
+    assert sorted(builds) == ["refused during .git", "refused during pipelines"]
+
+
+def test_a_file_written_during_the_delete_keeps_the_checkout_for_a_retry(
+    tmp_path, monkeypatch
+):
+    (tmp_path / "system.yaml").write_text("system: {}\n")
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "config").write_text('[remote "origin"]\n')
+    (tmp_path / "pipeline.py").write_text("x")
+    remove = teardown._remove
+
+    def remove_then_log(path):
+        remove(path)
+        if path.name == "pipeline.py":
+            (tmp_path / "build.log").write_text("late")
+
+    monkeypatch.setattr(teardown, "_remove", remove_then_log)
+    with pytest.raises(OSError, match="holds build.log, written while it was deleted"):
+        teardown.delete_code(tmp_path)
+    assert (tmp_path / ".git" / "config").is_file()
+    assert (tmp_path / "system.yaml").is_file()
+    monkeypatch.setattr(teardown, "_remove", remove)
     assert teardown.delete_code(tmp_path) == "deleted"
     assert not tmp_path.exists()
 

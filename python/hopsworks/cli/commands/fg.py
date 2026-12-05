@@ -818,7 +818,8 @@ def fg_create_external(
     type=click.Choice(list(_EPOCH_UNITS)),
     help="The unit of epoch numbers in timestamp and date columns, such as ms for a file "
     "the CLI exported; by default each column's is the first unit that holds every one, "
-    "and a column of milliseconds after 2262 or before 1677 needs it. "
+    "and a date column of milliseconds after 2262 or before 1677 needs it, "
+    "while a timestamp holds only the years 1677 to 2262. "
     "With it, a number in such a column is an epoch number also when written as text, "
     "as in a CSV file, where 2000 is otherwise the year 2000.",
 )
@@ -965,13 +966,20 @@ def _conform_to_schema(df: Any, fg: Any, epoch_unit: str | None = None) -> Any:
 
 
 def _check_dimension(column: str, vectors: Any, dimension: int | None) -> None:
-    """Refuse a vector whose length is not its embedding's dimension, since the vector index drops its row."""
+    """Refuse a vector whose length is not its embedding's dimension, or that holds a null, since the vector index drops its row."""
     if dimension is None:
         return
     for vector in vectors:
-        if vector is not None and len(vector) != dimension:
+        if _is_missing(vector):
+            continue
+        if len(vector) != dimension:
             raise click.ClickException(
                 f"Column '{column}' holds a vector of {len(vector)} values; its embedding takes {dimension}."
+            )
+        # A NumPy vector holds no null; one with a null is a list.
+        if isinstance(vector, list) and any(element is None for element in vector):
+            raise click.ClickException(
+                f"Column '{column}' holds a vector with a null; its embedding takes {dimension} numbers."
             )
 
 
@@ -1007,12 +1015,12 @@ def _as_feature_type(
     if feature_type == "string":
         return pd.Series(each(_text), index=values.index, dtype=object)
     if feature_type in ("timestamp", "date"):
-        texts = _timestamp_texts(each(lambda value: value), epoch_unit)
+        texts = _timestamp_texts(each(lambda value: value), epoch_unit, feature_type)
         return _as_times(pd.Series(texts, index=values.index), feature_type)
     if feature_type.startswith("array<") and feature_type.endswith(">"):
         element_type = feature_type[len("array<") : -1]
         arrays = each(lambda value: _array(value, element_type, epoch_unit))
-        return pd.Series(arrays, index=values.index, dtype=object)
+        return _array_column(arrays, element_type, values.index)
     return values
 
 
@@ -1035,7 +1043,7 @@ def _array(value: Any, element_type: str, epoch_unit: str | None) -> Any:
     """An array feature's value: a JSON array, or its text as a CSV cell holds it, with each element of `element_type`.
 
     Elements of a type in `_NUMPY_ELEMENTS` make a NumPy array of that type, as the SDK takes an array<float> embedding.
-    Such an array holds no null.
+    Other arrays, and one of those types that holds a null, are lists of Python values, which the SDK's Avro writers take.
     """
     import numpy as np  # noqa: PLC0415 - numpy import cost is high
     import pandas as pd  # noqa: PLC0415 - pandas import cost is high
@@ -1052,12 +1060,45 @@ def _array(value: Any, element_type: str, epoch_unit: str | None) -> Any:
     elements = _as_feature_type(
         pd.Series(value, dtype=object), element_type, epoch_unit
     )
+    values = [_python_value(element) for element in elements]
     dtype = _NUMPY_ELEMENTS.get(element_type)
-    if dtype is None:
-        return [None if _is_missing(element) else element for element in elements]
-    if any(element is None for element in value):
-        raise ValueError(f"an array<{element_type}> holds no null")
-    return np.asarray(elements, dtype=dtype)
+    if dtype is None or any(element is None for element in values):
+        return values
+    return np.asarray(values, dtype=dtype)
+
+
+def _python_value(element: Any) -> Any:
+    """An array element as the SDK's Avro writers take it: None when missing, and a Python value for a NumPy one, such as the bool of a boolean column."""
+    import numpy as np  # noqa: PLC0415 - numpy import cost is high
+
+    if _is_missing(element):
+        return None
+    return element.item() if isinstance(element, np.generic) else element
+
+
+def _array_column(arrays: list[Any], element_type: str, index: Any) -> Any:
+    """A column of array values, which the SDK reads as an array of `element_type`.
+
+    Arrays of a type in `_NUMPY_ELEMENTS` are NumPy arrays, as the SDK takes an embedding.
+    A NumPy array holds no null, and the SDK's Avro writers convert none inside a list.
+    So a column where such an array holds a null, or lies inside another array, is an Arrow column of the declared type.
+    """
+    import pandas as pd  # noqa: PLC0415 - pandas import cost is high
+
+    depth, innermost = 0, element_type
+    while innermost.startswith("array<") and innermost.endswith(">"):
+        depth, innermost = depth + 1, innermost[len("array<") : -1]
+    dtype = _NUMPY_ELEMENTS.get(innermost)
+    numpy_rows = depth == 0 and not any(isinstance(array, list) for array in arrays)
+    if dtype is None or numpy_rows:
+        return pd.Series(arrays, index=index, dtype=object)
+    import pyarrow as pa  # noqa: PLC0415 - pyarrow import cost is high
+
+    arrow_type = pa.from_numpy_dtype(dtype)
+    for _ in range(depth + 1):
+        arrow_type = pa.list_(arrow_type)
+    column = pa.array(arrays, type=arrow_type)
+    return pd.Series(pd.arrays.ArrowExtensionArray(column), index=index)
 
 
 def _float_vector(value: list[Any], element_type: str) -> Any:
@@ -1259,20 +1300,31 @@ def _epoch_number(value: Any, unit: str | None) -> Decimal | None:
     return None
 
 
-def _timestamp_texts(values: list[Any], unit: str | None = None) -> list[str | None]:
+def _timestamp_texts(
+    values: list[Any], unit: str | None = None, feature_type: str = "timestamp"
+) -> list[str | None]:
     """The timestamps of a column as ISO 8601 text, None where one is missing.
 
     The epoch numbers of a column are read in `unit`, or without one in the unit `_guessed_scale` finds.
     Numbers are converted with their written digits, so a fraction of a millisecond is not rounded.
+    A date column holds the days of the years 1 to 9999, and a timestamp column only the times pandas holds.
     """
+    import pandas as pd  # noqa: PLC0415 - pandas import cost is high
+
     numbers = {
         index: number
         for index, value in enumerate(values)
         if (number := _epoch_number(value, unit)) is not None
     }
     scale = _EPOCH_UNITS[unit] if unit else _guessed_scale(list(numbers.values()))
-    if not _all_within(numbers.values(), scale, _DATETIME_RANGE):
-        raise ValueError("its epoch numbers are out of range for a timestamp")
+    if feature_type == "date":
+        bounds, years = _DATETIME_RANGE, "1 to 9999"
+    else:
+        bounds, years = (pd.Timestamp.min.value, pd.Timestamp.max.value), "1677 to 2262"
+    if not _all_within(numbers.values(), scale, bounds):
+        raise ValueError(
+            f"its epoch numbers are out of range for a {feature_type}, which holds the years {years}"
+        )
     texts: list[str | None] = []
     for index, value in enumerate(values):
         if index in numbers:
@@ -1834,32 +1886,64 @@ def _build_features(spec: str | None) -> list[Any]:
     """Parse ``--features`` into a list of SDK ``Feature`` objects.
 
     Args:
-        spec: ``name:type`` pairs separated by commas, or None.
+        spec: ``name:type[:description]`` items separated by commas, or None.
+            A comma or colon inside a type's brackets, as in ``map<string,string>``, ``decimal(10,2)`` or ``struct<a:int>``, belongs to the type.
+            A description runs to the next comma, so it may hold colons but no comma.
 
     Returns:
         A list of ``hsfs.feature.Feature`` instances.
+
+    Raises:
+        click.BadParameter: An item has no type, or its type's brackets are not closed.
     """
     if not spec:
         return []
     from hsfs.feature import Feature  # noqa: PLC0415
 
     out = []
-    for item in spec.split(","):
-        item = item.strip()
-        if not item:
-            continue
-        if ":" not in item:
+    rest = spec.lstrip(", ")
+    while rest:
+        name, colon, rest = rest.partition(":")
+        if not colon or "," in name:
             raise click.BadParameter(
-                f"Feature '{item}' must be 'name:type[:description]'.",
+                f"Feature '{name.split(',')[0].strip()}' must be 'name:type[:description]'.",
                 param_hint="--features",
             )
-        # name:type[:description]; the description (optional) is everything
-        # after the second colon, so it may contain colons but not a comma,
-        # which separates items. CLI-expressible types carry no inner colon.
-        col, dtype, *desc = item.split(":", 2)
-        description = desc[0].strip() if desc else None
-        out.append(Feature(col.strip(), dtype.strip(), description=description or None))
+        dtype, rest = _leading_type(rest)
+        description = None
+        if rest.startswith(":"):
+            description, _, rest = rest[1:].partition(",")
+        out.append(
+            Feature(
+                name.strip(),
+                dtype.strip(),
+                description=(description or "").strip() or None,
+            )
+        )
+        rest = rest.lstrip(", ")
     return out
+
+
+def _leading_type(text: str) -> tuple[str, str]:
+    """The type that starts `text`, up to a comma or colon outside its brackets, and the text after it."""
+    depth, end = 0, len(text)
+    for index, char in enumerate(text):
+        if char in "<(":
+            depth += 1
+        elif char in ">)":
+            depth -= 1
+        elif char in ",:" and depth == 0:
+            end = index
+            break
+        if depth < 0:
+            end = index + 1
+            break
+    if depth:
+        raise click.BadParameter(
+            f"Type '{text[:end].strip()}' does not match its brackets.",
+            param_hint="--features",
+        )
+    return text[:end], text[end:]
 
 
 def _build_embedding(spec: str) -> tuple[Any, Any]:
@@ -1906,7 +1990,8 @@ def _generate_dataframe(fg: Any, n: int) -> Any:
     """Build a synthetic DataFrame matching the feature group schema.
 
     Values are drawn from simple distributions keyed by the declared SDK type
-    so that an ``insert`` smoke-test does not require real data.
+    so that an ``insert`` smoke-test does not require real data, and each column
+    is converted to its declared type as the rows of a file are.
 
     Args:
         fg: Feature group with a populated ``features`` list.
@@ -1925,9 +2010,7 @@ def _generate_dataframe(fg: Any, n: int) -> Any:
             continue
         dtype = str(getattr(feat, "type", "") or "").lower()
         values = [_synth_value(dtype, i, dimensions.get(name, 3)) for i in range(n)]
-        if dtype.startswith("array<"):
-            values = _as_feature_type(pd.Series(values, dtype=object), dtype)
-        data[name] = values
+        data[name] = _as_feature_type(pd.Series(values, dtype=object), dtype)
     return pd.DataFrame(data)
 
 
@@ -1936,8 +2019,11 @@ def _synth_value(dtype: str, i: int, size: int = 3) -> Any:
     if dtype.startswith("array<"):
         element_type = dtype[len("array<") : -1]
         return [_synth_value(element_type, i) for _ in range(size)]
-    if "bigint" in dtype or dtype.startswith("int"):
-        return i + 1
+    if dtype in _INTEGER_DTYPES:
+        import numpy as np  # noqa: PLC0415 - numpy import cost is high
+
+        # Within the range of the type, so a tinyint wraps after 127 rows.
+        return i % np.iinfo(_INTEGER_DTYPES[dtype].lower()).max + 1
     if "double" in dtype or "float" in dtype:
         return round(random.random() * 100, 2)  # noqa: S311 - synthetic data only
     if "bool" in dtype:

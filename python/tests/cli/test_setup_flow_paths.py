@@ -104,8 +104,9 @@ def test_a_ca_bundle_verifies_every_token_flow_request(monkeypatch, tmp_path):
     assert [kw["verify"] for _, kw in post.calls] == [str(bundle)] * 2
 
 
+@pytest.mark.parametrize("root", [[], ["--verify"]], ids=["ca-bundle", "verify"])
 @pytest.mark.parametrize("cached", [False, True], ids=["new-key", "cached-key"])
-def test_a_ca_bundle_verifies_the_key_check_too(monkeypatch, tmp_path, cached):
+def test_a_ca_bundle_verifies_the_key_check_too(monkeypatch, tmp_path, cached, root):
     bundle = tmp_path / "ca.pem"
     bundle.write_text("pem")
     if cached:
@@ -115,7 +116,7 @@ def test_a_ca_bundle_verifies_the_key_check_too(monkeypatch, tmp_path, cached):
     project.name = "demo"
     verify = mock.Mock(return_value=project)
     monkeypatch.setattr(setup_mod.auth, "verify", verify)
-    args = ["--verify", "setup", "--host", HOST, "--key-name", "k"]
+    args = [*root, "setup", "--host", HOST, "--key-name", "k"]
     args += ["--ca-bundle", str(bundle), "--no-scaffold"]
 
     result = CliRunner().invoke(cli, args)

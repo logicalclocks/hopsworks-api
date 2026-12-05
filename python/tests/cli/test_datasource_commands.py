@@ -553,6 +553,42 @@ def test_preview_json_refuses_columns_that_read_as_one_name(data_source, first):
     ) in result.output
 
 
+# Two documents, each with one of two fields whose names read as one feature name.
+SPARSE_CLASH = {
+    "features": [
+        {"name": "customer id", "type": "string"},
+        {"name": "customer_id", "type": "string"},
+    ],
+    "preview": {
+        "preview": [
+            {"values": [{"value0": "customer id", "value1": "A"}]},
+            {"values": [{"value0": "customer_id", "value1": "B"}]},
+        ]
+    },
+}
+
+
+def test_preview_json_refuses_columns_of_one_name_in_different_rows(data_source):
+    _listed(data_source, ("docs", DataSourceData.from_response_json(SPARSE_CLASH)))
+    result = invoke("--json", "datasource", "preview", "sf", "docs")
+    assert result.exit_code == 1
+    assert (
+        "Columns 'customer id' and 'customer_id' have the same name in JSON rows"
+    ) in result.output
+
+
+def test_preview_table_shows_no_cell_it_cannot_place_under_its_column(data_source):
+    """Either feature could be the one a document's field is of."""
+    _listed(data_source, ("docs", DataSourceData.from_response_json(SPARSE_CLASH)))
+    result = invoke("datasource", "preview", "sf", "docs")
+    assert result.exit_code == 0, result.output
+    assert "A" not in result.stdout.split() and "B" not in result.stdout.split()
+    assert (
+        "Columns 'customer id' and 'customer_id' have one feature name; "
+        "a row that holds only some of them shows none."
+    ) in " ".join(result.stderr.split())
+
+
 @pytest.mark.parametrize(
     ("failing", "message"),
     [

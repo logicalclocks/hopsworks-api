@@ -30,6 +30,14 @@ def test_a_non_object_error_body_falls_back_to_the_reason():
     ) == ("Hopsworks refused the request (HTTP 403): Forbidden")
 
 
+@pytest.mark.parametrize("field", ["error", "detail"])
+def test_a_model_servers_plain_error_keeps_its_message(field):
+    body = {field: "distance_km must be between 1 and 2000"}
+    assert _explain_rest_error(rest_error(400, body, reason="Bad Request")) == (
+        "Hopsworks refused the request (HTTP 400): distance_km must be between 1 and 2000"
+    )
+
+
 def test_a_missing_scope_error_without_scope_names_still_explains_the_fix():
     body = json.dumps({"errorCode": 320004, "usrMsg": "No valid scope found"})
     assert "needs an API key with a scope that yours does not have" in (
@@ -146,6 +154,53 @@ def test_login_to_another_host_never_sends_the_saved_key(tmp_home, monkeypatch, 
         "reports",
         None,
     )
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--host", "https://a.example", "login"],
+        ["login", "--host", "https://a.example"],
+    ],
+    ids=["root-host", "login-host"],
+)
+def test_login_to_the_saved_host_uses_the_saved_key_whatever_the_environment_names(
+    tmp_home, monkeypatch, args
+):
+    """The host flag replaces the host of HOPSWORKS_HOST wherever it is given."""
+    config.save(config.HopsConfig(host="https://a.example", api_key="a-key"))
+    monkeypatch.setenv("HOPSWORKS_HOST", "https://b.example")
+    project = mock.Mock()
+    project.name = "sales"
+    verify = mock.Mock(return_value=project)
+    monkeypatch.setattr(auth, "verify", verify)
+
+    result = CliRunner().invoke(cli, args)
+
+    assert result.exit_code == 0, result.output
+    verify.assert_called_once_with(
+        host="https://a.example",
+        api_key_value="a-key",
+        project=None,
+        hostname_verification=False,
+    )
+
+
+def test_login_through_another_port_never_sends_the_saved_key(tmp_home, monkeypatch):
+    """HOPSWORKS_PORT moves the SDK's connection off the port the key was saved for."""
+    config.save(config.HopsConfig(host="https://a.example", api_key="a-key"))
+    monkeypatch.setenv("HOPSWORKS_PORT", "444")
+    project = mock.Mock()
+    project.name = "sales"
+    verify = mock.Mock(return_value=project)
+    monkeypatch.setattr(auth, "verify", verify)
+
+    result = CliRunner().invoke(cli, ["login"], input="b-key\n")
+
+    assert result.exit_code == 0, result.output
+    assert verify.call_args.kwargs["api_key_value"] == "b-key"
+    saved = config.load()
+    assert (saved.host, saved.api_key) == ("https://a.example:444", "b-key")
 
 
 def test_a_command_on_another_host_names_the_saved_login(tmp_home):
