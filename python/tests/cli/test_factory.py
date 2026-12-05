@@ -5,8 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
+import click
 import pytest
 import yaml
 from click.testing import CliRunner
@@ -360,22 +362,14 @@ form:
       title: Documents
       collapsed: true
       fields:
-        - id: documents
-          type: list
-          label: Documents
-          item_label: Documents entry
-          fields:
-            - {id: path, type: text, label: Directory or file, required: true}
-            - {id: kinds, type: multichoice, label: What they are, required: true, options: [glossary, guide]}
-            - {id: scan, type: boolean, label: Scan PDF pages without text, default: false}
-            - {id: include, type: text, label: Only files matching}
-            - {id: exclude, type: text, label: Leave out files matching}
-            - {id: language, type: text, label: Language}
+        - {id: documents, type: files, label: Documents, options: [glossary, guide, both, other]}
+        - {id: documents_scan, type: boolean, label: Scan PDF pages without text, default: false}
+        - {id: documents_language, type: text, label: Language of the documents}
     - id: semantic
       title: Semantic project
       collapsed: true
       fields:
-        - {id: semantic_project, type: text, label: Semantic project name}
+        - {id: semantic_project, type: semantic_project, label: Semantic project}
         - {id: semantic_mode, type: choice, label: Builds served, default: FOLLOW, options: [FOLLOW, PINNED]}
     - id: models
       title: Models
@@ -419,25 +413,133 @@ def test_ontology_is_a_built_in_that_takes_the_planned_form():
     assert factory_spec.text_problems(ONTOLOGY) == []
 
 
-def test_an_ontology_needs_no_documents_and_each_entry_its_path_and_kinds():
+def test_an_ontology_needs_no_documents_and_each_item_its_path_and_kind():
     spec = yaml.safe_load(ONTOLOGY)
     named = {"slug": "sales-ontology"}
 
     assert factory_spec.answer_problems(spec, named) == []
     assert factory_spec.answer_problems(spec, {**named, "documents": []}) == []
-    guide = {"path": "Resources/handbooks", "kinds": ["guide"]}
-    assert factory_spec.answer_problems(spec, {**named, "documents": [guide]}) == []
+    chosen = [
+        {"path": "Resources/wwi_documents/wwi_glossary.pdf", "kind": "glossary"},
+        {
+            "path": "Resources/wwi_documents/wwi_handbook.md",
+            "dir": False,
+            "kind": "both",
+        },
+        {
+            "path": "Resources/wwi_documents/notices",
+            "dir": True,
+            "kind": "other",
+            "recursive": False,
+            "include": ["*.pdf"],
+            "exclude": ["*draft*"],
+        },
+    ]
+    assert factory_spec.answer_problems(spec, {**named, "documents": chosen}) == []
     assert factory_spec.answer_problems(
         spec,
         {
             **named,
-            "documents": [{"path": "Resources/codes.xlsx"}, {"kinds": ["manual"]}],
+            "documents": [
+                {"path": "Resources/wwi_documents/wwi_codes.xlsx"},
+                {"path": "Resources/wwi_documents/wwi_codes.xlsx", "kind": "manual"},
+                {"kind": "guide"},
+                {
+                    "path": "Resources/wwi_documents",
+                    "dir": True,
+                    "kind": "guide",
+                    "recursive": "no",
+                    "include": ["/Projects/demo/*.pdf", ""],
+                    "exclude": ["../*"],
+                },
+            ],
         },
     ) == [
-        "Documents 1: What they are is required.",
-        "Documents 2: Directory or file is required.",
-        "Documents 2: What they are must be some of glossary, guide.",
+        "Documents: choose what Resources/wwi_documents/wwi_codes.xlsx is, glossary, guide, both, other.",
+        "Documents: Resources/wwi_documents/wwi_codes.xlsx is chosen twice.",
+        "Documents: choose what Resources/wwi_documents/wwi_codes.xlsx is, glossary, guide, both, other.",
+        "Documents: an item is not a path in the project.",
+        "Documents: Resources/wwi_documents's recursive must be true or false.",
+        "Documents: Resources/wwi_documents: /Projects/demo/*.pdf is absolute; patterns match the path below the directory.",
+        "Documents: Resources/wwi_documents: a pattern is empty.",
+        "Documents: Resources/wwi_documents: ../* leaves the directory with ..",
     ]
+
+
+def test_documents_answered_before_files_fields_are_still_read():
+    spec = yaml.safe_load(ONTOLOGY)
+    old = [
+        {
+            "path": "Resources/wwi_documents",
+            "kinds": ["glossary", "guide"],
+            "scan": True,
+            "include": "*.pdf, *.docx",
+            "exclude": "drafts/*",
+            "language": "en",
+        },
+        {"path": "Resources/wwi_documents/wwi_codes.xlsx", "kinds": ["glossary"]},
+    ]
+    named = {"slug": "sales-ontology", "semantic_project": "orders_semantic"}
+
+    assert factory_spec.answer_problems(spec, {**named, "documents": old}) == []
+    assert [factory_spec.file_kind(item) for item in old] == ["both", "glossary"]
+    assert factory_spec.file_patterns(old[0]["include"]) == ["*.pdf", "*.docx"]
+    assert factory_spec.answer_problems(
+        spec,
+        {
+            **named,
+            "semantic_project": "Orders Semantic",
+            "documents": [
+                {"path": "Resources/wwi_documents", "kinds": ["other", "guide"]}
+            ],
+        },
+    ) == [
+        "Documents: choose what Resources/wwi_documents is, glossary, guide, both, other.",
+        "Semantic project: Orders Semantic must be lowercase letters, digits and underscores, starting with a letter.",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("value", "problem"),
+    [
+        (None, None),
+        ("", None),
+        ({"create": True}, None),
+        ({"create": True, "name": "orders_semantic"}, None),
+        ({"create": False, "name": "sales_semantic", "id": 2052}, None),
+        ({"create": False, "name": "sales_semantic"}, "name one of the project's"),
+        ({"create": False, "id": 2052}, "name one of the project's"),
+        ({"create": False, "name": "sales_semantic", "id": True}, "name one of"),
+        ({"create": "yes"}, "whether to create"),
+        ({"create": True, "name": "1orders"}, "must be lowercase letters"),
+        (["orders_semantic"], "whether to create"),
+    ],
+)
+def test_a_semantic_project_answer_is_a_new_one_or_one_of_the_projects(value, problem):
+    field = {"id": "semantic_project", "type": "semantic_project", "label": "S"}
+    found = factory_spec._field_problems(field, value, "S")
+    if problem is None:
+        assert found == []
+    else:
+        assert len(found) == 1 and problem in found[0], found
+
+
+@pytest.mark.parametrize("kind", ["files", "semantic_project"])
+def test_files_and_semantic_project_fields_are_top_level_only(kind):
+    field = f"{{id: inner, type: {kind}, label: Inner, options: [glossary]}}"
+    text = REVIEW.replace(
+        "{id: table, type: feature_group, label: Table, required: true}", field
+    )
+    assert f"cannot be a {kind} inside a list." in " ".join(
+        factory_spec.text_problems(text)
+    )
+
+
+def test_a_files_field_needs_options():
+    text = REVIEW.replace(
+        "{id: question, type: textarea,", "{id: question, type: files,"
+    )
+    assert any("options must be" in p for p in factory_spec.text_problems(text))
 
 
 def test_an_ontology_records_its_documents_and_reads_them_between_ingest_and_compile(
@@ -685,6 +787,540 @@ def test_run_asks_each_question_then_resumes_from_system_yaml(
         cli, ["factory", "run", "churn-review", "--preset", "q4"]
     )
     assert preset.exit_code != 0 and "this factory has none" in preset.output
+
+
+PICKER = """\
+apiVersion: hopsworks.ai/factory/v1
+kind: Factory
+name: doc-picker
+title: Documents and a semantic project
+form:
+  sections:
+    - id: basics
+      title: Basics
+      fields:
+        - {id: slug, type: slug, label: Name, required: true}
+        - {id: documents, type: files, label: Documents, options: [glossary, guide, both, other]}
+        - {id: semantic_project, type: semantic_project, label: Semantic project}
+phases:
+  - {key: build, label: Build}
+build:
+  instructions: Build it.
+"""
+
+
+def test_run_asks_for_files_and_a_semantic_project(tmp_path, monkeypatch, logged_in):
+    _recording(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        factory_api, "_get", lambda name, version=None: _definition(PICKER)
+    )
+    typed = [
+        "wwi-docs",
+        "y",  # add a file or directory
+        "Resources/wwi_documents/wwi_glossary.pdf",
+        "glossary",
+        "",  # a directory? no, the name has an extension
+        "y",
+        "Resources/wwi_documents/notices",
+        "other",
+        "",  # a directory? yes
+        "n",  # without its subdirectories
+        "*.pdf",
+        "*draft*, drafts/*",
+        "n",
+        "n",  # not a new semantic project
+        "sales_semantic",
+        "2052",
+    ]
+    done = CliRunner().invoke(
+        cli, ["factory", "run", "doc-picker"], input="\n".join(typed) + "\n"
+    )
+    assert done.exit_code == 0, done.output
+    doc = yaml.safe_load((tmp_path / "wwi-docs" / "system.yaml").read_text())
+    assert doc["requirements"] == {
+        "slug": "wwi-docs",
+        "documents": [
+            {"path": "Resources/wwi_documents/wwi_glossary.pdf", "kind": "glossary"},
+            {
+                "path": "Resources/wwi_documents/notices",
+                "kind": "other",
+                "dir": True,
+                "recursive": False,
+                "include": ["*.pdf"],
+                "exclude": ["*draft*", "drafts/*"],
+            },
+        ],
+        "semantic_project": {"create": False, "name": "sales_semantic", "id": 2052},
+    }
+    new = CliRunner().invoke(
+        cli,
+        ["factory", "run", "doc-picker"],
+        input="\n".join(["wwi-orders", "n", "y", "orders_semantic"]) + "\n",
+    )
+    assert new.exit_code == 0, new.output
+    doc = yaml.safe_load((tmp_path / "wwi-orders" / "system.yaml").read_text())
+    assert doc["requirements"] == {
+        "slug": "wwi-orders",
+        "semantic_project": {"create": True, "name": "orders_semantic"},
+    }
+
+
+def test_a_factory_can_require_platform_intelligence():
+    needs = PICKER.replace("title:", "requires: [platform_intelligence]\ntitle:", 1)
+    assert factory_spec.text_problems(needs) == []
+    for wrong in ("[github]", "platform_intelligence"):
+        assert any(
+            "requires must be a list" in p
+            for p in factory_spec.text_problems(
+                needs.replace("[platform_intelligence]", wrong)
+            )
+        )
+
+
+@pytest.mark.parametrize(("enabled", "refused"), [("false", True), ("true", False)])
+def test_a_factory_that_needs_platform_intelligence_runs_only_where_it_is_set_up(
+    tmp_path, monkeypatch, logged_in, enabled, refused
+):
+    from hopsworks_common.core import variable_api
+
+    _recording(monkeypatch, tmp_path)
+    needs = PICKER.replace("title:", "requires: [platform_intelligence]\ntitle:", 1)
+    monkeypatch.setattr(
+        factory_api, "_get", lambda name, version=None: _definition(needs)
+    )
+    asked = []
+    monkeypatch.setattr(
+        variable_api,
+        "VariableApi",
+        lambda: SimpleNamespace(
+            _get_variable=lambda name: asked.append(name) or enabled
+        ),
+    )
+
+    done = CliRunner().invoke(
+        cli,
+        ["factory", "run", "doc-picker", "--no-launch"],
+        input="\n".join(["wwi-docs", "n", "y", ""]) + "\n",
+    )
+
+    assert asked == ["platformIntelligenceEnabled"]
+    if refused:
+        assert done.exit_code != 0
+        assert "needs Platform Intelligence, which is not set up" in done.output
+        assert "Name" not in done.output
+        assert not (tmp_path / "wwi-docs").exists()
+    else:
+        assert done.exit_code == 0, done.output
+        assert (tmp_path / "wwi-docs" / "system.yaml").is_file()
+
+
+def _refusing(monkeypatch, status, code, message):
+    from hopsworks_common.client.exceptions import RestAPIError
+
+    response = mock.Mock(status_code=status, reason="refused", content=b"x")
+    response.json.return_value = {"errorCode": code, "usrMsg": message}
+
+    def refuse(ctx, target, name=None, factory=None):
+        raise RestAPIError("url", response)
+
+    monkeypatch.setattr(mlsystem, "register", refuse)
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_hopsworks_refusing_the_registration_is_said_in_plain_words(
+    tmp_path, monkeypatch, logged_in, existing
+):
+    _, launched = _recording(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        factory_api, "_get", lambda name, version=None: _definition(PICKER)
+    )
+    _refusing(
+        monkeypatch,
+        403,
+        factory.NEEDS_PLATFORM_INTELLIGENCE,
+        "This factory needs Platform Intelligence",
+    )
+    if existing:
+        (tmp_path / "wwi-docs" / "notes").mkdir(parents=True)
+
+    done = CliRunner().invoke(
+        cli,
+        ["factory", "run", "doc-picker"],
+        input="\n".join(["wwi-docs", "n", "y", ""]) + "\n",
+    )
+
+    assert done.exit_code != 0
+    assert (
+        "the factory doc-picker needs Platform Intelligence, which is not set up"
+        in done.output
+    )
+    assert "Metadata operation error" not in done.output
+    assert launched == []
+    # Nothing is left for a retry to resume past the registry's check.
+    assert not (tmp_path / "wwi-docs" / "system.yaml").exists()
+    assert (tmp_path / "wwi-docs" / "notes").is_dir() is existing
+    again = CliRunner().invoke(cli, ["factory", "run", "doc-picker", "wwi-docs"])
+    assert again.exit_code != 0
+    assert "no system 'wwi-docs'" in again.output
+
+
+def test_any_refusal_of_the_registration_leaves_nothing_recorded(
+    tmp_path, monkeypatch, logged_in
+):
+    _, launched = _recording(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        factory_api, "_get", lambda name, version=None: _definition(PICKER)
+    )
+    _refusing(
+        monkeypatch,
+        400,
+        150111,
+        "The factory version or definition digest does not match a stored definition",
+    )
+
+    done = CliRunner().invoke(
+        cli,
+        ["factory", "run", "doc-picker"],
+        input="\n".join(["wwi-docs", "n", "y", ""]) + "\n",
+    )
+
+    assert done.exit_code != 0
+    assert (
+        "Hopsworks refused to register wwi-docs, so it is not recorded: "
+        "The factory version or definition digest does not match"
+    ) in done.output
+    assert launched == []
+    assert not (tmp_path / "wwi-docs").exists()
+
+
+def test_a_registration_that_could_not_be_made_keeps_the_system_recorded(
+    tmp_path, monkeypatch, logged_in
+):
+    _, launched = _recording(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        factory_api, "_get", lambda name, version=None: _definition(PICKER)
+    )
+
+    def unplaced(ctx, target, name=None, factory=None):
+        raise click.ClickException(
+            f"{target} is neither in the project's HopsFS nor in a Git repository with an origin"
+        )
+
+    monkeypatch.setattr(mlsystem, "register", unplaced)
+    done = CliRunner().invoke(
+        cli,
+        ["factory", "run", "doc-picker"],
+        input="\n".join(["wwi-docs", "n", "y", ""]) + "\n",
+    )
+
+    assert done.exit_code == 0, done.output
+    assert "hops factory system register" in done.output
+    assert (tmp_path / "wwi-docs" / "system.yaml").is_file()
+    assert launched == ["/hops-factory-doc-picker wwi-docs"]
+
+
+OLDER = {
+    "slug": "wwi-docs",
+    "documents": [
+        {
+            "path": "Resources/wwi_documents",
+            "kinds": ["glossary", "guide"],
+            "scan": True,
+            "include": "*.pdf, *.docx",
+            "exclude": "drafts/*",
+            "language": "en",
+            "role_addresses": ["planering"],
+        },
+        {
+            "path": "Resources/wwi_documents/wwi_codes.xlsx",
+            "kinds": ["glossary"],
+            "scan": False,
+            "include": "*.xlsx",
+            "language": "sv",
+            "role_addresses": ["lager"],
+        },
+        {
+            "path": "Resources/wwi/orders.v2",
+            "kinds": ["other"],
+            "recursive": False,
+            "include": "*.md",
+            "exclude": "",
+        },
+    ],
+}
+
+
+@pytest.mark.parametrize(
+    ("semantic_project", "expected"),
+    [
+        ("sales_semantic", {"create": False, "name": "sales_semantic", "id": 2052}),
+        ("orders_semantic", {"create": True, "name": "orders_semantic"}),
+    ],
+)
+def test_reopening_older_answers_keeps_what_is_not_asked(
+    tmp_path, monkeypatch, semantic_project, expected
+):
+    _recording(monkeypatch, tmp_path)
+    older = {**OLDER, "semantic_project": semantic_project}
+    picker = (
+        PICKER
+        + f"presets:\n  - id: older\n    label: Older answers\n    answers: {json.dumps(older)}\n"
+    )
+    monkeypatch.setattr(
+        factory_api, "_get", lambda name, version=None: _definition(picker)
+    )
+    project = mock.Mock()
+    project.get_semantic_layer_api.return_value.get_project.side_effect = lambda name: (
+        SimpleNamespace(id=2052, name=name) if name == "sales_semantic" else None
+    )
+    monkeypatch.setattr(session, "get_project", lambda ctx: project)
+
+    # Every question taken at the preset's answer.
+    done = CliRunner().invoke(
+        cli, ["factory", "run", "doc-picker", "--preset", "older"], input="\n" * 30
+    )
+
+    assert done.exit_code == 0, done.output
+    doc = yaml.safe_load((tmp_path / "wwi-docs" / "system.yaml").read_text())
+    assert doc["requirements"]["documents"] == [
+        {
+            "path": "Resources/wwi_documents",
+            "kind": "both",
+            "dir": True,
+            "scan": True,
+            "include": ["*.pdf", "*.docx"],
+            "exclude": ["drafts/*"],
+            "language": "en",
+            "role_addresses": ["planering"],
+        },
+        {
+            "path": "Resources/wwi_documents/wwi_codes.xlsx",
+            "kind": "glossary",
+            "scan": False,
+            "language": "sv",
+            "role_addresses": ["lager"],
+        },
+        {
+            "path": "Resources/wwi/orders.v2",
+            "kind": "other",
+            "dir": True,
+            "recursive": False,
+            "include": ["*.md"],
+        },
+    ]
+    assert doc["requirements"]["semantic_project"] == expected
+
+
+@pytest.mark.parametrize(
+    ("typed", "expected"),
+    [
+        (["", "", "", "", ""], None),
+        (
+            ["", "", "n", "", "2052"],
+            {"create": False, "name": "sales_semantic", "id": 2052},
+        ),
+        (["", "", "y", ""], {"create": True, "name": "sales_semantic"}),
+    ],
+    ids=["defaults", "the-projects-own", "new"],
+)
+def test_an_older_semantic_project_name_stays_unresolved_when_the_lookup_fails(
+    tmp_path, monkeypatch, typed, expected
+):
+    from hopsworks_common.client.exceptions import RestAPIError
+
+    _recording(monkeypatch, tmp_path)
+    older = {"slug": "wwi-docs", "documents": [], "semantic_project": "sales_semantic"}
+    picker = (
+        PICKER
+        + f"presets:\n  - id: older\n    label: Older answers\n    answers: {json.dumps(older)}\n"
+    )
+    monkeypatch.setattr(
+        factory_api, "_get", lambda name, version=None: _definition(picker)
+    )
+    response = mock.Mock(status_code=503, reason="unavailable", content=b"x")
+    response.json.return_value = {"errorCode": 590000, "usrMsg": "try again"}
+
+    def unavailable(name):
+        raise RestAPIError("url", response)
+
+    project = mock.Mock()
+    project.get_semantic_layer_api.return_value.get_project.side_effect = unavailable
+    monkeypatch.setattr(session, "get_project", lambda ctx: project)
+
+    done = CliRunner().invoke(
+        cli,
+        ["factory", "run", "doc-picker", "--preset", "older"],
+        input="\n".join(typed) + "\n",
+    )
+
+    assert "Could not look up the semantic project sales_semantic" in done.output
+    written = tmp_path / "wwi-docs" / "system.yaml"
+    if expected is None:
+        assert done.exit_code != 0, done.output
+        assert not written.exists()
+        return
+    assert done.exit_code == 0, done.output
+    doc = yaml.safe_load(written.read_text())
+    assert doc["requirements"]["semantic_project"] == expected
+
+
+@pytest.mark.parametrize(
+    ("item", "directory"),
+    [
+        ({"path": "Resources/wwi/orders.v2"}, True),
+        ({"path": "Resources/wwi/orders"}, True),
+        ({"path": "Resources/wwi/orders.csv"}, True),
+        ({"path": "Resources/wwi/orders.PDF"}, False),
+        ({"path": "Resources/wwi/orders.markdown"}, False),
+        ({"path": "Resources/wwi/orders.v2", "dir": False}, False),
+        ({"path": "Resources/wwi/orders.md", "dir": True}, True),
+    ],
+)
+def test_an_item_without_dir_is_a_directory_unless_a_read_format_ends_its_name(
+    item, directory
+):
+    assert factory_spec.file_is_directory(item) is directory
+
+
+def test_a_preset_directory_made_a_file_loses_its_directory_settings_only(
+    tmp_path, monkeypatch, logged_in
+):
+    _recording(monkeypatch, tmp_path)
+    shared = {"scan": True, "language": "sv", "role_addresses": ["lager"]}
+    listed = {
+        "slug": "wwi-docs",
+        "documents": [
+            {
+                "path": "Resources/wwi_documents",
+                "kind": "both",
+                "dir": True,
+                "recursive": False,
+                "include": ["report,final.pdf"],
+                "exclude": ["drafts/*"],
+                **shared,
+            },
+            {
+                "path": "Resources/wwi_documents/handbooks",
+                "kind": "guide",
+                "dir": True,
+                "recursive": False,
+                "include": ["*.pdf"],
+                "exclude": ["drafts/*"],
+                **shared,
+            },
+        ],
+        "semantic_project": {"create": True},
+    }
+    picker = (
+        PICKER
+        + f"presets:\n  - id: listed\n    label: Listed\n    answers: {json.dumps(listed)}\n"
+    )
+    monkeypatch.setattr(
+        factory_api, "_get", lambda name, version=None: _definition(picker)
+    )
+    typed = [
+        "",  # the name
+        *[""] * 7,  # the first directory, every answer the preset's
+        "",  # a second item
+        "Resources/notes.txt",
+        "",  # what it is: guide
+        "n",  # not a directory
+        "",  # no third item
+        "",  # a new semantic project
+        "",  # named after the system
+    ]
+
+    done = CliRunner().invoke(
+        cli,
+        ["factory", "run", "doc-picker", "--preset", "listed", "--no-launch"],
+        input="\n".join(typed) + "\n",
+    )
+
+    assert done.exit_code == 0, done.output
+    doc = yaml.safe_load((tmp_path / "wwi-docs" / "system.yaml").read_text())
+    assert doc["requirements"]["documents"] == [
+        listed["documents"][0],
+        {"path": "Resources/notes.txt", "kind": "guide", **shared},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("pattern", "problem"),
+    [
+        ("drafts/*", None),
+        ("orders..pdf", None),
+        ("x" * factory_spec.MAX_PATTERN, None),
+        ("\U0001f4e6" * factory_spec.MAX_PATTERN, None),
+        ("", "is empty"),
+        (" ", "is empty"),
+        ("\u00a0", "is empty"),
+        ("\t\t", "is empty"),
+        (" *.md", "starts or ends with a space"),
+        ("*.md ", "starts or ends with a space"),
+        ("\t*.md", "starts or ends with a space"),
+        ("*.md\t", "starts or ends with a space"),
+        ("\u00a0*.md", "starts or ends with a space"),
+        ("*.md\u00a0", "starts or ends with a space"),
+        ("*.md\u202f", "starts or ends with a space"),
+        ("\n*.md", "starts or ends with a space"),
+        ("*.md\x85", "starts or ends with a space"),
+        ("\x1c*.md", "starts or ends with a space"),
+        ("wwi order guide*.md", None),
+        ("wwi\u00a0orders/*.md", None),
+        ("\ufeff*.md", None),
+        ("x" * (factory_spec.MAX_PATTERN + 1), "longer than 200 characters"),
+        ("\U0001f4e6" * (factory_spec.MAX_PATTERN + 1), "longer than 200 characters"),
+        ("x" * 100 + " " + "x" * 100, "longer than 200 characters"),
+        ("a\tb", "control character"),
+        ("a\x7fb", "control character"),
+        ("a\x85b", "control character"),
+        ("/Projects/sales/*", "is absolute"),
+        ("../*", "leaves the directory"),
+        ("orders/../../x", "leaves the directory"),
+    ],
+    ids=[
+        "plain",
+        "dots-in-a-name",
+        "200-characters",
+        "200-emoji",
+        "empty",
+        "blank",
+        "no-break-space-alone",
+        "tabs-alone",
+        "space-first",
+        "space-last",
+        "tab-first",
+        "tab-last",
+        "no-break-space-first",
+        "no-break-space-last",
+        "narrow-no-break-space-last",
+        "newline-first",
+        "next-line-last",
+        "file-separator-first",
+        "space-inside",
+        "no-break-space-inside",
+        "zero-width-no-break-space-first",
+        "201-characters",
+        "201-emoji",
+        "201-characters-with-a-space-inside",
+        "tab",
+        "delete",
+        "c1-control",
+        "absolute",
+        "climbs-out",
+        "climbs-out-inside",
+    ],
+)
+def test_a_pattern_is_refused_as_the_backend_refuses_it(pattern, problem):
+    item = {"path": "Resources/wwi_documents", "dir": True, "kind": "guide"}
+    found = factory_spec.files_problems(
+        [{**item, "include": [pattern]}], ["guide"], "Documents"
+    )
+    if problem is None:
+        assert found == []
+    else:
+        assert len(found) == 1 and problem in found[0], found
+        assert "\t" not in found[0] and "\x85" not in found[0]
 
 
 def test_create_writes_the_system_and_its_build_command(

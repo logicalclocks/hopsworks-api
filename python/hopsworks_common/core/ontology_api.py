@@ -32,7 +32,7 @@ from urllib.parse import quote
 
 import requests
 from hopsworks_common import client
-from hopsworks_common.client.exceptions import RestAPIError
+from hopsworks_common.client.exceptions import RestAPIError, SemanticLayerException
 from hopsworks_common.core import dataset_api, semantic_layer_api
 
 
@@ -62,12 +62,20 @@ _RESTORE_PATH = "api/graph/restore"
 _DRAFT_PATH = "api/metric-drafts/{}"
 _DOCUMENTS_PATH = "api/documents"
 _ITEMS_PATH = "api/documents/items"
-# What a document is read as, the app's DOCUMENT_KINDS.
-DOCUMENT_KINDS = ("glossary", "guide")
+# What a document is read as, the app's DOCUMENT_KINDS; other stands alone: such a document is only indexed for search.
+DOCUMENT_KINDS = ("glossary", "guide", "other")
+_TERMS_BULK_PATH = "api/terms/bulk"
+# The most Terms the app certifies or removes in one write.
+TERMS_BULK_LIMIT = 200
+# One write of up to TERMS_BULK_LIMIT Terms, then a publication of the graph, which uploads and verifies a checkpoint.
+_TERMS_BULK_TIMEOUT_S = 120.0
 # A confirmation saves and compiles the drafted metric, then waits up to about a minute for the gateway to serve it.
 _CONFIRM_TIMEOUT_S = 300.0
 # The root the app gives the system's semantic project, relative to the project.
 _SEMANTIC_ROOT = "Resources/ontology/{}/semantic"
+# The file compile replaces at each run, and the line it starts with, which names the system; an adopted project is found by it.
+_GENERATED = "models/generated.yml"
+_GENERATED_HEADER = "# Generated from the ontology of system {}."
 # A restore copies and verifies the checkpoint, publishes it, and then copies and verifies every other accepted generation.
 _RESTORE_TIMEOUT_S = 900.0
 # A checkpoint id, alone or as its directory's name.
@@ -382,19 +390,35 @@ def _term_metrics(app_name: str, term_id: str) -> dict[str, Any]:
 
 
 def _semantic_project(app_name: str) -> Any:
-    """The system's semantic project, found by the root the app gives it, which any member of the project can list.
+    """The system's semantic project, found by the root the app gives it, which any member of the project can list, or else the existing project the system adopted, whose generated definitions name the system.
+
+    A project whose generated definitions are missing or that the caller cannot read is not the adopted one.
 
     Raises:
-        RuntimeError: The project has no semantic project with that root.
+        RuntimeError: The project has no semantic project with that root, nor one the system writes.
         hopsworks.client.exceptions.RestAPIError: The semantic layer refused the listing, for example because it is off.
+        hopsworks.client.exceptions.SemanticLayerException: Reading a project's generated definitions failed with a server error.
     """
     root = _SEMANTIC_ROOT.format(app_name)
-    for found in semantic_layer_api.SemanticLayerApi().get_projects():
+    projects = semantic_layer_api.SemanticLayerApi().get_projects()
+    for found in projects:
         if _project_relative(found.root_path) == root:
             return found
+    header = _GENERATED_HEADER.format(app_name)
+    for found in projects:
+        if found.format != "DBT":
+            continue
+        try:
+            generated = found.read_file(_GENERATED).content or ""
+        except SemanticLayerException as exc:
+            if (exc.status_code or 0) >= 500:
+                raise
+            continue
+        if generated.startswith(header):
+            return found
     raise RuntimeError(
-        f"the project has no semantic project rooted at {root}: "
-        f"{app_name}'s compile job generates it"
+        f"the project has no semantic project rooted at {root}, nor one whose "
+        f"{_GENERATED} {app_name} generated: {app_name}'s compile job generates it"
     )
 
 
@@ -582,7 +606,7 @@ def _set_kinds(
         The document, as `_documents` lists it.
 
     Raises:
-        hopsworks.client.exceptions.RestAPIError: The app refused: 403 for a role that may not change them, 404 for an unknown document, 422 for an empty list or a kind other than `glossary` and `guide`.
+        hopsworks.client.exceptions.RestAPIError: The app refused: 403 for a role that may not change them, 404 for an unknown document, 422 for an empty list, a kind other than `glossary`, `guide` and `other`, or `other` with another kind.
     """
     path = f"{_DOCUMENTS_PATH}/{quote(document_id, safe='')}/kinds"
     return _request("PUT", app_name, path, body={"kinds": kinds}).json()["data"]
@@ -615,9 +639,35 @@ def _documents_refusal(exc: RestAPIError, app_name: str) -> str | None:
         return (
             f"{app_name} refused: your role in the project cannot do this. ({detail})"
         )
-    if status in (RestAPIError.STATUS_CODE_NOT_FOUND, 409, 422):
+    if status in (RestAPIError.STATUS_CODE_NOT_FOUND, 409, 422, 423):
         return f"{app_name} refused (HTTP {status}): {detail}"
     return _refusal(exc, app_name)
+
+
+# endregion
+
+# region The system's Terms
+
+
+def _bulk_terms(app_name: str, action: str, ids: list[str]) -> dict[str, Any]:
+    """Certify or remove, as the caller, up to `TERMS_BULK_LIMIT` Terms in one write of the ontology, published once; `action` is `certify` or `remove`.
+
+    `certify` certifies each Term's name and description, a Term a document made in its review too.
+    `remove` rejects each Term a document made, which is kept so that its document does not propose it again, and skips a Term from data, which compile makes again.
+
+    Returns:
+        `done`, the ids changed, and `skipped`, each other id with its `reason`, both in the order asked.
+
+    Raises:
+        hopsworks.client.exceptions.RestAPIError: The app refused: 403 for a role that may not edit the catalog, 422 above the limit or for another action, 423 while one of the system's jobs holds the ontology.
+    """
+    return _request(
+        "POST",
+        app_name,
+        _TERMS_BULK_PATH,
+        body={"action": action, "ids": ids},
+        timeout=_TERMS_BULK_TIMEOUT_S,
+    ).json()["data"]
 
 
 # endregion

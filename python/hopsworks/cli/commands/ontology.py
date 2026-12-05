@@ -1,4 +1,4 @@
-"""``hops ontology``: ask an ``ontology`` factory system questions about its data and its documents, confirm the metrics it drafts, review what its documents state, check it can answer, find its ontology graph, and restore an earlier generation of it.
+"""``hops ontology``: ask an ``ontology`` factory system questions about its data and its documents, confirm the metrics it drafts, review what its documents state, certify or remove its Terms, check it can answer, find its ontology graph, and restore an earlier generation of it.
 
 Every command reaches the system's app through the Hopsworks app proxy with a proxy token, which only a Data owner or Data scientist can mint, and only on a cluster with ``hopsable_proxy_enabled``.
 Only ``checkpoint`` also serves a member who cannot mint one, from the project's copy of the graph.
@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
 @click.group("ontology")
 def ontology_group() -> None:
-    """Ontology systems: ask questions about the data and the documents in plain language, confirm drafted metrics, review what the documents state, check readiness, find and restore the ontology graph."""
+    """Ontology systems: ask questions about the data and the documents in plain language, confirm drafted metrics, review what the documents state, certify or remove Terms, check readiness, find and restore the ontology graph."""
 
 
 def _shown(events: Iterable[dict[str, Any]]) -> Iterator[dict[str, Any]]:
@@ -854,9 +854,10 @@ def documents_scan(ctx: click.Context, slug: str, document: str) -> None:
 def documents_kinds(
     ctx: click.Context, slug: str, document: str, kinds: tuple[str, ...], reset: bool
 ) -> None:
-    """Read DOCUMENT, a document of the ontology system SLUG named by its id, path or file name, as KINDS: glossary, guide or both.
+    """Read DOCUMENT, a document of the ontology system SLUG named by its id, path or file name, as KINDS: glossary, guide or both, or other alone.
 
     The documents job extracts it again as those kinds on its next run, which takes what the old kinds stated out of the graph, but certified statements.
+    A document read as other is only indexed for search: its passages are searched and cited, and nothing is extracted from it.
     `--reset` gives the document back the kinds of its documents entry.
 
     Args:
@@ -867,7 +868,13 @@ def documents_kinds(
         reset: Whether to take its entry's kinds instead.
     """
     if bool(kinds) == reset:
-        raise click.UsageError("name the kinds, glossary, guide or both, or --reset")
+        raise click.UsageError(
+            "name the kinds, glossary, guide or both, or other alone, or --reset"
+        )
+    if "other" in kinds and len(set(kinds)) > 1:
+        raise click.UsageError(
+            "other stands alone: a document is read for terms or only indexed"
+        )
     session.get_project(ctx)
     found = _documents_call(slug, ontology_api._document, document)
     changed = _documents_call(
@@ -932,3 +939,60 @@ def documents_reject(ctx: click.Context, slug: str, kind: str, item_id: str) -> 
         item_id: The statement's id.
     """
     _decide(ctx, slug, kind, item_id, "reject")
+
+
+@ontology_group.group("terms")
+def terms_group() -> None:
+    """Certify or remove Terms of an ontology system, many at once."""
+
+
+def _bulk(ctx: click.Context, slug: str, action: str, ids: tuple[str, ...]) -> None:
+    if len(ids) > ontology_api.TERMS_BULK_LIMIT:
+        raise click.UsageError(
+            f"at most {ontology_api.TERMS_BULK_LIMIT} Terms at a time, not {len(ids)}"
+        )
+    session.get_project(ctx)
+    result = _documents_call(slug, ontology_api._bulk_terms, action, list(ids))
+    if output.JSON_MODE:
+        output.print_json(result)
+        return
+    done = "Certified" if action == "certify" else "Removed"
+    output.success("%s %d of %d Terms of %s", done, len(result["done"]), len(ids), slug)
+    for skipped in result["skipped"]:
+        output.warn("Skipped %s: %s", skipped["id"], skipped["reason"])
+
+
+@terms_group.command("certify")
+@click.argument("slug")
+@click.argument("ids", nargs=-1, required=True)
+@click.pass_context
+def terms_certify(ctx: click.Context, slug: str, ids: tuple[str, ...]) -> None:
+    """Certify, as you, the name and description of each Term IDS names in the ontology system SLUG, at most 200, in one write of the ontology.
+
+    A Term a document made is certified in its review too, as `hops ontology documents certify` does, so it is kept when its document changes.
+    An id no Term has is skipped and named.
+
+    Args:
+        ctx: Click context.
+        slug: The system, which is also its app's name.
+        ids: The Terms' ids, as `hops ontology documents items --kind Term` or the app lists them.
+    """
+    _bulk(ctx, slug, "certify", ids)
+
+
+@terms_group.command("remove")
+@click.argument("slug")
+@click.argument("ids", nargs=-1, required=True)
+@click.pass_context
+def terms_remove(ctx: click.Context, slug: str, ids: tuple[str, ...]) -> None:
+    """Remove, as you, each Term IDS names that a document of the ontology system SLUG made, at most 200, in one write of the ontology.
+
+    A removed Term is rejected: it is kept, no longer listed or used, so its document does not propose it again.
+    A Term from data stands for a table and is skipped, since compile makes it again; so is an id no Term has, each named with the reason.
+
+    Args:
+        ctx: Click context.
+        slug: The system, which is also its app's name.
+        ids: The Terms' ids, as `hops ontology documents items --kind Term` or the app lists them.
+    """
+    _bulk(ctx, slug, "remove", ids)

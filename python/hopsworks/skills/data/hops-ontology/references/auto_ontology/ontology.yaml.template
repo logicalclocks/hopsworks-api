@@ -32,15 +32,18 @@ sources:
 # language: sv                               # only when the member names the system's language (ISO 639-1); without it the documents job records the language most passages are in
 documents:                                   # one entry per requirements.documents item; drop the key when there is none
   - path: <documents entry path>             # a project directory, read with its subdirectories, or one file
-    kinds: [glossary, guide]                 # the entry's kinds: [glossary], [guide] or both
-    scan: false                              # the entry's scan
-    include: []                              # the entry's include split on commas; drop it when empty
-    exclude: []                              # the entry's exclude split on commas; drop it when empty
-    language: null                           # the entry's language, such as sv; drop it when empty
-    # role_addresses: [planering]            # only when the entry has it: words a kept role e-mail address may be made of
+    kinds: [glossary, guide]                 # from the item's kind: [glossary], [guide], [glossary, guide] for both, or [other] alone, only indexed
+    scan: false                              # requirements.documents_scan, or an older item's scan
+    include: []                              # the item's include, an older item's split on commas; drop it when empty
+    exclude: []                              # the item's exclude, an older item's split on commas; drop it when empty
+    language: null                           # requirements.documents_language, or an older item's, such as sv; drop it when empty
+    # recursive: false                       # only for a directory item with recursive: false: its own files, none of its subdirectories
+    # role_addresses: [planering]            # only when the item has it: words a kept role e-mail address may be made of
 semantic_project:
-  name: <requirements.semantic_project, or the slug with underscores>
-  mode: <requirements.semantic_mode>         # FOLLOW | PINNED
+  name: <the name of requirements.semantic_project, or the slug with underscores>
+  mode: <requirements.semantic_mode>         # FOLLOW | PINNED; drop it for an adopted project, which keeps its own
+  # root: <the adopted project's root_path>  # only for an existing project ({create: false, name, id}), with adopted: true
+  # adopted: true
 jobs:
   ingest: <slug>-ingest
   compile: <slug>-compile

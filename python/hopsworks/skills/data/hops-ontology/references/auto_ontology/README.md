@@ -21,8 +21,8 @@ Outside a terminal, `REF` is `skills/data/hops-ontology/references/auto_ontology
 A system's sources are feature groups: the tables of a SQL data source, which the ingest job mounts as external feature groups and reads through the project's Trino catalog of the data source, and cached, stream or external feature groups picked directly.
 Its jobs compile business terms into a relate graph store whose root is `relate/graph/` in this directory, with a project copy in `/hopsfs/Resources/ontology/$SLUG/graph/` that every member reads, and its vectors into a second relate store, `relate/vectors/`, which whoever can read this directory reads: only the owner when it is in their home folder.
 The vectors store's text holds sample values, so it has no project copy.
-Compile also generates the system's semantic project under `Resources/ontology/$SLUG/semantic`, whose metrics the chat queries through the Hopsworks semantic layer.
-A system with documents, glossaries and guides in project directories, has a sixth job, `<slug>-documents`, which reads them into passages in three feature groups of the system and what they state into the graph, which the chat answers from with citations ([documents](#documents)).
+Compile also generates the system's semantic project under `Resources/ontology/$SLUG/semantic`, or into an existing semantic project of the project that the system adopted, whose metrics the chat queries through the Hopsworks semantic layer.
+A system with documents, glossaries, guides and other files in project directories, has a sixth job, `<slug>-documents`, which indexes them for search as passages in three feature groups of the system, and reads what the glossaries and guides state into the graph, which the chat answers from with citations ([documents](#documents)).
 The jobs record what they create in this directory's `system.yaml`, which the factory wrote: the catalogs and mounts under `sources`, the semantic project under `semantic_project`, the documents feature groups under `documents.writes`.
 Never move or rename `system.yaml`: a job that does not find it beside `ontology.yaml` records nothing, and `hops factory system delete` then keeps what the system created.
 A system built before `ontology.yaml` schema version 2 is not upgraded: its app refuses to start on the new app; delete it with `hops factory system delete <slug> --assets` and build it again.
@@ -35,8 +35,9 @@ The form's answers are in `requirements`, each under its field id:
 | `requirements.feature_groups` | the picked feature groups, each with its `name` and `version` |
 | `requirements.all_feature_groups` | true for every feature group of the project instead of the picked ones |
 | `requirements.feature_group_exclude` | comma-separated names or patterns, only with `all_feature_groups` |
-| `requirements.documents` | a list of `{path, kinds, scan, include, exclude, language}`, empty for a system without documents: `path` a project directory or file; `kinds` `[glossary]`, `[guide]` or both; `scan` true or false; `include` and `exclude` comma-separated patterns, `language` such as `sv`, each empty when not answered; an entry may also carry `role_addresses`, a list of words, which the form does not ask for and only a change asked for in the system's chat adds |
-| `requirements.semantic_project`, `requirements.semantic_mode` | the semantic project's name, empty for `<slug_>`; `FOLLOW` or `PINNED` |
+| `requirements.documents` | the files and directories to index for search, empty for a system without documents: a file `{path, kind}`, with `dir: false` or no `dir`, and `kind` `glossary`, `guide`, `both` or `other`, and a directory `{path, dir: true, kind, recursive, include, exclude}`, read with its subdirectories unless `recursive` is false, which is the only value written, and `include` and `exclude` lists of shell patterns below it, each absent when empty; answers written before the form had a files field have the older shape, `{path, kinds, scan, include, exclude, language}` with `kinds` `[glossary]`, `[guide]` or both, `include` and `exclude` comma-separated, and `scan` and `language` per item, which the build reads as well; an item of either shape may also carry `role_addresses`, a list of words, which the form does not ask for and only a change asked for in the system's chat adds |
+| `requirements.documents_scan`, `requirements.documents_language` | for every item: true or false, whether the job reads PDF pages without text with the vision model; the documents' language, such as `sv`, absent when not answered |
+| `requirements.semantic_project`, `requirements.semantic_mode` | `{create: true}` for a new project named `<slug_>`, `{create: true, name}` for a new one of that name, or `{create: false, name, id}` for an existing semantic project of the project, which the system adopts; older answers give the name as text, empty for `<slug_>`; `FOLLOW` or `PINNED`, only for a new project, since an adopted one keeps its own |
 | `requirements.describe_tables` | true or false |
 | `requirements.llm_mode`, `requirements.llm_fast_mode`, `requirements.embedding_mode` | `gateway` (the form's default for the LLM roles), `external` or `local`, and for `embedding_mode` also `cpu` (the form's default), the model loaded on CPU by the app and the jobs, and `deployment`, a CPU deployment in the project; an answer without `llm_fast_mode` takes `llm_mode` for it |
 | `requirements.vision_model` | the model that reads scanned pages, on the LLM's endpoint: a model on the gateway, on `LLM_URL`, or a deployment of the project for a local LLM; empty for the LLM's own model |
@@ -51,6 +52,40 @@ The form's answers are in `requirements`, each under its field id:
 | `requirements.description` | who asks questions, and about what |
 
 An example system never asks: a gap goes under `unavailable` and is named at the end.
+
+## system.yaml
+
+Besides the phase blocks, record these keys exactly as shown, here for the slug `sales-ontology`: every name containing `sales-ontology` or `sales_ontology` follows the slug, the models and deployments keep their names, and every model version is the one the models phase imported or reused.
+The schedules are for `daily`; `weekly` is `0 0 2 ? * MON`, `0 30 2 ? * MON` and `0 0 3 ? * MON`, and `on_demand` records no `schedule`; the `documents` pipeline is there only with documents.
+The example has every model local: with neither `llm_mode` nor `llm_fast_mode` local leave out `model` and the `nemotronllm` deployment; with `embedding_mode` not local leave out the `nemotronembed` deployment and record `embedding_model` and any deployment of it as the README's models phase does, none for an embedding model on the gateway or external.
+`time_spine.created` is true only when the sources phase created the feature group.
+
+```yaml
+app: {name: sales-ontology, url: /hopsworks-api/pythonapp/<project>/sales-ontology/}
+features:
+  pipelines:
+    - {name: ingest, job: {name: sales-ontology-ingest,  schedule: "0 0 2 * * ?", creator: <username>}}
+    - {name: compile, job: {name: sales-ontology-compile, schedule: "0 0 3 * * ?", creator: <username>}}
+    - {name: documents, job: {name: sales-ontology-documents, schedule: "0 30 2 * * ?", creator: <username>}}
+    - {name: embed, job: {name: sales-ontology-embed}}
+    - {name: reset, job: {name: sales-ontology-reset}}
+    - {name: resolve, job: {name: sales-ontology-resolve}}
+  writes:
+    - {feature_group: "sales_ontology_*_entity_alias", version: 1}
+    - {feature_group: "sales_ontology_*_entity_vectors", version: 1}
+time_spine: {feature_group: time_spine_day, version: 1, created: true}
+embedding_model: {name: Nemotron_3_5_Embed_1B_BF16, version: <imported version>}
+model: {name: NVIDIA_Nemotron_3_5_Lightning_30B_A3B_FP8, version: <imported version>}
+serving:
+  deployments:
+    - {deployment: nemotronllm, role: llm, model: NVIDIA_Nemotron_3_5_Lightning_30B_A3B_FP8, model_version: <imported version>, shared: true}
+    - {deployment: nemotronembed, role: embed, model: Nemotron_3_5_Embed_1B_BF16, model_version: <imported version>, shared: true}
+```
+
+The jobs record the rest, and nothing else writes it: the ingest job's sources stage records each Trino catalog and each mounted feature group under `sources.catalogs` and `sources.mounts`, with `created: true` for what it made and `created: false` for what it found; compile records the semantic project as `semantic_project: {id, name, root, created}`; the documents job records its three feature groups under `documents.writes`.
+`hops factory system delete <slug> --assets` deletes by these records: the semantic project by its id, the documents groups, and only the catalogs, mounts and time spine the system created.
+An adopted semantic project is recorded with `created: false`, and the delete keeps it.
+The app records the `documents` pipeline too when it creates the documents job for files added in its **Data** view.
 
 ## reqs
 
@@ -102,8 +137,14 @@ An example system never asks: a gap goes under `unavailable` and is named at the
    The ingest job reads a source's declared keys through its catalog only when a Data owner runs it, so a Data scientist's system takes Platform Intelligence's suggestion or a column named like a key instead.
 4. **The feature groups.** Each picked one must exist at its version (`fs.get_feature_group(name, version)`).
    With `all_feature_groups`, the ingest job takes every cached, stream and external feature group but those of agents and of ontology systems, less what `feature_group_exclude` matches.
-5. **The documents.** Each `requirements.documents` entry needs a `path` that exists in the project, a directory or a file, and its `kinds`, `glossary`, `guide` or both: the app and every job refuse an `ontology.yaml` whose entry has none.
-   Set `reqs` `unmet` naming each entry that fails.
+5. **The documents.** Each `requirements.documents` item, in either shape, needs:
+   - a `path` that exists in the project: a directory when the item says `dir: true`, else a file, and in the older shape either;
+   - a kind: `kind` `glossary`, `guide`, `both` or `other`, or in the older shape `kinds` `[glossary]`, `[guide]` or both, since the app and every job refuse an `ontology.yaml` entry without one;
+   - patterns below its directory, as Hopsworks and the app check them: none empty, starting or ending with a space (a no-break space or a tab too), longer than 200 characters, holding a control character, absolute, or with a `..` part;
+   - a path written as the project's datasets name it, such as `Resources/wwi_documents`: relative to the project, with no empty, `.` or `..` part, no first part `Projects`, and no `:`, `%`, backslash or control character;
+   - a place the app and the documents job may read, which they refuse otherwise, the job failing its run on a refused entry and reading none of its files: not `Users` itself, nor another member's home under `Users/`, since the app and the job run as you, the system's owner, and every Data owner and Data scientist of the project searches the passages; not `$SYSTEM_DIR` itself, recursive or not, nor anything at or under its `relate`, `chats`, `analytics` or `dashboard` directory, which hold the system's graph, chats and analytics; and not a directory read with its subdirectories that holds `$SYSTEM_DIR`; another directory of the system's, such as `$SYSTEM_DIR/wwi_documents`, may be read.
+
+   Set `reqs` `unmet` naming each item that fails.
    Then estimate, from each file's size, the passages a first documents run embeds, which with the embedding model on CPU is the job's cost by far, and how long that takes at the embedding rates the job itself uses:
 
    ```python
@@ -116,8 +157,8 @@ An example system never asks: a gap goes under `unavailable` and is named at the
 
    import hopsworks
 
-   ENTRIES = [  # each requirements.documents entry, include and exclude split on commas
-       {"path": "<path>", "include": [], "exclude": []},
+   ENTRIES = [  # each requirements.documents item; recursive false only when it says so; an older item's include and exclude split on commas
+       {"path": "<path>", "recursive": True, "include": [], "exclude": []},
    ]
    MODE = "<requirements.embedding_mode>"
    READ = {".pdf", ".docx", ".xlsx", ".md", ".markdown", ".txt"}
@@ -157,7 +198,8 @@ An example system never asks: a gap goes under `unavailable` and is named at the
            print(entry["path"], "MISSING")
            continue
        root = Path("/hopsfs") / entry["path"]
-       for found in [root] if root.is_file() else sorted(root.rglob("*")):
+       below_root = root.rglob("*") if entry["recursive"] else root.glob("*")
+       for found in [root] if root.is_file() else sorted(below_root):
            below = found.name if found == root else found.relative_to(root).as_posix()
            suffix = found.suffix.lower()
            if found in seen or not found.is_file() or suffix not in READ:
@@ -178,9 +220,36 @@ An example system never asks: a gap goes under `unavailable` and is named at the
    Above an hour, about 5,000 passages on CPU, recommend before going on `embedding_mode: deployment`, the same model on a Python deployment, to which the job sends four requests at a time and which adds instances, up to four, or the gateway's embedding model, which takes no CPU of the project; neither was measured on passages.
    Choose now: the first documents run creates the passages feature group with the embedding model's dimension.
    Above about 30,000 passages, also tell the user that the passages live in the cluster's OpenSearch, whose memory bounds them ([Large document sets](#large-document-sets)).
-6. **Resources, for a Data scientist.** When you are a Data scientist, `Resources` must be editable by members (`project.get_dataset_api().get("Resources")` answers its `permission`, `EDITABLE`): the semantic project's root is under it, and a confirmed drafted metric is saved there as the member who runs the app.
+   Above about 200 files that are not `other`, tell the user too that the extraction reads at most 200 sections a run, so their terms and processes reach the ontology over several runs, while their passages are searchable after the first.
+6. **The semantic project.** A new one, `{create: true}` with or without a `name`, or an older name: compile creates it under `Resources/ontology/$SLUG/semantic`, and stops when a project of its name is already rooted elsewhere, so check that `project.get_semantic_layer_api().get_project(<name>)` is None or rooted there.
+   An existing one, `{create: false, name, id}`, is adopted: compile writes its `models/generated.yml` into it, beside what members wrote there, never creates it or writes its `dbt_project.yml`, and deleting the system keeps it.
+   Check it:
+
+   ```python
+   import hopsworks
+   from hopsworks.client.exceptions import SemanticLayerException
+
+   NAME, ID = "<requirements.semantic_project.name>", int("<requirements.semantic_project.id>")
+   found = hopsworks.login().get_semantic_layer_api().get_project(NAME)
+   if found is None:
+       print(NAME, "MISSING")
+   else:
+       try:
+           generated = found.read_file("models/generated.yml").content or ""
+           first = generated.split("\n", 1)[0] or "empty"
+       except SemanticLayerException as err:
+           first = "none yet" if err.status_code == 404 else f"unreadable: {err}"
+       print("id matches:", found.id == ID, "format:", found.format, "mode:", found.deployment_mode)
+       print("root:", found.root_path, "generated.yml:", first)
+   ```
+
+   Refuse, setting `reqs` `unmet` with the reason: a project not found, or found with another id, since another project has its name now; one not in the `DBT` format; one rooted in a member's home under `Users/`, which the other members cannot read; and one whose `generated.yml` begins with anything but `# Generated from the ontology of system <slug>.`, since another system writes it.
+   Its root must be readable by every member and editable by the system's members: a confirmed drafted metric is saved under its `models/drafted/` as the member who runs the app.
+   `requirements.semantic_mode` does not apply to it: it keeps its own mode.
+7. **Resources, for a Data scientist.** When you are a Data scientist, `Resources` must be editable by members (`project.get_dataset_api().get("Resources")` answers its `permission`, `EDITABLE`): the semantic project's root is under it, and a confirmed drafted metric is saved there as the member who runs the app.
+   For an adopted project, the same holds for the dataset its root is in.
    Ask a Data owner to make it editable otherwise, and set `reqs` `unmet` until then.
-7. **Models on the LLM gateway.** The LLM gateway is the project's OpenAI-compatible endpoint, where a cluster administrator registers external providers with their keys and grants their models to projects, so no key is in the project.
+8. **Models on the LLM gateway.** The LLM gateway is the project's OpenAI-compatible endpoint, where a cluster administrator registers external providers with their keys and grants their models to projects, so no key is in the project.
    The app and the jobs reach it with their own Hopsworks credentials and refuse to start when it does not serve a model set to `gateway`; check it here first:
 
    ```python
@@ -192,7 +261,7 @@ An example system never asks: a gap goes under `unavailable` and is named at the
    granted = sorted(m["name"] for m in state.get("externalModels") or [])
    print("available:", state["available"], "enabled:", state["enabled"], "blocked by:", state.get("reservedDeployment"))
    print("granted:", granted)
-   # Only the roles set to gateway; llm.vision_model only when an entry scans and requirements.vision_model is set.
+   # Only the roles set to gateway; llm.vision_model only when requirements.documents_scan is true, or an older item scans, and requirements.vision_model is set.
    for role, model in {"llm": "<model>", "llm_fast": "<model>", "embedding": "<model>", "llm.vision_model": "<model>"}.items():
        served = model in granted or ("/" not in model and serving.get_deployment(model) is not None)
        print(role, model, "ok" if served else "NOT SERVED")
@@ -206,7 +275,7 @@ An example system never asks: a gap goes under `unavailable` and is named at the
    Any of these sets `reqs` `unmet`, naming what to ask for; the `external` and `local` modes are the alternatives.
    The gateway routes a request by its model name alone, so a granted embedding model such as `openai/text-embedding-3-small` answers `/embeddings`.
    An administrator registers it with the chat capability, since every registered model declares chat, messages or responses: the check takes a model by its name and never by its capabilities.
-8. **External models.** Each model set to `external` needs its account variables; check them by name only, never by value:
+9. **External models.** Each model set to `external` needs its account variables; check them by name only, never by value:
    `python -c "import hopsworks; hopsworks.login(); print(sorted(v.name for v in hopsworks.get_env_vars_api().get_env_vars(include_value=False)))"`.
 
    | Answer | Account variables it needs |
@@ -224,25 +293,33 @@ An example system never asks: a gap goes under `unavailable` and is named at the
    With `embedding_mode` `cpu` or `deployment` it is the size the model answers, whatever the answer: 768 for `intfloat/multilingual-e5-base` and 384 for `intfloat/multilingual-e5-small`, and the models phase measures it for any model; say so in the phase's report too.
    A missing variable sets `reqs` `unmet`, naming the variables.
    So does `embedding_deployment_model: registry` without an `embedding_registry_model`, naming the field.
-9. **ontology.yaml.** Write `ontology.yaml` in this directory from `$REF/ontology.yaml.template`, the only file written from the answers:
-   - `name` and `app` are the slug;
-   - `embedding.mode` and `llm.mode` are `requirements.embedding_mode` and `requirements.llm_mode`;
-   - in cpu mode, the default, `embedding.model` is the registry name of `requirements.embedding_deployment_model`'s row in [The embedding model on CPU](#the-embedding-model-on-cpu), `multilingual_e5_base` or `multilingual_e5_small`, and for `registry` `requirements.embedding_registry_model`; `embedding.query_prefix` and `embedding.passage_prefix` are the row's, e5's, and for `registry` `requirements.embedding_query_prefix` and `requirements.embedding_passage_prefix`, null when absent; `embedding.model_version` is the version the models phase writes; the app and the jobs load the model themselves and read no account variable;
-   - in the other modes leave out `embedding.model_version`, `embedding.query_prefix` and `embedding.passage_prefix`; in gateway mode `embedding.model` and `llm.model` are `requirements.embedding_gateway_model` and `requirements.llm_gateway_model`, and the runtime reads no account variable; in external mode they are null, and the runtime reads `EMBEDDING_MODEL` and `LLM_MODEL`; in local mode `llm.model` is null and `embedding.model` is `nvidia/Nemotron-3.5-Embed-1B-BF16` with `embedding.deployment` `nemotronembed`;
-   - in deployment mode `embedding.model` is `requirements.embedding_deployment_model` and `embedding.deployment` its deployment in [The embedding model on CPU](#the-embedding-model-on-cpu), `e5baseembed` or `e5smallembed`, and for `registry` `embedding.model` is `requirements.embedding_registry_model` and `embedding.deployment` the deployment named after it there; the runtime calls that deployment and reads no account variable;
-   - `llm_fast` stays commented out when `requirements.llm_fast_mode` is `requirements.llm_mode` and, in gateway mode, `requirements.llm_fast_gateway_model` is `requirements.llm_gateway_model`: the cheap role then takes `llm`'s mode and model, and in external mode still reads each `LLM_FAST_*` variable before its `LLM_*` one; otherwise uncomment it, with `mode` the answer, `deployment: nemotronllm`, and `model` the fast model on the gateway in gateway mode, else null;
-   - `embedding.dimension` is `requirements.embedding_dim` as a number, 2048 in local mode, and in cpu and deployment mode 768 for e5-base, 384 for e5-small and the answer for a registry model until the models phase writes the size the model answers; `embedding.request` stays `v1-prefix`;
-   - `sources` has one `data_source` entry per data source: `tables: all` when its `tables` answer is empty, with `exclude` split on commas, else `tables` split on commas and no `exclude`; `database` only when answered;
-   - then, when any feature group is picked, one `feature_groups` entry listing them as `{name, version}`, or with `all_feature_groups` the entry `{feature_groups: all, exclude: [...]}`; no entry otherwise;
-   - `semantic_project.name` is `requirements.semantic_project`, or `<slug_>` when it is empty, and `semantic_project.mode` is `requirements.semantic_mode`;
-   - `llm.vision_model` is `requirements.vision_model`, null when it is empty, and the job then scans with `llm`'s model;
-   - `documents` has one entry per `requirements.documents` item, in its order: `path` without a leading or trailing `/`, `kinds` and `scan` as answered, `include` and `exclude` split on commas and `language` only when answered, and `role_addresses` only when the item has it; no `documents` key without an item;
-   - `pii_detection` and `describe_tables` are their answers;
-   - `entity_resolution_pii` is false: entity resolution leaves columns tagged as personal data alone unless an administrator sets it true later.
-   Before a build with `describe_tables` (the form's default), tell the user once that the build samples up to 50 rows of each table it mounts, before personal data is detected, for the cluster's Platform Intelligence model to write the feature descriptions.
-   `tables: all` over the project's own online database leaves out the tables of apps, of agents and of the platform, reads each feature group through its offline table instead of its online one, and, unless a `feature_groups` entry is written, stands for every feature group of the project too.
+10. **ontology.yaml.** Write `ontology.yaml` in this directory from `$REF/ontology.yaml.template`, the only file written from the answers:
+    - `name` and `app` are the slug;
+    - `embedding.mode` and `llm.mode` are `requirements.embedding_mode` and `requirements.llm_mode`;
+    - in cpu mode, the default, `embedding.model` is the registry name of `requirements.embedding_deployment_model`'s row in [The embedding model on CPU](#the-embedding-model-on-cpu), `multilingual_e5_base` or `multilingual_e5_small`, and for `registry` `requirements.embedding_registry_model`; `embedding.query_prefix` and `embedding.passage_prefix` are the row's, e5's, and for `registry` `requirements.embedding_query_prefix` and `requirements.embedding_passage_prefix`, null when absent; `embedding.model_version` is the version the models phase writes; the app and the jobs load the model themselves and read no account variable;
+    - in the other modes leave out `embedding.model_version`, `embedding.query_prefix` and `embedding.passage_prefix`; in gateway mode `embedding.model` and `llm.model` are `requirements.embedding_gateway_model` and `requirements.llm_gateway_model`, and the runtime reads no account variable; in external mode they are null, and the runtime reads `EMBEDDING_MODEL` and `LLM_MODEL`; in local mode `llm.model` is null and `embedding.model` is `nvidia/Nemotron-3.5-Embed-1B-BF16` with `embedding.deployment` `nemotronembed`;
+    - in deployment mode `embedding.model` is `requirements.embedding_deployment_model` and `embedding.deployment` its deployment in [The embedding model on CPU](#the-embedding-model-on-cpu), `e5baseembed` or `e5smallembed`, and for `registry` `embedding.model` is `requirements.embedding_registry_model` and `embedding.deployment` the deployment named after it there; the runtime calls that deployment and reads no account variable;
+    - `llm_fast` stays commented out when `requirements.llm_fast_mode` is `requirements.llm_mode` and, in gateway mode, `requirements.llm_fast_gateway_model` is `requirements.llm_gateway_model`: the cheap role then takes `llm`'s mode and model, and in external mode still reads each `LLM_FAST_*` variable before its `LLM_*` one; otherwise uncomment it, with `mode` the answer, `deployment: nemotronllm`, and `model` the fast model on the gateway in gateway mode, else null;
+    - `embedding.dimension` is `requirements.embedding_dim` as a number, 2048 in local mode, and in cpu and deployment mode 768 for e5-base, 384 for e5-small and the answer for a registry model until the models phase writes the size the model answers; `embedding.request` stays `v1-prefix`;
+    - `sources` has one `data_source` entry per data source: `tables: all` when its `tables` answer is empty, with `exclude` split on commas, else `tables` split on commas and no `exclude`; `database` only when answered;
+    - then, when any feature group is picked, one `feature_groups` entry listing them as `{name, version}`, or with `all_feature_groups` the entry `{feature_groups: all, exclude: [...]}`; no entry otherwise;
+    - `semantic_project` for a new project has `name`, the answer's `name` or the older answer's text, or `<slug_>` when neither is given, and `mode`, `requirements.semantic_mode`; for an adopted one, `{create: false, name, id}`, it has `name`, `root`, the project's `root_path` as the semantic layer gives it, and `adopted: true`, and no `mode`, which the project keeps; never `create` or `id`: compile finds the project by its name and root and records its id in `system.yaml`;
+    - `llm.vision_model` is `requirements.vision_model`, null when it is empty, and the job then scans with `llm`'s model;
+    - `documents` has one entry per `requirements.documents` item, in its order, and no `documents` key without an item:
+      - `path` without a leading or trailing `/`;
+      - `kinds` from `kind`: `glossary` as `[glossary]`, `guide` as `[guide]`, `both` as `[glossary, guide]` and `other` as `[other]`, alone; an older item's `kinds` as answered;
+      - `recursive: false` only for a directory item that says so;
+      - `include` and `exclude` as lists, an older item's split on commas, each only when not empty;
+      - `scan: true` when `requirements.documents_scan` is true, or an older item's own `scan` is;
+      - `language`, `requirements.documents_language` or an older item's own, only when answered;
+      - `role_addresses` only when the item has it;
+      - never `dir` or `kind`: the app and every job refuse an entry with a key they do not know;
+    - `pii_detection` and `describe_tables` are their answers;
+    - `entity_resolution_pii` is false: entity resolution leaves columns tagged as personal data alone unless an administrator sets it true later.
+    Before a build with `describe_tables` (the form's default), tell the user once that the build samples up to 50 rows of each table it mounts, before personal data is detected, for the cluster's Platform Intelligence model to write the feature descriptions.
+    `tables: all` over the project's own online database leaves out the tables of apps, of agents and of the platform, reads each feature group through its offline table instead of its online one, and, unless a `feature_groups` entry is written, stands for every feature group of the project too.
 
-Record `reqs: {status: met, data_sources: [{name, type, credentials: SHARED, catalog: <name, or "created by the sources phase">}], feature_groups: <the picked ones, or all>, documents: {entries: <n>, files: <n>, passages_estimate: <n>, embed_minutes: <n>}, semantic_project: {name, mode}}`, `documents` only with documents.
+Record `reqs: {status: met, data_sources: [{name, type, credentials: SHARED, catalog: <name, or "created by the sources phase">}], feature_groups: <the picked ones, or all>, documents: {items: <n>, files: <n>, passages_estimate: <n>, embed_minutes: <n>}, semantic_project: {name, new: <true or false>, mode}}`, `documents` only with documents, and an adopted project's own `mode`.
 
 ## env
 
@@ -793,11 +870,11 @@ sources: {status: met, tables: <n>}
 ## documents
 
 Without `requirements.documents` there is nothing to do: set the phase `skipped`.
-A system that gains documents later runs this phase then.
+A system that gains documents later runs this phase then, or gets them from the app's **Data** view, where a Data owner adds files for indexing: the app writes their entries into `ontology.yaml`, creates the documents job from the ingest job's configuration when the system has none, schedules it half an hour after ingest, also across midnight for a daily or weekly ingest (23:45 gives 00:15 the next day), records it in `system.yaml`, and starts it; a cadence it cannot follow is a setup error the app shows, and the job is then created without a schedule.
 
 The `<slug>-documents` job reads the files of `ontology.yaml`'s `documents` entries through the dataset API, as the member who runs it:
 
-- **Which files.** An entry is a directory, read with its subdirectories, or one file; `include` and `exclude` are shell patterns matched against a file's path below the entry's directory, where `*` also matches `/`, and a file two entries cover belongs to the one with the longer path.
+- **Which files.** An entry is a directory, read with its subdirectories unless it says `recursive: false`, and then only the files directly in it, or one file; `include` and `exclude` are shell patterns matched against a file's path below the entry's directory, where `*` also matches `/`, and a file two entries cover belongs to the one with the longer path.
   It reads PDF (each page's text layer), DOCX (headings, paragraphs, lists and tables; not headers, footers or text boxes), XLSX (each sheet a table under its first non-empty row), Markdown and plain text (`.pdf`, `.docx`, `.xlsx`, `.md`, `.markdown`, `.txt`), and leaves out every other file.
   A file over 64 MB (refused before it is downloaded, or as soon as its download passes the limit), an encrypted PDF or one its parser cannot read is that document's error.
 - **What changed.** A later run reads only a new or changed file, by its size and modification time, or by the content hash of the index feature group that a files ingestion or a SharePoint sync keeps for its directory, and a file whose entry's `language` or `role_addresses` changed; a file gone from every entry, or a file an entry names that was deleted, loses its passages and its statements.
@@ -813,6 +890,7 @@ The `<slug>-documents` job reads the files of `ontology.yaml`'s `documents` entr
   A relation makes no term: it is kept only when each end is a term of the ontology or one a document defines, and is counted under `relation:` and its end's reason otherwise, such as `relation: a term no document defines`.
   Each statement carries a citation, its passage and the quote, and is `extracted` until a member certifies or rejects it; a document is extracted again only when its content, its scanned pages or its kinds change, or when an upgrade of the app changed what it extracts.
   What the new rules no longer state then goes if it is still `extracted`; what a member certified, rejected or edited stays.
+  A document whose kind is `other` is only indexed for search: its passages are searched and cited, nothing is extracted from it, and its passages do not count towards the system's language.
   The chat answers from the statements at once ([verify](#verify)).
 - **What is a term.** A term is a word of the organisation's own vocabulary that a document defines.
   Decided in code: a name of one or two characters is never a term; a row of a code list or an enumeration that says no more than its label is a code value, kept as a code of the term the list's heading or sheet names and left out when it names none; a table's or a column's name is the data dictionary's business, and so are a name that holds one (in backticks, with an underscore, or as `table.column`), a term whose defining sentence begins with one, and a table whose rows name the system's columns as `table.column`, which describes those columns; an abbreviation by itself is an acronym, and a synonym of the term its expansion names; a definition that only repeats the term's name, a synonym, a translation or its abbreviation in brackets is no definition, and such a term only adds its synonyms to a term it names; a column's name is no code of a term, nor is the term's own abbreviation when it has a definition.
@@ -906,6 +984,7 @@ It sends many LLM calls, to both roles as [Which LLM role each step uses](#which
 Compile profiles each feature group through Trino, finds keys and joins, writes the terms, their column attributes and the semantic foreign keys into the graph, and then generates the semantic project:
 
 - **The project.** One per system, in the dbt format, named as `ontology.yaml`'s `semantic_project` says, with its root `Resources/ontology/<slug>/semantic`, which every member can read, recorded in `system.yaml` as `semantic_project: {id, name, root, created}`.
+  An adopted project keeps its root, mode and `dbt_project.yml`, is recorded with `created: false`, and is refused while its `models/generated.yml` was generated from another system.
 - **Its files.** `dbt_project.yml` and `models/time_spine.yml`, written once; `models/generated.yml`, every semantic model, entity, dimension, measure and metric compile generates, replaced whole at each run in one save; `models/drafted/<metric>.yml`, the metrics members confirm in chat; anything else under `models/`, what members write themselves, which compile never touches.
 - **What it generates.** A semantic model per feature group, entities from its key and the joins, a dimension per column (time dimensions at the grain of a day), the measures and metrics the LLM proposes from the numeric columns, each kept only if the project still validates and the metric answers a one-row query, and the suggested questions as saved queries. A column tagged as personal data is defined like any other; the job log lists what was left out, and why.
 - **Serving.** In `FOLLOW` the semantic layer serves each valid build; in `PINNED` compile promotes the first valid build once, and from then on a Data owner promotes builds in Hopsworks.
@@ -940,7 +1019,7 @@ print(project.id == record["id"], project.root_path, build.id, build.status, len
 
 - **Graph.** `hops ontology checkpoint` prints a `generation` above the one it printed before the run, equal to `head generation`, and a `published at` after the run started.
 - **Terms.** The first query returns no table, and the second counts the Terms.
-- **Semantic project.** The recorded project has that id and a root that ends in `/ontology/<slug>/semantic`, it serves a `VALID` build with at least one metric, and the graph's `Ontology` node names that build.
+- **Semantic project.** The recorded project has that id and a root that ends in `/ontology/<slug>/semantic`, or the adopted project's root, it serves a `VALID` build with at least one metric, and the graph's `Ontology` node names that build.
 - **Vectors.** Run `hops job run $SLUG-embed --wait` once: it renders every object of the graph's head, embeds those without a vector of their current text, deletes the vectors of objects that are gone and publishes the vectors store; `hops job logs $SLUG-embed --stdout` then says `Published the vectors as generation <n>, built for graph generation <m>`, with `<m>` the `head generation` and no `(behind it)`.
 
 Compile also proposes which columns name an entity of a term (a customer's or a supplier's name), and ends by running entity resolution on the columns a person has certified in the app (a term's Entities section, where entities are also merged and split): each such term gets an online feature group `<slug_>_<term>_<key>_entity_alias`, version 1, with every spelling the sources use and the entity it names, and `<slug_>_<term>_<key>_entity_vectors`, version 1, with the embeddings of the spellings that are not personal data; `<slug>-resolve` runs it on its own.
@@ -985,8 +1064,9 @@ verify:
   last_run: {when: <UTC>, problems: []}
 ```
 
-Tell the user where the app is (`hops app url <slug>`, and the system's App view in the Factory), that `hops ontology ask` and the MCP tools ask it from a terminal, that the semantic project can be opened and extended in Hopsworks under `Resources/ontology/<slug>/semantic`, that a chat answer with rows can be kept on the app's **Dashboard**, shared by the Data owners and Data scientists, and refreshed there without the LLM, and that Observers and Feature store restricted members get the catalog read-only, no chat and no dashboard, since both answer with the login of the member who runs the app.
+Tell the user where the app is (`hops app url <slug>`, and the system's App view in the Factory), that `hops ontology ask` and the MCP tools ask it from a terminal, that the semantic project can be opened and extended in Hopsworks under `Resources/ontology/<slug>/semantic`, or an adopted one at its own root, that a chat answer with rows can be kept on the app's **Dashboard**, shared by the Data owners and Data scientists, and refreshed there without the LLM, and that Observers and Feature store restricted members get the catalog read-only, no chat and no dashboard, since both answer with the login of the member who runs the app.
 With documents, tell them too that what the documents state is used at once, with its citation, and that a Data owner or Data scientist certifies or rejects it on the app's **Documents** page or with `hops ontology documents certify` and `reject`.
+Tell them that a Data owner adds files for indexing later in the app's **Data** view, and that the **Terms** page's **Compact** list certifies or removes many Terms at once, as `hops ontology terms certify` and `remove` do.
 
 ## Which LLM role each step uses
 

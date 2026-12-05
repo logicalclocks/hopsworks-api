@@ -62,14 +62,27 @@ FIELD_TYPES = (
     "directories",
     "entry",
     "repository",
+    "files",
+    "semantic_project",
 )
 NAME = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
 ID = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
 SLUG = re.compile(r"^[a-z][a-z0-9-]*$")
 PATH = re.compile(r"^[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)*$")
 ENV = re.compile(r"^[A-Z][A-Z0-9_]{0,62}$")
+# A semantic project's name, as the semantic layer takes it.
+SEMANTIC_NAME = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
+# The longest include or exclude pattern of a files item, in characters (code points),
+# and the control characters (Unicode category Cc) none may hold, as hopsworks-ee's Glob refuses them.
+MAX_PATTERN = 200
+CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+# The extensions of the formats the ontology's documents job reads, hopsworks-ee's ProjectFiles.READ.
+READ_EXTENSIONS = ("pdf", "docx", "xlsx", "md", "markdown", "txt")
 # Blocks of system.yaml a phase cannot be named after.
 RESERVED_PHASES = ("system", "factory", "schema_version")
+# What a definition's `requires` can name: its systems start only where the cluster has it.
+PLATFORM_INTELLIGENCE = "platform_intelligence"
+REQUIREMENTS = (PLATFORM_INTELLIGENCE,)
 
 
 class _UniqueKeyLoader(yaml.SafeLoader):
@@ -157,6 +170,15 @@ def problems(doc: dict) -> list[str]:
     if "chat" in doc and not isinstance(doc["chat"], str):
         found.append(
             "chat must be text: what the requirements chat asks about, in prose."
+        )
+    requires = doc.get("requires")
+    if requires is not None and (
+        not isinstance(requires, list) or any(r not in REQUIREMENTS for r in requires)
+    ):
+        found.append(
+            "requires must be a list of what the factory needs of the cluster: "
+            + ", ".join(REQUIREMENTS)
+            + "."
         )
     ids = _check_form(doc.get("form"), "form", False, found)
     _check_phases(doc.get("phases"), found)
@@ -298,7 +320,7 @@ def _check_field(
         if fid in keys:
             found.append(f"{where}.id {fid} is used as another field's key.")
         keys.add(fid)
-    if kind in ("choice", "multichoice"):
+    if kind in ("choice", "multichoice", "files"):
         options = field.get("options")
         if (
             not isinstance(options, list)
@@ -320,8 +342,8 @@ def _check_field(
             found.append(f"{where} cannot be an account_env inside a list.")
         if "secret" in field and not isinstance(field["secret"], bool):
             found.append(f"{where}.secret must be true or false.")
-    if kind == "secrets" and not top:
-        found.append(f"{where} cannot be a secrets inside a list.")
+    if kind in ("secrets", "files", "semantic_project") and not top:
+        found.append(f"{where} cannot be a {kind} inside a list.")
     if kind == "entry":
         if not change or not top:
             found.append(
@@ -607,6 +629,155 @@ def secrets_problems(value: Any, label: str) -> list[str]:
     ]
 
 
+def file_kind(item: dict) -> str | None:
+    """The kind of an item of a files answer: its `kind`, or, in the shape before files fields, its `kinds` list, where glossary and guide together are `both`.
+
+    Args:
+        item: The item.
+
+    Returns:
+        The kind, None when the item names none or names several that are not glossary and guide.
+    """
+    if isinstance(item.get("kind"), str):
+        return item["kind"]
+    kinds = item.get("kinds")
+    if not isinstance(kinds, list) or not all(isinstance(k, str) for k in kinds):
+        return None
+    if set(kinds) == {"glossary", "guide"}:
+        return "both"
+    return kinds[0] if len(set(kinds)) == 1 else None
+
+
+def file_is_directory(item: dict) -> bool:
+    """Whether an item of a files answer is a directory: its `dir`, else, as the form reads an item without one, unless its name ends in the extension of a format the documents job reads.
+
+    So an older directory with a dot in its name, such as `orders.v2`, is a directory.
+
+    Args:
+        item: The item.
+
+    Returns:
+        Whether it is a directory.
+    """
+    if isinstance(item.get("dir"), bool):
+        return item["dir"]
+    name = str(item.get("path") or "").rstrip("/").rsplit("/", 1)[-1]
+    _, dot, extension = name.rpartition(".")
+    return not (dot and extension.lower() in READ_EXTENSIONS)
+
+
+def file_patterns(value: Any) -> list[str] | None:
+    """The shell patterns of a files item's `include` or `exclude`: a list, or, in the shape before files fields, comma-separated text.
+
+    A list is taken as written, so an empty pattern in it, or a space or control character at either end, is checked as it is; only the comma-separated text is split and trimmed.
+
+    Args:
+        value: The answer.
+
+    Returns:
+        The patterns, empty when there are none; None when `value` is neither.
+    """
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [p.strip() for p in value.split(",") if p.strip()]
+    if isinstance(value, list) and all(isinstance(p, str) for p in value):
+        return list(value)
+    return None
+
+
+def _pattern_problem(pattern: str) -> str | None:
+    # hopsworks-ee's Glob.problem, rule for rule: the form, this CLI, the backend and the app refuse the same patterns.
+    # A space is what str.isspace counts, a no-break space too.
+    if not pattern.strip():
+        return "a pattern is empty."
+    if pattern[0].isspace() or pattern[-1].isspace():
+        return "a pattern starts or ends with a space."
+    if len(pattern) > MAX_PATTERN:
+        return f"a pattern is longer than {MAX_PATTERN} characters."
+    if CONTROL.search(pattern):
+        return f"{CONTROL.sub('?', pattern)} holds a control character."
+    if pattern.startswith("/"):
+        return f"{pattern} is absolute; patterns match the path below the directory."
+    if ".." in pattern.split("/"):
+        return f"{pattern} leaves the directory with .."
+    return None
+
+
+def files_problems(value: Any, kinds: list[str], label: str) -> list[str]:
+    """What is wrong with a files answer: each item a path in the project with one of `kinds`, and a directory's patterns below it.
+
+    A file is `{path, kind}`, with `dir: false` or no `dir`, a directory `{path, dir: true, kind, recursive, include, exclude}`; the shape before files fields, `{path, kinds, include: "a, b"}`, is read too.
+
+    Args:
+        value: The answer.
+        kinds: The field's options.
+        label: The question, for the messages.
+
+    Returns:
+        The problems.
+    """
+    if not isinstance(value, list):
+        return [f"{label} must be a list of files and directories in the project."]
+    found: list[str] = []
+    seen: set[str] = set()
+    for item in value:
+        path = item.get("path") if isinstance(item, dict) else None
+        if not project_directory(path):
+            found.append(f"{label}: {path or 'an item'} is not a path in the project.")
+            continue
+        path = path.strip("/")
+        if path in seen:
+            found.append(f"{label}: {path} is chosen twice.")
+        seen.add(path)
+        if file_kind(item) not in kinds:
+            found.append(f"{label}: choose what {path} is, {', '.join(kinds)}.")
+        for flag in ("dir", "recursive"):
+            if flag in item and not isinstance(item[flag], bool):
+                found.append(f"{label}: {path}'s {flag} must be true or false.")
+        for name in ("include", "exclude"):
+            patterns = file_patterns(item.get(name))
+            if patterns is None:
+                found.append(f"{label}: {path}'s {name} must be a list of patterns.")
+                continue
+            found += [
+                f"{label}: {path}: {problem}"
+                for problem in map(_pattern_problem, patterns)
+                if problem
+            ]
+    return found
+
+
+def semantic_project_problems(value: Any, label: str) -> list[str]:
+    """What is wrong with a semantic project answer: `{create: true}`, optionally with the new project's `name`, or `{create: false, name, id}`, one of the project's own.
+
+    A name alone, the shape before semantic_project fields, is a new project of that name.
+
+    Args:
+        value: The answer.
+        label: The question, for the messages.
+
+    Returns:
+        The problems.
+    """
+    if isinstance(value, str):
+        value = {"create": True, "name": value.strip()}
+    if not isinstance(value, dict) or not isinstance(value.get("create", True), bool):
+        return [f"{label} must say whether to create a new semantic project."]
+    name, ident = value.get("name"), value.get("id")
+    if value.get("create", True) is False and (
+        not name or isinstance(ident, bool) or not isinstance(ident, int)
+    ):
+        return [
+            f"{label}: name one of the project's semantic projects with its id, or create a new one."
+        ]
+    if name and not (isinstance(name, str) and SEMANTIC_NAME.match(name)):
+        return [
+            f"{label}: {name} must be lowercase letters, digits and underscores, starting with a letter."
+        ]
+    return []
+
+
 def _empty(value: Any) -> bool:
     return value is None or value == "" or value == []
 
@@ -695,6 +866,10 @@ def _field_problems(field: dict, value: Any, label: str) -> list[str]:
         return repository_problems(value, label)
     if kind == "secrets":
         return secrets_problems(value, label)
+    if kind == "files":
+        return files_problems(value, options, label)
+    if kind == "semantic_project":
+        return semantic_project_problems(value, label)
     if kind == "list":
         if not isinstance(value, list):
             return [f"{label} must be a list."]
