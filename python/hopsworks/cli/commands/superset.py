@@ -224,7 +224,7 @@ Examples:
   hops superset chart generate --dataset 12 --type xy --x event_time --y 'SUM(amount)' --group-by category --time-grain P1D --name 'Spend per day'
   hops superset chart generate --dataset 12 --type big_number --metric 'COUNT(*)'
   hops superset chart generate --dataset 12 --type table --columns 'category,SUM(amount)' --filter 'country IN SE,NO'
-  hops superset chart generate --dataset 12 --config @chart.json   (fields: hops superset chart types TYPE)
+  hops superset chart generate --dataset 12 --config @chart.json   # see: hops superset chart types TYPE
 """,
 )
 @click.option(

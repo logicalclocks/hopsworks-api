@@ -204,7 +204,8 @@ hops datasource create jdbc <name> --url "jdbc:..." --user u --password p
 hops datasource create s3 <name> --bucket b --access-key ... --secret-key ... [--region eu-west-1]
 hops datasource create snowflake <name> --url ... --user u --password p \
   --database D --schema S --warehouse W [--role R]
-hops datasource create bigquery <name> --project-id gcp-proj --dataset D --key-path /Resources/key.json
+hops datasource create bigquery <name> --parent-project billing-proj --project-id gcp-proj \
+  --dataset D --key-path /Projects/<project>/Resources/key.json
 ```
 
 ## Superset
