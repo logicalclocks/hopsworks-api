@@ -32,11 +32,12 @@ ureq = { version = "3.5", default-features = false, features = ["rustls"] }
 # ureq's own, to tell a TLS failure it wraps in an io::Error from other transport errors.
 rustls = { version = "0.23", default-features = false }
 
-# The Kafka producer, with librdkafka, OpenSSL, zlib and zstd built from source and linked into the
-# extension; built with cmake, which cross-compiles the aarch64 wheel. Windows goes without it and
-# keeps confluent-kafka's producer.
+# The Kafka producer, with librdkafka, zlib and zstd built from source with cmake and linked into the
+# extension, and the OpenSSL that OPENSSL_DIR names: packaging/build.sh builds a pinned 3.5 LTS release
+# and links it statically, a development build takes the system's. Windows goes without it and keeps
+# confluent-kafka's producer.
 [target.'cfg(not(windows))'.dependencies]
-rdkafka = { version = "0.40", default-features = false, features = ["cmake-build", "ssl-vendored", "libz-static", "zstd"] }
+rdkafka = { version = "0.40", default-features = false, features = ["cmake-build", "ssl", "libz-static", "zstd"] }
 
 [profile.release]
 lto = "thin"

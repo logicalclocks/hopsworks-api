@@ -3,8 +3,9 @@
     python rust/packaging/licenses.py <target triple> <out file>
 
 Runs where `cargo` can resolve rust/Cargo.lock offline, after a build of the target.
-Takes the crates of the `python` feature's normal dependencies, and of its build dependencies only the -src crates, whose vendored C sources (OpenSSL's) are compiled in; build tools such as cc and cmake ship nothing.
-Within each crate it takes every LICENSE, COPYING and NOTICE file up to three folders deep, which finds librdkafka, OpenSSL, zlib and zstd in the -sys crates that vendor them.
+Takes the crates of the `python` feature's normal dependencies, and of its build dependencies only the -src crates, whose vendored C sources are compiled in; build tools such as cc and cmake ship nothing.
+Within each crate it takes every LICENSE, COPYING and NOTICE file up to three folders deep, which finds librdkafka, zlib and zstd in the -sys crates that vendor them.
+OpenSSL is built outside cargo, and build.sh appends its license.
 """
 
 from __future__ import annotations

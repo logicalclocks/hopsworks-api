@@ -48,14 +48,14 @@ uv run --project python pytest python/tests/core/test_vector_server_native.py  #
 ```
 
 `cargo test` builds without the `python` feature, so it needs no Python installation to link against.
-Building needs cmake and perl as well, for the librdkafka and OpenSSL it builds from source; the producer tests run against librdkafka's mock cluster, so neither needs a broker.
+Building needs cmake as well, for the librdkafka it builds from source, and OpenSSL's development files with pkg-config (`libssl-dev` and `pkg-config` on Debian and Ubuntu), or `OPENSSL_DIR` naming an OpenSSL installation; the producer tests run against librdkafka's mock cluster, so neither needs a broker.
 
 ## Packaging and publishing
 
 `packaging/build.sh <out dir>` builds what Jenkins publishes, each step in a container pinned by digest:
 
 - `hopsworks-<version>.tar.gz` and `hopsworks-<version>-py3-none-any.whl`, as `python -m build` writes them.
-- `hopsworks-<version>-cp310-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl`: the pure wheel with `hopsworks_native` added by `packaging/bundle.py`, built in the manylinux2014 image so that glibc 2.17 and later can load it, with the license texts of the crates and C libraries it links in (`packaging/licenses.py`) and its SBOM.
+- `hopsworks-<version>-cp310-abi3-manylinux_2_28_x86_64.whl`: the pure wheel with `hopsworks_native` added by `packaging/bundle.py`, built in the manylinux_2_28 image, so that glibc 2.28 and later can load it, as `hops-deltalake` of the `python` extra needs too. It links in OpenSSL 3.5 LTS, built from the release `build.sh` pins by version and sha256, and carries the license texts of the crates and C libraries it links in (`packaging/licenses.py`) and its SBOM.
 - `SHA256SUMS`.
 
 pip installs the native wheel where its tags match and the pure wheel elsewhere.
