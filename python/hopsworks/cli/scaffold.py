@@ -145,10 +145,7 @@ def scaffold(
 
     for rel, content in sorted(files.items()):
         target = root / rel
-        data = content.encode("utf-8") if isinstance(content, str) else content
-        digest = hashlib.sha256(data).hexdigest()
-        if isinstance(content, bytes):
-            digest = "bytes:" + digest
+        digest = _digest(content)
         if not target.exists():
             target.parent.mkdir(parents=True, exist_ok=True)
             _write_content(target, content)
@@ -190,6 +187,13 @@ def scaffold(
     return result
 
 
+def _digest(content: str | bytes) -> str:
+    """Keep the original text manifest format and mark exact byte digests."""
+    if isinstance(content, bytes):
+        return "bytes:" + hashlib.sha256(content).hexdigest()
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
 def _write_content(path: Path, content: str | bytes) -> None:
     if isinstance(content, str):
         path.write_text(content, encoding="utf-8")
@@ -202,13 +206,13 @@ def _matches_digest(data: bytes, digest: str | None) -> bool:
     if digest is None:
         return False
     if digest.startswith("bytes:"):
-        return hashlib.sha256(data).hexdigest() == digest.removeprefix("bytes:")
+        return _digest(data) == digest
     try:
         # Text manifests used read_text(), which normalizes platform newlines.
         text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
     except UnicodeDecodeError:
         return False
-    return hashlib.sha256(text.encode("utf-8")).hexdigest() == digest
+    return _digest(text) == digest
 
 
 def _read_manifest(path: Path) -> dict[str, str]:
