@@ -35,6 +35,59 @@ def test_brings_each_skills_supporting_files_along(tmp_path):
     assert (tmp_path / ".claude/skills/hops-eda/scripts/fv-eda.py").is_file()
 
 
+def test_install_preserves_assets_and_rebases_cross_bucket_links(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    guide = source / "data" / "guide"
+    target = source / "ml" / "model"
+    (guide / "references").mkdir(parents=True)
+    target.mkdir(parents=True)
+    (guide / "SKILL.md").write_text("[model](../../ml/model/SKILL.md#usage)\n")
+    (target / "SKILL.md").write_text("# Usage\n")
+    ref = guide / "references" / "example.md"
+    ref.write_text('[model](../../../ml/model/SKILL.md "Usage")\n')
+    asset = target / "logo.png"
+    asset.write_bytes(b"\x89PNG\r\n\xff")
+    monkeypatch.setattr(skills_mod, "_packaged_skills_dir", lambda: source)
+    assert _run("--dir", str(tmp_path)).exit_code == 0
+    installed = tmp_path / ".claude/skills"
+    assert (
+        installed / "guide/SKILL.md"
+    ).read_text() == "[model](../model/SKILL.md#usage)\n"
+    assert (
+        installed / "guide/references/example.md"
+    ).read_text() == '[model](../../model/SKILL.md "Usage")\n'
+    installed_asset = installed / "model/logo.png"
+    assert installed_asset.read_bytes() == asset.read_bytes()
+
+    installed_asset.write_bytes(b"\xffuser edit")
+    asset.write_bytes(b"\xffnew release")
+    assert _run("--dir", str(tmp_path)).exit_code == 0
+    assert installed_asset.read_bytes() == b"\xffuser edit"
+    assert _run("--dir", str(tmp_path), "--force").exit_code == 0
+    assert installed_asset.read_bytes() == asset.read_bytes()
+    asset.unlink()
+    assert _run("--dir", str(tmp_path)).exit_code == 0
+    assert not installed_asset.exists()
+
+
+def test_terminal_symlinks_keep_packaged_buckets(tmp_path, monkeypatch):
+    merged = tmp_path / "terminal"
+    merged.mkdir()
+    for name, source in (
+        ("packaged", tmp_path / "skills/data/packaged"),
+        ("custom", tmp_path / "user/.claude/skills/custom"),
+    ):
+        source.mkdir(parents=True)
+        (source / "SKILL.md").write_text(f"---\nname: {name}\ndescription: test\n---\n")
+        (merged / name).symlink_to(source, target_is_directory=True)
+    monkeypatch.setenv("HOPS_SKILLS_DIR", str(merged))
+    result = CliRunner().invoke(cli, ["skills", "list", "--bucket", "data", "--json"])
+    assert result.exit_code == 0, result.output
+    assert [row["name"] for row in json.loads(result.stdout)] == ["packaged"]
+    buckets = {row["name"]: row["bucket"] for row in skills_mod._collect_skills(merged)}
+    assert buckets == {"packaged": "data", "custom": ""}
+
+
 def test_defaults_to_claude_only(tmp_path):
     assert _run("--dir", str(tmp_path)).exit_code == 0
     assert (tmp_path / ".claude/skills").is_dir()

@@ -108,7 +108,7 @@ def render(template: str, tags: Iterable[str], variables: Mapping[str, str]) -> 
 
 def scaffold(
     root: Path,
-    files: Mapping[str, str],
+    files: Mapping[str, str | bytes],
     *,
     manifest: str = MANIFEST_PATH,
     force: bool = False,
@@ -145,17 +145,20 @@ def scaffold(
 
     for rel, content in sorted(files.items()):
         target = root / rel
-        digest = _digest(content)
+        data = content.encode("utf-8") if isinstance(content, str) else content
+        digest = hashlib.sha256(data).hexdigest()
+        if isinstance(content, bytes):
+            digest = "bytes:" + digest
         if not target.exists():
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
+            target.write_bytes(data)
             result.written.append(rel)
         else:
-            current = _digest(target.read_text(encoding="utf-8"))
-            if current == digest:
+            current = target.read_bytes()
+            if _matches_digest(current, digest):
                 pass
-            elif force or recorded.get(rel) == current:
-                target.write_text(content, encoding="utf-8")
+            elif force or _matches_digest(current, recorded.get(rel)):
+                target.write_bytes(data)
                 result.refreshed.append(rel)
             else:
                 result.kept.append(rel)
@@ -175,7 +178,7 @@ def scaffold(
         target = root / rel
         if not target.exists():
             continue
-        if force or _digest(target.read_text(encoding="utf-8")) == previous:
+        if force or _matches_digest(target.read_bytes(), previous):
             target.unlink()
             _prune_empty_dirs(target.parent, root)
             result.removed.append(rel)
@@ -187,8 +190,18 @@ def scaffold(
     return result
 
 
-def _digest(text: str) -> str:
-    return hashlib.sha256(text.encode()).hexdigest()
+def _matches_digest(data: bytes, digest: str | None) -> bool:
+    """Compare exact bytes or a text digest from the existing manifest format."""
+    if digest is None:
+        return False
+    if digest.startswith("bytes:"):
+        return hashlib.sha256(data).hexdigest() == digest.removeprefix("bytes:")
+    try:
+        # Text manifests used read_text(), which normalizes platform newlines.
+        text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    except UnicodeDecodeError:
+        return False
+    return hashlib.sha256(text.encode("utf-8")).hexdigest() == digest
 
 
 def _read_manifest(path: Path) -> dict[str, str]:

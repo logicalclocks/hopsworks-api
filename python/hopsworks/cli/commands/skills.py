@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 from pathlib import Path
 
@@ -232,7 +233,7 @@ def skills_install(agents: tuple[str, ...], target_dir: str, force: bool) -> Non
         )
 
 
-def _read_skills(source: Path) -> dict[str, str]:
+def _read_skills(source: Path) -> dict[str, bytes]:
     """Collect every shipped skill as agent-relative path to content.
 
     The bucket level is dropped: agents discover ``<skills>/<name>/SKILL.md``,
@@ -248,25 +249,43 @@ def _read_skills(source: Path) -> dict[str, str]:
     Returns:
         Mapping of ``<name>/<relative path>`` to file content.
     """
-    payload: dict[str, str] = {}
-    found = list(source.glob("*/*/SKILL.md")) + list(source.glob("*/SKILL.md"))
-    for skill_md in sorted(found):
-        skill_root = skill_md.parent
-        for path in sorted(skill_root.rglob("*")):
-            if not path.is_file():
-                continue
-            try:
-                # Explicit, because the platform default is not UTF-8 everywhere:
-                # on Windows it silently dropped every skill with a non-ASCII
-                # character, which is most of them.
-                body = path.read_text(encoding="utf-8")
-            except UnicodeDecodeError:
-                # Skills are Markdown and Python; anything else is not ours to
-                # copy blindly into someone's repository.
-                continue
-            rel = path.relative_to(skill_root).as_posix()
-            payload[f"{skill_root.name}/{rel}"] = body
+    paths = {}
+    for pattern in ("*/*/SKILL.md", "*/SKILL.md"):
+        for skill_md in sorted(source.glob(pattern)):
+            skill_root = skill_md.parent
+            for path in sorted(skill_root.rglob("*")):
+                if (
+                    path.is_file()
+                    and "__pycache__" not in path.relative_to(skill_root).parts
+                ):
+                    paths[path.resolve()] = Path(skill_root.name) / path.relative_to(
+                        skill_root
+                    )
+
+    payload = {}
+    for path, dest in paths.items():
+        content = path.read_bytes()
+        if path.suffix.lower() == ".md":
+            content = _installed_markdown(content, path, dest, paths)
+        payload[dest.as_posix()] = content
     return payload
+
+
+def _installed_markdown(
+    body: bytes, source: Path, destination: Path, paths: dict[Path, Path]
+) -> bytes:
+    """Rebase relative links between skill files when their bucket level is removed."""
+
+    def rebase(match: re.Match[bytes]) -> bytes:
+        relative = os.fsdecode(match[0])
+        target = paths.get((source.parent / relative).resolve())
+        if target is None:
+            return match[0]
+        installed = Path(os.path.relpath(target, destination.parent)).as_posix()
+        return os.fsencode(installed)
+
+    # Map the path only; the link's title, query and fragment keep their original bytes.
+    return re.sub(rb"(?<=\]\()(?:\.\./)+[^\s)#?]+", rebase, body)
 
 
 def _register_opencode_path(root: Path, skills_dir: str) -> bool:

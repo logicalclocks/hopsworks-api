@@ -73,7 +73,8 @@ def _collect_skills(skills_dir: Path) -> list[dict[str, str]]:
     (``<bucket>/<skill>/SKILL.md``), while a user's project home holds them
     flat (``<skill>/SKILL.md``), because one level is what a coding agent
     discovers.
-    A flat skill reports an empty bucket.
+    A terminal symlink into the packaged skills tree keeps its original bucket.
+    Other flat skills report an empty bucket.
 
     Args:
         skills_dir: Directory containing the skills, in either layout.
@@ -89,12 +90,17 @@ def _collect_skills(skills_dir: Path) -> list[dict[str, str]]:
     skills: list[dict[str, str]] = []
     for skill_md in found:
         skill_root = skill_md.parent.parent.resolve()
+        bucket = "" if skill_root == root else skill_md.parent.parent.name
+        if not bucket and skill_md.parent.is_symlink():
+            target = skill_md.parent.resolve()
+            if target.parent.parent.name == "skills":
+                bucket = target.parent.name
         front = _parse_frontmatter(skill_md)
         declared = front["name"]
         folder = skill_md.parent.name
         skills.append(
             {
-                "bucket": "" if skill_root == root else skill_md.parent.parent.name,
+                "bucket": bucket,
                 "name": folder,
                 "frontmatter_name": declared if declared and declared != folder else "",
                 "description": front["description"],
