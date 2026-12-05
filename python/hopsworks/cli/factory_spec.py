@@ -76,6 +76,8 @@ SEMANTIC_NAME = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
 # and the control characters (Unicode category Cc) none may hold, as hopsworks-ee's Glob refuses them.
 MAX_PATTERN = 200
 CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+# The extensions of the formats the ontology's documents job reads, hopsworks-ee's ProjectFiles.READ.
+READ_EXTENSIONS = ("pdf", "docx", "xlsx", "md", "markdown", "txt")
 # Blocks of system.yaml a phase cannot be named after.
 RESERVED_PHASES = ("system", "factory", "schema_version")
 # What a definition's `requires` can name: its systems start only where the cluster has it.
@@ -646,8 +648,28 @@ def file_kind(item: dict) -> str | None:
     return kinds[0] if len(set(kinds)) == 1 else None
 
 
+def file_is_directory(item: dict) -> bool:
+    """Whether an item of a files answer is a directory: its `dir`, else, as the form reads an item without one, unless its name ends in the extension of a format the documents job reads.
+
+    So an older directory with a dot in its name, such as `orders.v2`, is a directory.
+
+    Args:
+        item: The item.
+
+    Returns:
+        Whether it is a directory.
+    """
+    if isinstance(item.get("dir"), bool):
+        return item["dir"]
+    name = str(item.get("path") or "").rstrip("/").rsplit("/", 1)[-1]
+    _, dot, extension = name.rpartition(".")
+    return not (dot and extension.lower() in READ_EXTENSIONS)
+
+
 def file_patterns(value: Any) -> list[str] | None:
     """The shell patterns of a files item's `include` or `exclude`: a list, or, in the shape before files fields, comma-separated text.
+
+    A list is taken as written, so an empty pattern in it, or a space or control character at either end, is checked as it is; only the comma-separated text is split and trimmed.
 
     Args:
         value: The answer.
@@ -660,7 +682,7 @@ def file_patterns(value: Any) -> list[str] | None:
     if isinstance(value, str):
         return [p.strip() for p in value.split(",") if p.strip()]
     if isinstance(value, list) and all(isinstance(p, str) for p in value):
-        return [p.strip() for p in value]
+        return list(value)
     return None
 
 

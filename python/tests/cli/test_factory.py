@@ -1039,6 +1039,13 @@ OLDER = {
             "language": "sv",
             "role_addresses": ["lager"],
         },
+        {
+            "path": "Resources/wwi/orders.v2",
+            "kinds": ["other"],
+            "recursive": False,
+            "include": "*.md",
+            "exclude": "",
+        },
     ],
 }
 
@@ -1093,8 +1100,86 @@ def test_reopening_older_answers_keeps_what_is_not_asked(
             "language": "sv",
             "role_addresses": ["lager"],
         },
+        {
+            "path": "Resources/wwi/orders.v2",
+            "kind": "other",
+            "dir": True,
+            "recursive": False,
+            "include": ["*.md"],
+        },
     ]
     assert doc["requirements"]["semantic_project"] == expected
+
+
+@pytest.mark.parametrize(
+    ("typed", "expected"),
+    [
+        (["", "", "", "", ""], None),
+        (
+            ["", "", "n", "", "2052"],
+            {"create": False, "name": "sales_semantic", "id": 2052},
+        ),
+        (["", "", "y", ""], {"create": True, "name": "sales_semantic"}),
+    ],
+    ids=["defaults", "the-projects-own", "new"],
+)
+def test_an_older_semantic_project_name_stays_unresolved_when_the_lookup_fails(
+    tmp_path, monkeypatch, typed, expected
+):
+    from hopsworks_common.client.exceptions import RestAPIError
+
+    _recording(monkeypatch, tmp_path)
+    older = {"slug": "wwi-docs", "documents": [], "semantic_project": "sales_semantic"}
+    picker = (
+        PICKER
+        + f"presets:\n  - id: older\n    label: Older answers\n    answers: {json.dumps(older)}\n"
+    )
+    monkeypatch.setattr(
+        factory_api, "_get", lambda name, version=None: _definition(picker)
+    )
+    response = mock.Mock(status_code=503, reason="unavailable", content=b"x")
+    response.json.return_value = {"errorCode": 590000, "usrMsg": "try again"}
+
+    def unavailable(name):
+        raise RestAPIError("url", response)
+
+    project = mock.Mock()
+    project.get_semantic_layer_api.return_value.get_project.side_effect = unavailable
+    monkeypatch.setattr(session, "get_project", lambda ctx: project)
+
+    done = CliRunner().invoke(
+        cli,
+        ["factory", "run", "doc-picker", "--preset", "older"],
+        input="\n".join(typed) + "\n",
+    )
+
+    assert "Could not look up the semantic project sales_semantic" in done.output
+    written = tmp_path / "wwi-docs" / "system.yaml"
+    if expected is None:
+        assert done.exit_code != 0, done.output
+        assert not written.exists()
+        return
+    assert done.exit_code == 0, done.output
+    doc = yaml.safe_load(written.read_text())
+    assert doc["requirements"]["semantic_project"] == expected
+
+
+@pytest.mark.parametrize(
+    ("item", "directory"),
+    [
+        ({"path": "Resources/wwi/orders.v2"}, True),
+        ({"path": "Resources/wwi/orders"}, True),
+        ({"path": "Resources/wwi/orders.csv"}, True),
+        ({"path": "Resources/wwi/orders.PDF"}, False),
+        ({"path": "Resources/wwi/orders.markdown"}, False),
+        ({"path": "Resources/wwi/orders.v2", "dir": False}, False),
+        ({"path": "Resources/wwi/orders.md", "dir": True}, True),
+    ],
+)
+def test_an_item_without_dir_is_a_directory_unless_a_read_format_ends_its_name(
+    item, directory
+):
+    assert factory_spec.file_is_directory(item) is directory
 
 
 def test_a_preset_directory_made_a_file_loses_its_directory_settings_only(
@@ -1170,7 +1255,10 @@ def test_a_preset_directory_made_a_file_loses_its_directory_settings_only(
         (" ", "is empty"),
         ("x" * (factory_spec.MAX_PATTERN + 1), "longer than 200 characters"),
         ("\U0001f4e6" * (factory_spec.MAX_PATTERN + 1), "longer than 200 characters"),
+        ("x" * factory_spec.MAX_PATTERN + " ", "longer than 200 characters"),
         ("a\tb", "control character"),
+        ("*.md\t", "control character"),
+        ("\n*.md", "control character"),
         ("a\x7fb", "control character"),
         ("a\x85b", "control character"),
         ("/Projects/sales/*", "is absolute"),
@@ -1186,7 +1274,10 @@ def test_a_preset_directory_made_a_file_loses_its_directory_settings_only(
         "blank",
         "201-characters",
         "201-emoji",
+        "200-characters-and-a-space",
         "tab",
+        "tab-at-the-end",
+        "newline-at-the-start",
         "delete",
         "c1-control",
         "absolute",

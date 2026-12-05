@@ -603,8 +603,10 @@ def _prompt(field: dict, default: Any, label: str) -> Any:
         return _ask_files(options, default if isinstance(default, list) else [], label)
     if kind == "semantic_project":
         start = _semantic_start(default)
+        create = start.get("create", True)
         if click.confirm(
-            f"{label}: create a new one", default=start.get("create") is not False
+            f"{label}: create a new one",
+            default=None if create is None else create is not False,
         ):
             name = click.prompt(
                 f"{label}: its name, empty for the system's name with underscores",
@@ -708,6 +710,7 @@ def _semantic_start(default: Any) -> dict:
     """The semantic project answer to offer first.
 
     An older answer, a name as text, opens as the project's semantic project of that name when it has one, else as a new project of that name.
+    When the project's semantic projects cannot be listed, the name stays unresolved, `create` None, and the member says whether it is new.
     """
     from hopsworks_common.client import exceptions
 
@@ -722,8 +725,12 @@ def _semantic_start(default: Any) -> dict:
             .get_semantic_layer_api()
             .get_project(name)
         )
-    except exceptions.RestAPIError:
-        found = None
+    except exceptions.RestAPIError as error:
+        output.warn(
+            f"Could not look up the semantic project {name} ({error}); it may already "
+            "exist, so say whether to create a new one."
+        )
+        return {"create": None, "name": name}
     if found is None:
         return {"create": True, "name": name}
     return {"create": False, "name": found.name, "id": found.id}
@@ -733,6 +740,7 @@ def _ask_files(kinds: list[str], start: list, label: str) -> list:
     """Files and directories of the project, each with one of `kinds`; a directory with its subdirectories unless the user says not, and its patterns.
 
     What is not asked here of a preset item, such as an older item's `scan`, `language` or `role_addresses`, is kept as it was; its `kinds` becomes the `kind` asked.
+    An older item without `dir` is offered as the form reads it, a directory unless its name ends in a format the documents job reads, so a directory such as `orders.v2` keeps its `recursive` and patterns.
     An item answered as a file keeps no `recursive` or patterns, and a pattern list accepted unchanged stays as it was.
     """
     items: list[dict] = []
@@ -763,7 +771,7 @@ def _ask_files(kinds: list[str], start: list, label: str) -> list:
         )
         if not click.confirm(
             f"{where}: a directory?",
-            default=preset.get("dir", "." not in path.rsplit("/", 1)[-1]),
+            default=factory_spec.file_is_directory({**preset, "path": path}),
         ):
             for key in ("dir", "recursive", "include", "exclude"):
                 item.pop(key, None)
