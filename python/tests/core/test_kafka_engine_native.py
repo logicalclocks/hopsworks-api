@@ -592,6 +592,26 @@ def test_native_rows_leave_naive_timestamps_in_an_array_to_fastavro():
     assert kafka_engine._native_rows(fg, df) is None
 
 
+@pytest.mark.parametrize(
+    ("data", "item", "complex_type"),
+    [
+        ([1.0, 0.0, 1.0], "double", "array<double>"),
+        ([True, False, True], "boolean", "array<boolean>"),
+    ],
+)
+def test_native_rows_leave_masked_arrays_to_the_row_loop(data, item, complex_type):
+    # pyarrow would encode the masked element's data, the row loop writes it as null.
+    fg = _feature_group(
+        {"id": "long", "a": _array(item)},
+        ["id"],
+        complex_types={"a": complex_type},
+    )
+    df = pd.DataFrame({"id": [1], "a": [np.ma.array(data, mask=[False, True, False])]})
+    assert kafka_engine._native_rows(fg, df) is None
+    unmasked = pd.DataFrame({"id": [1], "a": [np.array(data)]})
+    assert _native_rows(fg, unmasked) == _fastavro_rows(fg, unmasked)
+
+
 def test_native_rows_work_on_pandas_without_arrow_dtypes(monkeypatch):
     # pandas 1.5 added ArrowDtype.
     monkeypatch.delattr(pd, "ArrowDtype")
