@@ -701,6 +701,15 @@ def _dataframe_to_arrow(
     ):
         # fastavro refuses a str for bytes, where pyarrow would encode it.
         return None
+    complex_features = set(feature_group.get_complex_features())
+    if is_pandas and any(
+        dataframe[name].dtype == object
+        and any(isinstance(v, np.ma.MaskedArray) for v in dataframe[name])
+        for name in names
+        if name in complex_features
+    ):
+        # pyarrow reads the data of a masked array and drops its mask, where the row loop's tolist() writes a masked element as null.
+        return None
     try:
         if is_pandas:
             table = pa.Table.from_arrays(
@@ -746,7 +755,6 @@ def _dataframe_to_arrow(
     ):
         # The row loop keys a row with str() of each timestamp, whose offset is what the column's own timezone implementation computes: pytz rounds historical offsets to the minute and knows no transitions after 2037.
         return None
-    complex_features = set(feature_group.get_complex_features())
     if is_pandas and any(
         dataframe[name].dtype == object and _arrow_map_type(fields[name]) is not None
         for name in table.column_names
