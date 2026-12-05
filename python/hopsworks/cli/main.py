@@ -83,12 +83,15 @@ def _model_server_detail(body: dict) -> dict | None:
 
 def _model_server_text(detail: dict) -> str:
     """A model server's error message, followed by what it found wrong in each row."""
-    reasons = [_located_reason(error) for error in detail.get("errors") or []]
-    return "; ".join([detail.get("message") or detail["code"], *reasons])
+    errors = detail.get("errors")
+    reasons = [_located_reason(e) for e in errors] if isinstance(errors, list) else []
+    return "; ".join([str(detail.get("message") or detail["code"]), *reasons])
 
 
-def _located_reason(error: dict) -> str:
-    """One `{"row", "field", "reason"}` error as `row 0, x: reason`, leaving out what it does not name."""
+def _located_reason(error: object) -> str:
+    """One `{"row", "field", "reason"}` error as `row 0, x: reason`, leaving out what it does not name; any other error as its text."""
+    if not isinstance(error, dict):
+        return str(error)
     where = []
     if error.get("row") is not None:
         where.append(f"row {error['row']}")

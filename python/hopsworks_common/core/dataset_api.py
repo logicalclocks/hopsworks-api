@@ -925,6 +925,7 @@ class DatasetApi:
         """
         # The backend returns datasets for the project root and inodes below it.
         # Paths in Hopsworks are POSIX paths, which a Windows user may write with backslashes.
+        path = os.fspath(path)
         if os.name == "nt":
             path = path.replace("\\", "/")
         normalized_path = posixpath.normpath(path)

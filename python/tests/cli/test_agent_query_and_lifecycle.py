@@ -314,7 +314,7 @@ REQUIRED_STRING_CONTRACT = {
             "post": _json_body(
                 {
                     "properties": {"q": {"type": "string"}, "k": {"type": "integer"}},
-                    "required": ["q", "k"],
+                    "required": ["q"],
                 }
             )
         }
@@ -353,6 +353,35 @@ def _session_shown_as_s(values: dict | None) -> dict | None:
             uuid.UUID(shown[key])
             shown[key] = "S"
     return shown
+
+
+def test_an_openapi_route_that_requires_more_than_a_message_is_passed_over(
+    agent, mock_project
+):
+    """A body without its required `k` would fail the route's own schema."""
+    document = {
+        "paths": {
+            "/v2/invoke": {
+                "post": _json_body(
+                    {
+                        "properties": {
+                            "q": {"type": "string"},
+                            "k": {"type": "integer"},
+                        },
+                        "required": ["q", "k"],
+                    }
+                )
+            },
+            # A route with a trailing slash is chat-style too.
+            "/ask/": {
+                "post": _json_body({"properties": {"inputs": {"type": "string"}}})
+            },
+        }
+    }
+    transport = _transport(mock_project, {"openapi.json": document})
+    result = _query("--data", '{"inputs": "hello"}')
+    assert result.exit_code == 0, result.output
+    assert _post(transport) == ("/ask/", {"inputs": "hello"})
 
 
 def test_an_openapi_route_that_is_not_chat_style_gets_the_default_route(

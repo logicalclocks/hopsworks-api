@@ -793,7 +793,9 @@ def fg_create_external(
     "--epoch-unit",
     type=click.Choice(list(_EPOCH_UNITS)),
     help="The unit of epoch numbers in timestamp and date columns, such as ms for a file "
-    "the CLI exported; by default each column's is the first unit that holds every one.",
+    "the CLI exported; by default each column's is the first unit that holds every one. "
+    "With it, a number in such a column is an epoch number also when written as text, "
+    "as in a CSV file, where 2000 is otherwise the year 2000.",
 )
 @click.pass_context
 def fg_insert(
@@ -939,6 +941,8 @@ _INTEGER_DTYPES = {
     "smallint": "Int16",
     "tinyint": "Int8",
 }
+# The range of bigint, the widest integer feature.
+_BIGINT_MIN, _BIGINT_MAX = -(2**63), 2**63 - 1
 _TRUE = {"true", "1", "1.0", "yes"}
 _FALSE = {"false", "0", "0.0", "no"}
 
@@ -1013,14 +1017,21 @@ def _written(value: Any) -> str:
 
 
 def _exact_int(value: Any) -> int:
+    """An integer feature's value: an integer, or a whole number written as a JSON number or as text."""
     if isinstance(value, bool):
         raise ValueError(f"{value} is not a number")
-    if isinstance(value, float):
-        exact = Decimal(_written(value))
-        if not exact.is_finite() or exact != exact.to_integral_value():
-            raise ValueError(f"{_written(value)} is not a whole number")
-        return int(exact)
-    return int(value)
+    if isinstance(value, int):
+        return value
+    text = _written(value).strip()
+    if not _NUMBER.fullmatch(text):
+        raise ValueError(f"{text!r} is not a number")
+    exact = Decimal(text)
+    if exact != exact.to_integral_value():
+        raise ValueError(f"{text} is not a whole number")
+    # Before `int`, which would spend minutes on an exponent such as 1e999999999.
+    if not _BIGINT_MIN <= exact <= _BIGINT_MAX:
+        raise ValueError(f"{text} is out of range for an integer feature")
+    return int(exact)
 
 
 def _float_in(dtype: str) -> Callable[[Any], float]:
@@ -1073,6 +1084,20 @@ _ISO8601 = re.compile(
     r"|\d{8}T\d{2}(\d{2}(\d{2}(\.\d+)?)?)?)"
     r"(Z|[+-]\d{2}(:?\d{2})?)?"
 )
+# A decimal number as text: an integer, a fraction or an exponent.
+_NUMBER = re.compile(r"[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?")
+
+
+def _epoch_number(value: Any, unit: str | None) -> Decimal | None:
+    """A time cell's epoch number, with its written digits, or None for a cell that is not one.
+
+    A JSON number is one; text, such as a CSV cell, is one only when `unit` is given, since `2000` is also the year 2000.
+    """
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return Decimal(_written(value))
+    if unit and isinstance(value, str) and _NUMBER.fullmatch(value.strip()):
+        return Decimal(value.strip())
+    return None
 
 
 def _timestamp_texts(values: list[Any], unit: str | None = None) -> list[str | None]:
@@ -1086,9 +1111,9 @@ def _timestamp_texts(values: list[Any], unit: str | None = None) -> list[str | N
     import pandas as pd  # noqa: PLC0415 - pandas import cost is high
 
     numbers = {
-        index: Decimal(_written(value))
+        index: number
         for index, value in enumerate(values)
-        if isinstance(value, (int, float)) and not isinstance(value, bool)
+        if (number := _epoch_number(value, unit)) is not None
     }
     lowest, highest = pd.Timestamp.min.value, pd.Timestamp.max.value
     candidates = [_EPOCH_UNITS[unit]] if unit else list(_EPOCH_UNITS.values())

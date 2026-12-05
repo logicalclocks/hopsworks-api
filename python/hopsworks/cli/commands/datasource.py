@@ -2644,12 +2644,7 @@ def connector_preview(
     if output.JSON_MODE:
         from hopsworks_common import util
 
-        # The backend lowercases a column's name in the rows only, and the SDK also turns its spaces into underscores.
-        same_key: dict[str, list[str]] = {}
-        for cell in rows[0] if rows else []:
-            key = util._autofix_feature_name(cell["value0"])
-            same_key.setdefault(key, []).append(cell["value0"])
-        clashes = [names for names in same_key.values() if len(names) > 1]
+        clashes = _same_json_keys(rows)
         if clashes:
             listed = "; ".join(
                 " and ".join(repr(n) for n in names) for names in clashes
@@ -2674,6 +2669,27 @@ def connector_preview(
         )
         return
     output.print_table([f.name for f in features], _text_rows(features, rows))
+
+
+def _same_json_keys(rows: list[list[dict]]) -> list[list[str]]:
+    """The column names that a row would write under one JSON key, from every row.
+
+    The backend lowercases a column's name in the rows only, and the SDK also turns its spaces into underscores.
+    A document store's rows each hold their own fields, so any row can hold two such names.
+    """
+    from hopsworks_common import util
+
+    clashes: dict[str, list[str]] = {}
+    for row in rows:
+        same_key: dict[str, list[str]] = {}
+        for cell in row:
+            key = util._autofix_feature_name(cell["value0"])
+            same_key.setdefault(key, []).append(cell["value0"])
+        for key, names in same_key.items():
+            if len(names) > 1:
+                known = clashes.setdefault(key, [])
+                known.extend(name for name in names if name not in known)
+    return list(clashes.values())
 
 
 def _text_rows(features: list, rows: list[list[dict]]) -> list[list]:

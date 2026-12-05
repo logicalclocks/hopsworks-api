@@ -40,6 +40,14 @@ _logger = logging.getLogger(__name__)
 DEFAULT_HOST = "https://eu-west.cloud.hopsworks.ai"
 CONFIG_PATH = Path.home() / ".hops.toml"
 LEGACY_YAML_PATH = Path.home() / ".hops" / "config"
+# What a saved login holds for its own cluster, never to be sent to another host.
+_CLUSTER_FIELDS = (
+    "api_key",
+    "api_key_name",
+    "project",
+    "project_id",
+    "feature_store_id",
+)
 
 
 @dataclasses.dataclass
@@ -59,6 +67,8 @@ class HopsConfig:
     rather than the default. ``hops sql`` reads it to verify the Trino coordinator
     by default while still honouring an explicit ``--no-verify``; the REST/login
     path always uses ``hostname_verification`` directly and stays off by default.
+    ``saved_host`` is the host of the saved login, and ``from_saved`` names the
+    fields that still hold its values, rather than a flag's or the environment's.
     """
 
     host: str | None = None
@@ -71,6 +81,42 @@ class HopsConfig:
     internal: bool = False
     hostname_verification: bool = False
     hostname_verification_explicit: bool = False
+    saved_host: str | None = None
+    from_saved: set[str] = dataclasses.field(default_factory=set)
+
+    def use_host(self, host: str | None) -> None:
+        """Point at ``host``, without the saved login's key, project and ids when the login is another cluster's.
+
+        A key, project or id given by a flag or the environment is kept.
+
+        Args:
+            host: The host to use.
+        """
+        self.host = host
+        if self.on_another_host():
+            for name in self.from_saved:
+                setattr(self, name, None)
+            self.from_saved = set()
+
+    def on_another_host(self) -> bool:
+        """Whether the host in use is not the saved login's.
+
+        Returns:
+            True when both are set and name different clusters.
+        """
+        return bool(
+            self.host and self.saved_host and not _same_host(self.host, self.saved_host)
+        )
+
+    def override(self, name: str, value: Any) -> None:
+        """Set the field ``name`` from a flag or the environment, so it is no longer the saved login's.
+
+        Args:
+            name: The field.
+            value: Its value.
+        """
+        setattr(self, name, value)
+        self.from_saved.discard(name)
 
     def mode(self) -> str:
         """Describe which auth mode the CLI is operating in.
@@ -96,6 +142,12 @@ class HopsConfig:
         if not self.host:
             return False
         return bool(self.api_key)
+
+
+def _same_host(left: str, right: str) -> bool:
+    from hopsworks.cli import auth
+
+    return auth.normalize_host(left).lower() == auth.normalize_host(right).lower()
 
 
 def _detect_internal() -> tuple[bool, str | None]:
@@ -301,6 +353,10 @@ def load(
         cfg.project = file_data.get("project") or None
         cfg.project_id = file_data.get("project_id")
         cfg.feature_store_id = file_data.get("feature_store_id")
+        cfg.saved_host = cfg.host
+        cfg.from_saved = {
+            name for name in _CLUSTER_FIELDS if getattr(cfg, name) is not None
+        }
         if "hostname_verification" in file_data:
             cfg.hostname_verification = bool(file_data.get("hostname_verification"))
             cfg.hostname_verification_explicit = True
@@ -313,15 +369,17 @@ def load(
     if env_host:
         cfg.host = env_host
     if env_api_key:
-        cfg.api_key = env_api_key
+        cfg.override("api_key", env_api_key)
     if env_project:
-        cfg.project = env_project
+        cfg.override("project", env_project)
     if env_project_id and env_project_id.isdigit():
-        cfg.project_id = int(env_project_id)
+        cfg.override("project_id", int(env_project_id))
 
-    return _apply_overrides(
+    cfg = _apply_overrides(
         cfg, flag_host, flag_api_key, flag_project, flag_hostname_verification
     )
+    cfg.use_host(cfg.host)
+    return cfg
 
 
 def _apply_overrides(
@@ -334,9 +392,9 @@ def _apply_overrides(
     if flag_host:
         cfg.host = flag_host
     if flag_api_key:
-        cfg.api_key = flag_api_key
+        cfg.override("api_key", flag_api_key)
     if flag_project:
-        cfg.project = flag_project
+        cfg.override("project", flag_project)
     # Hostname verification precedence: CLI flag > HOPSWORKS_HOSTNAME_VERIFICATION
     # env var > saved file value > default (off).
     # The env var is applied here (not only in the external branch) so it is

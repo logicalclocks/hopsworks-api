@@ -162,8 +162,9 @@ def _same_origin(left: str, right: str) -> bool:
 
     if left.rstrip("/") == right.rstrip("/"):
         return True
-    identity = teardown.git_repository(left)
-    return identity is not None and identity == teardown.git_repository(right)
+    return teardown.same_repository(
+        teardown.git_repository(left), teardown.git_repository(right)
+    )
 
 
 def _registered_git_location(location: str, name: str | None) -> str:
@@ -344,7 +345,9 @@ def _same_repository(
 
     if other_origin.rstrip("/") == origin.rstrip("/"):
         return True
-    return bool(repository) and teardown.git_repository(other_origin) == repository
+    return teardown.may_be_same_repository(
+        teardown.git_repository(other_origin), repository
+    )
 
 
 def _peer_directory(

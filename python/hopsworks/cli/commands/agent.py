@@ -298,9 +298,16 @@ def agent_query(
 
 
 def _is_predict_request(payload: dict, config: dict) -> bool:
-    """Whether `payload` asks for a prediction, rather than holding a chat message in a field named "inputs" or "instances"."""
+    """Whether `payload` asks for a prediction, rather than holding a chat message in a field named "inputs" or "instances".
+
+    A prediction's inputs are never a string, so without a stored mapping a string goes to chat discovery.
+    """
     if "instances" not in payload and "inputs" not in payload:
         return False
+    if not config.get("protocol"):
+        return not any(
+            isinstance(payload.get(key), str) for key in ("instances", "inputs")
+        )
     mapped = config.get("protocol") in {"simple", "generic"}
     message = payload.get(config.get("message_field_name"))
     return not (mapped and isinstance(message, str))

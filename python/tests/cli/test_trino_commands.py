@@ -64,13 +64,23 @@ def test_query_verifies_tls_unless_told_not_to(trino_api, verify_args, verify):
 
 
 @pytest.mark.parametrize(
-    ("verify_args", "verify"), [([], "/cluster/ca.pem"), (["--no-verify"], False)]
+    ("bundle", "verify_args", "verify"),
+    [
+        (None, [], "/cluster/ca.pem"),
+        ("/enterprise/ca.pem", [], "/enterprise/ca.pem"),
+        ("/enterprise/ca.pem", ["--no-verify"], False),
+    ],
+    ids=["cluster-ca", "requests-ca-bundle", "no-verify"],
 )
-def test_query_verifies_as_told_whatever_requests_ca_bundle_says(
-    trino_api, monkeypatch, verify_args, verify
+def test_query_verifies_with_requests_ca_bundle_unless_told_not_to(
+    trino_api, monkeypatch, bundle, verify_args, verify
 ):
     """Requests lets the variable replace a session's verify, and the Trino client sets only that."""
-    monkeypatch.setenv("REQUESTS_CA_BUNDLE", "/elsewhere/bundle.pem")
+    monkeypatch.delenv("CURL_CA_BUNDLE", raising=False)
+    if bundle is None:
+        monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
+    else:
+        monkeypatch.setenv("REQUESTS_CA_BUNDLE", bundle)
     trino_api._get_ca_chain_path.side_effect = lambda given: (
         "/cluster/ca.pem" if given is True else given
     )

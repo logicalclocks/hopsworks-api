@@ -99,6 +99,52 @@ def test_login_options_on_the_subcommand_are_validated_and_saved(tmp_home, monke
     assert saved.hostname_verification is True
 
 
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--host", "https://b.example", "login"],
+        ["login", "--host", "https://b.example"],
+    ],
+    ids=["root-host", "login-host"],
+)
+def test_login_to_another_host_never_sends_the_saved_key(tmp_home, monkeypatch, args):
+    config.save(
+        config.HopsConfig(
+            host="https://a.example", api_key="a-key", project="sales", project_id=119
+        )
+    )
+    project = mock.Mock()
+    project.name = "reports"
+    verify = mock.Mock(return_value=project)
+    monkeypatch.setattr(auth, "verify", verify)
+
+    result = CliRunner().invoke(cli, args, input="b-key\n")
+
+    assert result.exit_code == 0, result.output
+    verify.assert_called_once_with(
+        host="https://b.example",
+        api_key_value="b-key",
+        project=None,
+        hostname_verification=False,
+    )
+    saved = config.load()
+    assert (saved.host, saved.api_key, saved.project, saved.project_id) == (
+        "https://b.example",
+        "b-key",
+        "reports",
+        None,
+    )
+
+
+def test_a_command_on_another_host_names_the_saved_login(tmp_home):
+    config.save(config.HopsConfig(host="https://a.example", api_key="a-key"))
+    result = CliRunner().invoke(cli, ["--host", "https://b.example", "project", "info"])
+    assert result.exit_code == 1
+    assert "The saved login is for https://a.example, not https://b.example" in (
+        result.output
+    )
+
+
 # endregion
 
 # region project

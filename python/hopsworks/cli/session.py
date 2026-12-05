@@ -50,6 +50,12 @@ def require_auth(ctx: click.Context) -> config.HopsConfig:
         The HopsConfig, guaranteed to have ``is_authenticated()`` true.
     """
     cfg = get_config(ctx)
+    if not cfg.is_authenticated() and cfg.on_another_host():
+        raise click.ClickException(
+            f"The saved login is for {cfg.saved_host}, not {cfg.host}. "
+            f"Run `hops login --host {cfg.host}`, or give its API key with "
+            "--api-key or HOPSWORKS_API_KEY."
+        )
     if not cfg.is_authenticated():
         raise click.ClickException(
             "Not authenticated. Run `hops setup` to get started."

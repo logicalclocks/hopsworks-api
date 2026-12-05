@@ -1230,8 +1230,49 @@ def git_repository(url: str) -> tuple[str, str, str] | None:
         host = _ssh_authority(host, port, parsed.username)
     elif port not in (None, 443):
         host = f"{host}:{port}"
-    # GitHub, Enterprise Server too, ignores the case of owner and repository names.
-    return host, owner.lower(), name.lower()
+    return host, owner, name
+
+
+def _folded(identity: tuple[str, str, str]) -> tuple[str, ...]:
+    return tuple(part.lower() for part in identity)
+
+
+def same_repository(
+    left: tuple[str, str, str] | None, right: tuple[str, str, str] | None
+) -> bool:
+    """Whether two parsed remotes name the same repository.
+
+    github.com ignores the case of owner and repository names; another host, such as a self-hosted Git server, may not.
+
+    Args:
+        left: A remote as `git_repository` parses it.
+        right: Another remote as `git_repository` parses it.
+
+    Returns:
+        Whether they are the same repository.
+    """
+    if left is None or right is None:
+        return False
+    if left[0] == "github.com":
+        return _folded(left) == _folded(right)
+    return left == right
+
+
+def may_be_same_repository(
+    left: tuple[str, str, str] | None, right: tuple[str, str, str] | None
+) -> bool:
+    """Whether two parsed remotes may name the same repository, as on a host that ignores case, such as GitHub Enterprise Server.
+
+    For keeping what another system may use.
+
+    Args:
+        left: A remote as `git_repository` parses it.
+        right: Another remote as `git_repository` parses it.
+
+    Returns:
+        Whether they may be the same repository.
+    """
+    return left is not None and right is not None and _folded(left) == _folded(right)
 
 
 def _github(host: str, method: str, route: str) -> tuple[int, Any]:
@@ -1320,9 +1361,9 @@ def _peer_branches(
         # A peer whose system.yaml cannot be read counts by its registered origin.
         known = peer or {}
         record = (known.get("system") or known.get("layer") or {}).get("repo") or {}
-        if git_repository(str(record.get("url") or "")) == found:
+        if may_be_same_repository(git_repository(str(record.get("url") or "")), found):
             branches.add(record.get("branch") or None)
-        elif git_repository(origin) == found:
+        elif may_be_same_repository(git_repository(origin), found):
             branches.add(None)
     return branches
 
@@ -1333,8 +1374,10 @@ def _remote_for(doc: dict, found: tuple[str, str, str], directory: Path | None) 
     if directory is not None:
         remote = _git(directory, "remote", "get-url", "origin").stdout.strip()
     # Git resolves an origin this parser does not understand, so it is used as is.
-    if remote and git_repository(remote) in (None, found):
-        return remote
+    if remote:
+        parsed = git_repository(remote)
+        if parsed is None or same_repository(parsed, found):
+            return remote
     return _recorded_remote(doc, found)
 
 

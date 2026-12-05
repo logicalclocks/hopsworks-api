@@ -55,7 +55,7 @@ def login_cmd(
     """
     cfg = session.get_config(ctx)
     if host_flag is not None:
-        cfg.host = host_flag
+        cfg.use_host(host_flag)
     if api_key_flag is not None:
         cfg.api_key = api_key_flag
     if project_flag is not None:

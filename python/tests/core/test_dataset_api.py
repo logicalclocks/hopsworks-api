@@ -15,6 +15,7 @@
 #
 
 import json
+from pathlib import PurePosixPath, PureWindowsPath
 from unittest.mock import MagicMock
 
 import pytest
@@ -481,9 +482,17 @@ class TestDatasetApiList:
         [
             ("nt", "Resources\\sub\\", "Resources/sub"),
             ("nt", "Resources/sub/", "Resources/sub"),
+            ("nt", PureWindowsPath("Resources\\sub"), "Resources/sub"),
             ("posix", "Resources/a\\b", "Resources/a\\b"),
+            ("posix", PurePosixPath("Resources/sub"), "Resources/sub"),
         ],
-        ids=["windows-backslashes", "windows-slashes", "posix-backslash-in-a-name"],
+        ids=[
+            "windows-backslashes",
+            "windows-slashes",
+            "windows-path-object",
+            "posix-backslash-in-a-name",
+            "posix-path-object",
+        ],
     )
     def test_a_windows_path_may_use_backslashes(
         self, send_request, mocker, os_name, path, sent

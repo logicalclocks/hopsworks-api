@@ -32,6 +32,21 @@ def test_login_defaults_to_python_engine(monkeypatch):
     assert seen == {"hostname_verification": False, "engine": "python"}
 
 
+def test_a_ca_bundle_reaches_the_sdk_as_its_trust_store(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(hopsworks, "login", lambda **kw: seen.update(kw) or "proj")
+    auth.login(
+        host="https://h.example",
+        api_key_value="k",
+        hostname_verification=True,
+        ca_bundle="/etc/ca.pem",
+    )
+    assert (seen["hostname_verification"], seen["trust_store_path"]) == (
+        True,
+        "/etc/ca.pem",
+    )
+
+
 def test_cli_quiets_sdk_info_logging(tmp_home):
     """Every command runs with the root logger at WARNING, hiding SDK chatter.
 

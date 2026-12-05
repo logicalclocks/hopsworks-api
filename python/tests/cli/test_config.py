@@ -101,6 +101,49 @@ def test_env_overrides_file_but_flags_override_env(tmp_home, monkeypatch):
     assert cfg2.api_key == "env-key"
 
 
+SAVED_LOGIN = config.HopsConfig(
+    host="https://a.example",
+    api_key="a-key",
+    api_key_name="laptop",
+    project="sales",
+    project_id=119,
+    feature_store_id=67,
+)
+
+
+@pytest.mark.parametrize("source", ["flag", "env"])
+def test_another_host_drops_the_saved_logins_key_project_and_ids(
+    tmp_home, monkeypatch, source
+):
+    config.save(SAVED_LOGIN)
+    if source == "env":
+        monkeypatch.setenv("HOPSWORKS_HOST", "https://b.example")
+    cfg = config.load(flag_host="https://b.example" if source == "flag" else None)
+    assert cfg.host == "https://b.example"
+    assert (
+        cfg.api_key,
+        cfg.api_key_name,
+        cfg.project,
+        cfg.project_id,
+        cfg.feature_store_id,
+    ) == (None, None, None, None, None)
+    assert not cfg.is_authenticated()
+
+
+def test_another_host_keeps_a_key_and_project_given_for_it(tmp_home, monkeypatch):
+    config.save(SAVED_LOGIN)
+    monkeypatch.setenv("HOPSWORKS_API_KEY", "b-key")
+    cfg = config.load(flag_host="https://b.example", flag_project="reports")
+    assert (cfg.api_key, cfg.project, cfg.project_id) == ("b-key", "reports", None)
+
+
+@pytest.mark.parametrize("host", ["a.example", "https://A.example/"])
+def test_the_saved_host_written_otherwise_keeps_the_saved_login(tmp_home, host):
+    config.save(SAVED_LOGIN)
+    cfg = config.load(flag_host=host)
+    assert (cfg.api_key, cfg.project_id) == ("a-key", 119)
+
+
 def test_internal_mode_detected_from_env(tmp_home, monkeypatch):
     secrets = tmp_home / "secrets"
     secrets.mkdir()

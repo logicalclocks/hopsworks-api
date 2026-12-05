@@ -71,6 +71,7 @@ def login(
     engine: str | None = None,
     internal: bool = False,
     hostname_verification: bool = False,
+    ca_bundle: str | None = None,
 ) -> Project:
     """Call ``hopsworks.login()`` with a stable argument shape.
 
@@ -98,6 +99,7 @@ def login(
             SDK reads its in-pod credentials from environment variables.
         hostname_verification: Whether to verify Hopsworks' TLS certificate; False skips verification (the SDK default).
             Outside a pod it also wins over ``HOPSWORKS_HOSTNAME_VERIFICATION`` for this login.
+        ca_bundle: A CA bundle (PEM) to verify the certificate against, as ``hopsworks.login(trust_store_path=...)`` takes it.
 
     Returns:
         The authenticated SDK ``Project`` object.
@@ -111,6 +113,8 @@ def login(
     kwargs = _login_options(
         host, api_key_value, project, engine, internal, hostname_verification
     )
+    if ca_bundle:
+        kwargs["trust_store_path"] = ca_bundle
     try:
         with _hostname_verification_env(None if internal else hostname_verification):
             connected = _quiet_login(hopsworks, kwargs)
@@ -178,8 +182,13 @@ def _check_mounted_credentials(
         raise ValueError(f"Requested host {host!r} differs from the mounted endpoint.")
 
 
-def _external_options(host: str, api_key: str | None) -> dict[str, Any]:
-    """The arguments of a ``Connection``, which reads none of the variables ``hopsworks.login()`` reads."""
+def _external_options(
+    host: str, api_key: str | None, ca_bundle: str | None = None
+) -> dict[str, Any]:
+    """The arguments of a ``Connection``, which reads none of the variables ``hopsworks.login()`` reads.
+
+    ``HOPSWORKS_TRUST_STORE_PATH`` wins over ``ca_bundle``, as it does in ``hopsworks.login()``.
+    """
     _, hostname, port = _endpoint(host)
     if port == 443 and "HOPSWORKS_PORT" in os.environ:
         port = int(os.environ["HOPSWORKS_PORT"])
@@ -187,7 +196,7 @@ def _external_options(host: str, api_key: str | None) -> dict[str, Any]:
         "host": hostname,
         "port": port,
         "api_key_value": api_key,
-        "trust_store_path": os.environ.get("HOPSWORKS_TRUST_STORE_PATH"),
+        "trust_store_path": os.environ.get("HOPSWORKS_TRUST_STORE_PATH", ca_bundle),
         "cert_folder": _cert_folder(),
     }
 
@@ -232,7 +241,12 @@ def _hostname_verification_env(value: bool | None):
             os.environ[name] = previous
 
 
-def _only_project(host: str, api_key: str, hostname_verification: bool) -> str | None:
+def _only_project(
+    host: str,
+    api_key: str,
+    hostname_verification: bool,
+    ca_bundle: str | None = None,
+) -> str | None:
     """Name the account's only project; without a terminal the SDK cannot ask which one.
 
     An account without projects logs in to none, so that its first project can be created from the CLI.
@@ -242,7 +256,8 @@ def _only_project(host: str, api_key: str, hostname_verification: bool) -> str |
     teams = project_teams(
         HopsConfig(
             host=host, api_key=api_key, hostname_verification=hostname_verification
-        )
+        ),
+        ca_bundle=ca_bundle,
     )
     names = sorted((team.get("project") or {}).get("name") or "" for team in teams)
     if not names:
@@ -255,11 +270,14 @@ def _only_project(host: str, api_key: str, hostname_verification: bool) -> str |
     return names[0]
 
 
-def project_teams(cfg: HopsConfig) -> list[dict[str, Any]]:
+def project_teams(
+    cfg: HopsConfig, ca_bundle: str | None = None
+) -> list[dict[str, Any]]:
     """Read account memberships without selecting a project or prompting for one.
 
     Args:
         cfg: Connection settings for the account.
+        ca_bundle: A CA bundle (PEM) to verify the certificate against.
 
     Returns:
         Project membership records returned by the account API.
@@ -272,7 +290,7 @@ def project_teams(cfg: HopsConfig) -> list[dict[str, Any]]:
     }
     _check_mounted_credentials(cfg.internal, cfg.host, cfg.api_key)
     if not cfg.internal:
-        options.update(_external_options(cfg.host or "", cfg.api_key))
+        options.update(_external_options(cfg.host or "", cfg.api_key, ca_bundle))
     # The constructor connects immediately, so only the matching close is needed.
     connection = Connection(**options)
     try:
@@ -328,6 +346,7 @@ def verify(
     api_key_value: str,
     project: str | None = None,
     hostname_verification: bool = False,
+    ca_bundle: str | None = None,
 ) -> Project:
     """Run a minimal login to confirm ``api_key_value`` works against ``host``.
 
@@ -339,15 +358,17 @@ def verify(
         api_key_value: API key to validate.
         project: Optional project to attach to.
         hostname_verification: Whether to verify Hopsworks' TLS certificate.
+        ca_bundle: A CA bundle (PEM) to verify the certificate against.
 
     Returns:
         The authenticated SDK ``Project`` object.
     """
     if not project and not sys.stdin.isatty() and "REST_ENDPOINT" not in os.environ:
-        project = _only_project(host, api_key_value, hostname_verification)
+        project = _only_project(host, api_key_value, hostname_verification, ca_bundle)
     return login(
         host=host,
         api_key_value=api_key_value,
         project=project,
         hostname_verification=hostname_verification,
+        ca_bundle=ca_bundle,
     )

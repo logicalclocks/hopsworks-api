@@ -65,15 +65,31 @@ def test_an_empty_json_lines_export_is_an_empty_file(tmp_path):
     assert path.read_text() == ""
 
 
-def test_a_file_url_replaces_the_destination_and_keeps_its_mode(tmp_path):
+def test_a_file_url_writes_over_the_destination_and_keeps_its_mode(tmp_path):
     path = tmp_path / "out.csv"
     path.write_text("old\n")
     path.chmod(0o640)
+    inode = os.stat(path).st_ino
     output.write_dataframe(pd.DataFrame({"id": [7]}), f"file://{path}")
     assert path.read_text() == "id\n7\n"
+    # The same file, so its ACL and owner stay too.
+    assert os.stat(path).st_ino == inode
     if os.name != "nt":  # Windows has no POSIX file modes.
         assert stat.S_IMODE(os.stat(path).st_mode) == 0o640
     assert [p.name for p in tmp_path.iterdir()] == ["out.csv"]
+
+
+@pytest.mark.skipif(not hasattr(os, "setxattr"), reason="needs extended attributes")
+def test_an_export_keeps_the_extended_attributes_of_the_file_it_writes_over(tmp_path):
+    # A POSIX ACL is one of them, as `system.posix_acl_access`.
+    path = tmp_path / "out.csv"
+    path.write_text("old\n")
+    try:
+        os.setxattr(path, "user.hops", b"kept")
+    except OSError:
+        pytest.skip("the file system has no user extended attributes")
+    output.write_dataframe(pd.DataFrame({"id": [7]}), str(path))
+    assert os.getxattr(path, "user.hops") == b"kept"
 
 
 def test_an_unsupported_extension_is_refused(tmp_path):
@@ -279,6 +295,34 @@ def test_whole_millisecond_times_take_the_fast_json_encoder(tmp_path):
     assert path.read_text() == (
         '[{"x":0.1,"at":1773730800123,"took":1500,"fine":1773730800123.456000},'
         '{"x":2.5,"at":null,"took":2000,"fine":null}]'
+    )
+
+
+@pytest.mark.parametrize(
+    ("suffix", "written"),
+    [
+        (".json", "[{0},{1}]"),
+        (".jsonl", "{0}\n{1}\n"),
+    ],
+)
+def test_arrow_backed_times_are_written_as_epoch_milliseconds(
+    tmp_path, suffix, written
+):
+    def arrow(values, arrow_type):
+        return pd.Series(pa.array(values, arrow_type), dtype=pd.ArrowDtype(arrow_type))
+
+    frame = pd.DataFrame(
+        {
+            "at": arrow([1000, None], pa.timestamp("ms", tz="UTC")),
+            "took": arrow([1_500_000, None], pa.duration("us")),
+            "fine": arrow([1_000_000_001, None], pa.timestamp("ns")),
+        }
+    )
+    path = tmp_path / f"out{suffix}"
+    output.write_dataframe(frame, str(path))
+    assert path.read_text() == written.format(
+        '{"at":1000,"took":1500,"fine":1000.000001}',
+        '{"at":null,"took":null,"fine":null}',
     )
 
 

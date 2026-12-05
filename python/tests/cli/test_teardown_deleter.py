@@ -312,7 +312,7 @@ def test_environments_and_directories_are_deleted_when_present(project, present)
         ("https://ghe.example:8443/o/r.git", ("ghe.example:8443", "o", "r")),
         (
             "https://ghe.example/Eng/Hops-Forecast.git",
-            ("ghe.example", "eng", "hops-forecast"),
+            ("ghe.example", "Eng", "Hops-Forecast"),
         ),
         ("ssh://git@ghe.example:2222/o/r", ("ssh://ghe.example:2222", "o", "r")),
     ],
@@ -469,7 +469,7 @@ def test_a_repository_named_after_a_project_with_capitals_is_deleted(
     monkeypatch.setattr(teardown, "_github", github)
     doc = {"system": {"repo": {"url": "https://github.com/Robin/hops-churn-MyProj"}}}
     assert teardown.delete_repo(doc, "churn", "MyProj") == "deleted"
-    assert calls == [("DELETE", "repos/robin/hops-churn-myproj")]
+    assert calls == [("DELETE", "repos/Robin/hops-churn-MyProj")]
 
 
 @pytest.mark.parametrize("port", ["443", "22"])
@@ -480,9 +480,21 @@ def test_github_ssh_over_https_port_is_github(monkeypatch, port):
     monkeypatch.setattr(teardown.subprocess, "run", mock.Mock(return_value=resolved))
     assert teardown.git_repository("git@github.com:Owner/Repo.git") == (
         "github.com",
-        "owner",
-        "repo",
+        "Owner",
+        "Repo",
     )
+
+
+def test_a_peer_whose_remote_differs_in_case_keeps_the_repository(monkeypatch):
+    # GitHub Enterprise Server ignores the case of owner and repository names.
+    monkeypatch.setattr(teardown.shutil, "which", lambda name: None)
+    url = "https://ghe.example/Team/hops-costs.git"
+    doc = {"system": {"repo": {"url": url, "branch": "hops/costs"}}}
+    peers = [("https://ghe.example/team/hops-costs.git", None)]
+
+    outcome = teardown.delete_repo(doc, "costs", "demo", peers=peers)
+
+    assert outcome.startswith("kept Team/hops-costs; another registered system")
 
 
 def test_no_code_directory_is_already_gone():

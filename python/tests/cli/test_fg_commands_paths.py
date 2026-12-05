@@ -460,6 +460,30 @@ def test_insert_reads_epoch_numbers_in_the_unit_given(fg, feature_type, epoch, s
     assert list(fg.insert.call_args.args[0]["ts"]) == [stored]
 
 
+def test_insert_reads_csv_epoch_numbers_in_the_unit_given(fg, tmp_path):
+    fg.columns = [Feature("ts", "timestamp")]
+    fg.insert.return_value = (None, None)
+    path = tmp_path / "rows.csv"
+    path.write_text("ts\n2000\n1735689600000\n")
+    result = invoke("fg", "insert", "txn", "--file", str(path), "--epoch-unit", "ms")
+    assert result.exit_code == 0, result.output
+    assert list(fg.insert.call_args.args[0]["ts"]) == [
+        pd.Timestamp("1970-01-01 00:00:02"),
+        pd.Timestamp("2025-01-01"),
+    ]
+
+
+def test_insert_reads_csv_time_text_as_iso_8601_without_a_unit(fg, tmp_path):
+    """2000 is the year, so a number no ISO 8601 form matches is refused."""
+    fg.columns = [Feature("ts", "timestamp")]
+    path = tmp_path / "rows.csv"
+    path.write_text("ts\n2000\n1735689600000\n")
+    result = invoke("fg", "insert", "txn", "--file", str(path))
+    assert result.exit_code == 1
+    assert "'1735689600000' is not an ISO 8601 timestamp" in result.output
+    fg.insert.assert_not_called()
+
+
 def test_insert_refuses_epoch_numbers_out_of_range_in_the_unit_given(fg):
     fg.columns = [Feature("ts", "timestamp")]
     rows = json.dumps([{"ts": 1704067200000}])
@@ -490,6 +514,34 @@ def test_insert_keeps_a_large_integer_written_with_a_fraction_exact(fg, number, 
     result = invoke("fg", "insert", "txn", input=f'[{{"id": {number}}}]')
     assert result.exit_code == 0, result.output
     assert list(fg.insert.call_args.args[0]["id"]) == [stored]
+
+
+@pytest.mark.parametrize(
+    ("text", "stored"),
+    [("12", 12), ("12.0", 12), ("2.2e1", 22), (" -7 ", -7)],
+)
+def test_insert_reads_a_whole_number_written_as_text(fg, text, stored):
+    fg.columns = [Feature("id", "bigint")]
+    fg.insert.return_value = (None, None)
+    result = invoke("fg", "insert", "txn", input=json.dumps([{"id": text}]))
+    assert result.exit_code == 0, result.output
+    assert list(fg.insert.call_args.args[0]["id"]) == [stored]
+
+
+@pytest.mark.parametrize(
+    ("text", "refusal"),
+    [
+        ("12.5", "12.5 is not a whole number"),
+        ("twelve", "'twelve' is not a number"),
+        ("1e999999999", "1e999999999 is out of range for an integer feature"),
+    ],
+)
+def test_insert_refuses_text_that_is_not_a_whole_number(fg, text, refusal):
+    fg.columns = [Feature("id", "bigint")]
+    result = invoke("fg", "insert", "txn", input=json.dumps([{"id": text}]))
+    assert result.exit_code == 1
+    assert refusal in result.output
+    fg.insert.assert_not_called()
 
 
 def test_insert_keeps_the_digits_of_a_number_in_a_string_feature(fg):

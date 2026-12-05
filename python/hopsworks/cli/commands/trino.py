@@ -72,17 +72,18 @@ def _connect(ctx: click.Context, catalog: str | None, schema: str | None) -> Any
 
 
 class _VerifyingSession(requests.Session):
-    """A session whose own `verify` wins over REQUESTS_CA_BUNDLE, as a request's `verify` does.
+    """A session on which `--no-verify` wins over REQUESTS_CA_BUNDLE, as a request's `verify` does.
 
     The Trino client sets `verify` only on its session, and requests lets REQUESTS_CA_BUNDLE replace a session's `verify`, so `--no-verify` would verify again.
+    While verifying, the variable's bundle replaces the cluster's CA, as requests has it.
     """
 
     def merge_environment_settings(self, url, proxies, stream, verify, cert):
         settings = super().merge_environment_settings(
             url, proxies, stream, verify, cert
         )
-        if verify is None:
-            settings["verify"] = self.verify
+        if verify is None and self.verify is False:
+            settings["verify"] = False
         return settings
 
 

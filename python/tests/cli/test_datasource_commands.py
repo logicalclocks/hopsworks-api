@@ -478,21 +478,35 @@ def test_infer_metadata_reads_the_table_of_the_named_schema(data_source):
     daily.infer_metadata.assert_not_called()
 
 
-def test_preview_json_refuses_columns_that_read_as_one_name(data_source):
+@pytest.mark.parametrize(
+    "first",
+    [
+        [
+            {"value0": "order date", "value1": "A"},
+            {"value0": "order_date", "value1": "B"},
+        ],
+        # A document store's row holds only its own fields.
+        [{"value0": "id", "value1": "1"}],
+    ],
+    ids=["first-row", "later-row"],
+)
+def test_preview_json_refuses_columns_that_read_as_one_name(data_source, first):
     """Rows key a value by the SDK's feature name, so the second column would hide the first."""
     reply = {
         "features": [
+            {"name": "id", "type": "string"},
             {"name": "Order Date", "type": "string"},
             {"name": "order_date", "type": "string"},
         ],
         "preview": {
             "preview": [
+                {"values": first},
                 {
                     "values": [
-                        {"value0": "order date", "value1": "A"},
-                        {"value0": "order_date", "value1": "B"},
+                        {"value0": "order date", "value1": "C"},
+                        {"value0": "order_date", "value1": "D"},
                     ]
-                }
+                },
             ]
         },
     }

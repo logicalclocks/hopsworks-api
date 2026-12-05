@@ -1,7 +1,8 @@
 """The chat contract of an agent, read from its OpenAPI document as the Hopsworks UI reads it.
 
 An agent that serves `/v1/chat/completions` speaks the OpenAI protocol.
-Otherwise the first chat-style POST route with a message-like string field, in its query string or JSON body, gets a simple mapping.
+Otherwise the first chat-style POST route with a message-like string field, in its query string or JSON body, gets a simple mapping,
+unless the route requires an input the mapping leaves empty.
 """
 
 from __future__ import annotations
@@ -31,13 +32,14 @@ def from_openapi(document: dict) -> dict[str, Any] | None:
         if path.rstrip("/").endswith("/v1/chat/completions"):
             return {"protocol": "openai", "path": path}
     for path, operation in operations.items():
-        if not _CHAT_PATH.search(path):
+        if not _CHAT_PATH.search(path.rstrip("/")):
             continue
-        mapping = _query_mapping(document, path, operation) or _body_mapping(
-            document, path, operation
-        )
-        if mapping:
-            return mapping
+        for mapping in (
+            _query_mapping(document, path, operation),
+            _body_mapping(document, path, operation),
+        ):
+            if mapping and _fills_every_required_input(document, operation, mapping):
+                return mapping
     return None
 
 
@@ -52,15 +54,42 @@ def _post_operations(document: dict) -> dict[str, dict]:
     return operations
 
 
-def _query_mapping(document: dict, path: str, operation: dict) -> dict | None:
-    """The mapping of a message in the query string, with the session id beside it."""
-    names = []
+def _query_parameters(document: dict, operation: dict) -> list[dict]:
+    """The operation's query parameters that have a name."""
+    found = []
     for parameter in operation.get("parameters") or []:
         parameter = _resolved(parameter, document)
         if not isinstance(parameter, dict) or parameter.get("in") != "query":
             continue
         if isinstance(parameter.get("name"), str):
-            names.append(parameter["name"])
+            found.append(parameter)
+    return found
+
+
+def _fills_every_required_input(document: dict, operation: dict, mapping: dict) -> bool:
+    """Whether a request through `mapping` holds every input the operation requires, so its schema accepts it."""
+    filled = {
+        mapping["message_field_name"],
+        *(mapping.get("extra_query") or {}),
+        *(mapping.get("extra_body") or {}),
+    }
+    required = {
+        parameter["name"]
+        for parameter in _query_parameters(document, operation)
+        if parameter.get("required") is True
+    }
+    if mapping["message_field_in"] == "body":
+        required.update(_body_schema(document, operation).get("required") or [])
+    else:
+        body = _resolved(operation.get("requestBody"), document)
+        if isinstance(body, dict) and body.get("required") is True:
+            return False
+    return required <= filled
+
+
+def _query_mapping(document: dict, path: str, operation: dict) -> dict | None:
+    """The mapping of a message in the query string, with the session id beside it."""
+    names = [parameter["name"] for parameter in _query_parameters(document, operation)]
     message = _first_named(names, _MESSAGE_FIELD_NAMES)
     if message is None:
         return None

@@ -151,6 +151,31 @@ def test_a_model_server_error_keeps_its_code_message_and_reasons(body):
     )
 
 
+@pytest.mark.parametrize(
+    ("errors", "reasons"),
+    [
+        (
+            ["the row is empty", {"row": 1, "reason": "too long"}],
+            "; the row is empty; row 1: too long",
+        ),
+        ("the row is empty", ""),
+    ],
+    ids=["text-entries", "text-instead-of-a-list"],
+)
+def test_a_custom_model_server_error_keeps_errors_it_does_not_structure(
+    errors, reasons
+):
+    custom = {"code": 422, "message": "Rejected by the predictor", "errors": errors}
+    body = {"usrMsg": json.dumps({"detail": custom})}
+
+    text = _explain_rest_error(_rest_error(422, body, reason="Unprocessable Entity"))
+
+    assert text == (
+        "Hopsworks refused the request (HTTP 422, error 422): "
+        f"Rejected by the predictor{reasons}"
+    )
+
+
 def test_a_model_server_detail_without_a_code_keeps_the_http_reason():
     body = {"detail": "Not Found"}
 

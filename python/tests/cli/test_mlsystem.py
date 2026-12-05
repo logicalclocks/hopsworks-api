@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import shlex
@@ -2280,10 +2281,13 @@ def test_ssh_alias_preserves_checkout_transport_and_nondefault_port(
     monkeypatch.setattr(teardown.subprocess, "run", config)
     alias = "git@work-account:Team/Shared.git"
     https = "https://github.com/team/shared"
-    assert teardown.git_repository(alias) == teardown.git_repository(https)
-    assert teardown.git_repository(
-        "ssh://git@work-account:2222/Team/Shared"
-    ) != teardown.git_repository(https)
+    assert teardown.same_repository(
+        teardown.git_repository(alias), teardown.git_repository(https)
+    )
+    assert not teardown.same_repository(
+        teardown.git_repository("ssh://git@work-account:2222/Team/Shared"),
+        teardown.git_repository(https),
+    )
     git = mock.Mock(
         side_effect=[
             SimpleNamespace(stdout=alias),
@@ -2393,6 +2397,26 @@ def test_nested_registration_refuses_ambiguous_legacy_entry_and_reuses_matching_
     )
     with pytest.raises(click.ClickException, match="not the directory"):
         mlsystem._check_path(Path("layers/churn"), other, SimpleNamespace(name="demo"))
+
+
+@pytest.mark.parametrize(
+    ("host", "expectation"),
+    [
+        ("github.com", contextlib.nullcontext()),
+        ("git.example", pytest.raises(click.ClickException, match="not the directory")),
+    ],
+    ids=["github-ignores-case", "another-host-may-not"],
+)
+def test_a_checkout_of_a_remote_differing_in_case_is_the_system_only_on_github(
+    monkeypatch, host, expectation
+):
+    registered = f"https://{host}/Team/Costs.git#hopsworks-path=/costs"
+    checkout = f"https://{host}/team/costs.git#hopsworks-path=/costs"
+    monkeypatch.setattr(mlsystem, "code_location", lambda *args: checkout)
+    entry = {"id": 7, "name": "Costs", "pathToCode": registered}
+
+    with expectation:
+        mlsystem._check_path(Path("costs"), entry, SimpleNamespace(name="demo"))
 
 
 # A silver layer that reads version 1 of sales, which a gold mart writes version 2 of.

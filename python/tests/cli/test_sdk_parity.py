@@ -300,7 +300,7 @@ def test_headless_login_refuses_where_the_sdk_would_prompt(monkeypatch):
     monkeypatch.setattr(
         auth,
         "project_teams",
-        lambda cfg: [{"project": {"name": p.name}} for p in projects],
+        lambda cfg, ca_bundle=None: [{"project": {"name": p.name}} for p in projects],
     )
     monkeypatch.setattr(auth.sys.stdin, "isatty", lambda: False, raising=False)
     connect.reset_mock()

@@ -17,7 +17,6 @@ import json
 import math
 import os
 import shutil
-import stat
 import sys
 import tempfile
 from pathlib import Path
@@ -364,15 +363,30 @@ def _column_json(series: Any) -> list[str]:
         finite = [value if math.isfinite(value) else None for value in values]
         return _COMPACT_JSON.encode(finite)[1:-1].split(",")
     if kind in ("M", "m"):
-        # pandas 1 has no `unit`: its times are in nanoseconds.
-        unit = getattr(series.dt, "unit", "ns")
-        missing = series.isna().tolist()
-        ticks = series.array.asi8.tolist()
+        ticks, missing, unit = _time_ticks(series)
         return [
             "null" if gone else _millis_text(tick, unit)
-            for tick, gone in zip(ticks, missing, strict=True)
+            for tick, gone in zip(ticks.tolist(), missing.tolist(), strict=True)
         ]
     return [_exact_json(value) for value in series]
+
+
+def _time_ticks(series: Any) -> tuple[Any, Any, str]:
+    """The ticks of a time column as int64, which of them are missing, and their NumPy unit.
+
+    A tick is a UTC instant, or a duration, in that unit.
+    """
+    if hasattr(series.array, "asi8"):
+        # pandas 1 has no `unit`: its times are in nanoseconds.
+        unit = getattr(series.dt, "unit", "ns")
+        return series.array.asi8, series.isna().to_numpy(), unit
+    # An Arrow-backed column, such as `timestamp[ns][pyarrow]`.
+    import pyarrow as pa
+
+    times = series.array.__arrow_array__()
+    missing = times.is_null().to_numpy(zero_copy_only=False)
+    ticks = times.cast(pa.int64()).fill_null(0).to_numpy()
+    return ticks, missing, times.type.unit
 
 
 def _exact_json_records(frame: Any, names: list[str], separator: str) -> str:
@@ -404,9 +418,7 @@ def _with_whole_millis(frame: Any) -> Any:
     for name, series in frame.items():
         if series.dtype.kind not in "mM":
             continue
-        ticks = series.array.asi8
-        missing = series.isna().to_numpy()
-        unit = getattr(series.dt, "unit", "ns")
+        ticks, missing, unit = _time_ticks(series)
         if unit == "s":
             millis = ticks * 1000
         elif np.any(ticks[~missing] % per_milli[unit]):
@@ -528,13 +540,13 @@ def _export_destination(path: str, suffix: str):
 
 
 def _put_in_place(staged: Path, destination: Path) -> None:
-    """Move a finished export to `destination`, writing through a file with other names, so they show it too."""
-    if not destination.exists():
-        os.replace(staged, destination)
-    elif destination.stat().st_nlink > 1:
+    """Move a finished export to `destination`.
+
+    An existing file is written over, so it keeps its permissions, ACL, owner and other names.
+    """
+    if destination.exists():
         shutil.copyfile(staged, destination)
     else:
-        staged.chmod(stat.S_IMODE(destination.stat().st_mode))
         os.replace(staged, destination)
 
 
