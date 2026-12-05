@@ -314,7 +314,8 @@ def project_teams(
     if not cfg.internal:
         options.update(_external_options(cfg.host or "", cfg.api_key, ca_bundle))
     # The constructor connects immediately, so only the matching close is needed.
-    connection = Connection(**options)
+    with _hostname_verification_env(cfg.hostname_verification):
+        connection = Connection(**options)
     try:
         return connection._project_api._get_project_teams() or []
     finally:

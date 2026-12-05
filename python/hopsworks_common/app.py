@@ -96,8 +96,8 @@ class App:
         cold_start_timeout_seconds=None,
         agent_deployment_id=None,
         agent_chat_app=None,
-        monitoring_config=None,
         sign_identity=None,
+        monitoring_config=None,
         **kwargs,
     ):
         self._job_id = job_id

@@ -51,8 +51,10 @@ def require_auth(ctx: click.Context) -> config.HopsConfig:
     """
     cfg = get_config(ctx)
     if not cfg.is_authenticated() and cfg.on_another_host():
+        from hopsworks.cli import auth
+
         raise click.ClickException(
-            f"The saved login is for {cfg.saved_host}, not {cfg.host}. "
+            f"The saved login is for {cfg.saved_host}, not {auth.connection_host(cfg.host)}. "
             f"Run `hops login --host {cfg.host}`, or give its API key with "
             "--api-key or HOPSWORKS_API_KEY."
         )

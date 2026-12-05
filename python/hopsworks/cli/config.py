@@ -69,7 +69,7 @@ class HopsConfig:
     by default while still honouring an explicit ``--no-verify``; the REST/login
     path always uses ``hostname_verification`` directly and stays off by default.
     ``saved_host`` is the host of the saved login, and ``saved`` holds its values of the fields no flag or environment variable set; they apply while the host in use is ``saved_host``.
-    ``saved_hostname_verification`` is the setting ``save()`` writes: the saved one, or the one ``hops login`` was given.
+    ``saved_hostname_verification`` is the setting ``save()`` writes when it is on: the saved one, or the one ``hops login`` was given.
     The environment and the root flag change ``hostname_verification`` for one run only.
     """
 
@@ -435,7 +435,8 @@ def save(cfg: HopsConfig, profile: str = "default") -> None:
         "project": cfg.project,
         "project_id": cfg.project_id,
         "feature_store_id": cfg.feature_store_id,
-        "hostname_verification": cfg.saved_hostname_verification,
+        # Written only when on: off is the default, and a saved false would count as an explicit choice of it.
+        "hostname_verification": cfg.saved_hostname_verification or None,
     }
     with _locked():
         existing = _read_toml(CONFIG_PATH)

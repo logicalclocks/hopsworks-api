@@ -86,6 +86,23 @@ def test_project_teams_in_a_pod_leaves_the_endpoint_to_the_sdk(connection, monke
     }
 
 
+def test_project_teams_verification_wins_over_the_environment_in_a_pod(
+    connection, monkeypatch
+):
+    """In a pod the SDK lets HOPSWORKS_HOSTNAME_VERIFICATION override its argument."""
+    monkeypatch.setenv("REST_ENDPOINT", "https://mounted.example/hopsworks-api/api")
+    monkeypatch.setenv("HOPSWORKS_HOSTNAME_VERIFICATION", "false")
+    seen = []
+    connection.side_effect = lambda **kwargs: (
+        seen.append(os.environ["HOPSWORKS_HOSTNAME_VERIFICATION"]) or mock.DEFAULT
+    )
+    cfg = HopsConfig(host="https://mounted.example", internal=True)
+    cfg.hostname_verification = True
+    auth.project_teams(cfg)
+    assert seen == ["True"]
+    assert os.environ["HOPSWORKS_HOSTNAME_VERIFICATION"] == "false"
+
+
 def test_project_teams_in_a_pod_refuses_an_api_key(connection, monkeypatch):
     monkeypatch.setenv("REST_ENDPOINT", "https://mounted.example")
     with pytest.raises(ValueError, match="mounted Hopsworks credentials"):

@@ -1046,31 +1046,31 @@ def test_an_ontology_system_recorded_before_the_patterns_still_owns_its_entity_g
 def test_only_the_semantic_projects_defined_in_the_systems_directory_are_deleted():
     from hopsworks.cli import teardown
 
-    def made(name, root):
-        return SimpleNamespace(name=name, root_path=root)
+    def made(id, name, root):
+        return SimpleNamespace(id=id, name=name, root_path=root)
 
     projects = [
         made(
+            1,
             "sales_ontology_ontmount",
             "/Projects/p/Users/u/sales-ontology/semantic/sales_ontology_ontmount",
         ),
         made(
+            2,
             "sales_ontology_eu_ontmount",
             "/Projects/p/Users/u/sales-ontology-eu/semantic/sales_ontology_eu_ontmount",
         ),
-        made("sales_ontology_by_hand", "/Projects/p/Resources/semantic/sales"),
+        made(3, "sales_ontology_by_hand", "/Projects/p/Resources/semantic/sales"),
     ]
     deleted = []
-    layer = SimpleNamespace(
-        get_projects=lambda: projects, delete_project=lambda name: deleted.append(name)
-    )
+    layer = SimpleNamespace(get_projects=lambda: projects, _delete_by_id=deleted.append)
     deleter = teardown.Deleter(SimpleNamespace(get_semantic_layer_api=lambda: layer))
     asset = teardown.Asset(
         "semantic project", "sales_ontology_*", owned_by="sales-ontology"
     )
 
     assert deleter.delete(asset) == "deleted"
-    assert deleted == ["sales_ontology_ontmount"]
+    assert deleted == [1]
     projects[:] = []
     assert deleter.delete(asset) == "gone"
 
@@ -1183,7 +1183,8 @@ def _layer(projects: list, deleted: list):
     return SimpleNamespace(
         get_project=lambda name: next((p for p in projects if p.name == name), None),
         get_projects=lambda: list(projects),
-        delete_project=deleted.append,
+        # A delete by name would look the name up again, and find whichever project has it by then.
+        _delete_by_id=deleted.append,
     )
 
 
@@ -1218,7 +1219,7 @@ def test_the_recorded_semantic_project_is_deleted_only_while_it_is_the_recorded_
     ]
 
     assert outcome in deleter.delete(asset)
-    assert deleted == (["sales"] if outcome == "deleted" else [])
+    assert deleted == ([4107] if outcome == "deleted" else [])
 
 
 def _mount_deleter(group):
@@ -2493,12 +2494,16 @@ def _shop_entries(origin: str = SHOP) -> list[dict]:
     ]
 
 
-def _plan_of_sales(repo: Path, entries: list[dict], monkeypatch):
+def _plan_of_sales(
+    repo: Path, entries: list[dict], monkeypatch, project: str | None = None
+):
     import yaml
     from hopsworks.cli import teardown
 
     monkeypatch.setattr(ml_system_api, "_list", lambda factory=None: entries)
-    peers = mlsystem._other_systems(entries[0], repo / "sales", removing_code=True)
+    peers = mlsystem._other_systems(
+        entries[0], repo / "sales", removing_code=True, project=project
+    )
     others = mlsystem._docs_of(peers)
     doc = yaml.safe_load((repo / "sales" / "system.yaml").read_text())
     return others, teardown.plan(doc, "sales", others)
@@ -2535,6 +2540,42 @@ def test_a_peer_that_may_be_another_repository_is_not_read_from_this_checkout(
         "kept feature group sales_total v1: cannot read the system.yaml of reader, which may use it"
         in kept
     )
+
+
+def _reader_of(project: str, reads: bool) -> str:
+    """The system.yaml of a reader built in `project`, which reads sales_total if `reads`."""
+    doc = f"system: {{slug: reader, target: {{project: {project}}}}}\n"
+    return doc + READS_SALES_TOTAL.split("\n", 1)[1] if reads else doc
+
+
+@pytest.mark.parametrize("built", [True, False], ids=["built-here", "built-elsewhere"])
+def test_a_peer_built_in_another_project_on_the_same_branch_is_passed_over(
+    tmp_path, monkeypatch, built
+):
+    """A build in another project took `hops/reader`, so this project's reader is on `hops/reader-p1`, or nowhere in the checkout."""
+    repo = _shop(tmp_path)
+    run_git(repo, "branch", "-q", "-D", "hops/reader")
+    if built:
+        run_git(repo, "switch", "-qc", "hops/reader-p1", "main")
+        (repo / "reader" / "system.yaml").write_text(_reader_of("p1", reads=True))
+        _commit(repo, "p1's reader reads sales_total")
+    run_git(repo, "switch", "-qc", "hops/reader", "main")
+    (repo / "reader" / "system.yaml").write_text(_reader_of("p0", reads=False))
+    _commit(repo, "p0's reader")
+    run_git(repo, "switch", "-q", "main")
+    run_git(repo, "merge", "-q", "--ff-only", "hops/reader")
+    run_git(repo, "switch", "-q", "hops/sales")
+    others, (assets, kept) = _plan_of_sales(repo, _shop_entries(), monkeypatch, "p1")
+    assert "feature group sales_total v1" not in [str(a) for a in assets]
+    if built:
+        assert others["reader"]["system"]["target"]["project"] == "p1"
+        assert "kept feature group sales_total v1: reader names it too" in kept
+    else:
+        assert others["reader"] is None
+        assert (
+            "kept feature group sales_total v1: cannot read the system.yaml of reader, which may use it"
+            in kept
+        )
 
 
 # A silver layer whose semantic project a gold mart reuses.

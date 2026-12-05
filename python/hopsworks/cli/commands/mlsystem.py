@@ -380,40 +380,51 @@ class _Committed:
 
 
 def _manifest_of(
-    other: dict, other_directory: Path | None, root: Path | None = None
+    other: dict,
+    other_directory: Path | None,
+    root: Path | None = None,
+    project: str | None = None,
 ) -> Path | _Committed | str | None:
-    """Where another system's system.yaml is: committed in this checkout, here, in HopsFS, or None in a repository not checked out here.
+    """Where another system's system.yaml is: committed in this checkout, here, in HopsFS, or None where it cannot be read.
 
     In this checkout the work tree may hold another branch's copy, so it is read only when no commit holds one.
+    A commit of a build in another project, on a branch of the same name, holds that build's copy, so it is passed over.
     """
     in_checkout = (
         root is not None
         and other_directory is not None
         and (other_directory == root or root in other_directory.parents)
     )
-    committed = _committed_manifest(root, other_directory) if in_checkout else None
-    if committed is not None:
-        return committed
+    if in_checkout:
+        committed = _committed_manifests(root, other_directory, project)
+        if committed:
+            return next((c for c in committed if _built_in(c, project)), None)
     if other_directory is not None:
         return other_directory / "system.yaml"
     location = str(other.get("pathToCode") or "").rstrip("/")
     return f"{location}/system.yaml" if location.startswith("/Projects/") else None
 
 
-def _committed_manifest(root: Path, directory: Path) -> _Committed | None:
-    """Where the system.yaml of the system in `directory` is committed in the checkout at `root`, None when no commit holds one.
+def _committed_manifests(
+    root: Path, directory: Path, project: str | None
+) -> list[_Committed]:
+    """Where the system.yaml of the system in `directory` is committed in the checkout at `root`, the likeliest first.
 
-    The Factory gives each system its own branch, `hops/<slug>` and later `hops/<slug>/<date>-<instruction>`, so the work tree may hold another branch's copy of it, or none.
+    The Factory gives each system its own branch, `hops/<slug>`, or `hops/<slug>-<project>` when a build in another project has that one, and later `hops/<slug>/<date>-<instruction>` beside it.
+    So the work tree may hold another branch's copy of it, or none.
     The newest of the system's branches holds its system.yaml; once they are merged and gone, the default branch does: the remote's, or `main` in a repository without a remote.
     """
     path = (directory / "system.yaml").relative_to(root).as_posix()
-    slug = directory.name
+    branches = [f"hops/{directory.name}"]
+    if project:
+        branches.append(f"hops/{directory.name}-{project}")
     own = [
-        f"refs/heads/hops/{slug}",
-        f"refs/heads/hops/{slug}/*",
-        f"refs/remotes/*/hops/{slug}",
-        f"refs/remotes/*/hops/{slug}/*",
+        f"refs/{place}/{branch}{below}"
+        for place in ("heads", "remotes/*")
+        for branch in branches
+        for below in ("", "/*")
     ]
+    found = []
     for patterns in (own, ["refs/remotes/origin/HEAD", "refs/heads/main"]):
         for ref in _git_lines(
             root,
@@ -423,8 +434,25 @@ def _committed_manifest(root: Path, directory: Path) -> _Committed | None:
             *patterns,
         ):
             if _git_lines(root, "cat-file", "-t", f"{ref}:{path}") == ["blob"]:
-                return _Committed(root, ref, path)
-    return None
+                found.append(_Committed(root, ref, path))
+    return found
+
+
+def _built_in(manifest: _Committed, project: str | None) -> bool:
+    """Whether the committed system.yaml is of a build in `project`, as its `system.target.project` records; one that records none may be."""
+    import yaml
+
+    if project is None:
+        return True
+    try:
+        doc = yaml.safe_load(_read_manifest(manifest) or "")
+    except (subprocess.CalledProcessError, UnicodeError, yaml.YAMLError):
+        # The peer's read of it reports what is wrong.
+        return True
+    block = (doc.get("system") or doc.get("layer")) if isinstance(doc, dict) else None
+    target = block.get("target") if isinstance(block, dict) else None
+    recorded = target.get("project") if isinstance(target, dict) else None
+    return recorded in (None, project)
 
 
 def _git_lines(root: Path, *args: str) -> list[str]:
@@ -471,6 +499,7 @@ def _peer_doc(
     other_directory: Path | None,
     removing: Path | None,
     root: Path | None = None,
+    project: str | None = None,
 ) -> dict | None:
     """Another system's system.yaml, None when there is none to read.
 
@@ -487,7 +516,7 @@ def _peer_doc(
             f"{removing} also holds the registered system {other.get('name') or slug} "
             f"(id {other.get('id')}) at {other_directory}."
         )
-    manifest = _manifest_of(other, other_directory, root)
+    manifest = _manifest_of(other, other_directory, root, project)
     if manifest is None:
         return None
     try:
@@ -527,9 +556,13 @@ def _peer_slug(other: dict, doc: dict | None, other_directory: Path | None) -> s
 
 
 def _other_systems(
-    entry: dict, directory: Path | None = None, *, removing_code: bool = False
+    entry: dict,
+    directory: Path | None = None,
+    *,
+    removing_code: bool = False,
+    project: str | None = None,
 ) -> dict[str, tuple[str, dict | None]]:
-    """The registered origin of each other system, and its system.yaml, None where it cannot be found."""
+    """The registered origin of each other system, and its system.yaml as built in `project`, None where it cannot be found."""
     from hopsworks_common.core import ml_system_api
 
     origin, root, repository = _checkout_root(entry, directory)
@@ -540,7 +573,9 @@ def _other_systems(
             continue
         other_origin = str(other.get("pathToCode") or "").partition(_GIT_DIRECTORY)[0]
         other_directory = _peer_directory(other, root, origin, repository)
-        doc = _peer_doc(other, _entry_slug(other), other_directory, removing, root)
+        doc = _peer_doc(
+            other, _entry_slug(other), other_directory, removing, root, project
+        )
         slug = _peer_slug(other, doc, other_directory)
         key = slug if slug not in peers else f"{slug} (id {other.get('id')})"
         peers[key] = other_origin, doc
@@ -552,9 +587,15 @@ def _docs_of(peers: dict[str, tuple[str, dict | None]]) -> dict[str, dict | None
 
 
 def _other_docs(
-    entry: dict, directory: Path | None = None, *, removing_code: bool = False
+    entry: dict,
+    directory: Path | None = None,
+    *,
+    removing_code: bool = False,
+    project: str | None = None,
 ) -> dict[str, dict | None]:
-    return _docs_of(_other_systems(entry, directory, removing_code=removing_code))
+    return _docs_of(
+        _other_systems(entry, directory, removing_code=removing_code, project=project)
+    )
 
 
 @system_group.command("remove")
@@ -688,13 +729,25 @@ def system_delete(
                         directory,
                         doc,
                         _owned_check(
-                            doc, slug, _other_docs(entry, directory, removing_code=True)
+                            doc,
+                            slug,
+                            _other_docs(
+                                entry,
+                                directory,
+                                removing_code=True,
+                                project=getattr(project, "name", None),
+                            ),
                         ),
                     ),
                 )
             ]
         else:
-            peers = _other_systems(entry, directory, removing_code=True)
+            peers = _other_systems(
+                entry,
+                directory,
+                removing_code=True,
+                project=getattr(project, "name", None),
+            )
             others = _docs_of(peers)
             deleter = teardown.Deleter(project, others)
             planned, kept = teardown.plan(doc, slug, others)
@@ -770,8 +823,12 @@ def system_delete(
                 else f"  {label}: {outcome}"
             )
 
+    # The git remote is what tells a retry that a checkout is the system's directory.
+    checkout = directory is not None and (directory / ".git").exists()
     if under_lease:
-        failed = _run_as_planned(entry, directory, doc, peers, steps, report)
+        failed = _run_as_planned(
+            entry, directory, doc, peers, steps, report, getattr(project, "name", None)
+        )
     else:
         failed = teardown.run(steps, report)
     if output.JSON_MODE:
@@ -789,6 +846,11 @@ def system_delete(
             raise click.ClickException(
                 f"stopped at {failed} after deleting the assets and code. "
                 f"Retry the registry removal with `hops factory system remove {entry['id']}`."
+            )
+        if checkout and directory.is_dir() and not (directory / ".git").exists():
+            raise click.ClickException(
+                f"stopped at {failed} after deleting its git work tree, so a retry cannot tell it is {entry.get('name')}. "
+                f"Delete what is left in {directory} yourself, then run `hops factory system remove {entry['id']}`."
             )
         raise click.ClickException(
             f"stopped at {failed}; {entry.get('name')} is still registered, so run the same delete again once that is fixed"
@@ -839,6 +901,7 @@ def _run_as_planned(
     peers: dict[str, tuple[str, dict | None]] | None,
     steps: list,
     report: Any,
+    project: str | None = None,
 ) -> str | None:
     """Run the delete's steps under the system's lease, once what the plan was made from is unchanged.
 
@@ -857,7 +920,7 @@ def _run_as_planned(
                 "The system definition changed while planning cleanup. Run the command again."
             )
         if peers is not None and _plan_inputs(
-            _other_systems(entry, directory, removing_code=True)
+            _other_systems(entry, directory, removing_code=True, project=project)
         ) != _plan_inputs(peers):
             raise click.ClickException(
                 "The registered systems changed while planning cleanup. Run the command again."
@@ -1195,7 +1258,9 @@ def system_delete_assets(
             list(jobs),
             list(tables),
             _owned_check(
-                doc, _directory_slug(directory), _other_docs(entry, directory)
+                doc,
+                _directory_slug(directory),
+                _other_docs(entry, directory, project=getattr(project, "name", None)),
             ),
         )
 

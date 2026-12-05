@@ -1114,7 +1114,9 @@ def test_delete_assets_refuses_what_another_system_names(tmp_path, monkeypatch):
     monkeypatch.setattr(
         mlsystem,
         "_other_docs",
-        lambda entry, directory: {"fraud": {"features": {"job": "g-churn-weekly"}}},
+        lambda entry, directory, **kwargs: {
+            "fraud": {"features": {"job": "g-churn-weekly"}}
+        },
     )
     done, events = _run(
         monkeypatch, target, {}, ["delete-assets", "L", "--job", "g-churn-weekly"]

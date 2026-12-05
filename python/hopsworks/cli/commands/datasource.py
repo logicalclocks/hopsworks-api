@@ -2674,20 +2674,29 @@ def connector_preview(
 
 
 def _same_json_keys(rows: list[list[dict]]) -> list[list[str]]:
-    """The column names that the rows would write under one JSON key.
+    """The names of the columns that the rows would write under one JSON key.
 
     The backend lowercases a column's name in the rows only, and the SDK also turns its spaces into underscores.
-    A document store's rows each hold their own fields, so two rows can each hold one of two such names.
+    So columns such as `ID` and `id` are two cells of one name in a row.
+    A document store's rows each hold their own fields, so two rows can also each hold one of two such names.
     """
     from hopsworks_common import util
 
-    by_key: dict[str, list[str]] = {}
+    # Per key, the names of all rows, and the most names one row holds, repeats included.
+    distinct: dict[str, list[str]] = {}
+    widest: dict[str, list[str]] = {}
     for row in rows:
+        in_row: dict[str, list[str]] = {}
         for cell in row:
-            names = by_key.setdefault(util._autofix_feature_name(cell["value0"]), [])
-            if cell["value0"] not in names:
-                names.append(cell["value0"])
-    return [names for names in by_key.values() if len(names) > 1]
+            name = cell["value0"]
+            in_row.setdefault(util._autofix_feature_name(name), []).append(name)
+        for key, names in in_row.items():
+            known = distinct.setdefault(key, [])
+            known.extend(name for name in names if name not in known)
+            if len(names) > len(widest.get(key, [])):
+                widest[key] = names
+    clashes = [max(names, widest[key], key=len) for key, names in distinct.items()]
+    return [names for names in clashes if len(names) > 1]
 
 
 def _text_rows(features: list, rows: list[list[dict]]) -> list[list]:

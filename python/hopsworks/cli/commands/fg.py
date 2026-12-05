@@ -1068,11 +1068,21 @@ def _array(value: Any, element_type: str, epoch_unit: str | None) -> Any:
 
 
 def _python_value(element: Any) -> Any:
-    """An array element as the SDK's Avro writers take it: None when missing, and a Python value for a NumPy one, such as the bool of a boolean column."""
+    """An array element as the SDK's Avro writers take it: None when missing, and a Python value for a NumPy one, such as the bool of a boolean column.
+
+    A time is an aware datetime in UTC, as the CLI reads it, since Apache Avro writes no naive one as a timestamp.
+    """
     import numpy as np  # noqa: PLC0415 - numpy import cost is high
+    import pandas as pd  # noqa: PLC0415 - pandas import cost is high
 
     if _is_missing(element):
         return None
+    if isinstance(element, pd.Timestamp):
+        utc = (
+            element.tz_convert("UTC") if element.tzinfo else element.tz_localize("UTC")
+        )
+        # A timestamp feature holds microseconds.
+        return utc.floor("us").to_pydatetime()
     return element.item() if isinstance(element, np.generic) else element
 
 
@@ -1904,12 +1914,14 @@ def _build_features(spec: str | None) -> list[Any]:
     rest = spec.lstrip(", ")
     while rest:
         name, colon, rest = rest.partition(":")
-        if not colon or "," in name:
+        dtype = ""
+        if colon and "," not in name:
+            dtype, rest = _leading_type(rest)
+        if not dtype.strip():
             raise click.BadParameter(
                 f"Feature '{name.split(',')[0].strip()}' must be 'name:type[:description]'.",
                 param_hint="--features",
             )
-        dtype, rest = _leading_type(rest)
         description = None
         if rest.startswith(":"):
             description, _, rest = rest[1:].partition(",")

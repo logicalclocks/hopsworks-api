@@ -496,3 +496,30 @@ def test_only_the_columns_that_need_it_are_encoded_value_by_value(
         '"fine":1773730800123.456000},'
         '{"id":2,"name":null,"x":null,"price":null,"fine":null}]'
     )
+
+
+def test_python_dates_of_any_year_are_written_as_epoch_milliseconds(tmp_path):
+    """An end-of-time day such as 9999-12-31 is outside the times pandas 1 holds."""
+    from datetime import date, datetime, timedelta, timezone
+
+    frame = pd.DataFrame(
+        {
+            "at": pd.Series(
+                [
+                    date(9999, 12, 31),
+                    date(1, 1, 1),
+                    datetime(9999, 12, 31, 1, 2, 3, 456789),
+                    datetime(2024, 1, 2, 12, tzinfo=timezone(timedelta(hours=2))),
+                ],
+                dtype=object,
+            )
+        }
+    )
+    path = tmp_path / "out.jsonl"
+    output.write_dataframe(frame, str(path))
+    assert path.read_text().splitlines() == [
+        '{"at":253402214400000}',
+        '{"at":-62135596800000}',
+        '{"at":253402218123456.789}',
+        '{"at":1704189600000}',
+    ]

@@ -286,12 +286,21 @@ _SUB_MILLISECOND_DIGITS = {"ms": 0, "us": 3, "ns": 6}
 
 
 def _epoch_millis_text(value: Any) -> str:
-    """A time as milliseconds since the epoch, or a duration in milliseconds, keeping every fractional digit."""
-    from datetime import timedelta
+    """A time as milliseconds since the epoch, or a duration in milliseconds, keeping every fractional digit.
+
+    A Python date or datetime is counted without pandas, which holds only the years 1677 to 2262 before pandas 2; a naive one is in UTC.
+    """
+    from datetime import date, datetime, timedelta, timezone
 
     import numpy as np
     import pandas as pd
 
+    if isinstance(value, datetime) and not isinstance(value, pd.Timestamp):
+        epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+        aware = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        return _millis_text((aware - epoch) // timedelta(microseconds=1), "us")
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return _millis_text((value - date(1970, 1, 1)).days * 86_400_000, "ms")
     if isinstance(value, (timedelta, np.timedelta64)):
         native = pd.Timedelta(value).asm8
     else:

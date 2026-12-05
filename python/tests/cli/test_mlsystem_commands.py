@@ -362,6 +362,40 @@ def test_a_registry_removal_failing_after_the_code_is_gone_says_how_to_retry(
     assert not directory.exists()
 
 
+def test_a_file_written_after_the_git_work_tree_is_deleted_says_how_to_finish(
+    project, registry, tmp_path, monkeypatch
+):
+    """Without its git remote, a retry cannot tell the directory is the system's."""
+    entries, removed = registry
+    monkeypatch.delenv("HOPSFS_USER_HOME_DIR", raising=False)
+    directory = tmp_path / "hops-sales"
+    directory.mkdir()
+    _git(directory, "init", "-q", "-b", "main")
+    _git(directory, "remote", "add", "origin", f"{ORIGIN}.git")
+    (directory / "system.yaml").write_text("system: {slug: sales}\n")
+    entries.append(
+        {"id": 7, "name": "sales", "pathToCode": mlsystem.code_location(directory)}
+    )
+    monkeypatch.setattr(teardown.Deleter, "delete", lambda self, a: "gone")
+    remove = teardown._remove
+
+    def remove_while_a_job_logs(path):
+        remove(path)
+        if path.name == ".git":
+            (directory / "build.log").write_text("late")
+
+    monkeypatch.setattr(teardown, "_remove", remove_while_a_job_logs)
+    done = CliRunner().invoke(
+        cli,
+        ["factory", "system", "delete", "7", "--assets", "--yes"]
+        + ["--path", str(directory)],
+    )
+    assert done.exit_code == 1, done.output
+    assert f"Delete what is left in {directory}" in done.output
+    assert "hops factory system remove 7" in done.output
+    assert removed == []
+
+
 def test_a_system_registered_inside_it_during_the_prompt_stops_the_delete(
     project, registry, home, monkeypatch
 ):
@@ -441,7 +475,7 @@ def test_partial_cleanup_needs_the_system_yaml_under_the_lease(
 def test_a_delete_keeps_the_record_of_what_an_unread_system_may_use(
     project, registry, home, monkeypatch
 ):
-    """A system in another repository cannot be read here, so its feature group is kept, and so are the system.yaml and entry that record it."""
+    """A system in another repository cannot be read here, so its feature group and the jobs it may name are kept, and so are the system.yaml and entry that record them."""
     entries, removed = registry
     doc = {"data": {"feature_group": "sales_orders", "version": 1}}
     sales = _system(home, "sales", doc, entries, 7)
@@ -458,11 +492,12 @@ def test_a_delete_keeps_the_record_of_what_an_unread_system_may_use(
         "kept feature group sales_orders v1: cannot read the system.yaml of churn"
         in done.output
     )
+    assert (
+        "kept jobs sales-* (any not named above): cannot read the system.yaml of churn"
+        in done.output
+    )
     assert "sales stays registered with its system.yaml" in done.output
-    assert deleted == [
-        "jobs sales-* (any not named above)",
-        "directory Resources/sales",
-    ]
+    assert deleted == ["directory Resources/sales"]
     assert (sales / "system.yaml").is_file() and removed == []
 
 

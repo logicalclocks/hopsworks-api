@@ -224,6 +224,8 @@ def test_create_reads_types_whose_brackets_hold_commas_and_colons(mock_project):
         (["--embedding", "vec:3:euclid"], "Embedding metric must be one of"),
         (["--features", "id"], "Feature 'id' must be 'name:type[:description]'"),
         (["--features", "id,x:int"], "Feature 'id' must be 'name:type[:description]'"),
+        (["--features", "id:,x:int"], "Feature 'id' must be 'name:type[:description]'"),
+        (["--features", "id:"], "Feature 'id' must be 'name:type[:description]'"),
         (["--features", "m:map<string,int"], "Type 'map<string,int' does not match"),
         (["--features", "m:int>,x:int"], "Type 'int>' does not match"),
     ],
@@ -412,6 +414,8 @@ _AVRO_TYPES = {
     "int": "int",
     "smallint": "int",
     "float": "float",
+    "timestamp": {"type": "long", "logicalType": "timestamp-micros"},
+    "date": {"type": "int", "logicalType": "date"},
 }
 
 
@@ -449,6 +453,9 @@ def _avro_writer(library: str, schema: list):
         ("array<float>", [0.5, None]),
         ("array<array<float>>", [[1, 2], [0.5]]),
         ("array<array<int>>", [[1, None], [2]]),
+        ("array<timestamp>", [1704153600000, None]),
+        ("array<timestamp>", ["2024-01-02T12:00:00+02:00"]),
+        ("array<date>", ["2024-01-02", None]),
     ],
 )
 def test_insert_hands_the_sdk_arrays_its_avro_writers_take(

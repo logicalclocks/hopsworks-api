@@ -107,7 +107,13 @@ def test_login_options_on_the_subcommand_are_validated_and_saved(tmp_home, monke
     assert saved.hostname_verification is True
 
 
-def test_login_saves_no_verify(tmp_home, monkeypatch):
+def test_login_with_no_verify_saves_the_default(tmp_home, monkeypatch):
+    """A saved false would count as an explicit choice, which turns verification off where the default verifies, as `hops setup` and `hops sql` do."""
+    config.save(
+        config.HopsConfig(
+            host="https://h.example", api_key="k", saved_hostname_verification=True
+        )
+    )
     monkeypatch.setattr(auth, "verify", mock.Mock(return_value=None))
     args = ["login", "--host", "https://h.example", "--api-key", "k", "--no-verify"]
     result = CliRunner().invoke(cli, args)
@@ -115,8 +121,9 @@ def test_login_saves_no_verify(tmp_home, monkeypatch):
     saved = config.load()
     assert (saved.hostname_verification, saved.hostname_verification_explicit) == (
         False,
-        True,
+        False,
     )
+    assert "hostname_verification" not in config.CONFIG_PATH.read_text()
 
 
 @pytest.mark.parametrize(
@@ -203,13 +210,23 @@ def test_login_through_another_port_never_sends_the_saved_key(tmp_home, monkeypa
     assert (saved.host, saved.api_key) == ("https://a.example:444", "b-key")
 
 
-def test_a_command_on_another_host_names_the_saved_login(tmp_home):
+@pytest.mark.parametrize(
+    ("args", "port", "named"),
+    [
+        (["--host", "https://b.example"], None, "https://b.example"),
+        ([], "8181", "https://a.example:8181"),
+    ],
+    ids=["another-host", "another-port"],
+)
+def test_a_command_on_another_host_names_the_saved_login(
+    tmp_home, monkeypatch, args, port, named
+):
     config.save(config.HopsConfig(host="https://a.example", api_key="a-key"))
-    result = CliRunner().invoke(cli, ["--host", "https://b.example", "project", "info"])
+    if port:
+        monkeypatch.setenv("HOPSWORKS_PORT", port)
+    result = CliRunner().invoke(cli, [*args, "project", "info"])
     assert result.exit_code == 1
-    assert "The saved login is for https://a.example, not https://b.example" in (
-        result.output
-    )
+    assert f"The saved login is for https://a.example, not {named}." in result.output
 
 
 # endregion

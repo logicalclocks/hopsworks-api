@@ -100,18 +100,17 @@ def test_a_system_whose_system_yaml_cannot_be_read_keeps_what_it_may_use():
         "ingestion": {"sources": [{"name": "crm", "reused": False}]},
     }
     planned, kept = teardown.plan(doc, "sales", {"reporting": None, "billing": {}})
-    assert [str(a) for a in planned] == [
-        "app sales-app",
-        "jobs sales-* (any not named above)",
-        "directory Resources/sales",
-    ]
+    assert [str(a) for a in planned] == ["app sales-app", "directory Resources/sales"]
     assert kept == [
-        f"kept {asset}: cannot read the system.yaml of reporting, which may use it"
-        for asset in [
-            "feature group sales_orders v1",
-            "feature group sales_orders (every other version sales made)",
-            "data source crm",
-        ]
+        "kept jobs sales-* (any not named above): cannot read the system.yaml of reporting, whose jobs it may match",
+        *(
+            f"kept {asset}: cannot read the system.yaml of reporting, which may use it"
+            for asset in [
+                "feature group sales_orders v1",
+                "feature group sales_orders (every other version sales made)",
+                "data source crm",
+            ]
+        ),
     ]
 
 

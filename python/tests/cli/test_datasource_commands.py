@@ -553,6 +553,30 @@ def test_preview_json_refuses_columns_that_read_as_one_name(data_source, first):
     ) in result.output
 
 
+def test_preview_json_refuses_columns_whose_names_differ_only_by_case(data_source):
+    """The backend lowercases both names in the rows, so a row holds two cells of one name."""
+    reply = {
+        "features": [{"name": "ID", "type": "int"}, {"name": "id", "type": "int"}],
+        "preview": {
+            "preview": [
+                {
+                    "values": [
+                        {"value0": "id", "value1": "1"},
+                        {"value0": "id", "value1": "2"},
+                    ]
+                }
+            ]
+        },
+    }
+    _listed(data_source, ("orders", DataSourceData.from_response_json(reply)))
+    result = invoke("--json", "datasource", "preview", "sf", "orders")
+    assert result.exit_code == 1
+    assert "Columns 'id' and 'id' have the same name in JSON rows" in result.output
+    table = invoke("datasource", "preview", "sf", "orders")
+    assert table.exit_code == 0, table.output
+    assert table.stdout.split()[-2:] == ["1", "2"]
+
+
 # Two documents, each with one of two fields whose names read as one feature name.
 SPARSE_CLASH = {
     "features": [
