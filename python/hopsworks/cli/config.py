@@ -28,6 +28,7 @@ if sys.version_info >= (3, 11):
 else:  # pragma: no cover - 3.10 path
     import tomli as tomllib
 
+import click
 import tomli_w
 
 
@@ -67,8 +68,9 @@ class HopsConfig:
     rather than the default. ``hops sql`` reads it to verify the Trino coordinator
     by default while still honouring an explicit ``--no-verify``; the REST/login
     path always uses ``hostname_verification`` directly and stays off by default.
-    ``saved_host`` is the host of the saved login, and ``from_saved`` names the
-    fields that still hold its values, rather than a flag's or the environment's.
+    ``saved_host`` is the host of the saved login, and ``from_saved`` names the fields that still hold its values, rather than a flag's or the environment's.
+    ``saved_hostname_verification`` is the setting ``save()`` writes: the saved one, or the one ``hops login`` was given.
+    The environment and the root flag change ``hostname_verification`` for one run only.
     """
 
     host: str | None = None
@@ -81,6 +83,7 @@ class HopsConfig:
     internal: bool = False
     hostname_verification: bool = False
     hostname_verification_explicit: bool = False
+    saved_hostname_verification: bool | None = None
     saved_host: str | None = None
     from_saved: set[str] = dataclasses.field(default_factory=set)
 
@@ -147,7 +150,7 @@ class HopsConfig:
 def _same_host(left: str, right: str) -> bool:
     from hopsworks.cli import auth
 
-    return auth.normalize_host(left).lower() == auth.normalize_host(right).lower()
+    return auth._endpoint(left) == auth._endpoint(right)
 
 
 def _detect_internal() -> tuple[bool, str | None]:
@@ -194,7 +197,7 @@ def _locked(wait: float = 10.0) -> Iterator[None]:
         wait: How many seconds to wait for another writer.
 
     Raises:
-        TimeoutError: Another writer held the lock for longer than `wait`.
+        click.ClickException: Another writer held the lock for longer than `wait`.
     """
     lock = CONFIG_PATH.with_name(CONFIG_PATH.name + ".lock")
     fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
@@ -202,7 +205,9 @@ def _locked(wait: float = 10.0) -> Iterator[None]:
         deadline = time.monotonic() + wait
         while not _try_lock(fd):
             if time.monotonic() > deadline:
-                raise TimeoutError(f"{lock} is held by another hops command; try again")
+                raise click.ClickException(
+                    f"{lock} is held by another hops command; try again"
+                )
             time.sleep(0.05)
         try:
             yield
@@ -360,6 +365,7 @@ def load(
         if "hostname_verification" in file_data:
             cfg.hostname_verification = bool(file_data.get("hostname_verification"))
             cfg.hostname_verification_explicit = True
+            cfg.saved_hostname_verification = cfg.hostname_verification
 
     env_host = os.environ.get("HOPSWORKS_HOST") or os.environ.get("REST_ENDPOINT")
     env_api_key = os.environ.get("HOPSWORKS_API_KEY")
@@ -420,10 +426,6 @@ def save(cfg: HopsConfig, profile: str = "default") -> None:
         cfg: The config object to persist.
         profile: TOML table to write into.
     """
-    verification = cfg.hostname_verification
-    if not (cfg.hostname_verification_explicit or verification):
-        # A saved value counts as an explicit choice, so the default False is left out.
-        verification = None
     values = {
         "host": cfg.host,
         "api_key": cfg.api_key,
@@ -431,7 +433,7 @@ def save(cfg: HopsConfig, profile: str = "default") -> None:
         "project": cfg.project,
         "project_id": cfg.project_id,
         "feature_store_id": cfg.feature_store_id,
-        "hostname_verification": verification,
+        "hostname_verification": cfg.saved_hostname_verification,
     }
     with _locked():
         existing = _read_toml(CONFIG_PATH)

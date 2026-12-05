@@ -109,8 +109,8 @@ def _explain_rest_error(exc: BaseException | None) -> str | None:
     untouched. A semantic layer error already reads as that one line. A missing
     API key scope names the scope the endpoint wanted and how to grant it; every
     other REST error keeps the status, the error code and the server's own user
-    message and drops the URL and raw body that ``str(exc)`` carries. A model
-    server's error keeps its code, its message and the reason for each row.
+    message and drops the URL and raw body that ``str(exc)`` carries.
+    A model server's error keeps its code, its message and the reason for each row.
     """
     from hopsworks_common.client import (
         exceptions,  # noqa: PLC0415 - loaded once the SDK has raised

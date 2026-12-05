@@ -108,8 +108,7 @@ def transformation_create(
     if file_path:
         udf = _load_udf(source, fn_name, file_path)
     else:
-        # The SDK reads the source file to include module-level imports in the
-        # registered UDF, including imports used only on a remote worker.
+        # The SDK reads the source file to include module-level imports in the registered UDF, including imports used only on a remote worker.
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "transformation.py"
             path.write_bytes(_as_python_reads_it(source))

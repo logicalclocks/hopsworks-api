@@ -547,17 +547,11 @@ def system_delete(
 ) -> None:
     """Delete SYSTEM (an id, name or slug): its registry entry, and with --assets what it created.
 
-    An analytics layer's assets are the jobs and tables it created, its deployed
-    semantic project and app, and its directory. Any other system's assets are read from its
-    system.yaml and deleted downstream first, skipping any already gone; the
-    run stops at the first failure. Then the
-    repository (with --repo; only the system's branch when the repository holds
-    other builds), the code directory and the registry entry, so after a failure
-    the system is still listed and the same command can be run again. While the
-    system.yaml of another registered system cannot be read, its feature groups,
-    feature views and data sources are kept, and so are the repository, the code
-    and the registry entry that record them. Without --assets only the registry
-    entry goes and the code is kept.
+    An analytics layer's assets are the jobs and tables it created, its deployed semantic project and app, and its directory.
+    Any other system's assets are read from its system.yaml and deleted downstream first, skipping any already gone; the run stops at the first failure.
+    Then the repository (with --repo; only the system's branch when the repository holds other builds), the code directory and the registry entry are deleted, so after a failure the system is still listed and the same command can be run again.
+    While the system.yaml of another registered system cannot be read, its feature groups, feature views and data sources are kept, and so are the repository, the code and the registry entry that record them.
+    Without --assets only the registry entry goes and the code is kept.
 
     Args:
         ctx: Click context.
@@ -1152,8 +1146,7 @@ def _owned_check(doc: dict, slug: str, others: dict[str, dict | None]):
     """A check refusing a job or feature group that is not this system's.
 
     Recorded versions take precedence over the slug naming convention.
-    A claim by another system always prevents deletion, and so does another
-    system whose system.yaml cannot be read, for what it could use.
+    A claim by another system always prevents deletion, and so does another system whose system.yaml cannot be read, for what it could use.
     A feature group whose description names its maker (`teardown.made_by`) is that system's alone.
     """
     from hopsworks.cli import teardown

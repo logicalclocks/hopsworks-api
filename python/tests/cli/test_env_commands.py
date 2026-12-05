@@ -88,6 +88,25 @@ def test_libraries_without_diff_lists_all_and_marks_the_missing_ones(rest):
     assert lines.index(catboost) < lines.index(xgboost)
 
 
+def test_libraries_compare_with_the_install_python_imports(rest, monkeypatch):
+    monkeypatch.setattr(
+        metadata,
+        "distributions",
+        lambda: [
+            mock.Mock(metadata={"Name": "xgboost"}, version="3.1.0"),
+            mock.Mock(metadata={"Name": "XGBoost"}, version="2.0.0"),
+        ],
+    )
+    rest._send_request.return_value = {
+        "items": [{"library": "xgboost", "version": "3.1.0"}]
+    }
+    result = CliRunner().invoke(
+        cli, ["env", "libraries", "training", "--diff", "--json"]
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == []
+
+
 def test_libraries_of_an_environment_without_items_is_empty(rest):
     rest._send_request.return_value = {}
     result = CliRunner().invoke(cli, ["env", "libraries", "training", "--json"])

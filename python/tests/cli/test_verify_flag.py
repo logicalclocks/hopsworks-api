@@ -101,7 +101,7 @@ def test_verify_after_subcommand(tmp_home):
 def test_subcommand_without_flag_uses_saved_value(tmp_home):
     config.save(
         config.HopsConfig(
-            host="https://h", api_key="k", project="p", hostname_verification=True
+            host="https://h", api_key="k", project="p", saved_hostname_verification=True
         )
     )
     seen: dict = {}

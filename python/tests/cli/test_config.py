@@ -137,11 +137,21 @@ def test_another_host_keeps_a_key_and_project_given_for_it(tmp_home, monkeypatch
     assert (cfg.api_key, cfg.project, cfg.project_id) == ("b-key", "reports", None)
 
 
-@pytest.mark.parametrize("host", ["a.example", "https://A.example/"])
+@pytest.mark.parametrize(
+    "host",
+    ["a.example", "https://A.example/", "a.example:443", "https://a.example:443/"],
+)
 def test_the_saved_host_written_otherwise_keeps_the_saved_login(tmp_home, host):
     config.save(SAVED_LOGIN)
     cfg = config.load(flag_host=host)
     assert (cfg.api_key, cfg.project_id) == ("a-key", 119)
+
+
+@pytest.mark.parametrize("host", ["a.example:8181", "http://a.example"])
+def test_another_port_is_another_host(tmp_home, host):
+    config.save(SAVED_LOGIN)
+    cfg = config.load(flag_host=host)
+    assert (cfg.api_key, cfg.project_id) == (None, None)
 
 
 def test_internal_mode_detected_from_env(tmp_home, monkeypatch):
@@ -215,7 +225,9 @@ def test_env_truthy_matches_sdk_parsing(raw, expected):
 
 
 def test_hostname_verification_read_from_file(tmp_home):
-    config.save(config.HopsConfig(host="h", api_key="k", hostname_verification=True))
+    config.save(
+        config.HopsConfig(host="h", api_key="k", saved_hostname_verification=True)
+    )
     assert config.load().hostname_verification is True
 
 
@@ -225,9 +237,24 @@ def test_save_omits_hostname_verification_when_off(tmp_home):
 
 
 def test_env_overrides_file_for_hostname_verification(tmp_home, monkeypatch):
-    config.save(config.HopsConfig(host="h", api_key="k", hostname_verification=True))
+    config.save(
+        config.HopsConfig(host="h", api_key="k", saved_hostname_verification=True)
+    )
     monkeypatch.setenv("HOPSWORKS_HOSTNAME_VERIFICATION", "false")
     assert config.load().hostname_verification is False
+
+
+@pytest.mark.parametrize("saved", [None, True])
+def test_hostname_verification_for_one_run_is_not_saved(tmp_home, monkeypatch, saved):
+    config.save(
+        config.HopsConfig(host="h", api_key="k", saved_hostname_verification=saved)
+    )
+    monkeypatch.setenv("HOPSWORKS_HOSTNAME_VERIFICATION", "false")
+    config.save(config.load(flag_hostname_verification=False))
+    monkeypatch.delenv("HOPSWORKS_HOSTNAME_VERIFICATION")
+    reloaded = config.load()
+    assert reloaded.saved_hostname_verification is saved
+    assert reloaded.hostname_verification_explicit is (saved is not None)
 
 
 def test_flag_overrides_env_for_hostname_verification(tmp_home, monkeypatch):

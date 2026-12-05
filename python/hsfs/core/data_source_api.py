@@ -421,14 +421,13 @@ def _column_samples(features: list, rows: list) -> list[list]:
     """Each feature's sample values in the preview rows.
 
     A row is a list of {"value0": column, "value1": value} pairs.
-    A document store's row holds only its own document's fields, in its own order,
-    so cells are matched to features by name, and by position only where two features share a name.
+    A document store's row holds only its own document's fields, in its own order, so cells are matched to features by name.
+    Features that share a name take the cells of that name in a row in order.
     """
     names = [feature.name for feature in features]
-    by_position = len(set(names)) < len(names)
     samples: list[list] = [[] for _ in features]
     for row in rows:
-        values = _row_values(_cells(row), names, by_position)
+        values = _row_values(_cells(row), names)
         for sample, value in zip(samples, values, strict=True):
             sample.append(value)
     return samples
@@ -442,17 +441,11 @@ def _cells(row: Any) -> list[dict]:
     return [cell if isinstance(cell, dict) else {} for cell in cells]
 
 
-def _row_values(cells: list[dict], names: list[str], by_position: bool) -> list:
+def _row_values(cells: list[dict], names: list[str]) -> list:
     """The value of each feature named in `names` in one row, None where the row has none."""
-    if by_position:
-        return [
-            cells[index].get("value1") if index < len(cells) else None
-            for index in range(len(names))
-        ]
     # Feature names are autofixed, as the cells' column names are not.
-    by_name = {}
+    by_name: dict[str, list] = {}
     for cell in cells:
-        by_name[util._autofix_feature_name(str(cell.get("value0")))] = cell.get(
-            "value1"
-        )
-    return [by_name.get(name) for name in names]
+        name = util._autofix_feature_name(str(cell.get("value0")))
+        by_name.setdefault(name, []).append(cell.get("value1"))
+    return [by_name[name].pop(0) if by_name.get(name) else None for name in names]

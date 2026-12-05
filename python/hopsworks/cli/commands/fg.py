@@ -870,8 +870,7 @@ def _json_input(file_path: str | None) -> str:
     """The JSON text of `file_path`, or of standard input when there is no file.
 
     JSON is UTF-8 on every platform, so Windows does not read it in its ANSI code page.
-    A file may start with a byte order mark, which Windows editors write, and
-    one named `.gz`, `.bz2`, `.xz`, `.zip` or `.zst` is decompressed, as pandas does.
+    A file may start with a byte order mark, which Windows editors write, and one named `.gz`, `.bz2`, `.xz`, `.zip` or `.zst` is decompressed, as pandas does.
 
     Args:
         file_path: The JSON file, or None for standard input.
@@ -978,9 +977,8 @@ def _as_feature_type(
 def _as_times(texts: Any, feature_type: str) -> Any:
     """ISO 8601 texts as timestamps, or as the calendar days they name.
 
-    A timestamp without an offset is in UTC, as the SDK takes one, and one with
-    an offset keeps its instant, whatever the other rows hold. A date is the day
-    each value names, in its own offset.
+    A timestamp without an offset is in UTC, as the SDK takes one, and one with an offset keeps its instant, whatever the other rows hold.
+    A date is the day each value names, in its own offset.
     """
     import pandas as pd  # noqa: PLC0415 - pandas import cost is high
 
@@ -1075,9 +1073,7 @@ def _boolean(value: Any) -> bool:
     raise ValueError(f"{value!r} is not a boolean")
 
 
-# ISO 8601 as pandas reads it: a year, a month or a day (2024, 2024-01, 2024-01-02, 20240102),
-# or a day and a time from the hour on (2024-01-02T12, 2024-01-02 12:34:56.789, 20240102T123456)
-# with an optional offset.
+# ISO 8601 as pandas reads it: a year, a month or a day (2024, 2024-01, 2024-01-02, 20240102), or a day and a time from the hour on (2024-01-02T12, 2024-01-02 12:34:56.789, 20240102T123456) with an optional offset.
 _ISO8601 = re.compile(
     r"\d{4}(-\d{2}(-\d{2})?)?|\d{8}"
     r"|(\d{4}-\d{2}-\d{2}[T ]\d{2}(:\d{2}(:\d{2}(\.\d+)?)?)?"
@@ -1104,8 +1100,7 @@ def _timestamp_texts(values: list[Any], unit: str | None = None) -> list[str | N
     """The timestamps of a column as ISO 8601 text, None where one is missing.
 
     The epoch numbers of a column are read in `unit`, or without one as `pandas.read_json` reads them: in the first unit in which pandas can hold every one.
-    So epoch seconds read as seconds, and the epoch milliseconds a JSON export writes read back exactly, being too large to be seconds,
-    except for times within about 106 days of 1970, which only `unit` tells apart.
+    So epoch seconds read as seconds, and the epoch milliseconds a JSON export writes read back exactly, being too large to be seconds, except for times within about 106 days of 1970, which only `unit` tells apart.
     Numbers are converted with their written digits, so a fraction of a millisecond is not rounded.
     """
     import pandas as pd  # noqa: PLC0415 - pandas import cost is high

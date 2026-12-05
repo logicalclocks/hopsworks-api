@@ -472,10 +472,18 @@ class TestDataSourceApiInferMetadata:
         ("names", "sent"),
         [
             (["id", "status"], {"id": ["17", None], "status": ["active", "pending"]}),
-            # Two features with one name: their cells are taken by position.
-            (["id", "ID"], {"id": ["active", "pending"], "ID": ["17", None]}),
+            # Two features with one name take the cells of that name in order.
+            (["id", "ID"], {"id": ["17", None], "ID": [None, None]}),
+            (
+                ["id", "ID", "status"],
+                {
+                    "id": ["17", None],
+                    "ID": [None, None],
+                    "status": ["active", "pending"],
+                },
+            ),
         ],
-        ids=["by-name", "by-position"],
+        ids=["by-name", "one-name", "one-name-beside-another"],
     )
     def test_infer_metadata_samples_each_column_from_its_own_cells(self, names, sent):
         # A document store's row holds only its own document's fields, in its own order.

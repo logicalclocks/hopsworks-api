@@ -639,6 +639,7 @@ def _create_bronze(cwd: Path, answers: dict) -> Path:
 
 def _launch(target: Path, launch: bool, request: str | None = None) -> None:
     """Start Claude Code on the system in `target` with the build lease: `request` is the slash command, /hops-silver <slug> by default."""
+    import hopsworks
     from hopsworks.cli import system_doc
 
     slug = target.name
@@ -665,9 +666,8 @@ def _launch(target: Path, launch: bool, request: str | None = None) -> None:
     os.chdir(target)
     env = {**os.environ, system_doc.TOKEN_ENV: token}
     if output.WINDOWS:
-        # Windows has no exec: this process would end at once and give the console back
-        # to the shell while Claude Code still reads it. So Claude Code runs as a child,
-        # and Ctrl+C, which Windows sends to both, only interrupts Claude Code.
+        # Windows has no exec: this process would end at once and give the console back to the shell while Claude Code still reads it.
+        # So Claude Code runs as a child, and Ctrl+C, which Windows sends to both, only interrupts Claude Code.
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         try:
             done = subprocess.run([claude, request], env=env, check=False)
@@ -675,6 +675,8 @@ def _launch(target: Path, launch: bool, request: str | None = None) -> None:
             # The build ends with Claude Code.
             system_doc.release_acquired(target, token)
         raise SystemExit(done.returncode)
+    # Exec skips the exit handlers, and with them the deletion of this process's client certificates.
+    hopsworks.logout()
     os.execvpe("claude", ["claude", request], env)
 
 
@@ -1210,9 +1212,9 @@ def delete_assets(
         ctx: Click context.
         doc: The system's system.yaml.
         job_names: The jobs to delete.
-        tables: Feature group names and versions. An omitted version must resolve uniquely.
-        check: Checks service and job names, and feature group names, versions and
-            descriptions, before deletion.
+        tables: Feature group names and versions.
+            An omitted version must resolve uniquely.
+        check: Checks service and job names, and feature group names, versions and descriptions, before deletion.
         whole_layer: Delete the entire layer, including its recorded services and owned tables shared between its marts.
     """
     project = session.get_project(ctx)

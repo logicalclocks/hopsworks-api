@@ -63,6 +63,7 @@ def login_cmd(
     if verify_flag is not None:
         cfg.hostname_verification = verify_flag
         cfg.hostname_verification_explicit = True
+        cfg.saved_hostname_verification = verify_flag
 
     if cfg.internal:
         # The SDK uses mounted credentials inside a pod.

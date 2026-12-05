@@ -67,13 +67,8 @@ _MADE_BY = re.compile(r"(?<![\w-])ontology system ([^\s;]+); term ")
 class Asset:
     """One thing to delete.
 
-    `version` None means every version; with `owned_by`, only what the
-    description names that system in (for a feature group without a version,
-    every version whose description does). A job named `<slug>-*` means every
-    job with that prefix except the names in `excluded_jobs`, and a feature
-    group name with a `*` every group whose name it matches (such as the ones
-    a system creates while it runs) whose description names `owned_by` and
-    that no other system's system.yaml or slug claims.
+    `version` None means every version; with `owned_by`, only what the description names that system in (for a feature group without a version, every version whose description does).
+    A job named `<slug>-*` means every job with that prefix except the names in `excluded_jobs`, and a feature group name with a `*` every group whose name it matches (such as the ones a system creates while it runs) whose description names `owned_by` and that no other system's system.yaml or slug claims.
     A group whose description carries the `ontology system <slug>; term <id>`
     phrase is that system's alone (`made_by`).
     An ontology system's recorded semantic project carries its id in
@@ -411,8 +406,7 @@ def _references(doc: dict) -> set[Asset]:
             node.get("connector"), str
         ):
             found.add(Asset("data source", node["connector"]))
-    # An ontology system lists the groups it mounted and its time spine under
-    # those kinds, and every other system reads them as feature groups.
+    # An ontology system lists the groups it mounted and its time spine under those kinds, and every other system reads them as feature groups.
     for name, version in groups:
         found.update(
             Asset(kind, name, version)
@@ -481,11 +475,8 @@ def plan(
 
     A system made from an example starts with the example's system.yaml, so its
     names alone do not prove it created an asset.
-    `others` maps every other registered system's slug to its system.yaml: what
-    any of them names is never deleted, and an asset whose name does not carry
-    `slug` is deleted only where its description names `slug`.
-    While the system.yaml of another system cannot be read, nothing it could use
-    is deleted: no feature group, feature view or data source.
+    `others` maps every other registered system's slug to its system.yaml: what any of them names is never deleted, and an asset whose name does not carry `slug` is deleted only where its description names `slug`.
+    While the system.yaml of another system cannot be read, nothing it could use is deleted: no feature group, feature view or data source.
 
     Args:
         doc: The parsed system.yaml.
@@ -577,8 +568,7 @@ def claims(
                 f"Cannot verify the assets of {other}: {exc.message}"
             ) from exc
         for asset in assets:
-            # An asset with `owned_by` is found by its description, so it records no
-            # version to claim; a `*` pattern is still claimed, by name.
+            # An asset with `owned_by` is found by its description, so it records no version to claim; a `*` pattern is still claimed, by name.
             if (
                 asset.kind == "feature group"
                 and asset.owned_by
@@ -1480,8 +1470,7 @@ def delete_repo(
     mine = _own_branches(branches, own, peer_branches)
     others = [b for b in branches if b.startswith("hops/") and b not in mine]
     if alone and not peer_branches and not others and git_repository(remote) is None:
-        # An origin this parser cannot read, such as a local mirror, may lack
-        # branches the recorded repository holds, so that repository decides.
+        # An origin this parser cannot read, such as a local mirror, may lack branches the recorded repository holds, so that repository decides.
         remote = _recorded_remote(doc, found)
         branches = _branches(directory, remote, found)
         if branches is None:

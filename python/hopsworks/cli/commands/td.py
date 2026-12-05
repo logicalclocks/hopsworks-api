@@ -466,8 +466,7 @@ def _read_split(fv: Any, version: int, split: str) -> tuple[Any, Any]:
                 training_dataset_version=version, dataframe_type="pandas"
             )
         except ValueError as exc:
-            # The SDK rejects a three-way dataset before reading any rows and
-            # identifies the appropriate reader in its diagnostic.
+            # The SDK rejects a three-way dataset before reading any rows and identifies the appropriate reader in its diagnostic.
             if "feature_view.get_train_validation_test_split" not in str(exc):
                 raise
         else:

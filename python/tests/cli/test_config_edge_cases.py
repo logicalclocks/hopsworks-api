@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from unittest import mock
 
+import click
 import pytest
 from click.testing import CliRunner
 from hopsworks.cli import config, redact
@@ -136,7 +137,7 @@ def test_a_config_update_waits_for_the_one_in_progress(tmp_home):
 def test_a_config_lock_held_too_long_is_reported(tmp_home):
     with (
         config._locked(),
-        pytest.raises(TimeoutError, match="held by another hops command"),
+        pytest.raises(click.ClickException, match="held by another hops command"),
         config._locked(wait=0.1),
     ):
         pass

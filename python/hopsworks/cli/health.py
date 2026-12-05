@@ -307,8 +307,8 @@ def summarize(facts: dict, timeout: int = 180) -> str | None:
         + json.dumps(facts, default=str)
     )
     try:
-        # The prompt goes on standard input. On Windows `claude` may be claude.cmd, which hands its
-        # arguments to cmd.exe, and the facts hold the quotes and ampersands of log lines.
+        # The prompt goes on standard input.
+        # On Windows `claude` may be claude.cmd, which hands its arguments to cmd.exe, and the facts hold the quotes and ampersands of log lines.
         done = subprocess.run(
             [claude, "-p", "--model", "haiku"],
             input=prompt,

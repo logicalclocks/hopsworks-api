@@ -44,10 +44,8 @@ _RED = "\033[31m"
 def use_utf8_streams() -> None:
     """Read and write the standard streams as UTF-8, whatever the platform's code page.
 
-    On Windows a stream redirected to a pipe or a file uses the ANSI code page, such as cp1252,
-    which has no arrows or check marks: printing one would fail after the command did its work,
-    and JSON piped in would be misread. A console reads and writes Unicode already, and
-    PYTHONIOENCODING, when set, decides.
+    On Windows a stream redirected to a pipe or a file uses the ANSI code page, such as cp1252, which has no arrows or check marks: printing one would fail after the command did its work, and JSON piped in would be misread.
+    A console reads and writes Unicode already, and PYTHONIOENCODING, when set, decides.
     """
     if os.environ.get("PYTHONIOENCODING"):
         return
@@ -434,6 +432,29 @@ def _with_whole_millis(frame: Any) -> Any:
     return whole
 
 
+def _with_shortest_floats(frame: Any) -> Any:
+    """`frame` with each float column narrower than a double as the doubles of its values' shortest decimals.
+
+    A float32 0.1 is then written 0.1, as pandas writes it, rather than every digit of its double.
+    """
+    import numpy as np
+
+    converted = {}
+    for name, series in frame.items():
+        if series.dtype.kind != "f":
+            continue
+        native = np.dtype(getattr(series.dtype, "numpy_dtype", series.dtype))
+        if native.itemsize < 8:
+            values = series.to_numpy(dtype=native, na_value=np.nan)
+            converted[name] = np.array([float(str(value)) for value in values])
+    if not converted:
+        return frame
+    shortest = frame.copy(deep=False)
+    for name, values in converted.items():
+        shortest[name] = values
+    return shortest
+
+
 def _column_kind(series: Any) -> str:
     """The NumPy kind of a column, or for an object column the inferred type of its values."""
     import pandas as pd
@@ -476,7 +497,7 @@ def _encode_chunk(chunk: Any, kinds: set[str], names: list[str], lines: bool) ->
 def _write_frame_json(frame: Any, path: Path | TextIO, *, lines: bool) -> None:
     """Write JSON in batches, preserving exact numbers and fractional milliseconds."""
     names = _record_columns(frame)
-    frame = _with_whole_millis(frame)
+    frame = _with_shortest_floats(_with_whole_millis(frame))
     kinds = _column_kinds(frame)
     separator = "\n" if lines else ","
     destination = (
@@ -594,8 +615,7 @@ def _declared_arrow_type(offline_type: str | None) -> Any:
 def _restored_type(inferred: Any, declared: Any) -> Any:
     """The declared type where pandas lost the inferred one, keeping what the data holds.
 
-    Only the null parts of a struct or a list take their declared type: the data's own field
-    names stay, since the SDK declares struct fields in lower case.
+    Only the null parts of a struct or a list take their declared type: the data's own field names stay, since the SDK declares struct fields in lower case.
     """
     import pyarrow as pa
 
@@ -649,7 +669,15 @@ def _parquet_schema(frame: Any, parquet_features: Callable | None, empty: bool) 
     def declared() -> dict[str, str]:
         if parquet_features is None:
             return {}
-        return {f.name: f.type for f in parquet_features() if f.type}
+        try:
+            features = parquet_features()
+        except Exception as exc:  # noqa: BLE001 - the declared types only refine the export
+            warn(
+                "Could not read the declared feature types, so the inferred ones are written: %s",
+                exc,
+            )
+            return {}
+        return {f.name: f.type for f in features if f.type}
 
     try:
         original = pa.Schema.from_pandas(frame, preserve_index=False)

@@ -7,7 +7,7 @@ import signal
 from unittest import mock
 
 import click
-import hopsworks  # noqa: F401 - loads hsml in the order its modules need
+import hopsworks
 import pytest
 import yaml
 from hopsworks.cli import output, session, system_doc
@@ -303,6 +303,23 @@ def test_a_launched_build_replaces_this_process_in_the_layer_directory(
     assert yaml.safe_load((target / "system.yaml").read_text()) == {
         "layer": {"kind": "silver"}
     }
+
+
+def test_a_launched_build_deletes_the_client_certificates_before_exec(
+    tmp_path, monkeypatch
+):
+    target = tmp_path / "orders-silver"
+    target.mkdir()
+    system_doc.create(target, {"layer": {"kind": "silver"}})
+    monkeypatch.delenv("TMUX", raising=False)
+    monkeypatch.setattr(output, "WINDOWS", False)
+    monkeypatch.setattr(analytics.shutil, "which", lambda name: f"/bin/{name}")
+    monkeypatch.setattr(analytics.os, "chdir", mock.Mock())
+    steps = []
+    monkeypatch.setattr(hopsworks, "logout", lambda: steps.append("logout"))
+    monkeypatch.setattr(analytics.os, "execvpe", lambda *args: steps.append("exec"))
+    analytics._launch(target, True)
+    assert steps == ["logout", "exec"]
 
 
 def test_a_launched_build_on_windows_runs_claude_and_exits_with_its_code(

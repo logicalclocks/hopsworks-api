@@ -119,8 +119,8 @@ def _teleport_root() -> str:
 def _read_transcript(path: Path) -> str:
     """A Claude Code transcript as text.
 
-    Transcripts are UTF-8 on every platform. A byte that is not valid UTF-8 is kept as a surrogate,
-    so `_write_transcript` writes the same bytes back.
+    Transcripts are UTF-8 on every platform.
+    A byte that is not valid UTF-8 is kept as a surrogate, so `_write_transcript` writes the same bytes back.
     """
     return path.read_bytes().decode("utf-8", errors="surrogateescape")
 

@@ -294,6 +294,10 @@ def agent_query(
     if output.JSON_MODE:
         output.print_json(response)
         return
+    if isinstance(response, str):
+        # A text or event-stream answer reads as it came.
+        click.echo(response)
+        return
     click.echo(json.dumps(response, indent=2, default=str))
 
 

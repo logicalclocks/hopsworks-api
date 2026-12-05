@@ -373,6 +373,41 @@ def test_preview_table_matches_each_cell_to_its_column(data_source):
     assert lines[3].index("closed") == lines[0].index("status")
 
 
+def test_preview_table_keeps_other_columns_in_place_beside_columns_of_one_name(
+    data_source,
+):
+    reply = {
+        "features": [
+            {"name": "Order Date", "type": "string"},
+            {"name": "order_date", "type": "string"},
+            {"name": "amount", "type": "string"},
+        ],
+        "preview": {
+            "preview": [
+                {
+                    "values": [
+                        {"value0": "order date", "value1": "A"},
+                        {"value0": "order_date", "value1": "B"},
+                        {"value0": "amount", "value1": "5"},
+                    ]
+                },
+                {
+                    "values": [
+                        {"value0": "amount", "value1": "9"},
+                        {"value0": "order_date", "value1": "D"},
+                    ]
+                },
+            ]
+        },
+    }
+    _listed(data_source, ("docs", DataSourceData.from_response_json(reply)))
+    result = invoke("datasource", "preview", "sf", "docs")
+    assert result.exit_code == 0, result.output
+    lines = result.output.splitlines()
+    assert lines[2].split() == ["A", "B", "5"]
+    assert lines[3].index("9") == lines[0].index("amount")
+
+
 def test_preview_of_an_empty_reply_has_no_rows(data_source):
     _listed(data_source, ("users", None))
     result = invoke("--json", "datasource", "preview", "sf", "users")

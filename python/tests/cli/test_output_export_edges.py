@@ -204,6 +204,19 @@ def test_a_list_of_timestamps_keeps_the_unit_of_its_values(tmp_path):
     ]
 
 
+@pytest.mark.parametrize("dtype", ["float32", "Float32"])
+@pytest.mark.parametrize("suffix", [".json", ".jsonl"])
+def test_an_exported_float32_keeps_its_shortest_digits(tmp_path, dtype, suffix):
+    frame = pd.DataFrame(
+        {"x": pd.array([0.1, None], dtype=dtype), "y": [0.1, 0.30000000000000004]}
+    )
+    path = tmp_path / f"out{suffix}"
+    output.write_dataframe(frame, str(path))
+    written = path.read_text()
+    assert '"x":0.1,' in written and '"x":null' in written
+    assert "0.30000000000000004" in written
+
+
 def test_integers_past_what_floats_hold_stay_floats(tmp_path, capsys):
     frame = pd.DataFrame({"id": [2.0**53, np.nan]})
     path = tmp_path / "out.parquet"
@@ -214,6 +227,20 @@ def test_integers_past_what_floats_hold_stay_floats(tmp_path, capsys):
     )
     assert pq.read_table(path).schema.field("id").type == pa.float64()
     assert "id holds integers past 2**53" in capsys.readouterr().err
+
+
+def test_an_export_keeps_the_inferred_types_when_the_declared_ones_cannot_be_read(
+    tmp_path, capsys
+):
+    def unreadable():
+        raise RuntimeError("no training dataset")
+
+    path = tmp_path / "out.parquet"
+    output.write_dataframe(
+        pd.DataFrame({"id": [1]}), str(path), empty=True, parquet_features=unreadable
+    )
+    assert pq.read_schema(path).field("id").type == pa.int64()
+    assert "no training dataset" in capsys.readouterr().err
 
 
 def test_a_csv_export_to_a_storage_url_keeps_its_line_ends(tmp_path):

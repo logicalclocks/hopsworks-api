@@ -467,6 +467,24 @@ def test_an_unsupported_contract_protocol_fails_the_query(model_serving, mock_pr
     transport.agent_request.assert_not_called()
 
 
+def test_a_text_answer_is_printed_as_it_came(model_serving, mock_project):
+    contract = {
+        "protocol": "simple",
+        "path": "/ask",
+        "message_field_name": "q",
+        "message_field_in": "body",
+    }
+    model_serving.get_deployment.return_value = _deployment(contract)
+    answer = "Hello,\nhow can I help?"
+    _transport(
+        mock_project,
+        post=requests.exceptions.JSONDecodeError("Expecting value", answer, 0),
+    )
+    result = _query("--data", json.dumps({"prompt": "hello"}))
+    assert result.exit_code == 0, result.output
+    assert result.output == answer + "\n"
+
+
 @pytest.mark.parametrize(
     ("contract", "body"),
     [

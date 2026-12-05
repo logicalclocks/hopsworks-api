@@ -99,6 +99,18 @@ def test_login_options_on_the_subcommand_are_validated_and_saved(tmp_home, monke
     assert saved.hostname_verification is True
 
 
+def test_login_saves_no_verify(tmp_home, monkeypatch):
+    monkeypatch.setattr(auth, "verify", mock.Mock(return_value=None))
+    args = ["login", "--host", "https://h.example", "--api-key", "k", "--no-verify"]
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 0, result.output
+    saved = config.load()
+    assert (saved.hostname_verification, saved.hostname_verification_explicit) == (
+        False,
+        True,
+    )
+
+
 @pytest.mark.parametrize(
     "args",
     [

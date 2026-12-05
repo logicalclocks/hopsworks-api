@@ -2349,8 +2349,7 @@ def connector_delete(ctx: click.Context, name: str, yes: bool, keep_data: bool) 
                 "groups of a deleted data source; it needs Hopsworks 5.3 or later."
             )
     # The backend answers the delete of an unknown name as a success.
-    # The connector is read as the backend sends it, so that one of a type this client cannot read can still be deleted,
-    # and without credentials, which the delete does not need and a user may not be allowed to assume a role for.
+    # The connector is read as the backend sends it, so that one of a type this client cannot read can still be deleted, and without credentials, which the delete does not need and a user may not be allowed to assume a role for.
     from hsfs.core import storage_connector_api
 
     try:
@@ -2695,17 +2694,18 @@ def _same_json_keys(rows: list[list[dict]]) -> list[list[str]]:
 def _text_rows(features: list, rows: list[list[dict]]) -> list[list]:
     """The rows' values under the features: by column name, since a document store's row lists only its own fields, in its own order.
 
-    Where two features share a name in the rows, the cells are taken in order.
+    Features that share a name take the cells of that name in a row in order.
     """
     from hopsworks_common import util
 
     names = [util._autofix_feature_name(f.name) for f in features]
-    if len(set(names)) < len(names):
-        return [[cell["value1"] for cell in row] for row in rows]
     values = []
     for row in rows:
-        cells = {util._autofix_feature_name(c["value0"]): c["value1"] for c in row}
-        values.append([cells.get(name, "") for name in names])
+        cells: dict[str, list] = {}
+        for cell in row:
+            name = util._autofix_feature_name(cell["value0"])
+            cells.setdefault(name, []).append(cell["value1"])
+        values.append([cells[name].pop(0) if cells.get(name) else "" for name in names])
     return values
 
 

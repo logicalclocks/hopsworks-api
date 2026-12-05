@@ -1,8 +1,7 @@
 """The chat contract of an agent, read from its OpenAPI document as the Hopsworks UI reads it.
 
 An agent that serves `/v1/chat/completions` speaks the OpenAI protocol.
-Otherwise the first chat-style POST route with a message-like string field, in its query string or JSON body, gets a simple mapping,
-unless the route requires an input the mapping leaves empty.
+Otherwise the first chat-style POST route with a message-like string field, in its query string or JSON body, gets a simple mapping, unless the route requires an input the mapping leaves empty.
 """
 
 from __future__ import annotations

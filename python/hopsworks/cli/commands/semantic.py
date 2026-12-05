@@ -1570,10 +1570,9 @@ def connect_cmd(
 ) -> None:
     """Print how a dbt Semantic Layer client reaches a semantic project: the URLs, and export lines for dbt-sl-sdk.
 
-    The export lines go to stdout and the rest to stderr, so
-    `eval "$(hops semantic connect sales)"` sets the variables. In PowerShell they are PowerShell
-    lines, for `hops semantic connect sales | Invoke-Expression`. The client also needs
-    the Hopsworks host and an API key with the FEATURESTORE and TRINO scopes.
+    The export lines go to stdout and the rest to stderr, so `eval "$(hops semantic connect sales)"` sets the variables.
+    In PowerShell they are PowerShell lines, for `hops semantic connect sales | Invoke-Expression`.
+    The client also needs the Hopsworks host and an API key with the FEATURESTORE and TRINO scopes.
     GraphQL serves metadata and compileSql; queries run over Arrow Flight SQL (ADBC, JDBC).
 
     Args:
