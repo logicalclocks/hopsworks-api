@@ -1070,7 +1070,7 @@ def _array(value: Any, element_type: str, epoch_unit: str | None) -> Any:
 def _python_value(element: Any) -> Any:
     """An array element as the SDK's Avro writers take it: None when missing, and a Python value for a NumPy one, such as the bool of a boolean column.
 
-    A time is an aware datetime in UTC, as the CLI reads it, since Apache Avro writes no naive one as a timestamp.
+    A time is a naive datetime in UTC, as the SDK writes a timestamp to an offline table, which holds no time zone.
     """
     import numpy as np  # noqa: PLC0415 - numpy import cost is high
     import pandas as pd  # noqa: PLC0415 - pandas import cost is high
@@ -1078,9 +1078,7 @@ def _python_value(element: Any) -> Any:
     if _is_missing(element):
         return None
     if isinstance(element, pd.Timestamp):
-        utc = (
-            element.tz_convert("UTC") if element.tzinfo else element.tz_localize("UTC")
-        )
+        utc = element.tz_convert("UTC").tz_localize(None) if element.tzinfo else element
         # A timestamp feature holds microseconds.
         return utc.floor("us").to_pydatetime()
     return element.item() if isinstance(element, np.generic) else element

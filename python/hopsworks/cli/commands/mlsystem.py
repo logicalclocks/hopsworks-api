@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import shlex
 import subprocess
 from dataclasses import dataclass
@@ -398,7 +399,10 @@ def _manifest_of(
     if in_checkout:
         committed = _committed_manifests(root, other_directory, project)
         if committed:
-            return next((c for c in committed if _built_in(c, project)), None)
+            ranked = [(_build_rank(c, project), c) for c in committed]
+            ranked = [(rank, c) for rank, c in ranked if rank is not None]
+            # The newest copy of a build in this project, else the newest that may be one.
+            return min(ranked, key=lambda pair: pair[0])[1] if ranked else None
     if other_directory is not None:
         return other_directory / "system.yaml"
     location = str(other.get("pathToCode") or "").rstrip("/")
@@ -408,11 +412,12 @@ def _manifest_of(
 def _committed_manifests(
     root: Path, directory: Path, project: str | None
 ) -> list[_Committed]:
-    """Where the system.yaml of the system in `directory` is committed in the checkout at `root`, the likeliest first.
+    """Where the system.yaml of the system in `directory` is committed in the checkout at `root`, the newest copy first.
 
     The Factory gives each system its own branch, `hops/<slug>`, or `hops/<slug>-<project>` when a build in another project has that one, and later `hops/<slug>/<date>-<instruction>` beside it.
+    Merged, they land on the default branch: the remote's, or `main` in a repository without a remote.
     So the work tree may hold another branch's copy of it, or none.
-    The newest of the system's branches holds its system.yaml; once they are merged and gone, the default branch does: the remote's, or `main` in a repository without a remote.
+    A copy is as new as the commit that last wrote it, since a merged branch may be kept while the system moves on elsewhere.
     """
     path = (directory / "system.yaml").relative_to(root).as_posix()
     branches = [f"hops/{directory.name}"]
@@ -424,35 +429,42 @@ def _committed_manifests(
         for branch in branches
         for below in ("", "/*")
     ]
-    found = []
-    for patterns in (own, ["refs/remotes/origin/HEAD", "refs/heads/main"]):
-        for ref in _git_lines(
-            root,
-            "for-each-ref",
-            "--sort=-committerdate",
-            "--format=%(refname)",
-            *patterns,
-        ):
-            if _git_lines(root, "cat-file", "-t", f"{ref}:{path}") == ["blob"]:
-                found.append(_Committed(root, ref, path))
-    return found
+    dated = []
+    for ref in _git_lines(
+        root,
+        "for-each-ref",
+        "--format=%(refname)",
+        *own,
+        "refs/remotes/origin/HEAD",
+        "refs/heads/main",
+    ):
+        if _git_lines(root, "cat-file", "-t", f"{ref}:{path}") != ["blob"]:
+            continue
+        written = _git_lines(root, "log", "-1", "--format=%ct", ref, "--", path)
+        dated.append((int(written[0]) if written else 0, ref))
+    dated.sort(key=lambda pair: pair[0], reverse=True)
+    return [_Committed(root, ref, path) for _, ref in dated]
 
 
-def _built_in(manifest: _Committed, project: str | None) -> bool:
-    """Whether the committed system.yaml is of a build in `project`, as its `system.target.project` records; one that records none may be."""
+def _build_rank(manifest: _Committed, project: str | None) -> int | None:
+    """How likely the committed system.yaml is of a build in `project`, as its `system.target.project` records: 0 when it records `project`, 1 when it records none, None when it records another.
+
+    One that cannot be parsed ranks 0, so the peer's read of it reports what is wrong.
+    """
     import yaml
 
     if project is None:
-        return True
+        return 0
     try:
         doc = yaml.safe_load(_read_manifest(manifest) or "")
     except (subprocess.CalledProcessError, UnicodeError, yaml.YAMLError):
-        # The peer's read of it reports what is wrong.
-        return True
+        return 0
     block = (doc.get("system") or doc.get("layer")) if isinstance(doc, dict) else None
     target = block.get("target") if isinstance(block, dict) else None
     recorded = target.get("project") if isinstance(target, dict) else None
-    return recorded in (None, project)
+    if recorded == project:
+        return 0
+    return 1 if recorded is None else None
 
 
 def _git_lines(root: Path, *args: str) -> list[str]:
@@ -541,10 +553,13 @@ def _peer_doc(
     return doc
 
 
-def _peer_slug(other: dict, doc: dict | None, other_directory: Path | None) -> str:
+def _peer_slug(
+    other: dict, doc: dict | None, other_directory: Path | None, project: str | None
+) -> str:
     """The slug another system names its assets with.
 
-    As its system.yaml records it, else its directory's name, else its repository's (`hops-<slug>`).
+    As its system.yaml records it, else its directory's name, else its repository's.
+    The Factory names that repository `hops-<slug>`, or `hops-<slug>-<project>[-<n>]` when the first is taken, and never adds the project to a directory's name.
     """
     block = (doc or {}).get("system") or (doc or {}).get("layer")
     recorded = block.get("slug") if isinstance(block, dict) else None
@@ -552,7 +567,13 @@ def _peer_slug(other: dict, doc: dict | None, other_directory: Path | None) -> s
         return recorded
     if other_directory is not None:
         return other_directory.name
-    return _entry_slug(other).removesuffix(".git").removeprefix("hops-")
+    location = str(other.get("pathToCode") or "")
+    name = _entry_slug(other).removesuffix(".git").removeprefix("hops-")
+    if location.startswith("/Projects/") or _GIT_DIRECTORY in location:
+        return name
+    if project:
+        name = re.sub(rf"-{re.escape(project)}(-\d+)?$", "", name, flags=re.IGNORECASE)
+    return name
 
 
 def _other_systems(
@@ -576,7 +597,7 @@ def _other_systems(
         doc = _peer_doc(
             other, _entry_slug(other), other_directory, removing, root, project
         )
-        slug = _peer_slug(other, doc, other_directory)
+        slug = _peer_slug(other, doc, other_directory, project)
         key = slug if slug not in peers else f"{slug} (id {other.get('id')})"
         peers[key] = other_origin, doc
     return peers
@@ -823,8 +844,6 @@ def system_delete(
                 else f"  {label}: {outcome}"
             )
 
-    # The git remote is what tells a retry that a checkout is the system's directory.
-    checkout = directory is not None and (directory / ".git").exists()
     if under_lease:
         failed = _run_as_planned(
             entry, directory, doc, peers, steps, report, getattr(project, "name", None)
@@ -847,9 +866,9 @@ def system_delete(
                 f"stopped at {failed} after deleting the assets and code. "
                 f"Retry the registry removal with `hops factory system remove {entry['id']}`."
             )
-        if checkout and directory.is_dir() and not (directory / ".git").exists():
+        if _retry_refuses(path, entry, project):
             raise click.ClickException(
-                f"stopped at {failed} after deleting its git work tree, so a retry cannot tell it is {entry.get('name')}. "
+                f"stopped at {failed} with its git repository deleted, so a retry cannot tell {path} is {entry.get('name')}. "
                 f"Delete what is left in {directory} yourself, then run `hops factory system remove {entry['id']}`."
             )
         raise click.ClickException(
@@ -1263,6 +1282,17 @@ def system_delete_assets(
                 _other_docs(entry, directory, project=getattr(project, "name", None)),
             ),
         )
+
+
+def _retry_refuses(path: Path | None, entry: dict, project: Any) -> bool:
+    """Whether a retry with this --path would be refused, as when the delete removed the git remote that told it is the system's."""
+    if path is None or not path.is_dir():
+        return False
+    try:
+        _check_path(path, entry, project)
+    except click.ClickException:
+        return True
+    return False
 
 
 def _check_path(path: Path, entry: dict, project: Any) -> None:

@@ -336,7 +336,7 @@ def setup_cmd(
     verification = (verification or bool(ca_bundle)) and not insecure
 
     if cfg.internal:
-        _handle_internal(cfg, no_scaffold)
+        _handle_internal(cfg, verification, ca_bundle, no_scaffold)
         return None
 
     if (
@@ -530,7 +530,12 @@ def _finalize_setup(
     _scaffold_here(internal=False, project=project, skip=no_scaffold)
 
 
-def _handle_internal(cfg: config.HopsConfig, no_scaffold: bool = False) -> None:
+def _handle_internal(
+    cfg: config.HopsConfig,
+    hostname_verification: bool,
+    ca_bundle: str | None = None,
+    no_scaffold: bool = False,
+) -> None:
     """Internal mode: JWT is already mounted, no browser flow needed.
 
     Pass ``internal=True`` so ``auth.login`` invokes ``hopsworks.login()``
@@ -543,10 +548,17 @@ def _handle_internal(cfg: config.HopsConfig, no_scaffold: bool = False) -> None:
     The terminal images call this command at container start purely to lay the
     files down, and making that wait on a backend round trip would skip it
     entirely whenever the cluster is briefly unreachable.
+    The login verifies as the resolved setting, which also wins over ``HOPSWORKS_HOSTNAME_VERIFICATION`` in the pod.
     """
     _scaffold_here(internal=True, project=cfg.project, skip=no_scaffold)
     try:
-        project = auth.login(host=cfg.host or "", project=cfg.project, internal=True)
+        project = auth.login(
+            host=cfg.host or "",
+            project=cfg.project,
+            internal=True,
+            hostname_verification=hostname_verification,
+            ca_bundle=ca_bundle,
+        )
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Internal login failed: {exc}") from exc
     output.success(

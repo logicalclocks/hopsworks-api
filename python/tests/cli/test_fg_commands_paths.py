@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import date
+from datetime import date, datetime
 from types import SimpleNamespace
 from unittest import mock
 
@@ -427,17 +427,22 @@ def _avro_schema(feature_type: str) -> list:
     return ["null", _AVRO_TYPES[feature_type]]
 
 
-def _avro_writer(library: str, schema: list):
-    """A complex feature's writer, as the SDK makes one with fastavro or with Apache Avro."""
-    if library == "fastavro":
-        fastavro = pytest.importorskip("fastavro")
-        parsed = fastavro.parse_schema(schema)
-        return lambda record, outf: fastavro.schemaless_writer(outf, parsed, record)
-    import avro.io
-    import avro.schema
+def _avro_writer(library: str, schema: list, monkeypatch):
+    """A complex feature's writer, as the SDK makes one with fastavro or, where fastavro is missing, with Apache Avro."""
+    import sys
 
-    writer = avro.io.DatumWriter(avro.schema.parse(json.dumps(schema)))
-    return lambda record, outf: writer.write(record, avro.io.BinaryEncoder(outf))
+    from hsfs.core import kafka_engine
+
+    if library == "fastavro":
+        pytest.importorskip("fastavro")
+    else:
+        # The SDK imports Apache Avro only where fastavro is missing.
+        pytest.importorskip("avro.io")
+        pytest.importorskip("avro.schema")
+        monkeypatch.setattr(kafka_engine, "HAS_AVRO", True)
+        monkeypatch.setattr(kafka_engine, "avro", sys.modules["avro"], raising=False)
+    monkeypatch.setattr(kafka_engine, "HAS_FAST_AVRO", library == "fastavro")
+    return kafka_engine._complex_feature_writer(json.dumps(schema))
 
 
 @pytest.mark.parametrize("library", ["fastavro", "avro"])
@@ -459,7 +464,7 @@ def _avro_writer(library: str, schema: list):
     ],
 )
 def test_insert_hands_the_sdk_arrays_its_avro_writers_take(
-    fg, library, feature_type, cell
+    fg, monkeypatch, library, feature_type, cell
 ):
     """An insert writes each array with the group's Avro schema, and Apache Avro takes only Python values."""
     from hsfs.core import kafka_engine
@@ -474,9 +479,45 @@ def test_insert_hands_the_sdk_arrays_its_avro_writers_take(
     if feature_type != "array<smallint>":
         # The SDK reads a NumPy int16 as int, so it refuses an array<smallint> insert whatever the CLI hands it.
         assert _sdk_types(frame)["values"] == feature_type
-    writers = {"values": _avro_writer(library, _avro_schema(feature_type))}
+    writers = {"values": _avro_writer(library, _avro_schema(feature_type), monkeypatch)}
     for row in python.Engine._iter_dataframe_rows(frame):
         kafka_engine._encode_row(writers, lambda record, outf: None, dict(row))
+
+
+@pytest.mark.parametrize(
+    ("cell", "written"),
+    [
+        ([1704153600000, None], [datetime(2024, 1, 2), None]),
+        (["2024-01-02T12:00:00+02:00"], [datetime(2024, 1, 2, 10)]),
+    ],
+)
+def test_insert_hands_the_sdk_times_in_arrays_an_iceberg_table_takes(
+    fg, tmp_path, cell, written
+):
+    """The SDK writes an offline Iceberg table directly, whose timestamps hold no time zone, and PyIceberg takes only the table's own types."""
+    catalog_module = pytest.importorskip("pyiceberg.catalog.sql")
+    import pyarrow as pa
+    from hopsworks_common.core.type_systems import (
+        _convert_offline_type_to_pyarrow_type,
+    )
+    from hsfs.core.delta_engine import DeltaEngine
+    from hsfs.core.iceberg_engine import IcebergEngine
+
+    fg.columns = [Feature("values", "array<timestamp>")]
+    fg.insert.return_value = (None, None)
+    result = invoke("fg", "insert", "txn", input=json.dumps([{"values": cell}]))
+    assert result.exit_code == 0, result.output
+    catalog = catalog_module.SqlCatalog(
+        "t", uri=f"sqlite:///{tmp_path}/catalog.db", warehouse=f"file://{tmp_path}"
+    )
+    catalog.create_namespace("demo")
+    arrow_type = _convert_offline_type_to_pyarrow_type("array<timestamp>")
+    table = catalog.create_table(
+        "demo.txn", schema=pa.schema([pa.field("values", arrow_type)])
+    )
+    frame = DeltaEngine._prepare_df_for_delta(fg.insert.call_args.args[0])
+    table.append(IcebergEngine._reconcile_timestamp_tz(frame, table))
+    assert table.scan().to_arrow().to_pylist() == [{"values": written}]
 
 
 def test_insert_refuses_a_null_in_a_vector_of_an_embedding(fg):

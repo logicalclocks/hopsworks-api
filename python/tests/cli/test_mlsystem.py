@@ -2578,6 +2578,92 @@ def test_a_peer_built_in_another_project_on_the_same_branch_is_passed_over(
         )
 
 
+def test_a_copy_built_in_the_project_is_read_before_a_newer_one_that_records_none(
+    tmp_path, monkeypatch
+):
+    """A system.yaml on `hops/reader` that records no project may be another project's, so the copy on `hops/reader-p1` that records this one is read."""
+    repo = _shop(tmp_path)
+    run_git(repo, "branch", "-q", "-D", "hops/reader")
+    run_git(repo, "switch", "-qc", "hops/reader-p1", "main")
+    (repo / "reader" / "system.yaml").write_text(_reader_of("p1", reads=True))
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-12-01T10:00:00Z")
+    _commit(repo, "p1's reader reads sales_total")
+    run_git(repo, "switch", "-qc", "hops/reader", "main")
+    (repo / "reader" / "system.yaml").write_text(
+        "system: {slug: reader, repo: {branch: hops/reader}}\n"
+    )
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-12-02T10:00:00Z")
+    _commit(repo, "a reader that records no project")
+    run_git(repo, "switch", "-q", "hops/sales")
+    others, (_, kept) = _plan_of_sales(repo, _shop_entries(), monkeypatch, "p1")
+    assert others["reader"]["system"]["target"]["project"] == "p1"
+    assert "kept feature group sales_total v1: reader names it too" in kept
+
+
+@pytest.mark.parametrize("merged", [False, True], ids=["instruction-branch", "merged"])
+def test_a_kept_branch_is_passed_over_for_a_newer_copy_of_the_same_build(
+    tmp_path, monkeypatch, merged
+):
+    """GitHub keeps a merged branch, so `hops/reader-p1` may hold a copy that a later instruction changed, and a copy is as new as the commit that wrote it."""
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-11-01T10:00:00Z")
+    repo = _shop(tmp_path)
+    run_git(repo, "branch", "-q", "-D", "hops/reader")
+    run_git(repo, "switch", "-qc", "hops/reader-p1", "main")
+    (repo / "reader" / "system.yaml").write_text(_reader_of("p1", reads=False))
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-12-01T10:00:00Z")
+    _commit(repo, "p1's reader")
+    run_git(repo, "switch", "-q", "main")
+    run_git(repo, "merge", "-q", "--ff-only", "hops/reader-p1")
+    if not merged:
+        run_git(repo, "switch", "-qc", "hops/reader/20261202-read-sales", "main")
+    (repo / "reader" / "system.yaml").write_text(_reader_of("p1", reads=True))
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-12-02T10:00:00Z")
+    _commit(repo, "p1's reader reads sales_total")
+    # The default branch moves on, so its tip is newer than any copy.
+    run_git(repo, "switch", "-q", "main")
+    (repo / "README.md").write_text("shop\n")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-12-03T10:00:00Z")
+    _commit(repo, "readme")
+    run_git(repo, "switch", "-q", "hops/sales")
+    _, (assets, kept) = _plan_of_sales(repo, _shop_entries(), monkeypatch, "p1")
+    assert "feature group sales_total v1" not in [str(a) for a in assets]
+    assert "kept feature group sales_total v1: reader names it too" in kept
+
+
+def test_a_newer_copy_that_cannot_be_parsed_is_not_passed_over(tmp_path, monkeypatch):
+    """It may be the build's newest copy, so the delete stops rather than read an older one."""
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-11-01T10:00:00Z")
+    repo = _shop(tmp_path)
+    run_git(repo, "branch", "-q", "-D", "hops/reader")
+    run_git(repo, "switch", "-qc", "hops/reader-p1", "main")
+    (repo / "reader" / "system.yaml").write_text(_reader_of("p1", reads=True))
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-12-01T10:00:00Z")
+    _commit(repo, "p1's reader reads sales_total")
+    run_git(repo, "switch", "-qc", "hops/reader/20261202-edit", "hops/reader-p1")
+    (repo / "reader" / "system.yaml").write_text("system: [unclosed\n")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-12-02T10:00:00Z")
+    _commit(repo, "a broken edit")
+    run_git(repo, "switch", "-q", "hops/sales")
+    with pytest.raises(
+        click.ClickException, match="Cannot verify the assets of reader"
+    ):
+        _plan_of_sales(repo, _shop_entries(), monkeypatch, "p1")
+
+
+@pytest.mark.parametrize(
+    ("location", "slug"),
+    [
+        ("https://github.com/acme/hops-sales-eu-p1.git", "sales-eu"),
+        ("https://github.com/acme/shop.git#hopsworks-path=/sales-p1", "sales-p1"),
+        ("/Projects/p1/Users/meb10000/sales-p1", "sales-p1"),
+    ],
+    ids=["repository", "directory-in-a-repository", "hopsfs-directory"],
+)
+def test_an_unread_system_drops_the_project_only_from_a_repository_name(location, slug):
+    """The Factory adds the project to a repository's name when the plain one is taken, never to a directory's."""
+    assert mlsystem._peer_slug({"pathToCode": location}, None, None, "p1") == slug
+
+
 # A silver layer whose semantic project a gold mart reuses.
 SEMANTIC_SILVER = {
     "layer": {"kind": "silver"},

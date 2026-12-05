@@ -362,29 +362,42 @@ def test_a_registry_removal_failing_after_the_code_is_gone_says_how_to_retry(
     assert not directory.exists()
 
 
-def test_a_file_written_after_the_git_work_tree_is_deleted_says_how_to_finish(
+def _checkout(directory, entries, project_name=None):
+    directory.mkdir()
+    _git(directory, "init", "-q", "-b", "main")
+    _git(directory, "remote", "add", "origin", f"{ORIGIN}.git")
+    (directory / "system.yaml").write_text("system: {slug: sales}\n")
+    entries.append(
+        {
+            "id": 7,
+            "name": "sales",
+            "pathToCode": mlsystem.code_location(directory, project_name),
+        }
+    )
+
+
+def _delete_logging_after(monkeypatch, directory, removed_part):
+    """Delete as a job writing a log once `removed_part` of the directory is gone."""
+    monkeypatch.setattr(teardown.Deleter, "delete", lambda self, a: "gone")
+    remove = teardown._remove
+
+    def remove_while_a_job_logs(path):
+        remove(path)
+        if path.name == removed_part:
+            (directory / "build.log").write_text("late")
+
+    monkeypatch.setattr(teardown, "_remove", remove_while_a_job_logs)
+
+
+def test_a_file_written_after_the_git_repository_is_deleted_says_how_to_finish(
     project, registry, tmp_path, monkeypatch
 ):
     """Without its git remote, a retry cannot tell the directory is the system's."""
     entries, removed = registry
     monkeypatch.delenv("HOPSFS_USER_HOME_DIR", raising=False)
     directory = tmp_path / "hops-sales"
-    directory.mkdir()
-    _git(directory, "init", "-q", "-b", "main")
-    _git(directory, "remote", "add", "origin", f"{ORIGIN}.git")
-    (directory / "system.yaml").write_text("system: {slug: sales}\n")
-    entries.append(
-        {"id": 7, "name": "sales", "pathToCode": mlsystem.code_location(directory)}
-    )
-    monkeypatch.setattr(teardown.Deleter, "delete", lambda self, a: "gone")
-    remove = teardown._remove
-
-    def remove_while_a_job_logs(path):
-        remove(path)
-        if path.name == ".git":
-            (directory / "build.log").write_text("late")
-
-    monkeypatch.setattr(teardown, "_remove", remove_while_a_job_logs)
+    _checkout(directory, entries)
+    _delete_logging_after(monkeypatch, directory, ".git")
     done = CliRunner().invoke(
         cli,
         ["factory", "system", "delete", "7", "--assets", "--yes"]
@@ -394,6 +407,54 @@ def test_a_file_written_after_the_git_work_tree_is_deleted_says_how_to_finish(
     assert f"Delete what is left in {directory}" in done.output
     assert "hops factory system remove 7" in done.output
     assert removed == []
+
+
+def test_a_git_repository_deleted_in_part_says_how_to_finish(
+    project, registry, tmp_path, monkeypatch
+):
+    """A git repository without its HEAD names no remote, so a retry cannot tell the directory is the system's."""
+    entries, removed = registry
+    monkeypatch.delenv("HOPSFS_USER_HOME_DIR", raising=False)
+    directory = tmp_path / "hops-sales"
+    _checkout(directory, entries)
+    remove = teardown._remove
+
+    def remove_failing_inside_git(path):
+        if path.name != ".git":
+            return remove(path)
+        (path / "HEAD").unlink()
+        raise PermissionError(f"cannot delete {path / 'objects'}")
+
+    monkeypatch.setattr(teardown.Deleter, "delete", lambda self, a: "gone")
+    monkeypatch.setattr(teardown, "_remove", remove_failing_inside_git)
+    done = CliRunner().invoke(
+        cli,
+        ["factory", "system", "delete", "7", "--assets", "--yes"]
+        + ["--path", str(directory)],
+    )
+    assert done.exit_code == 1, done.output
+    assert f"Delete what is left in {directory}" in done.output
+    assert removed == []
+
+
+def test_a_hopsfs_checkout_whose_git_repository_is_deleted_is_retried_as_before(
+    project, registry, home, monkeypatch
+):
+    """The registry names a HopsFS checkout by its path, which a retry still finds."""
+    entries, removed = registry
+    directory = home / "sales"
+    _checkout(directory, entries, project.name)
+    remove = teardown._remove
+    _delete_logging_after(monkeypatch, directory, ".git")
+    command = ["factory", "system", "delete", "7", "--assets", "--yes"]
+    done = CliRunner().invoke(cli, command)
+    assert done.exit_code == 1, done.output
+    assert "run the same delete again" in done.output
+    (directory / "build.log").unlink()
+    monkeypatch.setattr(teardown, "_remove", remove)
+    done = CliRunner().invoke(cli, command)
+    assert done.exit_code == 0, done.output
+    assert removed == [7] and not directory.exists()
 
 
 def test_a_system_registered_inside_it_during_the_prompt_stops_the_delete(
@@ -475,7 +536,7 @@ def test_partial_cleanup_needs_the_system_yaml_under_the_lease(
 def test_a_delete_keeps_the_record_of_what_an_unread_system_may_use(
     project, registry, home, monkeypatch
 ):
-    """A system in another repository cannot be read here, so its feature group and the jobs it may name are kept, and so are the system.yaml and entry that record them."""
+    """A system in another repository cannot be read here, so its feature group is kept, and so are the system.yaml and entry that record it."""
     entries, removed = registry
     doc = {"data": {"feature_group": "sales_orders", "version": 1}}
     sales = _system(home, "sales", doc, entries, 7)
@@ -492,13 +553,38 @@ def test_a_delete_keeps_the_record_of_what_an_unread_system_may_use(
         "kept feature group sales_orders v1: cannot read the system.yaml of churn"
         in done.output
     )
-    assert (
-        "kept jobs sales-* (any not named above): cannot read the system.yaml of churn"
-        in done.output
-    )
     assert "sales stays registered with its system.yaml" in done.output
-    assert deleted == ["directory Resources/sales"]
+    assert deleted == [
+        "jobs sales-* (any not named above)",
+        "directory Resources/sales",
+    ]
     assert (sales / "system.yaml").is_file() and removed == []
+
+
+def test_a_delete_keeps_the_jobs_of_an_unread_system_whose_repository_names_the_project(
+    project, registry, home, monkeypatch
+):
+    """The Factory names the repository of a second sales-eu build hops-sales-eu-<project>, so sales-eu-train is not sales's."""
+    entries, _ = registry
+    _system(home, "sales", {"system": {}}, entries, 7)
+    entries.append(
+        {"id": 9, "pathToCode": "https://github.com/acme/hops-sales-eu-churndemo.git"}
+    )
+    jobs = [mock.Mock(), mock.Mock()]
+    jobs[0].name, jobs[1].name = "sales-train", "sales-eu-train"
+    project.get_job_api.return_value.get_jobs.return_value = jobs
+    delete = teardown.Deleter.delete
+    monkeypatch.setattr(
+        teardown.Deleter,
+        "delete",
+        lambda self, a: delete(self, a) if a.kind == "job" else "deleted",
+    )
+    done = CliRunner().invoke(
+        cli, ["factory", "system", "delete", "7", "--assets", "--yes"]
+    )
+    assert "jobs sales-* (any not named above)" in done.output
+    jobs[0].delete.assert_called_once()
+    jobs[1].delete.assert_not_called()
 
 
 def test_a_system_in_a_root_directory_has_no_name_to_tell_its_assets_by():

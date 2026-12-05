@@ -480,7 +480,6 @@ def plan(
     names alone do not prove it created an asset.
     `others` maps every other registered system's slug to its system.yaml: what any of them names is never deleted, and an asset whose name does not carry `slug` is deleted only where its description names `slug`.
     While the system.yaml of another system cannot be read, nothing it could use is deleted, such as a feature group, feature view, data source or semantic project.
-    Nor is any job deleted by pattern then, since the slug that system names its jobs with is unknown.
 
     Args:
         doc: The parsed system.yaml.
@@ -501,10 +500,6 @@ def plan(
         elif unknown and asset.kind in SHARED_KINDS:
             kept.append(
                 f"kept {asset}: cannot read the system.yaml of {unknown}, which may use it"
-            )
-        elif unknown and asset.kind == "job" and asset.name.endswith("-*"):
-            kept.append(
-                f"kept {asset}: cannot read the system.yaml of {unknown}, whose jobs it may match"
             )
         elif asset.kind == "job" and asset.name.endswith("-*"):
             prefix = asset.name[:-1]

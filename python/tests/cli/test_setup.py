@@ -6,7 +6,9 @@ so the test can exercise branching without pulling in ``hopsworks``.
 
 from __future__ import annotations
 
+import os
 import re
+import sys
 from unittest import mock
 
 import pytest
@@ -430,6 +432,43 @@ def test_setup_internal_mode_does_not_write_config(tmp_home, monkeypatch):
 
     assert result.exit_code == 0, result.output
     assert not (tmp_home / ".hops.toml").exists()
+
+
+@pytest.mark.parametrize(
+    ("env", "args", "verified"),
+    [
+        ("true", [], "True"),
+        ("false", ["--verify"], "True"),
+        ("true", ["--no-verify"], "False"),
+    ],
+    ids=["environment", "root-flag", "no-verify"],
+)
+def test_setup_in_a_pod_verifies_as_the_resolved_setting(
+    tmp_home, monkeypatch, env, args, verified
+):
+    """In a pod the SDK lets HOPSWORKS_HOSTNAME_VERIFICATION override its argument, so the CLI sets it to the resolved setting while the SDK reads it."""
+    secrets = tmp_home / "secrets"
+    secrets.mkdir()
+    (secrets / "token.jwt").write_text("jwt-here")
+    monkeypatch.setenv("REST_ENDPOINT", "https://cluster.internal")
+    monkeypatch.setenv("SECRETS_DIR", str(secrets))
+    monkeypatch.setenv("PROJECT_NAME", "inside_project")
+    monkeypatch.setenv("HOPSWORKS_HOSTNAME_VERIFICATION", env)
+    seen = []
+
+    def login(**kwargs):
+        seen.append(os.environ["HOPSWORKS_HOSTNAME_VERIFICATION"])
+        project = mock.Mock()
+        project.name = "inside_project"
+        return project
+
+    fake_hopsworks = mock.MagicMock()
+    fake_hopsworks.login.side_effect = login
+    monkeypatch.setitem(sys.modules, "hopsworks", fake_hopsworks)
+    result = CliRunner().invoke(cli, [*args, "setup", "--no-scaffold"])
+
+    assert result.exit_code == 0, result.output
+    assert seen == [verified]
 
 
 def test_setup_signs_in_again_when_the_cached_key_is_dead(tmp_home):

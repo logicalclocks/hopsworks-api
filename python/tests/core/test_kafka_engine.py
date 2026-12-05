@@ -1240,6 +1240,38 @@ class TestKafkaEngine:
         assert decoded["observed_at"] == expected
 
     @pytest.mark.parametrize("fast", [True, False], ids=["fastavro", "avro"])
+    def test_complex_feature_writer_takes_naive_times_inside_as_utc(
+        self, monkeypatch, fast
+    ):
+        # fastavro would write a naive datetime in the local time zone, and Apache Avro writes none.
+        fastavro = pytest.importorskip("fastavro")
+        monkeypatch.setattr(kafka_engine, "HAS_FAST_AVRO", fast)
+        if not fast:
+            pytest.importorskip("avro.io")
+            pytest.importorskip("avro.schema")
+            monkeypatch.setattr(kafka_engine, "HAS_AVRO", True)
+            monkeypatch.setattr(
+                kafka_engine, "avro", sys.modules["avro"], raising=False
+            )
+        schema = [
+            "null",
+            {
+                "type": "array",
+                "items": ["null", {"type": "long", "logicalType": "timestamp-micros"}],
+            },
+        ]
+        writer = kafka_engine._complex_feature_writer(json.dumps(schema))
+
+        with io.BytesIO() as outf:
+            writer([datetime(2024, 1, 2, 10), None], outf)
+            encoded = outf.getvalue()
+
+        decoded = fastavro.schemaless_reader(
+            io.BytesIO(encoded), fastavro.parse_schema(schema)
+        )
+        assert decoded == [datetime(2024, 1, 2, 10, tzinfo=timezone.utc), None]
+
+    @pytest.mark.parametrize("fast", [True, False], ids=["fastavro", "avro"])
     @pytest.mark.parametrize(
         "avro_type, dtype, values",
         [
