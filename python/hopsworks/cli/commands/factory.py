@@ -1,12 +1,13 @@
 """``hops factory``: the software factories of this project, and the systems they build.
 
-Thirteen are built in, as YAML definitions the cluster ships: ``ml-batch``,
+Fourteen are built in, as YAML definitions the cluster ships: ``ml-batch``,
 ``ml-realtime``, ``ml-streaming`` and ``ml-agent`` build ML systems, ``ml-finetune``
 fine-tunes a foundation model with LoRA, ``ml-rag`` indexes documents and answers
 questions over them, ``analytics-bronze``,
 ``analytics-silver``, ``analytics-gold`` and ``analytics-semantic`` build analytics layers,
 ``analytics-pipeline`` builds a data pipeline, ``analytics-ingestion`` the
-ingestion of data sources into feature groups, and ``custom-factory`` a project
+ingestion of data sources into feature groups, ``ontology`` an ontology and
+text-to-SQL app over SQL data sources, and ``custom-factory`` a project
 factory of your own, each from its written instructions. A
 project's own factories are YAML definitions (apiVersion hopsworks.ai/factory/v1) its data owners create,
 import, clone and delete. ``hops factory run <name>`` builds a system with a

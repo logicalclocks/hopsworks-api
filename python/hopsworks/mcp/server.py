@@ -43,6 +43,7 @@ from .tools import (
     DatasetTools,
     FeatureGroupTools,
     JobTools,
+    OntologyTools,
     ProjectTools,
     SemanticLayerTools,
     TerminalTools,
@@ -100,6 +101,7 @@ def build_mcp(
     JobTools(server)
     DatasetTools(server)
     FeatureGroupTools(server)
+    OntologyTools(server)
     SemanticLayerTools(server)
 
     if enable_shell_tools:
