@@ -398,6 +398,101 @@ def validate(doc: object) -> list[str]:
     return problems
 
 
+# The keys the schema defines under these blocks (system-yaml-schema.md). A write may not add
+# another: a typo such as `target`, or a flow map split at a comma, is a key no reader knows.
+# `extra` holds the answers of a cloned factory that the built-in does not know.
+KNOWN_KEYS = {
+    "requirements": {
+        "description",
+        "problem",
+        "system_type",
+        "data_sources",
+        "sizing",
+        "budget",
+        "data_policy",
+        "models",
+        "features",
+        "targets",
+        "sla",
+        "operations",
+        "consumers",
+        "reference_code",
+        "monitoring",
+        "open_questions",
+        "started",
+        "finished",
+        "status",
+        "extra",
+    },
+    "training.model": {"name", "version", "framework", "commit", "files", "note"},
+}
+TOP_LEVEL = {"data", "features", "training", "inference", "app", "verify", "decisions"}
+
+
+def _block(doc: object, path: str) -> dict:
+    for part in path.split("."):
+        doc = doc.get(part) if isinstance(doc, dict) else None
+    return doc if isinstance(doc, dict) else {}
+
+
+def new_unknown_keys(before: object, after: object) -> list[str]:
+    """The keys a write adds under requirements or training.model that the schema does not define.
+
+    Only added keys count, so a file that already holds one keeps working.
+    """
+    import difflib
+
+    problems = []
+    for path, known in KNOWN_KEYS.items():
+        old = _block(before, path)
+        for key in _block(after, path):
+            if key in known or key in old:
+                continue
+            if path == "requirements" and key in TOP_LEVEL:
+                hint = f"{key} is a top-level block of system.yaml, not part of requirements"
+            else:
+                close = difflib.get_close_matches(str(key), sorted(known), n=1)
+                hint = (
+                    f"did you mean {path}.{close[0]}?"
+                    if close
+                    else (
+                        f"known keys: {', '.join(sorted(known))}; free text goes in a note or decisions"
+                    )
+                )
+            problems.append(f"{path}.{key} is not in the schema: {hint}")
+    return problems
+
+
+def incomplete(doc: object) -> list[str]:
+    """What a `met` requirements block of a built task lacks for the template to train and serve it.
+
+    evaluate.py and training_pipeline.py read these keys as they are; the build starts only
+    with every one of them present.
+    """
+    req = _block(doc, "requirements")
+    if req.get("status") != "met" or (req.get("problem") or {}).get("task") not in TASKS_BUILT:
+        return []
+    targets = req.get("targets") if isinstance(req.get("targets"), dict) else {}
+    budget = _block(req, "budget")
+    missing = []
+    if not isinstance(targets.get("metric"), str) or not targets.get("metric"):
+        missing.append("requirements.targets.metric=<metric>")
+    if not _is_number(targets.get("target")):
+        missing.append("requirements.targets.target=<number>")
+    if targets.get("direction") not in ("max", "min"):
+        missing.append("requirements.targets.direction=<max|min>")
+    if not _block(budget, "training").get("per_run"):
+        missing.append("requirements.budget.training.per_run=<duration, e.g. 10m>")
+    if not isinstance(_block(budget, "training").get("max_runs"), int):
+        missing.append("requirements.budget.training.max_runs=<integer>")
+    if not isinstance(_block(budget, "inference").get("max_attempts"), int):
+        missing.append("requirements.budget.inference.max_attempts=<integer>")
+    return [
+        f"requirements.status is met but the build cannot start without: python set.py {line}"
+        for line in missing
+    ]
+
+
 def test_system_yaml():
     doc = yaml.safe_load(SYSTEM_YAML.read_text(encoding="utf-8"))
     problems = validate(doc)

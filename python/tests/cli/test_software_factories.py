@@ -686,6 +686,128 @@ def test_set_records_interview_answers_and_refuses_an_invalid_one(tmp_path):
     assert missing.returncode != 0 and "no item 3" in missing.stderr
 
 
+def _pending(tmp_path: Path, slug: str = "delays") -> Path:
+    target = _load(REQS / "new_system.py").create(tmp_path / slug)
+    done = _set(
+        target,
+        "schema_version=1",
+        f"system={{name: Delays, slug: {slug}, status: draft, "
+        "target: {cluster: c, project: p, stage: development}}",
+        "requirements.status=pending",
+        "requirements.problem.task=regression",
+        "requirements.system_type=batch",
+        "requirements.sla.batch={cadence: daily}",
+    )
+    assert done.returncode == 0, done.stderr
+    return target
+
+
+def test_the_turn_22_requirements_are_refused_by_name(tmp_path):
+    # Papercut 8: the interview wrote a singular `target` with a relative goal, no budget,
+    # and a model note split at its comma; the build then crashed at run 1.
+    target = _pending(tmp_path)
+    written = (target / "system.yaml").read_text(encoding="utf-8")
+    singular = _set(
+        target,
+        "requirements.target={metric: mae, direction: min, goal: 5% below the mean-delay baseline}",
+    )
+    assert singular.returncode == 1
+    assert (
+        "requirements.target is not in the schema: did you mean requirements.targets?"
+        in (singular.stderr)
+    )
+    split = _set(target, "training.model={name: delays_model, note: fast, cheap}")
+    assert split.returncode == 1
+    assert "training.model.cheap is not in the schema" in split.stderr
+    misplaced = _set(target, "requirements.app={wanted: true}")
+    assert "app is a top-level block of system.yaml" in misplaced.stderr
+    met = _set(target, "requirements.status=met")
+    assert met.returncode == 1
+    for key in (
+        "requirements.targets.target",
+        "requirements.budget.training.per_run",
+        "requirements.budget.training.max_runs",
+        "requirements.budget.inference.max_attempts",
+    ):
+        assert key in met.stderr
+    assert (target / "system.yaml").read_text(encoding="utf-8") == written
+
+
+def test_requirements_the_template_reads_make_the_status_met(tmp_path):
+    target = _pending(tmp_path)
+    done = _set(
+        target,
+        "requirements.targets.metric=mae",
+        "requirements.targets.target=4.2",
+        "requirements.targets.direction=min",
+        "requirements.targets.note=5% below the mean-delay baseline of 4.4",
+        "requirements.budget.training={max_runs: 3, per_run: 10m}",
+        "requirements.budget.inference.max_attempts=2",
+        "training.status=pending",
+        "training.model.name=delays_model",
+        'training.model.note="fast, cheap"',
+        "requirements.status=met",
+    )
+    assert done.returncode == 0, done.stderr
+    doc = yaml.safe_load((target / "system.yaml").read_text(encoding="utf-8"))
+    assert doc["training"]["model"] == {"name": "delays_model", "note": "fast, cheap"}
+
+
+def test_an_existing_file_keeps_working_for_every_writer_but_a_requirements_edit(
+    tmp_path,
+):
+    target = _pending(tmp_path)
+    doc = yaml.safe_load((target / "system.yaml").read_text(encoding="utf-8"))
+    # A file written before these checks: met without targets or budget, with a misplaced key.
+    doc["requirements"].update(status="met", app={"wanted": True})
+    (target / "system.yaml").write_text(yaml.safe_dump(doc), encoding="utf-8")
+    phase = _set(
+        target, "decisions+={phase: train, by: claude, what: kept, why: tests}"
+    )
+    assert phase.returncode == 0, phase.stderr
+    edit = _set(target, "requirements.description=who is late")
+    assert edit.returncode == 1
+    assert "requirements.budget.training.per_run" in edit.stderr
+    assert "requirements.app" not in edit.stderr
+
+
+def test_every_shipped_example_writes_only_known_keys():
+    checks = _load(REQS / "system_template" / "tests" / "unit" / "test_system_yaml.py")
+    examples = yaml.safe_load(
+        (REQS / "example-systems.yaml").read_text(encoding="utf-8")
+    )
+    docs = [yaml.safe_load(EXAMPLE.read_text(encoding="utf-8")), *examples.values()]
+    for doc in docs:
+        assert checks.new_unknown_keys({}, doc) == [], doc.get("label")
+
+
+@needs_cluster_python
+def test_a_system_from_the_interviews_writes_passes_its_own_unit_tests(tmp_path):
+    new_system = _load(REQS / "new_system.py")
+    target = new_system.create(tmp_path / "telco-churn")
+    example = yaml.safe_load(EXAMPLE.read_text(encoding="utf-8"))
+    requirements = example.pop("requirements")
+    example["requirements"] = {"status": "pending"}
+    (target / "system.yaml").write_text(yaml.safe_dump(example), encoding="utf-8")
+    # The interview records one answer at a time, as hops-ml does.
+    for key, value in requirements.items():
+        if key == "status":
+            continue
+        flow = yaml.safe_dump(value, default_flow_style=True, width=10**6).strip()
+        done = _set(target, f"requirements.{key}={flow}")
+        assert done.returncode == 0, f"{key}: {done.stderr}"
+    done = _set(target, "requirements.status=met")
+    assert done.returncode == 0, done.stderr
+    tests = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests/unit"],
+        cwd=target,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert tests.returncode == 0, tests.stdout + tests.stderr
+
+
 # endregion
 
 # region status.py
