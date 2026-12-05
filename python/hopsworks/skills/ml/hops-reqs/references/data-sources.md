@@ -40,7 +40,8 @@ into, so the data phase offers two ways, in this order:
   ```bash
   ( read -rsp 'Snowflake password: ' HOPSWORKS_DS_SNOWFLAKE_PASSWORD; echo
     export HOPSWORKS_DS_SNOWFLAKE_PASSWORD
-    hops datasource create snowflake acme_snowflake --url ... --user ... --database ... )
+    hops datasource create snowflake acme_snowflake --url "https://ACCOUNT.snowflakecomputing.com" --user USER \
+      --database DATABASE --schema SCHEMA --warehouse WAREHOUSE )
   ```
 
   One `read -rsp` per secret the chosen mode needs. Tell the user not to run it
