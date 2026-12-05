@@ -454,6 +454,23 @@ def test_a_system_from_an_older_template_still_resumes(tmp_path, monkeypatch, qu
     assert done.exit_code == 0, done.output
 
 
+def test_a_met_system_without_its_budget_is_not_built(tmp_path, monkeypatch, quiet):
+    first = _example(tmp_path, monkeypatch, ["1"], "churn-example")
+    assert first.exit_code == 0, first.output
+    target = tmp_path / "churn-example"
+    doc = _doc(target)
+    assert "budget" not in doc["requirements"]
+    doc["requirements"].update(status="met", problem={"task": "classification"})
+    (target / "system.yaml").write_text(yaml.safe_dump(doc), encoding="utf-8")
+    launched = []
+    monkeypatch.setattr(analytics, "_launch", lambda *args: launched.append(args))
+    done = _run(tmp_path, monkeypatch, [], "churn-example")
+    assert done.exit_code == 1
+    assert "cannot be built yet" in done.output
+    assert "requirements.budget.training.per_run" in done.output
+    assert not launched
+
+
 def test_an_agent_with_data_sources_keeps_its_account_llm(tmp_path, monkeypatch, quiet):
     path = _answers(
         tmp_path,
