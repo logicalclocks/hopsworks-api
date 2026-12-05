@@ -2259,28 +2259,47 @@ def credentials_delete(ctx: click.Context, name: str, yes: bool) -> None:
 @datasource_group.command("delete")
 @click.argument("name")
 @click.option("--yes", is_flag=True, help="Skip confirmation.")
+@click.option(
+    "--keep-data",
+    is_flag=True,
+    help="Keep the offline data its feature groups store on it. Needs Hopsworks 5.3 "
+    "or later.",
+)
 @click.pass_context
-def connector_delete(ctx: click.Context, name: str, yes: bool) -> None:
-    """Delete a storage connector.
+def connector_delete(ctx: click.Context, name: str, yes: bool, keep_data: bool) -> None:
+    """Delete a storage connector and the feature groups that use it.
 
     Args:
         ctx: Click context.
         name: Connector name.
         yes: Skip confirmation when True.
+        keep_data: Keep the offline data of its feature groups on an S3, GCS or Glue data source.
     """
     fs = session.get_feature_store(ctx)
+    if keep_data:
+        from hopsworks_common import client
+
+        backend_version = client._backend_before_5_3()
+        if backend_version:
+            raise click.ClickException(
+                f"Hopsworks {backend_version} cannot keep the data of the feature "
+                "groups of a deleted data source; it needs Hopsworks 5.3 or later."
+            )
     if not yes and not output.JSON_MODE:
-        click.confirm(f"Delete connector '{name}'?", abort=True)
+        kept = " Their offline data on it is kept." if keep_data else ""
+        click.confirm(
+            f"Delete connector '{name}' and the feature groups that use it?{kept}",
+            abort=True,
+        )
 
     from hopsworks_common.core import rest
 
+    path = ["featurestores", getattr(fs, "id", None), "storageconnectors", name]
+    if keep_data:
+        # A path of its own, so that a backend without this option answers 404 instead of deleting the data.
+        path.append("keepdata")
     try:
-        rest._send_request(
-            "DELETE",
-            rest._project_path(
-                "featurestores", getattr(fs, "id", None), "storageconnectors", name
-            ),
-        )
+        rest._send_request("DELETE", rest._project_path(*path))
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Delete failed: {exc}") from exc
     output.success("✓ Deleted connector %s", name)
@@ -2600,6 +2619,33 @@ def connector_infer_metadata(
         click.echo(f"Suggested event time: {inferred.suggested_event_time}")
     if inferred.suggested_description:
         click.echo(f"Suggested description: {inferred.suggested_description}")
+
+
+@datasource_group.command("platform-intelligence")
+@click.pass_context
+def connector_platform_intelligence(ctx: click.Context) -> None:
+    """Say whether platform intelligence is switched on in this cluster.
+
+    Prints `enabled` or `disabled` and calls no model.
+    `infer-metadata` needs it enabled.
+
+    Args:
+        ctx: Click context.
+    """
+    from hopsworks_common.core.variable_api import VariableApi
+
+    session.get_project(ctx)
+    try:
+        answer = VariableApi()._get_variable("platformIntelligenceEnabled")
+    except Exception as exc:  # noqa: BLE001
+        raise click.ClickException(
+            f"Could not read the platform intelligence setting: {exc}"
+        ) from exc
+    enabled = str(answer).strip().lower() == "true"
+    if output.JSON_MODE:
+        output.print_json({"enabled": enabled})
+        return
+    click.echo("enabled" if enabled else "disabled")
 
 
 # region SharePoint

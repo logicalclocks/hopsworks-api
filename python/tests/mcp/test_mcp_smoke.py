@@ -50,6 +50,19 @@ _SEMANTIC_LAYER_TOOLS = (
     "compile_semantic_project",
     "create_dashboard_from_metrics",
 )
+_ONTOLOGY_TOOLS = (
+    "search_terms",
+    "get_term",
+    "get_term_columns",
+    "get_term_metrics",
+    "list_system_metrics",
+    "describe_table",
+    "check_answerable",
+    "ask_question",
+    "check_readiness",
+    "list_documents",
+    "list_document_items",
+)
 
 
 def test_mcp_server_registers_tools():
@@ -58,7 +71,13 @@ def test_mcp_server_registers_tools():
 
     tools = asyncio.run(mcp.get_tools())
     assert len(tools) >= 15, f"expected the MCP tools to register, got {len(tools)}"
-    for expected in ("login", "use_project", "create_project", *_SEMANTIC_LAYER_TOOLS):
+    for expected in (
+        "login",
+        "use_project",
+        "create_project",
+        *_SEMANTIC_LAYER_TOOLS,
+        *_ONTOLOGY_TOOLS,
+    ):
         assert expected in tools, f"MCP tool '{expected}' is missing"
     # Security: shell tools must not be on the default surface.
     assert not (_SHELL_TOOLS & set(tools)), (

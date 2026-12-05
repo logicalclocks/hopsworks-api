@@ -24,6 +24,7 @@ import build.env  # noqa: F401  # eagerly load so test patches resolve build.env
 import pytest
 from hopsworks_common.client.exceptions import ModelServingException, RestAPIError
 from hsml import deployment_tracing_config as deployment_tracing_config, model_serving
+from hsml.deployment_memory_config import DeploymentMemoryConfig
 
 
 @pytest.fixture
@@ -637,6 +638,8 @@ class TestDeployAgentPackage:
         )
         # The runner contains the runpy invocation for the package.
         assert "runpy.run_module('my_agent'" in captured["content"]
+        # Registered as __main__, so tracing reaches the names it imported.
+        assert "alter_sys=True" in captured["content"]
         assert "run_name='__main__'" in captured["content"]
 
     def test_wheel_basename_return_is_resolved_against_build_dir(
@@ -1267,6 +1270,13 @@ class TestDeployAgentFrameworkAndChatConfig:
         ms.deploy_agent(entry=str(entry), name="my_agent", **kwargs)
         return predictor
 
+    def _deploy_prepared(self, ms, mocker, entry, existing):
+        """Deploy with a `Predictor.for_server` the test has already patched."""
+        mocker.patch.object(ms, "get_deployment", return_value=existing)
+        predictor = model_serving.Predictor.for_server.return_value
+        ms.deploy_agent(entry=str(entry), name="my_agent")
+        return predictor
+
     def test_reads_framework_and_contract_from_agent_app(
         self, ms, mocker, stub_apis, tmp_path
     ):
@@ -1349,6 +1359,498 @@ class TestDeployAgentFrameworkAndChatConfig:
         assert predictor._agent_framework == "llamaindex"
         assert predictor._chat_config is None
         existing.save.assert_called_once()
+
+    def test_new_agent_gets_every_memory_tier(self, ms, mocker, stub_apis, tmp_path):
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text(
+            "from langchain_openai import ChatOpenAI\n"
+            + self.AGENT_APP.format(framework="langgraph")
+        )
+
+        # Act
+        predictor = self._deploy(ms, mocker, script)
+
+        # Assert
+        policy = predictor._memory.to_dict()
+        assert policy["enabled"] is True
+        assert policy["long_term"] is True
+        assert policy["search"] == {}
+        assert policy["summarize"] == {"provider": "openai"}
+
+    def test_new_agent_without_one_provider_keeps_turns_verbatim(
+        self, ms, mocker, stub_apis, tmp_path
+    ):
+        # Two providers in one agent: none is picked to fold with.
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text(
+            "import openai\nimport anthropic.types\n"
+            + self.AGENT_APP.format(framework="langgraph")
+        )
+
+        # Act
+        predictor = self._deploy(ms, mocker, script)
+
+        # Assert
+        policy = predictor._memory.to_dict()
+        assert policy["long_term"] is True
+        assert policy.get("summarize") is None
+
+    def test_claude_agents_folds_with_anthropic(self, ms, mocker, stub_apis, tmp_path):
+        # The framework names the provider, whatever else the agent imports.
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text(
+            "import openai\n" + self.AGENT_APP.format(framework="claude_agents")
+        )
+
+        # Act
+        predictor = self._deploy(ms, mocker, script)
+
+        # Assert
+        policy = predictor._memory.to_dict()
+        assert policy["long_term"] is True
+        assert policy["summarize"] == {"provider": "anthropic"}
+
+    def test_claude_agents_in_a_kept_session_folds_nothing(
+        self, ms, mocker, stub_apis, tmp_path
+    ):
+        # The session on HopsFS carries the conversation, so a summary would go unread.
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text(
+            self.AGENT_APP.format(framework="claude_agents")
+            + "\ndef options(ctx):\n    return ctx.claude_session().options\n"
+        )
+
+        # Act
+        predictor = self._deploy(ms, mocker, script)
+
+        # Assert
+        policy = predictor._memory.to_dict()
+        assert policy["long_term"] is True
+        assert policy.get("summarize") is None
+
+    def test_an_unrelated_claude_session_attribute_changes_nothing(
+        self, ms, mocker, stub_apis, tmp_path
+    ):
+        # Only the handler-context helper of a Claude agent counts.
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text(
+            self.AGENT_APP.format(framework="openai_agents")
+            + "\nclass Holder:\n    def __init__(self):\n        self.claude_session = None\n"
+            + "\ndef read(holder):\n    return holder.claude_session\n"
+        )
+
+        # Act
+        predictor = self._deploy(ms, mocker, script)
+
+        # Assert
+        assert predictor._memory.to_dict()["summarize"] == {"provider": "openai"}
+
+    def test_a_claude_session_run_in_a_thread_folds_nothing(
+        self, ms, mocker, stub_apis, tmp_path
+    ):
+        # The skill's form: the helper handed to to_thread rather than called.
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text(
+            self.AGENT_APP.format(framework="claude_agents")
+            + "\nimport asyncio\n"
+            + "\nasync def options(ctx):\n"
+            + "    return (await asyncio.to_thread(ctx.claude_session)).options\n"
+        )
+
+        # Act
+        predictor = self._deploy(ms, mocker, script)
+
+        # Assert
+        assert predictor._memory.to_dict().get("summarize") is None
+
+    def test_a_claude_session_attribute_only_read_changes_nothing(
+        self, ms, mocker, stub_apis, tmp_path
+    ):
+        # A Claude agent on fresh sessions, with an attribute of that name read
+        # and never called: it still folds with Anthropic.
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text(
+            self.AGENT_APP.format(framework="claude_agents")
+            + "\ndef read(settings):\n    return settings.claude_session\n"
+            + "\nflag = config.claude_session\n"
+        )
+
+        # Act
+        predictor = self._deploy(ms, mocker, script)
+
+        # Assert
+        assert predictor._memory.to_dict()["summarize"] == {"provider": "anthropic"}
+
+    def test_openai_agents_folds_with_openai(self, ms, mocker, stub_apis, tmp_path):
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text(self.AGENT_APP.format(framework="openai_agents"))
+
+        # Act
+        predictor = self._deploy(ms, mocker, script)
+
+        # Assert
+        assert predictor._memory.to_dict()["summarize"] == {"provider": "openai"}
+
+    @pytest.mark.parametrize(
+        "client",
+        [
+            "from langchain_openai import ChatOpenAI\n"
+            "llm = ChatOpenAI(base_url='http://vllm:8000/v1')\n",
+            "from openai import AzureOpenAI\n",
+            "import os\nimport openai\nurl = os.environ['OPENAI_BASE_URL']\n",
+            "from anthropic import AnthropicBedrock\n",
+            "import openai\nclient = openai.OpenAI(**{'base_url': 'http://local/v1'})\n",
+            "import openai\nconfig = {}\nclient = openai.OpenAI(**config)\n",
+            "import openai\nopenai.base_url = 'http://local/v1'\n",
+            "import openai\nfrom litellm import completion\n",
+        ],
+    )
+    def test_an_endpoint_of_the_agents_own_gets_no_summarizer(
+        self, ms, mocker, stub_apis, tmp_path, client
+    ):
+        # A summarizer builds its own client for the provider's public API, so
+        # it would send the conversation where the agent's own calls do not go.
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text(client + self.AGENT_APP.format(framework="langgraph"))
+
+        # Act
+        predictor = self._deploy(ms, mocker, script)
+
+        # Assert
+        policy = predictor._memory.to_dict()
+        assert policy["long_term"] is True
+        assert policy.get("summarize") is None
+
+    def test_a_framework_provider_yields_to_litellm_routing(
+        self, ms, mocker, stub_apis, tmp_path
+    ):
+        # openai_agents can run any model through LiteLLM; its framework says
+        # nothing about where the calls go then.
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text(
+            "from agents.extensions.models.litellm_model import LitellmModel\n"
+            "model = LitellmModel(model='anthropic/claude-sonnet-5-5')\n"
+            + self.AGENT_APP.format(framework="openai_agents")
+        )
+
+        # Act
+        predictor = self._deploy(ms, mocker, script)
+
+        # Assert
+        assert predictor._memory.to_dict().get("summarize") is None
+
+    def test_an_unpacked_call_that_builds_no_client_keeps_the_summarizer(
+        self, ms, mocker, stub_apis, tmp_path
+    ):
+        # Fail closed on a client's hidden arguments, not on every ** in the agent.
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text(
+            "import openai\nopts = dict(**{'a': 1})\n"
+            + self.AGENT_APP.format(framework="langgraph")
+        )
+
+        # Act
+        predictor = self._deploy(ms, mocker, script)
+
+        # Assert
+        assert predictor._memory.to_dict()["summarize"] == {"provider": "openai"}
+
+    def test_a_module_that_cannot_be_read_gets_no_summarizer(
+        self, ms, mocker, stub_apis, tmp_path
+    ):
+        # What it holds is unknown, so it may point a client anywhere.
+        # Arrange
+        (tmp_path / "pyproject.toml").write_text("[project]\nname='p'\n")
+        pkg = tmp_path / "p"
+        pkg.mkdir()
+        (pkg / "app.py").write_text(
+            "import openai\n" + self.AGENT_APP.format(framework="langgraph")
+        )
+        (pkg / "broken.py").write_text("def (:\n")
+        mocker.patch(
+            "hsml.model_serving._build_and_install_package", return_value="w.py"
+        )
+
+        # Act
+        predictor = self._deploy(ms, mocker, tmp_path)
+
+        # Assert
+        assert predictor._memory.to_dict().get("summarize") is None
+
+    def test_a_module_in_another_encoding_is_read(
+        self, ms, mocker, stub_apis, tmp_path
+    ):
+        # A declared coding is honoured, so its base_url is seen.
+        # Arrange
+        (tmp_path / "pyproject.toml").write_text("[project]\nname='p'\n")
+        pkg = tmp_path / "p"
+        pkg.mkdir()
+        (pkg / "app.py").write_text(
+            "import openai\n" + self.AGENT_APP.format(framework="langgraph")
+        )
+        (pkg / "client.py").write_bytes(
+            "# -*- coding: latin-1 -*-\n# caf\u00e9\nimport openai\n"
+            "c = openai.OpenAI(base_url='http://local/v1')\n".encode("latin-1")
+        )
+        mocker.patch(
+            "hsml.model_serving._build_and_install_package", return_value="w.py"
+        )
+
+        # Act
+        predictor = self._deploy(ms, mocker, tmp_path)
+
+        # Assert
+        assert predictor._memory.to_dict().get("summarize") is None
+
+    def test_a_from_import_of_a_provider_module_is_detected(
+        self, ms, mocker, stub_apis, tmp_path
+    ):
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text(
+            "from llama_index.llms import openai as llm\n"
+            + self.AGENT_APP.format(framework="llamaindex")
+        )
+
+        # Act
+        predictor = self._deploy(ms, mocker, script)
+
+        # Assert
+        assert predictor._memory.to_dict()["summarize"] == {"provider": "openai"}
+
+    def test_an_aliased_agent_app_is_recognised(self, ms, mocker, stub_apis, tmp_path):
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text(
+            "from hopsworks_agents.protocol import AgentApp as App\n"
+            "app = App(name='a', framework='langgraph')\n"
+        )
+
+        # Act
+        predictor = self._deploy(ms, mocker, script)
+
+        # Assert
+        assert predictor._agent_framework == "langgraph"
+        assert predictor._chat_config == {"protocol": "hopsworks"}
+        assert predictor._memory.to_dict()["long_term"] is True
+
+    def test_memory_true_folds_with_the_stored_framework(
+        self, ms, mocker, stub_apis, tmp_path
+    ):
+        # The framework was set in the UI and the code names none: the summary
+        # follows what the deployment is saved as.
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text("from x import AgentApp\napp = AgentApp(name='a')\n")
+        existing = mocker.MagicMock()
+        existing.predictor.memory = DeploymentMemoryConfig(enabled=False)
+        existing.predictor.agent_framework = "claude_agents"
+
+        # Act
+        predictor = self._deploy(ms, mocker, script, existing=existing, memory=True)
+
+        # Assert
+        assert predictor._agent_framework == "claude_agents"
+        assert predictor._memory.to_dict()["summarize"] == {"provider": "anthropic"}
+
+    def test_a_predict_class_agent_from_before_gets_no_policy_on_redeploy(
+        self, ms, mocker, stub_apis, tmp_path
+    ):
+        # A 5.2 agent: no AgentApp, so nothing would read a policy.
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text("class Predict:\n    pass\n")
+        existing = mocker.MagicMock()
+        existing.predictor.memory = None
+        existing.predictor.agent_framework = None
+        untouched = object()
+        mocker.patch("hsml.model_serving.Predictor.for_server")
+        model_serving.Predictor.for_server.return_value._memory = untouched
+
+        # Act
+        predictor = self._deploy_prepared(ms, mocker, script, existing)
+
+        # Assert
+        assert predictor._memory is untouched
+
+    def test_a_framework_provider_also_yields_to_an_own_endpoint(
+        self, ms, mocker, stub_apis, tmp_path
+    ):
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text(
+            "from openai import AsyncOpenAI\n"
+            "client = AsyncOpenAI(base_url='http://vllm:8000/v1')\n"
+            + self.AGENT_APP.format(framework="openai_agents")
+        )
+
+        # Act
+        predictor = self._deploy(ms, mocker, script)
+
+        # Assert
+        assert predictor._memory.to_dict().get("summarize") is None
+
+    def test_an_agent_app_with_another_chat_contract_gets_the_default(
+        self, ms, mocker, stub_apis, tmp_path
+    ):
+        # The source shows the AgentApp, whatever contract the call names.
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text(self.AGENT_APP.format(framework="langgraph"))
+
+        # Act
+        predictor = self._deploy(ms, mocker, script, chat_config="openai")
+
+        # Assert
+        assert predictor._memory.to_dict()["long_term"] is True
+
+    def test_git_agent_on_the_hopsworks_contract_gets_the_default(
+        self, ms, mocker, stub_apis
+    ):
+        # Not read, so nothing says where its model calls go: no summarizer,
+        # even for a framework tied to a provider.
+        # Act
+        predictor = self._deploy(
+            ms,
+            mocker,
+            "agent.py",
+            git_url="https://github.com/acme/repo.git",
+            git_provider="GitHub",
+            framework="openai_agents",
+            chat_config="hopsworks",
+        )
+
+        # Assert
+        policy = predictor._memory.to_dict()
+        assert policy["long_term"] is True
+        assert policy.get("summarize") is None
+
+    def test_git_agent_that_names_no_contract_gets_no_policy(
+        self, ms, mocker, stub_apis
+    ):
+        # Arrange
+        untouched = object()
+        mocker.patch("hsml.model_serving.Predictor.for_server")
+        model_serving.Predictor.for_server.return_value._memory = untouched
+        mocker.patch.object(ms, "get_deployment", return_value=None)
+
+        # Act
+        ms.deploy_agent(
+            entry="agent.py",
+            name="my_agent",
+            git_url="https://github.com/acme/repo.git",
+            git_provider="GitHub",
+            framework="langgraph",
+        )
+
+        # Assert
+        predictor = model_serving.Predictor.for_server.return_value
+        assert predictor._memory is untouched
+
+    def test_memory_true_applies_the_default_on_a_redeploy(
+        self, ms, mocker, stub_apis, tmp_path
+    ):
+        # Omitted, a redeploy keeps a policy that was switched off; asked for
+        # by name, the default replaces it.
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text(self.AGENT_APP.format(framework="openai_agents"))
+        existing = mocker.MagicMock()
+        existing.predictor.memory = DeploymentMemoryConfig(enabled=False)
+
+        # Act
+        predictor = self._deploy(ms, mocker, script, existing=existing, memory=True)
+
+        # Assert
+        policy = predictor._memory.to_dict()
+        assert policy["enabled"] is True
+        assert policy["long_term"] is True
+        assert policy["summarize"] == {"provider": "openai"}
+
+    def test_redeploy_keeps_a_policy_that_was_switched_off(
+        self, ms, mocker, stub_apis, tmp_path
+    ):
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text(self.AGENT_APP.format(framework="openai_agents"))
+        stored = DeploymentMemoryConfig(enabled=False)
+        existing = mocker.MagicMock()
+        existing.predictor.memory = stored
+
+        # Act
+        predictor = self._deploy(ms, mocker, script, existing=existing)
+
+        # Assert
+        assert predictor._memory is stored
+
+    def test_memory_false_deploys_without_memory(self, ms, mocker, stub_apis, tmp_path):
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text(self.AGENT_APP.format(framework="langgraph"))
+
+        # Act
+        self._deploy(ms, mocker, script, memory=False)
+
+        # Assert
+        sent = model_serving.Predictor.for_server.call_args.kwargs["memory"]
+        assert sent.to_dict()["enabled"] is False
+
+    def test_explicit_memory_is_not_replaced(self, ms, mocker, stub_apis, tmp_path):
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text(self.AGENT_APP.format(framework="langgraph"))
+        policy = {"enabled": True, "long_term": False}
+
+        # Act
+        self._deploy(ms, mocker, script, memory=policy)
+
+        # Assert
+        assert model_serving.Predictor.for_server.call_args.kwargs["memory"] is policy
+
+    def test_redeploy_of_an_agent_without_a_policy_gets_the_default(
+        self, ms, mocker, stub_apis, tmp_path
+    ):
+        # Nothing stored is nobody having decided, on a redeploy as on a first
+        # deploy; a policy that switches memory off is stored, and kept.
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text(self.AGENT_APP.format(framework="langgraph"))
+        existing = mocker.MagicMock()
+        existing.predictor.memory = None
+
+        # Act
+        predictor = self._deploy(ms, mocker, script, existing=existing)
+
+        # Assert
+        policy = predictor._memory.to_dict()
+        assert policy["enabled"] is True
+        assert policy["long_term"] is True
+
+    def test_plain_script_gets_no_memory_policy(self, ms, mocker, stub_apis, tmp_path):
+        # The policy is read by AgentApp, so an agent without one is sent none.
+        # Arrange
+        script = tmp_path / "agent.py"
+        script.write_text("class Predict:\n    pass\n")
+        untouched = object()
+        mocker.patch("hsml.model_serving.Predictor.for_server")
+        model_serving.Predictor.for_server.return_value._memory = untouched
+
+        # Act
+        predictor = self._deploy_prepared(ms, mocker, script, None)
+
+        # Assert
+        assert predictor._memory is untouched
 
     def test_public_card_is_sent(self, ms, mocker, stub_apis, tmp_path):
         # Arrange

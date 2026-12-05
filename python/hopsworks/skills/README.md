@@ -14,6 +14,7 @@ into bucket folders:
 - [hops-email-search](data/hops-email-search/SKILL.md) — Search emails a Gmail or Outlook data source copied into a feature group, with DuckDB.
 - [hops-files-search](data/hops-files-search/SKILL.md) — search the files a SharePoint sync or an S3/GCS/ADLS files ingestion copied in, through the index feature group, with the DuckDB CLI.
 - [hops-delta](data/hops-delta/SKILL.md) — maintain Delta feature groups: optimize, vacuum, write modes and layout.
+- [hops-ontology](data/hops-ontology/SKILL.md) — ontology systems: an auto-generated business glossary and a chat over feature groups, SQL data sources and documents, answered through a generated semantic project, built by the `ontology` factory.
 - [hops-partitioning](data/hops-partitioning/SKILL.md) — Whether a derived feature group should be partitioned by time, from the source table's files.
 - [hops-analytics](data/hops-analytics/SKILL.md) — Analytics layers: the analytics_table tag, incremental silver tables from bronze feature groups, and gold layers of Kimball data marts from silver.
 - [hops-dbt](data/hops-dbt/SKILL.md) — dbt models over feature groups in Trino, with tests and an execution graph.
@@ -38,7 +39,7 @@ into bucket folders:
 - [hops-monitoring](ml/hops-monitoring/SKILL.md) — statistics, drift monitoring, validation, alerts.
 
 ## agents/ — served agents, their evaluation, and scheduled agent tasks
-- [hops-agent-deployment](agents/hops-agent-deployment/SKILL.md) — served, chat-ready interactive agent (`AgentApp`); talk to it from Python.
+- [hops-agent-deployment](agents/hops-agent-deployment/SKILL.md) — served, chat-ready interactive agent (`AgentApp`) with a chosen framework and managed memory; talk to it from Python.
 - [hops-agent-chat](agents/hops-agent-chat/SKILL.md) — the agent's chat app, customizing it, or the chat embedded in an app of your own.
 - [hops-agent-evals](agents/hops-agent-evals/SKILL.md) — suites, LLM judges, traces and feedback, failure analysis into regression tests.
 - [hops-agent-task](agents/hops-agent-task/SKILL.md) — scheduled coding-agent task (claude-code / codex job).

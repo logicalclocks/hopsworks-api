@@ -300,18 +300,19 @@ class DataSourceException(FeatureStoreException):
 class PlatformIntelligenceException(Exception):
     """Raised when a platform-intelligence call cannot be served.
 
-    Either the cluster's LLM is not configured (admin has not set
-    `PLATFORM_INTELLIGENCE_LLM_API_KEY`) or the LLM call itself failed.
+    Either Platform Intelligence is not available to the project, because the cluster does not publish the LLM Gateway, the project has no default model it can call, or the gateway does not admit the user; or the LLM Gateway could not be used right now; or the LLM call itself failed.
     Inspect the ``reason`` attribute, which is set to one of the constants
     below, to disambiguate.
 
     Attributes:
-        NOT_CONFIGURED: Reason value when the cluster has no LLM API key configured.
+        NOT_CONFIGURED: Reason value when Platform Intelligence is not available to the project.
         INFERENCE_FAILED: Reason value when the LLM call itself failed.
+        UNAVAILABLE: Reason value when the state of the LLM Gateway could not be read or its key could not be issued, so no model was called; a later call may succeed.
     """
 
     NOT_CONFIGURED = "not_configured"
     INFERENCE_FAILED = "inference_failed"
+    UNAVAILABLE = "unavailable"
 
     def __init__(self, reason: str, message: str) -> None:
         self.reason = reason
@@ -337,7 +338,7 @@ class SemanticLayerException(Exception):
     """A Hopsworks Semantic Layer request was refused, or named a semantic project that does not exist.
 
     `status_code` is the HTTP status, and `None` when the client raised the error itself.
-    `error_code` is the gateway's code, such as `SEMANTIC_LAYER_NO_VALID_BUILD` or `SEMANTIC_LAYER_INVALID_QUERY`, or the Hopsworks REST API's numeric code for a dashboard or Explore request it refused.
+    `error_code` is the gateway's code, such as `SEMANTIC_LAYER_NO_VALID_BUILD` or `SEMANTIC_LAYER_INVALID_QUERY`, or the Hopsworks REST API's numeric code for a dashboard, Explore or definition file request it refused.
     `error_msg` names what was wrong, for example the unknown metric or group-by of an invalid query.
     `usr_msg` carries the query engine's own message when execution failed.
     """

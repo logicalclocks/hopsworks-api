@@ -159,6 +159,13 @@ dev = [
     "prometheus-client==0.26.0",
     "opentelemetry-sdk==1.45.1",
 ]
+# The Claude Agent SDK and its instrumentor at the versions the agent image
+# installs, for the tests that run the real instrumentor. Not in dev, to keep
+# about 150 MB out of every test job: only the Python 3.13 job installs it.
+dev-claude-agents = [
+    "claude-agent-sdk==0.2.178",
+    "openinference-instrumentation-claude-agent-sdk==0.1.7",
+]
 polars = [
     "polars>=0.20.31,<=1.40.1",
     "pyarrow>=17.0,<27",
@@ -269,6 +276,7 @@ include = [
     "skills/**/*.js",
     "skills/**/*.json",
     "skills/**/*.css",
+    "skills/**/*.template",
     "skills/**/*.svg",
     "skills/**/*.png",
     "skills/**/*.ttf",

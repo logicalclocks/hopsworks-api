@@ -41,7 +41,9 @@ Use platform intelligence to (1) select the primary key and event_time columns a
 hops datasource infer-metadata <connector-name> <table> [--database <db>]
 ```
 
-If platform intelligence is not configured on the cluster, the command exits with a clear error. Ask the cluster admin to set `PLATFORM_INTELLIGENCE_LLM_API_KEY` rather than guessing the metadata by hand.
+If platform intelligence is not available to the project, the command exits with the reason: the cluster does not publish the LLM Gateway, the project has no default model it can call, or the gateway does not admit your role.
+Ask the cluster admin to change what the error names rather than guessing the metadata by hand.
+To find out first without calling the model, `hops datasource platform-intelligence` prints `enabled` or `disabled`.
 
 Programmatic equivalent: `data_source.infer_metadata()` on a `DataSource` returned by `data_source.get_tables()`; it raises `hopsworks.client.exceptions.PlatformIntelligenceException` (with `.reason` of `NOT_CONFIGURED` or `INFERENCE_FAILED`) on the same failure modes.
 
@@ -143,7 +145,8 @@ Files a connector points at (`--key-path`, truststores, keystores, wallets) are 
 
 `--argument key=value` (and Kafka's or MongoDB's `--option`) carries plain connector settings only. Those values are stored and returned in clear text, so a key that looks like a credential (`sasl.jaas.config`, anything containing `password`, `secret`, `token`) is refused; there is no safe way to pass Kafka SASL credentials through the CLI until the backend keeps them in the secret store.
 
-**Confirm before deleting.** `hops datasource delete` removes the storage connector irreversibly; confirm the exact name with the user, and never delete one that feature groups still read from unless they asked.
+**Confirm before deleting.** `hops datasource delete` removes the storage connector and every feature group on it irreversibly; confirm the exact name with the user, and never delete one that feature groups still read from unless they asked.
+`--keep-data` (Hopsworks 5.3+) keeps the offline data of its feature groups on an S3, GCS or Glue data source.
 
 ## Tag a data source
 
