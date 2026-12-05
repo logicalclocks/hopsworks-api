@@ -51,8 +51,8 @@ pub struct RestClient {
 enum Read {
     /// The server's body as it came: the rows cannot be read by position, or one of their values is not in a shape this reads.
     Raw(Vec<u8>),
-    /// A non-200 response, with its headers.
-    Status(u16, Vec<u8>, Vec<(String, String)>),
+    /// A non-200 response, with its headers and reason phrase.
+    Status(u16, Vec<u8>, Vec<(String, String)>, Option<String>),
     /// The rows, with the body they came in for a value that turns out not to be readable.
     Rows(Vec<Option<Vec<Value>>>, Vec<u8>),
     Single(Option<Vec<Value>>, Vec<u8>),
@@ -98,7 +98,8 @@ impl RestClient {
     /// - the rows, as lists or `None` where `drop_missing` drops a row, or the one row of a single read;
     /// - with `arrow`, a pyarrow RecordBatch of the rows kept, unless a column cannot be one, then the rows;
     /// - `bytes`, the response body, when its rows cannot be read by position;
-    /// - `(status, body)` for a response other than 200.
+    /// - `(status, body, headers, reason)` for a response other than 200, `reason` the phrase of its
+    ///   status line, or `None` when it was not seen.
     ///
     /// Raises `UnsupportedByRust` for a key value it does not encode as the Python client would,
     /// `TimeoutError` when the call runs out of time and `ConnectionError` when it cannot reach the server.
@@ -130,6 +131,7 @@ impl RestClient {
             return Err(PyValueError::new_err("a position lies outside the row"));
         }
         let single = entries.is_instance_of::<PyDict>();
+        let mut keys = 1;
         let entries_json = if single {
             entry_json(entries.cast::<PyDict>()?)?
         } else {
@@ -137,6 +139,7 @@ impl RestClient {
                 .try_iter()?
                 .map(|e| entry_json(e?.cast::<PyDict>()?))
                 .collect::<PyResult<Vec<_>>>()?;
+            keys = list.len();
             Value::Array(list)
         };
         let mut payload = Map::new();
@@ -182,8 +185,8 @@ impl RestClient {
             };
             let body = match client.post(!single, &body, remaining) {
                 Ok(body) => body,
-                Err(RestError::Status(status, body, headers)) => {
-                    return Ok(Read::Status(status, body, headers));
+                Err(RestError::Status(status, body, headers, reason)) => {
+                    return Ok(Read::Status(status, body, headers, reason));
                 }
                 Err(other) => return Err(other),
             };
@@ -196,7 +199,7 @@ impl RestClient {
                 }
             } else {
                 match serde_json::from_slice::<BatchResponse>(&body) {
-                    Ok(r) if rest::batch_is_projectable(&r, row_width, drop_missing) => {
+                    Ok(r) if rest::batch_is_projectable(&r, keys, row_width, drop_missing) => {
                         let rows = r.features;
                         match arrow
                             .then(|| arrow_batch(&rows, drop_missing, &positions, &types, &names))
@@ -217,8 +220,8 @@ impl RestClient {
             Err(RestError::Tls(message)) => Err(TlsError::new_err(message)),
             Err(RestError::Transport(message)) => Err(PyConnectionError::new_err(message)),
             Err(RestError::Status(..)) => unreachable!("a status is read, not raised"),
-            Ok(Read::Status(status, body, headers)) => {
-                Ok((status, PyBytes::new(py, &body), headers)
+            Ok(Read::Status(status, body, headers, reason)) => {
+                Ok((status, PyBytes::new(py, &body), headers, reason)
                     .into_pyobject(py)?
                     .into_any())
             }

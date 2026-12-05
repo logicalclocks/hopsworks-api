@@ -607,11 +607,17 @@ class OnlineStoreRestClientSingleton:
         status: int,
         content: bytes,
         headers: list[tuple[str, str]] = (),
+        reason: str | None = None,
     ) -> requests.Response:
-        """The `requests.Response` `_send_request` returns for a response hopsworks-native got, so that callers raise the same error for it."""
+        """The `requests.Response` `_send_request` returns for a response hopsworks-native got, so that callers raise the same error for it.
+
+        `reason` is the phrase of the server's status line; without it, the standard phrase of `status`.
+        """
         response = requests.Response()
         response.status_code = status
-        response.reason = http.client.responses.get(status)
+        response.reason = (
+            reason if reason is not None else http.client.responses.get(status)
+        )
         response.headers.update(headers)
         response.url = self._endpoint_url(path_params)
         response.encoding = "utf-8"

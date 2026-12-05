@@ -18,13 +18,16 @@
 //! request, the JSON, and the decision whether its rows can be read by position. A response
 //! that cannot is handed back as its body, so the Python engine reads it as it always has.
 
+use std::cell::RefCell;
 use std::time::Duration;
 
 use chrono::{NaiveDate, NaiveDateTime};
 use serde::Deserialize;
 use serde_json::Value;
 use ureq::unversioned::resolver::DefaultResolver;
-use ureq::unversioned::transport::{ConnectionDetails, Connector, DefaultConnector, Transport};
+use ureq::unversioned::transport::{
+    Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport,
+};
 
 /// A feature's type as far as reading its value back matters.
 #[derive(Clone, Debug, PartialEq)]
@@ -86,10 +89,14 @@ pub fn parse_feature_type(text: &str, nested: bool) -> FeatureType {
         "boolean" | "tinyint" | "smallint" | "int" | "integer" | "bigint" => FeatureType::Integer,
         "float" | "double" => FeatureType::Floating,
         "string" => FeatureType::Text,
-        "binary" => FeatureType::Binary,
-        "date" => FeatureType::Date,
-        "timestamp" => FeatureType::Timestamp,
-        _ => FeatureType::Other,
+        // Compared as written, as the Python engine compares them, so that a feature declared
+        // `DATE` stays the string it gets there.
+        _ => match text {
+            "binary" => FeatureType::Binary,
+            "date" => FeatureType::Date,
+            "timestamp" => FeatureType::Timestamp,
+            _ => FeatureType::Other,
+        },
     }
 }
 
@@ -150,16 +157,20 @@ pub struct SingleResponse {
 
 /// Whether every row of a batch can be read by position, as `_is_projectable_batch` decides.
 ///
-/// `row_width` is the number of values a full row carries, one per served feature and helper.
+/// `entries` is the number of keys sent and `row_width` the number of values a full row carries,
+/// one per served feature and helper. A response with another number of rows goes to the Python
+/// engine, whose assembly takes one row per key and raises when there are fewer.
 pub fn batch_is_projectable(
     response: &BatchResponse,
+    entries: usize,
     row_width: usize,
     drop_missing: bool,
 ) -> bool {
-    if !response
-        .features
-        .iter()
-        .all(|row| row.as_ref().is_none_or(|r| r.len() == row_width))
+    if response.features.len() != entries
+        || !response
+            .features
+            .iter()
+            .all(|row| row.as_ref().is_none_or(|r| r.len() == row_width))
     {
         return false;
     }
@@ -241,8 +252,9 @@ fn digits(b: &[u8]) -> Option<u32> {
 /// Why a request produced no response body to read.
 #[derive(Debug)]
 pub enum RestError {
-    /// The server answered with a status other than 200, with this body and these headers.
-    Status(u16, Vec<u8>, Vec<(String, String)>),
+    /// The server answered with a status other than 200, with this body, these headers and the
+    /// reason phrase of its status line.
+    Status(u16, Vec<u8>, Vec<(String, String)>, Option<String>),
     /// The call ran out of time while it was connecting.
     ConnectTimeout(String),
     /// The TLS handshake failed, the server's certificate among the causes.
@@ -267,13 +279,67 @@ impl Connector<()> for Connecting {
         details: &ConnectionDetails,
         chained: Option<()>,
     ) -> Result<Option<Self::Out>, ureq::Error> {
-        self.0
+        let transport = self
+            .0
             .connect(details, chained)
             .map_err(|error| match error {
                 ureq::Error::Timeout(_) => ureq::Error::Timeout(ureq::Timeout::Connect),
                 other => other,
-            })
+            })?;
+        Ok(transport.map(|t| Box::new(ReasonPhrase(t)) as Box<dyn Transport>))
     }
+}
+
+thread_local! {
+    // ureq sends and receives on the calling thread, and a thread makes one call at a time.
+    static REASON: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// A connection that keeps the reason phrase of the status line it receives, which ureq drops.
+///
+/// The phrase is the server's own, `service in maintenance` for one, which the urllib3 path reports
+/// in its `RestAPIError`. It is read as `http.client` reads it: Latin-1, stripped, empty when absent.
+#[derive(Debug)]
+struct ReasonPhrase(Box<dyn Transport>);
+
+impl Transport for ReasonPhrase {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        self.0.buffers()
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        self.0.transmit_output(amount, timeout)
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        let more = self.0.await_input(timeout)?;
+        REASON.with_borrow_mut(|reason| {
+            if reason.is_none() {
+                *reason = reason_phrase(self.0.buffers().input());
+            }
+        });
+        Ok(more)
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.0.is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        self.0.is_tls()
+    }
+}
+
+/// The reason phrase of the status line `input` starts with, once the whole line has arrived.
+fn reason_phrase(input: &[u8]) -> Option<String> {
+    if !input.starts_with(b"HTTP/") {
+        return None;
+    }
+    let line = &input[..input.windows(2).position(|w| w == b"\r\n")?];
+    let line: String = line.iter().map(|&b| b as char).collect();
+    let mut parts = line.splitn(3, char::is_whitespace);
+    let (_version, _status) = (parts.next(), parts.next());
+    Some(parts.next().unwrap_or("").trim().to_string())
 }
 
 /// One RonDB REST server, with its connections kept open between calls.
@@ -371,6 +437,7 @@ impl Client {
                 .timeout_per_write(None)
                 .build();
         }
+        REASON.with_borrow_mut(|reason| *reason = None);
         let mut response = request.send(body).map_err(transport_error)?;
         let status = response.status().as_u16();
         let headers = if status == 200 {
@@ -394,7 +461,12 @@ impl Client {
         if status == 200 {
             Ok(body)
         } else {
-            Err(RestError::Status(status, body, headers))
+            Err(RestError::Status(
+                status,
+                body,
+                headers,
+                REASON.with_borrow_mut(Option::take),
+            ))
         }
     }
 }
@@ -485,6 +557,11 @@ mod tests {
             List(Box::new(List(Box::new(Integer))))
         );
         assert_eq!(parse_feature_type("interval", false), Other);
+        assert_eq!(parse_feature_type("DOUBLE", false), Floating);
+        assert_eq!(parse_feature_type("date", false), Date);
+        for declared in ["DATE", "TIMESTAMP", "BINARY", "Date"] {
+            assert_eq!(parse_feature_type(declared, false), Other);
+        }
     }
 
     #[test]
@@ -515,13 +592,28 @@ mod tests {
             r#"{"features":[[1,"a"],null],"detailedStatus":[[{"httpStatus":200}],[{"httpStatus":200}]]}"#,
         )
         .unwrap();
-        assert!(batch_is_projectable(&ok, 2, true));
-        assert!(!batch_is_projectable(&ok, 3, true));
+        assert!(batch_is_projectable(&ok, 2, 2, true));
+        assert!(!batch_is_projectable(&ok, 2, 3, true));
+        // A row more or less than the keys sent.
+        assert!(!batch_is_projectable(&ok, 3, 2, true));
+        assert!(!batch_is_projectable(&ok, 1, 2, false));
         let missing: BatchResponse = serde_json::from_str(
             r#"{"features":[[1,"a"],[2,null]],"detailedStatus":[[{"httpStatus":200}],[{"httpStatus":404}]]}"#,
         )
         .unwrap();
-        assert!(!batch_is_projectable(&missing, 2, true));
-        assert!(batch_is_projectable(&missing, 2, false));
+        assert!(!batch_is_projectable(&missing, 2, 2, true));
+        assert!(batch_is_projectable(&missing, 2, 2, false));
+    }
+
+    #[test]
+    fn reads_the_reason_phrase_as_http_client_does() {
+        let reason = |line: &[u8]| reason_phrase(line);
+        assert_eq!(
+            reason(b"HTTP/1.1 503 service in maintenance\r\nContent-Length: 0\r\n"),
+            Some("service in maintenance".to_string())
+        );
+        assert_eq!(reason(b"HTTP/1.1 404\r\n"), Some(String::new()));
+        assert_eq!(reason(b"HTTP/1.1 503 Service Unav"), None);
+        assert_eq!(reason(b"{\"features\":[]}\r\n"), None);
     }
 }

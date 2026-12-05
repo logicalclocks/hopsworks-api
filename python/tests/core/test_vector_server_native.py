@@ -84,7 +84,7 @@ COMPLEX_AVRO = {
 class _RdrsStandIn(BaseHTTPRequestHandler):
     """Answers as the RonDB REST server does, from the recorded rows: a key it has no row for is MISSING with a 404 read.
 
-    The key 503 gets a 503, the key 302 a redirect to another host, and the key 500 a 200 whose body has no features; `requests` records the path of every POST and `headers` its headers.
+    The key 503 gets a 503 with a reason phrase of the server's own, the key 302 a redirect to another host, the key 500 a 200 whose body has no features, and the key 600 a 200 whose body is not JSON; `requests` records the path of every POST and `headers` its headers.
     """
 
     protocol_version = "HTTP/1.1"
@@ -92,13 +92,15 @@ class _RdrsStandIn(BaseHTTPRequestHandler):
     headers: list[dict[str, str]] = []
     # The recorded columns it answers with, a view's features.
     features = FEATURES
+    # Rows a batch answer carries beyond one per key: a copy of its first row each, or fewer rows when negative.
+    extra_rows = 0
 
     def log_message(self, *args):
         pass
 
-    def _send(self, body, status=200, headers=()):
-        payload = json.dumps(body).encode()
-        self.send_response(status)
+    def _send(self, body, status=200, headers=(), reason=None):
+        payload = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self.send_response(status, reason)
         for name, value in headers:
             self.send_header(name, value)
         self.send_header("Content-Type", "application/json")
@@ -119,7 +121,12 @@ class _RdrsStandIn(BaseHTTPRequestHandler):
             e.get("id") for e in (entries if isinstance(entries, list) else [entries])
         }
         if 503 in ids:
-            self._send({"message": "unavailable"}, status=503)
+            self._send(
+                {"message": "unavailable"}, status=503, reason="service in maintenance"
+            )
+            return
+        if 600 in ids:
+            self._send(b"<html>maintenance</html>")
             return
         if 302 in ids:
             self._send({}, status=302, headers=[("Location", "http://login.example/")])
@@ -146,6 +153,10 @@ class _RdrsStandIn(BaseHTTPRequestHandler):
 
         if self.path.endswith("/batch_feature_store"):
             answers = [answer(entry) for entry in request["entries"]]
+            if _RdrsStandIn.extra_rows >= 0:
+                answers += answers[:1] * _RdrsStandIn.extra_rows
+            else:
+                answers = answers[: _RdrsStandIn.extra_rows]
             body = {
                 "features": [a[0] for a in answers],
                 "metadata": [],
@@ -166,6 +177,7 @@ def rdrs():
     _RdrsStandIn.requests.clear()
     _RdrsStandIn.headers.clear()
     _RdrsStandIn.features = FEATURES
+    _RdrsStandIn.extra_rows = 0
     server = ThreadingHTTPServer(("127.0.0.1", 0), _RdrsStandIn)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -489,6 +501,97 @@ def test_an_error_status_is_raised_without_sending_the_read_again(server, key):
     assert _RdrsStandIn.requests[0].endswith("/batch_feature_store")
     if key == 302:
         assert error.value.response.headers["Location"] == "http://login.example/"
+    else:
+        # The server's own reason phrase, as urllib3 reports it.
+        assert error.value.response.reason == "service in maintenance"
+        assert "service in maintenance" in str(error.value)
+
+
+def test_a_feature_declared_in_upper_case_reads_as_the_python_engine_reads_it(
+    rdrs, mocker, monkeypatch
+):
+    """The Python engine decodes a date, timestamp or binary only when its type is written in lower case."""
+    upper = {"timestamp": "TIMESTAMP", "date": "DATE", "binary": "BINARY"}
+    server = _vector_server(
+        rdrs, monkeypatch, [[name, upper.get(t, t)] for name, t in FEATURES]
+    )
+
+    def call():
+        return server._get_feature_vector(
+            entry={"id": 3},
+            return_type="list",
+            vector_db_features=None,
+            force_rest_client=True,
+        )
+
+    python, rust, _ = _both_ways(server, mocker, monkeypatch, call)
+
+    _assert_same_values(rust, python)
+    names = [name for name, _ in FEATURES]
+    for name in ("f_ts", "f_date", "f_binary"):
+        assert type(rust[names.index(name)]) is str, name
+
+
+@pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
+def test_a_body_that_is_not_json_raises_as_without_native(server, monkeypatch, batch):
+    """It raises the JSONDecodeError of `requests`, which `except requests.RequestException` catches."""
+
+    def call():
+        if batch:
+            return server._get_feature_vectors(
+                entries=[{"id": 600}],
+                return_type="list",
+                vector_db_features=[],
+                force_rest_client=True,
+            )
+        return server._get_feature_vector(
+            entry={"id": 600},
+            return_type="list",
+            vector_db_features=None,
+            force_rest_client=True,
+        )
+
+    monkeypatch.setenv("HOPSWORKS_DISABLE_NATIVE", "1")
+    python = _outcome(call)
+    monkeypatch.delenv("HOPSWORKS_DISABLE_NATIVE")
+    rust = _outcome(call)
+
+    assert isinstance(python, requests.exceptions.JSONDecodeError)
+    assert type(rust) is type(python)
+    assert [h["user-agent"].split("/")[0] for h in _RdrsStandIn.headers] == [
+        "python-urllib3",
+        "ureq",
+    ]
+
+
+@pytest.mark.parametrize("return_type", ["list", "pandas"])
+@pytest.mark.parametrize("extra_rows", [1, -1], ids=["a_row_more", "a_row_less"])
+def test_a_batch_with_another_number_of_rows_than_keys_reads_as_without_native(
+    server_without_decimal, mocker, monkeypatch, extra_rows, return_type
+):
+    """The assembly takes one row per key: an unrequested row is left out, and a missing one raises."""
+    server = server_without_decimal
+    _RdrsStandIn.extra_rows = extra_rows
+
+    def call():
+        return server._get_feature_vectors(
+            entries=[{"id": 0}, {"id": 3}],
+            return_type=return_type,
+            vector_db_features=[],
+            force_rest_client=True,
+        )
+
+    monkeypatch.setenv("HOPSWORKS_DISABLE_NATIVE", "1")
+    python = _outcome(call)
+    monkeypatch.delenv("HOPSWORKS_DISABLE_NATIVE")
+    native_results = _record_native_reads(server, monkeypatch)
+    rust = _outcome(call)
+
+    # Read by name, as without hopsworks-native.
+    assert isinstance(native_results[0][0], dict)
+    if extra_rows > 0:
+        assert len(python) == 2
+    _assert_same(rust, python, return_type)
 
 
 def test_a_native_read_waits_for_a_connection_slot(server):
