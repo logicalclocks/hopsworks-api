@@ -589,6 +589,38 @@ def test_insert_reads_csv_time_text_as_iso_8601_without_a_unit(fg, tmp_path):
     fg.insert.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("feature_type", "epoch"),
+    [("date", 253402214400000), ("timestamp", 10413792000000)],
+    ids=["9999-12-31", "2300-01-01"],
+)
+def test_insert_refuses_to_guess_the_unit_of_milliseconds_pandas_cannot_hold(
+    fg, feature_type, epoch
+):
+    """As pandas guesses the unit, they would read as microseconds, in 1978 and 1970."""
+    fg.columns = [Feature("ts", feature_type)]
+    rows = json.dumps([{"ts": epoch}, {"ts": 1704153600000}])
+    result = invoke("fg", "insert", "txn", input=rows)
+    assert result.exit_code == 1
+    assert "give the unit with --epoch-unit" in result.output
+    fg.insert.assert_not_called()
+
+
+@pytest.mark.skipif(
+    int(pd.__version__.split(".")[0]) < 2, reason="pandas 1 holds no day after 2262"
+)
+def test_insert_reads_any_day_in_milliseconds_given(fg):
+    fg.columns = [Feature("ts", "date")]
+    fg.insert.return_value = (None, None)
+    rows = json.dumps([{"ts": 253402214400000}, {"ts": -14831769600000}])
+    result = invoke("fg", "insert", "txn", "--epoch-unit", "ms", input=rows)
+    assert result.exit_code == 0, result.output
+    assert list(fg.insert.call_args.args[0]["ts"]) == [
+        pd.Timestamp("9999-12-31").date(),
+        pd.Timestamp("1500-01-01").date(),
+    ]
+
+
 def test_insert_refuses_epoch_numbers_out_of_range_in_the_unit_given(fg):
     fg.columns = [Feature("ts", "timestamp")]
     rows = json.dumps([{"ts": 1704067200000}])

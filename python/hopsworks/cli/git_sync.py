@@ -279,7 +279,7 @@ def _save_prefs(**updates) -> None:
             table.update({k: v for k, v in updates.items() if v is not None})
             existing["gitsync"] = table
             config._write_toml(existing)
-    except OSError as exc:
+    except (OSError, click.ClickException) as exc:
         # A dropped preference means the consent prompt comes back next push;
         # say why instead of looking like the answer was never given.
         output.warn("Could not persist the git-sync preference (%s).", exc)

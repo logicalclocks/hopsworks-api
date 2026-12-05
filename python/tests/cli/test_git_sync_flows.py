@@ -321,6 +321,23 @@ def test_a_pref_that_cannot_be_saved_is_reported(tmp_path, monkeypatch, capsys):
     assert "Could not persist the git-sync preference" in capsys.readouterr().err
 
 
+def test_a_pref_is_reported_while_another_hops_command_holds_the_config(
+    tmp_home, monkeypatch, capsys
+):
+    import contextlib
+
+    import click
+
+    @contextlib.contextmanager
+    def held():
+        raise click.ClickException("held by another hops command")
+        yield
+
+    monkeypatch.setattr(git_sync.config, "_locked", held)
+    git_sync._save_prefs(answer="always")
+    assert "held by another hops command" in capsys.readouterr().err
+
+
 def test_staged_keys_of_an_unreadable_home_are_none(datasets):
     datasets.list.side_effect = RuntimeError("no home")
     assert git_sync.staged_keys(datasets, "Users/lex") == []

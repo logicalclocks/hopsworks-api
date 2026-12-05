@@ -1347,7 +1347,7 @@ def test_semantic_teardown_deletes_deployed_outputs_and_retries_partial_failure(
             "semantic_project": {"name": "draft_sales"},
             "tables": [{"name": "draft_table"}],
             "outputs": {
-                "app": {"name": "sales-chat", "id": 17},
+                "app": {"name": "sales-chat", "id": 17, "created": True},
                 "semantic_project": record,
                 "jobs": [{"name": "refresh-sales"}],
                 "tables": [{"name": "sales_items", "version": 2}],
@@ -1464,7 +1464,7 @@ def test_semantic_project_recreated_under_same_name_stops_before_app_delete(
         "layer": {"kind": "semantic"},
         "outputs": {
             "semantic_project": {"name": "revenue", "id": 9, "created": True},
-            "app": {"name": "sales-chat"},
+            "app": {"name": "sales-chat", "created": True},
         },
     }
     with pytest.raises(click.ClickException, match="has id 12"):
@@ -1506,8 +1506,12 @@ def test_full_semantic_teardown_stops_before_removing_a_consumers_table(
 @pytest.mark.parametrize(
     "record",
     [
-        {"name": "sales-chat", "url": "https://example.test/sales-chat"},
-        {"name": "sales-chat", "url": "https://example.test/sales-chat", "id": 42},
+        {
+            "name": "sales-chat",
+            "url": "https://example.test/sales-chat",
+            "created": True,
+        },
+        {"name": "sales-chat", "id": 42, "created": True},
     ],
     ids=["no-id", "other-id"],
 )
@@ -1526,6 +1530,24 @@ def test_semantic_cleanup_preserves_a_replacement_app(monkeypatch, record):
     with pytest.raises(click.ClickException, match="app sales-chat"):
         analytics.delete_assets(None, doc, [], [], whole_layer=True)
     app.delete.assert_not_called()
+
+
+def test_an_app_the_layer_reused_is_kept(monkeypatch, capsys):
+    """The build records an app it found and the user chose to reuse, with its id but not as created."""
+    from unittest.mock import Mock
+
+    from hopsworks_common.app import App
+
+    app = App(job_id=42, name="sales-chat")
+    app.delete = Mock()
+    project = Mock()
+    project.get_app_api.return_value.get_app.return_value = app
+    monkeypatch.setattr(session, "get_project", lambda ctx: project)
+    record = {"name": "sales-chat", "id": 42}
+    doc = {"layer": {"kind": "semantic"}, "outputs": {"app": record}}
+    analytics.delete_assets(None, doc, [], [], whole_layer=True)
+    app.delete.assert_not_called()
+    assert "kept app sales-chat" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(

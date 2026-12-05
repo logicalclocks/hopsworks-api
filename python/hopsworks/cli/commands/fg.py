@@ -15,6 +15,7 @@ import json
 import random
 import re
 import sys
+from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -816,7 +817,8 @@ def fg_create_external(
     "--epoch-unit",
     type=click.Choice(list(_EPOCH_UNITS)),
     help="The unit of epoch numbers in timestamp and date columns, such as ms for a file "
-    "the CLI exported; by default each column's is the first unit that holds every one. "
+    "the CLI exported; by default each column's is the first unit that holds every one, "
+    "and a column of milliseconds after 2262 or before 1677 needs it. "
     "With it, a number in such a column is an epoch number also when written as text, "
     "as in a CSV file, where 2000 is otherwise the year 2000.",
 )
@@ -1192,6 +1194,59 @@ _ISO8601 = re.compile(
 _NUMBER = re.compile(r"[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?")
 
 
+_EPOCH = datetime(1970, 1, 1)
+
+
+def _nanoseconds_since_epoch(moment: datetime) -> int:
+    return (moment - _EPOCH) // timedelta(microseconds=1) * 1000
+
+
+# The times a datetime holds, the years 1 to 9999, in nanoseconds since the epoch; pandas holds only 1677 to 2262.
+_DATETIME_RANGE = (
+    _nanoseconds_since_epoch(datetime.min),
+    _nanoseconds_since_epoch(datetime.max),
+)
+
+
+def _all_within(numbers: Any, scale: int, bounds: tuple[int, int]) -> bool:
+    """Whether each epoch number, in the unit of `scale` nanoseconds, is a time within `bounds`."""
+    lowest, highest = bounds
+    return all(lowest <= number * scale <= highest for number in numbers)
+
+
+def _guessed_scale(numbers: list[Decimal]) -> int:
+    """The unit of a column's epoch numbers, in nanoseconds, as `pandas.read_json` guesses it: the first unit in which pandas can hold every one.
+
+    So epoch seconds read as seconds, and the epoch milliseconds a JSON export writes read back exactly, being too large to be seconds, except for times within about 106 days of 1970, which only `--epoch-unit` tells apart.
+
+    Raises:
+        ValueError: No unit fits, or the numbers also fit as milliseconds after 2262 or before 1677, as a JSON export writes 9999-12-31, which pandas would read as a finer unit near 1970.
+    """
+    import pandas as pd  # noqa: PLC0415 - pandas import cost is high
+
+    pandas_range = (pd.Timestamp.min.value, pd.Timestamp.max.value)
+    scale = next(
+        (s for s in _EPOCH_UNITS.values() if _all_within(numbers, s, pandas_range)),
+        None,
+    )
+    if scale is None:
+        raise ValueError("its epoch numbers are out of range for a timestamp")
+    milliseconds = _EPOCH_UNITS["ms"]
+    if scale < milliseconds and _all_within(numbers, milliseconds, _DATETIME_RANGE):
+        raise ValueError(
+            "its epoch numbers are milliseconds after 2262 or before 1677, "
+            "or a finer unit near 1970; give the unit with --epoch-unit"
+        )
+    return scale
+
+
+def _epoch_text(nanoseconds: int) -> str:
+    """The ISO 8601 text of the time `nanoseconds` after the epoch, with every digit of its fraction."""
+    seconds, fraction = divmod(nanoseconds, 10**9)
+    text = (_EPOCH + timedelta(seconds=seconds)).isoformat()
+    return f"{text}.{fraction:09d}" if fraction else text
+
+
 def _epoch_number(value: Any, unit: str | None) -> Decimal | None:
     """A time cell's epoch number, with its written digits, or None for a cell that is not one.
 
@@ -1207,34 +1262,22 @@ def _epoch_number(value: Any, unit: str | None) -> Decimal | None:
 def _timestamp_texts(values: list[Any], unit: str | None = None) -> list[str | None]:
     """The timestamps of a column as ISO 8601 text, None where one is missing.
 
-    The epoch numbers of a column are read in `unit`, or without one as `pandas.read_json` reads them: in the first unit in which pandas can hold every one.
-    So epoch seconds read as seconds, and the epoch milliseconds a JSON export writes read back exactly, being too large to be seconds, except for times within about 106 days of 1970, which only `unit` tells apart.
+    The epoch numbers of a column are read in `unit`, or without one in the unit `_guessed_scale` finds.
     Numbers are converted with their written digits, so a fraction of a millisecond is not rounded.
     """
-    import pandas as pd  # noqa: PLC0415 - pandas import cost is high
-
     numbers = {
         index: number
         for index, value in enumerate(values)
         if (number := _epoch_number(value, unit)) is not None
     }
-    lowest, highest = pd.Timestamp.min.value, pd.Timestamp.max.value
-    candidates = [_EPOCH_UNITS[unit]] if unit else list(_EPOCH_UNITS.values())
-    scale = next(
-        (
-            nanoseconds
-            for nanoseconds in candidates
-            if all(lowest <= n * nanoseconds <= highest for n in numbers.values())
-        ),
-        None,
-    )
-    if scale is None:
+    scale = _EPOCH_UNITS[unit] if unit else _guessed_scale(list(numbers.values()))
+    if not _all_within(numbers.values(), scale, _DATETIME_RANGE):
         raise ValueError("its epoch numbers are out of range for a timestamp")
     texts: list[str | None] = []
     for index, value in enumerate(values):
         if index in numbers:
             nanoseconds = int((numbers[index] * scale).to_integral_value())
-            texts.append(pd.Timestamp(nanoseconds).isoformat())
+            texts.append(_epoch_text(nanoseconds))
         else:
             texts.append(None if value is None else str(value))
     return texts

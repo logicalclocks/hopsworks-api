@@ -1115,12 +1115,12 @@ def _check_semantic_project_id(record: dict, semantic: Any) -> None:
 
 
 def _created_services(services: dict) -> dict:
-    """The services the layer created: a semantic project only when its record says the build created it."""
+    """The services the layer created: a semantic project or an app only when its record says a build of the layer created it."""
     created = {}
     for (kind, name), record in services.items():
-        if kind == "semantic project" and record.get("created") is not True:
+        if record.get("created") is not True:
             output.info(
-                f"kept semantic project {name}: system.yaml does not record that this layer created it"
+                f"kept {kind} {name}: system.yaml does not record that this layer created it"
             )
             continue
         created[kind, name] = record
