@@ -8350,7 +8350,7 @@ class ConfluenceConnector(StorageConnector):
 
     @public
     def get_spaces(self, key: str | None = None) -> list[dict[str, Any]]:
-        """Get the spaces the token can read, which a sync can select.
+        """Get the spaces the token can read, which a sync can select: team spaces, then personal ones.
 
         Example:
             ```python
