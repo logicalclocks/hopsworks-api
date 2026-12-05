@@ -22,7 +22,9 @@ schedule are batch inference: the job embeds the model and needs no deployment (
 
 ## Smoke-test (cheap pre/post-flight)
 
-`hops deployment list` / `hops deployment info <name>` / `hops deployment logs <name>` exist, but `list`/`info` currently render a blank Status even for a RUNNING deployment — confirm state with `hops deployment status <name>` (its own command) or the Python `deployment.is_running()` instead. `hops deployment delete <name>` prompts; pass `--yes` for non-interactive cleanup. The CLI `hops deployment predict --data` wants the KServe v2 shape `{"instances": [[...]]}`, not the Python `inputs=[{...}]` dict.
+Check deployment state with `hops deployment list` or `hops deployment info <name>`. If state is unavailable, retry with `hops deployment status <name>` and inspect `hops deployment logs <name>`. For non-interactive cleanup, use `hops deployment delete <name> --yes`.
+
+Pass a JSON request body to `hops deployment predict <name> --data`. A KServe REST V1 predictor accepts `{"instances": [[1.0, 2.0]]}`. A Triton V2 model accepts named tensors, for example `{"inputs": [{"name": "features", "shape": [1, 2], "datatype": "FP32", "data": [1.0, 2.0]}]}`. Use the input name, datatype and shape from the deployed model.
 
 The whole deploy→serve→smoke loop runs from the CLI — this is what the terminal
 kickoff flow uses. The model must already be registered (`hops model list`):
@@ -147,7 +149,7 @@ deployment.start(await_running=600)  # wait up to 600 seconds
 ```python
 result = deployment.predict(inputs=[[1.0, 2.0, 3.0]])                 # one instance
 result = deployment.predict(inputs=[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])  # batch
-result = deployment.predict(data={"instances": [[1.0, 2.0, 3.0]]})    # KServe v2 protocol
+result = deployment.predict(data={"instances": [[1.0, 2.0, 3.0]]})    # KServe REST V1
 
 deployment.is_running()
 deployment.get_state().status

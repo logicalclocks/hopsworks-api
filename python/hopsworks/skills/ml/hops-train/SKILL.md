@@ -70,7 +70,7 @@ X_train, X_test, y_train, y_test = fv.train_test_split(test_size=0.2)
 
 Hints:
 - `get_train_test_split` only works on a dataset created BY a split call. A plain
-  dataset from `hops td compute <fv>` is read with
+  dataset from `hops td compute <fv> <fv_version>` is read with
   `fv.get_training_data(training_dataset_version=N)` — calling `get_train_test_split`
   on it raises `Use feature_view.get_training_data instead`.
 - `hops td compute <fv> <fv_version>` takes the FEATURE-VIEW version as a required
@@ -201,7 +201,7 @@ hops model info <name> --version <v>  # metrics + description
 `hops job deploy` takes NAME then SCRIPT as positionals (no `--name`); `--overwrite`
 replaces the uploaded script so a re-run does not error on the existing file.
 
-Non-interactive cleanup needs flags: `hops model delete <name> --yes`,
+Non-interactive cleanup needs flags: `hops model delete <name> --version <model_version> --yes`,
 `hops fv delete <name> --version <v> --yes --force` (a FV with training data
 needs `--force`).
 

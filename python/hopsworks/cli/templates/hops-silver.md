@@ -53,7 +53,7 @@ Find a skill at `.claude/skills/<name>/` in the repository, else `~/.claude/skil
 
 ### profile
 
-For each source in `sources`: `hops fg info <name> --version <v>`, `hops fg preview <name> --version <v> -n 20`, and Trino queries (`hops trino query`) for the row count, the duplicate rate on each key candidate, null rates, the distinct values of low-cardinality strings, and the range of each timestamp.
+For each source in `sources`: `hops fg info <name> --version <v>`, `hops fg preview <name> --version <v> --n 20`, and Trino queries (`hops trino query`) for the row count, the duplicate rate on each key candidate, null rates, the distinct values of low-cardinality strings, and the range of each timestamp.
 Set `sources[].arrival_column`: the feature group's `event_time`, else a load timestamp the ingestion wrote; when neither exists, ask (the column to use, or full reprocessing each run for a small table).
 Record the profile in `system.yaml` under each source (`rows`, `key_candidates`, `duplicate_rate`, `nulls`, `notes`).
 

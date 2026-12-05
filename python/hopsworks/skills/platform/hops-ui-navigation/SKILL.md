@@ -76,6 +76,6 @@ Full docs: https://docs.hopsworks.ai
 
 ## Related skills and commands
 
-- Discover resources without the UI: **hops-data-discovery** (`hops fg list`, `hops fv list`, `hops search ls`).
+- Discover resources without the UI: **hops-data-discovery** (`hops fg list`, `hops fv list`, `hops search <term>`).
 - Operate the resource behind a page: **hops-fg**, **hops-fv**, **hops-train**, **hops-online-inference**, **hops-app**, **hops-agent-deployment**, **hops-job**, **hops-environments**, **hops-superset**, **hops-data-sources**.
 - A quick UI-equivalent snapshot from the CLI: `hops context`.
