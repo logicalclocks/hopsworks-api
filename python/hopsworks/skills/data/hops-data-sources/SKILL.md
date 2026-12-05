@@ -1,6 +1,6 @@
 ---
 name: hops-data-sources
-description: Mount or ingest a table from a supported datasource. Mount tables from a datasource as an external feature group or ingest data into a new feature group using DLTHub. Auto-invoke when user works with external data (Snowflake, BigQuery, Redshift, S3, ADLS, GCS, JDBC, SQL, Databricks Unity Catalog, Postgres, MySQL, Oracle, ClickHouse, Teradata, SQL Server, SAP, MongoDB, Elasticsearch, another Hopsworks cluster, CRM, REST APIs, Gmail) or copies files from SharePoint, S3, GCS, ADLS, an SFTP server or a Google Drive folder into a dataset. For searching copied emails use hops-email-search; for searching copied files use hops-files-search.
+description: Mount or ingest a table from a supported datasource. Mount tables from a datasource as an external feature group or ingest data into a new feature group using DLTHub. Auto-invoke when user works with external data (Snowflake, BigQuery, Redshift, S3, ADLS, GCS, JDBC, SQL, Databricks Unity Catalog, Postgres, MySQL, Oracle, ClickHouse, Teradata, SQL Server, SAP, MongoDB, Elasticsearch, another Hopsworks cluster, CRM, REST APIs, Gmail, Outlook, Confluence) or copies files from SharePoint, S3, GCS, ADLS, an SFTP server or a Google Drive folder into a dataset. For searching copied emails use hops-email-search; for searching copied Confluence pages use hops-confluence-search; for searching copied files use hops-files-search.
 ---
 
 Prefer the `hops` CLI for mounting or ingesting external tables from a datasource. Use the `hopsworks` Python SDK if the CLI is unsuccessful.
@@ -681,6 +681,32 @@ hops datasource sync support_outlook --label <inbox folder id> --start-date 2026
 
 Without `--label` (SDK `folders=[...]`), every folder but Deleted Items, Junk Email, Drafts and Outbox and the folders below them is copied; a chosen folder's subfolders need choosing too.
 A message keeps its key when moved between folders, but its `labels` keep the folder it was in when copied.
+
+## Mirror Confluence spaces into a feature group
+
+A `confluence` data source is a Confluence Cloud site, read with the email address and API token of an account (or a service account's scoped token), or a Confluence Data Center 7.9+ server, read with a personal access token.
+The token is write-only; set it up as [references/confluence-setup.md](references/confluence-setup.md) describes.
+It is not browsed or mounted: a sync job mirrors the current pages and blog posts of up to 50 spaces into a Delta feature group (default `<data source>_pages`), one row per page keyed by `page_id`, with the body as Markdown (`body`) and in Confluence's storage format (`body_storage`), and writes attachments as files whose paths the `attachments` column lists.
+
+```bash
+hops datasource create confluence eng_wiki --deployment CLOUD --url https://example.atlassian.net --username sync@example.com --token account:CONFLUENCE_TOKEN
+hops datasource spaces eng_wiki           # space keys the token can read
+hops datasource sync eng_wiki --space ENG --space OPS --schedule daily
+hops datasource sync-jobs eng_wiki
+```
+
+```python
+confluence = fs.get_data_source("eng_wiki").storage_connector
+job = confluence.sync(spaces=["ENG"], include_attachments=False, schedule="daily")
+pages = fs.get_feature_group("eng_wiki_pages", version=1)
+```
+
+The copy is a mirror of what the token can read: each run lists every page of the spaces, copies new and changed pages, and removes pages deleted, archived, restricted away from the token or moved out of the spaces.
+A run that cannot list a space fails and removes nothing, so a space the token lost keeps its last copy until it is taken out of the job.
+A label-only or attachment-only change does not change a page's version, so it arrives with the next full fetch, which an incremental run does on its own every 7 days (`--full-refresh-days`, SDK `full_refresh_days`); `--full-load` fetches every page on every run.
+The feature group and attachments path of a sync job cannot change; sync into a new feature group instead.
+Everyone who can read the feature group or the attachments directory reads every page the token could read, whatever page restrictions apply in Confluence, so pick a token limited to the spaces the project may see.
+To search the pages, use **hops-confluence-search**.
 
 ## Next Steps
 

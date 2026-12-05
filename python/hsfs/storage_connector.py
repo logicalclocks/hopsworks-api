@@ -108,6 +108,7 @@ class StorageConnector(ABC):
     OUTLOOK = "OUTLOOK"
     SFTP = "SFTP"
     GOOGLE_DRIVE = "GOOGLE_DRIVE"
+    CONFLUENCE = "CONFLUENCE"
 
     NOT_FOUND_ERROR_CODE = 270042
 
@@ -136,6 +137,7 @@ class StorageConnector(ABC):
         OUTLOOK: "featurestoreOutlookConnectorDTO",
         SFTP: "featurestoreSftpConnectorDTO",
         GOOGLE_DRIVE: "featurestoreGoogleDriveConnectorDTO",
+        CONFLUENCE: "featurestoreConfluenceConnectorDTO",
         CRM: "featurestoreCRMConnectorDTO",
         GOOGLE_SHEETS: "featurestoreGoogleSheetsConnectorDTO",
         UNITY_CATALOG: "featurestoreUnityCatalogConnectorDTO",
@@ -188,6 +190,7 @@ class StorageConnector(ABC):
         | OutlookConnector
         | SftpConnector
         | GoogleDriveConnector
+        | ConfluenceConnector
     ):
         if isinstance(json_dict, list) or "items" in json_dict:
             return cls._from_response_json_list(json_dict)
@@ -258,6 +261,7 @@ class StorageConnector(ABC):
         | OutlookConnector
         | SftpConnector
         | GoogleDriveConnector
+        | ConfluenceConnector
     ):
         json_decamelized = humps.decamelize(json_dict)
         _ = json_decamelized.pop("type", None)
@@ -953,6 +957,7 @@ class StorageConnector(ABC):
             StorageConnector.SHAREPOINT,
             StorageConnector.GMAIL,
             StorageConnector.OUTLOOK,
+            StorageConnector.CONFLUENCE,
         ]:
             raise ValueError("This connector type does not support fetching databases.")
         self._require_credentials()
@@ -987,6 +992,7 @@ class StorageConnector(ABC):
             StorageConnector.SHAREPOINT,
             StorageConnector.GMAIL,
             StorageConnector.OUTLOOK,
+            StorageConnector.CONFLUENCE,
         ]:
             raise ValueError("This connector type does not support fetching tables.")
         self._require_credentials()
@@ -1103,6 +1109,10 @@ class StorageConnector(ABC):
         if self.type in (StorageConnector.GMAIL, StorageConnector.OUTLOOK):
             raise ValueError(
                 "Mail data sources are not previewed; copy the mailbox with sync() and read its feature group."
+            )
+        if self.type == StorageConnector.CONFLUENCE:
+            raise ValueError(
+                "Confluence data sources are not previewed; copy spaces with sync() and read its feature group."
             )
         if self.type in [
             StorageConnector.REST,
@@ -1229,6 +1239,7 @@ class StorageConnector(ABC):
             StorageConnector.GOOGLE_SHEETS,
             StorageConnector.GMAIL,
             StorageConnector.OUTLOOK,
+            StorageConnector.CONFLUENCE,
         ]:
             raise ValueError("This connector type does not support fetching metadata.")
         return self._data_source_api._get_metadata(data_source)
@@ -7476,7 +7487,7 @@ class _MailSyncMixin:
             "initialValue": util._convert_event_time_to_timestamp(initial_value),
             "environmentName": environment,
         }
-        self._storage_connector_api._put_mail_sync_job(
+        self._storage_connector_api._put_sync_job(
             self._featurestore_id, self._name, self._SERVICE, name, body
         )
         job = job_api.JobApi().get(name)
@@ -7489,7 +7500,7 @@ class _MailSyncMixin:
     def _list_sync_jobs(self) -> list[MailSyncJobConfig]:
         return [
             MailSyncJobConfig.from_response_json(job)
-            for job in self._storage_connector_api._get_mail_sync_jobs(
+            for job in self._storage_connector_api._get_sync_jobs(
                 self._featurestore_id, self._name, self._SERVICE
             )
             or []
@@ -7497,13 +7508,13 @@ class _MailSyncMixin:
 
     def _get_sync_job(self, job_name: str) -> MailSyncJobConfig:
         return MailSyncJobConfig.from_response_json(
-            self._storage_connector_api._get_mail_sync_job(
+            self._storage_connector_api._get_sync_job_config(
                 self._featurestore_id, self._name, self._SERVICE, job_name
             )
         )
 
     def _delete_sync_job(self, job_name: str) -> None:
-        self._storage_connector_api._delete_mail_sync_job(
+        self._storage_connector_api._delete_sync_job_config(
             self._featurestore_id, self._name, self._SERVICE, job_name
         )
 
@@ -8101,6 +8112,412 @@ class OutlookConnector(_MailSyncMixin, StorageConnector):
             job_name: Name of the sync job.
         """
         self._delete_sync_job(job_name)
+
+
+@public
+class ConfluenceSyncJobConfig:
+    """The configuration of a job that copies Confluence spaces into a feature group.
+
+    Returned by `get_sync_job` and `list_sync_jobs` of [`ConfluenceConnector`][hsfs.storage_connector.ConfluenceConnector].
+    """
+
+    def __init__(
+        self,
+        job_name: str,
+        feature_group_name: str,
+        path: str,
+        spaces: list[str] | None = None,
+        include_blog_posts: bool = True,
+        include_attachments: bool = True,
+        sync_mode: str | None = None,
+        full_refresh_days: int | None = None,
+        environment_name: str | None = None,
+        connector_name: str | None = None,
+        **kwargs: Any,
+    ) -> None:
+        self._job_name = job_name
+        self._feature_group_name = feature_group_name
+        self._path = path
+        self._spaces = spaces or []
+        self._include_blog_posts = include_blog_posts
+        self._include_attachments = include_attachments
+        self._sync_mode = sync_mode
+        self._full_refresh_days = full_refresh_days
+        self._environment_name = environment_name
+        self._connector_name = connector_name
+
+    @classmethod
+    def from_response_json(cls, json_dict: dict[str, Any]) -> ConfluenceSyncJobConfig:
+        return cls(**humps.decamelize(json_dict))
+
+    @public
+    @property
+    def job_name(self) -> str:
+        """Name of the job, as listed on the Jobs page."""
+        return self._job_name
+
+    @public
+    @property
+    def feature_group_name(self) -> str:
+        """Name of the Delta feature group, version 1, that the job mirrors the pages into; fixed when the job is created."""
+        return self._feature_group_name
+
+    @public
+    @property
+    def path(self) -> str:
+        """Directory the attachments are written to, relative to the project root; fixed when the job is created."""
+        return self._path
+
+    @public
+    @property
+    def spaces(self) -> list[str]:
+        """Keys of the spaces the job copies."""
+        return self._spaces
+
+    @public
+    @property
+    def include_blog_posts(self) -> bool:
+        """Whether blog posts are copied along with pages."""
+        return self._include_blog_posts
+
+    @public
+    @property
+    def include_attachments(self) -> bool:
+        """Whether attachments are written as files."""
+        return self._include_attachments
+
+    @public
+    @property
+    def sync_mode(self) -> str | None:
+        """`INCREMENTAL` or `FULL_LOAD`."""
+        return self._sync_mode
+
+    @public
+    @property
+    def full_refresh_days(self) -> int | None:
+        """Days after which an incremental run fetches every page again, to pick up label and attachment changes."""
+        return self._full_refresh_days
+
+    @public
+    @property
+    def environment_name(self) -> str | None:
+        """Python environment the job runs in."""
+        return self._environment_name
+
+    @public
+    @property
+    def connector_name(self) -> str | None:
+        """Name of the data source the job copies."""
+        return self._connector_name
+
+    def __repr__(self) -> str:
+        return (
+            f"ConfluenceSyncJobConfig(job_name={self._job_name!r}, "
+            f"feature_group_name={self._feature_group_name!r}, spaces={self._spaces!r}, "
+            f"sync_mode={self._sync_mode!r})"
+        )
+
+
+@public
+class ConfluenceConnector(StorageConnector):
+    """A Confluence Cloud site or Confluence Data Center server, read with a token that stays in Hopsworks.
+
+    Confluence Cloud takes the email address of an account and an API token of it: an account's own token, or a scoped token of a service account.
+    Confluence Data Center 7.9 or later takes a personal access token.
+    The token is write-only: reading the data source back returns `credentials_set` instead, and an update without a token keeps the stored one while the deployment, URL and username stay the same.
+
+    Mirror spaces into a Delta feature group with [`sync`][hsfs.storage_connector.ConfluenceConnector.sync], which creates a job that runs on demand, hourly or daily.
+    Everyone who can read that feature group or the attachments directory reads every page and attachment the token could read, whatever page restrictions apply in Confluence.
+
+    Example:
+        ```python
+        fs = project.get_feature_store()
+        confluence = ConfluenceConnector(
+            id=None,
+            name="eng_wiki",
+            featurestore_id=fs.id,
+            deployment="CLOUD",
+            base_url="https://example.atlassian.net",
+            username="sync@example.com",
+            token="...",
+        )
+        confluence.save()
+        job = confluence.sync(spaces=["ENG", "OPS"], schedule="daily")
+        pages = fs.get_feature_group("eng_wiki_pages", version=1)
+        ```
+    """
+
+    type = StorageConnector.CONFLUENCE
+    CLOUD = "CLOUD"
+    DATA_CENTER = "DATA_CENTER"
+    _SERVICE = "confluence"
+    _SYNC_MODES = ("INCREMENTAL", "FULL_LOAD")
+    _MAX_SPACES = 50
+    # Quartz expressions; daily runs at 00:00 UTC.
+    _SCHEDULES = {"hourly": "0 0 * ? * * *", "daily": "0 0 0 * * ? *"}
+
+    def __init__(
+        self,
+        id: int | None,
+        name: str,
+        featurestore_id: int | None,
+        description: str | None = None,
+        deployment: str | None = None,
+        base_url: str | None = None,
+        username: str | None = None,
+        token: str | None = None,
+        cloud_id: str | None = None,
+        credentials_set: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(id, name, description, featurestore_id)
+        self._deployment = deployment
+        self._base_url = base_url
+        self._username = username
+        self._token = token
+        self._cloud_id = cloud_id
+        self._credentials_set = credentials_set
+
+    @public
+    @property
+    def deployment(self) -> str | None:
+        """`CLOUD` or `DATA_CENTER`."""
+        return self._deployment
+
+    @public
+    @property
+    def base_url(self) -> str | None:
+        """URL of the site, such as `https://example.atlassian.net`, or of the Data Center server including its context path."""
+        return self._base_url
+
+    @public
+    @property
+    def username(self) -> str | None:
+        """Email address of the Cloud account the token belongs to; `None` for Data Center."""
+        return self._username
+
+    @public
+    @property
+    def cloud_id(self) -> str | None:
+        """Id of the Cloud site, or `None`.
+
+        Hopsworks records it only when the site refused the token and Hopsworks went through Atlassian's API gateway instead, which scoped and service-account tokens need.
+        """
+        return self._cloud_id
+
+    @public
+    @property
+    def credentials_set(self) -> bool:
+        """Whether a token is stored; the token itself is never returned."""
+        return self._credentials_set
+
+    @public
+    def set_credentials(self, token: str) -> None:
+        """Replace the token sent by the next [`save`][hsfs.storage_connector.StorageConnector.save] or [`update`][hsfs.storage_connector.StorageConnector.update].
+
+        Parameters:
+            token: API token for Cloud, or personal access token for Data Center.
+        """
+        self._token = token
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = super().to_dict()
+        payload.update(
+            {
+                "deployment": self._deployment,
+                "baseUrl": self._base_url,
+                "username": self._username,
+            }
+        )
+        if self._token:
+            payload["token"] = self._token
+        return payload
+
+    def spark_options(self) -> dict[str, Any]:
+        return {}
+
+    def __repr__(self) -> str:
+        return (
+            f"ConfluenceConnector(name={self._name!r}, deployment={self._deployment!r}, "
+            f"base_url={self._base_url!r}, credentials_set={self._credentials_set!r})"
+        )
+
+    def _access(self) -> dict[str, Any]:
+        """The Authorization header and API base URL a sync job reads Confluence with; only data source editors of the feature store's own project get them."""
+        return self._storage_connector_api._get_confluence_access(
+            self._featurestore_id, self._name
+        )
+
+    @public
+    def get_spaces(self, key: str | None = None) -> list[dict[str, Any]]:
+        """Get the spaces the token can read, which a sync can select: team spaces, then personal ones.
+
+        Example:
+            ```python
+            confluence = fs.get_data_source("eng_wiki").storage_connector
+            [space["key"] for space in confluence.get_spaces()]  # ['ENG', 'OPS', '~5ead126e...']
+            ```
+
+        Parameters:
+            key: A space key, to check that one space can be read; without it, every space is listed.
+
+        Returns:
+            One dictionary per space, with its `id`, `key`, `name` and `type`.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: If Confluence refuses the stored token or cannot be reached.
+            hopsworks.client.exceptions.DataSourceException: If the server returns a cursor it returned before, which would list the same spaces forever.
+        """
+        spaces: list[dict[str, Any]] = []
+        cursor = None
+        seen: set[str] = set()
+        while True:
+            page = self._storage_connector_api._get_confluence_spaces(
+                self._featurestore_id, self._name, key, cursor
+            )
+            spaces.extend(page.get("items") or [])
+            cursor = page.get("next")
+            if not cursor:
+                return spaces
+            if cursor in seen:
+                raise DataSourceException(
+                    f"Listing the spaces of {self._name} returned a cursor it had returned before; try again later"
+                )
+            seen.add(cursor)
+
+    @public
+    def sync(
+        self,
+        spaces: str | list[str],
+        feature_group_name: str | None = None,
+        attachments_path: str | None = None,
+        include_blog_posts: bool = True,
+        include_attachments: bool = True,
+        sync_mode: Literal["INCREMENTAL", "FULL_LOAD"] = "INCREMENTAL",
+        full_refresh_days: int = 7,
+        schedule: Literal["hourly", "daily"] | None = None,
+        job_name: str | None = None,
+        environment: str | None = None,
+        start: bool = True,
+    ) -> Job:
+        """Mirror the pages and blog posts of Confluence spaces into a Delta feature group with a job that runs now, hourly or daily.
+
+        The job upserts one row per page or blog post into the feature group, version 1, keyed by `page_id`, with `created_at` as the event time and no partitions.
+        A row holds the page's space, title, place in the page tree (`ancestor_ids`, `ancestor_titles`), labels, authors, version, timestamps, link (`web_url`), the body as Markdown (`body`) and in Confluence's storage format (`body_storage`).
+        Attachments are written as files under `<attachments_path>/<page_id>/<attachment_id>/<version>/<filename>`, and `attachments` lists their full `/Projects/...` paths; a file over 512 MiB is left out and counted in `attachments_skipped`.
+
+        The feature group mirrors what the token can read in the spaces at the last successful run.
+        Every run lists all pages of the spaces, copies the new and changed ones, and removes the rows and files of pages deleted, archived, restricted away from the token or moved out of the spaces.
+        A run that cannot list a space, or every page of one, removes nothing and fails, naming the space; the rows already copied stay until the space is removed from the job.
+        `INCREMENTAL` copies pages whose version changed; a change of labels or attachments alone does not change a page's version, so an incremental run fetches every page again once the last full fetch is older than `full_refresh_days`, or after the job's spaces or options change.
+        `FULL_LOAD` fetches every page on every run.
+        A scheduled run that starts while the previous one is still copying does nothing.
+
+        Calling `sync` again with the same `job_name` updates the job; its feature group and attachments path cannot change.
+
+        Example:
+            ```python
+            confluence = fs.get_data_source("eng_wiki").storage_connector
+            job = confluence.sync(spaces=["ENG"], schedule="daily")
+            pages = fs.get_feature_group("eng_wiki_pages", version=1).read()
+            ```
+
+        Parameters:
+            spaces: Key of a space, or keys of up to 50 spaces; [`get_spaces`][hsfs.storage_connector.ConfluenceConnector.get_spaces] lists them.
+            feature_group_name: Name of the feature group; defaults to `<data source name>_pages`.
+            attachments_path: Directory inside a dataset, relative to the project root, that attachments are written to; defaults to `Resources/confluence/<feature group name>`.
+            include_blog_posts: Whether to copy the spaces' blog posts as well as their pages.
+            include_attachments: Whether to write attachments as files.
+            sync_mode: `INCREMENTAL` or `FULL_LOAD`.
+            full_refresh_days: Days, from 1 to 90, after which an incremental run fetches every page again.
+            schedule: `hourly`, at the top of every hour, or `daily`, at 00:00 UTC; `None` leaves the job's schedule as it is.
+            job_name: Name of the job; defaults to `<data source name>_confluence_sync`.
+            environment: Python environment for a new job; defaults to `python-feature-pipeline`, and an update without it keeps the job's environment.
+            start: Whether to start a run now, without waiting for it.
+
+        Returns:
+            The job, which can be run, scheduled and monitored like any other.
+
+        Raises:
+            ValueError: If `spaces` is empty or holds more than 50 keys, or `sync_mode` or `schedule` is not one of the values above.
+            hopsworks.client.exceptions.RestAPIError: If the backend refuses the job, for example because another sync job already writes to the feature group or the attachments path.
+        """
+        from hopsworks_common.core import job_api
+
+        keys = [spaces] if isinstance(spaces, str) else list(spaces or [])
+        if not keys or len(keys) > self._MAX_SPACES:
+            raise ValueError(
+                f"spaces must hold between 1 and {self._MAX_SPACES} space keys"
+            )
+        mode = getattr(sync_mode, "value", sync_mode).upper()
+        if mode not in self._SYNC_MODES:
+            raise ValueError(f"sync_mode must be one of {', '.join(self._SYNC_MODES)}")
+        if schedule is not None and schedule.lower() not in self._SCHEDULES:
+            raise ValueError(f"schedule must be one of {', '.join(self._SCHEDULES)}")
+        name = job_name or re.sub(
+            r"[^A-Za-z0-9_-]", "_", f"{self._name}_{self._SERVICE}_sync"
+        )
+        body = {
+            "featureGroupName": feature_group_name,
+            "path": attachments_path,
+            "spaces": keys,
+            "includeBlogPosts": include_blog_posts,
+            "includeAttachments": include_attachments,
+            "syncMode": mode,
+            "fullRefreshDays": full_refresh_days,
+            "environmentName": environment,
+        }
+        self._storage_connector_api._put_sync_job(
+            self._featurestore_id, self._name, self._SERVICE, name, body
+        )
+        job = job_api.JobApi().get(name)
+        if start:
+            job.run(await_termination=False)
+        if schedule is not None:
+            job.schedule(cron_expression=self._SCHEDULES[schedule.lower()])
+        return job
+
+    @public
+    def list_sync_jobs(self) -> list[ConfluenceSyncJobConfig]:
+        """List the sync jobs of this data source.
+
+        Returns:
+            One configuration per sync job.
+        """
+        return [
+            ConfluenceSyncJobConfig.from_response_json(job)
+            for job in self._storage_connector_api._get_sync_jobs(
+                self._featurestore_id, self._name, self._SERVICE
+            )
+            or []
+        ]
+
+    @public
+    def get_sync_job(self, job_name: str) -> ConfluenceSyncJobConfig:
+        """Get the configuration of one sync job of this data source.
+
+        Parameters:
+            job_name: Name of the sync job.
+
+        Returns:
+            The job's configuration.
+        """
+        return ConfluenceSyncJobConfig.from_response_json(
+            self._storage_connector_api._get_sync_job_config(
+                self._featurestore_id, self._name, self._SERVICE, job_name
+            )
+        )
+
+    @public
+    def delete_sync_job(self, job_name: str) -> None:
+        """Delete a sync job of this data source, with its schedule; the copied pages and files stay.
+
+        Parameters:
+            job_name: Name of the sync job.
+        """
+        self._storage_connector_api._delete_sync_job_config(
+            self._featurestore_id, self._name, self._SERVICE, job_name
+        )
 
 
 @public
