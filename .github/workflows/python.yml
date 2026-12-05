@@ -201,6 +201,54 @@ jobs:
       - name: Run Pytest suite
         run: pytest python/tests
 
+  native:
+    name: Native Kafka encoder
+    needs: lint_stylecheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v7
+      - name: Copy README
+        run: cp README.md python/
+
+      - uses: actions/setup-python@v7
+        name: Setup Python
+        with:
+          python-version: "3.13"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.0
+        with:
+          enable-cache: false
+          activate-environment: true
+          working-directory: python
+
+      - name: Install the latest stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
+          rustup default stable
+
+      - name: Check the locked crates against the RustSec advisories
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit --file rust/Cargo.lock
+
+      - name: Rust format, lints and tests
+        run: |
+          cargo fmt --manifest-path rust/Cargo.toml --check
+          cargo clippy --manifest-path rust/Cargo.toml --features python --all-targets -- -D warnings
+          cargo test --manifest-path rust/Cargo.toml
+
+      - name: Install dependencies and hopsworks-native
+        run: |
+          uv sync --extra dev --project python --reinstall-package hopsworks
+          uv pip install ./rust
+
+      # The parity tests compare the native encoding with the fastavro loop of this commit.
+      - name: Run the Kafka insert tests
+        run: pytest python/tests/core/test_kafka_engine_native.py python/tests/core/test_kafka_engine.py python/tests/engine/test_python.py python/tests/core/test_vector_server_native.py python/tests/core/test_vector_server.py python/tests/core/test_online_store_rest_client_engine.py
+
   unit_tests_no_opt:
     name: Unit Tests (No Optional Dependencies)
     needs: lint_stylecheck
