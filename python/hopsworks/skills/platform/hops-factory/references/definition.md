@@ -11,6 +11,7 @@ The cluster refuses a definition that breaks a rule below, and `hops factory val
 | `title` | yes | text, at most 255 |
 | `description` | no | text |
 | `chat` | no | text: what the requirements chat beside the form asks about and suggests, in prose; it is added to the chat's instructions and takes precedence over them |
+| `requires` | no | what the factory needs of the cluster, a list of `platform_intelligence`: where an administrator has not set up Platform Intelligence, the Factory greys the factory out and Hopsworks refuses to register a new system of it (error code `150132`); a clone keeps it |
 | `form.sections` | yes | a non-empty list |
 | `phases` | yes | a non-empty list |
 | `build` | yes | `builtin` or `instructions` |

@@ -141,8 +141,8 @@ The app records the `documents` pipeline too when it creates the documents job f
    - a `path` that exists in the project: a directory when the item says `dir: true`, else a file, and in the older shape either;
    - a kind: `kind` `glossary`, `guide`, `both` or `other`, or in the older shape `kinds` `[glossary]`, `[guide]` or both, since the app and every job refuse an `ontology.yaml` entry without one;
    - patterns below its directory, as Hopsworks and the app check them: none empty, longer than 200 characters, holding a control character, absolute, or with a `..` part;
-   - a plain project path, such as `Resources/wwi_documents`: not starting with `Projects/`, and with no `:`, `%`, backslash, control character, or empty, `.` or `..` part;
-   - a place the documents job may read: not `$SYSTEM_DIR` itself, nor its `relate`, `chats`, `analytics` or `dashboard` directory or anything under them, which hold the system's graph, chats and analytics, nor a directory read with its subdirectories that holds `$SYSTEM_DIR`, and not another member's home under `Users/`, since the job reads as you and every Data owner and Data scientist of the project searches the passages; another directory of the system's, such as `$SYSTEM_DIR/wwi_documents`, may be read.
+   - a path written as the project's datasets name it, such as `Resources/wwi_documents`: relative to the project, with no empty, `.` or `..` part, no first part `Projects`, and no `:`, `%`, backslash or control character;
+   - a place the app and the documents job may read, which they refuse otherwise, the job failing its run on a refused entry and reading none of its files: not `Users` itself, nor another member's home under `Users/`, since the app and the job run as you, the system's owner, and every Data owner and Data scientist of the project searches the passages; not `$SYSTEM_DIR` itself, recursive or not, nor anything at or under its `relate`, `chats`, `analytics` or `dashboard` directory, which hold the system's graph, chats and analytics; and not a directory read with its subdirectories that holds `$SYSTEM_DIR`; another directory of the system's, such as `$SYSTEM_DIR/wwi_documents`, may be read.
 
    Set `reqs` `unmet` naming each item that fails.
    Then estimate, from each file's size, the passages a first documents run embeds, which with the embedding model on CPU is the job's cost by far, and how long that takes at the embedding rates the job itself uses:
@@ -870,7 +870,7 @@ sources: {status: met, tables: <n>}
 ## documents
 
 Without `requirements.documents` there is nothing to do: set the phase `skipped`.
-A system that gains documents later runs this phase then, or gets them from the app's **Data** view, where a Data owner adds files for indexing: the app writes their entries into `ontology.yaml`, creates the documents job from the ingest job's configuration when the system has none, schedules it half an hour after ingest, records it in `system.yaml`, and starts it.
+A system that gains documents later runs this phase then, or gets them from the app's **Data** view, where a Data owner adds files for indexing: the app writes their entries into `ontology.yaml`, creates the documents job from the ingest job's configuration when the system has none, schedules it half an hour after ingest, also across midnight for a daily or weekly ingest (23:45 gives 00:15 the next day), records it in `system.yaml`, and starts it; a cadence it cannot follow is a setup error the app shows, and the job is then created without a schedule.
 
 The `<slug>-documents` job reads the files of `ontology.yaml`'s `documents` entries through the dataset API, as the member who runs it:
 

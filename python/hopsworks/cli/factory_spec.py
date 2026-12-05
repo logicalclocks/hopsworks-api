@@ -78,6 +78,9 @@ MAX_PATTERN = 200
 CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 # Blocks of system.yaml a phase cannot be named after.
 RESERVED_PHASES = ("system", "factory", "schema_version")
+# What a definition's `requires` can name: its systems start only where the cluster has it.
+PLATFORM_INTELLIGENCE = "platform_intelligence"
+REQUIREMENTS = (PLATFORM_INTELLIGENCE,)
 
 
 class _UniqueKeyLoader(yaml.SafeLoader):
@@ -165,6 +168,15 @@ def problems(doc: dict) -> list[str]:
     if "chat" in doc and not isinstance(doc["chat"], str):
         found.append(
             "chat must be text: what the requirements chat asks about, in prose."
+        )
+    requires = doc.get("requires")
+    if requires is not None and (
+        not isinstance(requires, list) or any(r not in REQUIREMENTS for r in requires)
+    ):
+        found.append(
+            "requires must be a list of what the factory needs of the cluster: "
+            + ", ".join(REQUIREMENTS)
+            + "."
         )
     ids = _check_form(doc.get("form"), "form", False, found)
     _check_phases(doc.get("phases"), found)

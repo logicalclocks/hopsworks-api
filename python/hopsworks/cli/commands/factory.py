@@ -432,6 +432,7 @@ def factory_run(
             f"no system {slug!r} under {Path.cwd()}; leave SLUG out to build a new one"
         )
     spec = definition["spec"]
+    _check_requires(name, spec)
     chosen = _preset(spec, preset)
     data = (
         _read_answers(answers)
@@ -441,6 +442,38 @@ def factory_run(
     if chosen:
         data = {**data, **(chosen.get("fixed") or {})}
     create_system(ctx, definition, data, not no_launch)
+
+
+# Hopsworks' answer to registering a new system of a factory that needs Platform Intelligence where it is not set up.
+NEEDS_PLATFORM_INTELLIGENCE = 150132
+
+
+def _needs_platform_intelligence(name: str) -> str:
+    return (
+        f"the factory {name} needs Platform Intelligence, which is not set up on this cluster: "
+        "a cluster administrator names a model of the LLM gateway in platform_intelligence_llm_model "
+        "(`hops datasource platform-intelligence` says whether it is on)"
+    )
+
+
+def _check_requires(name: str, spec: dict) -> None:
+    """Refuse a new system, before asking anything, of a factory that needs what the cluster does not offer.
+
+    Where the cluster cannot say, Hopsworks decides when the system registers.
+    """
+    from hopsworks_common.client import exceptions
+    from hopsworks_common.core import variable_api
+
+    if factory_spec.PLATFORM_INTELLIGENCE not in (spec.get("requires") or []):
+        return
+    try:
+        enabled = variable_api.VariableApi()._get_variable(
+            "platformIntelligenceEnabled"
+        )
+    except exceptions.RestAPIError:
+        return
+    if str(enabled).strip().lower() != "true":
+        raise click.ClickException(_needs_platform_intelligence(name))
 
 
 def _recorded(slug: str | None) -> Path | None:
@@ -1073,6 +1106,8 @@ def _create_own(
     try:
         mlsystem.register(ctx, target, slug, name)
     except Exception as exc:  # noqa: BLE001 - the system is recorded either way
+        if getattr(exc, "error_code", None) == NEEDS_PLATFORM_INTELLIGENCE:
+            raise click.ClickException(_needs_platform_intelligence(name)) from exc
         output.warn(
             f"Not registered in the project's Factory ({exc}); run `hops factory system register {shlex.quote(str(target))} --factory {name}`."
         )

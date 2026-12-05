@@ -860,6 +860,84 @@ def test_run_asks_for_files_and_a_semantic_project(tmp_path, monkeypatch, logged
     }
 
 
+def test_a_factory_can_require_platform_intelligence():
+    needs = PICKER.replace("title:", "requires: [platform_intelligence]\ntitle:", 1)
+    assert factory_spec.text_problems(needs) == []
+    for wrong in ("[github]", "platform_intelligence"):
+        assert any(
+            "requires must be a list" in p
+            for p in factory_spec.text_problems(
+                needs.replace("[platform_intelligence]", wrong)
+            )
+        )
+
+
+@pytest.mark.parametrize(("enabled", "refused"), [("false", True), ("true", False)])
+def test_a_factory_that_needs_platform_intelligence_runs_only_where_it_is_set_up(
+    tmp_path, monkeypatch, logged_in, enabled, refused
+):
+    from hopsworks_common.core import variable_api
+
+    _recording(monkeypatch, tmp_path)
+    needs = PICKER.replace("title:", "requires: [platform_intelligence]\ntitle:", 1)
+    monkeypatch.setattr(
+        factory_api, "_get", lambda name, version=None: _definition(needs)
+    )
+    asked = []
+    monkeypatch.setattr(
+        variable_api,
+        "VariableApi",
+        lambda: SimpleNamespace(
+            _get_variable=lambda name: asked.append(name) or enabled
+        ),
+    )
+
+    done = CliRunner().invoke(
+        cli,
+        ["factory", "run", "doc-picker", "--no-launch"],
+        input="\n".join(["wwi-docs", "n", "y", ""]) + "\n",
+    )
+
+    assert asked == ["platformIntelligenceEnabled"]
+    if refused:
+        assert done.exit_code != 0
+        assert "needs Platform Intelligence, which is not set up" in done.output
+        assert "Name" not in done.output
+        assert not (tmp_path / "wwi-docs").exists()
+    else:
+        assert done.exit_code == 0, done.output
+        assert (tmp_path / "wwi-docs" / "system.yaml").is_file()
+
+
+def test_hopsworks_refusing_the_registration_is_said_in_plain_words(
+    tmp_path, monkeypatch, logged_in
+):
+    _recording(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        factory_api, "_get", lambda name, version=None: _definition(PICKER)
+    )
+
+    class Refused(Exception):
+        error_code = factory.NEEDS_PLATFORM_INTELLIGENCE
+
+    def refuse(ctx, target, name=None, factory=None):
+        raise Refused("Metadata operation error: error code: 150132")
+
+    monkeypatch.setattr(mlsystem, "register", refuse)
+    done = CliRunner().invoke(
+        cli,
+        ["factory", "run", "doc-picker", "--no-launch"],
+        input="\n".join(["wwi-docs", "n", "y", ""]) + "\n",
+    )
+
+    assert done.exit_code != 0
+    assert (
+        "the factory doc-picker needs Platform Intelligence, which is not set up"
+        in done.output
+    )
+    assert "Metadata operation error" not in done.output
+
+
 OLDER = {
     "slug": "wwi-docs",
     "documents": [
