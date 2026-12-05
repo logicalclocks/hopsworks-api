@@ -361,6 +361,7 @@ def test_insert_hands_the_sdk_an_embedding_of_its_declared_type(
 @pytest.mark.parametrize(
     ("feature_type", "cell", "kept"),
     [
+        ("array<double>", [1, 0.5], [1.0, 0.5]),
         ("array<double>", [1, None, 0.5], [1.0, None, 0.5]),
         ("array<bigint>", [9007199254740993, None], [9007199254740993, None]),
         ("array<string>", ["a", None], ["a", None]),
@@ -388,6 +389,9 @@ def test_insert_hands_the_sdk_other_arrays_of_their_declared_type(
         ("[1, 2", "Expecting"),
         (3, "3 is not an array"),
         (["a"], "'a'"),
+        ([1, True], "True is not a number"),
+        ([1, 3.5e38], "3.5e+38 is out of range for float32"),
+        ([10**400], "int too large to convert to float"),
     ],
 )
 def test_insert_refuses_a_value_that_is_no_float_array(fg, cell, reason):
@@ -398,6 +402,19 @@ def test_insert_refuses_a_value_that_is_no_float_array(fg, cell, reason):
     assert "Column 'emb' does not hold array<float> values" in result.output
     assert reason in result.output
     fg.insert.assert_not_called()
+
+
+@pytest.mark.parametrize("feature_type", ["array<float>", "array<double>"])
+def test_insert_converts_a_vector_of_plain_numbers_whole(fg, monkeypatch, feature_type):
+    """Element by element, an embedding of hundreds of elements a row takes seconds a thousand rows."""
+    from hopsworks.cli.commands import fg as fg_commands
+
+    fg.columns = [Feature("emb", feature_type)]
+    fg.insert.return_value = (None, None)
+    monkeypatch.setattr(fg_commands, "_float_in", None)
+    result = invoke("fg", "insert", "txn", input=json.dumps([{"emb": [1, 0.5]}]))
+    assert result.exit_code == 0, result.output
+    assert list(fg.insert.call_args.args[0]["emb"][0]) == [1.0, 0.5]
 
 
 def test_insert_refuses_a_vector_of_another_dimension_than_its_embedding(fg):

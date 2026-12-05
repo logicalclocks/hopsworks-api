@@ -1044,6 +1044,9 @@ def _array(value: Any, element_type: str, epoch_unit: str | None) -> Any:
         value = value.tolist()
     if not isinstance(value, list):
         raise ValueError(f"{_written(value)} is not an array")
+    vector = _float_vector(value, element_type)
+    if vector is not None:
+        return vector
     elements = _as_feature_type(
         pd.Series(value, dtype=object), element_type, epoch_unit
     )
@@ -1053,6 +1056,30 @@ def _array(value: Any, element_type: str, epoch_unit: str | None) -> Any:
     if any(element is None for element in value):
         raise ValueError(f"an array<{element_type}> holds no null")
     return np.asarray(elements, dtype=dtype)
+
+
+def _float_vector(value: list[Any], element_type: str) -> Any:
+    """`value` as an array<float> or array<double> value in one NumPy conversion, when it holds only numbers its type holds.
+
+    An embedding of hundreds of elements a row would otherwise take seconds a thousand rows.
+    None for any other value, which `_array` converts element by element, naming the element it refuses.
+    """
+    import numpy as np  # noqa: PLC0415 - numpy import cost is high
+
+    dtype = {"float": "float32", "double": "float64"}.get(element_type)
+    if dtype is None:
+        return None
+    # Exact types, as a bool is an int, and `_float_in` refuses it.
+    if not all(type(element) in (int, float, _JsonFloat) for element in value):
+        return None
+    try:
+        with np.errstate(over="ignore"):
+            vector = np.asarray(value, dtype=dtype)
+    except OverflowError:
+        return None
+    if not np.isfinite(vector).all():
+        return None
+    return vector if element_type == "float" else vector.tolist()
 
 
 def _as_times(texts: Any, feature_type: str) -> Any:

@@ -465,7 +465,7 @@ def _with_shortest_floats(frame: Any) -> Any:
 
 
 def _with_nested_as_json(frame: Any) -> Any:
-    """`frame` with each array, map or struct as its JSON text, which a CSV cell holds and `hops fg insert` reads back.
+    """`frame` with each array, map or struct as its JSON text, which a CSV cell holds, and from which `hops fg insert` reads an array back.
 
     Left to pandas, a NumPy array is written as NumPy prints it, which wraps and elides a long vector.
     """
