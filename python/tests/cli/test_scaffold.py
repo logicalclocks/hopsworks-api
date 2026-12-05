@@ -244,3 +244,23 @@ def test_setup_stops_pointing_once_the_skills_are_there(tmp_path, capsys):
 
     setup_mod._suggest_skills_install(tmp_path)
     assert "hops skills install" not in capsys.readouterr().err
+
+
+def test_upgrade_refreshes_old_text_digests_and_preserves_binary_edits(tmp_path):
+    import hashlib
+
+    old = tmp_path / "guide.md"
+    old.write_bytes(b"old\r\n")
+    manifest = tmp_path / scaffold.MANIFEST_PATH
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(
+        json.dumps(
+            {"version": 1, "files": {"guide.md": hashlib.sha256(b"old\n").hexdigest()}}
+        )
+    )
+
+    files = {"guide.md": b"new\n", "asset": b"\x00\r\n"}
+    assert scaffold.scaffold(tmp_path, files).refreshed == ["guide.md"]
+    assert old.read_bytes() == b"new\n"
+    (tmp_path / "asset").write_bytes(b"\x00\n")
+    assert scaffold.scaffold(tmp_path, files).kept == ["asset"]

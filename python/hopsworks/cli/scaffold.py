@@ -151,14 +151,14 @@ def scaffold(
             digest = "bytes:" + digest
         if not target.exists():
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(data)
+            _write_content(target, content)
             result.written.append(rel)
         else:
             current = target.read_bytes()
             if _matches_digest(current, digest):
                 pass
             elif force or _matches_digest(current, recorded.get(rel)):
-                target.write_bytes(data)
+                _write_content(target, content)
                 result.refreshed.append(rel)
             else:
                 result.kept.append(rel)
@@ -188,6 +188,13 @@ def scaffold(
 
     _write_manifest(manifest_file, written_digests)
     return result
+
+
+def _write_content(path: Path, content: str | bytes) -> None:
+    if isinstance(content, str):
+        path.write_text(content, encoding="utf-8")
+    else:
+        path.write_bytes(content)
 
 
 def _matches_digest(data: bytes, digest: str | None) -> bool:
