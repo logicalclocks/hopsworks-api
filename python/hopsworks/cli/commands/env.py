@@ -102,11 +102,11 @@ def env_libraries(ctx: click.Context, env_name: str, diff: bool) -> None:
         )
     except Exception as exc:  # noqa: BLE001 - SDK raises a mix of types
         raise click.ClickException(f"Could not list '{env_name}': {exc}") from exc
-    local = {
-        _canonical(d.metadata["Name"]): d.version
-        for d in metadata.distributions()
-        if d.metadata["Name"]
-    }
+    local: dict[str, str] = {}
+    for dist in metadata.distributions():
+        if dist.metadata["Name"]:
+            # The first of two installs of a library is the one Python imports.
+            local.setdefault(_canonical(dist.metadata["Name"]), dist.version)
     rows = [
         {
             "library": item["library"],

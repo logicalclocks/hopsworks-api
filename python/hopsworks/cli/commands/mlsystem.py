@@ -13,13 +13,17 @@ from __future__ import annotations
 
 import contextlib
 import os
+import shlex
 import subprocess
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote, unquote
 
 import click
-from hopsworks.cli import output, session, versions
+from hopsworks.cli import output, session
+from hopsworks_common.client.exceptions import RestAPIError
 
 
 def hopsfs_mount() -> Path | None:
@@ -32,12 +36,36 @@ def hopsfs_mount() -> Path | None:
     return home.parent.parent if home.parent.name == "Users" else None
 
 
+# The registry stores the origin URL with a fragment identifying the system's subdirectory.
+_GIT_DIRECTORY = "#hopsworks-path=/"
+
+
+def _git_root(path: Path) -> Path | None:
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(path), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except OSError:  # No git installed, as is common on Windows.
+        return None
+    return Path(result.stdout.strip()).resolve() if result.returncode == 0 else None
+
+
+def _entry_slug(entry: dict) -> str:
+    location = str(entry.get("pathToCode") or "")
+    _, marker, relative = location.partition(_GIT_DIRECTORY)
+    return (unquote(relative) if marker else location).rstrip("/").rsplit("/", 1)[-1]
+
+
 def code_location(path: Path, project: str | None = None) -> str:
     """Where a system's code is, as the registry stores it.
 
     A directory under the Hopsworks terminal's HopsFS mount becomes its HopsFS path
     (``/Projects/<project>/...``); any other directory becomes the URL of its Git
-    repository's ``origin``.
+    repository's ``origin``, with the relative directory in the fragment for a nested system.
 
     Args:
         path: The system's directory.
@@ -67,17 +95,27 @@ def code_location(path: Path, project: str | None = None) -> str:
                     "cannot tell which project this HopsFS mount belongs to"
                 )
             return f"/Projects/{name}/{relative.as_posix()}"
-    origin = subprocess.run(
-        ["git", "-C", str(resolved), "remote", "get-url", "origin"],
-        capture_output=True,
-        text=True,
-        check=False,
-    ).stdout.strip()
+    try:
+        origin = subprocess.run(
+            ["git", "-C", str(resolved), "remote", "get-url", "origin"],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        ).stdout.strip()
+    except OSError:  # No git installed, as is common on Windows.
+        origin = ""
     if not origin:
         raise click.ClickException(
             f"{resolved} is neither in the project's HopsFS nor in a Git repository with an origin"
         )
-    return origin
+    root = _git_root(resolved)
+    if root is None:
+        raise click.ClickException(f"cannot find the Git work tree for {resolved}")
+    relative = resolved.relative_to(root)
+    if relative == Path("."):
+        return origin
+    return origin.rstrip("/") + _GIT_DIRECTORY + quote(relative.as_posix())
 
 
 def register(
@@ -106,13 +144,55 @@ def register(
         factory is not None and recorded.get("name") not in (None, factory)
     ):
         recorded = {}
+    location = code_location(path, getattr(project, "name", None))
+    if _GIT_DIRECTORY in location:
+        name = path.resolve().name if name is None else name
+    if not location.startswith("/Projects/"):
+        location = _registered_git_location(location, name)
     return ml_system_api._register(
-        code_location(path, getattr(project, "name", None)),
+        location,
         name,
         factory or recorded.get("name"),
         factory_version=recorded.get("version"),
         factory_digest=recorded.get("digest"),
     )
+
+
+def _same_origin(left: str, right: str) -> bool:
+    from hopsworks.cli import teardown
+
+    if left.rstrip("/") == right.rstrip("/"):
+        return True
+    return teardown.same_repository(
+        teardown.git_repository(left), teardown.git_repository(right)
+    )
+
+
+def _registered_git_location(location: str, name: str | None) -> str:
+    """Reuse the stored clone URL and prevent ambiguous legacy registrations."""
+    from hopsworks_common.core import ml_system_api
+
+    origin, nested, relative = location.partition(_GIT_DIRECTORY)
+    legacy = None
+    for entry in ml_system_api._list():
+        stored = str(entry.get("pathToCode") or "")
+        remote, marker, directory = stored.partition(_GIT_DIRECTORY)
+        if not _same_origin(origin, remote):
+            continue
+        if (marker, directory) == (nested, relative):
+            return stored
+        if nested and not marker and entry.get("name") == name:
+            legacy = entry
+    if legacy is not None:
+        # The registry keys an entry by its path, so the entry cannot be given its subdirectory in place.
+        raise click.ClickException(
+            f"Registry entry {legacy['id']} names {name!r} for the whole repository, as "
+            "older versions of the CLI registered it, so it cannot tell which directory "
+            "is this system. If it is this one, remove it with "
+            f"`hops factory system remove {legacy['id']}` and retry, which registers "
+            "this directory; otherwise register this one under another name."
+        )
+    return location
 
 
 def _when(value):
@@ -210,7 +290,7 @@ def _find(system: str) -> dict:
         in (
             str(s.get("id")),
             s.get("name"),
-            str(s.get("pathToCode") or "").rstrip("/").rsplit("/", 1)[-1],
+            _entry_slug(s),
         )
     ]
     if not matches:
@@ -232,23 +312,290 @@ def _local_dir(entry: dict) -> Path | None:
     return mount / found[3]
 
 
-def _other_docs(entry: dict) -> dict[str, dict]:
-    """The system.yaml of every other registered system, by slug; empty for one whose code this terminal cannot read."""
+def _directory_slug(directory: Path) -> str:
+    """The slug a system names its assets with: its directory's name.
+
+    A root directory has none, and an empty slug would make every name look like the system's.
+    """
+    if not directory.name:
+        raise click.ClickException(
+            f"{directory} has no name to tell the system's assets by; "
+            "move the system into a directory of its own"
+        )
+    return directory.name
+
+
+def _checkout_root(
+    entry: dict, directory: Path | None
+) -> tuple[str, Path | None, tuple[str, str, str] | None]:
+    """The system's registered origin, and the local checkout and repository other systems may share."""
+    from hopsworks.cli import teardown
+
+    origin = str(entry.get("pathToCode") or "").partition(_GIT_DIRECTORY)[0]
+    if not directory or origin.startswith("/Projects/"):
+        return origin, None, None
+    root = _git_root(directory)
+    repository = teardown.git_repository(origin) if root else None
+    return origin, root, repository
+
+
+def _same_repository(
+    other_origin: str, origin: str, repository: tuple[str, str, str] | None
+) -> bool:
+    from hopsworks.cli import teardown
+
+    if other_origin.rstrip("/") == origin.rstrip("/"):
+        return True
+    # Only the same repository is read from this checkout: one that may be it on a host that ignores case may also be another.
+    return teardown.same_repository(teardown.git_repository(other_origin), repository)
+
+
+def _peer_directory(
+    other: dict,
+    root: Path | None,
+    origin: str,
+    repository: tuple[str, str, str] | None,
+) -> Path | None:
+    """Where another system's code is: in the shared checkout when it is in the same repository, else in HopsFS."""
+    location = str(other.get("pathToCode") or "")
+    other_origin, marker, relative = location.partition(_GIT_DIRECTORY)
+    if root is None or not _same_repository(other_origin, origin, repository):
+        return _local_dir(other)
+    candidate = (root / unquote(relative)).resolve() if marker else root
+    if candidate == root or root in candidate.parents:
+        return candidate
+    return _local_dir(other)
+
+
+@dataclass(frozen=True)
+class _Committed:
+    """A system.yaml as a commit of a checkout holds it."""
+
+    root: Path
+    ref: str
+    path: str
+
+    def __str__(self) -> str:
+        return f"{self.ref}:{self.path}"
+
+
+def _manifest_of(
+    other: dict,
+    other_directory: Path | None,
+    root: Path | None = None,
+    project: str | None = None,
+) -> Path | _Committed | str | None:
+    """Where another system's system.yaml is: committed in this checkout, here, in HopsFS, or None where it cannot be read.
+
+    In this checkout the work tree may hold another branch's copy, so it is read only when no commit holds one.
+    A commit of a build in another project, on a branch of the same name, holds that build's copy, so it is passed over.
+    """
+    in_checkout = (
+        root is not None
+        and other_directory is not None
+        and (other_directory == root or root in other_directory.parents)
+    )
+    if in_checkout:
+        committed = _committed_manifests(root, other_directory, project)
+        if committed:
+            return next((c for c in committed if _built_in(c, project)), None)
+    if other_directory is not None:
+        return other_directory / "system.yaml"
+    location = str(other.get("pathToCode") or "").rstrip("/")
+    return f"{location}/system.yaml" if location.startswith("/Projects/") else None
+
+
+def _committed_manifests(
+    root: Path, directory: Path, project: str | None
+) -> list[_Committed]:
+    """Where the system.yaml of the system in `directory` is committed in the checkout at `root`, the likeliest first.
+
+    The Factory gives each system its own branch, `hops/<slug>`, or `hops/<slug>-<project>` when a build in another project has that one, and later `hops/<slug>/<date>-<instruction>` beside it.
+    So the work tree may hold another branch's copy of it, or none.
+    The newest of the system's branches holds its system.yaml; once they are merged and gone, the default branch does: the remote's, or `main` in a repository without a remote.
+    """
+    path = (directory / "system.yaml").relative_to(root).as_posix()
+    branches = [f"hops/{directory.name}"]
+    if project:
+        branches.append(f"hops/{directory.name}-{project}")
+    own = [
+        f"refs/{place}/{branch}{below}"
+        for place in ("heads", "remotes/*")
+        for branch in branches
+        for below in ("", "/*")
+    ]
+    found = []
+    for patterns in (own, ["refs/remotes/origin/HEAD", "refs/heads/main"]):
+        for ref in _git_lines(
+            root,
+            "for-each-ref",
+            "--sort=-committerdate",
+            "--format=%(refname)",
+            *patterns,
+        ):
+            if _git_lines(root, "cat-file", "-t", f"{ref}:{path}") == ["blob"]:
+                found.append(_Committed(root, ref, path))
+    return found
+
+
+def _built_in(manifest: _Committed, project: str | None) -> bool:
+    """Whether the committed system.yaml is of a build in `project`, as its `system.target.project` records; one that records none may be."""
     import yaml
+
+    if project is None:
+        return True
+    try:
+        doc = yaml.safe_load(_read_manifest(manifest) or "")
+    except (subprocess.CalledProcessError, UnicodeError, yaml.YAMLError):
+        # The peer's read of it reports what is wrong.
+        return True
+    block = (doc.get("system") or doc.get("layer")) if isinstance(doc, dict) else None
+    target = block.get("target") if isinstance(block, dict) else None
+    recorded = target.get("project") if isinstance(target, dict) else None
+    return recorded in (None, project)
+
+
+def _git_lines(root: Path, *args: str) -> list[str]:
+    """The lines git prints for `args` in the checkout at `root`, none when it fails."""
+    result = subprocess.run(
+        ["git", "-C", str(root), *args],
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    return result.stdout.splitlines() if result.returncode == 0 else []
+
+
+def _read_manifest(manifest: Path | _Committed | str) -> str | None:
+    """The text of `manifest`, committed in a checkout, a local file or a HopsFS one read through the REST API; None when there is none."""
+    from hopsworks.cli import teardown
+    from hopsworks_common.core import dataset_api
+
+    if isinstance(manifest, _Committed):
+        result = subprocess.run(
+            ["git", "-C", str(manifest.root), "show", str(manifest)],
+            capture_output=True,
+            check=True,
+        )
+        return result.stdout.decode("utf-8")
+    if isinstance(manifest, Path):
+        try:
+            return manifest.read_text("utf-8")
+        except FileNotFoundError:
+            return None
+    try:
+        found = dataset_api.DatasetApi().read_content(manifest)
+    except RestAPIError as exc:
+        if teardown._missing(exc):
+            return None
+        raise
+    return None if found is None else found.content.decode("utf-8")
+
+
+def _peer_doc(
+    other: dict,
+    slug: str,
+    other_directory: Path | None,
+    removing: Path | None,
+    root: Path | None = None,
+    project: str | None = None,
+) -> dict | None:
+    """Another system's system.yaml, None when there is none to read.
+
+    Refuses when the directory being removed holds that system, or when its system.yaml cannot be read.
+    """
+    import yaml
+
+    if (
+        other_directory is not None
+        and removing is not None
+        and other_directory.resolve().is_relative_to(removing)
+    ):
+        raise click.ClickException(
+            f"{removing} also holds the registered system {other.get('name') or slug} "
+            f"(id {other.get('id')}) at {other_directory}."
+        )
+    manifest = _manifest_of(other, other_directory, root, project)
+    if manifest is None:
+        return None
+    try:
+        text = _read_manifest(manifest)
+        doc = None if text is None else yaml.safe_load(text)
+    except (
+        OSError,
+        UnicodeError,
+        yaml.YAMLError,
+        RestAPIError,
+        subprocess.CalledProcessError,
+    ) as exc:
+        raise click.ClickException(
+            f"Cannot verify the assets of {slug} (id {other.get('id')}): "
+            f"cannot read {manifest}: {exc}"
+        ) from exc
+    if text is not None and not isinstance(doc, dict):
+        raise click.ClickException(
+            f"Cannot verify the assets of {slug} (id {other.get('id')}): "
+            f"expected a mapping in {manifest}."
+        )
+    return doc
+
+
+def _peer_slug(other: dict, doc: dict | None, other_directory: Path | None) -> str:
+    """The slug another system names its assets with.
+
+    As its system.yaml records it, else its directory's name, else its repository's (`hops-<slug>`).
+    """
+    block = (doc or {}).get("system") or (doc or {}).get("layer")
+    recorded = block.get("slug") if isinstance(block, dict) else None
+    if isinstance(recorded, str) and recorded:
+        return recorded
+    if other_directory is not None:
+        return other_directory.name
+    return _entry_slug(other).removesuffix(".git").removeprefix("hops-")
+
+
+def _other_systems(
+    entry: dict,
+    directory: Path | None = None,
+    *,
+    removing_code: bool = False,
+    project: str | None = None,
+) -> dict[str, tuple[str, dict | None]]:
+    """The registered origin of each other system, and its system.yaml as built in `project`, None where it cannot be found."""
     from hopsworks_common.core import ml_system_api
 
-    docs: dict[str, dict] = {}
+    origin, root, repository = _checkout_root(entry, directory)
+    removing = directory.resolve() if directory and removing_code else None
+    peers: dict[str, tuple[str, dict | None]] = {}
     for other in ml_system_api._list():
         if other.get("id") == entry.get("id"):
             continue
-        slug = str(other.get("pathToCode") or "").rstrip("/").rsplit("/", 1)[-1]
-        directory = _local_dir(other)
-        doc: dict = {}
-        if directory is not None:
-            with contextlib.suppress(OSError, yaml.YAMLError):
-                doc = yaml.safe_load((directory / "system.yaml").read_text("utf-8"))
-        docs[slug] = doc if isinstance(doc, dict) else {}
-    return docs
+        other_origin = str(other.get("pathToCode") or "").partition(_GIT_DIRECTORY)[0]
+        other_directory = _peer_directory(other, root, origin, repository)
+        doc = _peer_doc(
+            other, _entry_slug(other), other_directory, removing, root, project
+        )
+        slug = _peer_slug(other, doc, other_directory)
+        key = slug if slug not in peers else f"{slug} (id {other.get('id')})"
+        peers[key] = other_origin, doc
+    return peers
+
+
+def _docs_of(peers: dict[str, tuple[str, dict | None]]) -> dict[str, dict | None]:
+    return {slug: doc for slug, (_, doc) in peers.items()}
+
+
+def _other_docs(
+    entry: dict,
+    directory: Path | None = None,
+    *,
+    removing_code: bool = False,
+    project: str | None = None,
+) -> dict[str, dict | None]:
+    return _docs_of(
+        _other_systems(entry, directory, removing_code=removing_code, project=project)
+    )
 
 
 @system_group.command("remove")
@@ -307,7 +654,7 @@ def _authored(project: Any, planned: list) -> list[str]:
 )
 @click.option(
     "--path",
-    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    type=click.Path(exists=True, file_okay=False, resolve_path=True, path_type=Path),
     help="The system's directory, when its code is not in this project's HopsFS.",
 )
 @click.option("--yes", is_flag=True, help="Skip the confirmation prompt.")
@@ -322,14 +669,11 @@ def system_delete(
 ) -> None:
     """Delete SYSTEM (an id, name or slug): its registry entry, and with --assets what it created.
 
-    An analytics layer's assets are its jobs and tables, never the tables it
-    reads, and its directory. Any other system's assets are read from its
-    system.yaml and deleted downstream first, skipping any already gone; the
-    run stops at the first failure. Then the
-    repository (with --repo; only the system's branch when the repository holds
-    other builds), the code directory and the registry entry, so after a failure
-    the system is still listed and the same command can be run again. Without
-    --assets only the registry entry goes and the code is kept.
+    An analytics layer's assets are the jobs and tables it created, its deployed semantic project and app, and its directory.
+    Any other system's assets are read from its system.yaml and deleted downstream first, skipping any already gone; the run stops at the first failure.
+    Then the repository (with --repo; only the system's branch when the repository holds other builds), the code directory and the registry entry are deleted, so after a failure the system is still listed and the same command can be run again.
+    While the system.yaml of another registered system cannot be read, its feature groups, feature views and data sources are kept, and so are the repository, the code and the registry entry that record them.
+    Without --assets only the registry entry goes and the code is kept.
 
     Args:
         ctx: Click context.
@@ -340,7 +684,7 @@ def system_delete(
         yes: Skip confirmation when True.
     """
     import yaml
-    from hopsworks.cli import teardown
+    from hopsworks.cli import system_doc, teardown
     from hopsworks.cli.commands import analytics
     from hopsworks_common.core import ml_system_api
 
@@ -355,9 +699,15 @@ def system_delete(
     kept: list[str] = []
     notes: list[str] = []
     doc: dict = {}
+    peers: dict[str, tuple[str, dict | None]] | None = None
+    # The systems whose system.yaml must be read before the record of what is kept can go.
+    waiting_on: list[str] = []
     directory = path or _local_dir(entry)
-    slug = directory.name if directory else str(entry.get("name"))
+    slug = _directory_slug(directory) if directory else str(entry.get("name"))
+    under_lease = assets and directory is not None and directory.exists()
     if assets:
+        if directory is not None:
+            system_doc.check(directory)
         spec = directory / "system.yaml" if directory else None
         if directory is not None and not directory.exists():
             # An earlier run got as far as deleting the code; only the entry is left.
@@ -373,36 +723,84 @@ def system_delete(
                 )
             steps = [
                 (
-                    f"jobs, tables and directory of the layer {directory}",
-                    lambda: analytics.delete_layer(ctx, directory, doc),
+                    f"recorded outputs and directory of the layer {directory}",
+                    lambda: analytics.delete_layer(
+                        ctx,
+                        directory,
+                        doc,
+                        _owned_check(
+                            doc,
+                            slug,
+                            _other_docs(
+                                entry,
+                                directory,
+                                removing_code=True,
+                                project=getattr(project, "name", None),
+                            ),
+                        ),
+                    ),
                 )
             ]
         else:
-            others = _other_docs(entry)
+            peers = _other_systems(
+                entry,
+                directory,
+                removing_code=True,
+                project=getattr(project, "name", None),
+            )
+            others = _docs_of(peers)
             deleter = teardown.Deleter(project, others)
             planned, kept = teardown.plan(doc, slug, others)
             notes = _authored(project, planned)
-            steps = [(str(a), lambda a=a: deleter.delete(a)) for a in planned]
-            if repo:
+            if teardown.held_back(doc, slug, others):
+                waiting_on = teardown.unread(others)
+            code_path = (entry.get("pathToCode") or "").rstrip("/")
+            for asset in planned:
+                location = f"/Projects/{project.name}/{asset.name}"
+                holder = _holder(peers, location) if asset.kind == "directory" else None
+                # The final code-directory step removes the manifest and lease together.
+                if asset.kind == "directory" and code_path == location:
+                    continue
+                if holder:
+                    kept.append(
+                        f"kept {asset}: it holds the registered system {holder}"
+                    )
+                    continue
+                steps.append((str(asset), lambda a=asset: deleter.delete(a)))
+            if waiting_on:
+                kept.append(
+                    "kept the repository, code directory and registry entry: "
+                    "they record what is kept"
+                )
+            elif repo:
                 found = teardown.repo_of(doc)
                 label = f"repository {found[1]}/{found[2]}" if found else "repository"
                 steps.append(
                     (
                         label,
                         lambda: teardown.delete_repo(
-                            doc, slug, getattr(project, "name", ""), directory
+                            doc,
+                            slug,
+                            getattr(project, "name", ""),
+                            directory,
+                            peers=peers.values(),
                         ),
                     )
                 )
-            steps.append(
-                (f"code directory {directory}", lambda: teardown.delete_code(directory))
+            if not waiting_on:
+                steps.append(
+                    (
+                        f"code directory {directory}",
+                        lambda: teardown.delete_code(directory),
+                    )
+                )
+    if not waiting_on:
+        steps.append(
+            (
+                f"registry entry {entry.get('name')}",
+                lambda: ml_system_api._remove(entry["id"]) or "deleted",
             )
-    steps.append(
-        (
-            f"registry entry {entry.get('name')}",
-            lambda: ml_system_api._remove(entry["id"]) or "deleted",
         )
-    )
 
     if not output.JSON_MODE:
         click.echo(f"Deleting {entry.get('name')} ({entry.get('pathToCode')}):")
@@ -425,7 +823,14 @@ def system_delete(
                 else f"  {label}: {outcome}"
             )
 
-    failed = teardown.run(steps, report)
+    # The git remote is what tells a retry that a checkout is the system's directory.
+    checkout = directory is not None and (directory / ".git").exists()
+    if under_lease:
+        failed = _run_as_planned(
+            entry, directory, doc, peers, steps, report, getattr(project, "name", None)
+        )
+    else:
+        failed = teardown.run(steps, report)
     if output.JSON_MODE:
         output.print_json(
             {
@@ -437,8 +842,25 @@ def system_delete(
             }
         )
     if failed:
+        if assets and path is not None and not path.exists():
+            raise click.ClickException(
+                f"stopped at {failed} after deleting the assets and code. "
+                f"Retry the registry removal with `hops factory system remove {entry['id']}`."
+            )
+        if checkout and directory.is_dir() and not (directory / ".git").exists():
+            raise click.ClickException(
+                f"stopped at {failed} after deleting its git work tree, so a retry cannot tell it is {entry.get('name')}. "
+                f"Delete what is left in {directory} yourself, then run `hops factory system remove {entry['id']}`."
+            )
         raise click.ClickException(
             f"stopped at {failed}; {entry.get('name')} is still registered, so run the same delete again once that is fixed"
+        )
+    if waiting_on:
+        raise click.ClickException(
+            f"kept what the system.yaml of {', '.join(waiting_on)} may use, as listed above, and "
+            f"{entry.get('name')} stays registered with its system.yaml, which records it. "
+            "Run the same delete again once that system.yaml can be read here, or delete "
+            f"what is kept yourself and then run `hops factory system remove {entry['id']}`."
         )
     kept = (
         ""
@@ -446,6 +868,64 @@ def system_delete(
         else f"; its code in {directory or entry.get('pathToCode')} is kept"
     )
     output.success(f"Deleted {entry.get('name')}{kept}")
+
+
+def _holder(peers: dict[str, tuple[str, dict | None]], location: str) -> str | None:
+    """The other system registered in the HopsFS directory `location`, or under it."""
+    for slug, (origin, _) in peers.items():
+        if origin.rstrip("/") == location or origin.startswith(f"{location}/"):
+            return slug
+    return None
+
+
+def _plan_inputs(peers: dict[str, tuple[str, dict | None]]) -> tuple:
+    """What the delete's plan takes from the other systems: their origins and repositories, what they claim, and which cannot be read.
+
+    The rest of a peer's system.yaml, such as the phases a running build rewrites, does not change the plan.
+    """
+    from hopsworks.cli import teardown
+
+    docs = _docs_of(peers)
+    repositories = {
+        slug: ((doc or {}).get("system") or (doc or {}).get("layer") or {}).get("repo")
+        for slug, doc in docs.items()
+    }
+    origins = {slug: origin for slug, (origin, _) in peers.items()}
+    return origins, repositories, teardown.claims(docs), teardown.unread(docs)
+
+
+def _run_as_planned(
+    entry: dict,
+    directory: Path,
+    doc: dict,
+    peers: dict[str, tuple[str, dict | None]] | None,
+    steps: list,
+    report: Any,
+    project: str | None = None,
+) -> str | None:
+    """Run the delete's steps under the system's lease, once what the plan was made from is unchanged.
+
+    Returns:
+        The label of the step that failed, or None.
+    """
+    from hopsworks.cli import system_doc, teardown
+
+    if not directory.is_dir():
+        raise click.ClickException(
+            f"{directory} moved while the delete waited for confirmation; nothing was deleted"
+        )
+    with system_doc.holding(directory):
+        if system_doc.read(directory)[0] != doc:
+            raise click.ClickException(
+                "The system definition changed while planning cleanup. Run the command again."
+            )
+        if peers is not None and _plan_inputs(
+            _other_systems(entry, directory, removing_code=True, project=project)
+        ) != _plan_inputs(peers):
+            raise click.ClickException(
+                "The registered systems changed while planning cleanup. Run the command again."
+            )
+        return teardown.run(steps, report)
 
 
 @system_group.command("status")
@@ -459,7 +939,7 @@ def system_delete(
 )
 @click.option(
     "--path",
-    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    type=click.Path(exists=True, file_okay=False, resolve_path=True, path_type=Path),
     help="The system's directory, when its code is not in this project's HopsFS.",
 )
 @click.option(
@@ -501,6 +981,8 @@ def system_status(
 
     project = session.get_project(ctx)
     entry = _find(system)
+    if path is not None and _GIT_DIRECTORY in str(entry.get("pathToCode") or ""):
+        _check_path(path, entry, project)
     directory = path or _local_dir(entry)
     spec = directory / "system.yaml" if directory else None
     if spec is None or not spec.is_file():
@@ -702,18 +1184,30 @@ def lease_release(slug_or_dir: str, token: str | None) -> None:
         output.info("No lease held with that token")
 
 
+def _table_ref(value: str) -> tuple[str, int | None]:
+    """Parse a --table argument before looking up the system or its assets."""
+    name, separator, version = value.partition(":")
+    if not name:
+        raise click.BadParameter("expected a feature group name")
+    if separator:
+        return name, click.IntRange(min=1).convert(version, param=None, ctx=None)
+    return name, None
+
+
 @system_group.command("delete-assets")
 @click.argument("system")
 @click.option("--job", "jobs", multiple=True, help="A job to delete; repeatable.")
 @click.option(
     "--table",
     "tables",
+    type=_table_ref,
+    metavar="NAME[:VERSION]",
     multiple=True,
     help="A feature group to delete, as NAME or NAME:VERSION; repeatable.",
 )
 @click.option(
     "--path",
-    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    type=click.Path(exists=True, file_okay=False, resolve_path=True, path_type=Path),
     help="The system's directory, when its code is not in this project's HopsFS.",
 )
 @click.pass_context
@@ -721,7 +1215,7 @@ def system_delete_assets(
     ctx: click.Context,
     system: str,
     jobs: tuple[str, ...],
-    tables: tuple[str, ...],
+    tables: tuple[tuple[str, int | None], ...],
     path: Path | None,
 ) -> None:
     """Delete some of what SYSTEM (an id, name or slug) built: the jobs, then the feature groups.
@@ -739,8 +1233,7 @@ def system_delete_assets(
         tables: The feature groups to delete, as NAME or NAME:VERSION.
         path: The system's directory.
     """
-    import yaml
-    from hopsworks.cli import teardown
+    from hopsworks.cli import system_doc, teardown
     from hopsworks.cli.commands import analytics
 
     project = session.get_project(ctx)
@@ -749,77 +1242,123 @@ def system_delete_assets(
         _check_path(path, entry, project)
     teardown.require_data_owner(project)
     directory = path or _local_dir(entry)
-    spec = directory / "system.yaml" if directory else None
-    if spec is None or not spec.is_file():
-        raise click.ClickException(
-            f"cannot read the system.yaml of {entry.get('name')}; pass its directory with --path"
-        )
-    doc = yaml.safe_load(spec.read_text(encoding="utf-8")) or {}
-    requested = [
-        (name, version) for name, _, version in (t.partition(":") for t in tables)
-    ]
-    fs = project.get_feature_store() if requested else None
-    resolved = []
-    for name, version in requested:
-        if version:
-            resolved.append({"name": name, "version": int(version)})
-            continue
-        # Never a silent v1: one version is that one, several need NAME:VERSION.
-        fg = versions.feature_group(fs, name, None, exact=True)
-        if fg is None:
-            output.info(f"feature group {name}: gone")
-        else:
-            resolved.append({"name": name, "version": int(fg.version)})
-    analytics.delete_assets(
-        ctx,
-        doc,
-        list(jobs),
-        resolved,
-        _owned_check(doc, directory.name, _other_docs(entry)),
+    missing = click.ClickException(
+        f"cannot read the system.yaml of {entry.get('name')}; pass its directory with --path"
     )
+    if directory is None or not directory.is_dir():
+        raise missing
+    # A build holding the lease may be rewriting system.yaml; a build that runs this passes its token in HOPS_LEASE_TOKEN.
+    with system_doc.holding(directory):
+        doc, revision = system_doc.read(directory)
+        if revision is None:
+            raise missing
+        analytics.delete_assets(
+            ctx,
+            doc,
+            list(jobs),
+            list(tables),
+            _owned_check(
+                doc,
+                _directory_slug(directory),
+                _other_docs(entry, directory, project=getattr(project, "name", None)),
+            ),
+        )
 
 
 def _check_path(path: Path, entry: dict, project: Any) -> None:
     """Refuse a --path that is not the directory of the registry entry `entry`."""
     location = code_location(path, getattr(project, "name", None))
-    if location.rstrip("/") != str(entry.get("pathToCode") or "").rstrip("/"):
+    registered = str(entry.get("pathToCode") or "").rstrip("/")
+    origin, marker, relative = location.partition(_GIT_DIRECTORY)
+    remote, stored_marker, stored_relative = registered.partition(_GIT_DIRECTORY)
+    same = _same_origin(origin, remote)
+    if same and marker and not stored_marker:
+        name = shlex.quote(str(entry.get("name")))
         raise click.ClickException(
-            f"{path} is {location}, not the directory of {entry.get('name')} ({entry.get('pathToCode')})"
+            f"Registry entry {entry.get('id')} identifies only the repository, as older "
+            f"versions of the CLI registered it, so it cannot tell which directory is "
+            f"{entry.get('name')}. If {path} is that system, remove the entry with "
+            f"`hops factory system remove {entry.get('id')}`, register the directory "
+            f"with `hops factory system register {shlex.quote(str(path))} --name {name}`, "
+            "then retry."
+        )
+    if not same or (marker, relative) != (stored_marker, stored_relative):
+        raise click.ClickException(
+            f"{path} is not the directory of {entry.get('name')} (id {entry.get('id')})"
         )
 
 
-def _owned_check(doc: dict, slug: str, others: dict[str, dict]):
+def _owned_check(doc: dict, slug: str, others: dict[str, dict | None]):
     """A check refusing a job or feature group that is not this system's.
 
-    One is the system's when its system.yaml records it or its name carries the slug,
-    and no other registered system's system.yaml names it.
+    Recorded versions take precedence over the slug naming convention.
+    A claim by another system always prevents deletion, and so does another system whose system.yaml cannot be read, for what it could use.
     A feature group whose description names its maker (`teardown.made_by`) is that system's alone.
     """
     from hopsworks.cli import teardown
-    from hopsworks.cli.commands import analytics
 
-    if "layer" in doc:
-        own = {("job", j["name"]) for j in analytics.layer_jobs(doc)}
-        own |= {("feature group", t["name"]) for t in analytics.layer_tables(doc)}
-    else:
-        own = {(a.kind, a.name) for a in teardown.inventory(doc, slug)}
+    assets = (
+        teardown.layer_outputs(doc) if "layer" in doc else teardown.inventory(doc, slug)
+    )
+    owned_versions: dict[tuple[str, str], set[int | None]] = {}
+    for asset in assets:
+        # As in `teardown.claims`, an asset with `owned_by` records no version.
+        if not asset.owned_by:
+            owned_versions.setdefault((asset.kind, asset.name), set()).add(
+                asset.version
+            )
     claimed = teardown.claims(others)
+    unknown = ", ".join(teardown.unread(others))
 
-    def check(kind: str, name: str, description: str | None = None) -> None:
+    def check(
+        kind: str,
+        name: str,
+        *,
+        version: int | None = None,
+        description: str | None = None,
+    ) -> None:
         other = (
-            teardown.group_claimant(claimed, tuple(others), slug, name, description)
+            teardown.group_claimant(
+                claimed, tuple(others), slug, name, description, version
+            )
             if kind == "feature group"
-            else claimed.get((kind, name))
+            else teardown._claim_owner(claimed, kind, name, version)
         )
         if other:
             raise click.ClickException(
                 f"{kind} {name} is named by the system {other}; nothing was deleted"
             )
+        if unknown and kind in teardown.SHARED_KINDS:
+            raise click.ClickException(
+                f"cannot read the system.yaml of {unknown}, which may use {kind} {name}; nothing was deleted"
+            )
         if kind == "feature group" and teardown.made_by(description) == slug:
             return
-        if (kind, name) not in own and not teardown.derives(name, slug):
+        versions = owned_versions.get((kind, name))
+        if versions is not None:
+            if None not in versions and version not in versions:
+                raise click.ClickException(
+                    f"{kind} {name} v{version} is not recorded in {slug}'s system.yaml; nothing was deleted"
+                )
+        elif not teardown.derives(name, slug):
             raise click.ClickException(
                 f"{kind} {name} is not in {slug}'s system.yaml and does not carry its name; nothing was deleted"
             )
+        else:
+            # `sales-eu-train` carries `sales`, but it is the system sales-eu's.
+            other = next(
+                (
+                    o
+                    for o in others
+                    if o != slug
+                    and teardown.derives(o, slug)
+                    and teardown.derives(name, o)
+                ),
+                None,
+            )
+            if other:
+                raise click.ClickException(
+                    f"{kind} {name} carries the name of the system {other}; nothing was deleted"
+                )
 
     return check

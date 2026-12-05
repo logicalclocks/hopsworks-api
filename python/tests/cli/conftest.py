@@ -10,8 +10,14 @@ from __future__ import annotations
 from unittest import mock
 
 import pytest
-from hopsworks.cli import config, session
+from hopsworks.cli import config, output, session
 from hopsworks.cli.commands import factory
+
+
+@pytest.fixture(autouse=True)
+def reset_output_mode(monkeypatch):
+    """CliRunner shares one process across commands and tests."""
+    monkeypatch.setattr(output, "JSON_MODE", False)
 
 
 @pytest.fixture(autouse=True)
@@ -33,6 +39,7 @@ def tmp_home(tmp_path, monkeypatch):
         "HOPSWORKS_PROJECT",
         "HOPSWORKS_PROJECT_ID",
         "HOPSWORKS_HOSTNAME_VERIFICATION",
+        "HOPSWORKS_PORT",
         "REST_ENDPOINT",
         "PROJECT_NAME",
         "SECRETS_DIR",
@@ -91,5 +98,15 @@ def mock_project(authed_config):
         # A logged-in session has a client; these tests have none, and run as
         # if inside the cluster unless a test says otherwise.
         mock.patch("hopsworks_common.client._is_external", return_value=False),
+        # No feature store is shared with the project.
+        mock.patch(
+            "hsfs.core.feature_store_api.FeatureStoreApi._get_all", return_value=[]
+        ),
     ):
         yield project
+
+
+@pytest.fixture
+def fs(mock_project):
+    """The feature store of `mock_project`."""
+    return mock_project.get_feature_store.return_value

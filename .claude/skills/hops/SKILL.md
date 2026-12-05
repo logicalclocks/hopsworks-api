@@ -193,7 +193,7 @@ hops datasource list
 hops datasource info <name>
 hops datasource databases <name>
 hops datasource tables <name> --database X
-hops datasource preview <name>
+hops datasource preview <name> <table> [--database X]
 hops datasource delete <name> --yes
 ```
 

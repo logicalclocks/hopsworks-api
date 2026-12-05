@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 from unittest import mock
 
+import pytest
 from click.testing import CliRunner
 from hopsworks.cli.main import cli
 
@@ -48,7 +49,11 @@ def test_alert_list_json(mock_project):
     assert json.loads(result.output) == [{"id": 7, "status": "FAILED"}]
 
 
-def test_alert_create_passes_args(mock_project):
+@pytest.mark.parametrize(
+    ("status", "service"),
+    [("job_failed", "Jobs"), ("monitoring_empty_detection_window", "Featurestore")],
+)
+def test_alert_create_passes_args(mock_project, status, service):
     aa = mock_project.get_alerts_api.return_value
     aa.create_project_alert.return_value = _alert(id=3)
     result = CliRunner().invoke(
@@ -59,16 +64,16 @@ def test_alert_create_passes_args(mock_project):
             "--receiver",
             "email",
             "--status",
-            "job_failed",
+            status,
             "--severity",
             "warning",
             "--service",
-            "Jobs",
+            service,
         ],
     )
     assert result.exit_code == 0, result.output
     aa.create_project_alert.assert_called_once_with(
-        "email", "job_failed", "warning", "Jobs", 0
+        "email", status, "warning", service, 0
     )
 
 

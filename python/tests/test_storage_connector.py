@@ -4990,6 +4990,18 @@ class TestStorageConnectorMandatoryTags:
             "expand": "mandatorytags",
         }
 
+    def test_get_response_without_credentials_does_not_ask_for_them(
+        self, mocker, backend_fixtures
+    ):
+        """Vending them assumes the connector's IAM role, which a user may not be allowed to."""
+        client = _client(mocker, self._s3_json(backend_fixtures))
+
+        storage_connector_api.StorageConnectorApi()._get_response(
+            67, "test_s3", temporary_credentials=False
+        )
+
+        assert client._send_request.call_args.kwargs["query_params"] == {}
+
     # The refetch runs on every Spark read of an S3 external feature group, among others, and none of them reads the mandatory tags.
     def test_get_and_refetch_do_not_ask_for_mandatory_tags_by_default(
         self, mocker, backend_fixtures

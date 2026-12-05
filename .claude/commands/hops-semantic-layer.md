@@ -66,7 +66,7 @@ The cumulative and year-over-year metrics need the day time spine: unless `hops 
 Register the dbt project in `semantic_project.path` as the semantic project `semantic_project.name`: `hops semantic create <name> --path "$(pwd)/<semantic_project.path>"`, then `hops semantic compile <name> --wait`.
 An `INVALID` build lists each issue at its file and line: fix the definitions, record why in `decisions`, and compile again.
 Then `hops semantic test <name>`, which runs every metric once on Trino and exits 1 on any failure.
-Record `outputs.semantic_project` (`name`, `id` from `hops semantic show <name>`, the serving `build`, and the number of `metrics` from `hops semantic metrics <name>`).
+Record `outputs.semantic_project` (`name`, `id` from `hops --json semantic show <name>`, the serving `build`, the number of `metrics` from `hops semantic metrics <name>`, and `created: true` when a build of this layer created it).
 
 ### verify
 
@@ -82,7 +82,7 @@ Before deploying, run the app here and smoke-test it: `uv pip install -r <app.pa
 Deploy the app from this directory, as **hops-app** says for a custom app, with its path relative to the project (the terminal's `/hopsfs/` mount is the project's root, and an app path is not read through it): `hops app create <app.name> --path "${PWD#/hopsfs/}/<app.path>/app.py" --app-kind custom --entrypoint-command "python app.py" --app-port 8080 --readiness-probe-path /health --environment <app.environment> --start`, adding `app-requirements.txt` to the environment only when **hops-app**'s reuse rule says the environment lacks them.
 `--start` returns once the readiness probe on `/health` passes; check that it serves with `hops app info <app.name>` (`kubectl port-forward` is refused in a Hopsworks terminal).
 When it fails, read `hops app logs <app.name>`, fix the cause, and `hops app redeploy <app.name>`.
-Record `outputs.app` (`name`, `url` from `hops app url <app.name>`).
+Record `outputs.app` (`name`, `id` from `hops --json app info <app.name>`, and `url` from `hops app url <app.name>`).
 
 ### schedule
 

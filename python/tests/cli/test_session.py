@@ -8,7 +8,9 @@ project-directory slug from the cwd, and resolving which session JSONL to push
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 import pytest
 from hopsworks.cli.commands import session
@@ -439,6 +441,17 @@ def test_read_baton_absent_is_none():
     assert session._read_baton(_DS(), "dest", "sid") is None
 
 
+@pytest.mark.parametrize("error_code", session._NOT_FOUND_ERROR_CODES)
+def test_read_baton_handles_missing_file_error_codes(error_code):
+    class Missing:
+        def download(self, *args, **kwargs):
+            error = _rest_error(400)
+            error.error_code = error_code
+            raise error
+
+    assert session._read_baton(Missing(), "dest", "sid") is None
+
+
 def test_read_baton_real_failure_fails_closed():
     # A network/auth error must not degrade to "no baton": batonless copy
     # semantics would bypass the ownership gate the baton enforces.
@@ -622,12 +635,13 @@ def _with_pod_baton(ds, slug, alive, monkeypatch, landed=True):
     monkeypatch.setattr(session, "_pod_alive", lambda pid: alive)
 
 
-def test_push_refuses_when_a_live_pod_holds_the_baton(tmp_path, monkeypatch):
+@pytest.mark.parametrize("flags", [[], ["--fork"]])
+def test_push_refuses_when_a_live_pod_holds_the_baton(tmp_path, monkeypatch, flags):
     # The pod's copy is canonical and may hold un-pulled work; a re-push would
     # overwrite the transport and, on land, the pod's live transcript.
     runner, ds, slug = _push_setup(tmp_path, monkeypatch, landed=True)
     _with_pod_baton(ds, slug, alive=True, monkeypatch=monkeypatch)
-    result = runner.invoke(session.session_group, ["push"])
+    result = runner.invoke(session.session_group, ["push", *flags])
     assert result.exit_code != 0
     assert "live pod holds this session" in _all_output(result)
     assert "sid1.jsonl" not in ds.uploads  # nothing was overwritten
@@ -764,6 +778,69 @@ def test_pull_refuses_while_a_live_pod_has_landed_the_session(tmp_path, monkeypa
     assert result.exit_code != 0
     assert "has landed this session" in _all_output(result)
     assert "sid1.baton.json" not in ds.uploads
+
+
+def _pull_changes_nothing(runner, ds) -> None:
+    """Assert that `hops session pull` fails without changing or uploading any session file."""
+    before = ds._files.copy()
+    result = runner.invoke(session.session_group, ["pull"])
+    assert result.exit_code != 0
+    assert ds._files == before
+    assert not ds.uploads
+
+
+def test_pull_keeps_ownership_when_the_landing_ack_is_invalid(tmp_path, monkeypatch):
+    runner, ds, slug, _ = _pull_setup(tmp_path, monkeypatch, alive=True, landed=True)
+    ds._files[f"{_ROOT}/{slug}/sid1.landed.json"] = "{}"
+    _pull_changes_nothing(runner, ds)
+
+
+@pytest.mark.parametrize("status", [400, 503], ids=["bad-request", "unavailable"])
+def test_pull_keeps_ownership_when_the_landing_ack_cannot_be_read(
+    tmp_path, monkeypatch, status
+):
+    runner, ds, slug, _ = _pull_setup(tmp_path, monkeypatch, alive=True, landed=True)
+    ack = f"{_ROOT}/{slug}/sid1.landed.json"
+    download = ds.download
+
+    def failing(path, **kwargs):
+        if path == ack:
+            raise _rest_error(status)
+        return download(path, **kwargs)
+
+    monkeypatch.setattr(ds, "download", failing)
+    _pull_changes_nothing(runner, ds)
+
+
+def test_force_pull_with_unreadable_ack_preserves_the_pods_marker(
+    tmp_path, monkeypatch
+):
+    runner, ds, slug, root = _pull_setup(tmp_path, monkeypatch, alive=True, landed=True)
+    prefix = f"{_ROOT}/{slug}/sid1"
+    ds._files[f"{prefix}.landed.json"] = "{"
+    result = runner.invoke(session.session_group, ["pull", "--force"])
+    assert result.exit_code == 0, _all_output(result)
+    assert (root / slug / "sid1.jsonl").read_text() == '{"line": 1}\n'
+    assert json.loads(ds._files[f"{prefix}.baton.json"])["holder"].startswith("laptop:")
+    assert f"{prefix}.teleport.json.consumed" not in ds._files
+
+
+def test_a_malformed_baton_cannot_release_a_live_holder(tmp_path, monkeypatch):
+    runner, ds, slug, _ = _pull_setup(tmp_path, monkeypatch, alive=True, landed=True)
+    ds._files[f"{_ROOT}/{slug}/sid1.baton.json"] = "{}"
+    _pull_changes_nothing(runner, ds)
+
+
+def test_a_malformed_manifest_cannot_release_a_live_holder(tmp_path, monkeypatch):
+    runner, ds, slug, _ = _pull_setup(tmp_path, monkeypatch, alive=True, landed=True)
+    ds._files[f"{_ROOT}/{slug}/sid1.teleport.json"]["pushed_at"] = 1
+    _pull_changes_nothing(runner, ds)
+
+
+def test_a_malformed_landing_ack_cannot_release_a_live_holder(tmp_path, monkeypatch):
+    runner, ds, slug, _ = _pull_setup(tmp_path, monkeypatch, alive=True, landed=True)
+    ds._files[f"{_ROOT}/{slug}/sid1.landed.json"]["pushed_at"] = ""
+    _pull_changes_nothing(runner, ds)
 
 
 def test_pull_reclaims_a_push_the_live_pod_never_landed(tmp_path, monkeypatch):
@@ -956,3 +1033,122 @@ def test_extend_reports_a_refusal_instead_of_a_traceback(monkeypatch):
 
     assert result.exit_code == 1
     assert "No active terminal session" in _all_output(result)
+
+
+@pytest.mark.parametrize("running", [True, False])
+@pytest.mark.parametrize("second_push", [["push"], ["push", "--fork"]])
+def test_repeated_push_preserves_a_landed_fork(
+    tmp_path, monkeypatch, second_push, running
+):
+    runner, ds, slug = _push_setup(tmp_path, monkeypatch, landed=True)
+    first = runner.invoke(session.session_group, ["push", "--fork", "--no-open"])
+    assert first.exit_code == 0, first.output
+    staged = dict(ds._files)
+    writes = list(ds.uploads)
+    # The terminal keeps a landed transcript in HopsFS after it stops.
+    monkeypatch.setattr(
+        session.terminal_api, "get_session", lambda pid: {"running": running}
+    )
+
+    second = runner.invoke(session.session_group, [*second_push, "--no-open"])
+    assert second.exit_code == 1
+    assert "fork of this session has landed" in second.output
+    assert ds._files == staged
+    assert ds.uploads == writes
+
+    forced = runner.invoke(
+        session.session_group, [*second_push, "--force", "--no-open"]
+    )
+    assert forced.exit_code == 0, forced.output
+
+
+def test_the_ack_of_a_push_does_not_land_the_next_push_in_the_same_second(
+    monkeypatch,
+):
+    first = datetime(2026, 12, 4, 12, 0, 0, 100000, tzinfo=timezone.utc)
+    clock = mock.Mock(now=mock.Mock(side_effect=[first, first.replace(microsecond=9)]))
+    monkeypatch.setattr(session, "datetime", clock)
+    earlier, later = session._push_stamp(), session._push_stamp()
+    ack = {"pushed_at": earlier}
+    monkeypatch.setattr(session, "_read_remote_json", lambda *args, **kwargs: ack)
+    assert session._landed(None, "/d", "sid", earlier)
+    assert not session._landed(None, "/d", "sid", later)
+
+
+@pytest.mark.parametrize("second_push", [["push"], ["push", "--fork"]])
+def test_repeated_push_replaces_a_fork_that_never_landed(
+    tmp_path, monkeypatch, second_push
+):
+    runner, ds, slug = _push_setup(tmp_path, monkeypatch, landed=False)
+    first = runner.invoke(session.session_group, ["push", "--fork", "--no-open"])
+    assert first.exit_code == 0, first.output
+    manifest = f"{_ROOT}/{slug}/sid1.teleport.json"
+    first_stamp = json.loads(ds._files[manifest])["pushed_at"]
+    monkeypatch.setattr(session, "_push_stamp", lambda: "2100-01-01T00:00:00+00:00")
+
+    second = runner.invoke(session.session_group, [*second_push, "--no-open"])
+    assert second.exit_code == 0, second.output
+    replaced = json.loads(ds._files[manifest])
+    assert replaced["pushed_at"] != first_stamp
+    assert replaced["mode"] == ("fork" if "--fork" in second_push else "push")
+
+
+def test_a_fork_landing_while_git_sync_asks_stops_the_push(tmp_path, monkeypatch):
+    runner, ds, slug = _push_setup(tmp_path, monkeypatch, landed=False)
+    first = runner.invoke(session.session_group, ["push", "--fork", "--no-open"])
+    assert first.exit_code == 0, first.output
+    manifest = f"{_ROOT}/{slug}/sid1.teleport.json"
+    stamp = json.loads(ds._files[manifest])["pushed_at"]
+
+    def land_while_asking(*args, **kwargs):
+        ds._files[f"{_ROOT}/{slug}/sid1.landed.json"] = {"pushed_at": stamp}
+
+    monkeypatch.setattr(session.git_sync, "maybe_collect", land_while_asking)
+    staged = {
+        path: ds._files[path] for path in (manifest, f"{_ROOT}/{slug}/sid1.jsonl")
+    }
+    writes = list(ds.uploads)
+
+    second = runner.invoke(session.session_group, ["push", "--no-open"])
+    assert second.exit_code == 1
+    assert "fork of this session has landed" in second.output
+    assert {path: ds._files[path] for path in staged} == staged
+    assert ds.uploads == writes
+
+
+def test_unreadable_fork_acknowledgement_keeps_the_fork_protected(
+    tmp_path, monkeypatch
+):
+    runner, ds, slug = _push_setup(tmp_path, monkeypatch, landed=False)
+    first = runner.invoke(session.session_group, ["push", "--fork", "--no-open"])
+    assert first.exit_code == 0, first.output
+    ds._files[f"{_ROOT}/{slug}/sid1.landed.json"] = {"landed_at": "now"}
+    writes = list(ds.uploads)
+
+    second = runner.invoke(session.session_group, ["push", "--no-open"])
+    assert second.exit_code == 1
+    assert "Cannot verify the landing acknowledgement" in _all_output(second)
+    assert ds.uploads == writes
+
+
+def _unknown_holder(tmp_path, monkeypatch):
+    """A pull setup whose baton names a holder no client recognises, and that baton's path."""
+    runner, ds, slug, _ = _pull_setup(tmp_path, monkeypatch, alive=False, landed=False)
+    baton = f"{_ROOT}/{slug}/sid1.baton.json"
+    ds._files[baton] = {"holder": "unknown-client", "transferred_lines": 1}
+    return runner, ds, baton
+
+
+def test_pull_refuses_an_unknown_baton_holder(tmp_path, monkeypatch):
+    runner, ds, baton = _unknown_holder(tmp_path, monkeypatch)
+    result = runner.invoke(session.session_group, ["pull"])
+    assert result.exit_code == 1
+    assert baton in result.output
+    assert not ds.uploads
+
+
+def test_force_pull_recovers_an_unknown_baton_holder(tmp_path, monkeypatch):
+    runner, ds, baton = _unknown_holder(tmp_path, monkeypatch)
+    result = runner.invoke(session.session_group, ["pull", "--force"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(ds._files[baton])["holder"].startswith("laptop:")

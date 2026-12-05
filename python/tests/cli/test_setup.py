@@ -64,6 +64,17 @@ def test_prefer_host_scheme():
     )
     assert f("http://other/x", "https://c.example") == "http://other/x"
     assert f("https://c.example/x", "https://c.example") == "https://c.example/x"
+    # The ingress names the server without the port the user gave.
+    assert f("http://c.example/x", "https://c.example:443") == "https://c.example:443/x"
+    assert f("http://c.example/x", "https://c.example:28181") == (
+        "https://c.example:28181/x"
+    )
+    assert f("http://c.example:28181/x", "https://c.example:28181") == (
+        "https://c.example:28181/x"
+    )
+    assert (
+        f("http://c.example:8080/x", "https://c.example") == "http://c.example:8080/x"
+    )
 
 
 def test_resolve_host_prefers_explicit_flag():
@@ -155,6 +166,41 @@ def test_setup_short_circuits_when_cached_key_works(tmp_home, monkeypatch):
     assert result.exit_code == 0, result.output
     mock_verify.assert_called_once()
     assert "Connected" in result.output or "Connected" in (result.stderr or "")
+
+
+@pytest.mark.parametrize(
+    ("variable", "args", "expected"),
+    [
+        (None, ["setup"], False),
+        ("true", ["setup"], True),
+        (None, ["setup", "--verify"], True),
+        ("true", ["setup", "--no-verify"], False),
+    ],
+)
+def test_setup_checks_a_key_with_the_tls_setting_given(
+    tmp_home, monkeypatch, variable, args, expected
+):
+    config.save(
+        config.HopsConfig(
+            host="https://c.app.hopsworks.ai", api_key="K", project="demo"
+        )
+    )
+    monkeypatch.delenv("HOPSWORKS_HOSTNAME_VERIFICATION", raising=False)
+    if variable:
+        monkeypatch.setenv("HOPSWORKS_HOSTNAME_VERIFICATION", variable)
+    with (
+        mock.patch.object(setup_mod.requests, "post", side_effect=_flow_post()),
+        mock.patch.object(setup_mod, "_open_browser", return_value=True),
+        mock.patch.object(setup_mod.auth, "verify") as verify,
+    ):
+        verify.return_value = mock.Mock()
+        verify.return_value.name = "demo"
+        cached = CliRunner().invoke(cli, args)
+        fresh = CliRunner().invoke(cli, [*args, "--force"])
+    assert cached.exit_code == 0, cached.output
+    assert fresh.exit_code == 0, fresh.output
+    checks = [call.kwargs["hostname_verification"] for call in verify.call_args_list]
+    assert checks == [expected, expected]
 
 
 def test_setup_runs_token_flow_when_forced(tmp_home):
