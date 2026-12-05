@@ -79,6 +79,8 @@ python = [
     "hops-deltalake==1.4.0-post122; sys_platform == 'linux' or (sys_platform == 'darwin' and platform_machine == 'arm64')",
     "pyiceberg>=0.11.0,<0.13.0",
     "httpx<=0.28.1",
+    # ModelServing.get_workload_llm_client in jobs, notebooks and apps, whose images install this extra.
+    "openai>=1.55.3,<4",
 ]
 sqlalchemy-1 = [
     "pandas<2.2.0; python_version < '3.13'",
@@ -96,6 +98,7 @@ dev-no-opt = [
     # the job could no longer catch anything -- which matters because
     # project.get_agent_serving() is documented as working on the core
     # dependencies alone. They are in [dev], where the agent tests run.
+    # [python] brings openai for the workload images, so the job uninstalls it.
     "hopsworks[python,trino,terminal]",
     # Test the newest pyarrow: uv locks one version for every extra, and the
     # NumPy 1 extras hold pyarrow below 26, which only imports with NumPy 2.
