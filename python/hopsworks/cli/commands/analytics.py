@@ -36,7 +36,12 @@ if TYPE_CHECKING:
 
     class _OwnershipCheck(Protocol):
         def __call__(
-            self, kind: str, name: str, version: int | None = None
+            self,
+            kind: str,
+            name: str,
+            *,
+            version: int | None = None,
+            description: str | None = None,
         ) -> None: ...
 
 
@@ -1206,8 +1211,8 @@ def delete_assets(
         doc: The system's system.yaml.
         job_names: The jobs to delete.
         tables: Feature group names and versions. An omitted version must resolve uniquely.
-        check: Checks service and job names, and feature group names and versions,
-            before deletion.
+        check: Checks service and job names, and feature group names, versions and
+            descriptions, before deletion.
         whole_layer: Delete the entire layer, including its recorded services and owned tables shared between its marts.
     """
     project = session.get_project(ctx)
@@ -1245,7 +1250,12 @@ def delete_assets(
         for job_name in job_names:
             check("job", job_name)
         for fg in found:
-            check("feature group", fg.name, int(fg.version))
+            check(
+                "feature group",
+                fg.name,
+                version=int(fg.version),
+                description=getattr(fg, "description", None),
+            )
     if services:
         _delete_semantic_outputs(project, services)
     for job_name in job_names:

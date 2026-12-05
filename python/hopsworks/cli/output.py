@@ -749,6 +749,9 @@ def print_table(headers: Sequence[str], rows: Iterable[Sequence[Any]]) -> None:
     for row in rows_list:
         line = "  ".join(str(cell).ljust(widths[i]) for i, cell in enumerate(row))
         sys.stdout.write(line + "\n")
+    # click.echo flushes and this does not: without it, piped output puts the
+    # table after whatever a command echoes next.
+    sys.stdout.flush()
 
 
 def success(msg: str, *args: Any) -> None:

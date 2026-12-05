@@ -415,6 +415,34 @@ def test_datasource_infer_metadata_platform_intelligence_disabled(mock_project):
     assert "not enabled" in result.output.lower()
 
 
+def test_datasource_platform_intelligence_says_whether_it_is_on(mock_project):
+    for answer, printed in (
+        ("true", "enabled"),
+        ("false", "disabled"),
+        ("", "disabled"),
+    ):
+        with mock.patch(
+            "hopsworks_common.core.variable_api.VariableApi._get_variable",
+            return_value=answer,
+        ) as get_variable:
+            result = CliRunner().invoke(cli, ["datasource", "platform-intelligence"])
+
+        assert result.exit_code == 0
+        assert result.output.strip() == printed
+        get_variable.assert_called_once_with("platformIntelligenceEnabled")
+
+
+def test_datasource_platform_intelligence_reports_a_failed_request(mock_project):
+    with mock.patch(
+        "hopsworks_common.core.variable_api.VariableApi._get_variable",
+        side_effect=RuntimeError("503"),
+    ):
+        result = CliRunner().invoke(cli, ["datasource", "platform-intelligence"])
+
+    assert result.exit_code != 0
+    assert "could not read the platform intelligence setting" in result.output.lower()
+
+
 # --- td --------------------------------------------------------------------
 
 

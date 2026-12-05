@@ -491,6 +491,27 @@ def system_remove(ctx: click.Context, system: str) -> None:
     output.success(f"Removed {entry.get('name')} from the registry")
 
 
+def _authored(project: Any, planned: list) -> list[str]:
+    """A line for each semantic project of the plan whose root holds definitions members wrote, which the delete takes with it."""
+    from hopsworks.cli import teardown
+
+    lines = []
+    for asset in planned:
+        try:
+            files = teardown.authored_definitions(project, asset)
+        except Exception as exc:  # noqa: BLE001 - the listing informs, the delete goes on
+            lines.append(
+                f"could not list the definitions members wrote under the root of {asset}: {exc}"
+            )
+            continue
+        if files:
+            lines.append(
+                f"{asset} also holds definitions members wrote, deleted with its root: "
+                + ", ".join(files)
+            )
+    return lines
+
+
 @system_group.command("delete")
 @click.argument("system")
 @click.option(
@@ -557,6 +578,7 @@ def system_delete(
         teardown.require_data_owner(project)
     steps: list = []
     kept: list[str] = []
+    notes: list[str] = []
     doc: dict = {}
     peers: dict[str, tuple[str, dict | None]] | None = None
     # The systems whose system.yaml must be read before the record of what is kept can go.
@@ -596,8 +618,9 @@ def system_delete(
         else:
             peers = _other_systems(entry, directory, removing_code=True)
             others = _docs_of(peers)
-            deleter = teardown.Deleter(project, other_slugs=tuple(others))
+            deleter = teardown.Deleter(project, others)
             planned, kept = teardown.plan(doc, slug, others)
+            notes = _authored(project, planned)
             if teardown.held_back(doc, slug, others):
                 waiting_on = teardown.unread(others)
             code_path = (entry.get("pathToCode") or "").rstrip("/")
@@ -654,6 +677,8 @@ def system_delete(
             click.echo(f"  {label}")
         for line in kept:
             click.echo(f"  {line}")
+        for line in notes:
+            click.echo(f"  {line}")
     if not yes and not output.JSON_MODE:
         click.confirm("Delete all of these?", abort=True)
     outcomes: list[dict] = []
@@ -677,6 +702,7 @@ def system_delete(
                 "system": entry.get("id"),
                 "steps": outcomes,
                 "kept": kept,
+                "notes": notes,
                 "failed": failed,
             }
         )
@@ -1125,6 +1151,7 @@ def _owned_check(doc: dict, slug: str, others: dict[str, dict | None]):
     Recorded versions take precedence over the slug naming convention.
     A claim by another system always prevents deletion, and so does another
     system whose system.yaml cannot be read, for what it could use.
+    A feature group whose description names its maker (`teardown.made_by`) is that system's alone.
     """
     from hopsworks.cli import teardown
 
@@ -1141,8 +1168,20 @@ def _owned_check(doc: dict, slug: str, others: dict[str, dict | None]):
     claimed = teardown.claims(others)
     unknown = ", ".join(teardown.unread(others))
 
-    def check(kind: str, name: str, version: int | None = None) -> None:
-        other = teardown._claim_owner(claimed, kind, name, version)
+    def check(
+        kind: str,
+        name: str,
+        *,
+        version: int | None = None,
+        description: str | None = None,
+    ) -> None:
+        other = (
+            teardown.group_claimant(
+                claimed, tuple(others), slug, name, description, version
+            )
+            if kind == "feature group"
+            else teardown._claim_owner(claimed, kind, name, version)
+        )
         if other:
             raise click.ClickException(
                 f"{kind} {name} is named by the system {other}; nothing was deleted"
@@ -1151,6 +1190,8 @@ def _owned_check(doc: dict, slug: str, others: dict[str, dict | None]):
             raise click.ClickException(
                 f"cannot read the system.yaml of {unknown}, which may use {kind} {name}; nothing was deleted"
             )
+        if kind == "feature group" and teardown.made_by(description) == slug:
+            return
         versions = owned_versions.get((kind, name))
         if versions is not None:
             if None not in versions and version not in versions:

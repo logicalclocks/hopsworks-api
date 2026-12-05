@@ -184,6 +184,7 @@ def test_delete_as_json_reports_each_step(project, registry):
         "system": 8,
         "steps": [{"step": "registry entry Recs", "outcome": "deleted"}],
         "kept": [],
+        "notes": [],
         "failed": None,
     }
     assert removed == [8]
@@ -554,7 +555,7 @@ def test_partial_cleanup_keeps_a_table_a_system_it_cannot_read_may_use(
     _system(home, "sales", {"system": {}}, entries, 7)
     entries.append({"id": 9, "pathToCode": "https://github.com/o/reporting"})
     table = project.get_feature_store.return_value.get_feature_group.return_value
-    table.name, table.version = "sales_orders", 1
+    table.name, table.version, table.description = "sales_orders", 1, None
     table.get_tags.return_value = {}
     done = CliRunner().invoke(
         cli,

@@ -34,10 +34,10 @@ if TYPE_CHECKING:
     from hsfs import storage_connector as sc
 
 
-# Backend BrewerErrorCode values: range 520000 + the per-code offset, see
-# RESTCodes.java::BrewerErrorCode in hopsworks-rest-utils.
-_BREWER_LLM_NOT_CONFIGURED = 520012
-_BREWER_METADATA_INFERENCE_FAILED = 520013
+# Backend RESTCodes.PlatformIntelligenceErrorCode values in hopsworks-rest-utils.
+_PI_LLM_NOT_CONFIGURED = 520012
+_PI_METADATA_INFERENCE_FAILED = 520013
+_PI_GATEWAY_CREDENTIAL_FAILED = 520018
 
 
 class DataSourceApi:
@@ -366,21 +366,27 @@ class DataSourceApi:
                 data=json.dumps({"columns": columns}),
             )
         except RestAPIError as err:
-            # Translate the two backend BrewerErrorCodes the inference path
-            # can raise into a typed exception so callers don't have to
-            # string-match server messages.
-            if err.error_code == _BREWER_LLM_NOT_CONFIGURED:
+            # Translate the backend codes the inference path can raise into a
+            # typed exception so callers don't have to string-match server
+            # messages.
+            if err.error_code == _PI_LLM_NOT_CONFIGURED:
                 raise PlatformIntelligenceException(
                     PlatformIntelligenceException.NOT_CONFIGURED,
-                    "Platform intelligence is not enabled on this Hopsworks "
-                    "cluster: the LLM API key is not configured. Ask the "
-                    "cluster admin to set PLATFORM_INTELLIGENCE_LLM_API_KEY.",
+                    "Platform intelligence is not enabled for this project"
+                    + (f": {err.user_message}" if err.user_message else "."),
                 ) from err
-            if err.error_code == _BREWER_METADATA_INFERENCE_FAILED:
+            if err.error_code == _PI_METADATA_INFERENCE_FAILED:
                 raise PlatformIntelligenceException(
                     PlatformIntelligenceException.INFERENCE_FAILED,
                     "Platform intelligence call failed while inferring "
                     f"metadata: {err}",
+                ) from err
+            if err.error_code == _PI_GATEWAY_CREDENTIAL_FAILED:
+                raise PlatformIntelligenceException(
+                    PlatformIntelligenceException.GATEWAY_CREDENTIAL_FAILED,
+                    "Platform intelligence could not make the credential for its "
+                    "LLM Gateway call"
+                    + (f": {err.user_message}" if err.user_message else "."),
                 ) from err
             raise
 
