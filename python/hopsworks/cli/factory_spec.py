@@ -682,7 +682,7 @@ def _pattern_problem(pattern: str) -> str | None:
 def files_problems(value: Any, kinds: list[str], label: str) -> list[str]:
     """What is wrong with a files answer: each item a path in the project with one of `kinds`, and a directory's patterns below it.
 
-    An item is `{path, kind}`, a directory `{path, dir: true, kind, recursive, include, exclude}`; the shape before files fields, `{path, kinds, include: "a, b"}`, is read too.
+    A file is `{path, kind}`, with `dir: false` or no `dir`, a directory `{path, dir: true, kind, recursive, include, exclude}`; the shape before files fields, `{path, kinds, include: "a, b"}`, is read too.
 
     Args:
         value: The answer.

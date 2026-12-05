@@ -421,7 +421,11 @@ def test_an_ontology_needs_no_documents_and_each_item_its_path_and_kind():
     assert factory_spec.answer_problems(spec, {**named, "documents": []}) == []
     chosen = [
         {"path": "Resources/wwi_documents/wwi_glossary.pdf", "kind": "glossary"},
-        {"path": "Resources/wwi_documents/wwi_handbook.md", "kind": "both"},
+        {
+            "path": "Resources/wwi_documents/wwi_handbook.md",
+            "dir": False,
+            "kind": "both",
+        },
         {
             "path": "Resources/wwi_documents/notices",
             "dir": True,
