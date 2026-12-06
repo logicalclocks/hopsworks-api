@@ -238,7 +238,7 @@ def _read_secret(
 ) -> str | None:
     """Resolve a secret option at parse time.
 
-    ``-`` reads one line from stdin, once per command since stdin is consumed.
+    ``-`` reads one line from stdin (the whole stream for a PEM private key).
     A required secret that was not given is prompted for without echo when
     stdin is a terminal, and is a missing option otherwise, so a script or an
     agent gets an error instead of a hang.
@@ -253,7 +253,11 @@ def _read_secret(
                 f"Only one secret can be read from stdin; {taken} already was.", ctx
             )
         ctx.meta[_STDIN_SECRET_KEY] = flag
-        value = sys.stdin.readline().rstrip("\r\n")
+        value = (
+            sys.stdin.read()
+            if param.name == "private_key"
+            else sys.stdin.readline().rstrip("\r\n")
+        )
         if not value:
             raise click.BadParameter("stdin was empty", ctx=ctx, param=param)
     # An empty value (``--password ""`` or an empty env var) is missing, not a secret.
@@ -424,7 +428,11 @@ def connector_create_s3(
 @click.argument("name")
 @click.option("--url", required=True, help="Snowflake account URL.")
 @click.option("--user", required=True, help="User name.")
-@_secret_option("snowflake", "--password", "Password.", required=True)
+@_secret_option("snowflake", "--password", "Password (alternative to --private-key).")
+@_secret_option(
+    "snowflake", "--private-key", "PEM private key for key-pair authentication."
+)
+@_secret_option("snowflake", "--passphrase", "Passphrase for an encrypted private key.")
 @click.option("--database", required=True, help="Database name.")
 @click.option("--schema", "db_schema", required=True, help="Schema name.")
 @click.option("--warehouse", required=True, help="Warehouse name.")
@@ -436,7 +444,9 @@ def connector_create_snowflake(
     name: str,
     url: str,
     user: str,
-    password: str,
+    password: str | None,
+    private_key: str | None,
+    passphrase: str | None,
     database: str,
     db_schema: str,
     warehouse: str,
@@ -450,25 +460,40 @@ def connector_create_snowflake(
         name: Connector name.
         url: Snowflake account URL.
         user: User.
-        password: Password.
+        password: Password for password authentication.
+        private_key: PEM key for key-pair authentication.
+        passphrase: Optional passphrase for an encrypted key.
         database: Database.
         db_schema: Schema.
         warehouse: Warehouse.
         role: Optional role.
         description: Description.
     """
+    if password and private_key:
+        raise click.UsageError("Choose either --password or --private-key.")
+    if passphrase and not private_key:
+        raise click.UsageError("--passphrase requires --private-key.")
+    if not password and not private_key:
+        if not _interactive():
+            raise click.UsageError("Provide --password or --private-key.")
+        password = click.prompt("password", hide_input=True)
     body = {
         "type": "featurestoreSnowflakeConnectorDTO",
         "name": name,
         "storageConnectorType": "SNOWFLAKE",
         "url": url,
         "user": user,
-        "password": password,
         "database": database,
         "schema": db_schema,
         "warehouse": warehouse,
         "description": description,
     }
+    if private_key:
+        body["privateKey"] = private_key
+        if passphrase:
+            body["passphrase"] = passphrase
+    else:
+        body["password"] = password
     if role:
         body["role"] = role
     _create_connector(ctx, body)
@@ -3640,6 +3665,11 @@ def _create_connector(ctx: click.Context, body: dict[str, Any]) -> None:
             json_body=body,
         )
     except Exception as exc:  # noqa: BLE001
+        if "privateKey" in body and body.get("storageConnectorType") == "SNOWFLAKE":
+            # A server error may echo the submitted PEM or passphrase.
+            raise click.ClickException(
+                "Snowflake connector creation failed. Check the connection and key-pair settings."
+            ) from None
         raise click.ClickException(f"Create failed: {exc}") from exc
     # A cluster that predates S3-compatible storage drops the endpoint and creates an AWS data source.
     if body.get("endpoint") and not (stored or {}).get("endpoint"):

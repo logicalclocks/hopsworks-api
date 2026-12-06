@@ -1089,6 +1089,62 @@ def test_snowflake_sends_the_role_when_given(fs, send):
     assert send.call_args.kwargs["json_body"]["role"] == "analyst"
 
 
+SNOWFLAKE_CREATE = (
+    "datasource",
+    "create",
+    "snowflake",
+    "sf",
+    "--url",
+    "u",
+    "--user",
+    "u",
+    "--database",
+    "db",
+    "--schema",
+    "sc",
+    "--warehouse",
+    "w",
+)
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_snowflake_key_pair_is_sent_without_a_password(
+    fs, send, monkeypatch, encrypted
+):
+    key = "-----BEGIN PRIVATE KEY-----\nfixture\n-----END PRIVATE KEY-----\n"
+    if encrypted:
+        monkeypatch.setenv("HOPSWORKS_DS_SNOWFLAKE_PASSPHRASE", "fixture-passphrase")
+    result = invoke(*SNOWFLAKE_CREATE, "--private-key", "-", input=key)
+    assert result.exit_code == 0, result.output
+    body = send.call_args.kwargs["json_body"]
+    assert body["privateKey"] == key
+    assert "password" not in body
+    assert body.get("passphrase") == ("fixture-passphrase" if encrypted else None)
+    assert "fixture" not in result.output
+
+
+@pytest.mark.parametrize(
+    "options",
+    [(), ("--password", "pw", "--private-key", "pem"), ("--passphrase", "secret")],
+)
+def test_snowflake_requires_one_authentication_mode(fs, send, options):
+    result = invoke(*SNOWFLAKE_CREATE, *options)
+    assert result.exit_code == 2
+    send.assert_not_called()
+
+
+def test_snowflake_creation_failure_hides_the_key_pair(fs, send, monkeypatch):
+    monkeypatch.setenv("HOPSWORKS_DS_SNOWFLAKE_PRIVATE_KEY", "sensitive-pem")
+    monkeypatch.setenv("HOPSWORKS_DS_SNOWFLAKE_PASSPHRASE", "sensitive-passphrase")
+    send.side_effect = RuntimeError(
+        "request failed with sensitive-pem and sensitive-passphrase"
+    )
+    result = invoke(*SNOWFLAKE_CREATE)
+    assert result.exit_code == 1
+    assert "Snowflake connector creation failed" in result.output
+    assert "sensitive" not in result.output
+
+
 def test_kafka_sasl_ssl_takes_the_ssl_stores_as_optional(fs, send):
     result = invoke(
         "datasource",
