@@ -1142,3 +1142,19 @@ def test_a_failed_key_upload_removes_what_it_created(mock_project, fs, send, tmp
         "Could not remove the uploaded Resources/datasources/gd: busy" in result.output
     )
     send.assert_not_called()
+
+
+def test_preview_uses_the_connectors_saved_selection(data_source):
+    preview = mock.Mock()
+    preview.to_dict.return_value = PREVIEW
+    data_source.get_data.return_value = preview
+    result = invoke("--json", "datasource", "preview", "sf")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == PREVIEW
+    assert str(preview) in invoke("datasource", "preview", "sf").stdout
+    data_source.get_tables.assert_not_called()
+
+    data_source.get_data.side_effect = ValueError("no table configured")
+    result = invoke("datasource", "preview", "sf")
+    assert result.exit_code == 1
+    assert "no table configured" in result.output

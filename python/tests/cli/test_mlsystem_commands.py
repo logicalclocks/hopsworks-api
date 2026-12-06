@@ -587,9 +587,17 @@ def test_a_delete_keeps_the_jobs_of_an_unread_system_whose_repository_names_the_
     jobs[1].delete.assert_not_called()
 
 
+def test_cleanup_accepts_legacy_names_but_refuses_patterns_and_paths():
+    entry = {"pathToCode": "/Projects/demo/Resources/Credit_Model.v1"}
+    assert mlsystem._cleanup_slug(entry, {}, "demo") == "Credit_Model.v1"
+    for slug in ("", "*", "../sales"):
+        with pytest.raises(click.ClickException, match="Invalid slug"):
+            mlsystem._cleanup_slug(entry, {"system": {"slug": slug}}, "demo")
+
+
 def test_a_system_in_a_root_directory_has_no_name_to_tell_its_assets_by():
-    with pytest.raises(click.ClickException, match="no name to tell"):
-        mlsystem._directory_slug(Path(Path.cwd().anchor))
+    with pytest.raises(click.ClickException, match="Cannot determine"):
+        mlsystem._cleanup_slug({"pathToCode": "/"}, {}, "eu")
 
 
 @pytest.mark.parametrize(
@@ -866,3 +874,56 @@ def test_lease_release_with_another_token_leaves_it(churn):
 
 
 # endregion
+
+
+@pytest.mark.parametrize("command", ["delete", "delete-assets"])
+def test_cleanup_respects_the_manifest_slug_in_a_renamed_checkout(
+    project, registry, home, command
+):
+    entries, _ = registry
+    _system(home, "clone", {"system": {"slug": "sales"}}, entries, 7)
+    jobs = [mock.Mock(), mock.Mock()]
+    jobs[0].name, jobs[1].name = "sales-train", "clone-train"
+    api = project.get_job_api.return_value
+    api.get_jobs.return_value = jobs
+    api.get_job.return_value = jobs[0]
+    args = ["--assets", "--yes"] if command == "delete" else ["--job", "sales-train"]
+    result = CliRunner().invoke(cli, ["factory", "system", command, "7", *args])
+    assert result.exit_code == 0, result.output
+    jobs[0].delete.assert_called_once()
+    jobs[1].delete.assert_not_called()
+
+
+@pytest.mark.parametrize("command", ["delete", "delete-assets"])
+def test_unread_peer_may_have_a_genuine_project_suffix(
+    project, registry, home, command
+):
+    entries, removed = registry
+    _system(home, "sales", {"system": {"slug": "sales"}}, entries, 7)
+    entries.append(
+        {"id": 9, "pathToCode": "https://github.com/acme/hops-sales-churndemo.git"}
+    )
+    args = (
+        ["--assets", "--yes"]
+        if command == "delete"
+        else ["--job", "sales-churndemo-train"]
+    )
+    result = CliRunner().invoke(cli, ["factory", "system", command, "7", *args])
+    assert result.exit_code == 1, result.output
+    assert "https://github.com/acme/hops-sales-churndemo.git" in result.output
+    project.get_job_api.return_value.get_job.return_value.delete.assert_not_called()
+    assert not removed
+
+
+def test_git_registration_identifies_its_subdirectory_inside_the_terminal(
+    project, home
+):
+    _git(home, "init", "-q")
+    _git(home, "remote", "add", "origin", ORIGIN)
+    directory = home / "sales"
+    directory.mkdir()
+    entry = {"pathToCode": ORIGIN + "#hopsworks-path=/sales", "name": "sales", "id": 7}
+    mlsystem._check_path(directory, entry, project)
+    mlsystem._check_path(directory, entry, None)
+    with pytest.raises(click.ClickException):
+        mlsystem._check_path(home, entry, project)

@@ -50,7 +50,13 @@ def _post_operations(document: dict) -> dict[str, dict]:
     operations = {}
     for path, methods in paths.items():
         if isinstance(methods, dict) and isinstance(methods.get("post"), dict):
-            operations[path] = methods["post"]
+            post = methods["post"]
+            parameters = {
+                (parameter.get("in"), parameter["name"]): parameter
+                for level in (methods, post)
+                for parameter in _parameters(document, level)
+            }
+            operations[path] = {**post, "parameters": list(parameters.values())}
     return operations
 
 

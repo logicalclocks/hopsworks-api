@@ -39,6 +39,9 @@ def hopsfs_mount() -> Path | None:
 
 # The registry stores the origin URL with a fragment identifying the system's subdirectory.
 _GIT_DIRECTORY = "#hopsworks-path=/"
+# Older manifests can use capitals, underscores or dots. The slug must still
+# be a single path component and a literal prefix for wildcard cleanup.
+_ASSET_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 
 
 def _git_root(path: Path) -> Path | None:
@@ -96,6 +99,11 @@ def code_location(path: Path, project: str | None = None) -> str:
                     "cannot tell which project this HopsFS mount belongs to"
                 )
             return f"/Projects/{name}/{relative.as_posix()}"
+    return _git_location(resolved)
+
+
+def _git_location(resolved: Path) -> str:
+    """Identify a Git checkout by origin and path within the work tree."""
     try:
         origin = subprocess.run(
             ["git", "-C", str(resolved), "remote", "get-url", "origin"],
@@ -311,19 +319,6 @@ def _local_dir(entry: dict) -> Path | None:
     if not code.startswith("/Projects/") or len(found) < 4 or mount is None:
         return None
     return mount / found[3]
-
-
-def _directory_slug(directory: Path) -> str:
-    """The slug a system names its assets with: its directory's name.
-
-    A root directory has none, and an empty slug would make every name look like the system's.
-    """
-    if not directory.name:
-        raise click.ClickException(
-            f"{directory} has no name to tell the system's assets by; "
-            "move the system into a directory of its own"
-        )
-    return directory.name
 
 
 def _checkout_root(
@@ -553,27 +548,42 @@ def _peer_doc(
     return doc
 
 
-def _peer_slug(
-    other: dict, doc: dict | None, other_directory: Path | None, project: str | None
-) -> str:
-    """The slug another system names its assets with.
+def _recorded_slug(doc: dict | None) -> str | None:
+    block = (doc or {}).get("system") or (doc or {}).get("layer") or {}
+    if not isinstance(block, dict):
+        raise click.ClickException("Expected a system or layer mapping in system.yaml.")
+    if "slug" not in block:
+        return None
+    slug = block["slug"]
+    if not isinstance(slug, str) or not _ASSET_SLUG.fullmatch(slug):
+        raise click.ClickException(f"Invalid slug in system.yaml: {slug!r}")
+    return slug
 
-    As its system.yaml records it, else its directory's name, else its repository's.
-    The Factory names that repository `hops-<slug>`, or `hops-<slug>-<project>[-<n>]` when the first is taken, and never adds the project to a directory's name.
-    """
-    block = (doc or {}).get("system") or (doc or {}).get("layer")
-    recorded = block.get("slug") if isinstance(block, dict) else None
-    if isinstance(recorded, str) and recorded:
-        return recorded
-    if other_directory is not None:
-        return other_directory.name
-    location = str(other.get("pathToCode") or "")
-    name = _entry_slug(other).removesuffix(".git").removeprefix("hops-")
+
+def _registered_slugs(entry: dict, project: str | None) -> tuple[str, ...]:
+    """A registered directory identifies one slug. A Factory repository can include a project suffix."""
+    location = str(entry.get("pathToCode") or "")
+    name = _entry_slug(entry)
     if location.startswith("/Projects/") or _GIT_DIRECTORY in location:
-        return name
+        return (name,)
+    name = name.removesuffix(".git").removeprefix("hops-")
     if project:
-        name = re.sub(rf"-{re.escape(project)}(-\d+)?$", "", name, flags=re.IGNORECASE)
-    return name
+        plain = re.sub(rf"-{re.escape(project)}(-\d+)?$", "", name, flags=re.IGNORECASE)
+        if plain and plain != name:
+            return (name, plain)
+    return (name,)
+
+
+def _cleanup_slug(entry: dict, doc: dict, project: str | None) -> str:
+    recorded = _recorded_slug(doc)
+    if recorded:
+        return recorded
+    candidates = _registered_slugs(entry, project)
+    if len(candidates) == 1 and _ASSET_SLUG.fullmatch(candidates[0]):
+        return candidates[0]
+    raise click.ClickException(
+        f"Cannot determine the asset slug of {entry.get('name')}. Record it in system.yaml before cleanup."
+    )
 
 
 def _other_systems(
@@ -597,13 +607,23 @@ def _other_systems(
         doc = _peer_doc(
             other, _entry_slug(other), other_directory, removing, root, project
         )
-        slug = _peer_slug(other, doc, other_directory, project)
-        key = slug if slug not in peers else f"{slug} (id {other.get('id')})"
-        peers[key] = other_origin, doc
+        recorded = _recorded_slug(doc)
+        slugs = (recorded,) if recorded else _registered_slugs(other, project)
+        for slug in slugs:
+            key = slug if slug not in peers else f"{slug} (id {other.get('id')})"
+            peers[key] = other_origin, doc
     return peers
 
 
-def _docs_of(peers: dict[str, tuple[str, dict | None]]) -> dict[str, dict | None]:
+def _docs_of(
+    peers: dict[str, tuple[str, dict | None]], *, deleting_slug: str | None = None
+) -> dict[str, dict | None]:
+    if deleting_slug is not None and deleting_slug in peers:
+        origin, _ = peers[deleting_slug]
+        raise click.ClickException(
+            f"The registration at {origin} can also own jobs named {deleting_slug}-*. "
+            "Verify its slug in system.yaml before cleanup. Nothing was deleted."
+        )
     return {slug: doc for slug, (_, doc) in peers.items()}
 
 
@@ -613,9 +633,11 @@ def _other_docs(
     *,
     removing_code: bool = False,
     project: str | None = None,
+    deleting_slug: str | None = None,
 ) -> dict[str, dict | None]:
     return _docs_of(
-        _other_systems(entry, directory, removing_code=removing_code, project=project)
+        _other_systems(entry, directory, removing_code=removing_code, project=project),
+        deleting_slug=deleting_slug,
     )
 
 
@@ -724,20 +746,25 @@ def system_delete(
     # The systems whose system.yaml must be read before the record of what is kept can go.
     waiting_on: list[str] = []
     directory = path or _local_dir(entry)
-    slug = _directory_slug(directory) if directory else str(entry.get("name"))
     under_lease = assets and directory is not None and directory.exists()
     if assets:
-        if directory is not None:
-            system_doc.check(directory)
-        spec = directory / "system.yaml" if directory else None
-        if directory is not None and not directory.exists():
-            # An earlier run got as far as deleting the code; only the entry is left.
-            output.info(f"{directory} is gone, so its assets were deleted before it")
-        elif spec is None or not spec.is_file():
+        if directory is None:
             raise click.ClickException(
                 f"cannot read the system.yaml of {entry.get('name')}; pass its directory with --path"
             )
-        elif "layer" in (doc := yaml.safe_load(spec.read_text(encoding="utf-8")) or {}):
+        system_doc.check(directory)
+        if not directory.exists():
+            # A previous cleanup removed the code and only the registry entry remains.
+            output.info(f"{directory} is gone, so its assets were deleted before it")
+    if under_lease:
+        spec = directory / "system.yaml"
+        if not spec.is_file():
+            raise click.ClickException(
+                f"cannot read the system.yaml of {entry.get('name')}; pass its directory with --path"
+            )
+        doc = yaml.safe_load(spec.read_text(encoding="utf-8")) or {}
+        slug = _cleanup_slug(entry, doc, getattr(project, "name", None))
+        if "layer" in doc:
             if repo:
                 raise click.ClickException(
                     "an analytics layer shares its repository with the other layers; delete it without --repo"
@@ -756,6 +783,7 @@ def system_delete(
                                 entry,
                                 directory,
                                 removing_code=True,
+                                deleting_slug=slug,
                                 project=getattr(project, "name", None),
                             ),
                         ),
@@ -769,7 +797,7 @@ def system_delete(
                 removing_code=True,
                 project=getattr(project, "name", None),
             )
-            others = _docs_of(peers)
+            others = _docs_of(peers, deleting_slug=slug)
             deleter = teardown.Deleter(project, others)
             planned, kept = teardown.plan(doc, slug, others)
             notes = _authored(project, planned)
@@ -1271,6 +1299,8 @@ def system_delete_assets(
         doc, revision = system_doc.read(directory)
         if revision is None:
             raise missing
+        project_name = getattr(project, "name", None)
+        slug = _cleanup_slug(entry, doc, project_name)
         analytics.delete_assets(
             ctx,
             doc,
@@ -1278,8 +1308,8 @@ def system_delete_assets(
             list(tables),
             _owned_check(
                 doc,
-                _directory_slug(directory),
-                _other_docs(entry, directory, project=getattr(project, "name", None)),
+                slug,
+                _other_docs(entry, directory, project=project_name, deleting_slug=slug),
             ),
         )
 
@@ -1297,8 +1327,11 @@ def _retry_refuses(path: Path | None, entry: dict, project: Any) -> bool:
 
 def _check_path(path: Path, entry: dict, project: Any) -> None:
     """Refuse a --path that is not the directory of the registry entry `entry`."""
-    location = code_location(path, getattr(project, "name", None))
     registered = str(entry.get("pathToCode") or "").rstrip("/")
+    if registered.startswith("/Projects/"):
+        location = code_location(path, getattr(project, "name", None))
+    else:
+        location = _git_location(path.resolve())
     origin, marker, relative = location.partition(_GIT_DIRECTORY)
     remote, stored_marker, stored_relative = registered.partition(_GIT_DIRECTORY)
     same = _same_origin(origin, remote)

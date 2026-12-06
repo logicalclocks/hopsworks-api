@@ -1332,3 +1332,57 @@ def test_sdk_failures_are_clean_errors(fg, args, method, message):
     result = invoke("fg", *args)
     assert result.exit_code == 1
     assert f"{message}: denied" in result.output
+
+
+@pytest.mark.parametrize("extension", ["zip", "tar", "tar.gz"])
+@pytest.mark.parametrize("count", [0, 1, 2])
+def test_archive_import_requires_one_json_file_before_any_write(
+    fg, tmp_path, extension, count
+):
+    import io
+    import tarfile
+    import zipfile
+
+    path = tmp_path / f"rows.{extension}"
+    data = b'[{"id": 9007199254740993}]'
+    if extension == "zip":
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("data/", b"")
+            for index in range(count):
+                archive.writestr(f"data/{index}.json", data)
+    else:
+        mode = "w:gz" if extension == "tar.gz" else "w"
+        with tarfile.open(path, mode) as archive:
+            directory = tarfile.TarInfo("data")
+            directory.type = tarfile.DIRTYPE
+            archive.addfile(directory)
+            for index in range(count):
+                entry = tarfile.TarInfo(f"data/{index}.json")
+                entry.size = len(data)
+                archive.addfile(entry, io.BytesIO(data))
+    fg.columns = [Feature("id", "bigint")]
+    fg.insert.return_value = (None, None)
+    result = invoke("fg", "insert", "txn", "--file", str(path))
+    if count == 1:
+        assert result.exit_code == 0, result.output
+        assert list(fg.insert.call_args.args[0]["id"]) == [9007199254740993]
+    else:
+        assert result.exit_code == 1
+        assert "Cannot read" in result.output
+        fg.insert.assert_not_called()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_temporal_arrays_share_one_unit_across_rows(fg, reverse):
+    fg.columns = [Feature("ts", "array<array<timestamp>>")]
+    rows = [[[86400000, None]], None, [[]], [[1704067200000]]]
+    expected = [[[datetime(1970, 1, 2), None]], None, [[]], [[datetime(2024, 1, 1)]]]
+    if reverse:
+        rows.reverse()
+        expected.reverse()
+    fg.insert.return_value = (None, None)
+    result = invoke(
+        "fg", "insert", "txn", input=json.dumps([{"ts": row} for row in rows])
+    )
+    assert result.exit_code == 0, result.output
+    assert list(fg.insert.call_args.args[0]["ts"]) == expected

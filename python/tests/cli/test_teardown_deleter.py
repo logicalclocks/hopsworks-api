@@ -83,8 +83,9 @@ def test_a_layer_references_only_sources_given_as_mappings():
         {"ingestion": {"sources": [{"name": "crm", "reused": True}]}},
         {"data": {"connector": {"name": "crm", "created": False}}},
         {"requirements": {"data_sources": [{"name": "leads", "connector": "crm"}]}},
+        {"features": {"pipelines": [{"reads": [{"data_source": "crm"}]}]}},
     ],
-    ids=["reused-ingestion-source", "connector", "chosen-connector"],
+    ids=["reused-ingestion-source", "connector", "chosen-connector", "pipeline-input"],
 )
 def test_a_data_source_another_system_reads_is_kept(peer):
     doc = {"ingestion": {"sources": [{"name": "crm", "reused": False}]}}

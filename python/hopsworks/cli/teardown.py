@@ -404,6 +404,10 @@ def _references(doc: dict) -> set[Asset]:
         named_source = path[-1:] == ("connector",) or path == ("ingestion", "sources")
         if named_source and isinstance(node.get("name"), str):
             found.add(Asset("data source", node["name"]))
+        if path == ("features", "pipelines", "reads") and isinstance(
+            node.get("data_source"), str
+        ):
+            found.add(Asset("data source", node["data_source"]))
         # An existing connector chosen as a data source is recorded by its name alone.
         if path == ("requirements", "data_sources") and isinstance(
             node.get("connector"), str

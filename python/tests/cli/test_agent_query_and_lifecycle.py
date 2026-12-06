@@ -685,3 +685,26 @@ def test_delete_in_json_mode_does_not_ask(agent, monkeypatch):
 
 
 # endregion
+
+
+def test_openapi_post_inherits_path_parameters_and_can_override_them():
+    from hopsworks.cli.agent_chat import from_openapi
+
+    message = {"name": "message", "in": "query", "schema": {"type": "string"}}
+    header = {"name": "tenant", "in": "header", "required": True}
+    route = {
+        "parameters": [{"$ref": "#/components/parameters/message"}, header],
+        "post": {},
+    }
+    doc = {
+        "paths": {"/query": route},
+        "components": {"parameters": {"message": message}},
+    }
+    assert from_openapi(doc) is None
+    route["post"]["parameters"] = [{**header, "required": False}]
+    mapping = from_openapi(doc)
+    assert (
+        mapping["path"],
+        mapping["message_field_in"],
+        mapping["message_field_name"],
+    ) == ("/query", "query", "message")

@@ -896,7 +896,8 @@ def _json_input(file_path: str | None) -> str:
     """The JSON text of `file_path`, or of standard input when there is no file.
 
     JSON is UTF-8 on every platform, so Windows does not read it in its ANSI code page.
-    A file may start with a byte order mark, which Windows editors write, and one named `.gz`, `.bz2`, `.xz`, `.zip` or `.zst` is decompressed, as pandas does.
+    A file may start with a byte order mark. Its suffix selects the compression format.
+    An archive must contain one file.
 
     Args:
         file_path: The JSON file, or None for standard input.
@@ -907,20 +908,46 @@ def _json_input(file_path: str | None) -> str:
     Raises:
         click.ClickException: If the file cannot be read or decompressed, or the input is not UTF-8.
     """
-    import fsspec  # noqa: PLC0415 - only a file needs it
+    import tarfile
+    import zipfile
+
+    from pandas.io.common import get_handle, infer_compression
 
     source = file_path or "Standard input"
     try:
         if not file_path:
             return sys.stdin.read()
-        # The local file system, which does not read `::` in a name as a chain of URLs.
-        local = fsspec.filesystem("file")
-        with local.open(path=file_path, mode="rb", compression="infer") as stream:
-            return stream.read().decode("utf-8-sig")
+        # Open the local path ourselves so URL-like filenames stay local.
+        compression = infer_compression(file_path, "infer")
+        if compression == "zip":
+            with zipfile.ZipFile(file_path) as archive:
+                files = [member for member in archive.infolist() if not member.is_dir()]
+                return archive.read(_single_member(files)).decode("utf-8-sig")
+        if compression == "tar":
+            with tarfile.open(file_path, encoding="utf-8") as archive:
+                files = [member for member in archive if not member.isdir()]
+                member = _single_member(files)
+                if not member.isfile():
+                    raise ValueError("The archived JSON must be a regular file.")
+                with archive.extractfile(member) as stream:
+                    return stream.read().decode("utf-8-sig")
+        with (
+            open(file_path, "rb") as source_file,
+            get_handle(
+                source_file, "r", compression=compression, encoding="utf-8-sig"
+            ) as handles,
+        ):
+            return handles.handle.read()
     except UnicodeDecodeError as exc:
         raise click.ClickException(f"{source} is not UTF-8 text: {exc}") from exc
     except Exception as exc:  # noqa: BLE001 - each decompressor raises its own error
         raise click.ClickException(f"Cannot read {source}: {exc}") from exc
+
+
+def _single_member(files: list) -> Any:
+    if len(files) != 1:
+        raise ValueError(f"Expected one file in the JSON archive, found {len(files)}.")
+    return files[0]
 
 
 def _conform_to_schema(df: Any, fg: Any, epoch_unit: str | None = None) -> Any:
@@ -1019,7 +1046,26 @@ def _as_feature_type(
         return _as_times(pd.Series(texts, index=values.index), feature_type)
     if feature_type.startswith("array<") and feature_type.endswith(">"):
         element_type = feature_type[len("array<") : -1]
-        arrays = each(lambda value: _array(value, element_type, epoch_unit))
+        rows = each(_array_values)
+        # Convert temporal elements together so inference sees the whole column,
+        # including dates held in separate rows or nested arrays.
+        if element_type.rstrip(">").rsplit("<", 1)[-1] in ("timestamp", "date"):
+            from itertools import islice
+
+            flat = [item for row in rows if row is not None for item in row]
+            converted = _as_feature_type(
+                pd.Series(flat, dtype=object), element_type, epoch_unit
+            )
+            elements = iter(_python_value(item) for item in converted)
+            arrays = [
+                None if row is None else list(islice(elements, len(row)))
+                for row in rows
+            ]
+        else:
+            arrays = [
+                None if row is None else _array(row, element_type, epoch_unit)
+                for row in rows
+            ]
         return _array_column(arrays, element_type, values.index)
     return values
 
@@ -1039,14 +1085,9 @@ _NUMPY_ELEMENTS = {
 }
 
 
-def _array(value: Any, element_type: str, epoch_unit: str | None) -> Any:
-    """An array feature's value: a JSON array, or its text as a CSV cell holds it, with each element of `element_type`.
-
-    Elements of a type in `_NUMPY_ELEMENTS` make a NumPy array of that type, as the SDK takes an array<float> embedding.
-    Other arrays, and one of those types that holds a null, are lists of Python values, which the SDK's Avro writers take.
-    """
-    import numpy as np  # noqa: PLC0415 - numpy import cost is high
-    import pandas as pd  # noqa: PLC0415 - pandas import cost is high
+def _array_values(value: Any) -> list:
+    """Read an array from a JSON row or a CSV cell."""
+    import numpy as np
 
     if isinstance(value, str):
         value = json.loads(value, parse_float=_json_float)
@@ -1054,6 +1095,14 @@ def _array(value: Any, element_type: str, epoch_unit: str | None) -> Any:
         value = value.tolist()
     if not isinstance(value, list):
         raise ValueError(f"{_written(value)} is not an array")
+    return value
+
+
+def _array(value: list, element_type: str, epoch_unit: str | None) -> Any:
+    """Convert a row's elements to the array representation the SDK accepts."""
+    import numpy as np
+    import pandas as pd
+
     vector = _float_vector(value, element_type)
     if vector is not None:
         return vector

@@ -2393,7 +2393,7 @@ def test_nested_registration_refuses_ambiguous_legacy_entry_and_reuses_matching_
     registered = remote + "#hopsworks-path=/layers/churn"
     entries.append({"id": 16, "name": "Churn", "pathToCode": registered})
     assert mlsystem._registered_git_location(requested, "Churn") == registered
-    monkeypatch.setattr(mlsystem, "code_location", lambda *args: requested)
+    monkeypatch.setattr(mlsystem, "_git_location", lambda path: requested)
     mlsystem._check_path(
         Path("layers/churn"), entries[-1], SimpleNamespace(name="demo")
     )
@@ -2414,7 +2414,7 @@ def test_a_checkout_of_a_remote_differing_in_case_is_the_system_only_on_github(
 ):
     registered = f"https://{host}/Team/Costs.git#hopsworks-path=/costs"
     checkout = f"https://{host}/team/costs.git#hopsworks-path=/costs"
-    monkeypatch.setattr(mlsystem, "code_location", lambda *args: checkout)
+    monkeypatch.setattr(mlsystem, "_git_location", lambda path: checkout)
     entry = {"id": 7, "name": "Costs", "pathToCode": registered}
 
     with expectation:
@@ -2651,17 +2651,16 @@ def test_a_newer_copy_that_cannot_be_parsed_is_not_passed_over(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize(
-    ("location", "slug"),
+    ("location", "slugs"),
     [
-        ("https://github.com/acme/hops-sales-eu-p1.git", "sales-eu"),
-        ("https://github.com/acme/shop.git#hopsworks-path=/sales-p1", "sales-p1"),
-        ("/Projects/p1/Users/meb10000/sales-p1", "sales-p1"),
+        ("https://github.com/acme/hops-sales-eu-p1.git", ("sales-eu-p1", "sales-eu")),
+        ("https://github.com/acme/shop.git#hopsworks-path=/sales-p1", ("sales-p1",)),
+        ("/Projects/p1/Users/meb10000/sales-p1", ("sales-p1",)),
     ],
     ids=["repository", "directory-in-a-repository", "hopsfs-directory"],
 )
-def test_an_unread_system_drops_the_project_only_from_a_repository_name(location, slug):
-    """The Factory adds the project to a repository's name when the plain one is taken, never to a directory's."""
-    assert mlsystem._peer_slug({"pathToCode": location}, None, None, "p1") == slug
+def test_an_unread_peer_protects_every_slug_its_registration_can_name(location, slugs):
+    assert mlsystem._registered_slugs({"pathToCode": location}, "p1") == slugs
 
 
 # A silver layer whose semantic project a gold mart reuses.

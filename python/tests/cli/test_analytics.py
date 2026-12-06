@@ -466,7 +466,15 @@ def _run(monkeypatch, target, tags, argv, versions=(1,)):
         ),
     )
     monkeypatch.setattr(
-        ml_system_api, "_list", lambda: [{"id": 7, "name": "L", "pathToCode": "x"}]
+        ml_system_api,
+        "_list",
+        lambda: [
+            {
+                "id": 7,
+                "name": "L",
+                "pathToCode": f"/Projects/demo/Resources/{target.name}",
+            }
+        ],
     )
     monkeypatch.setattr(ml_system_api, "_remove", lambda i: events.append("entry"))
     monkeypatch.setattr(mlsystem, "_local_dir", lambda e: target)
@@ -1103,9 +1111,7 @@ def test_delete_assets_refuses_a_job_that_is_not_this_systems(tmp_path, monkeypa
     done, events = _run(
         monkeypatch, target, {}, ["delete-assets", "L", "--job", "nightly-export"]
     )
-    assert (
-        done.exit_code != 0 and "not in customers-silver's system.yaml" in done.output
-    )
+    assert done.exit_code != 0 and "not in sales-gold's system.yaml" in done.output
     assert events == []
 
 
@@ -1131,10 +1137,10 @@ def test_delete_assets_takes_a_job_carrying_the_slug(tmp_path, monkeypatch):
         monkeypatch,
         target,
         {},
-        ["delete-assets", "L", "--job", "customers-silver-backfill"],
+        ["delete-assets", "L", "--job", "sales-gold-backfill"],
     )
     assert done.exit_code == 0, done.output
-    assert events == ["job customers-silver-backfill"]
+    assert events == ["job sales-gold-backfill"]
 
 
 def test_delete_assets_needs_a_table_version_when_several_exist(tmp_path, monkeypatch):
