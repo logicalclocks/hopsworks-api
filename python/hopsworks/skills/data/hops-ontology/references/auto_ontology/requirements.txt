@@ -1,6 +1,6 @@
 # The ontology app for the ontology factory, at the commit the build pins: the environment phase uses
 # python-agent-pipeline when its image ships this commit, else installs this file into a clone of it named after the
 # commit. Change the commit here only.
-auto-ontology-server @ git+https://github.com/logicalclocks/ontology-app@854b6aacbd2e3350aebb3a5689a469aeb9421390
+auto-ontology-server @ git+https://github.com/logicalclocks/ontology-app@044f6bb2d5dd83f700931bb91b244d9eb1376f4e
 # The jobs read the sources through Trino with the hopsworks client's trino extra, which python-agent-pipeline ships.
 trino[sqlalchemy]==0.336.0
