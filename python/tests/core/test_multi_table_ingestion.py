@@ -213,6 +213,69 @@ class TestMultiTableIngestionJob:
             }
             assert job.job is updated
 
+    @pytest.mark.parametrize(
+        "change",
+        [
+            lambda job: job.set_table_enabled(feature_group_id=2, enabled=False),
+            lambda job: job.set_resource_config(
+                feature_group_id=2, resource_config={"memory": 4096}
+            ),
+        ],
+        ids=["set_table_enabled", "set_resource_config"],
+    )
+    def test_target_staged_after_save_is_refused_unchanged(self, change):
+        job = _builder()
+        job.add_target(feature_group_id=1)
+
+        with patch("hopsworks_common.core.job_api.JobApi") as MockJobApi:
+            api = MockJobApi.return_value
+            saved = MagicMock()
+            saved.config = {"targets": [{"featuregroupId": 1, "enabled": True}]}
+            api.create.return_value = saved
+            api.get.return_value = saved
+            job.save()
+            # staged locally, never saved: the server holds one target
+            job.add_target(feature_group_id=2)
+
+            with pytest.raises(ValueError, match="not on the server"):
+                change(job)
+
+            saved.save.assert_not_called()
+            staged = job.targets[1]
+            assert staged._enabled is not False
+            assert staged._resource_config is None
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            lambda job: job.set_table_enabled(feature_group_id=1, enabled=False),
+            lambda job: job.set_resource_config(
+                feature_group_id=1, resource_config={"memory": 4096}
+            ),
+        ],
+        ids=["set_table_enabled", "set_resource_config"],
+    )
+    def test_saved_job_without_server_targets_is_refused_unchanged(self, change):
+        job = _builder()
+        job.add_target(feature_group_id=1)
+
+        with patch("hopsworks_common.core.job_api.JobApi") as MockJobApi:
+            api = MockJobApi.return_value
+            created = MagicMock()
+            created.config = {"targets": [{"featuregroupId": 1, "enabled": True}]}
+            current = MagicMock()
+            current.config = {}
+            api.create.return_value = created
+            api.get.return_value = current
+            job.save()
+
+            with pytest.raises(ValueError, match="not on the server"):
+                change(job)
+
+            current.save.assert_not_called()
+            assert job.targets[0]._enabled is not False
+            assert job.targets[0]._resource_config is None
+
     def test_set_table_enabled_resolves_recreated_feature_group_ids(self):
         job = _builder()
         old_fg = _feature_group(1)

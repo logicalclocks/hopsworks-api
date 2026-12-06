@@ -364,15 +364,25 @@ class SinkJobConfiguration:
             result["fileColumns"] = file_columns
         return result
 
+    def _batch_size_fields(self) -> dict:
+        # Unset sizes are left out rather than sent as null: the server then picks the
+        # default for the source, and an older server keeps its field initialisers
+        # instead of a null that its run config rejects.
+        fields = {}
+        if self._batch_size is not None:
+            fields["batchSize"] = self._batch_size
+        if self._sql_source_fetch_chunk_size is not None:
+            fields["sqlSourceFetchChunkSize"] = self._sql_source_fetch_chunk_size
+        return fields
+
     def _single_table_dict(self):
         return {
+            **self._batch_size_fields(),
             "type": self.DTO_TYPE,
             "name": self._name,
             "environmentName": self._environment_name,
             "transformScriptPath": self._transform_script_path,
             "writeMode": self._write_mode.value,
-            "batchSize": self._batch_size,
-            "sqlSourceFetchChunkSize": self._sql_source_fetch_chunk_size,
             "sourceReadWorkers": self._source_read_workers,
             "dataProcessingWorkers": self._data_processing_workers,
             "maxUploadBatchSizeMB": self._max_upload_batch_size_mb,
@@ -406,13 +416,12 @@ class SinkJobConfiguration:
         # the defaults the backend applies to any target that does not override
         # them; feature group, loading config and column mappings are per-target.
         return {
+            **self._batch_size_fields(),
             "type": self.DTO_TYPE,
             "name": self._name,
             "environmentName": self._environment_name,
             "transformScriptPath": self._transform_script_path,
             "writeMode": self._write_mode.value,
-            "batchSize": self._batch_size,
-            "sqlSourceFetchChunkSize": self._sql_source_fetch_chunk_size,
             "sourceReadWorkers": self._source_read_workers,
             "dataProcessingWorkers": self._data_processing_workers,
             "maxUploadBatchSizeMB": self._max_upload_batch_size_mb,
@@ -590,6 +599,7 @@ class SinkJobConfiguration:
         """Rows written to the feature group per batch.
 
         When unset, the server picks a default for the source: 400 rows for REST, CRM and Google Sheets sources, which return rows slowly, and 100000 rows for the others.
+        For REST, CRM and Google Sheets sources the job writes while it reads, once this many rows have been read or after 60 seconds, whichever comes first.
         """
         return self._batch_size
 
@@ -600,9 +610,10 @@ class SinkJobConfiguration:
     @public
     @property
     def sql_source_fetch_chunk_size(self) -> int | None:
-        """Rows read from the source per chunk.
+        """Rows read from the source per chunk, for SQL sources only.
 
-        When unset, the server picks a default for the source: 200 rows for REST, CRM and Google Sheets sources, and 50000 rows for the others.
+        Other sources are read page by page and ignore it.
+        When unset, the server uses 50000 rows for SQL sources.
         """
         return self._sql_source_fetch_chunk_size
 

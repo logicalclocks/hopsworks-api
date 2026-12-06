@@ -14,6 +14,8 @@
 #   limitations under the License.
 #
 
+import json
+
 import pytest
 from hopsworks_common.core import sink_job_configuration
 from hopsworks_common.job_schedule import JobSchedule
@@ -31,9 +33,6 @@ class TestSinkJobConfiguration:
             ),
             "transformScriptPath": None,
             "writeMode": sink_job_configuration.WriteMode.APPEND.value,
-            # unset: the server picks the default for the job's source
-            "batchSize": None,
-            "sqlSourceFetchChunkSize": None,
             "sourceReadWorkers": 1,
             "dataProcessingWorkers": 1,
             "maxUploadBatchSizeMB": 128,
@@ -332,8 +331,46 @@ class TestSinkJobConfigurationMultiTable:
         assert d["targets"][1]["writeMode"] == "MERGE"
         # multi-table jobs carry no single feature group at the top level
         assert "featuregroupId" not in d
-        # job-level scalars stay as defaults for targets to inherit
-        assert d["batchSize"] is None
+        # unset job-level sizes are left out; the server picks the source's default
+        assert "batchSize" not in d
+        assert "sqlSourceFetchChunkSize" not in d
+
+    @pytest.mark.parametrize("multi_table", [False, True])
+    @pytest.mark.parametrize(
+        "batch_size, chunk_size, expected",
+        [
+            (None, None, {}),
+            (400, None, {"batchSize": 400}),
+            (None, 1000, {"sqlSourceFetchChunkSize": 1000}),
+            (400, 1000, {"batchSize": 400, "sqlSourceFetchChunkSize": 1000}),
+        ],
+    )
+    def test_batch_sizes_on_the_wire(
+        self, multi_table, batch_size, chunk_size, expected
+    ):
+        # A null would overwrite an older server's 100000/50000 field defaults, so unset
+        # sizes must not be sent at all, in either payload shape.
+        targets = (
+            [sink_job_configuration.TableIngestionTarget(feature_group_id=1)]
+            if multi_table
+            else None
+        )
+        config = sink_job_configuration.SinkJobConfiguration(
+            name="job",
+            batch_size=batch_size,
+            sql_source_fetch_chunk_size=chunk_size,
+            targets=targets,
+        )
+
+        wire = json.loads(config.json())
+
+        assert ("targets" in wire) is multi_table
+        sizes = {
+            key: wire[key]
+            for key in ("batchSize", "sqlSourceFetchChunkSize")
+            if key in wire
+        }
+        assert sizes == expected
 
     def test_no_targets_keeps_single_table_payload(self):
         config = sink_job_configuration.SinkJobConfiguration(name="single")

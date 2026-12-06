@@ -230,6 +230,7 @@ class MultiTableIngestionJob:
                 "No target for that feature group; add it with add_target(...) "
                 "or by creating a feature group with sink_job set to this job."
             )
+        self._ensure_target_is_saved(index)
         self._refresh_feature_group_reference(feature_group, index)
         self._targets[index]._enabled = enabled
         if self._job is not None:
@@ -282,6 +283,7 @@ class MultiTableIngestionJob:
                 "No target for that feature group; add it with add_target(...) "
                 "or by creating a feature group with sink_job set to this job."
             )
+        self._ensure_target_is_saved(index)
         self._refresh_feature_group_reference(feature_group, index)
         self._targets[index]._resource_config = resource_config
         if self._job is not None:
@@ -377,6 +379,25 @@ class MultiTableIngestionJob:
         self._sync_targets_from_job_config(
             self._job.config, preserve_staged_targets=True
         )
+
+    def _ensure_target_is_saved(self, index: int) -> None:
+        """Raise unless a saved job's server config holds the target at `index`.
+
+        Checked before the local target changes, so a change the server cannot take
+        leaves the local job as it was.
+        """
+        if self._job is None:
+            return
+        targets = (
+            self._job.config.get("targets")
+            if isinstance(self._job.config, dict)
+            else None
+        )
+        if not targets or index >= len(targets):
+            raise ValueError(
+                "That table was added after the job was saved and is not on the server yet. "
+                "Targets cannot be changed on a saved job; create a new ingestion job for it."
+            )
 
     def _save_enabled_state(self, index: int, enabled: bool) -> None:
         self._save_target_field(index, "enabled", enabled)

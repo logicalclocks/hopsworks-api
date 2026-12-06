@@ -220,8 +220,16 @@ fg = fs.create_feature_group(
 fg.save()
 
 # size the job's worker from the backend estimate before the first run (see "Size resources before ingesting")
-est = fs.get_data_source("my_connector").estimate_ingestion_resources(fg, write_mode="APPEND")
-fg.sink_job.config["resourceConfig"] = {"memory": est["recommendedMemoryMb"], "cores": est["recommendedCpuCores"]}
+# pass the knobs the job runs with: the transform script adds to the estimate
+est = fs.get_data_source("my_connector").estimate_ingestion_resources(
+    fg, write_mode="APPEND", transform_script_path="Resources/ingest/transform.py"
+)
+# merge into the existing resources: assigning a fresh dict resets gpus, shmSize and diskGb
+fg.sink_job.config["resourceConfig"] = {
+    **(fg.sink_job.config.get("resourceConfig") or {}),
+    "memory": est["recommendedMemoryMb"],
+    "cores": est["recommendedCpuCores"],
+}
 fg.sink_job.save()
 
 fg.sink_job.run()   # runs the ingestion job server-side (see hops-job to monitor)
@@ -268,7 +276,7 @@ ds = fs.get_data_source("my_connector")   # the source all targets pull from
 # 1. create the ingestion job first
 job = ds.new_ingestion_job(
     name="crm_nightly_ingest",
-    table_parallelism=3,                  # copy at most 3 tables concurrently
+    table_parallelism=2,                  # tables copied concurrently: 1 up to the number of targets
     write_mode="APPEND",                  # job-level default for every target
 )
 
@@ -325,7 +333,7 @@ job.run()                      # "contacts" is skipped; its config and mappings 
 
 ### Size resources before ingesting
 
-**Always** size an ingestion job's workers with `data_source.estimate_ingestion_resources` before its first run; never guess memory and CPU, and never leave the defaults unchecked. The backend derives a recommendation from the target feature group's schema and the runtime knobs you pass, so pass the same `write_mode`, `loading_strategy`, `transform_script_path`, batch sizes and worker counts the job will run with (a bigger batch or more workers raises the estimate). Leave `batch_size` and `sql_source_fetch_chunk_size` out unless you set them on the job too: the backend then applies the same per-source defaults as the job, 400 written and 200 read rows per batch for REST, CRM and Google Sheets sources, 100000 and 50000 for the others.
+**Always** size an ingestion job's workers with `data_source.estimate_ingestion_resources` before its first run; never guess memory and CPU, and never leave the defaults unchecked. The backend derives a recommendation from the target feature group's schema and the runtime knobs you pass, so pass the same `write_mode`, `loading_strategy`, `transform_script_path`, batch sizes and worker counts the job will run with (a bigger batch or more workers raises the estimate). Leave `batch_size` and `sql_source_fetch_chunk_size` out unless you set them on the job too: the backend then applies the same per-source defaults as the job. `batch_size` is 400 rows for REST, CRM and Google Sheets sources, which the job writes while it pages the source, and 100000 for the others. `sql_source_fetch_chunk_size` applies to SQL sources only (default 50000); other sources are read page by page and ignore it.
 
 The estimate needs the feature group to exist, so call it after the feature group's `save()` and before the job runs:
 
@@ -340,8 +348,8 @@ resources = {"memory": est["recommendedMemoryMb"], "cores": est["recommendedCpuC
 # multi-table job: set it on the table's target, which keeps the target's column mappings and overrides
 job.set_resource_config(fs.get_feature_group("contacts", 1), resource_config=resources)
 
-# single-table sink job: set it on the feature group's job
-fg.sink_job.config["resourceConfig"] = resources
+# single-table sink job: merge it into the job's resources, keeping gpus, shmSize and diskGb
+fg.sink_job.config["resourceConfig"] = {**(fg.sink_job.config.get("resourceConfig") or {}), **resources}
 fg.sink_job.save()
 ```
 
