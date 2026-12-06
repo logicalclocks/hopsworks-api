@@ -19,7 +19,10 @@ class EncodedRows(Iterator[tuple[list[bytes], list[str]]]):
 # The Kafka producer is not built for Windows.
 if sys.platform != "win32":
     class KafkaDeliveryError(Exception):
-        """A row was not delivered to Kafka, or could not be produced: the write is incomplete."""
+        """A row was not delivered to Kafka: the write is incomplete."""
+
+    class KafkaRefusedError(Exception):
+        """librdkafka refused to produce a row, as confluent-kafka's produce raises: the write is incomplete."""
 
     class KafkaProducer:
         """A producer for the online topic of one feature group, through the librdkafka this extension carries (not on Windows)."""
@@ -44,11 +47,11 @@ if sys.platform != "win32":
 
             `online_rows`, one byte per row, marks with 0 the rows the online store has no use for: they get `offline_row_headers`, or are left out when it is `None`.
             `progress` is called with the number of rows delivered so far.
-            Raises `KafkaDeliveryError` at the first row that was not delivered.
+            Raises `KafkaDeliveryError` at the first row that was not delivered, and `KafkaRefusedError` at a row librdkafka refuses to produce.
             """
 
         def produce(self, key: str, value: bytes, headers: dict[str, bytes]) -> None:
-            """Produce one row, encoded elsewhere."""
+            """Produce one row, encoded elsewhere; raises `KafkaRefusedError` when librdkafka refuses it."""
 
         def flush(
             self,
@@ -103,7 +106,8 @@ class RestClient:
 
         Returns the vectors read by position (a row is `None` where `drop_missing` drops it), a pyarrow RecordBatch of them with `arrow`, the response body as `bytes` when its rows cannot be read by position, or `(status, body, headers, reason)` for a response other than 200, `reason` the phrase of its status line or `None`.
         A batch whose number of rows is not the number of `entries` comes back as `bytes`.
-        Raises `UnsupportedByRust` for a key value it does not encode as the Python client would, `ConnectTimeout` when it could not connect in time, `TimeoutError` when the call ran out of time after, `TlsError` when the TLS handshake failed, and `ConnectionError`.
+        Raises `UnsupportedByRust` for a key value it does not encode as the Python client would and for a response it cannot parse, `ConnectTimeout` when it could not connect in time, `TimeoutError` when the call ran out of time after, `TlsError` when the TLS handshake failed, and `ConnectionError`.
+        While it waits for the response it runs Python's signal handlers every 100 ms, and raises what one of them raises.
         """
 
 def encode_rows(

@@ -768,10 +768,10 @@ class VectorServer:
             if reads_rest
             else None
         )
-        # Not with allow_missing: for a view whose timestamps keep the projection above out, the general assembly fills a missing row's serving keys from the entry (`_echo_entry_keys`), and the native read by position would leave them null.
+        # With allow_missing only where the projection above reads by position too: for a view whose timestamps keep it out, the general assembly fills a missing row's serving keys from the entry (`_echo_entry_keys`), and the native read by position would leave them null.
         native_read = (
             self._prepared_native_read(**projection_arguments)
-            if reads_rest and not allow_missing
+            if reads_rest and (projection is not None or not allow_missing)
             else None
         )
         # The one suspension point, as for the batch: the driver fetches and hands the
@@ -1090,10 +1090,10 @@ class VectorServer:
             if reads_rest
             else None
         )
-        # Not with allow_missing: for a view whose timestamps keep the projection above out, the general assembly fills a missing row's serving keys from the entry (`_echo_entry_keys`), and the native read by position would leave them null.
+        # With allow_missing only where the projection above reads by position too: for a view whose timestamps keep it out, the general assembly fills a missing row's serving keys from the entry (`_echo_entry_keys`), and the native read by position would leave them null.
         native_read = (
             self._prepared_native_read(**projection_arguments)
-            if reads_rest and not allow_missing
+            if reads_rest and (projection is not None or not allow_missing)
             else None
         )
         # Arrow only when every entry is looked up, so the batch is the result as it stands.

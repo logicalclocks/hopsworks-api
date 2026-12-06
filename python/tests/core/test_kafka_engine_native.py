@@ -17,10 +17,12 @@
 
 from __future__ import annotations
 
+import _thread
 import datetime
 import decimal
 import enum
 import json
+import threading
 import time
 import uuid
 
@@ -29,8 +31,7 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pytest
-from confluent_kafka import Consumer, KafkaError
-from hopsworks_common.client.exceptions import FeatureStoreException
+from confluent_kafka import Consumer, KafkaError, KafkaException
 from hopsworks_common.core.constants import HAS_HOPSWORKS_NATIVE, HAS_POLARS
 from hsfs import feature, feature_group
 from hsfs.core import kafka_engine
@@ -38,7 +39,7 @@ from hsfs.engine import python
 
 
 if HAS_HOPSWORKS_NATIVE:
-    import hopsworks_native
+    from hopsworks_common import _native as hopsworks_native
 if HAS_POLARS:
     import polars as pl
 
@@ -934,20 +935,82 @@ def test_native_producer_takes_the_fastavro_rows_of_a_multi_part_insert(
 
 
 @needs_producer
-def test_native_producer_reports_a_row_over_the_message_size(kafka):
+@pytest.mark.parametrize("native", [True, False])
+def test_a_row_over_the_message_size_raises_what_confluent_kafka_produce_raises(
+    kafka, monkeypatch, native
+):
     fg = _feature_group({"id": "long", "text": "string"}, ["id"])
-    fg._online_topic_name = "too_large"
-    kafka.create_topic("too_large")
-    df = pd.DataFrame({"id": [1], "text": ["x" * 2000]})
+    fg._online_topic_name = f"too_large_{native}"
+    kafka.create_topic(fg._online_topic_name)
+    df = pd.DataFrame({"id": [1, 2], "text": ["x", "x" * 2000]})
+    if not native:
+        monkeypatch.setenv("HOPSWORKS_DISABLE_NATIVE", "1")
 
-    with pytest.raises(
-        FeatureStoreException, match="maximum message size accepted by the broker"
-    ) as raised:
+    with pytest.raises(KafkaException) as raised:
         python.Engine()._write_dataframe_kafka(
             fg, df, {"kafka_producer_config": {"message.max.bytes": 1000}}, None
         )
-    # The code is where confluent-kafka's delivery errors keep it.
-    assert raised.value.__cause__.args[0].code() == KafkaError.MSG_SIZE_TOO_LARGE
+    assert raised.value.args[0].code() == KafkaError.MSG_SIZE_TOO_LARGE
+    if native:
+        assert "maximum message size accepted by the broker" in str(raised.value)
+
+
+@needs_producer
+def test_ctrl_c_stops_the_wait_for_the_topic_metadata():
+    interrupt = threading.Timer(0.3, _thread.interrupt_main)
+    started = time.monotonic()
+    interrupt.start()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            hopsworks_native.KafkaProducer(
+                {"bootstrap.servers": "127.0.0.1:1"}, "fg", metadata_timeout=10.0
+            )
+    finally:
+        interrupt.cancel()
+    assert time.monotonic() - started < 2
+
+
+@pytest.mark.parametrize(
+    "column",
+    [
+        pd.Series(np.array(["10000-01-01"], dtype="datetime64[s]")),
+        pd.Series(np.array(["0000-12-31"], dtype="datetime64[s]")),
+        pd.Series(pd.arrays.ArrowExtensionArray(pa.array([2_932_897], pa.date32()))),
+    ],
+    ids=["after 9999", "before 0001", "arrow date after 9999"],
+)
+@pytest.mark.parametrize("key", [False, True], ids=["feature", "primary key"])
+def test_native_rows_leave_datetimes_python_cannot_hold_to_the_row_loop(column, key):
+    avro_type = DATE if isinstance(column.dtype, pd.ArrowDtype) else TIMESTAMP
+    fg = _feature_group({"id": "long", "t": avro_type}, ["t"] if key else ["id"])
+    df = pd.DataFrame({"id": [1], "t": column})
+
+    assert kafka_engine._native_rows(fg, df) is None
+    with pytest.raises((ValueError, OverflowError)):
+        _fastavro_rows(fg, df)
+
+
+@pytest.mark.skipif(not HAS_POLARS, reason="polars is not installed")
+@pytest.mark.parametrize(
+    ("dtype", "avro_type", "value"),
+    [
+        ("date", DATE, datetime.date(9999, 12, 31)),
+        ("datetime", TIMESTAMP, datetime.datetime(9999, 12, 31)),
+    ],
+)
+def test_native_rows_leave_polars_datetimes_python_cannot_hold_to_the_row_loop(
+    dtype, avro_type, value
+):
+    fg = _feature_group({"id": "long", "t": avro_type}, ["id"])
+    column = pl.Series("t", [value]) + datetime.timedelta(days=1)
+    df = pl.DataFrame({"id": [1], "t": column})
+
+    assert kafka_engine._native_rows(fg, df) is None
+    # Some polars versions raise it inside their own PanicException, a BaseException.
+    with pytest.raises(BaseException, match="year 10000 is out of range"):
+        _fastavro_rows(fg, df)
+    in_range = pl.DataFrame({"id": [1], "t": [value]})
+    assert _native_rows(fg, in_range) == _fastavro_rows(fg, in_range)
 
 
 @needs_producer

@@ -26,10 +26,14 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 import requests
 from hopsworks_common.client import online_store_rest_client
 from hopsworks_common.core import native
+from hopsworks_common.core.constants import HAS_NUMPY
 from hsfs import training_dataset_feature as td_feature_mod
 from hsfs import util
 from hsfs.core import online_store_rest_client_api
 
+
+if HAS_NUMPY:
+    import numpy as np
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -68,7 +72,7 @@ def _split_top_level(text: str) -> list[str]:
 def _native_sends_keys(entries: dict[str, Any] | list[dict[str, Any]]) -> bool:
     """Whether hopsworks-native sends every key value of `entries` as the Python client does, as it checks again in Rust.
 
-    Checked before a read takes a connection slot, so that a key it refuses, a numpy integer for one, goes through urllib3 without first waiting for a slot.
+    Checked before a read takes a connection slot, so that a key it refuses, a datetime for one, goes through urllib3 without first waiting for a slot.
     """
     for entry in [entries] if isinstance(entries, dict) else entries:
         for value in entry.values():
@@ -77,6 +81,12 @@ def _native_sends_keys(entries: dict[str, Any] | list[dict[str, Any]]) -> bool:
             if isinstance(value, float) and math.isfinite(value):
                 continue
             if type(value) is int and -(2**63) <= value < 2**64:
+                continue
+            # Sent as int() and float() of them, as NpDatetimeEncoder sends them.
+            if HAS_NUMPY and (
+                isinstance(value, np.integer)
+                or (isinstance(value, np.floating) and math.isfinite(value))
+            ):
                 continue
             return False
     return True
@@ -569,7 +579,7 @@ class OnlineStoreRestClientEngine:
 
         It takes one of the client's `max_connections` connection slots, as the urllib3 path does, and its time goes against the same deadline.
 
-        Returns `_NOT_NATIVE` when hopsworks-native is not in use, refuses a key value, or cannot reach the server in a call without `timeout`.
+        Returns `_NOT_NATIVE` when hopsworks-native is not in use, refuses a key value, cannot parse the response, or cannot reach the server in a call without `timeout`.
         The caller then sends the request through urllib3, which reports a failure as it always has.
 
         Raises:
@@ -583,7 +593,7 @@ class OnlineStoreRestClientEngine:
         native_client = rest._native_client()
         if native_client is None or not _native_sends_keys(entries):
             return _NOT_NATIVE
-        import hopsworks_native
+        from hopsworks_common import _native as hopsworks_native
 
         with rest._admission(timeout, started) as (remaining, deadline, whole_call):
             rest._raise_if_spent(remaining(), deadline)
