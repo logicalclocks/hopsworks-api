@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -432,6 +433,7 @@ def factory_run(
             f"no system {slug!r} under {Path.cwd()}; leave SLUG out to build a new one"
         )
     spec = definition["spec"]
+    _check_requires(name, spec)
     chosen = _preset(spec, preset)
     data = (
         _read_answers(answers)
@@ -441,6 +443,38 @@ def factory_run(
     if chosen:
         data = {**data, **(chosen.get("fixed") or {})}
     create_system(ctx, definition, data, not no_launch)
+
+
+# Hopsworks' answer to registering a new system of a factory that needs Platform Intelligence where it is not set up.
+NEEDS_PLATFORM_INTELLIGENCE = 150132
+
+
+def _needs_platform_intelligence(name: str) -> str:
+    return (
+        f"the factory {name} needs Platform Intelligence, which is not set up on this cluster: "
+        "a cluster administrator names a model of the LLM gateway in platform_intelligence_llm_model "
+        "(`hops datasource platform-intelligence` says whether it is on)"
+    )
+
+
+def _check_requires(name: str, spec: dict) -> None:
+    """Refuse a new system, before asking anything, of a factory that needs what the cluster does not offer.
+
+    Where the cluster cannot say, Hopsworks decides when the system registers.
+    """
+    from hopsworks_common.client import exceptions
+    from hopsworks_common.core import variable_api
+
+    if factory_spec.PLATFORM_INTELLIGENCE not in (spec.get("requires") or []):
+        return
+    try:
+        enabled = variable_api.VariableApi()._get_variable(
+            "platformIntelligenceEnabled"
+        )
+    except exceptions.RestAPIError:
+        return
+    if str(enabled).strip().lower() != "true":
+        raise click.ClickException(_needs_platform_intelligence(name))
 
 
 def _recorded(slug: str | None) -> Path | None:
@@ -565,6 +599,29 @@ def _prompt(field: dict, default: Any, label: str) -> Any:
         )
     if kind == "list":
         return _ask_list(field, default if isinstance(default, list) else [], label)
+    if kind == "files":
+        return _ask_files(options, default if isinstance(default, list) else [], label)
+    if kind == "semantic_project":
+        start = _semantic_start(default)
+        create = start.get("create", True)
+        if click.confirm(
+            f"{label}: create a new one",
+            default=None if create is None else create is not False,
+        ):
+            name = click.prompt(
+                f"{label}: its name, empty for the system's name with underscores",
+                default=start.get("name") or "",
+                show_default=False,
+                type=str,
+            ).strip()
+            return {"create": True, **({"name": name} if name else {})}
+        name = click.prompt(
+            f"{label}: the name of the project's one (hops semantic list)",
+            default=start.get("name"),
+            type=str,
+        ).strip()
+        ident = click.prompt(f"{label}: its id", default=start.get("id"), type=int)
+        return {"create": False, "name": name, "id": ident}
     if kind == "repository":
         start = default if isinstance(default, dict) else {"create": True}
         if click.confirm("Create new GitHub repo", default=start.get("create", True)):
@@ -646,6 +703,120 @@ def _ask_list(field: dict, start: list, label: str) -> list:
             )
             if value is not None:
                 _put(item, sub.get("key") or sub["id"], value)
+        items.append(item)
+
+
+def _semantic_start(default: Any) -> dict:
+    """The semantic project answer to offer first.
+
+    An older answer, a name as text, opens as the project's semantic project of that name when it has one, else as a new project of that name.
+    When the project's semantic projects cannot be listed, the name stays unresolved, `create` None, and the member says whether it is new.
+    """
+    from hopsworks_common.client import exceptions
+
+    if isinstance(default, dict):
+        return default
+    name = default.strip() if isinstance(default, str) else ""
+    if not name:
+        return {"create": True}
+    try:
+        found = (
+            session.get_project(click.get_current_context())
+            .get_semantic_layer_api()
+            .get_project(name)
+        )
+    except exceptions.RestAPIError as error:
+        output.warn(
+            f"Could not look up the semantic project {name} ({error}); it may already "
+            "exist, so say whether to create a new one."
+        )
+        return {"create": None, "name": name}
+    if found is None:
+        return {"create": True, "name": name}
+    return {"create": False, "name": found.name, "id": found.id}
+
+
+def _ask_files(kinds: list[str], start: list, label: str) -> list:
+    """Files and directories of the project, each with one of `kinds` or none, for the system to classify; a directory with its subdirectories unless the user says not, and its patterns.
+
+    What is not asked here of a preset item, such as an older item's `scan`, `language` or `role_addresses`, is kept as it was; its `kinds` becomes the `kind` asked.
+    An older item without `dir` is offered as the form reads it, a directory unless its name ends in a format the documents job reads, so a directory such as `orders.v2` keeps its `recursive` and patterns.
+    An item answered as a file keeps no `recursive` or patterns, and a pattern list accepted unchanged stays as it was.
+    """
+    items: list[dict] = []
+    while True:
+        if not click.confirm(
+            f"{label}: add a file or directory?", default=len(items) < len(start)
+        ):
+            return items
+        preset = start[len(items)] if len(items) < len(start) else {}
+        preset = preset if isinstance(preset, dict) else {}
+        where = f"  {label} {len(items) + 1}"
+        path = (
+            click.prompt(
+                f"{where}: path in the project, such as Resources/handbooks",
+                default=preset.get("path"),
+                type=str,
+            )
+            .strip()
+            .strip("/")
+        )
+        kind = factory_spec.file_kind(preset)
+        item = {
+            key: value for key, value in preset.items() if key not in ("kind", "kinds")
+        }
+        item["path"] = path
+        while True:
+            chosen = click.prompt(
+                f"{where}: what it is, {', '.join(kinds)}, or empty for the system to classify it from its text",
+                default=kind if kind in kinds else "",
+                show_default=kind in kinds,
+                type=str,
+            ).strip()
+            if not chosen or chosen in kinds:
+                break
+            click.echo(f"Choose one of {', '.join(kinds)}, or leave it empty.")
+        if chosen:
+            item["kind"] = chosen
+        if not click.confirm(
+            f"{where}: a directory?",
+            default=factory_spec.file_is_directory({**preset, "path": path}),
+        ):
+            for key in ("dir", "recursive", "include", "exclude"):
+                item.pop(key, None)
+            items.append(item)
+            continue
+        item["dir"] = True
+        if click.confirm(
+            f"{where}: with its subdirectories?",
+            default=preset.get("recursive", True),
+        ):
+            item.pop("recursive", None)
+        else:
+            item["recursive"] = False
+        for name, question in (
+            ("include", "only files matching"),
+            ("exclude", "leave out files matching"),
+        ):
+            kept = preset.get(name)
+            listed = (
+                isinstance(kept, list) and factory_spec.file_patterns(kept) is not None
+            )
+            shown = ",".join(factory_spec.file_patterns(kept) or [])
+            typed = click.prompt(
+                f"{where}: {question} (patterns below it, comma-separated; * also matches /)",
+                default=shown,
+                show_default=False,
+                type=str,
+            )
+            # Only typed text separates patterns with commas: a listed pattern may hold one.
+            patterns = (
+                kept if listed and typed == shown else factory_spec.file_patterns(typed)
+            )
+            if patterns:
+                item[name] = patterns
+            else:
+                item.pop(name, None)
         items.append(item)
 
 
@@ -913,6 +1084,8 @@ def _create_own(
     answers: dict,
     launch: bool,
 ) -> Path:
+    from hopsworks_common.client import exceptions
+
     name, version = definition["name"], definition["version"]
     slug = factory_spec.slug_of(spec, answers)
     target = Path.cwd() / slug
@@ -923,6 +1096,7 @@ def _create_own(
             system_doc.check(target)
         _resume(ctx, definition, target, launch)
         return target
+    created = not target.exists()
     target.mkdir(parents=True, exist_ok=True)
     # A blueprint knows its phases' minutes better than the factory: its fixed
     # answers carry them as phase_minutes, which are estimates, not requirements.
@@ -962,6 +1136,18 @@ def _create_own(
     output.success(f"Recorded in {system_file}")
     try:
         mlsystem.register(ctx, target, slug, name)
+    except exceptions.RestAPIError as exc:
+        # Resuming skips registration, so a system Hopsworks refused must not stay recorded.
+        if created:
+            shutil.rmtree(target, ignore_errors=True)
+        else:
+            system_file.unlink(missing_ok=True)
+        if getattr(exc, "error_code", None) == NEEDS_PLATFORM_INTELLIGENCE:
+            raise click.ClickException(_needs_platform_intelligence(name)) from exc
+        raise click.ClickException(
+            f"Hopsworks refused to register {slug}, so it is not recorded: "
+            f"{exc.user_message or exc}"
+        ) from exc
     except Exception as exc:  # noqa: BLE001 - the system is recorded either way
         output.warn(
             f"Not registered in the project's Factory ({exc}); run `hops factory system register {shlex.quote(str(target))} --factory {name}`."

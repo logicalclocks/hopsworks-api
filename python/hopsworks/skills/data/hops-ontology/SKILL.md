@@ -10,12 +10,13 @@ Each system of the `ontology` factory is one ontology, named by its slug:
 
 | Part | Name |
 | --- | --- |
-| Python environment | `python-feature-pipeline` when its image ships the ontology app at the pinned commit; otherwise `ontology-<commit>`, a clone of it with the app installed from that commit, shared by the project's ontology systems |
+| Python environment | `python-agent-pipeline` when its image ships the ontology app at the pinned commit; otherwise `ontology-<commit>`, a clone of it with the app installed from that commit, shared by the project's ontology systems |
 | Python app (API, UI, chat) | `<slug>`, a custom app in that environment |
 | App tables (settings, conversations, drafted metrics, the graph's history) | `<app table_prefix><table>` in the project's online database |
-| Jobs | `<slug>-ingest`, `<slug>-compile` (both scheduled), `<slug>-embed`, `<slug>-reset`, `<slug>-resolve`, and with documents `<slug>-documents` (scheduled) |
+| Jobs | `<slug>-ingest`, `<slug>-compile` (both scheduled), `<slug>-embed`, `<slug>-reset`, `<slug>-resolve`, with documents `<slug>-documents` (scheduled), and with a UI language other than English `<slug>-translate` |
+| The app's text in its UI language, only with a UI language other than English | `ui/messages.<language>.json` in the system's directory, which `<slug>-translate` writes with the system's LLM before the app first starts and after each move to a new app commit |
 | Sources | external feature groups mounted from a data source's tables, reached through the project's Trino catalog of the data source, and cached, stream or external feature groups picked directly; `system.yaml` records each catalog and mount with whether the system created it |
-| Semantic project | named in `ontology.yaml` (`<slug_>` by default), root `Resources/ontology/<slug>/semantic`, `FOLLOW` or `PINNED`, recorded in `system.yaml` by its id |
+| Semantic project | named in `ontology.yaml` (`<slug_>` by default), root `Resources/ontology/<slug>/semantic`, `FOLLOW` or `PINNED`, recorded in `system.yaml` by its id; or an existing dbt project of the project that the system adopted, at its own root and in its own mode, recorded `created: false` |
 | Time spine | `time_spine_day` v1, created by the build when the project has none |
 | Documents (online feature groups), only with documents | `<slug_>_passages` v1: the documents' passages and their embeddings, in an embedding index; `<slug_>_documents` v1: one row per file; `<slug_>_document_pages` v1: the PDF pages without text, skipped or scanned; `system.yaml` records them under `documents.writes` |
 | Entity aliases (online feature groups) | `<slug_>_<term>_<key>_entity_alias` v1: every spelling of a term's entities in the sources, and the entity it names; `<slug_>_<term>_<key>_entity_vectors` v1: their embeddings, personal data left out. `<slug_>` is the slug with underscores, and `<key>` is 8 hex digits of the term's id, so a renamed term keeps its groups |
@@ -34,7 +35,7 @@ An external model is an OpenAI-compatible endpoint from the account variables: `
 With OpenAI, `LLM_URL` and `EMBEDDING_URL` are `https://api.openai.com/v1`, `LLM_MODEL` is `gpt-5.4`, `LLM_FAST_MODEL` is `gpt-5.4-mini`, `EMBEDDING_MODEL` is `text-embedding-3-small` at 1,024 dimensions, `LLM_API_KEY` and `EMBEDDING_API_KEY` are the OpenAI key, and `LLM_FAST_URL` and `LLM_FAST_API_KEY` stay unset.
 A local model is a vLLM deployment in the project, for sites that keep their data in the cluster: one GPU, time-sliced, serves the LLM for both roles and the embedding model.
 The embedding model on CPU is `intfloat/multilingual-e5-base` (768 dimensions, English and Swedish, the default), `intfloat/multilingual-e5-small` (384, for English-only sites or little CPU), or any sentence-transformers model already in the project's Model Registry, with its query and passage prefixes.
-In `cpu` mode the app holds one copy of it and each running job another, in an environment whose image carries CPU torch: `python-feature-pipeline` from a Hopsworks release that ships the ontology app.
+In `cpu` mode the app holds one copy of it and each running job another, in an environment whose image carries CPU torch: `python-agent-pipeline` or a clone of it.
 In `deployment` mode one Python deployment of 2 cores and 3 GB serves it to every system of the project, with one instance always up and up to four during a first build: the choice for a large catalog or several systems in one project.
 [references/auto_ontology/README.md](references/auto_ontology/README.md#the-embedding-model-on-cpu) says when each mode is the right one.
 Every model the project runs itself, the embedding model on CPU among them, comes from the project's Model Registry when a version of it is there, and is imported from Hugging Face only when it is not.
@@ -42,7 +43,7 @@ A cluster that cannot reach Hugging Face, such as an air-gapped one, needs each 
 In an air-gapped install the LLM gateway serves models hosted in Hopsworks, an embedding model among them.
 
 ## Contract
-- **Input:** SQL data sources with SHARED credentials of a type Trino reads (MySQL, PostgreSQL), feature groups of the project, or both; the semantic layer and Trino switched on; for models on the LLM gateway, the gateway switched on for the project and the models granted to it; the account variables of each external model; for the embedding model on CPU, the default, an image of `python-feature-pipeline` that carries CPU torch; for local models, a GPU node with time-slicing; for models the project runs itself on a cluster that cannot reach Hugging Face, the models in the project's Model Registry.
+- **Input:** SQL data sources with SHARED credentials of a type Trino reads (MySQL, PostgreSQL), feature groups of the project, or both; the semantic layer and Trino switched on; for models on the LLM gateway, the gateway switched on for the project and the models granted to it; the account variables of each external model; for the embedding model on CPU, the default, the CPU torch of the `python-agent-pipeline` image; for local models, a GPU node with time-slicing; for models the project runs itself on a cluster that cannot reach Hugging Face, the models in the project's Model Registry.
 - **Output:** a running app that answers questions through the system's semantic project, with the semantic query and the SQL it planned, and drafts a metric for a question no metric answers.
 - **Pre-condition:** a Data owner builds it (the example creates tables, a new catalog needs a Data owner, and delete needs a Data owner); `hopsable_proxy_enabled` on the cluster for the CLI and MCP tools.
 
@@ -67,28 +68,42 @@ semantic_project: {name: sales_ontology, mode: FOLLOW}   # or PINNED
 
 `tables: all` over the project's own online database leaves out the tables of apps, agents and the platform, reads each feature group through its offline table instead of its online one, and stands for every feature group of the project unless a `feature_groups` entry is given.
 
-Documents are entries of project directories or files, each with what it is: a `glossary` (terms, definitions, synonyms, acronyms, a data dictionary's descriptions of tables and columns), a `guide` (a how-to or handbook: processes, their steps, roles and systems, business rules), or both.
-The `<slug>-documents` job reads PDF (the text layer), DOCX, XLSX, Markdown and text into passages of at most 1,000 characters, replaces personal identifiers in them, and embeds them into `<slug_>_passages`; later runs read only new or changed files and the files of an entry whose language or role addresses changed, and a deleted file loses its passages and statements.
+Documents are entries of project directories or files, each with what it is: a `glossary` (terms, definitions, synonyms, acronyms, a data dictionary's descriptions of tables and columns), a `guide` (a how-to or handbook: processes, their steps, roles and systems, business rules), both, or `other`, alone, a file that is only indexed for search: its passages are searched and cited, and nothing is extracted from it.
+Every file an entry covers is indexed for search, and the Data owners and Data scientists of the project search and read its passages.
+The factory's form picks the files and directories in a file browser, each with its kind, which **Classify** guesses with Platform Intelligence, or none, and a directory with or without its subdirectories (`recursive: false`) and with patterns, which **Which files** makes from words; it counts the files and passages and warns above 200 files or 5,000 passages.
+An item left without a kind becomes an entry with `kinds: [auto]`, which the app classifies from its files' text on the system's first documents run and keeps; the owner changes a document's kinds in the app's **Data > Documents**.
+A Data owner adds files for indexing later in the app's **Data** view, which writes the entries into `ontology.yaml` and starts the documents job, creating it from the ingest job when the system has none.
+The `<slug>-documents` job reads PDF (the text layer), DOCX, XLSX, PPTX, Markdown and text into passages of at most 1,000 characters, replaces personal identifiers in them, and embeds them into `<slug_>_passages`; later runs read only new or changed files and the files of an entry whose language or role addresses changed, and a deleted file loses its passages and statements.
 It then extracts what each document states into the graph, each statement with its citation, `extracted` until a member certifies or rejects it, and starts compile when that changed a term or a description.
 A term is the organisation's own vocabulary: the job makes no term of a code value or a code list's label (kept as a code of the term the list names), a table or column name, an abbreviation by itself (an acronym, and a synonym of the term it expands to), a word defined only by its translation, or an everyday word such as project, whose definition goes to the term it names, which stays under **Terms from data**.
 What a document states is kept in the document's language; the descriptions compile generates are written in the system's language, `language` at the top level of `ontology.yaml` (such as `sv`), else the language most of the documents' passages are in.
 A PDF page without text is skipped unless the entry has `scan: true` or a member asks for a scan, and then read once by `llm.vision_model`, one model call a page.
 Files in SharePoint, Google Drive or an object store are read from the project directory their sync or files ingestion copies them into.
+In `python-agent-pipeline` and the terminals, `pdftotext -l 2 <file>.pdf - | head -c 4000` reads a PDF's first pages from bash, for example to classify a document before adding it.
 The build estimates from the files' sizes how long the first run embeds, at the job's own rates, which on CPU make a large document set want the CPU deployment or the gateway's embedding model; the passages of every system share the cluster's OpenSearch, whose memory bounds a large set ([the README](references/auto_ontology/README.md#documents): the estimate, the run report, large document sets).
 
 ```yaml
 language: sv                                 # optional: the system's language; from the documents when absent
 documents:
   - path: Resources/handbooks                # a directory, with its subdirectories, or one file
-    kinds: [glossary, guide]                 # required
+    kinds: [glossary, guide]                 # required: [auto], alone, for the app to classify on its first run
     scan: false                              # read PDF pages without text with llm.vision_model
     include: ["*.pdf", "*.docx"]             # optional, as are exclude and language
     role_addresses: [planering]              # optional: words of role e-mail addresses to keep
+  - path: Resources/notices
+    kinds: [other]                           # only indexed for search
+    recursive: false                         # its own files, none of its subdirectories
 llm: {mode: gateway, model: openai/gpt-5.4, vision_model: null}   # null scans with the LLM itself
 ```
 
+The form's **UI language** is English by default, or French, Spanish, German or Italian, written as `ui: {language: fr}` in `ontology.yaml` and absent for English.
+For another language than English, the build creates `<slug>-translate` and runs it before the app first starts: the job translates the app's own text with the system's LLM into `ui/messages.<language>.json` in the system's directory, and the app shows English for what it lacks, also when the run fails.
+Text from the app's server, the chat's answers and the data stay as they are.
+To change the language later, set `ui.language` in `ontology.yaml`, run `<slug>-translate`, which [the README](references/auto_ontology/README.md#the-ui-language) creates when the system has none, and restart the app.
+
 A system built before schema version 2, whose sources were the ontology's own connections, is not upgraded: its app refuses to start.
 Delete it with `hops factory system delete <slug> --assets` and build it again.
+A system built before the app moved to `python-agent-pipeline` runs in `python-feature-pipeline` or a clone of it: its app and jobs move to `python-agent-pipeline` or an `ontology-<commit>` clone of it, as [the README](references/auto_ontology/README.md#moving-a-built-system) says, and one in `python-feature-pipeline` itself before its app next starts, since that image no longer ships the app or torch.
 A system built on relate 1.4.0 is upgraded in place when its app and jobs move to an app on relate 1.5.0: the app as it starts, or a job as it checks the store out, publishes the graph's head and the vectors again as generations relate 1.5.0 opens read-only, and the project's copy is built from them.
 Move it while none of its jobs runs: the app waits 30 s for a job's lease and then does not start.
 
@@ -106,7 +121,8 @@ hops ontology documents list <slug>                            # each document: 
 hops ontology documents items <slug> --kind Term --state extracted   # what the documents state, with the quote it is cited by
 hops ontology documents certify <slug> <kind> <id>             # or reject: a member's decision on a statement
 hops ontology documents scan <slug> <document>                 # read its PDF pages without text on the next documents run
-hops ontology documents kinds <slug> <document> glossary guide # what a document is read as; --reset gives back its entry's
+hops ontology documents kinds <slug> <document> glossary guide # what a document is read as (or other, alone); --reset gives back its entry's
+hops ontology terms certify <slug> <id>...                     # or remove: up to 200 Terms in one write; remove rejects a document's Term, skips one from data
 hops semantic metrics <semantic project>                       # every metric the system's semantic project serves
 hops app url <slug>                                            # the app: catalog, terms, graph, chat
 ```
@@ -129,7 +145,8 @@ The CLI and the tools reach the app through the Hopsworks app proxy with a proxy
 
 ## The semantic project
 
-Compile generates the system's semantic project from the ontology, in the dbt format, under `Resources/ontology/<slug>/semantic`:
+Compile generates the system's semantic project from the ontology, in the dbt format, under `Resources/ontology/<slug>/semantic`.
+The factory can adopt an existing dbt project of the project instead (`semantic_project` with `root` and `adopted: true` in `ontology.yaml`): compile writes `models/generated.yml` there beside what members wrote, never its `dbt_project.yml`, refuses a project whose `models/generated.yml` another system generated, and deleting the system keeps it.
 
 | File | Written by |
 | --- | --- |
@@ -153,6 +170,7 @@ The app publishes each edit and every job each of its steps as a new checkpoint,
   Only complete copies carry that name, and the names sort by generation, so the last one listed is the newest; `<version>` is the version of the rules the copy was built under, and each build removes older copies, copies of other versions and those an earlier system of the slug left.
   An Observer cannot mint the app's proxy token, so `hops ontology checkpoint <slug>` lists this directory with the Observer's own permissions and names the newest copy whose `publication.json` names it, its generation and the checkpoint it copies (`copy_path` in `--json`), without the owner's path or the head generation.
 
+In the app, **Settings > Cypher** runs one read-only statement at a time, for up to 10 seconds and 1,000 rows, on the same stores: the owner on the generation the app serves or on the project's copy, every other member on the project's copy.
 The `relate` CLI and the `relate-db` package are in `python-feature-pipeline`, `python-app-pipeline`, `python-agent-pipeline` and the terminal images; the terminals also carry relate's own skill for its CLI and Cypher dialect.
 
 ```bash
@@ -205,7 +223,7 @@ hops ontology restore <slug> <checkpoint id>     # publish that generation again
 
 | Project role | In the app |
 | --- | --- |
-| Data owner | everything: compilation and PII settings, reset, restore, tags and rules, prompts, analytics, chat, drafted metrics, documents: certify, reject, scan, kinds, with quotes |
+| Data owner | everything: compilation and PII settings, reset, restore, tags and rules, prompts, analytics, chat, drafted metrics, documents: add files for indexing, certify, reject, scan, kinds, with quotes |
 | Data scientist | read, catalog edits, saved analyses, chat, drafted metrics, documents: certify, reject, scan, kinds, with quotes |
 | Observer, Feature store restricted | the catalog and tags, read-only, without sample values, and what the documents state without quotes; no chat, since chat answers with the login of the member who runs the app |
 | Not a member | refused |
@@ -222,6 +240,7 @@ Only Data owners and Data scientists can mint the proxy token, so only they can 
 - **A stale graph:** an edit in the app is in the accepted checkpoint once it is saved, and a job's work once the job publishes it; the project's copy follows when a job ends.
 - **The app does not start, and its log says the system was built with an earlier layout:** delete the system and build it again (Build one).
 - **A documents run failed:** its run report, `documents/runs/<time>-<execution id>.json` in the system's directory, lists each failed file with its error, and `refused` when the vision model does not read images, which `llm.vision_model` fixes.
+- **The app shows English, though `ontology.yaml` names another UI language:** `hops job logs <slug>-translate` says why its last run failed; once fixed, `hops job run <slug>-translate --wait`, then `hops app stop <slug>` and `hops app start <slug>`.
 - **The app or a job does not start with the embedding model on CPU:** its log names the fix: torch missing from its environment's image (choose `deployment` or `gateway` for the embedding model), a model version not in the Model Registry, or the `embedding.dimension` to set.
 
 ## Delete
@@ -229,11 +248,11 @@ Only Data owners and Data scientists can mint the proxy token, so only they can 
 `hops factory system delete <slug> --assets` deletes what `system.yaml` says the system created, after listing it:
 
 - the documents feature groups `documents.writes` records;
-- the app and its tables, the jobs, and the entity resolution groups (only those whose description says `ontology system <slug>; term <term id>` with this system's slug and that no other system's `system.yaml` names, so a system whose slug extends this one's, `sales-eu` for `sales`, keeps its own);
-- the semantic project, by the id `system.yaml` records and only while the project of that name still has that id and root, and the definitions members wrote under its root, which the delete lists before it asks;
+- the app and its tables, the jobs, `<slug>-translate` among them, and the entity resolution groups (only those whose description says `ontology system <slug>; term <term id>` with this system's slug and that no other system's `system.yaml` names, so a system whose slug extends this one's, `sales-eu` for `sales`, keeps its own);
+- the semantic project, by the id `system.yaml` records and only while the project of that name still has that id and root, and the definitions members wrote under its root, which the delete lists before it asks; an adopted project, recorded `created: false`, is kept;
 - the Trino catalogs and the mounted feature groups the system created, never those it found, and a deleted catalog's connection secret when it is among the caller's secrets (else the delete says whose it is);
 - the time spine when the system created it and no other semantic project is left;
-- a cloned `ontology-<commit>` environment when no other system names it and no job, app or deployment runs in it (never `python-feature-pipeline`);
+- a cloned `ontology-<commit>` environment when no other system names it and no job, app or deployment runs in it (never `python-agent-pipeline` or `python-feature-pipeline`);
 - the system's directory with the graph store and the vectors store in it, and `Resources/ontology/<slug>`, the project's copy of the graph and the semantic project's root, but for the root of a semantic project that is still registered, such as one a member created again under it.
 
 The data sources and the example's tables are kept, and so are the shared models and deployments while another system names them; they go with the last one only when their description names it.

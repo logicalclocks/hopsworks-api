@@ -853,6 +853,7 @@ def _ontology(slug: str) -> dict:
                 {"name": "reset", "job": {"name": f"{slug}-reset"}},
                 {"name": "import", "job": {"name": f"{slug}-import"}},
                 {"name": "resolve", "job": {"name": f"{slug}-resolve"}},
+                {"name": "translate", "job": {"name": f"{slug}-translate"}},
             ],
             "writes": [
                 {"feature_group": f"{pkg}_*_entity_alias", "version": 1},
@@ -899,6 +900,7 @@ def test_the_inventory_takes_an_ontology_systems_shared_deployments():
         "job sales-ontology-reset",
         "job sales-ontology-import",
         "job sales-ontology-resolve",
+        "job sales-ontology-translate",
         "jobs sales-ontology-* (any not named above)",
         "model NVIDIA_Nemotron_3_5_Lightning_30B_A3B_FP8",
         "model Nemotron_3_5_Embed_1B_BF16",
