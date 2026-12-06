@@ -1150,6 +1150,98 @@ class TestLlmGateway:
             "url": "https://istio.example.com/v1/ns/v1",
         }
 
+    def test_get_llm_models_lists_picks_and_the_default(self, mocker, istio):
+        ms = model_serving.ModelServing("proj", 1, project_namespace="ns")
+        mocker.patch.object(
+            ms._serving_api,
+            "_get_llm_models",
+            return_value={
+                "available": True,
+                "reason": None,
+                "defaultModel": {"source": "EXTERNAL", "id": "acme/big"},
+                "defaultInherited": True,
+                "defaultRoutable": True,
+                "items": [
+                    {
+                        "source": "SHARED",
+                        "id": "other/qwen",
+                        "name": "qwen",
+                        "gatewayName": "qwen",
+                        "servingId": 7,
+                        "owner": "other",
+                        "native": {"chat": True, "messages": False, "responses": False},
+                        "reachable": {
+                            "chat": True,
+                            "messages": True,
+                            "responses": False,
+                        },
+                        "contextWindow": 32768,
+                        "status": "STOPPED",
+                        "reason": "Not running",
+                    },
+                    {
+                        "source": "EXTERNAL",
+                        "id": "acme/big",
+                        "name": "big",
+                        "gatewayName": "acme/big",
+                        "provider": "acme",
+                        "status": "RUNNING",
+                    },
+                ],
+            },
+        )
+
+        llms = ms.get_llm_models()
+
+        assert llms["available"] is True
+        assert llms["reason"] is None
+        assert llms["default_model"] == {"source": "EXTERNAL", "id": "acme/big"}
+        assert llms["default_inherited"] is True
+        assert llms["default_routable"] is True
+        assert llms["models"] == [
+            {
+                "source": "SHARED",
+                "id": "other/qwen",
+                "name": "qwen",
+                "gateway_name": "qwen",
+                "owner": "other",
+                "provider": None,
+                "apis": {"chat": True, "messages": True, "responses": False},
+                "context_window": 32768,
+                "status": "STOPPED",
+                "reason": "Not running",
+            },
+            {
+                "source": "EXTERNAL",
+                "id": "acme/big",
+                "name": "big",
+                "gateway_name": "acme/big",
+                "owner": None,
+                "provider": "acme",
+                "apis": {"chat": False, "messages": False, "responses": False},
+                "context_window": None,
+                "status": "RUNNING",
+                "reason": None,
+            },
+        ]
+
+    def test_get_llm_models_without_models_or_default(self, mocker, istio):
+        ms = model_serving.ModelServing("proj", 1, project_namespace="ns")
+        mocker.patch.object(
+            ms._serving_api,
+            "_get_llm_models",
+            return_value={"available": False, "reason": "Switched off", "items": None},
+        )
+
+        assert ms.get_llm_models() == {
+            "available": False,
+            "reason": "Switched off",
+            "default_model": None,
+            "default_inherited": False,
+            "default_routable": False,
+            "models": [],
+        }
+
     def test_set_llm_gateway_puts_the_switch(self, mocker, istio):
         ms = model_serving.ModelServing("proj", 1, project_namespace="ns")
         put = mocker.patch.object(
@@ -1934,3 +2026,168 @@ class TestDeployAgentFrameworkAndChatConfig:
         # Assert
         assert predictor._agent_framework == "custom"
         assert predictor._chat_config == {"protocol": "hopsworks"}
+
+
+class TestWorkloadLlmClient:
+    NO_LLM = "No LLM is configured for this project: ask a cluster admin to set the project default model."
+
+    @pytest.fixture
+    def workload_env(self, monkeypatch):
+        monkeypatch.setenv(
+            "HOPSWORKS_LLM_OPENAI_BASE_URL", "http://istio.example.com/v1/ns/v1"
+        )
+        monkeypatch.setenv("HOPSWORKS_LLM_MODEL", "mymodel")
+        monkeypatch.setenv("SERVING_API_KEY", "key.secret")
+
+    def test_builds_the_client_from_the_environment(
+        self, ms, mocker, stub_openai, main_client, workload_env
+    ):
+        get_models = mocker.patch.object(ms._serving_api, "_get_llm_gateway")
+
+        llm_client, model = ms.get_workload_llm_client(timeout=3)
+
+        assert model == "mymodel"
+        assert llm_client.kwargs["base_url"] == "http://istio.example.com/v1/ns/v1"
+        assert llm_client.kwargs["api_key"] == "key.secret"
+        assert llm_client.kwargs["timeout"] == 3
+        get_models.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "missing", ["HOPSWORKS_LLM_OPENAI_BASE_URL", "HOPSWORKS_LLM_MODEL"]
+    )
+    def test_refuses_without_the_llm_variables(
+        self, ms, monkeypatch, workload_env, missing
+    ):
+        monkeypatch.delenv(missing)
+
+        with pytest.raises(ModelServingException) as error:
+            ms.get_workload_llm_client()
+
+        assert "HOPSWORKS_LLM_OPENAI_BASE_URL or HOPSWORKS_LLM_MODEL" in str(
+            error.value
+        )
+
+    def test_refuses_without_the_serving_api_key(self, ms, monkeypatch, workload_env):
+        monkeypatch.delenv("SERVING_API_KEY")
+
+        with pytest.raises(ModelServingException, match="SERVING_API_KEY"):
+            ms.get_workload_llm_client()
+
+    def test_default_model_needs_a_routable_default(
+        self, ms, mocker, monkeypatch, workload_env
+    ):
+        monkeypatch.setenv("HOPSWORKS_LLM_MODEL", "default")
+        mocker.patch.object(
+            ms._serving_api,
+            "_get_llm_gateway",
+            return_value={"available": True, "items": [], "defaultRoutable": False},
+        )
+
+        with pytest.raises(ModelServingException) as error:
+            ms.get_workload_llm_client()
+
+        assert str(error.value).endswith(self.NO_LLM)
+
+    def test_default_model_set_but_not_routable(
+        self, ms, mocker, monkeypatch, workload_env
+    ):
+        monkeypatch.setenv("HOPSWORKS_LLM_MODEL", "default")
+        mocker.patch.object(
+            ms._serving_api,
+            "_get_llm_gateway",
+            return_value={
+                "defaultModel": {"source": "SHARED", "id": "owner/qwen"},
+                "defaultRoutable": False,
+            },
+        )
+
+        with pytest.raises(ModelServingException) as error:
+            ms.get_workload_llm_client()
+
+        assert "The default LLM of this project is unavailable" in str(error.value)
+
+    @pytest.mark.parametrize(
+        ("state", "expected"),
+        [
+            ({"available": False}, "not published on this cluster"),
+            ({"enabled": False}, "switched off for this project"),
+            ({"reservedDeployment": "v1"}, "while the deployment v1 is started"),
+            (
+                {"defaultModel": {"source": "EXTERNAL", "id": "openai/gpt-5"}},
+                "the external model openai/gpt-5, cannot be called",
+            ),
+        ],
+    )
+    def test_default_model_not_routable_names_the_cause(
+        self, ms, mocker, monkeypatch, workload_env, state, expected
+    ):
+        monkeypatch.setenv("HOPSWORKS_LLM_MODEL", "default")
+        mocker.patch.object(
+            ms._serving_api,
+            "_get_llm_gateway",
+            return_value={
+                "defaultModel": {"source": "PROJECT", "id": "qwen"},
+                "defaultRoutable": False,
+                **state,
+            },
+        )
+
+        with pytest.raises(ModelServingException) as error:
+            ms.get_workload_llm_client()
+
+        assert expected in str(error.value)
+        assert "deployment is not running" not in str(error.value)
+
+    def test_default_model_with_a_routable_default(
+        self, ms, mocker, monkeypatch, stub_openai, main_client, workload_env
+    ):
+        monkeypatch.setenv("HOPSWORKS_LLM_MODEL", "default")
+        mocker.patch.object(
+            ms._serving_api,
+            "_get_llm_gateway",
+            return_value={"defaultRoutable": True},
+        )
+
+        _, model = ms.get_workload_llm_client()
+
+        assert model == "default"
+
+    def test_refuses_to_override_the_api_key(
+        self, ms, stub_openai, main_client, workload_env
+    ):
+        with pytest.raises(ValueError, match="api_key"):
+            ms.get_workload_llm_client(api_key="x")
+
+    def test_deploy_agent_refuses_an_invalid_llm_before_any_write(
+        self, ms, mocker, stub_apis, tmp_path
+    ):
+        script = tmp_path / "agent.py"
+        script.write_text("print('hi')")
+        requirements = tmp_path / "requirements.txt"
+        requirements.write_text("requests\n")
+        mocker.patch.object(ms, "get_deployment", return_value=None)
+        ds_api, env_api, env = stub_apis
+
+        with pytest.raises(ValueError, match="llm needs an id"):
+            ms.deploy_agent(
+                entry=str(script),
+                name="my_agent",
+                requirements=str(requirements),
+                llm={"source": "PROJECT"},
+            )
+
+        env_api.get_environment.assert_not_called()
+        env_api.create_environment.assert_not_called()
+        ds_api.upload.assert_not_called()
+        env.install_requirements.assert_not_called()
+
+    def test_deploy_agent_forwards_llm(self, ms, mocker, stub_apis, tmp_path):
+        script = tmp_path / "agent.py"
+        script.write_text("print('hi')")
+        mocker.patch.object(ms, "get_deployment", return_value=None)
+        mock_for_server = mocker.patch("hsml.model_serving.Predictor.for_server")
+        pick = {"source": "PROJECT", "id": "mymodel"}
+
+        ms.deploy_agent(entry=str(script), name="my_agent", llm=pick)
+
+        assert mock_for_server.call_args.kwargs["llm"] == pick

@@ -37,7 +37,14 @@ if TYPE_CHECKING:
 # Backend RESTCodes.PlatformIntelligenceErrorCode values in hopsworks-rest-utils.
 _PI_LLM_NOT_CONFIGURED = 520012
 _PI_METADATA_INFERENCE_FAILED = 520013
-_PI_GATEWAY_CREDENTIAL_FAILED = 520018
+_PI_LLM_NOT_CONFIGURED_FOR_PROJECT = 520018
+_PI_LLM_PROVIDER_UNKNOWN = 520019
+_PI_LLM_ACCESS_DENIED = 520020
+_PI_NOT_AVAILABLE = (
+    _PI_LLM_NOT_CONFIGURED,
+    _PI_LLM_NOT_CONFIGURED_FOR_PROJECT,
+    _PI_LLM_ACCESS_DENIED,
+)
 
 
 class DataSourceApi:
@@ -380,7 +387,7 @@ class DataSourceApi:
             # Translate the backend codes the inference path can raise into a
             # typed exception so callers don't have to string-match server
             # messages.
-            if err.error_code == _PI_LLM_NOT_CONFIGURED:
+            if err.error_code in _PI_NOT_AVAILABLE:
                 raise PlatformIntelligenceException(
                     PlatformIntelligenceException.NOT_CONFIGURED,
                     "Platform intelligence is not enabled for this project"
@@ -392,11 +399,10 @@ class DataSourceApi:
                     "Platform intelligence call failed while inferring "
                     f"metadata: {err}",
                 ) from err
-            if err.error_code == _PI_GATEWAY_CREDENTIAL_FAILED:
+            if err.error_code == _PI_LLM_PROVIDER_UNKNOWN:
                 raise PlatformIntelligenceException(
-                    PlatformIntelligenceException.GATEWAY_CREDENTIAL_FAILED,
-                    "Platform intelligence could not make the credential for its "
-                    "LLM Gateway call"
+                    PlatformIntelligenceException.UNAVAILABLE,
+                    "Platform intelligence could not use the LLM Gateway right now"
                     + (f": {err.user_message}" if err.user_message else "."),
                 ) from err
             raise
