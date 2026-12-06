@@ -154,7 +154,9 @@ def _get_writer_function(
 ) -> tuple[dict[str, Callable[..., bytes]], Callable[..., bytes]]:
     # setup complex feature writers
     feature_writers = {
-        feature: _get_encoder_func(feature_group._get_feature_avro_schema(feature))
+        feature: _complex_feature_writer(
+            feature_group._get_feature_avro_schema(feature)
+        )
         for feature in feature_group.get_complex_features()
     }
     # setup row writer function
@@ -463,6 +465,28 @@ def _get_encoder_func(writer_schema: str) -> callable:
     return lambda record, outf: writer.write(record, avro.io.BinaryEncoder(outf))
 
 
+def _complex_feature_writer(writer_schema: str) -> callable:
+    """A complex feature's writer, which takes a naive datetime inside the feature as UTC, as `_encode_row` takes a top-level one.
+
+    fastavro would write a naive datetime in the local time zone, and Apache Avro writes none.
+    """
+    write = _get_encoder_func(writer_schema)
+    if '"timestamp-' not in writer_schema:
+        return write
+    return lambda value, outf: write(_utc_aware(value), outf)
+
+
+def _utc_aware(value: Any) -> Any:
+    """`value` with each naive datetime in it, at any depth, taken as UTC."""
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, list):
+        return [_utc_aware(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _utc_aware(item) for key, item in value.items()}
+    return value
+
+
 def _encode_row(complex_feature_writers, writer, row):
     # transform special data types
     # here we might need to handle also timestamps and other complex types
@@ -484,10 +508,9 @@ def _encode_row(complex_feature_writers, writer, row):
                 row[k] = row[k].replace(tzinfo=timezone.utc)
             if HAS_PANDAS and isinstance(row[k], pd._libs.missing.NAType):
                 row[k] = None
-            # A nullable boolean column (pandas' "boolean") yields numpy.bool_ from itertuples,
-            # which is not a bool, so avro matches it to no branch of ["null", "boolean"].
-            if HAS_NUMPY and isinstance(row[k], np.bool_):
-                row[k] = bool(row[k])
+            # A nullable column (pandas' "boolean", "Int64" or "Float32") yields NumPy scalars from itertuples, which Apache Avro matches to no branch of ["null", "long"].
+            if HAS_NUMPY and isinstance(row[k], (np.bool_, np.integer, np.floating)):
+                row[k] = row[k].item()
     # encode complex features
     row = _encode_complex_features(complex_feature_writers, row)
     # encode feature row

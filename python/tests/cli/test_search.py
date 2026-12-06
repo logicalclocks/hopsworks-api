@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 from click.testing import CliRunner
 from hopsworks.cli.main import cli
 from hopsworks_common.search_results import FeaturestoreSearchResult
@@ -25,6 +27,15 @@ def test_empty_project_search_names_the_project_and_offers_global(mock_project):
     assert result.exit_code == 0, result.output
     assert "No results in project demo." in result.output
     assert "--global" in result.output
+
+
+def test_empty_search_json_is_an_empty_list(mock_project):
+    _search_api(mock_project)
+
+    result = CliRunner().invoke(cli, ["--json", "search", "blah"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == []
 
 
 def test_empty_global_search_says_so(mock_project):

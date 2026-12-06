@@ -15,9 +15,11 @@ per-command, e.g. ``--catalog iceberg`` for Iceberg feature groups, or
 from __future__ import annotations
 
 import contextlib
+import math
 from typing import TYPE_CHECKING, Any
 
 import click
+import requests
 from hopsworks.cli import output, session
 
 
@@ -62,9 +64,27 @@ def _connect(ctx: click.Context, catalog: str | None, schema: str | None) -> Any
     cfg = session.get_config(ctx)
     verify = cfg.hostname_verification if cfg.hostname_verification_explicit else True
     try:
-        return api.connect(catalog=cat, schema=sch, verify=verify)
+        http = _VerifyingSession()
+        http.verify = api._get_ca_chain_path(verify)
+        return api.connect(catalog=cat, schema=sch, verify=verify, http_session=http)
     except Exception as exc:  # noqa: BLE001 - SDK raises a mix of types
         raise click.ClickException(f"Trino connect failed: {exc}") from exc
+
+
+class _VerifyingSession(requests.Session):
+    """A session on which `--no-verify` wins over REQUESTS_CA_BUNDLE, as a request's `verify` does.
+
+    The Trino client sets `verify` only on its session, and requests lets REQUESTS_CA_BUNDLE replace a session's `verify`, so `--no-verify` would verify again.
+    While verifying, the variable's bundle replaces the cluster's CA, as requests has it.
+    """
+
+    def merge_environment_settings(self, url, proxies, stream, verify, cert):
+        settings = super().merge_environment_settings(
+            url, proxies, stream, verify, cert
+        )
+        if verify is None and self.verify is False:
+            settings["verify"] = False
+        return settings
 
 
 def _column_names(cursor: Any) -> list[str]:
@@ -90,6 +110,10 @@ def _iter_rows(cursor: Any, limit: int) -> Iterator[tuple[Any, ...]]:
 def _render_rows(headers: list[str], rows: list[tuple[Any, ...]]) -> None:
     """Print rows as a table, or a list-of-dicts when in JSON mode."""
     if output.JSON_MODE:
+        if len(set(headers)) != len(headers):
+            raise click.ClickException(
+                "Duplicate result column names. Give each column a unique SQL alias for JSON output."
+            )
         output.print_json(
             [dict(zip(headers, [_jsonable(v) for v in r], strict=False)) for r in rows]
         )
@@ -109,6 +133,19 @@ def _jsonable(value: Any) -> Any:
     """
     if isinstance(value, (bytes, bytearray)):
         return value.hex()
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        result = {}
+        for key, item in value.items():
+            if isinstance(key, bool):
+                key = str(key).lower()
+            elif isinstance(key, (bytes, bytearray)):
+                key = key.hex()
+            result[str(key)] = _jsonable(item)
+        return result
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(item) for item in value]
     return value
 
 

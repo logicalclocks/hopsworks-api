@@ -232,8 +232,7 @@ class SemanticLayerApi:
                 f"Project '{self._project_name}' has no semantic project named '{name}'.",
                 error_code="SEMANTIC_LAYER_NOT_FOUND",
             )
-        _client = client._get_instance()
-        _client._send_request("DELETE", self._path(sp.id))
+        self._delete_by_id(sp.id)
 
     # endregion
 
@@ -456,6 +455,10 @@ class SemanticLayerApi:
         return semantic_layer.SemanticProject.from_response_json(
             _client._send_request("GET", self._path(sp_id)), self
         )
+
+    def _delete_by_id(self, sp_id: int) -> None:
+        _client = client._get_instance()
+        _client._send_request("DELETE", self._path(sp_id))
 
     def _update(
         self,

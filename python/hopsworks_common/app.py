@@ -98,6 +98,7 @@ class App:
         agent_chat_app=None,
         llm: dict[str, str] | None = None,
         sign_identity=None,
+        monitoring_config=None,
         **kwargs,
     ):
         self._job_id = job_id
@@ -144,6 +145,8 @@ class App:
         self._agent_deployment_id = agent_deployment_id
         self._agent_chat_app = bool(agent_chat_app)
         self._llm = llm
+        # Envoy traffic monitoring, {"enabled": ..., "routes": [{"path": ..., "match_type": ...}]}; None from older servers.
+        self._monitoring_config = monitoring_config
         self._sign_identity = bool(sign_identity)
         # Runtime env-var override; set by AppApi.create_app() and applied on run().
         # Not part of the persisted app config — the backend has no field for it.

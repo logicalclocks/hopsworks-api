@@ -1,0 +1,525 @@
+"""Output helpers: exact JSON encoding of mixed cells, export destinations, and parquet schemas from declared types."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import stat
+from decimal import Decimal
+
+import click
+import fsspec
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+from hopsworks.cli import output
+from hsfs.training_dataset_feature import TrainingDatasetFeature
+
+
+def test_tags_of_an_entity_without_tags_are_empty():
+    assert output.read_tags(object()) == {}
+
+
+def test_json_mode_silences_warnings(capsys, monkeypatch):
+    monkeypatch.setattr(output, "JSON_MODE", True)
+    output.warn("careful %s", "now")
+    assert capsys.readouterr().err == ""
+
+
+def test_printed_json_records_convert_nested_mapping_values(capsys, monkeypatch):
+    monkeypatch.setattr(output, "JSON_MODE", True)
+    frame = pd.DataFrame({"attrs": [{"n": np.int64(3), "x": np.float64("nan")}]})
+    output.print_frame(frame)
+    assert json.loads(capsys.readouterr().out) == [{"attrs": {"n": 3, "x": None}}]
+
+
+def test_exported_json_encodes_mixed_object_cells_exactly(tmp_path):
+    seconds = pd.Series(pd.to_datetime(["1970-01-01 00:00:02"] * 5)).astype(
+        "datetime64[s]"
+    )
+    frame = pd.DataFrame(
+        {
+            "v": [Decimal("1.50"), np.int64(2), float("inf"), b"hi", {"k": [1, None]}],
+            "t": seconds,
+        }
+    )
+    path = tmp_path / "out.jsonl"
+    output.write_dataframe(frame, str(path))
+    assert path.read_text().splitlines() == [
+        '{"v":1.50,"t":2000}',
+        '{"v":2,"t":2000}',
+        '{"v":null,"t":2000}',
+        '{"v":"hi","t":2000}',
+        '{"v":{"k":[1,null]},"t":2000}',
+    ]
+
+
+def test_an_empty_json_lines_export_is_an_empty_file(tmp_path):
+    path = tmp_path / "out.jsonl"
+    output.write_dataframe(
+        pd.DataFrame({"id": pd.Series([], dtype="int64")}), str(path)
+    )
+    assert path.read_text() == ""
+
+
+def test_a_file_url_writes_over_the_destination_and_keeps_its_mode(tmp_path):
+    path = tmp_path / "out.csv"
+    path.write_text("old\n")
+    path.chmod(0o640)
+    inode = os.stat(path).st_ino
+    output.write_dataframe(pd.DataFrame({"id": [7]}), f"file://{path}")
+    assert path.read_text() == "id\n7\n"
+    # The same file, so its ACL and owner stay too.
+    assert os.stat(path).st_ino == inode
+    if os.name != "nt":  # Windows has no POSIX file modes.
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o640
+    assert [p.name for p in tmp_path.iterdir()] == ["out.csv"]
+
+
+@pytest.mark.skipif(not hasattr(os, "setxattr"), reason="needs extended attributes")
+def test_an_export_keeps_the_extended_attributes_of_the_file_it_writes_over(tmp_path):
+    # A POSIX ACL is one of them, as `system.posix_acl_access`.
+    path = tmp_path / "out.csv"
+    path.write_text("old\n")
+    try:
+        os.setxattr(path, "user.hops", b"kept")
+    except OSError:
+        pytest.skip("the file system has no user extended attributes")
+    output.write_dataframe(pd.DataFrame({"id": [7]}), str(path))
+    assert os.getxattr(path, "user.hops") == b"kept"
+
+
+def test_an_unsupported_extension_is_refused(tmp_path):
+    with pytest.raises(click.BadParameter, match="Unsupported output format: .txt"):
+        output.write_dataframe(pd.DataFrame({"id": [1]}), str(tmp_path / "out.txt"))
+
+
+def test_an_empty_parquet_export_keeps_the_frame_schema_without_declarations(tmp_path):
+    path = tmp_path / "out.parquet"
+    output.write_dataframe(
+        pd.DataFrame({"id": [1], "name": ["a"]}), str(path), empty=True
+    )
+    table = pq.read_table(path)
+    assert table.num_rows == 0
+    assert table.schema.field("id").type == pa.int64()
+    assert table.schema.field("name").type == pa.string()
+
+
+def test_declared_types_fill_an_empty_parquet_schema_where_the_sdk_can_convert_them(
+    tmp_path,
+):
+    """An unconvertible declared type keeps the inferred type, and a declared timestamp keeps the frame's unit and zone."""
+    frame = pd.DataFrame(
+        {
+            "ts": pd.to_datetime(["2026-01-01"], utc=True),
+            "shape": [None],
+            "n": [1.0],
+        }
+    )
+    path = tmp_path / "out.parquet"
+    output.write_dataframe(
+        frame,
+        str(path),
+        empty=True,
+        parquet_features=lambda: [
+            TrainingDatasetFeature("ts", "timestamp"),
+            TrainingDatasetFeature("shape", "geometry"),
+            TrainingDatasetFeature("n", "bigint"),
+        ],
+    )
+    schema = pq.read_schema(path)
+    assert schema.field("ts").type == pa.timestamp("ns", tz="UTC")
+    assert schema.field("shape").type == pa.null()
+    assert schema.field("n").type == pa.int64()
+
+
+def test_a_populated_struct_keeps_its_field_names_and_values(tmp_path):
+    """The SDK declares struct fields in lower case, which the data need not use."""
+    frame = pd.DataFrame({"details": [{"CustomerID": 7}, {"CustomerID": 8}]})
+    path = tmp_path / "out.parquet"
+    output.write_dataframe(
+        frame,
+        str(path),
+        parquet_features=lambda: [
+            TrainingDatasetFeature("details", "struct<CustomerID:bigint>")
+        ],
+    )
+    assert pq.read_table(path).column("details").to_pylist() == [
+        {"CustomerID": 7},
+        {"CustomerID": 8},
+    ]
+
+
+def test_only_the_null_fields_of_a_struct_take_their_declared_type(tmp_path):
+    frame = pd.DataFrame({"details": [{"CustomerID": 7, "Note": None}]})
+    path = tmp_path / "out.parquet"
+    output.write_dataframe(
+        frame,
+        str(path),
+        parquet_features=lambda: [
+            TrainingDatasetFeature("details", "struct<CustomerID:bigint,Note:string>")
+        ],
+    )
+    table = pq.read_table(path)
+    assert table.schema.field("details").type == pa.struct(
+        [("CustomerID", pa.int64()), ("Note", pa.string())]
+    )
+    assert table.column("details").to_pylist() == [{"CustomerID": 7, "Note": None}]
+
+
+@pytest.mark.parametrize(
+    ("declared", "pairs", "arrow_type"),
+    [
+        (
+            "map<string,int>",
+            [("red", 7), ("blue", 9)],
+            pa.map_(pa.string(), pa.int32()),
+        ),
+        ("map<string,string>", [("red", "a")], pa.map_(pa.string(), pa.string())),
+        ("map<int,int>", [(1, 2)], pa.map_(pa.int32(), pa.int32())),
+    ],
+)
+def test_a_map_read_as_key_value_pairs_takes_its_declared_type(
+    tmp_path, declared, pairs, arrow_type
+):
+    """Arrow Flight reads a map into pandas as a list of pairs, which Arrow infers as no map."""
+    frame = pd.DataFrame({"id": [1], "colors": [pairs]})
+    path = tmp_path / "out.parquet"
+    output.write_dataframe(
+        frame,
+        str(path),
+        parquet_features=lambda: [
+            TrainingDatasetFeature("id", "bigint"),
+            TrainingDatasetFeature("colors", declared),
+        ],
+    )
+    table = pq.read_table(path)
+    assert table.schema.field("colors").type == arrow_type
+    assert table.column("colors").to_pylist() == [pairs]
+
+
+def test_a_list_of_timestamps_keeps_the_unit_of_its_values(tmp_path):
+    moment = np.datetime64("2026-03-17T07:00:00.000", "ms")
+    frame = pd.DataFrame({"times": [np.array([moment])], "note": [None]})
+    path = tmp_path / "out.parquet"
+    output.write_dataframe(
+        frame,
+        str(path),
+        parquet_features=lambda: [
+            TrainingDatasetFeature("times", "array<timestamp>"),
+            TrainingDatasetFeature("note", "string"),
+        ],
+    )
+    assert pq.read_table(path).column("times").to_pylist() == [
+        [pd.Timestamp(moment).to_pydatetime()]
+    ]
+
+
+@pytest.mark.parametrize("dtype", ["float32", "Float32"])
+@pytest.mark.parametrize("suffix", [".json", ".jsonl"])
+def test_an_exported_float32_keeps_its_shortest_digits(tmp_path, dtype, suffix):
+    frame = pd.DataFrame(
+        {"x": pd.array([0.1, None], dtype=dtype), "y": [0.1, 0.30000000000000004]}
+    )
+    path = tmp_path / f"out{suffix}"
+    output.write_dataframe(frame, str(path))
+    written = path.read_text()
+    assert '"x":0.1,' in written and '"x":null' in written
+    assert "0.30000000000000004" in written
+
+
+# A vector longer than NumPy prints in full.
+LONG = np.arange(1100, dtype=np.float32) / 10
+
+
+def _vectors() -> pd.DataFrame:
+    """Float32 embeddings as the SDK reads them offline: NumPy arrays in an object column."""
+    return pd.DataFrame(
+        {"id": [1, 2], "emb": [np.array([0.1, 0.2], dtype=np.float32), LONG]}
+    )
+
+
+@pytest.mark.parametrize("suffix", [".json", ".jsonl"])
+def test_an_exported_float32_vector_keeps_its_shortest_digits(tmp_path, suffix):
+    path = tmp_path / f"out{suffix}"
+    output.write_dataframe(_vectors(), str(path))
+    assert '"emb":[0.1,0.2]' in path.read_text()
+
+
+def test_a_printed_float32_vector_keeps_its_shortest_digits(capsys, monkeypatch):
+    monkeypatch.setattr(output, "JSON_MODE", True)
+    output.print_frame(_vectors())
+    assert json.loads(capsys.readouterr().out)[0]["emb"] == [0.1, 0.2]
+
+
+def test_a_csv_export_writes_each_vector_whole_as_json(tmp_path):
+    path = tmp_path / "out.csv"
+    output.write_dataframe(_vectors(), str(path))
+    cells = pd.read_csv(path)["emb"]
+    assert json.loads(cells[0]) == [0.1, 0.2]
+    assert json.loads(cells[1]) == [float(str(value)) for value in LONG]
+
+
+def test_a_csv_export_writes_arrow_backed_nested_values_as_json(tmp_path):
+    """A Parquet file read with the pyarrow backend keeps lists and structs as Arrow types."""
+    vectors = pa.array([[0.5, 0.25], None], pa.list_(pa.float32()))
+    details = pa.array([{"x": 1}, None], pa.struct([("x", pa.int64())]))
+    frame = pd.DataFrame(
+        {
+            "emb": pd.Series(vectors, dtype=pd.ArrowDtype(vectors.type)),
+            "details": pd.Series(details, dtype=pd.ArrowDtype(details.type)),
+        }
+    )
+    path = tmp_path / "out.csv"
+    output.write_dataframe(frame, str(path))
+    cells = pd.read_csv(path)
+    assert json.loads(cells["emb"][0]) == [0.5, 0.25]
+    assert json.loads(cells["details"][0]) == {"x": 1}
+    assert cells[["emb", "details"]].iloc[1].isna().all()
+
+
+def test_integers_past_what_floats_hold_stay_floats(tmp_path, capsys):
+    frame = pd.DataFrame({"id": [2.0**53, np.nan]})
+    path = tmp_path / "out.parquet"
+    output.write_dataframe(
+        frame,
+        str(path),
+        parquet_features=lambda: [TrainingDatasetFeature("id", "bigint")],
+    )
+    assert pq.read_table(path).schema.field("id").type == pa.float64()
+    assert "id holds integers past 2**53" in capsys.readouterr().err
+
+
+def test_an_export_keeps_the_inferred_types_when_the_declared_ones_cannot_be_read(
+    tmp_path, capsys
+):
+    def unreadable():
+        raise RuntimeError("no training dataset")
+
+    path = tmp_path / "out.parquet"
+    output.write_dataframe(
+        pd.DataFrame({"id": [1]}), str(path), empty=True, parquet_features=unreadable
+    )
+    assert pq.read_schema(path).field("id").type == pa.int64()
+    assert "no training dataset" in capsys.readouterr().err
+
+
+def test_a_csv_export_to_a_storage_url_keeps_its_line_ends(tmp_path):
+    """On Windows a text stream would turn the CRLF that pandas writes into CR CR LF."""
+    frame = pd.DataFrame({"id": [1, 2], "note": ["one\nline", "two"]})
+    url = f"memory://{tmp_path.name}/notes.csv"
+    output.write_dataframe(frame, url)
+    written = fsspec.filesystem("memory").cat(url)
+    assert b"\r\r" not in written
+    assert pd.read_csv(io.BytesIO(written)).equals(frame)
+
+
+def test_an_export_over_a_hard_linked_file_updates_every_name(tmp_path):
+    path = tmp_path / "data.csv"
+    path.write_text("old\n")
+    other = tmp_path / "current.csv"
+    os.link(path, other)
+    output.write_dataframe(pd.DataFrame({"a": [1]}), str(path))
+    assert path.read_text() == other.read_text() == "a\n1\n"
+    assert path.samefile(other)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a FIFO")
+def test_an_export_to_a_fifo_writes_into_it(tmp_path):
+    import threading
+
+    path = tmp_path / "events.csv"
+    os.mkfifo(path)
+    read = []
+    reader = threading.Thread(target=lambda: read.append(path.read_bytes()))
+    reader.start()
+    output.write_dataframe(pd.DataFrame({"a": [1]}), str(path))
+    reader.join(5)
+    assert read == [b"a\n1\n"]
+    assert stat.S_ISFIFO(os.stat(path).st_mode)
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or os.geteuid() == 0, reason="needs POSIX modes and a non-root user"
+)
+def test_a_read_only_destination_is_refused(tmp_path):
+    path = tmp_path / "out.csv"
+    path.write_text("old\n")
+    path.chmod(0o444)
+    with pytest.raises(click.ClickException, match="is read-only"):
+        output.write_dataframe(pd.DataFrame({"a": [1]}), str(path))
+    assert path.read_text() == "old\n"
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or os.geteuid() == 0, reason="needs POSIX modes and a non-root user"
+)
+def test_a_writable_file_in_a_read_only_directory_is_written(tmp_path):
+    directory = tmp_path / "shared"
+    directory.mkdir()
+    path = directory / "out.csv"
+    path.write_text("old\n")
+    directory.chmod(0o555)
+    try:
+        output.write_dataframe(pd.DataFrame({"a": [1]}), str(path))
+    finally:
+        directory.chmod(0o755)
+    assert path.read_text() == "a\n1\n"
+
+
+def test_whole_millisecond_times_take_the_fast_json_encoder(tmp_path):
+    frame = pd.DataFrame(
+        {
+            "x": [0.1, 2.5],
+            "at": pd.to_datetime(["2026-03-17 07:00:00.123", None], utc=True),
+            "took": pd.to_timedelta(["1500ms", "2s"]),
+            "fine": pd.to_datetime(["2026-03-17 07:00:00.123456", None]),
+        }
+    )
+    whole = output._with_whole_millis(frame)
+    assert output._column_kinds(whole.drop(columns="fine")) == {"f", "i"}
+    path = tmp_path / "out.json"
+    output.write_dataframe(frame, str(path))
+    assert path.read_text() == (
+        '[{"x":0.1,"at":1773730800123,"took":1500,"fine":1773730800123.456000},'
+        '{"x":2.5,"at":null,"took":2000,"fine":null}]'
+    )
+
+
+@pytest.mark.parametrize(
+    ("suffix", "written"),
+    [
+        (".json", "[{0},{1}]"),
+        (".jsonl", "{0}\n{1}\n"),
+    ],
+)
+def test_arrow_backed_times_are_written_as_epoch_milliseconds(
+    tmp_path, suffix, written
+):
+    def arrow(values, arrow_type):
+        return pd.Series(pa.array(values, arrow_type), dtype=pd.ArrowDtype(arrow_type))
+
+    frame = pd.DataFrame(
+        {
+            "at": arrow([1000, None], pa.timestamp("ms", tz="UTC")),
+            "took": arrow([1_500_000, None], pa.duration("us")),
+            "fine": arrow([1_000_000_001, None], pa.timestamp("ns")),
+            "day": arrow([19723, None], pa.date32()),
+            "day64": arrow([1704067200000, None], pa.date64()),
+        }
+    )
+    path = tmp_path / f"out{suffix}"
+    output.write_dataframe(frame, str(path))
+    assert path.read_text() == written.format(
+        '{"at":1000,"took":1500,"fine":1000.000001,'
+        '"day":1704067200000,"day64":1704067200000}',
+        '{"at":null,"took":null,"fine":null,"day":null,"day64":null}',
+    )
+
+
+@pytest.mark.skipif(
+    int(pd.__version__.split(".")[0]) < 2, reason="pandas 1 reads no Arrow-backed frame"
+)
+def test_arrow_backed_dates_read_from_parquet_are_written_as_epoch_milliseconds(
+    tmp_path,
+):
+    pq.write_table(
+        pa.table({"day": pa.array([19723, None], pa.date32())}), tmp_path / "in.parquet"
+    )
+    frame = pd.read_parquet(tmp_path / "in.parquet", dtype_backend="pyarrow")
+    path = tmp_path / "out.jsonl"
+    output.write_dataframe(frame, str(path))
+    assert path.read_text() == '{"day":1704067200000}\n{"day":null}\n'
+
+
+@pytest.mark.parametrize("suffix", [".json", ".jsonl"])
+def test_an_export_converts_one_chunk_at_a_time_and_writes_what_a_whole_conversion_does(
+    tmp_path, monkeypatch, suffix
+):
+    """Chunks that differ in which conversion applies still write each value as the whole frame does."""
+    frame = pd.DataFrame(
+        {
+            "x": pd.array([0.1, 0.2, None, 0.3, 0.4], dtype="float32"),
+            "at": pd.to_datetime(
+                [
+                    "2026-03-17 07:00:00.000000",
+                    "2026-03-17 07:00:00.001000",
+                    "2026-03-17 07:00:00.000001",
+                    None,
+                    "2026-03-17 07:00:00.002000",
+                ]
+            ),
+            "maybe": [None, None, 0.1 + 0.2, None, 2.5],
+        }
+    )
+    whole = tmp_path / f"whole{suffix}"
+    output.write_dataframe(frame, str(whole))
+    converted = []
+    monkeypatch.setattr(output, "_CHUNK_ROWS", 2)
+    millis = output._with_whole_millis
+    monkeypatch.setattr(
+        output,
+        "_with_whole_millis",
+        lambda chunk: converted.append(len(chunk)) or millis(chunk),
+    )
+    chunked = tmp_path / f"chunked{suffix}"
+    output.write_dataframe(frame, str(chunked))
+    assert converted == [2, 2, 1]
+    assert chunked.read_text() == whole.read_text()
+
+
+def test_only_the_columns_that_need_it_are_encoded_value_by_value(
+    tmp_path, monkeypatch
+):
+    frame = pd.DataFrame(
+        {
+            "id": [1, 2],
+            "name": ["a", None],
+            "x": [0.1 + 0.2, float("nan")],
+            "price": [Decimal("1.10"), None],
+            "fine": pd.to_datetime(["2026-03-17 07:00:00.123456", None]),
+        }
+    )
+    encoded = []
+    exact = output._exact_json
+    monkeypatch.setattr(
+        output, "_exact_json", lambda value: encoded.append(value) or exact(value)
+    )
+    path = tmp_path / "out.json"
+    output.write_dataframe(frame, str(path))
+    assert encoded == [Decimal("1.10"), None]
+    assert path.read_text() == (
+        '[{"id":1,"name":"a","x":0.30000000000000004,"price":1.10,'
+        '"fine":1773730800123.456000},'
+        '{"id":2,"name":null,"x":null,"price":null,"fine":null}]'
+    )
+
+
+def test_python_dates_of_any_year_are_written_as_epoch_milliseconds(tmp_path):
+    """An end-of-time day such as 9999-12-31 is outside the times pandas 1 holds."""
+    from datetime import date, datetime, timedelta, timezone
+
+    frame = pd.DataFrame(
+        {
+            "at": pd.Series(
+                [
+                    date(9999, 12, 31),
+                    date(1, 1, 1),
+                    datetime(9999, 12, 31, 1, 2, 3, 456789),
+                    datetime(2024, 1, 2, 12, tzinfo=timezone(timedelta(hours=2))),
+                ],
+                dtype=object,
+            )
+        }
+    )
+    path = tmp_path / "out.jsonl"
+    output.write_dataframe(frame, str(path))
+    assert path.read_text().splitlines() == [
+        '{"at":253402214400000}',
+        '{"at":-62135596800000}',
+        '{"at":253402218123456.789}',
+        '{"at":1704189600000}',
+    ]

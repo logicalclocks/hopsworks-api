@@ -17,21 +17,34 @@ import click
 
 
 class AmbiguousVersionError(click.ClickException):
-    """More than one version exists and the command needs `--version`."""
+    """More than one version exists and the command needs an explicit version."""
 
 
-def _latest(items: list[Any] | None, kind: str, name: str, exact: bool) -> Any:
+def _latest(
+    items: list[Any] | None,
+    kind: str,
+    name: str,
+    exact: bool,
+    version_hint: str = "--version",
+) -> Any:
     if not items:
         return None
     if exact and len(items) > 1:
         found = ", ".join(str(v) for v in sorted(item.version for item in items))
         raise AmbiguousVersionError(
-            f"{kind} '{name}' has versions {found}; pass --version to choose one."
+            f"{kind} '{name}' has versions {found}; pass {version_hint} to choose one."
         )
     return max(items, key=lambda item: item.version)
 
 
-def feature_group(fs: Any, name: str, version: int | None, exact: bool = False) -> Any:
+def feature_group(
+    fs: Any,
+    name: str,
+    version: int | None,
+    exact: bool = False,
+    *,
+    version_hint: str = "--version",
+) -> Any:
     """The feature group at `version`, or its highest version; None when there is none.
 
     Args:
@@ -39,13 +52,16 @@ def feature_group(fs: Any, name: str, version: int | None, exact: bool = False) 
         name: The feature group.
         version: Its version; None for the highest.
         exact: Refuse a missing version when there are several.
+        version_hint: How the calling command accepts an explicit version.
 
     Returns:
         The feature group.
     """
     if version is not None:
         return fs.get_feature_group(name, version=version)
-    return _latest(fs.get_feature_groups(name), "Feature group", name, exact)
+    return _latest(
+        fs.get_feature_groups(name), "Feature group", name, exact, version_hint
+    )
 
 
 def feature_view(fs: Any, name: str, version: int | None, exact: bool = False) -> Any:

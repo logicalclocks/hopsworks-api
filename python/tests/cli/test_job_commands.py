@@ -1,0 +1,588 @@
+"""CliRunner tests for `hops job` reads, deploy, runs, logs, schedules, tags and their failures.
+
+Jobs and executions are real SDK objects whose HTTP-backed methods are patched; the job API is autospecced from `JobApi`.
+"""
+
+from __future__ import annotations
+
+import json
+from unittest import mock
+
+import pytest
+from click.testing import CliRunner
+from hopsworks.cli.main import cli
+from hopsworks_common.core.job_api import JobApi
+from hopsworks_common.execution import Execution
+from hopsworks_common.job import Job
+from hopsworks_common.job_schedule import JobSchedule
+from hopsworks_common.user import User
+
+from tests.cli.helpers import invoke, set_outcome
+
+
+NEW_YEAR_MS = 1767225600000
+
+_JOB_METHODS = (
+    "run",
+    "get_executions",
+    "delete",
+    "save",
+    "unschedule",
+    "add_tag",
+    "delete_tag",
+    "get_tags",
+    "get_tags_metadata",
+)
+
+
+@pytest.fixture
+def job_api(mock_project):
+    api = mock.create_autospec(JobApi, instance=True)
+    api.get_configuration.return_value = {"type": "pythonJobConfiguration"}
+    mock_project.get_job_api.return_value = api
+    return api
+
+
+def _job(creator=None, creation_time=NEW_YEAR_MS, **fields) -> Job:
+    job = Job(
+        1,
+        "ingest",
+        creation_time,
+        {"type": "pythonJobConfiguration", "appPath": "Resources/ingest.py"},
+        "PYTHON",
+        {"username": "robin"} if creator is None else creator,
+        **fields,
+    )
+    for method in _JOB_METHODS:
+        setattr(job, method, mock.Mock(name=method))
+    job.get_tags.return_value = {}
+    job._job_api = mock.Mock(spec=JobApi)
+    return job
+
+
+def _execution(id: int, **fields) -> Execution:
+    execution = Execution(id=id, state="FINISHED", final_status="SUCCEEDED", **fields)
+    execution.download_logs = mock.Mock(name="download_logs")
+    execution.stop = mock.Mock(name="stop")
+    return execution
+
+
+@pytest.fixture
+def ingest(job_api):
+    job = _job()
+    job_api.get_job.return_value = job
+    return job
+
+
+def _invoke(*args, **kwargs):
+    """Run `hops job <args>`."""
+    return invoke("job", *args, **kwargs)
+
+
+# region List and info
+
+
+@pytest.mark.parametrize(
+    ("creator", "created", "creator_label", "created_label"),
+    [
+        ({"username": "robin"}, NEW_YEAR_MS, "robin", "2026-01-01T00:00:00Z"),
+        (
+            {"email": "r@x.invalid"},
+            NEW_YEAR_MS // 1000,
+            "r@x.invalid",
+            "2026-01-01T00:00:00Z",
+        ),
+        ({"firstname": "Ro", "lastname": "Bin"}, "2026-01-01", "Ro Bin", "2026-01-01"),
+        ({"lastname": ""}, None, "-", "-"),
+        ("robin", "", "robin", "-"),
+        (User(email="r@x.invalid"), "-", "r@x.invalid", "-"),
+        (User(), None, "-", "-"),
+    ],
+    ids=["username", "email", "full-name", "nameless", "string", "user", "empty-user"],
+)
+def test_list_labels_the_creator_and_creation_time(
+    job_api, creator, created, creator_label, created_label
+):
+    job_api.get_jobs.return_value = [_job(creator=creator, creation_time=created)]
+    result = _invoke("list")
+    assert result.exit_code == 0, result.output
+    row = next(line for line in result.output.splitlines() if "ingest" in line)
+    cells = row.split("  ")
+    cells = [c.strip() for c in cells if c.strip()]
+    assert cells[-2:] == [creator_label, created_label]
+
+
+def test_list_shows_a_dash_for_a_missing_creator(job_api):
+    job = _job()
+    job._creator = None
+    job_api.get_jobs.return_value = [job]
+    result = _invoke("list")
+    assert result.exit_code == 0, result.output
+    assert "ingest" in result.output
+    assert " - " in result.output
+
+
+def test_list_reports_a_failure(job_api):
+    job_api.get_jobs.side_effect = RuntimeError("down")
+    result = _invoke("list")
+    assert result.exit_code == 1
+    assert "Could not list jobs: down" in result.output
+
+
+def test_info_shows_the_job(ingest):
+    ingest.description = "Ingests.\nEvery night."
+    ingest.get_tags.return_value = {"owner": "data"}
+    result = _invoke("info", "ingest")
+    assert result.exit_code == 0, result.output
+    assert "Ingests." in result.output
+    assert "Every night." not in result.output
+    assert "2026-01-01T00:00:00Z" in result.output
+    assert "owner" in result.output
+
+
+@pytest.mark.parametrize(
+    ("creator", "expected"),
+    [
+        ({"username": "robin"}, {"username": "robin"}),
+        (
+            User(username="robin", email="r@x.invalid"),
+            {"username": "robin", "email": "r@x.invalid"},
+        ),
+        (User(), "-"),
+    ],
+    ids=["dict", "user", "empty-user"],
+)
+def test_info_as_json(job_api, creator, expected):
+    job_api.get_job.return_value = _job(creator=creator)
+    result = _invoke("info", "ingest", "--json")
+    assert result.exit_code == 0, result.output
+    info = json.loads(result.stdout)
+    assert info["creator"] == expected
+    assert info["config"]["appPath"] == "Resources/ingest.py"
+    assert info["tags"] == {}
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["info", "ghost"],
+        ["history", "ghost"],
+        ["unschedule", "ghost"],
+        ["delete", "ghost", "--yes"],
+        ["tags", "ghost"],
+        ["schedule-info", "ghost"],
+        ["run", "ghost"],
+    ],
+    ids=lambda args: args[0],
+)
+@pytest.mark.parametrize(
+    ("found", "message"),
+    [
+        (None, "Job 'ghost' not found."),
+        (RuntimeError("down"), "Job 'ghost' not found: down"),
+    ],
+    ids=["missing", "failing"],
+)
+def test_a_missing_or_unreadable_job_is_not_found(job_api, args, found, message):
+    set_outcome(job_api.get_job, found)
+    result = _invoke(*args)
+    assert result.exit_code == 1
+    assert message in result.output
+
+
+# endregion
+
+# region Create and deploy
+
+
+def test_create_reports_a_config_that_cannot_be_loaded(job_api):
+    job_api.get_configuration.side_effect = RuntimeError("unknown type")
+    result = _invoke("create", "ingest", "--type", "python", "--app-path", "a.py")
+    assert result.exit_code == 1
+    assert "Could not load default config: unknown type" in result.output
+
+
+def test_create_refuses_a_spark_application_of_another_kind(job_api):
+    result = _invoke("create", "ingest", "--type", "pyspark", "--app-path", "a.txt")
+    assert result.exit_code == 2
+    assert (
+        "A PYSPARK application is a .py or .ipynb file, and a SPARK one a .jar file."
+    ) in result.output
+    job_api.create_job.assert_not_called()
+
+
+def test_create_passes_the_description(job_api):
+    result = _invoke(
+        "create",
+        "ingest",
+        "--type",
+        "python",
+        "--app-path",
+        "a.py",
+        "--description",
+        "Ingests.",
+    )
+    assert result.exit_code == 0, result.output
+    assert job_api.create_job.call_args.kwargs["config"]["description"] == "Ingests."
+
+
+def test_create_reports_a_failure(job_api):
+    job_api.create_job.side_effect = RuntimeError("name taken")
+    result = _invoke("create", "ingest", "--type", "python", "--app-path", "a.py")
+    assert result.exit_code == 1
+    assert "Could not create job: name taken" in result.output
+
+
+def test_deploy_reports_a_failing_upload(mock_project, job_api, tmp_path):
+    script = tmp_path / "ingest.py"
+    script.write_text("")
+    mock_project.get_dataset_api.return_value.upload.side_effect = RuntimeError("quota")
+    result = _invoke("deploy", "ingest", str(script))
+    assert result.exit_code == 1
+    assert "Could not upload script: quota" in result.output
+    job_api.create_job.assert_not_called()
+
+
+def test_deploy_reports_a_failing_create(job_api):
+    job_api.create_job.side_effect = RuntimeError("bad config")
+    result = _invoke("deploy", "ingest", "Resources/ingest.py")
+    assert result.exit_code == 1
+    assert "Could not deploy job: bad config" in result.output
+
+
+def test_deploy_schedules_a_cron_shorthand_as_quartz(job_api):
+    job = _job()
+    job._job_api._schedule_job.return_value = JobSchedule(
+        start_date_time=NEW_YEAR_MS, enabled=True, cron_expression="0 0 0 * * ?"
+    )
+    job_api.create_job.return_value = job
+    result = _invoke("deploy", "ingest", "Resources/ingest.py", "--cron", "@Daily")
+    assert result.exit_code == 0, result.output
+    sent = job._job_api._schedule_job.call_args.args[1]
+    assert sent["cronExpression"] == "0 0 0 * * ?"
+    assert "Scheduled ingest (0 0 0 * * ?)" in result.output
+
+
+def test_deploy_reports_a_failing_schedule(job_api):
+    job = _job()
+    job._job_api._schedule_job.side_effect = RuntimeError("invalid cron")
+    job_api.create_job.return_value = job
+    result = _invoke("deploy", "ingest", "Resources/ingest.py", "--cron", "0 0")
+    assert result.exit_code == 1
+    assert "Schedule failed: invalid cron" in result.output
+
+
+def _deployable(job_api) -> None:
+    """Make `deploy` create the job `ingest`, whose run is execution 9."""
+    job = _job()
+    job.run.return_value = _execution(9)
+    job_api.create_job.return_value = job
+
+
+def test_deploy_reports_the_job_or_its_run(job_api):
+    _deployable(job_api)
+    deployed = _invoke("deploy", "ingest", "Resources/ingest.py")
+    assert deployed.exit_code == 0, deployed.output
+    run = _invoke("deploy", "ingest", "Resources/ingest.py", "--run")
+    assert run.exit_code == 0, run.output
+    assert "Started ingest (execution #9, state=FINISHED)" in run.output
+
+
+def test_deploy_reports_the_job_or_its_run_as_json(job_api):
+    _deployable(job_api)
+    deployed = _invoke("deploy", "ingest", "Resources/ingest.py", "--json")
+    assert deployed.exit_code == 0, deployed.output
+    assert json.loads(deployed.stdout) == {"id": 1, "name": "ingest"}
+    run = _invoke("deploy", "ingest", "Resources/ingest.py", "--run", "--json")
+    assert run.exit_code == 0, run.output
+    assert json.loads(run.stdout)["id"] == 9
+
+
+# endregion
+
+# region Run, backfill and stop
+
+
+def test_run_end_time_needs_a_start_time(ingest):
+    result = _invoke("run", "ingest", "--end-time", "2026-01-02")
+    assert result.exit_code == 2
+    assert "--end-time requires --start-time." in result.output
+    ingest.run.assert_not_called()
+
+
+def test_run_reports_a_failure(ingest):
+    ingest.run.side_effect = RuntimeError("no quota")
+    result = _invoke("run", "ingest")
+    assert result.exit_code == 1
+    assert "Run failed: no quota" in result.output
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        ("2026-01-02", "2026-01-01"),
+        ("2026-01-01T00:00:00", "2026-01-01T00:00:00+00:00"),
+    ],
+    ids=["before", "same-instant"],
+)
+def test_backfill_needs_an_end_after_the_start(ingest, start, end):
+    result = _invoke("backfill", "ingest", "--start-time", start, "--end-time", end)
+    assert result.exit_code == 2
+    assert "--end-time must be strictly after --start-time." in result.output
+    ingest.run.assert_not_called()
+
+
+def test_stop_stops_the_latest_execution(ingest):
+    older, latest = _execution(3), _execution(8)
+    ingest.get_executions.return_value = [older, latest]
+    result = _invoke("stop", "ingest")
+    assert result.exit_code == 0, result.output
+    latest.stop.assert_called_once_with()
+    older.stop.assert_not_called()
+    assert "Stopped execution 8 of ingest" in result.output
+
+
+@pytest.mark.parametrize(
+    ("executions", "message"),
+    [
+        (None, "No executions for job 'ingest'."),
+        (RuntimeError("down"), "Could not list executions: down"),
+    ],
+    ids=["none", "failing"],
+)
+@pytest.mark.parametrize("verb", ["stop", "logs"])
+def test_stop_and_logs_need_an_execution(ingest, verb, executions, message):
+    set_outcome(ingest.get_executions, executions)
+    result = _invoke(verb, "ingest")
+    assert result.exit_code == 1
+    assert message in result.output
+
+
+def test_stop_reports_a_failure(ingest):
+    execution = _execution(3)
+    execution.stop.side_effect = RuntimeError("already done")
+    ingest.get_executions.return_value = [execution]
+    result = _invoke("stop", "ingest")
+    assert result.exit_code == 1
+    assert "Stop failed: already done" in result.output
+
+
+# endregion
+
+# region Logs
+
+
+@pytest.fixture
+def executions(ingest):
+    older, latest = _execution(3), _execution(8)
+    ingest.get_executions.return_value = [older, latest]
+    return older, latest
+
+
+def test_logs_of_a_chosen_execution(executions, tmp_path):
+    older, latest = executions
+    older.download_logs.return_value = ("/l/out", "/l/err")
+    result = _invoke("logs", "ingest", "--execution", "3", "--dir", str(tmp_path))
+    assert result.exit_code == 0, result.output
+    older.download_logs.assert_called_once_with(path=str(tmp_path))
+    latest.download_logs.assert_not_called()
+
+
+def test_logs_of_an_unknown_execution_are_refused(executions):
+    result = _invoke("logs", "ingest", "--execution", "5")
+    assert result.exit_code == 1
+    assert "Execution #5 not found." in result.output
+
+
+def test_logs_to_stdout_keep_the_tail_and_mark_a_missing_stream(executions, tmp_path):
+    _, latest = executions
+    out = tmp_path / "stdout.log"
+    out.write_text("one\ntwo\nthree\n")
+    latest.download_logs.return_value = (str(out), str(tmp_path / "missing.log"))
+    result = _invoke("logs", "ingest", "--stdout", "--tail", "2")
+    assert result.exit_code == 0, result.output
+    assert result.stdout == "two\nthree\n\n(empty)\n"
+
+
+def test_logs_to_stdout_in_json_mode(executions, tmp_path):
+    _, latest = executions
+    out = tmp_path / "stdout.log"
+    out.write_text("one\n")
+    latest.download_logs.return_value = (str(out), None)
+    result = _invoke("logs", "ingest", "--stdout", "--json")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {"stdout": "one\n", "stderr": ""}
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["--stdout"], "Could not read logs: gone"),
+        ([], "Could not download logs: gone"),
+    ],
+)
+def test_logs_report_a_failing_download(executions, args, message):
+    executions[1].download_logs.side_effect = RuntimeError("gone")
+    result = _invoke("logs", "ingest", *args)
+    assert result.exit_code == 1
+    assert message in result.output
+
+
+def test_logs_download_in_json_mode_reports_the_paths(executions):
+    executions[1].download_logs.return_value = ("/l/out", None)
+    result = _invoke("logs", "ingest", "--json")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {"stdout": "/l/out", "stderr": None}
+
+
+# endregion
+
+# region Schedules
+
+
+def test_schedule_in_json_mode_prints_the_stored_schedule(ingest):
+    ingest._job_api._schedule_job.side_effect = lambda name, body: (
+        JobSchedule.from_response_json(body)
+    )
+    result = _invoke(
+        "schedule", "ingest", "@hourly", "--max-catchup-runs", "3", "--json"
+    )
+    assert result.exit_code == 0, result.output
+    stored = json.loads(result.stdout)
+    assert stored["cronExpression"] == "0 0 * * * ?"
+    assert stored["maxCatchupRuns"] == 3
+
+
+def test_schedule_reports_a_failure(ingest):
+    ingest._job_api._schedule_job.side_effect = RuntimeError("invalid cron")
+    result = _invoke("schedule", "ingest", "nonsense")
+    assert result.exit_code == 1
+    assert "Schedule failed: invalid cron" in result.output
+
+
+def _scheduled(job_api) -> Job:
+    job = _job(
+        job_schedule={
+            "startDateTime": NEW_YEAR_MS,
+            "enabled": True,
+            "cronExpression": "0 0 0 * * ?",
+        }
+    )
+    job_api.get_job.return_value = job
+    return job
+
+
+def test_schedule_info_without_a_schedule(ingest):
+    result = _invoke("schedule-info", "ingest")
+    assert result.exit_code == 0, result.output
+    assert "No schedule attached to ingest." in result.output
+
+
+def test_schedule_info_json_without_a_schedule_is_null(ingest):
+    result = CliRunner().invoke(cli, ["--json", "job", "schedule-info", "ingest"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) is None
+
+
+def test_schedule_info_shows_the_schedule(job_api):
+    _scheduled(job_api)
+    result = _invoke("schedule-info", "ingest")
+    assert result.exit_code == 0, result.output
+    assert "0 0 0 * * ?" in result.output
+    assert "True" in result.output
+
+
+def test_schedule_info_shows_the_schedule_as_json(job_api):
+    _scheduled(job_api)
+    result = _invoke("schedule-info", "ingest", "--json")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["cronExpression"] == "0 0 0 * * ?"
+
+
+def test_unschedule_reports_a_failure(ingest):
+    ingest.unschedule.side_effect = RuntimeError("not scheduled")
+    result = _invoke("unschedule", "ingest")
+    assert result.exit_code == 1
+    assert "Unschedule failed: not scheduled" in result.output
+
+
+# endregion
+
+# region Delete, tags and description
+
+
+@pytest.mark.parametrize(
+    ("answer", "exit_code", "deleted"), [("y\n", 0, True), ("n\n", 1, False)]
+)
+def test_delete_asks_for_confirmation(ingest, answer, exit_code, deleted):
+    result = _invoke("delete", "ingest", input=answer)
+    assert result.exit_code == exit_code
+    assert "Delete job 'ingest'?" in result.output
+    assert ingest.delete.called is deleted
+
+
+def test_delete_in_json_mode_does_not_ask(ingest):
+    result = _invoke("delete", "ingest", "--json")
+    assert result.exit_code == 0, result.output
+    ingest.delete.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    ("args", "method", "message"),
+    [
+        (["delete", "ingest", "--yes"], "delete", "Delete failed: boom"),
+        (["tags", "ingest"], "get_tags_metadata", "Could not read tags: boom"),
+        (
+            ["add-tag", "ingest", "owner", "--value", "data"],
+            "add_tag",
+            "Could not add tag: boom",
+        ),
+        (["remove-tag", "ingest", "owner"], "delete_tag", "Could not remove tag: boom"),
+        (
+            ["describe", "ingest", "--description", "New."],
+            "save",
+            "Could not update description: boom",
+        ),
+    ],
+)
+def test_a_failing_job_call_is_reported(ingest, args, method, message):
+    getattr(ingest, method).side_effect = RuntimeError("boom")
+    result = _invoke(*args)
+    assert result.exit_code == 1
+    assert message in result.output
+
+
+def test_tags_are_listed(ingest):
+    ingest.get_tags_metadata.return_value = {
+        "owner": mock.Mock(value="data", created_on=None)
+    }
+    result = _invoke("tags", "ingest", "--json")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["owner"]["value"] == "data"
+
+
+@pytest.mark.parametrize(
+    ("value", "parsed"), [('{"team": "data"}', {"team": "data"}), ("data", "data")]
+)
+def test_add_tag_parses_a_json_value(ingest, value, parsed):
+    result = _invoke("add-tag", "ingest", "owner", "--value", value)
+    assert result.exit_code == 0, result.output
+    ingest.add_tag.assert_called_once_with(name="owner", value=parsed)
+
+
+def test_remove_tag(ingest):
+    result = _invoke("remove-tag", "ingest", "owner")
+    assert result.exit_code == 0, result.output
+    ingest.delete_tag.assert_called_once_with("owner")
+    assert "Removed tag 'owner' from ingest" in result.output
+
+
+def test_describe_saves_the_new_description(ingest):
+    result = _invoke("describe", "ingest", "--description", "Nightly ingest.")
+    assert result.exit_code == 0, result.output
+    assert ingest.description == "Nightly ingest."
+    assert ingest.config["description"] == "Nightly ingest."
+    ingest.save.assert_called_once_with()
+
+
+# endregion

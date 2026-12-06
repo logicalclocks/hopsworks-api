@@ -349,6 +349,15 @@ class TestDataSourceApiInferMetadata:
         assert [f.name for f in preview_data.features] == ["col_a", "col_b"]
         assert [f.type for f in preview_data.features] == ["string", "bigint"]
 
+    def test_data_source_data_reads_the_rows_the_backend_nests(self):
+        # The backend sends its preview object, which holds the rows under "preview" again.
+        rows = [{"values": [{"value0": "col_a", "value1": "x"}]}]
+        preview_data = dsd.DataSourceData.from_response_json(
+            {"features": [], "preview": {"preview": rows}}
+        )
+
+        assert preview_data.preview == rows
+
     def test_infer_metadata_handles_data_source_data_from_response_json(self):
         # Regression for the infer_metadata break (HWORKS-2876, d830e12f6):
         # _infer_metadata reads feature.name / feature.type, which raised
@@ -458,6 +467,77 @@ class TestDataSourceApiInferMetadata:
 
         body = json.loads(captured["data"])
         assert [c["name"] for c in body["columns"]] == ["USER_ID", "Order Date"]
+
+    @pytest.mark.parametrize(
+        ("names", "sent"),
+        [
+            (["id", "status"], {"id": ["17", None], "status": ["active", "pending"]}),
+            # The one cell of a name two features share is of either.
+            (["id", "ID"], {"id": [None, None], "ID": [None, None]}),
+            (
+                ["id", "ID", "status"],
+                {
+                    "id": [None, None],
+                    "ID": [None, None],
+                    "status": ["active", "pending"],
+                },
+            ),
+        ],
+        ids=["by-name", "one-name", "one-name-beside-another"],
+    )
+    def test_infer_metadata_samples_each_column_from_its_own_cells(self, names, sent):
+        # A document store's row holds only its own document's fields, in its own order.
+        preview_data = dsd.DataSourceData(
+            features=[feature.Feature(name=name, type="string") for name in names],
+            preview=[
+                {
+                    "values": [
+                        {"value0": "status", "value1": "active"},
+                        {"value0": "id", "value1": "17"},
+                    ]
+                },
+                {"values": [{"value0": "status", "value1": "pending"}]},
+            ],
+        )
+        rest = MagicMock(_project_id=1)
+        rest._send_request.return_value = {"features": [], "suggestedPrimaryKey": []}
+
+        with patch("hsfs.core.data_source_api.client._get_instance", return_value=rest):
+            data_source_api.DataSourceApi()._infer_metadata(MagicMock(), preview_data)
+
+        body = json.loads(rest._send_request.call_args.kwargs["data"])
+        assert {c["name"]: c["values"] for c in body["columns"]} == sent
+
+    def test_infer_metadata_samples_columns_of_one_name_only_where_a_row_holds_each(
+        self,
+    ):
+        preview_data = dsd.DataSourceData(
+            features=[
+                feature.Feature(name="customer id", type="string"),
+                feature.Feature(name="customer_id", type="string"),
+            ],
+            preview=[
+                {
+                    "values": [
+                        {"value0": "customer id", "value1": "A"},
+                        {"value0": "customer_id", "value1": "B"},
+                    ]
+                },
+                {"values": [{"value0": "customer id", "value1": "C"}]},
+                {"values": [{"value0": "customer_id", "value1": "D"}]},
+            ],
+        )
+        rest = MagicMock(_project_id=1)
+        rest._send_request.return_value = {"features": [], "suggestedPrimaryKey": []}
+
+        with patch("hsfs.core.data_source_api.client._get_instance", return_value=rest):
+            data_source_api.DataSourceApi()._infer_metadata(MagicMock(), preview_data)
+
+        body = json.loads(rest._send_request.call_args.kwargs["data"])
+        assert [c["values"] for c in body["columns"]] == [
+            ["A", None, None],
+            ["B", None, None],
+        ]
 
     def _make_rest_api_error(
         self, error_code: int, usr_msg: str | None = None
