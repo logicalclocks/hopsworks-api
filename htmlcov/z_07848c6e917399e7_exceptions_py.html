@@ -65,7 +65,7 @@
             <a id="nextFileLink" class="nav" href="z_07848c6e917399e7_external_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.17.5">coverage.py v7.17.5</a>,
-            created at 2026-12-04 17:17 +0000
+            created at 2026-12-06 16:59 +0000
         </p>
         <aside class="hidden">
             <button type="button" class="button_next_chunk" data-shortcut="j"></button>
@@ -382,19 +382,19 @@
     <p class="run"><span class="n"><a id="t300" href="#t300">300</a></span><span class="t"><span class="key">class</span> <span class="nam">PlatformIntelligenceException</span><span class="op">(</span><span class="nam">Exception</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t301" href="#t301">301</a></span><span class="t">    <span class="str">&quot;&quot;&quot;Raised when a platform-intelligence call cannot be served.</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t302" href="#t302">302</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
-    <p class="pln"><span class="n"><a id="t303" href="#t303">303</a></span><span class="t"><span class="str">    Either Platform Intelligence is not available to the project, because no LLM Gateway model is named for it or the project cannot call that model on its LLM Gateway, or Hopsworks could not make the credential that authenticates the call on the LLM Gateway, or the LLM call itself failed.</span>&nbsp;</span><span class="r"></span></p>
+    <p class="pln"><span class="n"><a id="t303" href="#t303">303</a></span><span class="t"><span class="str">    Either Platform Intelligence is not available to the project, because the cluster does not publish the LLM Gateway, the project has no default model it can call, or the gateway does not admit the user; or the LLM Gateway could not be used right now; or the LLM call itself failed.</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t304" href="#t304">304</a></span><span class="t"><span class="str">    Inspect the ``reason`` attribute, which is set to one of the constants</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t305" href="#t305">305</a></span><span class="t"><span class="str">    below, to disambiguate.</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t306" href="#t306">306</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t307" href="#t307">307</a></span><span class="t"><span class="str">    Attributes:</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t308" href="#t308">308</a></span><span class="t"><span class="str">        NOT_CONFIGURED: Reason value when Platform Intelligence is not available to the project.</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t309" href="#t309">309</a></span><span class="t"><span class="str">        INFERENCE_FAILED: Reason value when the LLM call itself failed.</span>&nbsp;</span><span class="r"></span></p>
-    <p class="pln"><span class="n"><a id="t310" href="#t310">310</a></span><span class="t"><span class="str">        GATEWAY_CREDENTIAL_FAILED: Reason value when Hopsworks could not make the credential for the LLM Gateway call, so no model was called.</span>&nbsp;</span><span class="r"></span></p>
+    <p class="pln"><span class="n"><a id="t310" href="#t310">310</a></span><span class="t"><span class="str">        UNAVAILABLE: Reason value when the state of the LLM Gateway could not be read or its key could not be issued, so no model was called; a later call may succeed.</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t311" href="#t311">311</a></span><span class="t"><span class="str">    &quot;&quot;&quot;</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t312" href="#t312">312</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t313" href="#t313">313</a></span><span class="t">    <span class="nam">NOT_CONFIGURED</span> <span class="op">=</span> <span class="str">&quot;not_configured&quot;</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t314" href="#t314">314</a></span><span class="t">    <span class="nam">INFERENCE_FAILED</span> <span class="op">=</span> <span class="str">&quot;inference_failed&quot;</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t315" href="#t315">315</a></span><span class="t">    <span class="nam">GATEWAY_CREDENTIAL_FAILED</span> <span class="op">=</span> <span class="str">&quot;gateway_credential_failed&quot;</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t315" href="#t315">315</a></span><span class="t">    <span class="nam">UNAVAILABLE</span> <span class="op">=</span> <span class="str">&quot;unavailable&quot;</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t316" href="#t316">316</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t317" href="#t317">317</a></span><span class="t">    <span class="key">def</span> <span class="nam">__init__</span><span class="op">(</span><span class="nam">self</span><span class="op">,</span> <span class="nam">reason</span><span class="op">:</span> <span class="nam">str</span><span class="op">,</span> <span class="nam">message</span><span class="op">:</span> <span class="nam">str</span><span class="op">)</span> <span class="op">-&gt;</span> <span class="key">None</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t318" href="#t318">318</a></span><span class="t">        <span class="nam">self</span><span class="op">.</span><span class="nam">reason</span> <span class="op">=</span> <span class="nam">reason</span>&nbsp;</span><span class="r"></span></p>
@@ -473,7 +473,7 @@
             <a class="nav" href="z_07848c6e917399e7_external_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.17.5">coverage.py v7.17.5</a>,
-            created at 2026-12-04 17:17 +0000
+            created at 2026-12-06 16:59 +0000
         </p>
     </div>
 </footer>
