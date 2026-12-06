@@ -15,6 +15,7 @@ from typing import Any
 
 import click
 from hopsworks.cli import output, session
+from hopsworks_common.client.exceptions import RestAPIError
 
 
 @click.group("files")
@@ -89,11 +90,12 @@ def dataset_upload(
 ) -> None:
     """Upload a local file to HopsFS.
 
-    ``REMOTE_PATH`` is the destination path (``cp``/``scp``-style), not the
-    parent directory. When its basename matches the local file's basename
-    the parent is used as the SDK's ``upload_path``; otherwise the remote
-    path is passed through unchanged and the SDK treats it as a directory
-    (file lands under ``REMOTE_PATH/<local basename>``).
+    ``REMOTE_PATH`` is the destination path, as with ``cp``. It names the
+    uploaded file itself when its last part equals the local name, when it
+    is an existing file, or when it does not exist, does not end in ``/``
+    and names a file with an extension (``a.json`` to ``Resources/new/b.json``
+    writes ``Resources/new/b.json``). Otherwise it is a directory and the
+    upload lands at ``REMOTE_PATH/<local name>``.
 
     Args:
         ctx: Click context.
@@ -103,14 +105,28 @@ def dataset_upload(
     """
     import os
 
-    upload_path = remote_path
-    if os.path.basename(remote_path) == os.path.basename(local_path):
-        upload_path = os.path.dirname(remote_path) or "."
+    into_folder = remote_path.endswith("/")
+    remote_path = remote_path.rstrip("/") or remote_path
+    name = os.path.basename(remote_path)
 
     project = session.get_project(ctx)
+    dataset_api = project.get_dataset_api()
     try:
-        uploaded = project.get_dataset_api().upload(
-            local_path=local_path, upload_path=upload_path, overwrite=overwrite
+        if name == os.path.basename(local_path):
+            as_name = True
+        elif into_folder:
+            as_name = False
+        else:
+            try:
+                as_name = not dataset_api._get(remote_path)["attributes"]["dir"]
+            except RestAPIError:
+                as_name = os.path.isfile(local_path) and bool(os.path.splitext(name)[1])
+        upload_path = (os.path.dirname(remote_path) or ".") if as_name else remote_path
+        uploaded = dataset_api.upload(
+            local_path=local_path,
+            upload_path=upload_path,
+            overwrite=overwrite,
+            file_name=name if as_name else None,
         )
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Upload failed: {exc}") from exc
