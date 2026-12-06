@@ -30,6 +30,7 @@ sources:
   - feature_groups:                          # the picked feature groups; drop the entry when none is picked
       - {name: <feature group>, version: <version>}
 # language: sv                               # only when the member names the system's language (ISO 639-1); without it the documents job records the language most passages are in
+# ui: {language: <requirements.ui_language>} # only when requirements.ui_language is fr, es, de or it: the language of the app's own text, which <slug>-translate translates; without it English
 documents:                                   # one entry per requirements.documents item; drop the key when there is none
   - path: <documents entry path>             # a project directory, read with its subdirectories, or one file
     kinds: [glossary, guide]                 # from the item's kind: [glossary], [guide], [glossary, guide] for both, [other] alone, only indexed, or [auto] alone for an item without one
@@ -50,6 +51,7 @@ jobs:
   embed: <slug>-embed
   reset: <slug>-reset
   resolve: <slug>-resolve
+  # translate: <slug>-translate              # only with ui
 semantic_compilation: true
 pii_detection: <requirements.pii_detection>
 distinct_value_probing: true

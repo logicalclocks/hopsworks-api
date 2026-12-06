@@ -1254,7 +1254,7 @@ def test_the_launchers_are_the_contracts_guarded_calls():
         guard,
         "    app()",
     ]
-    jobs = ["ingest", "compile", "embed", "reset", "resolve", "documents"]
+    jobs = ["ingest", "compile", "embed", "reset", "resolve", "documents", "translate"]
     assert sorted(path.stem for path in (REF / "jobs").glob("*.py")) == sorted(jobs)
     for job in jobs:
         assert code(REF / "jobs" / f"{job}.py") == [
@@ -1817,6 +1817,28 @@ def test_the_templates_fast_llm_block_has_the_llm_blocks_shape():
     assert list(llm) == ["mode", "deployment", "model", "vision_model"]
 
 
+def test_the_templates_ui_language_has_the_shape_the_app_reads():
+    # The build uncomments both lines for a UI language other than en.
+    text = (REF / "ontology.yaml.template").read_text()
+    ui = next(line for line in text.splitlines() if line.startswith("# ui:"))
+    job = next(line for line in text.splitlines() if line.startswith("  # translate:"))
+    text = text.replace(ui, ui[2:]).replace(job, job.replace("  # ", "  ", 1))
+    answers = {"requirements.ui_language": "fr", "slug": "sales"}
+    rendered = yaml.safe_load(
+        re.sub(r"<([^>]+)>", lambda m: answers.get(m.group(1), "x"), text)
+    )
+
+    assert rendered["ui"] == {"language": "fr"}
+    assert rendered["jobs"] == {
+        "ingest": "sales-ingest",
+        "compile": "sales-compile",
+        "embed": "sales-embed",
+        "reset": "sales-reset",
+        "resolve": "sales-resolve",
+        "translate": "sales-translate",
+    }
+
+
 def _render_template(answers):
     """ontology.yaml as a build writes it: each `<...>` of the template replaced by its answer, `x` when the test gives none."""
     text = (REF / "ontology.yaml.template").read_text()
@@ -2065,6 +2087,197 @@ def test_moving_a_system_moves_its_app_and_its_own_jobs_only(monkeypatch):
     }
     app.stop.assert_called_once_with()
     app.run.assert_called_once_with(await_serving=True)
+
+
+def test_moving_a_system_translates_the_new_apps_text_before_it_starts(
+    monkeypatch, tmp_path, capsys
+):
+    import hopsworks
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "err").write_text(
+        "Traceback ...\nTimeoutError: the LLM did not answer\n"
+    )
+    order = []
+    jobs = {}
+    for name in ["sales", "sales-ingest", "sales-translate"]:
+        job = mock.Mock(config={"environmentName": "ontology-1111aaaa"})
+        job.name = name
+        job.save.side_effect = lambda job=job: order.append(
+            ("save", job.name, job.config["environmentName"])
+        )
+        jobs[name] = job
+    outcome = {"status": "SUCCEEDED"}
+    jobs["sales-translate"].run.side_effect = lambda **kwargs: (
+        order.append("translate")
+        or SimpleNamespace(
+            final_status=outcome["status"],
+            download_logs=lambda: (None, str(tmp_path / "err")),
+        )
+    )
+    project = mock.Mock()
+    project.get_job_api.return_value.get_job.side_effect = jobs.get
+    app = project.get_app_api.return_value.get_app.return_value
+    app.run.side_effect = lambda **kwargs: order.append("start")
+    monkeypatch.setattr(hopsworks, "login", lambda *a, **k: project)
+    code = _readme_python("### Moving a built system").replace(
+        '"<slug>", "<ENV>"', '"sales", "ontology-2222bbbb"'
+    )
+
+    (tmp_path / "ontology.yaml").write_text("name: sales\nui: {language: it}\n")
+    exec(compile(code, "README.md", "exec"), {})
+
+    assert order == [
+        ("save", "sales", "ontology-2222bbbb"),
+        ("save", "sales-ingest", "ontology-2222bbbb"),
+        ("save", "sales-translate", "ontology-2222bbbb"),
+        "translate",
+        "start",
+    ]
+    jobs["sales-translate"].run.assert_called_once_with(await_termination=True)
+
+    # A failed translation is printed with its log, and the app starts anyway.
+    order.clear()
+    capsys.readouterr()
+    outcome["status"] = "FAILED"
+    exec(compile(code, "README.md", "exec"), {})
+
+    assert order[-2:] == ["translate", "start"]
+    assert "TimeoutError: the LLM did not answer" in capsys.readouterr().out
+
+    # In English the job is moved but not run.
+    order.clear()
+    (tmp_path / "ontology.yaml").write_text("name: sales\n")
+    exec(compile(code, "README.md", "exec"), {})
+
+    assert "translate" not in order
+    assert order[-1] == "start"
+
+
+def test_the_app_phase_creates_the_app_and_starts_it_after_its_translation(
+    monkeypatch,
+):
+    import hopsworks
+
+    readme = (REF / "README.md").read_text()
+    section = readme[readme.index("## app\n") : readme.index("## sources\n")]
+    steps = [
+        section.index("1. **Create it.**"),
+        section.index("2. **Its language.**"),
+        section.index("3. **Start it.**"),
+    ]
+    assert steps == sorted(steps)
+    assert "[The UI language](#the-ui-language)" in section[steps[1] : steps[2]]
+    project = mock.Mock()
+    apps = project.get_app_api.return_value
+    apps.get_app.return_value = None
+    monkeypatch.setattr(hopsworks, "login", lambda *a, **k: project)
+
+    exec(compile(_readme_python("1. **Create it.**"), "README.md", "exec"), {})
+
+    # Created only: the translation runs before the app's first start.
+    apps.create_app.assert_called_once()
+    apps.create_app.return_value.run.assert_not_called()
+
+    apps.get_app.return_value = mock.Mock()
+    start = _readme_python("3. **Start it.**").replace('"<slug>"', '"sales"')
+    exec(compile(start, "README.md", "exec"), {})
+
+    apps.get_app.assert_called_with("sales")
+    apps.get_app.return_value.run.assert_called_once_with(await_serving=True)
+
+
+@pytest.fixture
+def translate_block(monkeypatch, tmp_path, capsys):
+    """Runs the block of the README's UI language section over `ontology.yaml`; the job's runs end as `status` says."""
+    import hopsworks
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "err").write_text("Traceback ...\nValueError: a placeholder was lost\n")
+    project = mock.Mock()
+    project.name = "demo"
+    api = project.get_job_api.return_value
+    made = {}
+    api.get_job.side_effect = made.get
+    api.get_configuration.side_effect = lambda kind: {
+        "type": "pythonJobConfiguration",
+        "resourceConfig": {"cores": 1.0, "memory": 2048, "gpus": 0},
+    }
+    outcome = {"status": "SUCCEEDED"}
+
+    def create_job(name, config):
+        job = mock.Mock(config=config)
+        job.name = name
+        job.run.side_effect = lambda **kwargs: SimpleNamespace(
+            final_status=outcome["status"],
+            download_logs=lambda: (None, str(tmp_path / "err")),
+        )
+        made[name] = job
+        return job
+
+    api.create_job.side_effect = create_job
+    monkeypatch.setattr(hopsworks, "login", lambda *a, **k: project)
+    code = _readme_python("### The UI language").replace(
+        '"<slug>", "<SYSTEM_DIR>", "<ENV>"',
+        '"sales", "Users/meb10000/sales", "ontology-2222bbbb"',
+    )
+
+    def run(ontology, status="SUCCEEDED"):
+        (tmp_path / "ontology.yaml").write_text(ontology)
+        outcome["status"] = status
+        exec(compile(code, "README.md", "exec"), {})
+        return api, made, capsys.readouterr().out
+
+    return run
+
+
+def test_the_ui_language_block_creates_the_translate_job_once_and_runs_it(
+    translate_block,
+):
+    api, made, printed = translate_block("name: sales\nui: {language: de}\n")
+
+    api.create_job.assert_called_once()
+    name, config = api.create_job.call_args.args
+    assert name == "sales-translate"
+    assert config == {
+        "type": "pythonJobConfiguration",
+        "appPath": "/Projects/demo/Users/meb10000/sales/jobs/translate.py",
+        "environmentName": "ontology-2222bbbb",
+        "defaultArgs": "--config Users/meb10000/sales/ontology.yaml",
+        "resourceConfig": {"cores": 2.0, "memory": 4096, "gpus": 0},
+    }
+    made["sales-translate"].run.assert_called_once_with(await_termination=True)
+    assert printed.splitlines() == ["sales-translate de SUCCEEDED"]
+
+    # Run again, as after a change of language, it reuses the job.
+    api, made, printed = translate_block("name: sales\nui: {language: fr}\n")
+
+    api.create_job.assert_called_once()
+    assert made["sales-translate"].run.call_count == 2
+    assert printed.splitlines() == ["sales-translate fr SUCCEEDED"]
+
+
+def test_the_ui_language_block_prints_the_log_of_a_failed_run(translate_block):
+    _, _, printed = translate_block("name: sales\nui: {language: es}\n", "FAILED")
+
+    assert printed.splitlines()[:3] == [
+        "sales-translate es FAILED",
+        "Traceback ...",
+        "ValueError: a placeholder was lost",
+    ]
+
+
+@pytest.mark.parametrize(
+    "ontology", ["name: sales\n", "name: sales\nui: {language: en}\n"]
+)
+def test_the_ui_language_block_makes_no_job_for_english(translate_block, ontology):
+    api, made, printed = translate_block(ontology)
+
+    api.create_job.assert_not_called()
+    assert made == {}
+    assert printed.splitlines() == [
+        "ontology.yaml has no ui.language: the app shows English"
+    ]
 
 
 def test_the_documents_estimate_counts_what_the_job_reads(

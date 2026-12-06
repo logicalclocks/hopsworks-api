@@ -345,6 +345,7 @@ form:
       fields:
         - {id: slug, type: slug, label: Name, required: true}
         - {id: repo, type: repository, label: Repository, default: {create: true}}
+        - {id: ui_language, type: choice, label: UI language, default: en, options: [en, fr, es, de, it]}
     - id: sources
       title: Sources
       fields:
@@ -463,6 +464,19 @@ def test_an_ontology_needs_no_documents_and_each_item_its_path_and_kind():
         "Documents: Resources/wwi_documents: a pattern is empty.",
         "Documents: Resources/wwi_documents: ../* leaves the directory with ..",
     ]
+
+
+def test_an_ontology_takes_a_ui_language_of_its_options_or_none():
+    spec = yaml.safe_load(ONTOLOGY)
+    named = {"slug": "sales-ontology"}
+
+    for language in ("en", "fr", "es", "de", "it"):
+        assert (
+            factory_spec.answer_problems(spec, {**named, "ui_language": language}) == []
+        )
+    # Answers saved before the form asked it build an English app.
+    assert factory_spec.answer_problems(spec, named) == []
+    assert factory_spec.answer_problems(spec, {**named, "ui_language": "pt"}) != []
 
 
 def test_documents_answered_before_files_fields_are_still_read():

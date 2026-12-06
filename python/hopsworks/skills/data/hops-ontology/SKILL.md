@@ -13,7 +13,8 @@ Each system of the `ontology` factory is one ontology, named by its slug:
 | Python environment | `python-agent-pipeline` when its image ships the ontology app at the pinned commit; otherwise `ontology-<commit>`, a clone of it with the app installed from that commit, shared by the project's ontology systems |
 | Python app (API, UI, chat) | `<slug>`, a custom app in that environment |
 | App tables (settings, conversations, drafted metrics, the graph's history) | `<app table_prefix><table>` in the project's online database |
-| Jobs | `<slug>-ingest`, `<slug>-compile` (both scheduled), `<slug>-embed`, `<slug>-reset`, `<slug>-resolve`, and with documents `<slug>-documents` (scheduled) |
+| Jobs | `<slug>-ingest`, `<slug>-compile` (both scheduled), `<slug>-embed`, `<slug>-reset`, `<slug>-resolve`, with documents `<slug>-documents` (scheduled), and with a UI language other than English `<slug>-translate` |
+| The app's text in its UI language, only with a UI language other than English | `ui/messages.<language>.json` in the system's directory, which `<slug>-translate` writes with the system's LLM before the app first starts and after each move to a new app commit |
 | Sources | external feature groups mounted from a data source's tables, reached through the project's Trino catalog of the data source, and cached, stream or external feature groups picked directly; `system.yaml` records each catalog and mount with whether the system created it |
 | Semantic project | named in `ontology.yaml` (`<slug_>` by default), root `Resources/ontology/<slug>/semantic`, `FOLLOW` or `PINNED`, recorded in `system.yaml` by its id; or an existing dbt project of the project that the system adopted, at its own root and in its own mode, recorded `created: false` |
 | Time spine | `time_spine_day` v1, created by the build when the project has none |
@@ -94,6 +95,11 @@ documents:
     recursive: false                         # its own files, none of its subdirectories
 llm: {mode: gateway, model: openai/gpt-5.4, vision_model: null}   # null scans with the LLM itself
 ```
+
+The form's **UI language** is English by default, or French, Spanish, German or Italian, written as `ui: {language: fr}` in `ontology.yaml` and absent for English.
+For another language than English, the build creates `<slug>-translate` and runs it before the app first starts: the job translates the app's own text with the system's LLM into `ui/messages.<language>.json` in the system's directory, and the app shows English for what it lacks, also when the run fails.
+Text from the app's server, the chat's answers and the data stay as they are.
+To change the language later, set `ui.language` in `ontology.yaml`, run `<slug>-translate`, which [the README](references/auto_ontology/README.md#the-ui-language) creates when the system has none, and restart the app.
 
 A system built before schema version 2, whose sources were the ontology's own connections, is not upgraded: its app refuses to start.
 Delete it with `hops factory system delete <slug> --assets` and build it again.
@@ -234,6 +240,7 @@ Only Data owners and Data scientists can mint the proxy token, so only they can 
 - **A stale graph:** an edit in the app is in the accepted checkpoint once it is saved, and a job's work once the job publishes it; the project's copy follows when a job ends.
 - **The app does not start, and its log says the system was built with an earlier layout:** delete the system and build it again (Build one).
 - **A documents run failed:** its run report, `documents/runs/<time>-<execution id>.json` in the system's directory, lists each failed file with its error, and `refused` when the vision model does not read images, which `llm.vision_model` fixes.
+- **The app shows English, though `ontology.yaml` names another UI language:** `hops job logs <slug>-translate` says why its last run failed; once fixed, `hops job run <slug>-translate --wait`, then `hops app stop <slug>` and `hops app start <slug>`.
 - **The app or a job does not start with the embedding model on CPU:** its log names the fix: torch missing from its environment's image (choose `deployment` or `gateway` for the embedding model), a model version not in the Model Registry, or the `embedding.dimension` to set.
 
 ## Delete
@@ -241,7 +248,7 @@ Only Data owners and Data scientists can mint the proxy token, so only they can 
 `hops factory system delete <slug> --assets` deletes what `system.yaml` says the system created, after listing it:
 
 - the documents feature groups `documents.writes` records;
-- the app and its tables, the jobs, and the entity resolution groups (only those whose description says `ontology system <slug>; term <term id>` with this system's slug and that no other system's `system.yaml` names, so a system whose slug extends this one's, `sales-eu` for `sales`, keeps its own);
+- the app and its tables, the jobs, `<slug>-translate` among them, and the entity resolution groups (only those whose description says `ontology system <slug>; term <term id>` with this system's slug and that no other system's `system.yaml` names, so a system whose slug extends this one's, `sales-eu` for `sales`, keeps its own);
 - the semantic project, by the id `system.yaml` records and only while the project of that name still has that id and root, and the definitions members wrote under its root, which the delete lists before it asks; an adopted project, recorded `created: false`, is kept;
 - the Trino catalogs and the mounted feature groups the system created, never those it found, and a deleted catalog's connection secret when it is among the caller's secrets (else the delete says whose it is);
 - the time spine when the system created it and no other semantic project is left;

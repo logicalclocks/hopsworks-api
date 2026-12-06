@@ -23,6 +23,7 @@ Its jobs compile business terms into a relate graph store whose root is `relate/
 The vectors store's text holds sample values, so it has no project copy.
 Compile also generates the system's semantic project under `Resources/ontology/$SLUG/semantic`, or into an existing semantic project of the project that the system adopted, whose metrics the chat queries through the Hopsworks semantic layer.
 A system with documents, glossaries, guides and other files in project directories, has a sixth job, `<slug>-documents`, which indexes them for search as passages in three feature groups of the system, and reads what the glossaries and guides state into the graph, which the chat answers from with citations ([documents](#documents)).
+A system whose app shows another language than English has the job `<slug>-translate`, which translates the app's own text with the system's LLM into `ui/messages.<language>.json` in this directory, before the app first starts ([The UI language](#the-ui-language)).
 The jobs record what they create in this directory's `system.yaml`, which the factory wrote: the catalogs and mounts under `sources`, the semantic project under `semantic_project`, the documents feature groups under `documents.writes`.
 Never move or rename `system.yaml`: a job that does not find it beside `ontology.yaml` records nothing, and `hops factory system delete` then keeps what the system created.
 A system built before `ontology.yaml` schema version 2 is not upgraded: its app refuses to start on the new app; delete it with `hops factory system delete <slug> --assets` and build it again.
@@ -50,13 +51,14 @@ The form's answers are in `requirements`, each under its field id:
 | `requirements.pii_detection` | true or false |
 | `requirements.example` | `wwi` for the sales example, else absent |
 | `requirements.description` | who asks questions, and about what |
+| `requirements.ui_language` | the language of the app's own text: `en` (the form's default), `fr`, `es`, `de` or `it`; absent, in answers written before the form asked it, for `en` |
 
 An example system never asks: a gap goes under `unavailable` and is named at the end.
 
 ## system.yaml
 
 Besides the phase blocks, record these keys exactly as shown, here for the slug `sales-ontology`: every name containing `sales-ontology` or `sales_ontology` follows the slug, the models and deployments keep their names, and every model version is the one the models phase imported or reused.
-The schedules are for `daily`; `weekly` is `0 0 2 ? * MON`, `0 30 2 ? * MON` and `0 0 3 ? * MON`, and `on_demand` records no `schedule`; the `documents` pipeline is there only with documents.
+The schedules are for `daily`; `weekly` is `0 0 2 ? * MON`, `0 30 2 ? * MON` and `0 0 3 ? * MON`, and `on_demand` records no `schedule`; the `documents` pipeline is there only with documents, and the `translate` pipeline only with a UI language other than `en`.
 The example has every model local: with neither `llm_mode` nor `llm_fast_mode` local leave out `model` and the `nemotronllm` deployment; with `embedding_mode` not local leave out the `nemotronembed` deployment and record `embedding_model` and any deployment of it as the README's models phase does, none for an embedding model on the gateway or external.
 `time_spine.created` is true only when the sources phase created the feature group.
 
@@ -70,6 +72,7 @@ features:
     - {name: embed, job: {name: sales-ontology-embed}}
     - {name: reset, job: {name: sales-ontology-reset}}
     - {name: resolve, job: {name: sales-ontology-resolve}}
+    - {name: translate, job: {name: sales-ontology-translate}}
   writes:
     - {feature_group: "sales_ontology_*_entity_alias", version: 1}
     - {feature_group: "sales_ontology_*_entity_vectors", version: 1}
@@ -316,11 +319,12 @@ The app records the `documents` pipeline too when it creates the documents job f
       - `role_addresses` only when the item has it;
       - never `dir` or `kind`: the app and every job refuse an entry with a key they do not know;
     - `pii_detection` and `describe_tables` are their answers;
+    - `ui: {language: <code>}` is `requirements.ui_language` when it is `fr`, `es`, `de` or `it`, with `jobs.translate: <slug>-translate`; leave both out for `en` or no answer, since the app shows English without them;
     - `entity_resolution_pii` is false: entity resolution leaves columns tagged as personal data alone unless an administrator sets it true later.
     Before a build with `describe_tables` (the form's default), tell the user once that the build samples up to 50 rows of each table it mounts, before personal data is detected, for the cluster's Platform Intelligence model to write the feature descriptions.
     `tables: all` over the project's own online database leaves out the tables of apps, of agents and of the platform, reads each feature group through its offline table instead of its online one, and, unless a `feature_groups` entry is written, stands for every feature group of the project too.
 
-Record `reqs: {status: met, data_sources: [{name, type, credentials: SHARED, catalog: <name, or "created by the sources phase">}], feature_groups: <the picked ones, or all>, documents: {items: <n>, files: <n>, passages_estimate: <n>, embed_minutes: <n>}, semantic_project: {name, new: <true or false>, mode}}`, `documents` only with documents, and an adopted project's own `mode`.
+Record `reqs: {status: met, data_sources: [{name, type, credentials: SHARED, catalog: <name, or "created by the sources phase">}], feature_groups: <the picked ones, or all>, documents: {items: <n>, files: <n>, passages_estimate: <n>, embed_minutes: <n>}, semantic_project: {name, new: <true or false>, mode}, ui_language: <code>}`, `documents` only with documents, an adopted project's own `mode`, and `ui_language` `en` for no answer.
 
 ## env
 
@@ -388,10 +392,11 @@ Record `env: {status: met, name: <ENV>, auto_ontology_commit: <AO_COMMIT>, clone
 
 A built system moves to the environment of a new pin: steps 1 to 3 above give `ENV`, `python-agent-pipeline` or an `ontology-<commit>` clone of it.
 A system built before the app moved, whose `env.name` is `python-feature-pipeline` or an `ontology-<commit>` clone of it, moves the same way, since `python-feature-pipeline`'s image no longer ships the app, torch or sentence-transformers.
-Then, with the system's schedules paused and none of its jobs running (the app waits 30 s for a job's lease and then does not start), stop the app, move it and its jobs, and start it:
+Then, with the system's schedules paused and none of its jobs running (the app waits 30 s for a job's lease and then does not start), stop the app, move it and its jobs, translate the new commit's text when the UI language is not `en`, and start it:
 
 ```python
 import hopsworks
+import yaml
 
 SLUG, ENV = "<slug>", "<ENV>"
 project = hopsworks.login()
@@ -399,16 +404,25 @@ apps, jobs = project.get_app_api(), project.get_job_api()
 apps.get_app(SLUG).stop()
 # The app is the job named <slug>, so saving its configuration moves it as it moves the system's jobs; the names are
 # listed, since another system's slug may start with this one's.
-for name in [SLUG] + [f"{SLUG}-{job}" for job in ("ingest", "compile", "embed", "reset", "resolve", "documents")]:
+for name in [SLUG] + [f"{SLUG}-{job}" for job in ("ingest", "compile", "embed", "reset", "resolve", "documents", "translate")]:
     job = jobs.get_job(name)
     if job is not None:
         job.config["environmentName"] = ENV
         job.save()
         print(name, jobs.get_job(name).config["environmentName"])
+translate = jobs.get_job(f"{SLUG}-translate")
+if translate is not None and (yaml.safe_load(open("ontology.yaml")).get("ui") or {}).get("language", "en") != "en":
+    # The new commit's app may have new or changed text, which the run translates, keeping the rest.
+    execution = translate.run(await_termination=True)
+    print(translate.name, execution.final_status)
+    if execution.final_status != "SUCCEEDED":
+        out, err = execution.download_logs()
+        print(open(err or out).read()[-3000:])
 apps.get_app(SLUG).run(await_serving=True)
 print(apps.get_app(SLUG).environment_name)
 ```
 
+A translation that fails leaves the app in English for the text the run did not translate: tell the user with the log it printed, and run it again as [The UI language](#the-ui-language) says once the cause is fixed.
 Then record the new `env` block and resume the schedules.
 Tell the user which environment the system moved from and to.
 A system that moved from `python-feature-pipeline` itself must move before its app next starts on an image without the app, or the app does not start.
@@ -776,44 +790,99 @@ Any other sentence-transformers model is saved the same way, under a name the us
 
 ## app
 
-Copy the launchers verbatim, then create and start the app in `$ENV`.
+Copy the launchers verbatim, then create the app in `$ENV`, translate its text when `ontology.yaml` has `ui`, and start it.
 
 ```bash
 cp $REF/app.py . && mkdir -p jobs && cp $REF/jobs/*.py jobs/
 ```
 
-```python
-import hopsworks
+1. **Create it.**
 
-SLUG, SYSTEM_DIR, ENV = "<slug>", "<SYSTEM_DIR>", "<ENV>"
-apps = hopsworks.login().get_app_api()
-app = apps.get_app(SLUG) or apps.create_app(
-    SLUG,
-    app_path=f"{SYSTEM_DIR}/app.py",        # project-relative: the app runs in /hopsfs/<SYSTEM_DIR> and reads ./ontology.yaml
-    environment=ENV,
-    memory=3072,                            # four chats at once peak near 2.4 GB with the embedding model in the app
-    cores=2.0,
-    app_kind="CUSTOM",
-    entrypoint_command="python app.py",
-    app_port=8080,
-    readiness_probe_path="/health",
-    db_access=True,
-    idle_scale_to_zero=False,
-    sign_identity=True,                     # the app reads each caller's name, and so their project role, from the proxy
-    description=f"Ontology app of the ontology system {SLUG}",
-)
-app.run(await_serving=True)
-app = apps.get_app(SLUG)
-print(app.state, app.serving, app.table_prefix, app.table_count)
-```
+   ```python
+   import hopsworks
+
+   SLUG, SYSTEM_DIR, ENV = "<slug>", "<SYSTEM_DIR>", "<ENV>"
+   apps = hopsworks.login().get_app_api()
+   app = apps.get_app(SLUG) or apps.create_app(
+       SLUG,
+       app_path=f"{SYSTEM_DIR}/app.py",        # project-relative: the app runs in /hopsfs/<SYSTEM_DIR> and reads ./ontology.yaml
+       environment=ENV,
+       memory=3072,                            # four chats at once peak near 2.4 GB with the embedding model in the app
+       cores=2.0,
+       app_kind="CUSTOM",
+       entrypoint_command="python app.py",
+       app_port=8080,
+       readiness_probe_path="/health",
+       db_access=True,
+       idle_scale_to_zero=False,
+       sign_identity=True,                     # the app reads each caller's name, and so their project role, from the proxy
+       description=f"Ontology app of the ontology system {SLUG}",
+   )
+   print(app.name, app.state)
+   ```
+
+2. **Its language.** With `ui` in `ontology.yaml`, run the block of [The UI language](#the-ui-language) now, once: it creates `<slug>-translate` and runs it, and the first page a member sees is then in that language.
+   The job looks the app up as every job of the system does, so it runs after the app exists, and needs none of the app's tables, so it runs before the app first starts.
+   A run that fails printed the end of its log: tell the user what it says and go on, since the app then shows English; [The UI language](#the-ui-language) says how to run it again.
+3. **Start it.**
+
+   ```python
+   import hopsworks
+
+   SLUG = "<slug>"
+   apps = hopsworks.login().get_app_api()
+   apps.get_app(SLUG).run(await_serving=True)
+   app = apps.get_app(SLUG)
+   print(app.state, app.serving, app.table_prefix, app.table_count)
+   ```
 
 Serving means `/health` answered the readiness probe; a `table_count` above zero means the app created its tables on start.
 With `embedding_mode: cpu` the app copies the model's files to its pod's disk and loads them before it serves, which each start of a pod waits for; it refuses to start, naming the fix, when its environment has no torch or sentence-transformers, the model's version is not in the Model Registry, or the model answers another size than `embedding.dimension`.
-The jobs refuse to start until the app has created them, so the app comes before the `sources` phase.
+Every job but `<slug>-translate` refuses to start until the app has created its tables, so the app comes before the `sources` phase.
 Then check it through the app proxy: `hops ontology status <slug>` prints the facts and, before ingest and compile, exits 1 with blockers such as no source ingested and the ontology not compiled, which is expected here; an HTTP error is not.
 A failed start: `hops app logs <slug>`, fix, `hops app start <slug>`, at most five times.
 
-Record `app: {status: met, name: <slug>, url: /hopsworks-api/pythonapp/<project>/<slug>/, table_prefix: <prefix>}`: the phase's block is the app's.
+Record `app: {status: met, name: <slug>, url: /hopsworks-api/pythonapp/<project>/<slug>/, table_prefix: <prefix>, ui: {language: <code>, translated: <true or false>}}`: the phase's block is the app's; `ui` only with `ui` in `ontology.yaml`, and `translated` false with the run's error when it failed.
+With `<slug>-translate`, also record `{name: translate, job: {name: <slug>-translate}}` under `features.pipelines`, beside the jobs the sources phase records.
+
+### The UI language
+
+The app's own text, its menus, labels and messages, is written in English, the catalog the app ships.
+With `ui: {language: <code>}` in `ontology.yaml`, `fr`, `es`, `de` or `it`, the job `<slug>-translate` runs the module `auto_ontology.jobs.translate_ui`, which sends that catalog to the system's LLM (`llm`) and writes the translation to `ui/messages.<code>.json` in this directory, with the English catalog's hash, so that a later run translates only the text that is new or changed.
+The app reads it as it starts, and shows English for whatever it lacks: a key the run left out or could not translate, or the whole text when the file is missing.
+Text the app's server composes, such as an error, the chat's answers and the data, such as term names and documents, stay as they are.
+
+The job is a Python job in `$ENV` like the system's other jobs, with the default arguments `--config <SYSTEM_DIR>/ontology.yaml` and no schedule; the block creates it when the system has none and runs it once:
+
+```python
+import hopsworks
+import yaml
+
+SLUG, SYSTEM_DIR, ENV = "<slug>", "<SYSTEM_DIR>", "<ENV>"
+language = (yaml.safe_load(open("ontology.yaml")).get("ui") or {}).get("language", "en")
+project = hopsworks.login()
+api = project.get_job_api()
+name = f"{SLUG}-translate"
+if language == "en":
+    print("ontology.yaml has no ui.language: the app shows English")
+else:
+    if api.get_job(name) is None:
+        config = api.get_configuration("PYTHON")
+        config["appPath"] = f"/Projects/{project.name}/{SYSTEM_DIR}/jobs/translate.py"
+        config["environmentName"] = ENV
+        config["defaultArgs"] = f"--config {SYSTEM_DIR}/ontology.yaml"
+        config["resourceConfig"].update(cores=2.0, memory=4096, gpus=0)
+        api.create_job(name, config)
+    execution = api.get_job(name).run(await_termination=True)
+    print(name, language, execution.final_status)
+    if execution.final_status != "SUCCEEDED":
+        out, err = execution.download_logs()
+        print(open(err or out).read()[-3000:])
+```
+
+**Changing the language later.** Set `ui` in `ontology.yaml` to `{language: <code>}`, with `jobs.translate: <slug>-translate`, or remove both for English.
+Run the block above, which creates `<slug>-translate` when the system has none, then restart the app, which reads the catalog as it starts: `hops app stop <slug>` and `hops app start <slug>`.
+Record the new language in the `app` block, and the job under `features.pipelines` when the block created it.
 
 ## sources
 
@@ -890,13 +959,14 @@ features:
     - {name: embed,   job: {name: <slug>-embed}}
     - {name: reset,   job: {name: <slug>-reset}}
     - {name: resolve, job: {name: <slug>-resolve}}
+    - {name: translate, job: {name: <slug>-translate}}
   writes:
     - {feature_group: "<slug_>_*_entity_alias", version: 1}
     - {feature_group: "<slug_>_*_entity_vectors", version: 1}
 sources: {status: met, tables: <n>}
 ```
 
-`on_demand` records no `schedule`.
+`on_demand` records no `schedule`, and the `translate` entry, which the app phase recorded, stays only when that phase created `<slug>-translate`.
 
 ## documents
 
@@ -1098,6 +1168,7 @@ verify:
 
 Tell the user where the app is (`hops app url <slug>`, and the system's App view in the Factory), that `hops ontology ask` and the MCP tools ask it from a terminal, that the semantic project can be opened and extended in Hopsworks under `Resources/ontology/<slug>/semantic`, or an adopted one at its own root, that a chat answer with rows can be kept on the app's **Dashboard**, shared by the Data owners and Data scientists, and refreshed there without the LLM, and that Observers and Feature store restricted members get the catalog read-only, no chat and no dashboard, since both answer with the login of the member who runs the app.
 With documents, tell them too that what the documents state is used at once, with its citation, and that a Data owner or Data scientist certifies or rejects it on the app's **Documents** page or with `hops ontology documents certify` and `reject`.
+With `ui` in `ontology.yaml`, tell them that the app's own text is in that language, that text from its server, the chat's answers and the data stay as they are, and, when `<slug>-translate` failed, that the app shows English until it runs again ([The UI language](#the-ui-language)).
 Tell them that a Data owner adds files for indexing later in the app's **Data** view, and that the **Terms** page's **Compact** list certifies or removes many Terms at once, as `hops ontology terms certify` and `remove` do.
 
 ## Which LLM role each step uses
@@ -1123,3 +1194,4 @@ A call on `llm_fast` that fails after its retries is made again on `llm`, and a 
 | Rewrite a follow-up question to stand alone | app | `llm_fast` |
 | Charts of an answer | app | `llm_fast` |
 | Entity coverage of a question | app | `llm` |
+| The app's own text in the UI language | translate, with `ui` | `llm` |
