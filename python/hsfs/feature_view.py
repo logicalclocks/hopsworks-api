@@ -3076,6 +3076,10 @@ class FeatureView:
     ) -> job.Job:
         """Recreate a training dataset.
 
+        A training dataset version reads each feature group at the snapshot recorded when the version was created, so this returns the rows and splits of its first read even after later inserts, updates and deletes.
+        If vacuum, log cleanup or snapshot expiry has since removed a recorded snapshot, it raises an error naming it; create a new version to read the current data.
+        A version that cannot be re-created exactly says why in `training_dataset.not_reproducible_reasons`.
+
         Example:
             ```python
             # get feature store instance
@@ -3378,6 +3382,7 @@ class FeatureView:
         n_processes: int | None = None,
         tags: tag.Tag | dict[str, Any] | list[tag.Tag | dict[str, Any]] | None = None,
         spine_df: SpineDataFrameTypes | None = None,
+        seed: int | None = None,
         **kwargs,
     ) -> tuple[
         TrainingDatasetDataFrameTypes,
@@ -3504,6 +3509,10 @@ class FeatureView:
                 Ignored by the Spark engine, which pushes transformations down to Spark.
             tags: Tags to attach to the training dataset for better discoverability.
 
+            seed:
+                Seed for the random split.
+                Without one, the backend generates a seed and stores it with the training dataset, so every read of this version splits the same rows the same way.
+
             spine_df:
                 A dataframe of rows to build the training data from, one row per example,
                 carrying the serving keys, the event time of that example, and any label or
@@ -3533,6 +3542,7 @@ class FeatureView:
             name=self.name,
             version=None,
             splits={},
+            seed=seed,
             test_size=test_size,
             train_start=train_start,
             train_end=train_end,
@@ -3610,6 +3620,7 @@ class FeatureView:
         n_processes: int | None = None,
         tags: tag.Tag | dict[str, Any] | list[tag.Tag | dict[str, Any]] | None = None,
         spine_df: SpineDataFrameTypes | None = None,
+        seed: int | None = None,
         **kwargs,
     ) -> tuple[
         TrainingDatasetDataFrameTypes,
@@ -3751,6 +3762,10 @@ class FeatureView:
                 Ignored by the Spark engine, which pushes transformations down to Spark.
             tags: Tags to attach to the training dataset for better discoverability.
 
+            seed:
+                Seed for the random split.
+                Without one, the backend generates a seed and stores it with the training dataset, so every read of this version splits the same rows the same way.
+
             spine_df:
                 A dataframe of rows to build the training data from, one row per example,
                 carrying the serving keys, the event time of that example, and any label or
@@ -3785,6 +3800,7 @@ class FeatureView:
             name=self.name,
             version=None,
             splits={},
+            seed=seed,
             validation_size=validation_size,
             test_size=test_size,
             time_split_size=3,
@@ -3870,6 +3886,10 @@ class FeatureView:
         TrainingDatasetDataFrameTypes | None,
     ]:
         """Get training data created by `feature_view.create_training_data` or `feature_view.training_data`.
+
+        A training dataset version reads each feature group at the snapshot recorded when the version was created, so this returns the rows and splits of its first read even after later inserts, updates and deletes.
+        If vacuum, log cleanup or snapshot expiry has since removed a recorded snapshot, it raises an error naming it; create a new version to read the current data.
+        A version that cannot be re-created exactly says why in `training_dataset.not_reproducible_reasons`.
 
         Example:
             ```python
@@ -3966,6 +3986,10 @@ class FeatureView:
     ]:
         """Get training data created by `feature_view.create_train_test_split` or `feature_view.train_test_split`.
 
+        A training dataset version reads each feature group at the snapshot recorded when the version was created, so this returns the rows and splits of its first read even after later inserts, updates and deletes.
+        If vacuum, log cleanup or snapshot expiry has since removed a recorded snapshot, it raises an error naming it; create a new version to read the current data.
+        A version that cannot be re-created exactly says why in `training_dataset.not_reproducible_reasons`.
+
         Example:
             ```python
             # get feature store instance
@@ -4057,6 +4081,10 @@ class FeatureView:
         TrainingDatasetDataFrameTypes | None,
     ]:
         """Get training data created by `feature_view.create_train_validation_test_split` or `feature_view.train_validation_test_split`.
+
+        A training dataset version reads each feature group at the snapshot recorded when the version was created, so this returns the rows and splits of its first read even after later inserts, updates and deletes.
+        If vacuum, log cleanup or snapshot expiry has since removed a recorded snapshot, it raises an error naming it; create a new version to read the current data.
+        A version that cannot be re-created exactly says why in `training_dataset.not_reproducible_reasons`.
 
         Example:
             ```python
@@ -4499,6 +4527,8 @@ class FeatureView:
     @usage._method_logger
     def purge_training_data(self, training_dataset_version: int) -> None:
         """Delete a training dataset (data only).
+
+        The recorded feature group snapshots stay, so `recreate_training_dataset` writes the same rows again, as long as table maintenance has not removed those snapshots.
 
         Example:
             ```python

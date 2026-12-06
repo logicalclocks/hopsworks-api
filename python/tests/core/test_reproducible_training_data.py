@@ -1,0 +1,676 @@
+#
+#   Copyright 2026 Hopsworks AB
+#
+#   Licensed under the Apache License, Version 2.0 (the "License");
+#   you may not use this file except in compliance with the License.
+#   You may obtain a copy of the License at
+#
+#       http://www.apache.org/licenses/LICENSE-2.0
+#
+#   Unless required by applicable law or agreed to in writing, software
+#   distributed under the License is distributed on an "AS IS" BASIS,
+#   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#   See the License for the specific language governing permissions and
+#   limitations under the License.
+#
+"""Reproducible training data: pinned snapshot reads, seeded splits and their errors."""
+
+import contextlib
+import copy
+from types import SimpleNamespace
+from unittest import mock
+
+import numpy as np
+import pandas as pd
+import pyarrow
+import pytest
+from hopsworks_common.client.exceptions import FeatureStoreException
+from hsfs import feature_group, feature_group_commit, training_dataset
+from hsfs.constructor import query
+from hsfs.core import (
+    arrow_flight_client,
+    feature_view_api,
+    feature_view_engine,
+    seeded_split,
+    training_snapshot,
+)
+from hsfs.core.delta_engine import DeltaEngine
+from hsfs.core.hudi_engine import HudiEngine
+from hsfs.core.iceberg_engine import IcebergEngine
+from hsfs.engine import python
+
+
+REMOVED = "Its history was removed by vacuum, log cleanup or snapshot expiry."
+
+
+def _fg(fmt="DELTA"):
+    return SimpleNamespace(name="sales", version=2, time_travel_format=fmt)
+
+
+def _pinned_alias(version, end=1000, alias="fg0"):
+    return SimpleNamespace(
+        alias=alias,
+        left_feature_group_start_timestamp=None,
+        left_feature_group_end_timestamp=end,
+        left_feature_group_end_version=version,
+    )
+
+
+class TestMissingSnapshotError:
+    def test_names_the_feature_group_the_snapshot_and_when_it_was_committed(self):
+        error = training_snapshot._missing(_fg(), 7, 0)
+        assert str(error) == (
+            "Feature group sales version 2 no longer has the snapshot it was read at"
+            f" (Delta version 7, committed 1970-01-01 00:00:00 UTC). {REMOVED}"
+        )
+
+    def test_without_a_commit_time(self):
+        assert "(Iceberg snapshot 99)" in str(
+            training_snapshot._missing(_fg("ICEBERG"), 99, None)
+        )
+
+    def test_for_a_training_dataset_says_how_to_recover(self):
+        fv = SimpleNamespace(name="fraud", version=1)
+        error = training_snapshot._for_training_dataset(
+            training_snapshot._missing(_fg(), 7, 0), fv, 3
+        )
+        assert str(error).startswith(
+            "Training dataset version 3 of feature view fraud version 1 cannot be"
+            " re-created exactly. Feature group sales version 2"
+        )
+        assert str(error).endswith(
+            "Create a new training dataset version to read the current data."
+        )
+
+    def test_is_read_out_of_a_query_service_error(self):
+        text = training_snapshot._missing(_fg(), 7, 0)
+        message = (
+            "Flight returned internal error, with message: "
+            f"{training_snapshot.MissingSnapshotError.MARKER}{text}. Detail: Python exception"
+        )
+        error = training_snapshot._from_query_service(message)
+        assert isinstance(error, training_snapshot.MissingSnapshotError)
+        assert str(error) == str(text)
+        assert training_snapshot._from_query_service("some other error") is None
+
+    def test_a_query_service_refusal_keeps_its_message(self):
+        refusal = (
+            "Feature group sales version 2 cannot be read at its recorded snapshot by the Hopsworks"
+            " Query Service: historical Hudi instants are not supported. Read it with the Spark engine."
+        )
+        error = training_snapshot._refused_by_query_service(
+            f"Flight returned internal error, with message: {refusal}. Detail: Python exception"
+        )
+        assert type(error) is FeatureStoreException
+        assert str(error) == refusal
+        assert (
+            training_snapshot._refused_by_query_service("Feature group x failed")
+            is None
+        )
+
+    def test_conflicting_read_options_are_refused_with_their_prefix(self):
+        with pytest.raises(FeatureStoreException, match="delta.versionAsOf"):
+            training_snapshot._reject_time_travel_options(
+                _fg(), {"delta.versionAsOf": 3}, {"versionAsOf"}, prefix="delta."
+            )
+        training_snapshot._reject_time_travel_options(
+            _fg(), {"mergeSchema": "true"}, {"versionAsOf"}, prefix="delta."
+        )
+
+
+class TestPinnedSparkReads:
+    def test_delta_opens_the_pinned_version_without_resolving_a_time(self, mocker):
+        mocker.patch("hopsworks_common.client._get_instance")
+        engine = DeltaEngine(1, "fs", _fg(), mock.Mock(), None)
+        version_at = mocker.patch.object(engine, "_delta_version_at")
+
+        options = engine._setup_delta_read_opts(
+            _pinned_alias(7), location="loc", read_options={"mergeSchema": "true"}
+        )
+
+        assert options == {"versionAsOf": 7, "mergeSchema": "true"}
+        version_at.assert_not_called()
+
+    def test_delta_refuses_read_options_that_move_the_snapshot(self, mocker):
+        mocker.patch("hopsworks_common.client._get_instance")
+        engine = DeltaEngine(1, "fs", _fg(), mock.Mock(), None)
+        with pytest.raises(FeatureStoreException, match="timestampAsOf"):
+            engine._setup_delta_read_opts(
+                _pinned_alias(7), location="loc", read_options={"timestampAsOf": "x"}
+            )
+
+    def test_delta_version_gone_from_the_log_is_a_missing_snapshot(self, mocker):
+        mocker.patch("hopsworks_common.client._get_instance")
+        spark = mock.Mock()
+        spark.read.format.return_value.options.return_value.load.side_effect = (
+            Exception(
+                "VersionNotFoundException: Cannot time travel Delta table to version 7."
+                " Available versions: [20, 31]."
+            )
+        )
+        fg = mock.MagicMock()
+        fg.name, fg.version, fg.time_travel_format = "sales", 2, "DELTA"
+        engine = DeltaEngine(1, "fs", fg, spark, None)
+
+        with pytest.raises(
+            training_snapshot.MissingSnapshotError, match="Delta version 7"
+        ):
+            engine._register_temporary_table(_pinned_alias(7))
+
+    def _spark_with_files(self, present):
+        """A Spark session mock whose directory /t holds the files in `present`; df reads part-0 and part-1."""
+        spark = mock.Mock()
+        path = spark._jvm.org.apache.hadoop.fs.Path.return_value
+        path.getParent.return_value.toString.return_value = "/t"
+        path.getName.side_effect = ["part-0.parquet", "part-1.parquet"]
+        fs = path.getFileSystem.return_value
+        fs.exists.return_value = True
+        fs.listStatus.return_value = [
+            mock.Mock(**{"getPath.return_value.getName.return_value": name})
+            for name in present
+        ]
+        df = mock.Mock()
+        df.inputFiles.return_value = ["/t/part-0.parquet", "/t/part-1.parquet"]
+        return spark, fs, df
+
+    def test_delta_vacuumed_files_of_the_pinned_version_are_a_missing_snapshot(
+        self, mocker
+    ):
+        mocker.patch("hopsworks_common.client._get_instance")
+        spark, fs, df = self._spark_with_files(["part-1.parquet"])
+        engine = DeltaEngine(1, "fs", _fg(), spark, None)
+
+        with pytest.raises(training_snapshot.MissingSnapshotError):
+            engine._check_pinned_files(df, "loc", 7, 1000)
+
+        # one listing for the directory, not one call per file
+        assert fs.listStatus.call_count == 1
+
+    def test_delta_pinned_files_that_all_exist_pass(self, mocker):
+        mocker.patch("hopsworks_common.client._get_instance")
+        spark, _, df = self._spark_with_files(["part-0.parquet", "part-1.parquet"])
+        engine = DeltaEngine(1, "fs", _fg(), spark, None)
+
+        engine._check_pinned_files(df, "loc", 7, 1000)
+
+    def test_iceberg_opens_the_pinned_snapshot(self, mocker):
+        engine = IcebergEngine(
+            feature_store_id=1,
+            feature_store_name="fs",
+            feature_group=_fg("ICEBERG"),
+            spark_session=mock.Mock(),
+            spark_context=None,
+        )
+        read_snapshots = mocker.patch.object(engine, "_read_snapshots")
+
+        options = engine._setup_iceberg_read_opts(_pinned_alias(123), "loc")
+
+        assert options == {"versionAsOf": "123"}
+        read_snapshots.assert_not_called()
+
+    def test_iceberg_expired_snapshot_is_a_missing_snapshot(self, mocker):
+        spark = mock.Mock()
+        spark.read.format.return_value.options.return_value.load.side_effect = (
+            Exception("Cannot find snapshot with ID 123")
+        )
+        fg = mock.MagicMock()
+        fg.name, fg.version, fg.time_travel_format = "sales", 2, "ICEBERG"
+        engine = IcebergEngine(
+            feature_store_id=1,
+            feature_store_name="fs",
+            feature_group=fg,
+            spark_session=spark,
+            spark_context=None,
+        )
+        mocker.patch.object(engine, "_glue_catalog", return_value=None)
+
+        with pytest.raises(
+            training_snapshot.MissingSnapshotError, match="Iceberg snapshot 123"
+        ):
+            engine._register_temporary_table(_pinned_alias(123))
+
+    def test_iceberg_glue_expired_snapshot_is_a_missing_snapshot(self, mocker):
+        spark = mock.Mock()
+        spark.read.format.return_value.options.return_value.table.side_effect = (
+            Exception("Cannot find snapshot with ID 123")
+        )
+        fg = mock.MagicMock()
+        fg.name, fg.version, fg.time_travel_format = "sales", 2, "ICEBERG"
+        engine = IcebergEngine(
+            feature_store_id=1,
+            feature_store_name="fs",
+            feature_group=fg,
+            spark_session=spark,
+            spark_context=None,
+        )
+        mocker.patch.object(engine, "_glue_catalog", return_value=mock.Mock())
+        mocker.patch.object(engine, "_prepare_glue_session", return_value="glue.db.t")
+
+        with pytest.raises(
+            training_snapshot.MissingSnapshotError, match="Iceberg snapshot 123"
+        ):
+            engine._register_temporary_table(_pinned_alias(123))
+
+    def test_hudi_opens_the_pinned_instant(self):
+        engine = HudiEngine(
+            feature_store_id=1,
+            feature_store_name="fs",
+            feature_group=_fg("HUDI"),
+            spark_context=None,
+            spark_session=None,
+        )
+
+        options = engine._setup_hudi_read_opts(_pinned_alias(20261206103000123), None)
+
+        assert options == {
+            engine.HUDI_QUERY_TYPE_OPT_KEY: engine.HUDI_QUERY_TYPE_SNAPSHOT_OPT_VAL,
+            engine.HUDI_QUERY_TIME_TRAVEL_AS_OF_INSTANT: "20261206103000123",
+        }
+        with pytest.raises(FeatureStoreException):
+            engine._setup_hudi_read_opts(
+                _pinned_alias(20261206103000123), {"as.of.instant": "1"}
+            )
+
+
+class TestCommitTableVersion:
+    def test_commit_sends_the_table_version(self):
+        commit = feature_group_commit.FeatureGroupCommit(commit_time=1, table_version=7)
+        assert commit.to_dict()["tableVersion"] == 7
+        assert commit.table_version == 7
+
+    def test_delta_commit_records_the_delta_version(self):
+        last = {
+            "operation": "WRITE",
+            "timestamp": 1000,
+            "operationMetrics": {"numOutputRows": 3},
+            "version": 9,
+        }
+        oldest = {"operation": "WRITE", "timestamp": 10, "version": 0}
+        commit = DeltaEngine._get_delta_feature_group_commit(last, oldest)
+        assert commit.table_version == 9
+
+
+class TestQueryRoundTrip:
+    def test_the_end_commit_id_travels_back_until_a_time_replaces_it(
+        self, mocker, backend_fixtures
+    ):
+        mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch("hsfs.engine._get_type", return_value="python")
+        response = copy.deepcopy(backend_fixtures["query"]["get"]["response"])
+        response["leftFeatureGroupEndTime"] = 1000
+        response["leftFeatureGroupEndCommitId"] = 1000
+
+        q = query.Query.from_response_json(response)
+
+        assert q.to_dict()["leftFeatureGroupEndCommitId"] == 1000
+        q.left_feature_group_end_time = 2000
+        assert "leftFeatureGroupEndCommitId" not in q.to_dict()
+
+    def test_a_query_without_a_commit_id_sends_none(self, mocker, backend_fixtures):
+        mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch("hsfs.engine._get_type", return_value="python")
+        q = query.Query.from_response_json(backend_fixtures["query"]["get"]["response"])
+        assert "leftFeatureGroupEndCommitId" not in q.to_dict()
+
+
+class TestTrainingDatasetReproducibility:
+    def test_a_new_training_dataset_asks_for_snapshots(self):
+        td = training_dataset.TrainingDataset(
+            name="fv_1", version=None, data_format="tsv", featurestore_id=99, splits={}
+        )
+        assert td.to_dict()["reproducibilityProtocol"] == 1
+
+    def test_one_read_back_keeps_what_the_backend_recorded(self):
+        pins = [{"feature_group_name": "sales", "commit_id": 1000, "table_version": 7}]
+        td = training_dataset.TrainingDataset(
+            name="fv_1",
+            version=1,
+            data_format="tsv",
+            featurestore_id=99,
+            created="2026-12-06T10:00:00Z",
+            splits=[],
+            statistics_config={},
+            reproducibility_protocol=None,
+            reproducible=False,
+            not_reproducible_reasons=[
+                "It was created without feature group snapshots."
+            ],
+            feature_group_commits=pins,
+        )
+        assert td.reproducibility_protocol is None
+        assert td.reproducible is False
+        assert td.not_reproducible_reasons == [
+            "It was created without feature group snapshots."
+        ]
+        assert td.feature_group_commits == pins
+
+
+class TestTrainingReadFlag:
+    def test_the_flag_is_sent_only_when_asked(self, mocker):
+        client = mocker.patch("hopsworks_common.client._get_instance").return_value
+        mocker.patch("hsfs.constructor.query.Query.from_response_json")
+        api = feature_view_api.FeatureViewApi(99)
+
+        api._get_batch_query("fv", 1, None, None, training_dataset_version=3)
+        api._get_batch_query(
+            "fv", 1, None, None, training_dataset_version=3, training_data=True
+        )
+
+        first, second = client._send_request.call_args_list
+        assert "training_data" not in first.args[2]
+        assert second.args[2]["training_data"] is True
+
+    def test_batch_data_reads_the_latest_data(self, mocker):
+        mocker.patch("hsfs.core.feature_view_api.FeatureViewApi")
+        mocker.patch("hsfs.engine._get_type", return_value="python")
+        get_batch_query = mocker.patch(
+            "hsfs.core.feature_view_engine.FeatureViewEngine._get_batch_query"
+        )
+        mocker.patch(
+            "hsfs.core.feature_view_engine.FeatureViewEngine._check_feature_group_accessibility"
+        )
+        fv_engine = feature_view_engine.FeatureViewEngine(feature_store_id=99)
+        fv = mock.MagicMock()
+        fv._schema_requires_training_statistics.return_value = False
+
+        # the rest of the batch read is not under test; the query it asked for is
+        with contextlib.suppress(Exception):
+            fv_engine._get_batch_data(fv, None, None, 1, execution_graph=None)
+
+        assert get_batch_query.call_args.kwargs.get("training_data", False) is False
+
+    def test_compute_reads_the_recorded_snapshots(self, mocker):
+        mocker.patch("hsfs.core.feature_view_api.FeatureViewApi")
+        mocker.patch("hsfs.engine._get_type", return_value="python")
+        mocker.patch("hsfs.engine._get_instance")
+        get_batch_query = mocker.patch(
+            "hsfs.core.feature_view_engine.FeatureViewEngine._get_batch_query"
+        )
+        mocker.patch(
+            "hsfs.core.feature_view_engine.FeatureViewEngine._get_training_dataset_schema"
+        )
+        mocker.patch(
+            "hsfs.core.feature_view_engine.FeatureViewEngine._compute_training_dataset_statistics"
+        )
+        fv_engine = feature_view_engine.FeatureViewEngine(feature_store_id=99)
+        td = mock.MagicMock()
+        td.spine_anchored = False
+
+        fv_engine._compute_training_dataset(
+            feature_view_obj=mock.MagicMock(),
+            user_write_options={},
+            training_dataset_obj=td,
+        )
+
+        assert get_batch_query.call_args.kwargs["training_data"] is True
+
+    def test_a_removed_snapshot_names_the_training_dataset_version(self, mocker):
+        mocker.patch("hsfs.core.feature_view_api.FeatureViewApi")
+        mocker.patch("hsfs.engine._get_type", return_value="python")
+        engine_instance = mocker.patch("hsfs.engine._get_instance").return_value
+        engine_instance._write_training_dataset.side_effect = (
+            training_snapshot._missing(_fg(), 7, 0)
+        )
+        mocker.patch("hsfs.core.feature_view_engine.FeatureViewEngine._get_batch_query")
+        fv_engine = feature_view_engine.FeatureViewEngine(feature_store_id=99)
+        td = mock.MagicMock()
+        td.spine_anchored = False
+        td.version = 3
+        fv = SimpleNamespace(name="fraud", version=1)
+
+        with pytest.raises(
+            training_snapshot.MissingSnapshotError,
+            match="^Training dataset version 3 of feature view fraud version 1",
+        ):
+            fv_engine._compute_training_dataset(
+                feature_view_obj=fv, user_write_options={}, training_dataset_obj=td
+            )
+
+    def test_a_backend_that_does_not_report_it_is_not_reproducible(self):
+        td = training_dataset.TrainingDataset(
+            name="fv_1",
+            version=1,
+            data_format="tsv",
+            featurestore_id=99,
+            created="2026-12-06T10:00:00Z",
+            splits=[],
+            statistics_config={},
+        )
+        assert td.reproducible is False
+        assert (
+            "does not record feature group snapshots" in td.not_reproducible_reasons[0]
+        )
+
+
+class TestTransformationStatistics:
+    def _td(self, reproducible):
+        return SimpleNamespace(reproducible=reproducible, splits=[])
+
+    def test_a_reproducible_version_applies_its_stored_statistics(self, mocker):
+        fit = mocker.patch(
+            "hsfs.core.transformation_function_engine.TransformationFunctionEngine._fit_and_transform"
+        )
+        query_obj = mock.Mock()
+
+        python.Engine()._get_training_data(
+            self._td(True), mock.Mock(), query_obj, {}, "default", 3
+        )
+
+        assert fit.call_args.kwargs["training_dataset_version"] == 3
+
+    def test_any_other_version_refits_them(self, mocker):
+        fit = mocker.patch(
+            "hsfs.core.transformation_function_engine.TransformationFunctionEngine._fit_and_transform"
+        )
+
+        python.Engine()._get_training_data(
+            self._td(False), mock.Mock(), mock.Mock(), {}, "default", 3
+        )
+        python.Engine()._get_training_data(
+            self._td(True), mock.Mock(), mock.Mock(), {}, "default", None
+        )
+
+        assert [c.kwargs["training_dataset_version"] for c in fit.call_args_list] == [
+            None,
+            None,
+        ]
+
+
+class TestQueryServiceSnapshots:
+    @pytest.fixture(autouse=True)
+    def _engine(self, mocker):
+        mocker.patch("hsfs.engine._get_type", return_value="python")
+        mocker.patch("hsfs.engine._get_instance")
+
+    def _query(self, end_time=None, commit_id=None, start_time=None, joins=()):
+        fg = feature_group.FeatureGroup(
+            name="sales",
+            version=1,
+            featurestore_id=99,
+            primary_key=["id"],
+            time_travel_format="DELTA",
+            features=[],
+            partition_key=[],
+        )
+        return SimpleNamespace(
+            _left_feature_group=fg,
+            _left_feature_group_start_time=start_time,
+            _left_feature_group_end_time=end_time,
+            _left_feature_group_end_commit_id=commit_id,
+            _joins=list(joins),
+        )
+
+    def test_pinned_reads_go_to_the_query_service_and_other_time_travel_does_not(
+        self, mocker
+    ):
+        mocker.patch("hopsworks_common.client._get_instance")
+        pinned_join = SimpleNamespace(_query=self._query(1000, 1000))
+        assert arrow_flight_client._is_query_supported_rec(
+            self._query(1000, 1000, joins=[pinned_join])
+        )
+        assert arrow_flight_client._is_query_supported_rec(self._query())
+        assert not arrow_flight_client._is_query_supported_rec(self._query(1000))
+        assert not arrow_flight_client._is_query_supported_rec(
+            self._query(1000, 1000, start_time=500)
+        )
+
+    def test_a_query_service_that_cannot_open_snapshots_is_refused(self, mocker):
+        instance = mocker.patch(
+            "hsfs.core.arrow_flight_client._get_instance"
+        ).return_value
+        instance._should_be_used.return_value = True
+        instance._reads_snapshots = False
+        mocker.patch("hopsworks_common.client._get_instance")
+        with pytest.raises(FeatureStoreException, match="Upgrade Hopsworks"):
+            arrow_flight_client._is_query_supported(self._query(1000, 1000), {})
+        instance._reads_snapshots = True
+        assert arrow_flight_client._is_query_supported(self._query(1000, 1000), {})
+        instance._reads_snapshots = False
+        assert arrow_flight_client._is_query_supported(self._query(), {})
+
+    def test_a_failed_training_dataset_write_is_raised(self):
+        client = object.__new__(arrow_flight_client.ArrowFlightClient)
+        client._client = SimpleNamespace(_project_name="p")
+        client._timeout = 10
+        client._server_version = None
+        client._connection = mock.Mock()
+        missing = training_snapshot._missing(_fg(), 7, 0)
+        client._connection.do_action.side_effect = pyarrow.lib.ArrowIOError(
+            f"{training_snapshot.MissingSnapshotError.MARKER}{missing}"
+        )
+        query_obj = SimpleNamespace(hqs_payload="{}")
+        fv = SimpleNamespace(name="fraud", version=1)
+        td = SimpleNamespace(version=3)
+
+        with pytest.raises(training_snapshot.MissingSnapshotError):
+            client._create_training_dataset(fv, td, query_obj, None)
+
+        client._connection.do_action.side_effect = pyarrow.lib.ArrowIOError("disk full")
+        with pytest.raises(FeatureStoreException):
+            client._create_training_dataset(fv, td, query_obj, None)
+
+
+class TestSeededSplit:
+    def _df(self, n=200):
+        rng = np.random.default_rng(0)
+        return pd.DataFrame(
+            {
+                "amount": rng.normal(size=n),
+                "count": rng.integers(0, 1000, size=n),
+                "label": rng.integers(0, 2, size=n),
+            }
+        )
+
+    def test_a_row_falls_in_the_same_split_whatever_the_read_order(self):
+        df = self._df()
+        shuffled = df.sample(frac=1, random_state=7).reset_index(drop=True)
+
+        first = df.assign(split=seeded_split._assign(df, None, 42, [0.8, 0.2]))
+        second = shuffled.assign(
+            split=seeded_split._assign(shuffled, None, 42, [0.8, 0.2])
+        )
+
+        pd.testing.assert_frame_equal(
+            first.sort_values("amount").reset_index(drop=True),
+            second.sort_values("amount").reset_index(drop=True),
+        )
+
+    def test_the_seed_changes_the_split_of_numeric_rows(self):
+        df = self._df()
+        assert not np.array_equal(
+            seeded_split._assign(df, None, 1, [0.5, 0.5]),
+            seeded_split._assign(df, None, 2, [0.5, 0.5]),
+        )
+
+    def test_spark_gives_every_split_an_interval_even_a_tiny_one(self):
+        assert seeded_split._upper_bounds([3, 1]) == [0.75, 1.0]
+        assert seeded_split._upper_bounds([0.99995, 0.00005]) == [0.99995, 1.0]
+
+    def test_identity_leaves_out_helper_columns(self):
+        features = [
+            SimpleNamespace(
+                name="amount",
+                inference_helper_column=False,
+                training_helper_column=False,
+            ),
+            SimpleNamespace(
+                name="helper",
+                inference_helper_column=False,
+                training_helper_column=True,
+            ),
+            SimpleNamespace(
+                name="label",
+                inference_helper_column=False,
+                training_helper_column=False,
+            ),
+        ]
+        assert seeded_split._identity_names(SimpleNamespace(features=features)) == [
+            "amount",
+            "label",
+        ]
+
+    def _td(self, protocol):
+        td = mock.Mock()
+        td.splits = [
+            SimpleNamespace(name="train", percentage=0.8),
+            SimpleNamespace(name="test", percentage=0.2),
+        ]
+        td.seed = 42
+        td.reproducibility_protocol = protocol
+        return td
+
+    def test_python_split_is_the_same_whatever_the_read_order_and_extra_columns(self):
+        engine = python.Engine()
+        df = self._df()
+        reread = df.sample(frac=1, random_state=3).reset_index(drop=True)
+        reread["id"] = range(len(reread))  # a primary key the second read asked for
+        identity = ["amount", "count", "label"]
+
+        first = engine._random_split(df, self._td(1), identity_names=identity)
+        second = engine._random_split(reread, self._td(1), identity_names=identity)
+
+        for split in ("train", "test"):
+            pd.testing.assert_frame_equal(
+                first[split].sort_values("amount").reset_index(drop=True),
+                second[split]
+                .drop(columns="id")
+                .sort_values("amount")
+                .reset_index(drop=True),
+            )
+        assert len(first["train"]) == 160
+        assert len(first["test"]) == 40
+
+    def test_rows_with_the_same_features_and_labels_keep_their_split_whatever_the_read_order(
+        self,
+    ):
+        engine = python.Engine()
+        df = pd.concat([self._df(40)] * 2, ignore_index=True)
+        df["id"] = range(len(df))
+        identity = ["amount", "count", "label"]
+        reread = df.iloc[::-1].reset_index(drop=True)
+
+        first = engine._random_split(df, self._td(1), identity_names=identity)
+        second = engine._random_split(reread, self._td(1), identity_names=identity)
+
+        for split in ("train", "test"):
+            assert sorted(first[split]["id"]) == sorted(second[split]["id"])
+
+    def test_python_split_is_the_same_whatever_order_the_backend_lists_the_splits_in(
+        self,
+    ):
+        engine = python.Engine()
+        df = self._df()
+        listed = self._td(1)
+        reversed_td = self._td(1)
+        reversed_td.splits = list(reversed(listed.splits))
+
+        first = engine._random_split(df.copy(), listed, identity_names=None)
+        second = engine._random_split(df.copy(), reversed_td, identity_names=None)
+
+        for split in ("train", "test"):
+            pd.testing.assert_frame_equal(first[split], second[split])
+
+    def test_a_legacy_training_dataset_keeps_its_split_sizes(self):
+        result = python.Engine()._random_split(self._df(), self._td(None))
+        assert len(result["train"]) == 160
+        assert len(result["test"]) == 40

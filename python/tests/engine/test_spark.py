@@ -60,6 +60,7 @@ from hsfs.training_dataset_feature import TrainingDatasetFeature
 from hsfs.transformation_function import TransformationType
 from hsfs.transformation_statistics import TransformationStatistics
 from pyspark.sql import DataFrame, Window
+from pyspark.sql import functions as F
 from pyspark.sql.functions import (
     lit,
     monotonically_increasing_id,
@@ -3818,6 +3819,44 @@ class TestSpark:
             assert result[column].schema == spark_df.schema
             sum_rows += result[column].count()
         assert sum_rows == 6
+
+    def test_random_split_is_the_same_whatever_the_partitioning_and_extra_columns(
+        self, mocker
+    ):
+        # A re-read comes back in another order and partitioning, and may carry columns
+        # the first read did not ask for; neither may move a row to another split.
+        mocker.patch("hopsworks_common.client._get_instance")
+        spark_engine = spark.Engine()
+        td = training_dataset.TrainingDataset(
+            name="test",
+            version=1,
+            data_format="CSV",
+            featurestore_id=99,
+            splits={"train": 0.8, "test": 0.2},
+            seed=1,
+        )
+        df = pd.DataFrame(
+            {"col_0": list(range(1000)), "label": [i % 2 for i in range(1000)]}
+        )
+        first_read = spark_engine._spark_session.createDataFrame(df)
+        reread = (
+            spark_engine._spark_session.createDataFrame(
+                df.sample(frac=1, random_state=4)
+            )
+            .repartition(7)
+            .withColumn("pk", F.col("col_0") * 10)
+        )
+
+        first = spark_engine._random_split(first_read, td, ["col_0", "label"])
+        # the backend lists splits in no fixed order
+        td._splits = list(reversed(td.splits))
+        second = spark_engine._random_split(reread, td, ["col_0", "label"])
+
+        for name in ("train", "test"):
+            assert sorted(r["col_0"] for r in first[name].collect()) == sorted(
+                r["col_0"] for r in second[name].collect()
+            )
+        assert 700 < first["train"].count() < 900
 
     def test_random_split_is_reproducible_with_seed(self, mocker):
         # A user-provided seed must make the random split reproducible across
