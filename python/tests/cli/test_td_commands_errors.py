@@ -24,6 +24,85 @@ def view(mock_project):
     return fv
 
 
+@pytest.mark.parametrize(
+    ("unit", "int96"), [("ms", False), ("us", False), ("ns", False), ("ns", True)]
+)
+def test_parquet_export_preserves_timestamp_maps_from_materialized_data(
+    view, tmp_path, unit, int96
+):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from hsfs.engine.python import Engine
+
+    tick = {"ms": 1773730800123, "us": 1773730800123456, "ns": 1773730800123456789}[
+        unit
+    ]
+    dtype = pa.map_(pa.string(), pa.timestamp(unit))
+    values = pa.array([[("visited", tick)], [], None], dtype)
+    source = tmp_path / "input.parquet"
+    destination = tmp_path / "output.parquet"
+    pq.write_table(
+        pa.table({"clocks": values}), source, use_deprecated_int96_timestamps=int96
+    )
+
+    def read(**kwargs):
+        return Engine._read_pandas(None, "parquet", source), None
+
+    view.get_training_data.side_effect = read
+    view.get_training_dataset_schema.return_value = [
+        SimpleNamespace(name="clocks", type="map<string,timestamp>")
+    ]
+    result = invoke(
+        "td", "read", "view", "1", "--td-version", "1", "--output", str(destination)
+    )
+    assert result.exit_code == 0, result.output
+    assert pq.read_table(destination).column("clocks").combine_chunks().equals(values)
+    assert len(pd.read_parquet(destination)) == 3
+    pd.testing.assert_frame_equal(read()[0], pd.read_parquet(source))
+
+
+def test_split_parquet_export_keeps_flight_map_units_and_pandas_label_dtype(
+    view, tmp_path
+):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from hsfs.core.arrow_flight_client import ArrowFlightClient
+
+    client = mock.Mock()
+    client._get_flight_info.return_value.endpoints = [SimpleNamespace(ticket=b"test")]
+    dtype = pa.map_(pa.string(), pa.timestamp("ns"))
+    table = pa.table({"clocks": pa.array([None, []], dtype)})
+    client._connection.do_get.return_value = table.to_reader()
+    labels = pd.DataFrame({"label": pd.Series([1, None], dtype="Int64")})
+
+    def read(**kwargs):
+        features = ArrowFlightClient._get_dataset(client, "test", timeout=1, headers=[])
+        return features, features, labels, labels
+
+    view.get_train_test_split.side_effect = read
+    view.get_training_dataset_schema.return_value = [
+        SimpleNamespace(name="clocks", type="map<string,timestamp>")
+    ]
+    destination = tmp_path / "split.parquet"
+    result = invoke(
+        "td",
+        "read",
+        "view",
+        "1",
+        "--td-version",
+        "1",
+        "--split",
+        "train",
+        "--output",
+        str(destination),
+    )
+    assert result.exit_code == 0, result.output
+    assert pq.read_table(destination).column("clocks").equals(table.column("clocks"))
+    pd.testing.assert_series_equal(
+        pd.read_parquet(destination)["label"], labels["label"]
+    )
+
+
 def test_td_list_shows_each_split_with_its_share(view):
     view.get_training_datasets.return_value = [
         SimpleNamespace(

@@ -8,6 +8,8 @@ The underlying SDK API produces two-sided tuples for labelled views
 from __future__ import annotations
 
 import math
+from contextlib import nullcontext
+from pathlib import Path
 from typing import Any
 
 import click
@@ -198,13 +200,19 @@ def td_read(
         n: Max rows rendered when no ``--output`` file is given.
     """
     fv = _get_fv(ctx, feature_view, fv_version)
+    scope = nullcontext()
+    if output_file and Path(output_file).suffix.lower() == ".parquet":
+        from hsfs.engine._pandas_export import _preserve_parquet_maps
+
+        scope = _preserve_parquet_maps()
     try:
-        if split:
-            features, labels = _read_split(fv, td_version, split)
-        else:
-            features, labels = fv.get_training_data(
-                training_dataset_version=td_version, dataframe_type="pandas"
-            )
+        with scope:
+            if split:
+                features, labels = _read_split(fv, td_version, split)
+            else:
+                features, labels = fv.get_training_data(
+                    training_dataset_version=td_version, dataframe_type="pandas"
+                )
         df = features
         if labels is not None:
             import pandas as pd

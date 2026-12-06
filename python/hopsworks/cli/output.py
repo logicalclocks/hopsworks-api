@@ -576,12 +576,38 @@ def _write_frame_json(frame: Any, path: Path | TextIO, *, lines: bool) -> None:
             stream.write("\n")
 
 
+def _arrow_s3_destination(path: str):
+    """Use Arrow's native S3 filesystem when this build supports the URI."""
+    try:
+        import pyarrow as pa
+        import pyarrow.fs as fs
+    except ImportError:
+        return None
+
+    try:
+        return fs.FileSystem.from_uri(path)
+    except (pa.ArrowInvalid, NotImplementedError):
+        return None
+
+
 @contextlib.contextmanager
 def _export_destination(path: str, suffix: str):
     """Stage local replacements beside the destination, and use the URL filesystem for remote files."""
     from fsspec.core import split_protocol, url_to_fs
 
     protocol, _ = split_protocol(path)
+    if protocol == "s3" and suffix == ".parquet":
+        destination = _arrow_s3_destination(path)
+        if destination is not None:
+            import pyarrow.fs as arrow_fs
+
+            filesystem, key = destination
+            # Finish serialization before opening the destination object.
+            with tempfile.TemporaryDirectory() as directory:
+                staged = Path(directory) / "export.parquet"
+                yield staged
+                arrow_fs.copy_files(str(staged), key, destination_filesystem=filesystem)
+            return
     if protocol is not None:
         fs, target = url_to_fs(path, skip_instance_cache=True)
         if protocol not in {"file", "local"}:
@@ -720,9 +746,38 @@ def _schema_by_column(frame: Any, declared: Callable[[], dict[str, str]]) -> Any
     return pa.schema(fields)
 
 
+def _check_timestamp_units(value: Any, dtype: Any, column: str) -> None:
+    """Reject unitless timestamp ticks before applying a logical map schema."""
+    from numbers import Number
+
+    import pyarrow as pa
+
+    if value is None or isinstance(value, pa.Scalar):
+        return
+    if pa.types.is_timestamp(dtype):
+        if isinstance(value, Number):
+            raise ValueError(
+                f"{column}: cannot recover the unit of an integer map timestamp"
+            )
+        if getattr(value, "nanosecond", 0) and dtype.unit != "ns":
+            raise ValueError(f"{column}: map timestamp would lose nanosecond precision")
+    elif pa.types.is_map(dtype):
+        pairs = value.items() if isinstance(value, dict) else value
+        for key, item in pairs:
+            _check_timestamp_units(key, dtype.key_type, column)
+            _check_timestamp_units(item, dtype.item_type, column)
+    elif pa.types.is_list(dtype):
+        for item in value:
+            _check_timestamp_units(item, dtype.value_type, column)
+    elif pa.types.is_struct(dtype) and isinstance(value, dict):
+        for field in dtype:
+            _check_timestamp_units(value.get(field.name), field.type, column)
+
+
 def _parquet_schema(frame: Any, parquet_features: Callable | None, empty: bool) -> Any:
     """Fill pandas' missing type information from the projected feature declarations."""
     import pyarrow as pa
+    from hsfs.engine._pandas_export import _contains_type
 
     @functools.cache
     def declared() -> dict[str, str]:
@@ -750,6 +805,13 @@ def _parquet_schema(frame: Any, parquet_features: Callable | None, empty: bool) 
         dtype = _declared_arrow_type(declared().get(field.name))
         if dtype is None:
             continue
+        if (
+            frame.iloc[:, index].dtype == object
+            and _contains_type(dtype, pa.types.is_map)
+            and _contains_type(dtype, pa.types.is_timestamp)
+        ):
+            for value in frame.iloc[:, index].dropna():
+                _check_timestamp_units(value, dtype, field.name)
         if pa.types.is_integer(dtype) and _past_exact_floats(frame.iloc[:, index]):
             warn(
                 "%s holds integers past 2**53, which were read as floats and may be "
@@ -759,6 +821,34 @@ def _parquet_schema(frame: Any, parquet_features: Callable | None, empty: bool) 
             continue
         schema = schema.set(index, field.with_type(_restored_type(field.type, dtype)))
     return schema if empty or schema != original else None
+
+
+def _write_parquet(frame, path, options):
+    from hsfs.engine._pandas_export import _map_dtype
+
+    map_columns = {
+        name: object
+        for name, dtype in frame.dtypes.items()
+        if hasattr(dtype, "pyarrow_dtype")
+        and _map_dtype(dtype.pyarrow_dtype) is not None
+    }
+    if not map_columns:
+        frame.to_parquet(path, index=False, **options)
+        return
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    table = pa.Table.from_pandas(
+        frame, schema=options.get("schema"), preserve_index=False
+    )
+    # Pandas cannot read its own parameterized Arrow map dtype from Parquet metadata.
+    # Describe these columns as pandas objects while retaining the complete Arrow schema.
+    empty = frame.iloc[:0].astype(map_columns)
+    metadata = pa.Table.from_pandas(
+        empty, schema=table.schema, preserve_index=False
+    ).schema.metadata
+    pq.write_table(table.replace_schema_metadata(metadata), path)
 
 
 def write_dataframe(
@@ -798,7 +888,7 @@ def write_dataframe(
             if suffix == ".csv":
                 _with_nested_as_json(frame).to_csv(staged, index=False)
             elif suffix == ".parquet":
-                frame.to_parquet(staged, index=False, **parquet_options)
+                _write_parquet(frame, staged, parquet_options)
             else:
                 _write_frame_json(frame, staged, lines=suffix == ".jsonl")
     except Exception as exc:

@@ -523,3 +523,52 @@ def test_python_dates_of_any_year_are_written_as_epoch_milliseconds(tmp_path):
         '{"at":253402218123456.789}',
         '{"at":1704189600000}',
     ]
+
+
+def test_native_s3_parquet_write_preserves_existing_object_on_encoding_failure(
+    tmp_path, monkeypatch
+):
+    import fsspec.core
+    import pyarrow.fs as fs
+
+    bucket = fs.SubTreeFileSystem(str(tmp_path), fs.LocalFileSystem())
+    url = "s3://example/results.parquet"
+
+    def resolve(path):
+        assert path == url
+        return bucket, "results.parquet"
+
+    monkeypatch.setattr(output, "_arrow_s3_destination", resolve)
+    monkeypatch.setattr(
+        fsspec.core,
+        "url_to_fs",
+        lambda *a, **k: pytest.fail("native S3 export used fsspec"),
+    )
+    output.write_dataframe(pd.DataFrame({"n": [1]}), url)
+    target = tmp_path / "results.parquet"
+    assert pd.read_parquet(target)["n"].tolist() == [1]
+    original = target.read_bytes()
+
+    def fail(frame, staged, **kwargs):
+        staged.write_bytes(b"unfinished serialization")
+        raise ValueError("encoding failed")
+
+    monkeypatch.setattr(pd.DataFrame, "to_parquet", fail)
+    with pytest.raises(click.ClickException, match="encoding failed"):
+        output.write_dataframe(pd.DataFrame({"n": [2]}), url)
+    assert target.read_bytes() == original
+
+
+def test_unitless_timestamp_in_map_leaves_destination_untouched(tmp_path):
+    target = tmp_path / "previous.parquet"
+    target.write_bytes(b"previous")
+    frame = pd.DataFrame({"clocks": [[("visited", 1773730800123456789)]]})
+    with pytest.raises(click.ClickException, match="cannot recover the unit"):
+        output.write_dataframe(
+            frame,
+            str(target),
+            parquet_features=lambda: [
+                TrainingDatasetFeature("clocks", "map<string,timestamp>"),
+            ],
+        )
+    assert target.read_bytes() == b"previous"
