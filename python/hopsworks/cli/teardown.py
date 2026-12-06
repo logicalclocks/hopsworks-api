@@ -34,6 +34,7 @@ import errno
 import fnmatch
 import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -53,8 +54,8 @@ if TYPE_CHECKING:
 
 # Parent keys under which a `feature_group` is one the system created.
 _CREATED_FG = {"writes", "mounted_as", "ingested"}
-_NAMED_VERSION = re.compile(r"^(\S+) v(\d+)\b")
 _MENTION = re.compile(r"\b([A-Za-z_][\w]*) v(\d+)\b")
+_NAMED_VERSION = re.compile(r"^(\S+) v(\d+)\b")
 # `<feature view or group>_<version>_run_fm_<config>`, the job of a feature monitoring configuration.
 _MONITORING_JOB = re.compile(r"^(\w+)_(\d+)_run_fm_(\w+)$")
 # The backend's job that materializes a feature view's logging group.
@@ -167,6 +168,64 @@ def _version(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
+def _group_outputs(doc: dict) -> tuple[dict[str, set[int]], set[str]]:
+    """Written group versions and the names governed by pipeline reads and writes."""
+    written: dict[str, set[int]] = {}
+    pipeline_groups: set[str] = set()
+    for path, entry in _walk(doc):
+        name = entry.get("feature_group")
+        if not isinstance(name, str):
+            continue
+        # Direct writes are the pipeline output list. Older ML manifests can nest
+        # named outputs under writes and keep their earlier versions in training history.
+        if path == ("features", "pipelines", "writes") or path[:3] == (
+            "features",
+            "pipelines",
+            "reads",
+        ):
+            pipeline_groups.add(name)
+        if "reads" not in path and (
+            _CREATED_FG.intersection(path) or path[:1] == ("data",)
+        ):
+            versions = written.setdefault(name, set())
+            version = _version(entry.get("version"))
+            if version is not None:
+                versions.add(version)
+    return written, pipeline_groups
+
+
+def _pipeline_paths(doc: dict, section: str) -> list[str]:
+    """Resources paths read or created by a pipeline, relative to its project."""
+    paths = []
+    for location, entry in _walk(doc.get("features") or {}):
+        if location != ("pipelines", section):
+            continue
+        path = entry.get("path")
+        if not isinstance(path, str):
+            continue
+        path = path.rstrip("/")
+        normalized = posixpath.normpath(path)
+        if section == "writes" and (
+            path != normalized
+            or "\\" in path
+            or "%" in path
+            or path in {"Resources", "Resources/exports", _ONTOLOGY_COPIES}
+        ):
+            continue
+        if normalized == "Resources" or normalized.startswith("Resources/"):
+            paths.append(normalized)
+    return paths
+
+
+def _overlap(first: str, second: str) -> bool:
+    """Deleting either directory recursively would affect the other."""
+    return (
+        first == second
+        or first.startswith(second + "/")
+        or second.startswith(first + "/")
+    )
+
+
 def inventory(doc: dict, slug: str) -> list[Asset]:
     """The assets `doc` (a parsed system.yaml) says the system `slug` created, in deletion order.
 
@@ -193,22 +252,16 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
     if app.get("name") and app.get("wanted") is not False:
         add(Asset("app", str(app["name"])))
 
-    written: list[str] = []
-    groups: list[Asset] = []
+    written, pipeline_groups = _group_outputs(doc)
     mentioned: set[tuple[str, int | None]] = set()
     for text in _strings(doc):
         mentioned.update((m.group(1), int(m.group(2))) for m in _MENTION.finditer(text))
+    groups: list[Asset] = []
     for path, node in _walk(doc):
         parent = path[-1] if path else None
         group = node.get("feature_group")
         if isinstance(group, str):
-            version = _version(node.get("version"))
-            # The data block lists only sources that were not already present.
-            if (
-                _CREATED_FG & set(path) or path[:1] == ("data",)
-            ) and group not in written:
-                written.append(group)
-            mentioned.add((group, version))
+            mentioned.add((group, _version(node.get("version"))))
         job = node.get("job")
         if isinstance(job, str):
             add(Asset("job", job))
@@ -251,22 +304,25 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
             and name.startswith(f"{slug}-")
         ):
             add(Asset("environment", name))
-    # Every version of a group the system writes that the file names, as a
-    # {feature_group, version} or as "<name> v<N>" (earlier rounds, history);
-    # all versions when it names none. In reverse order of discovery, so the
-    # predictions and derived groups go before their sources, newest first.
     for group in reversed(written):
-        versions = sorted(
-            {v for g, v in mentioned if g == group and v is not None}, reverse=True
-        )
-        # A pattern also matches other systems' groups, so each match must name this one.
         owner = slug if "*" in group else None
-        for version in versions or [None]:
-            groups.append(Asset("feature group", group, version, owned_by=owner))
-        # Earlier rounds' versions the file no longer names; a version counts
-        # as this system's only when its description names the system.
-        if versions:
-            groups.append(Asset("feature group", group, owned_by=slug))
+        if group in pipeline_groups:
+            # Pipeline inputs and outputs can be different versions of the same group.
+            # Only explicit output versions belong to this system.
+            for version in sorted(written[group], reverse=True):
+                groups.append(Asset("feature group", group, version, owned_by=owner))
+        else:
+            # Older ML manifests record previous rounds in prose and name-only outputs.
+            versions = sorted(
+                {v for g, v in mentioned if g == group and v is not None}, reverse=True
+            )
+            for version in versions or [None]:
+                groups.append(Asset("feature group", group, version, owned_by=owner))
+            if versions:
+                groups.append(Asset("feature group", group, owned_by=slug))
+
+    for path in _pipeline_paths(doc, "writes"):
+        add(Asset("directory", path))
     # Jobs follow the <slug>-<purpose> naming; some are named only in prose.
     add(Asset("job", f"{slug}-*"))
     if f"Resources/{slug}" != _ONTOLOGY_COPIES:
@@ -373,7 +429,7 @@ def layer_outputs(doc: dict) -> set[Asset]:
 
 def _references(doc: dict) -> set[Asset]:
     """The assets the system names, including the feature groups and views it consumes, and the Trino catalogs and the shared environment it uses."""
-    found: set[Asset] = set()
+    found = {Asset("directory", path) for path in _pipeline_paths(doc, "reads")}
     groups: list[tuple[str, int | None]] = []
     if doc.get("layer"):
         found.update(layer_outputs(doc))
@@ -453,6 +509,13 @@ def unread(others: dict[str, dict | None]) -> list[str]:
     return [other for other, other_doc in others.items() if other_doc is None]
 
 
+def _may_be_shared(asset: Asset, exports: list[str]) -> bool:
+    return asset.kind in SHARED_KINDS or (
+        asset.kind == "directory"
+        and any(_overlap(asset.name, path) for path in exports)
+    )
+
+
 def held_back(doc: dict, slug: str, others: dict[str, dict | None]) -> list[Asset]:
     """The assets of the system `slug` that `plan` keeps only because another system's system.yaml cannot be read.
 
@@ -467,10 +530,11 @@ def held_back(doc: dict, slug: str, others: dict[str, dict | None]) -> list[Asse
     if not unread(others):
         return []
     claimed = claims(others)
+    exports = _pipeline_paths(doc, "writes")
     return [
         asset
         for asset in inventory(doc, slug)
-        if asset.kind in SHARED_KINDS
+        if _may_be_shared(asset, exports)
         and not _claim_owner(claimed, asset.kind, asset.name, asset.version)
     ]
 
@@ -495,13 +559,19 @@ def plan(
     """
     claimed = claims(others)
     unknown = ", ".join(unread(others))
+    exports = _pipeline_paths(doc, "writes")
+    inputs = _pipeline_paths(doc, "reads")
     assets: list[Asset] = []
     kept: list[str] = []
     for asset in inventory(doc, slug):
         owner = _claim_owner(claimed, asset.kind, asset.name, asset.version)
         if owner:
             kept.append(f"kept {asset}: {owner} names it too")
-        elif unknown and asset.kind in SHARED_KINDS:
+        elif asset.kind == "directory" and any(
+            _overlap(asset.name, path) for path in inputs
+        ):
+            kept.append(f"kept {asset}: overlaps a pipeline input")
+        elif unknown and _may_be_shared(asset, exports):
             kept.append(
                 f"kept {asset}: cannot read the system.yaml of {unknown}, which may use it"
             )
@@ -594,6 +664,10 @@ def _claim_owner(
     version: int | None = None,
 ) -> str | None:
     """Find a registered owner whose claim overlaps the requested deletion."""
+    if kind == "directory":
+        for (claimed_kind, path), owners in claimed.items():
+            if claimed_kind == kind and _overlap(name, path):
+                return next(iter(owners.values()))
     versions = claimed.get((kind, name), {})
     if version is None:
         return next(iter(versions.values()), None)

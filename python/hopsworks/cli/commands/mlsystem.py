@@ -810,6 +810,11 @@ def system_delete(
                 # The final code-directory step removes the manifest and lease together.
                 if asset.kind == "directory" and code_path == location:
                     continue
+                if asset.kind == "directory" and code_path.startswith(location + "/"):
+                    kept.append(
+                        f"kept {asset}: it contains the system's code directory"
+                    )
+                    continue
                 if holder:
                     kept.append(
                         f"kept {asset}: it holds the registered system {holder}"
@@ -918,9 +923,13 @@ def system_delete(
 
 
 def _holder(peers: dict[str, tuple[str, dict | None]], location: str) -> str | None:
-    """The other system registered in the HopsFS directory `location`, or under it."""
+    """A registered system whose HopsFS code overlaps the directory being removed."""
+    from hopsworks.cli import teardown
+
     for slug, (origin, _) in peers.items():
-        if origin.rstrip("/") == location or origin.startswith(f"{location}/"):
+        if origin.startswith("/Projects/") and teardown._overlap(
+            origin.rstrip("/"), location
+        ):
             return slug
     return None
 
@@ -1370,6 +1379,7 @@ def _owned_check(doc: dict, slug: str, others: dict[str, dict | None]):
             owned_versions.setdefault((asset.kind, asset.name), set()).add(
                 asset.version
             )
+    written_groups, pipeline_groups = teardown._group_outputs(doc)
     claimed = teardown.claims(others)
     unknown = ", ".join(teardown.unread(others))
 
@@ -1394,6 +1404,14 @@ def _owned_check(doc: dict, slug: str, others: dict[str, dict | None]):
         if unknown and kind in teardown.SHARED_KINDS:
             raise click.ClickException(
                 f"cannot read the system.yaml of {unknown}, which may use {kind} {name}; nothing was deleted"
+            )
+        if (
+            kind == "feature group"
+            and name in pipeline_groups
+            and version not in written_groups.get(name, set())
+        ):
+            raise click.ClickException(
+                f"Feature group {name} v{version} is not recorded as an output of {slug}; nothing was deleted"
             )
         if kind == "feature group" and teardown.made_by(description) == slug:
             return

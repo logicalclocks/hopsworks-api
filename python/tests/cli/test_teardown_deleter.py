@@ -116,6 +116,94 @@ def test_a_system_whose_system_yaml_cannot_be_read_keeps_what_it_may_use():
     ]
 
 
+def _pipeline(reads, writes):
+    return {"features": {"pipelines": [{"reads": reads, "writes": writes}]}}
+
+
+def test_pipeline_teardown_deletes_only_written_versions_and_export_paths(project):
+    doc = _pipeline(
+        [
+            {"feature_group": "orders_daily", "version": 1},
+            {"path": "Resources/landing/orders"},
+        ],
+        [
+            {"feature_group": "orders_daily", "version": 2},
+            {"path": "Resources/exports/orders_daily"},
+        ],
+    )
+    plan, kept = teardown.plan(doc, "orders", {})
+    assert not kept
+    deleter = teardown.Deleter(project)
+    for asset in plan:
+        if asset.kind in {"feature group", "directory"}:
+            deleter.delete(asset)
+    fs = project.get_feature_store.return_value
+    fs.get_feature_group.assert_called_once_with("orders_daily", 2)
+    fs.get_feature_group.return_value.delete.assert_called_once()
+    fs.get_feature_groups.assert_not_called()
+    paths = [
+        call.args[0]
+        for call in project.get_dataset_api.return_value.remove.call_args_list
+    ]
+    assert set(paths) == {"Resources/orders", "Resources/exports/orders_daily"}
+
+
+@pytest.mark.parametrize(
+    "peer_path",
+    [
+        "Resources/exports",
+        "Resources/exports/orders_daily",
+        "Resources/exports/orders_daily/part",
+    ],
+)
+def test_a_shared_export_path_survives_teardown(peer_path):
+    export = "Resources/exports/orders_daily"
+    doc = _pipeline([], [{"path": export}])
+    for peers in (
+        {"consumer": _pipeline([{"path": peer_path}], [])},
+        {"unreadable": None},
+    ):
+        plan, kept = teardown.plan(doc, "orders", peers)
+        assert all(asset.name != export for asset in plan)
+        assert any(export in reason for reason in kept)
+
+
+def test_partial_cleanup_refuses_a_pipeline_input_even_if_its_name_matches_the_system():
+    from hopsworks.cli.commands import mlsystem
+
+    doc = _pipeline(
+        [{"feature_group": "orders_daily", "version": 1}],
+        [{"feature_group": "orders_daily", "version": 2}],
+    )
+    check = mlsystem._owned_check(doc, "orders", {})
+    with pytest.raises(click.ClickException, match="not recorded"):
+        check("feature group", "orders_daily", version=1)
+    check("feature group", "orders_daily", version=2)
+
+
+def test_an_export_cannot_remove_a_pipeline_input_or_its_parent():
+    doc = _pipeline(
+        [{"path": "Resources/exports/results/raw"}],
+        [{"path": "Resources/exports/results"}],
+    )
+    plan, kept = teardown.plan(doc, "orders", {})
+    assert "Resources/exports/results" not in [asset.name for asset in plan]
+    assert "kept directory Resources/exports/results: overlaps a pipeline input" in kept
+
+
+def test_a_versionless_pipeline_output_or_unsafe_path_is_not_an_owned_asset():
+    doc = _pipeline(
+        [{"feature_group": "orders_daily", "version": 1}],
+        [
+            {"feature_group": "orders_daily"},
+            {"path": "Resources/../Logs"},
+            {"path": "Resources"},
+        ],
+    )
+    plan, _ = teardown.plan(doc, "orders", {})
+    assert [a.name for a in plan] == ["orders-*", "Resources/orders"]
+
+
 # endregion
 
 # region deleter
