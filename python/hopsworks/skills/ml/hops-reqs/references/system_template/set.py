@@ -10,13 +10,18 @@ A value is parsed as YAML, so `3`, `true`, `[a, b]` and `{k: v}` keep their type
 else is a string. `key+=value` appends to a list, and `runs[0].state=finished` sets a field
 of an existing list item. The result is checked by
 tests/unit/test_system_yaml.py (draft rules while `requirements.status` is `pending`) and
-renamed into place only when it passes, so an invalid write never replaces a valid file. With
+renamed into place only when it passes, so an invalid write never replaces a valid file. A write
+may not add a key the schema lacks under `requirements` or `training.model`, and a write to
+`requirements` that leaves it `met` must hold the targets and budget the build reads. Free text
+with a comma goes in one dotted key (`training.model.note="fast, cheap"`): inside a `{...}` value
+YAML splits it into keys. With
 the hops CLI installed the write also takes the system's write lock and is redone on the newer
 file when another writer changed it meanwhile (hopsworks.cli.system_doc).
 """
 
 from __future__ import annotations
 
+import copy
 import os
 import re
 import sys
@@ -87,14 +92,30 @@ def main(argv: list[str]) -> int:
     """Apply every assignment and validate, then write the file the way every writer of it does."""
     if not argv:
         sys.exit(__doc__)
-    validate = _validator().validate
+    checks = _validator()
+    # Pipeline and phase writes never touch requirements, so a complete-requirements check
+    # cannot stop a running system; only the interview's writes can make the status met.
+    touches_requirements = any(
+        a.partition("=")[0].split(".")[0].split("[")[0].removesuffix("+") == "requirements"
+        for a in argv
+    )
+    before: dict = {}
+
+    def validate(doc: dict) -> list[str]:
+        problems = checks.validate(doc) + checks.new_unknown_keys(before, doc)
+        if touches_requirements:
+            problems += checks.incomplete(doc)
+        return problems
+
     try:
         from hopsworks.cli import system_doc
     except ImportError:
         # Without the hops CLI: no lock or conflict check, but still never a partial file.
-        return _write_alone(argv, validate)
+        return _write_alone(argv, validate, before)
 
     def change(doc: dict) -> None:
+        before.clear()
+        before.update(copy.deepcopy(doc))
         for assignment in argv:
             apply(doc, assignment)
 
@@ -106,9 +127,10 @@ def main(argv: list[str]) -> int:
     return 0
 
 
-def _write_alone(argv: list[str], validate) -> int:
+def _write_alone(argv: list[str], validate, before: dict) -> int:
     path = ROOT / "system.yaml"
     doc = (yaml.safe_load(path.read_text(encoding="utf-8")) if path.exists() else {}) or {}
+    before.update(copy.deepcopy(doc))
     for assignment in argv:
         apply(doc, assignment)
     problems = validate(doc)
