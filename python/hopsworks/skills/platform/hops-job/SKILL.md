@@ -82,6 +82,9 @@ for Python, ingestion and agent jobs, `spark.executor.memory`,
 `spark.executor.instances`, ... for Spark, `workerMemory`, `workerGpus`, ... for
 Ray. `execution.resources` shows what a run was given.
 
+To choose the LLM the job's code gets from the project's LLM gateway, set the `llm` key of the config to `{"source": "PROJECT" | "SHARED" | "EXTERNAL", "id": ...}`, a model listed by `project.get_model_serving().get_llm_models()`; leave it out to follow the project default model.
+Inside the job, `project.get_model_serving().get_workload_llm_client()` returns an OpenAI client and the model name.
+
 Pick the environment for the job's role: `python-feature-pipeline` (feature
 pipelines), `pandas-training-pipeline` (training). Inference environments (e.g.
 `pandas-inference-pipeline`) are deployment-only and cannot run as jobs.

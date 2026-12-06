@@ -41,7 +41,7 @@ Use platform intelligence to (1) select the primary key and event_time columns a
 hops datasource infer-metadata <connector-name> <table> [--database <db>]
 ```
 
-If platform intelligence is not available to the project, the command exits with the reason: no LLM Gateway model is named for it, or the project cannot call that model on its LLM Gateway.
+If platform intelligence is not available to the project, the command exits with the reason: the cluster does not publish the LLM Gateway, the project has no default model it can call, or the gateway does not admit your role.
 Ask the cluster admin to change what the error names rather than guessing the metadata by hand.
 To find out first without calling the model, `hops datasource platform-intelligence` prints `enabled` or `disabled`.
 
