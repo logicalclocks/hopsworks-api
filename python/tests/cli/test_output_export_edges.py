@@ -263,6 +263,28 @@ def test_a_csv_export_writes_each_vector_whole_as_json(tmp_path):
     assert json.loads(cells[1]) == [float(str(value)) for value in LONG]
 
 
+@pytest.mark.parametrize("arrow_backed", [False, True], ids=["pandas", "arrow"])
+def test_csv_preserves_nested_binary_values(tmp_path, arrow_backed):
+    binary = bytes.fromhex("ff 8a")
+    values = [[binary, b"hello", b"", None], None]
+    details = [{"payload": binary, "label": "ff8a"}, None]
+    frame = pd.DataFrame({"values": values, "details": details})
+    if arrow_backed:
+        frame = pa.Table.from_pandas(frame).to_pandas(types_mapper=pd.ArrowDtype)
+
+    path = tmp_path / "rows.csv"
+    output.write_dataframe(frame, str(path))
+    cells = pd.read_csv(path)
+    encoded, *rest = json.loads(cells.loc[0, "values"])
+    assert bytes(encoded) == binary
+    assert rest == ["hello", "", None]
+    assert json.loads(cells.loc[0, "details"]) == {
+        "payload": [255, 138],
+        "label": "ff8a",
+    }
+    assert cells.iloc[1].isna().all()
+
+
 def test_a_csv_export_writes_arrow_backed_nested_values_as_json(tmp_path):
     """A Parquet file read with the pyarrow backend keeps lists and structs as Arrow types."""
     vectors = pa.array([[0.5, 0.25], None], pa.list_(pa.float32()))

@@ -152,6 +152,8 @@ hops td lineage <fv> <fv-version> [--td-version N]   # Parent FGs + trained mode
 hops td delete <fv> <fv-version> [--td-version N] --yes
 ```
 
+In CSV exports from `fv read` and `td read`, arrays and structs are stored as JSON inside each cell. Nested binary values that contain valid UTF-8 become strings. Other binary values become arrays of byte values, so the bytes `ff 8a` appear as `[255, 138]`.
+
 ## Transformations
 
 ```bash

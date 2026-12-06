@@ -320,7 +320,9 @@ def _millis_text(ticks: int, unit: str) -> str:
     return f"{sign}{whole}.{fraction:0{digits}d}"
 
 
-def _exact_json(value: Any) -> str:
+def _exact_json(
+    value: Any, encode_bytes: Callable[[bytes], str | list[int]] = bytes.decode
+) -> str:
     """The JSON text of one value that needs special handling: a decimal, a time, or a nested value."""
     from datetime import date, timedelta
     from decimal import Decimal
@@ -331,11 +333,14 @@ def _exact_json(value: Any) -> str:
     if isinstance(value, Decimal):
         return str(value) if value.is_finite() else "null"
     if isinstance(value, np.ndarray):
-        return _exact_json(list(value) if value.ndim else value[()])
+        return _exact_json(list(value) if value.ndim else value[()], encode_bytes)
     if isinstance(value, (list, tuple)):
-        return "[" + ",".join(_exact_json(item) for item in value) + "]"
+        return "[" + ",".join(_exact_json(item, encode_bytes) for item in value) + "]"
     if isinstance(value, dict):
-        members = [json.dumps(str(k)) + ":" + _exact_json(v) for k, v in value.items()]
+        members = [
+            json.dumps(str(k)) + ":" + _exact_json(v, encode_bytes)
+            for k, v in value.items()
+        ]
         return "{" + ",".join(members) + "}"
     if value is None or pd.isna(value):
         return "null"
@@ -346,7 +351,7 @@ def _exact_json(value: Any) -> str:
     if isinstance(value, float) and not np.isfinite(value):
         return "null"
     if isinstance(value, bytes):
-        value = value.decode("utf-8")
+        value = encode_bytes(value)
     return json.dumps(value, default=str, allow_nan=False)
 
 
@@ -476,6 +481,14 @@ def _with_shortest_floats(frame: Any) -> Any:
     return shortest
 
 
+def _csv_binary(value: bytes) -> str | list[int]:
+    """Keep UTF-8 bytes as text. Represent other binary values as JSON arrays of octets."""
+    try:
+        return value.decode("utf-8")
+    except UnicodeDecodeError:
+        return list(value)
+
+
 def _with_nested_as_json(frame: Any) -> Any:
     """`frame` with each array, map or struct as its JSON text, which a CSV cell holds, and from which `hops fg insert` reads an array back.
 
@@ -486,7 +499,7 @@ def _with_nested_as_json(frame: Any) -> Any:
     nested = (list, tuple, dict, np.ndarray)
     converted = {
         name: [
-            _exact_json(value) if isinstance(value, nested) else value
+            _exact_json(value, _csv_binary) if isinstance(value, nested) else value
             for value in series
         ]
         for name, series in frame.items()
