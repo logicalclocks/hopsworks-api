@@ -16,7 +16,7 @@
 """Print, as one JSON line, the ontology app the environment running it ships.
 
 `{"version": ..., "commit": ...}`: the installed `auto-ontology-server`'s version and the git commit pip recorded for it in `direct_url.json`, `null` for a package installed from a wheel; `{"version": null, "commit": null}` when it is not installed.
-The ontology factory's env phase runs it as a Python job in `python-feature-pipeline`.
+The ontology factory's env phase runs it as a Python job in `python-agent-pipeline`.
 """
 
 import json

@@ -1832,7 +1832,7 @@ APP_DOCUMENTS_KEYS = {
     "role_addresses",
     "recursive",
 }
-APP_DOCUMENT_KINDS = {"glossary", "guide", "other"}
+APP_DOCUMENT_KINDS = {"glossary", "guide", "other", "auto"}
 
 
 def _app_refuses(rendered):
@@ -1852,7 +1852,7 @@ def _app_refuses(rendered):
             not isinstance(kinds, list)
             or not kinds
             or not set(kinds) <= APP_DOCUMENT_KINDS
-            or ("other" in kinds and len(set(kinds)) > 1)
+            or any(k in kinds and len(set(kinds)) > 1 for k in ("other", "auto"))
         ):
             found.append(f"kinds {kinds!r}")
         for key in ("scan", "recursive"):
@@ -1918,6 +1918,13 @@ def test_the_template_renders_documents_entries_the_app_reads():
     rendered["documents"][0]["kinds"] = ["other", "guide"]
     rendered["documents"][1]["dir"] = True
     assert _app_refuses(rendered) == ["kinds ['other', 'guide']", "unknown key dir"]
+    # An item the member left without a kind, which the app classifies on its first run.
+    rendered["documents"] = [
+        {"path": "Resources/wwi_documents/wwi_handbook.md", "kinds": ["auto"]}
+    ]
+    assert _app_refuses(rendered) == []
+    rendered["documents"][0]["kinds"] = ["auto", "guide"]
+    assert _app_refuses(rendered) == ["kinds ['auto', 'guide']"]
 
 
 def test_the_templates_adopted_semantic_project_has_the_shape_the_app_reads():
@@ -1962,6 +1969,56 @@ def _readme_python(after: str) -> str:
     return textwrap.dedent(rest[start : rest.index("```\n", start)].rstrip(" "))
 
 
+def test_the_env_phase_runs_in_python_agent_pipeline_and_clones_it():
+    readme = (REF / "README.md").read_text()
+    section = readme[readme.index("## env\n") : readme.index("## models\n")]
+    blocks = re.findall(r"```python\n(.*?)```", section, re.S)
+
+    assert 'config["environmentName"] = "python-agent-pipeline"' in blocks[0]
+    assert 'base_environment_name="python-agent-pipeline"' in blocks[1]
+    assert not any("python-feature-pipeline" in block for block in blocks)
+    assert "`ENV=python-agent-pipeline`" in section
+    assert "never `python-agent-pipeline` or `python-feature-pipeline`" in section
+
+
+def test_moving_a_system_moves_its_app_and_its_own_jobs_only(monkeypatch):
+    import hopsworks
+
+    saved = {}
+    jobs = {}
+    for name in [
+        "sales",
+        "sales-ingest",
+        "sales-compile",
+        "sales-eu",
+        "sales-eu-ingest",
+    ]:
+        job = mock.Mock(config={"environmentName": "python-feature-pipeline"})
+        job.name = name
+        job.save.side_effect = lambda job=job: saved.setdefault(
+            job.name, job.config["environmentName"]
+        )
+        jobs[name] = job
+    project = mock.Mock()
+    project.get_job_api.return_value.get_jobs.return_value = list(jobs.values())
+    project.get_job_api.return_value.get_job.side_effect = jobs.get
+    app = project.get_app_api.return_value.get_app.return_value
+    monkeypatch.setattr(hopsworks, "login", lambda *a, **k: project)
+    code = _readme_python("### Moving a built system").replace(
+        '"<slug>", "<ENV>"', '"sales", "python-agent-pipeline"'
+    )
+
+    exec(compile(code, "README.md", "exec"), {})
+
+    assert saved == {
+        "sales": "python-agent-pipeline",
+        "sales-ingest": "python-agent-pipeline",
+        "sales-compile": "python-agent-pipeline",
+    }
+    app.stop.assert_called_once_with()
+    app.run.assert_called_once_with(await_serving=True)
+
+
 def test_the_documents_estimate_counts_what_the_job_reads(
     monkeypatch, tmp_path, capsys
 ):
@@ -1982,6 +2039,7 @@ def test_the_documents_estimate_counts_what_the_job_reads(
         xlsx.writestr("xl/worksheets/sheet1.xml", "<c><v>0</v></c>")
         xlsx.writestr("xl/worksheets/sheet2.xml", "<c><v>0</v></c>")
     (handbooks / "scan.pdf").write_bytes(b"%PDF" + b"0" * 30_000)
+    (handbooks / "training.pptx").write_bytes(b"PK" + b"0" * 300_000)
     (handbooks / "photo.png").write_bytes(b"png")
     (handbooks / "drafts" / "old.md").write_text("x" * 700)
     datasets = mock.Mock()
@@ -2005,10 +2063,11 @@ def test_the_documents_estimate_counts_what_the_job_reads(
 
     printed = capsys.readouterr().out.splitlines()
     # guide.md 4, codes.xlsx 1 (not a zip, the job's error), order.docx 3 (its text,
-    # not its styles), rates.xlsx 2 (a sheet each), scan.pdf 2 (30,004 bytes).
+    # not its styles), rates.xlsx 2 (a sheet each), scan.pdf 2 (30,004 bytes),
+    # training.pptx 3 (300,002 bytes).
     assert printed == [
         "Resources/missing MISSING",
-        "files: {'.xlsx': 2, '.md': 1, '.docx': 1, '.pdf': 1} passages: 12",
+        "files: {'.xlsx': 2, '.md': 1, '.docx': 1, '.pdf': 1, '.pptx': 1} passages: 15",
         "embedding mode cpu: 1.5 passages a second, about 1 minutes",
     ]
 
@@ -2026,7 +2085,7 @@ def test_the_documents_estimate_counts_what_the_job_reads(
     )
 
     assert capsys.readouterr().out.splitlines()[1] == (
-        "files: {'.xlsx': 2, '.md': 1, '.docx': 1, '.pdf': 1} passages: 12"
+        "files: {'.xlsx': 2, '.md': 1, '.docx': 1, '.pdf': 1, '.pptx': 1} passages: 15"
     )
 
 
@@ -2122,7 +2181,7 @@ def _cpu_models_block():
     code = code[: code.index("```\n")]
     return code.replace(
         '"<slug>", "<SYSTEM_DIR>", "<ENV>"',
-        '"sales", "Users/me/sales", "python-feature-pipeline"',
+        '"sales", "Users/me/sales", "python-agent-pipeline"',
     ).replace(
         '"/opt/hopsworks-api/python/hopsworks/skills/data/hops-ontology/references/auto_ontology"',
         repr(str(REF)),
@@ -2189,7 +2248,7 @@ def test_the_cpu_models_phase_loads_the_registry_model_in_a_job_and_deploys_noth
     name, config = project.get_job_api.return_value.create_job.call_args.args
     assert name == "sales-embedding-dimension"
     assert config["appPath"] == "/Projects/p/Users/me/sales/embedding_dimension.py"
-    assert config["environmentName"] == "python-feature-pipeline"
+    assert config["environmentName"] == "python-agent-pipeline"
     assert job.run.call_args.kwargs["args"] == "multilingual_e5_base 3"
     job.delete.assert_called_once()
     assert scripts == [(REF / "embedding_dimension.py").read_bytes()]

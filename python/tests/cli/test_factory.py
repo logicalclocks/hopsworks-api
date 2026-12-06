@@ -455,7 +455,6 @@ def test_an_ontology_needs_no_documents_and_each_item_its_path_and_kind():
             ],
         },
     ) == [
-        "Documents: choose what Resources/wwi_documents/wwi_codes.xlsx is, glossary, guide, both, other.",
         "Documents: Resources/wwi_documents/wwi_codes.xlsx is chosen twice.",
         "Documents: choose what Resources/wwi_documents/wwi_codes.xlsx is, glossary, guide, both, other.",
         "Documents: an item is not a path in the project.",
@@ -807,6 +806,39 @@ phases:
 build:
   instructions: Build it.
 """
+
+
+def test_run_leaves_a_file_without_a_kind_for_the_system_to_classify(
+    tmp_path, monkeypatch, logged_in
+):
+    _recording(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        factory_api, "_get", lambda name, version=None: _definition(PICKER)
+    )
+    typed = [
+        "wwi-docs",
+        "y",  # add a file or directory
+        "Resources/wwi_documents/wwi_order_desk_training.pptx",
+        "manual",  # not an option, so asked again
+        "",  # none: the system classifies it
+        "",  # a directory? no, the name ends in a format the documents job reads
+        "n",  # no second item
+        "",  # a new semantic project
+        "",  # named after the system
+    ]
+
+    done = CliRunner().invoke(
+        cli, ["factory", "run", "doc-picker"], input="\n".join(typed) + "\n"
+    )
+
+    assert done.exit_code == 0, done.output
+    assert (
+        "Choose one of glossary, guide, both, other, or leave it empty." in done.output
+    )
+    doc = yaml.safe_load((tmp_path / "wwi-docs" / "system.yaml").read_text())
+    assert doc["requirements"]["documents"] == [
+        {"path": "Resources/wwi_documents/wwi_order_desk_training.pptx"}
+    ]
 
 
 def test_run_asks_for_files_and_a_semantic_project(tmp_path, monkeypatch, logged_in):
@@ -1172,6 +1204,7 @@ def test_an_older_semantic_project_name_stays_unresolved_when_the_lookup_fails(
         ({"path": "Resources/wwi/orders.csv"}, True),
         ({"path": "Resources/wwi/orders.PDF"}, False),
         ({"path": "Resources/wwi/orders.markdown"}, False),
+        ({"path": "Resources/wwi/order_desk_training.pptx"}, False),
         ({"path": "Resources/wwi/orders.v2", "dir": False}, False),
         ({"path": "Resources/wwi/orders.md", "dir": True}, True),
     ],

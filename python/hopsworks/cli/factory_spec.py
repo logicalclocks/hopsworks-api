@@ -77,7 +77,7 @@ SEMANTIC_NAME = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
 MAX_PATTERN = 200
 CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 # The extensions of the formats the ontology's documents job reads, hopsworks-ee's ProjectFiles.READ.
-READ_EXTENSIONS = ("pdf", "docx", "xlsx", "md", "markdown", "txt")
+READ_EXTENSIONS = ("pdf", "docx", "xlsx", "pptx", "md", "markdown", "txt")
 # Blocks of system.yaml a phase cannot be named after.
 RESERVED_PHASES = ("system", "factory", "schema_version")
 # What a definition's `requires` can name: its systems start only where the cluster has it.
@@ -705,9 +705,10 @@ def _pattern_problem(pattern: str) -> str | None:
 
 
 def files_problems(value: Any, kinds: list[str], label: str) -> list[str]:
-    """What is wrong with a files answer: each item a path in the project with one of `kinds`, and a directory's patterns below it.
+    """What is wrong with a files answer: each item a path in the project with one of `kinds` or none, and a directory's patterns below it.
 
     A file is `{path, kind}`, with `dir: false` or no `dir`, a directory `{path, dir: true, kind, recursive, include, exclude}`; the shape before files fields, `{path, kinds, include: "a, b"}`, is read too.
+    An item that names no kind is left for the system to classify from its text.
 
     Args:
         value: The answer.
@@ -730,7 +731,8 @@ def files_problems(value: Any, kinds: list[str], label: str) -> list[str]:
         if path in seen:
             found.append(f"{label}: {path} is chosen twice.")
         seen.add(path)
-        if file_kind(item) not in kinds:
+        named = item.get("kind") is not None or item.get("kinds") is not None
+        if named and file_kind(item) not in kinds:
             found.append(f"{label}: choose what {path} is, {', '.join(kinds)}.")
         for flag in ("dir", "recursive"):
             if flag in item and not isinstance(item[flag], bool):

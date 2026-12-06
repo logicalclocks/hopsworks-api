@@ -32,7 +32,7 @@ sources:
 # language: sv                               # only when the member names the system's language (ISO 639-1); without it the documents job records the language most passages are in
 documents:                                   # one entry per requirements.documents item; drop the key when there is none
   - path: <documents entry path>             # a project directory, read with its subdirectories, or one file
-    kinds: [glossary, guide]                 # from the item's kind: [glossary], [guide], [glossary, guide] for both, or [other] alone, only indexed
+    kinds: [glossary, guide]                 # from the item's kind: [glossary], [guide], [glossary, guide] for both, [other] alone, only indexed, or [auto] alone for an item without one
     scan: false                              # requirements.documents_scan, or an older item's scan
     include: []                              # the item's include, an older item's split on commas; drop it when empty
     exclude: []                              # the item's exclude, an older item's split on commas; drop it when empty

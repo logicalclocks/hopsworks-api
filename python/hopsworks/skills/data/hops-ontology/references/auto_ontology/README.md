@@ -35,7 +35,7 @@ The form's answers are in `requirements`, each under its field id:
 | `requirements.feature_groups` | the picked feature groups, each with its `name` and `version` |
 | `requirements.all_feature_groups` | true for every feature group of the project instead of the picked ones |
 | `requirements.feature_group_exclude` | comma-separated names or patterns, only with `all_feature_groups` |
-| `requirements.documents` | the files and directories to index for search, empty for a system without documents: a file `{path, kind}`, with `dir: false` or no `dir`, and `kind` `glossary`, `guide`, `both` or `other`, and a directory `{path, dir: true, kind, recursive, include, exclude}`, read with its subdirectories unless `recursive` is false, which is the only value written, and `include` and `exclude` lists of shell patterns below it, each absent when empty; answers written before the form had a files field have the older shape, `{path, kinds, scan, include, exclude, language}` with `kinds` `[glossary]`, `[guide]` or both, `include` and `exclude` comma-separated, and `scan` and `language` per item, which the build reads as well; an item of either shape may also carry `role_addresses`, a list of words, which the form does not ask for and only a change asked for in the system's chat adds |
+| `requirements.documents` | the files and directories to index for search, empty for a system without documents: a file `{path, kind}`, with `dir: false` or no `dir`, and `kind` `glossary`, `guide`, `both` or `other`, or no `kind` when the member left it for the app to classify, and a directory `{path, dir: true, kind, recursive, include, exclude}`, read with its subdirectories unless `recursive` is false, which is the only value written, and `include` and `exclude` lists of shell patterns below it, each absent when empty; answers written before the form had a files field have the older shape, `{path, kinds, scan, include, exclude, language}` with `kinds` `[glossary]`, `[guide]` or both, `include` and `exclude` comma-separated, and `scan` and `language` per item, which the build reads as well; an item of either shape may also carry `role_addresses`, a list of words, which the form does not ask for and only a change asked for in the system's chat adds |
 | `requirements.documents_scan`, `requirements.documents_language` | for every item: true or false, whether the job reads PDF pages without text with the vision model; the documents' language, such as `sv`, absent when not answered |
 | `requirements.semantic_project`, `requirements.semantic_mode` | `{create: true}` for a new project named `<slug_>`, `{create: true, name}` for a new one of that name, or `{create: false, name, id}` for an existing semantic project of the project, which the system adopts; older answers give the name as text, empty for `<slug_>`; `FOLLOW` or `PINNED`, only for a new project, since an adopted one keeps its own |
 | `requirements.describe_tables` | true or false |
@@ -139,7 +139,7 @@ The app records the `documents` pipeline too when it creates the documents job f
    With `all_feature_groups`, the ingest job takes every cached, stream and external feature group but those of agents and of ontology systems, less what `feature_group_exclude` matches.
 5. **The documents.** Each `requirements.documents` item, in either shape, needs:
    - a `path` that exists in the project: a directory when the item says `dir: true`, else a file, and in the older shape either;
-   - a kind: `kind` `glossary`, `guide`, `both` or `other`, or in the older shape `kinds` `[glossary]`, `[guide]` or both, since the app and every job refuse an `ontology.yaml` entry without one;
+   - a kind or none: `kind` `glossary`, `guide`, `both` or `other`, or in the older shape `kinds` `[glossary]`, `[guide]` or both, and no other, since the app and every job refuse an `ontology.yaml` entry with another; an item without a kind becomes an entry with `kinds: [auto]`;
    - patterns below its directory, as Hopsworks and the app check them: none empty, starting or ending with a space (a no-break space or a tab too), longer than 200 characters, holding a control character, absolute, or with a `..` part;
    - a path written as the project's datasets name it, such as `Resources/wwi_documents`: relative to the project, with no empty, `.` or `..` part, no first part `Projects`, and no `:`, `%`, backslash or control character;
    - a place the app and the documents job may read, which they refuse otherwise, the job failing its run on a refused entry and reading none of its files: not `Users` itself, nor another member's home under `Users/`, since the app and the job run as you, the system's owner, and every Data owner and Data scientist of the project searches the passages; not `$SYSTEM_DIR` itself, recursive or not, nor anything at or under its `relate`, `chats`, `analytics` or `dashboard` directory, which hold the system's graph, chats and analytics; and not a directory read with its subdirectories that holds `$SYSTEM_DIR`; another directory of the system's, such as `$SYSTEM_DIR/wwi_documents`, may be read.
@@ -161,10 +161,11 @@ The app records the `documents` pipeline too when it creates the documents job f
        {"path": "<path>", "recursive": True, "include": [], "exclude": []},
    ]
    MODE = "<requirements.embedding_mode>"
-   READ = {".pdf", ".docx", ".xlsx", ".md", ".markdown", ".txt"}
+   READ = {".pdf", ".docx", ".xlsx", ".pptx", ".md", ".markdown", ".txt"}
    # Bytes of Markdown or text a passage takes, as the app's splitter cuts long text, and bytes of PDF per
-   # passage, the median over a large set of PDFs, whose pages hold images and fonts beside their text.
-   TEXT_BYTES, PDF_BYTES = 720, 24_000
+   # passage, the median over a large set of PDFs, whose pages hold images and fonts beside their text; a
+   # PowerPoint deck's masters, layouts and pictures outweigh its text, as the app estimates it.
+   TEXT_BYTES, PDF_BYTES, PPTX_BYTES = 720, 24_000, 150_000
    # Passages embedded a second: the documents job's EMBED_RATES, and its CPU_RATE_PER_CORE of 0.75 on the job's 2 cores
    # (auto_ontology/jobs/documents.py), whose run report gives the same estimate as embed_estimate; a deployment's rate is
    # that of one instance.
@@ -174,8 +175,8 @@ The app records the `documents` pipeline too when it creates the documents job f
    def passages(found: Path) -> int:
        """At least one passage a heading or sheet, since a passage never crosses one."""
        suffix = found.suffix.lower()
-       if suffix == ".pdf":
-           return math.ceil(found.stat().st_size / PDF_BYTES)
+       if suffix in {".pdf", ".pptx"}:
+           return math.ceil(found.stat().st_size / (PDF_BYTES if suffix == ".pdf" else PPTX_BYTES))
        if suffix in {".docx", ".xlsx"}:
            try:
                with zipfile.ZipFile(found) as archive:
@@ -307,7 +308,7 @@ The app records the `documents` pipeline too when it creates the documents job f
     - `llm.vision_model` is `requirements.vision_model`, null when it is empty, and the job then scans with `llm`'s model;
     - `documents` has one entry per `requirements.documents` item, in its order, and no `documents` key without an item:
       - `path` without a leading or trailing `/`;
-      - `kinds` from `kind`: `glossary` as `[glossary]`, `guide` as `[guide]`, `both` as `[glossary, guide]` and `other` as `[other]`, alone; an older item's `kinds` as answered;
+      - `kinds` from `kind`: `glossary` as `[glossary]`, `guide` as `[guide]`, `both` as `[glossary, guide]` and `other` as `[other]`, alone; an item without a kind as `[auto]`, alone, which the app classifies from the entry's text on the first documents run ([documents](#documents)); an older item's `kinds` as answered;
       - `recursive: false` only for a directory item that says so;
       - `include` and `exclude` as lists, an older item's split on commas, each only when not empty;
       - `scan: true` when `requirements.documents_scan` is true, or an older item's own `scan` is;
@@ -323,13 +324,13 @@ Record `reqs: {status: met, data_sources: [{name, type, credentials: SHARED, cat
 
 ## env
 
-The app and the jobs run in `python-feature-pipeline` itself when its image already ships the ontology app at `$AO_COMMIT`, and otherwise in `ontology-<first 8 characters of $AO_COMMIT>`, a clone of `python-feature-pipeline` with the app installed from the commit `$REF/requirements.txt` pins.
+The app and the jobs run in `python-agent-pipeline` itself when its image already ships the ontology app at `$AO_COMMIT`, and otherwise in `ontology-<first 8 characters of $AO_COMMIT>`, a clone of `python-agent-pipeline` with the app installed from the commit `$REF/requirements.txt` pins.
+The agent image carries the CPU torch and sentence-transformers the embedding model on CPU needs, and the document readers; `python-feature-pipeline` no longer ships the app or torch.
 The clone is shared by the project's ontology systems: reuse it when another system already made it, and a newer pin makes a new one.
-Move a system to a pin whose `relate-db` is newer than the image's only once the images ship that relate (`hops env libraries python-feature-pipeline --json` lists `relate-db`): the `relate` CLI stays at the image's release, and an older relate cannot open what a newer one writes.
+Move a system to a pin whose `relate-db` is newer than the image's only once the images ship that relate (`hops env libraries python-agent-pipeline --json` lists `relate-db`): the `relate` CLI stays at the image's release, and an older relate cannot open what a newer one writes.
 The repository commits the built web UI, so the install needs no Node.
-With `embedding_mode: cpu` the app and the jobs also need the CPU torch and sentence-transformers of the image, which a Hopsworks release that ships the ontology app carries; the models phase checks them.
 
-1. **What the image ships.** `hops env libraries python-feature-pipeline --json` lists `auto-ontology-server` when the image ships an app at all; then run `$REF/app_commit.py` there as a Python job, which prints the app's version and the commit pip recorded for it:
+1. **What the image ships.** `hops env libraries python-agent-pipeline --json` lists `auto-ontology-server` when the image ships an app at all; then run `$REF/app_commit.py` there as a Python job, which prints the app's version and the commit pip recorded for it:
 
    ```bash
    cp $REF/app_commit.py .
@@ -343,7 +344,7 @@ With `embedding_mode: cpu` the app and the jobs also need the CPU torch and sent
    api = project.get_job_api()
    config = api.get_configuration("PYTHON")
    config["appPath"] = f"/Projects/{project.name}/{SYSTEM_DIR}/app_commit.py"
-   config["environmentName"] = "python-feature-pipeline"
+   config["environmentName"] = "python-agent-pipeline"
    job = api.create_job(f"{SLUG}-app-commit", config)
    execution = job.run(await_termination=True)
    out, _ = execution.download_logs()
@@ -353,7 +354,7 @@ With `embedding_mode: cpu` the app and the jobs also need the CPU torch and sent
 
    Delete `app_commit.py` from this directory afterwards.
    The image ships the pinned app when that `commit` is `$AO_COMMIT`; an image that installed the app from a wheel records no commit and does not match a commit pin.
-2. **The image's environment.** When it matches, `ENV=python-feature-pipeline`: nothing is cloned or installed.
+2. **The image's environment.** When it matches, `ENV=python-agent-pipeline`: nothing is cloned or installed.
 3. **A clone.** Otherwise `ENV=ontology-${AO_COMMIT:0:8}`; cloning and installing the app's dependencies takes several minutes, so say so before it starts:
 
    ```bash
@@ -369,7 +370,7 @@ With `embedding_mode: cpu` the app and the jobs also need the CPU torch and sent
        env = env_api.create_environment(
            ENV,
            description="The ontology app for the project's ontology systems",
-           base_environment_name="python-feature-pipeline",
+           base_environment_name="python-agent-pipeline",
            await_creation=True,
        )
        env.install_requirements(f"{SYSTEM_DIR}/requirements.txt", await_installation=True)
@@ -379,8 +380,37 @@ With `embedding_mode: cpu` the app and the jobs also need the CPU torch and sent
    `install_requirements` returning without an error is the success signal.
    A failed install leaves the clone behind without the package: read the error, delete the clone with `env_api.get_environment(ENV).delete()`, fix the cause and run the block again.
 
-Record `env: {status: met, name: <ENV>, auto_ontology_commit: <AO_COMMIT>, cloned: <true for ontology-..., false for python-feature-pipeline>}`.
-`hops factory system delete` deletes a clone only when no other system names it and no job or app runs in it, and never `python-feature-pipeline`.
+Record `env: {status: met, name: <ENV>, auto_ontology_commit: <AO_COMMIT>, cloned: <true for ontology-..., false for python-agent-pipeline>}`.
+`hops factory system delete` deletes a clone only when no other system names it and no job or app runs in it, and never `python-agent-pipeline` or `python-feature-pipeline`.
+
+### Moving a built system
+
+A built system moves to the environment of a new pin: steps 1 to 3 above give `ENV`, `python-agent-pipeline` or an `ontology-<commit>` clone of it.
+A system built before the app moved, whose `env.name` is `python-feature-pipeline` or an `ontology-<commit>` clone of it, moves the same way, since `python-feature-pipeline`'s image no longer ships the app, torch or sentence-transformers.
+Then, with the system's schedules paused and none of its jobs running (the app waits 30 s for a job's lease and then does not start), stop the app, move it and its jobs, and start it:
+
+```python
+import hopsworks
+
+SLUG, ENV = "<slug>", "<ENV>"
+project = hopsworks.login()
+apps, jobs = project.get_app_api(), project.get_job_api()
+apps.get_app(SLUG).stop()
+# The app is the job named <slug>, so saving its configuration moves it as it moves the system's jobs; the names are
+# listed, since another system's slug may start with this one's.
+for name in [SLUG] + [f"{SLUG}-{job}" for job in ("ingest", "compile", "embed", "reset", "resolve", "documents")]:
+    job = jobs.get_job(name)
+    if job is not None:
+        job.config["environmentName"] = ENV
+        job.save()
+        print(name, jobs.get_job(name).config["environmentName"])
+apps.get_app(SLUG).run(await_serving=True)
+print(apps.get_app(SLUG).environment_name)
+```
+
+Then record the new `env` block and resume the schedules.
+Tell the user which environment the system moved from and to.
+A system that moved from `python-feature-pipeline` itself must move before its app next starts on an image without the app, or the app does not start.
 
 ## models
 
@@ -514,7 +544,7 @@ With any of these models entity resolution joins two spellings by its rules or b
 
 #### In the app and the jobs
 
-With `embedding_mode: cpu` the app and the jobs load the model from the Model Registry in their own processes, in `$ENV`, whose image carries CPU torch and sentence-transformers: `python-feature-pipeline` from a Hopsworks release that ships the ontology app.
+With `embedding_mode: cpu` the app and the jobs load the model from the Model Registry in their own processes, in `$ENV`, whose image carries CPU torch and sentence-transformers: `python-agent-pipeline` or a clone of it.
 They write each text's prefix from `embedding.query_prefix` and `embedding.passage_prefix`, and the vectors store is named after the model's registry name and version, so another version rebuilds the vectors.
 The block takes the model from the registry, or imports it, and runs [embedding_dimension.py](embedding_dimension.py) as a Python job in `$ENV`, which loads the model as the app does and prints the size of its vectors; it deploys nothing.
 It copies the script into this directory for the job and deletes the copy however the job ends:
@@ -875,7 +905,8 @@ A system that gains documents later runs this phase then, or gets them from the 
 The `<slug>-documents` job reads the files of `ontology.yaml`'s `documents` entries through the dataset API, as the member who runs it:
 
 - **Which files.** An entry is a directory, read with its subdirectories unless it says `recursive: false`, and then only the files directly in it, or one file; `include` and `exclude` are shell patterns matched against a file's path below the entry's directory, where `*` also matches `/`, and a file two entries cover belongs to the one with the longer path.
-  It reads PDF (each page's text layer), DOCX (headings, paragraphs, lists and tables; not headers, footers or text boxes), XLSX (each sheet a table under its first non-empty row), Markdown and plain text (`.pdf`, `.docx`, `.xlsx`, `.md`, `.markdown`, `.txt`), and leaves out every other file.
+  It reads PDF (each page's text layer), DOCX (headings, paragraphs, lists and tables; not headers, footers or text boxes), XLSX (each sheet a table under its first non-empty row), PPTX (each slide's text frames and tables in order, under the slide's number and title, then its speaker notes; not charts, pictures or SmartArt), Markdown and plain text (`.pdf`, `.docx`, `.xlsx`, `.pptx`, `.md`, `.markdown`, `.txt`), and leaves out every other file.
+- **Entries the app classifies.** An entry with `kinds: [auto]`, which the build writes for an item the member left without a kind, is classified by the first run from the beginning of its files' text, before they are read, and the result is stored: later runs read the entry by those kinds, and its owner changes a document's kinds in the app's **Data > Documents** or with `hops ontology documents kinds`.
   A file over 64 MB (refused before it is downloaded, or as soon as its download passes the limit), an encrypted PDF or one its parser cannot read is that document's error.
 - **What changed.** A later run reads only a new or changed file, by its size and modification time, or by the content hash of the index feature group that a files ingestion or a SharePoint sync keeps for its directory, and a file whose entry's `language` or `role_addresses` changed; a file gone from every entry, or a file an entry names that was deleted, loses its passages and its statements.
 - **Passages.** Each file is split along its headings, paragraphs and tables into passages of at most 1,000 characters, within one PDF page or sheet, a table's rows with its header row repeated.

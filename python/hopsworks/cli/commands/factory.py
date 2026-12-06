@@ -737,7 +737,7 @@ def _semantic_start(default: Any) -> dict:
 
 
 def _ask_files(kinds: list[str], start: list, label: str) -> list:
-    """Files and directories of the project, each with one of `kinds`; a directory with its subdirectories unless the user says not, and its patterns.
+    """Files and directories of the project, each with one of `kinds` or none, for the system to classify; a directory with its subdirectories unless the user says not, and its patterns.
 
     What is not asked here of a preset item, such as an older item's `scan`, `language` or `role_addresses`, is kept as it was; its `kinds` becomes the `kind` asked.
     An older item without `dir` is offered as the form reads it, a directory unless its name ends in a format the documents job reads, so a directory such as `orders.v2` keeps its `recursive` and patterns.
@@ -762,13 +762,22 @@ def _ask_files(kinds: list[str], start: list, label: str) -> list:
             .strip("/")
         )
         kind = factory_spec.file_kind(preset)
-        item = {key: value for key, value in preset.items() if key != "kinds"}
+        item = {
+            key: value for key, value in preset.items() if key not in ("kind", "kinds")
+        }
         item["path"] = path
-        item["kind"] = click.prompt(
-            f"{where}: what it is",
-            type=click.Choice(kinds),
-            default=kind if kind in kinds else None,
-        )
+        while True:
+            chosen = click.prompt(
+                f"{where}: what it is, {', '.join(kinds)}, or empty for the system to classify it from its text",
+                default=kind if kind in kinds else "",
+                show_default=kind in kinds,
+                type=str,
+            ).strip()
+            if not chosen or chosen in kinds:
+                break
+            click.echo(f"Choose one of {', '.join(kinds)}, or leave it empty.")
+        if chosen:
+            item["kind"] = chosen
         if not click.confirm(
             f"{where}: a directory?",
             default=factory_spec.file_is_directory({**preset, "path": path}),
