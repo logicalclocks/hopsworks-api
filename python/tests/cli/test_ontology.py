@@ -1774,6 +1774,35 @@ def test_app_commit_prints_the_installed_apps_version_and_commit(monkeypatch, ca
     assert module.installed() == {"version": None, "commit": None}
 
 
+def test_app_commit_prints_the_images_relate_version(monkeypatch, capsys):
+    import runpy
+    import subprocess
+    from importlib import metadata
+
+    def missing(name):
+        raise metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(metadata, "distribution", missing)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **k: SimpleNamespace(stdout="Relate v1.5.0\nLicense: Apache-2.0\n"),
+    )
+    runpy.run_path(str(REF / "app_commit.py"), run_name="__main__")
+    assert json.loads(capsys.readouterr().out) == {
+        "version": None,
+        "commit": None,
+        "relate": "1.5.0",
+    }
+
+    def no_relate(*a, **k):
+        raise FileNotFoundError("relate")
+
+    monkeypatch.setattr(subprocess, "run", no_relate)
+    runpy.run_path(str(REF / "app_commit.py"), run_name="__main__")
+    assert json.loads(capsys.readouterr().out)["relate"] is None
+
+
 def test_the_templates_fast_llm_block_has_the_llm_blocks_shape():
     # The build uncomments it only when the fast LLM's mode differs from the LLM's.
     lines = (REF / "ontology.yaml.template").read_text().splitlines()
@@ -1979,6 +2008,25 @@ def test_the_env_phase_runs_in_python_agent_pipeline_and_clones_it():
     assert not any("python-feature-pipeline" in block for block in blocks)
     assert "`ENV=python-agent-pipeline`" in section
     assert "never `python-agent-pipeline` or `python-feature-pipeline`" in section
+
+
+def test_the_env_phase_decides_from_app_commit_not_the_library_list():
+    # The environment's library list can lag a pushed image, so it decides nothing.
+    readme = (REF / "README.md").read_text()
+    section = readme[readme.index("## env\n") : readme.index("## models\n")]
+    step = section[
+        section.index("1. **What the image ships.**") : section.index("2. **")
+    ]
+
+    assert step.startswith(
+        "1. **What the image ships.** Run `$REF/app_commit.py` as a Python job in `python-agent-pipeline`, every time:"
+    )
+    assert [
+        line.strip() for line in section.splitlines() if "env libraries" in line
+    ] == [
+        "Decide from this job, not from `hops env libraries python-agent-pipeline`: that list is what the platform recorded for the environment, and it can lag an image pushed after it."
+    ]
+    assert "(step 1's `relate`, the image's `relate --version`)" in section
 
 
 def test_moving_a_system_moves_its_app_and_its_own_jobs_only(monkeypatch):

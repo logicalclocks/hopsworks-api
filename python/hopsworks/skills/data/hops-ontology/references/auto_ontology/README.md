@@ -327,10 +327,10 @@ Record `reqs: {status: met, data_sources: [{name, type, credentials: SHARED, cat
 The app and the jobs run in `python-agent-pipeline` itself when its image already ships the ontology app at `$AO_COMMIT`, and otherwise in `ontology-<first 8 characters of $AO_COMMIT>`, a clone of `python-agent-pipeline` with the app installed from the commit `$REF/requirements.txt` pins.
 The agent image carries the CPU torch and sentence-transformers the embedding model on CPU needs, and the document readers; `python-feature-pipeline` no longer ships the app or torch.
 The clone is shared by the project's ontology systems: reuse it when another system already made it, and a newer pin makes a new one.
-Move a system to a pin whose `relate-db` is newer than the image's only once the images ship that relate (`hops env libraries python-agent-pipeline --json` lists `relate-db`): the `relate` CLI stays at the image's release, and an older relate cannot open what a newer one writes.
+Move a system to a pin whose `relate-db` is newer than the image's only once the images ship that relate (step 1's `relate`, the image's `relate --version`): the `relate` CLI stays at the image's release, and an older relate cannot open what a newer one writes.
 The repository commits the built web UI, so the install needs no Node.
 
-1. **What the image ships.** `hops env libraries python-agent-pipeline --json` lists `auto-ontology-server` when the image ships an app at all; then run `$REF/app_commit.py` there as a Python job, which prints the app's version and the commit pip recorded for it:
+1. **What the image ships.** Run `$REF/app_commit.py` as a Python job in `python-agent-pipeline`, every time: it prints the app the image ships, its version and the commit pip recorded for it, and the image's `relate` version:
 
    ```bash
    cp $REF/app_commit.py .
@@ -348,12 +348,13 @@ The repository commits the built web UI, so the install needs no Node.
    job = api.create_job(f"{SLUG}-app-commit", config)
    execution = job.run(await_termination=True)
    out, _ = execution.download_logs()
-   print(open(out).read().strip().splitlines()[-1])    # {"version": "1.3.0", "commit": "<40 hex>"}
+   print(open(out).read().strip().splitlines()[-1])    # {"version": "1.3.0", "commit": "<40 hex>", "relate": "1.5.0"}
    job.delete()
    ```
 
    Delete `app_commit.py` from this directory afterwards.
-   The image ships the pinned app when that `commit` is `$AO_COMMIT`; an image that installed the app from a wheel records no commit and does not match a commit pin.
+   The image ships the pinned app when that `commit` is `$AO_COMMIT`; an image that installed the app from a wheel records no commit and does not match a commit pin, and an image without the app prints `null` for both.
+   Decide from this job, not from `hops env libraries python-agent-pipeline`: that list is what the platform recorded for the environment, and it can lag an image pushed after it.
 2. **The image's environment.** When it matches, `ENV=python-agent-pipeline`: nothing is cloned or installed.
 3. **A clone.** Otherwise `ENV=ontology-${AO_COMMIT:0:8}`; cloning and installing the app's dependencies takes several minutes, so say so before it starts:
 
