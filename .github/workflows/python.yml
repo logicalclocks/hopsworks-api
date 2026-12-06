@@ -238,6 +238,11 @@ jobs:
           uv cache clean hopsworks
           uv sync --extra dev-no-opt --project python --reinstall-package hopsworks
 
+      # The python extra brings openai for the workload images; this job must
+      # run without it to catch an unguarded import openai.
+      - name: Remove openai
+        run: uv pip uninstall openai
+
       # A transient Maven Central failure while resolving spark-avro kills the
       # Spark JVM at launch (JAVA_GATEWAY_EXITED) and fails every Spark test in
       # the job. Cache the resolved ivy artifacts so warm runs never re-resolve.

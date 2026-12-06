@@ -903,6 +903,33 @@ def _get_predictor_for_server(name: str, script_file: str, **kwargs):
 # General
 
 
+_LLM_PICK_SOURCES = ("PROJECT", "SHARED", "EXTERNAL")
+
+
+def _normalize_llm_pick(llm: dict | None, allow_default: bool = False) -> dict | None:
+    """Validate an `llm` pick and return it as `{"source", "id"}`.
+
+    A `DEFAULT` source stands for following the project default.
+    It is returned as `{"source": "DEFAULT"}` when `allow_default` is set and as `None` otherwise.
+    """
+    if llm is None:
+        return None
+    if not isinstance(llm, dict):
+        raise ValueError(
+            'llm must be a dict {"source": "PROJECT" | "SHARED" | "EXTERNAL", "id": str}.'
+        )
+    source = str(llm.get("source") or "").upper()
+    if source == "DEFAULT":
+        return {"source": "DEFAULT"} if allow_default else None
+    if source not in _LLM_PICK_SOURCES:
+        raise ValueError(
+            f"llm source must be one of {', '.join(_LLM_PICK_SOURCES)}, got {llm.get('source')!r}."
+        )
+    if not llm.get("id"):
+        raise ValueError("llm needs an id.")
+    return {"source": source, "id": str(llm["id"])}
+
+
 @also_available_as("hsml.util._pretty_print")
 def _pretty_print(obj):
     if isinstance(obj, list):
