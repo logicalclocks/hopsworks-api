@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import logging
+import os
+from unittest import mock
 
 import hopsworks
+import pytest
 from click.testing import CliRunner
 from hopsworks.cli import auth
 from hopsworks.cli.main import cli
+
+from tests.cli.helpers import enter_pod
 
 
 def test_login_defaults_to_python_engine(monkeypatch):
@@ -27,6 +32,21 @@ def test_login_defaults_to_python_engine(monkeypatch):
     assert seen == {"hostname_verification": False, "engine": "python"}
 
 
+def test_a_ca_bundle_reaches_the_sdk_as_its_trust_store(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(hopsworks, "login", lambda **kw: seen.update(kw) or "proj")
+    auth.login(
+        host="https://h.example",
+        api_key_value="k",
+        hostname_verification=True,
+        ca_bundle="/etc/ca.pem",
+    )
+    assert (seen["hostname_verification"], seen["trust_store_path"]) == (
+        True,
+        "/etc/ca.pem",
+    )
+
+
 def test_cli_quiets_sdk_info_logging(tmp_home):
     """Every command runs with the root logger at WARNING, hiding SDK chatter.
 
@@ -37,3 +57,188 @@ def test_cli_quiets_sdk_info_logging(tmp_home):
     logging.getLogger().setLevel(logging.INFO)
     CliRunner().invoke(cli, ["project", "list"])
     assert logging.getLogger().level == logging.WARNING
+
+
+def test_headless_login_uses_root_options_and_stdin(tmp_home, monkeypatch):
+    verify = mock.Mock(return_value=mock.Mock())
+    monkeypatch.setattr(auth, "verify", verify)
+    result = CliRunner().invoke(
+        cli,
+        [
+            "--host",
+            "https://cluster.example",
+            "--project",
+            "reports",
+            "--verify",
+            "--api-key-stdin",
+            "login",
+            "--no-save-key",
+        ],
+        input="fixture-key\n",
+    )
+    assert result.exit_code == 0, result.output
+    verify.assert_called_once_with(
+        host="https://cluster.example",
+        api_key_value="fixture-key",
+        project="reports",
+        hostname_verification=True,
+    )
+    assert "fixture-key" not in result.output
+
+
+@pytest.fixture
+def make_connection(monkeypatch):
+    """Run the real ``hopsworks.login()`` against a fake connection."""
+    make = mock.Mock()
+    monkeypatch.setattr(hopsworks, "_make_connection", make)
+    monkeypatch.setattr(hopsworks, "_hw_connection", make)
+    monkeypatch.setattr(hopsworks, "_connected_project", None)
+    monkeypatch.setattr(hopsworks, "_set_active_project", mock.Mock())
+    monkeypatch.setattr(hopsworks, "_initialize_module_apis", mock.Mock())
+    return make
+
+
+def _project(name):
+    project = mock.Mock()
+    project.name = name
+    project.get_url.return_value = f"https://fixture.invalid/p/{name}"
+    return project
+
+
+@pytest.fixture
+def memberships(monkeypatch):
+    """Serve the account's project memberships, as ``hops project list`` reads them."""
+    teams = mock.Mock()
+    monkeypatch.setattr(auth, "project_teams", teams)
+    return teams
+
+
+def test_headless_login_with_several_projects_refuses_before_login(
+    tmp_home, make_connection, memberships
+):
+    memberships.return_value = [
+        {"project": {"name": "two"}},
+        {"project": {"name": "one"}},
+    ]
+    result = CliRunner().invoke(
+        cli,
+        ["--host", "fixture.invalid", "--api-key-stdin", "login"],
+        input="fixture-key\n",
+    )
+    assert result.exit_code == 1, result.output
+    assert "Pass --project NAME. Choices: one, two" in result.output
+    make_connection.assert_not_called()
+    assert not (tmp_home / ".hops.toml").exists()
+
+
+def test_headless_login_without_projects_is_saved_without_one(
+    tmp_home, make_connection, memberships
+):
+    """The account's first project can then be made with `hops project create`."""
+    memberships.return_value = []
+    make_connection.return_value._project_api._get_projects.return_value = []
+    result = CliRunner().invoke(
+        cli,
+        ["--host", "fixture.invalid", "--api-key-stdin", "login"],
+        input="fixture-key\n",
+    )
+    assert result.exit_code == 0, result.output
+    assert "(no project)" in result.output
+    assert (tmp_home / ".hops.toml").exists()
+
+
+def test_headless_login_selects_the_only_project(
+    tmp_home, make_connection, memberships
+):
+    memberships.return_value = [{"project": {"name": "solo"}}]
+    connection = make_connection.return_value
+    connection._project_api._get_project.return_value = _project("solo")
+    result = CliRunner().invoke(
+        cli,
+        ["--host", "fixture.invalid", "--api-key-stdin", "login", "--no-save-key"],
+        input="fixture-key\n",
+    )
+    assert result.exit_code == 0, result.output
+    connection._project_api._get_project.assert_called_once_with("solo")
+    assert "solo" in result.output
+
+
+def test_login_in_pod_refuses_unverified_external_credentials(tmp_home, monkeypatch):
+    endpoint = "https://mounted.invalid/hopsworks-api/api"
+    enter_pod(monkeypatch, tmp_home, endpoint, project="mounted")
+    connect = mock.Mock()
+    monkeypatch.setattr(hopsworks, "login", connect)
+    result = CliRunner().invoke(
+        cli,
+        ["--host", "another.invalid", "--api-key-stdin", "login"],
+        input="fixture-key\n",
+    )
+    assert result.exit_code == 1
+    assert "mounted" in result.output
+    connect.assert_not_called()
+    assert not (tmp_home / ".hops.toml").exists()
+
+
+@pytest.mark.parametrize(
+    ("flag", "env", "expected"),
+    [("--verify", "false", True), ("--no-verify", "true", False)],
+)
+def test_explicit_tls_reaches_connection(
+    tmp_home, monkeypatch, make_connection, flag, env, expected
+):
+    monkeypatch.setenv("HOPSWORKS_HOSTNAME_VERIFICATION", env)
+    make_connection.return_value._project_api._get_project.return_value = _project(
+        "desk"
+    )
+    result = CliRunner().invoke(
+        cli,
+        [
+            "--host",
+            "fixture.invalid",
+            "--api-key-stdin",
+            "--project",
+            "desk",
+            flag,
+            "login",
+            "--no-save-key",
+        ],
+        input="fixture-key\n",
+    )
+    assert result.exit_code == 0, result.output
+    assert make_connection.call_args.kwargs["hostname_verification"] is expected
+    assert os.environ["HOPSWORKS_HOSTNAME_VERIFICATION"] == env
+
+
+def test_unverified_certificate_points_to_the_cli_flag(
+    tmp_home, monkeypatch, make_connection
+):
+    from requests.exceptions import SSLError
+
+    make_connection.side_effect = SSLError("certificate verify failed")
+    result = CliRunner().invoke(
+        cli,
+        ["--host", "fixture.invalid", "--api-key-stdin", "--project", "desk"]
+        + ["--verify", "login", "--no-save-key"],
+        input="fixture-key\n",
+    )
+    assert result.exit_code == 1, result.output
+    assert "certificate verify failed" in result.output
+    assert "--no-verify" in result.output
+    assert "HOPSWORKS_HOSTNAME_VERIFICATION" not in result.output
+
+
+def test_plain_login_in_pod_uses_mounted_project_without_saving(tmp_home, monkeypatch):
+    endpoint = "https://mounted.invalid:443/hopsworks-api/api"
+    enter_pod(monkeypatch, tmp_home, endpoint, project="desk")
+    connected = mock.Mock()
+    connected.name = "desk"
+    connect = mock.Mock(return_value=connected)
+    monkeypatch.setattr(hopsworks, "login", connect)
+    result = CliRunner().invoke(cli, ["login", "--host", "mounted.invalid"])
+    assert result.exit_code == 0, result.output
+    connect.assert_called_once_with(
+        engine="python", hostname_verification=False, project="desk"
+    )
+    assert "mounted.invalid" in result.output
+    assert "desk" in result.output
+    assert not (tmp_home / ".hops.toml").exists()

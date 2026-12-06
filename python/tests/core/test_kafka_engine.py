@@ -16,6 +16,7 @@
 import importlib
 import io
 import json
+import sys
 import time
 from datetime import datetime, timezone
 
@@ -1238,27 +1239,77 @@ class TestKafkaEngine:
         )
         assert decoded["observed_at"] == expected
 
-    def test_encode_row_nullable_boolean_column(self):
-        # A "boolean" column with a hole in it yields numpy.bool_ from itertuples, which
-        # avro matched to no branch of ["null", "boolean"], so the whole insert failed.
+    @pytest.mark.parametrize("fast", [True, False], ids=["fastavro", "avro"])
+    def test_complex_feature_writer_takes_naive_times_inside_as_utc(
+        self, monkeypatch, fast
+    ):
+        # fastavro would write a naive datetime in the local time zone, and Apache Avro writes none.
+        fastavro = pytest.importorskip("fastavro")
+        monkeypatch.setattr(kafka_engine, "HAS_FAST_AVRO", fast)
+        if not fast:
+            pytest.importorskip("avro.io")
+            pytest.importorskip("avro.schema")
+            monkeypatch.setattr(kafka_engine, "HAS_AVRO", True)
+            monkeypatch.setattr(
+                kafka_engine, "avro", sys.modules["avro"], raising=False
+            )
+        schema = [
+            "null",
+            {
+                "type": "array",
+                "items": ["null", {"type": "long", "logicalType": "timestamp-micros"}],
+            },
+        ]
+        writer = kafka_engine._complex_feature_writer(json.dumps(schema))
+
+        with io.BytesIO() as outf:
+            writer([datetime(2024, 1, 2, 10), None], outf)
+            encoded = outf.getvalue()
+
+        decoded = fastavro.schemaless_reader(
+            io.BytesIO(encoded), fastavro.parse_schema(schema)
+        )
+        assert decoded == [datetime(2024, 1, 2, 10, tzinfo=timezone.utc), None]
+
+    @pytest.mark.parametrize("fast", [True, False], ids=["fastavro", "avro"])
+    @pytest.mark.parametrize(
+        "avro_type, dtype, values",
+        [
+            ("boolean", "boolean", [True, None, False]),
+            ("long", "Int64", [12, None, -3]),
+            ("float", "Float32", [1.5, None, -2.0]),
+        ],
+    )
+    def test_encode_row_nullable_column(
+        self, monkeypatch, fast, avro_type, dtype, values
+    ):
+        # A nullable column yields NumPy scalars from itertuples, which avro matched to
+        # no branch of ["null", ...], so the whole insert failed.
         pd = pytest.importorskip("pandas")
         fastavro = pytest.importorskip("fastavro")
+        monkeypatch.setattr(kafka_engine, "HAS_FAST_AVRO", fast)
+        if not fast:
+            # The module imports Apache Avro only where fastavro is missing.
+            pytest.importorskip("avro.io")
+            pytest.importorskip("avro.schema")
+            monkeypatch.setattr(kafka_engine, "HAS_AVRO", True)
+            monkeypatch.setattr(
+                kafka_engine, "avro", sys.modules["avro"], raising=False
+            )
         schema = {
             "type": "record",
             "name": "row",
-            "fields": [{"name": "passed", "type": ["null", "boolean"]}],
+            "fields": [{"name": "value", "type": ["null", avro_type]}],
         }
         writer = kafka_engine._get_encoder_func(json.dumps(schema))
-        frame = pd.DataFrame(
-            {"passed": pd.Series([True, None, False]).astype("boolean")}
-        )
+        frame = pd.DataFrame({"value": pd.Series(values).astype(dtype)})
 
         decoded = [
             fastavro.schemaless_reader(
                 io.BytesIO(kafka_engine._encode_row({}, writer, row._asdict())),
                 fastavro.parse_schema(schema),
-            )["passed"]
+            )["value"]
             for row in frame.itertuples(index=False)
         ]
 
-        assert decoded == [True, None, False]
+        assert decoded == values

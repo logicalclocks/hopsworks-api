@@ -30,7 +30,10 @@ def context_cmd(ctx: click.Context) -> None:
     project = session.get_project(ctx)
     fs = project.get_feature_store()
 
-    fgs = _safe(lambda: fs.get_feature_groups(), default=[])
+    # The plain listing leaves out the features this summary shows; one request expands them.
+    fgs = _safe(
+        lambda: fs._feature_group_api._get_all(fs.id, with_features=True), default=[]
+    )
     fvs = _safe(lambda: fv_cmd._list_feature_views(fs), default=[])
     jobs = _safe(lambda: project.get_job_api().get_jobs(), default=[])
     models = _safe(lambda: model_cmd._list_models(project), default=[])
@@ -52,7 +55,7 @@ def context_cmd(ctx: click.Context) -> None:
                         "id": item.get("id"),
                         "name": item.get("name"),
                         "version": item.get("version"),
-                        "labels": item.get("labels"),
+                        "labels": _view_labels(item),
                         "description": item.get("description"),
                     }
                     for item in fvs
@@ -85,6 +88,14 @@ def context_cmd(ctx: click.Context) -> None:
         return
 
     _render_markdown(project, fs, fgs, fvs, jobs, models, deployments)
+
+
+def _view_labels(view: dict[str, Any]) -> list[str]:
+    return view.get("labels") or [
+        feature["name"]
+        for feature in view.get("features") or []
+        if feature.get("label") and feature.get("name")
+    ]
 
 
 def _render_markdown(
@@ -126,7 +137,7 @@ def _render_markdown(
         desc = item.get("description") or ""
         if desc:
             out(f"{desc}\n")
-        labels = item.get("labels") or []
+        labels = _view_labels(item)
         if labels:
             out("Labels: " + ", ".join(labels) + "\n")
         out("\n")

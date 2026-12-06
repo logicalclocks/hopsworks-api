@@ -30,6 +30,7 @@ code already gone goes straight to the entry.
 from __future__ import annotations
 
 import contextlib
+import errno
 import fnmatch
 import json
 import os
@@ -39,12 +40,14 @@ import subprocess
 import time
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
+from hopsworks.cli import system_doc
 from hopsworks_common.core import ontology_api
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
     from pathlib import Path
 
 
@@ -66,13 +69,8 @@ _MADE_BY = re.compile(r"(?<![\w-])ontology system ([^\s;]+); term ")
 class Asset:
     """One thing to delete.
 
-    `version` None means every version; with `owned_by`, only what the
-    description names that system in (for a feature group without a version,
-    every version whose description does). A job named `<slug>-*` means every
-    job with that prefix, and a feature group name with a `*` every group
-    whose name it matches (such as the ones a system creates while it runs)
-    whose description names `owned_by` and that no other system's
-    system.yaml or slug claims.
+    `version` None means every version; with `owned_by`, only what the description names that system in (for a feature group without a version, every version whose description does).
+    A job named `<slug>-*` means every job with that prefix except the names in `excluded_jobs`, and a feature group name with a `*` every group whose name it matches (such as the ones a system creates while it runs) whose description names `owned_by` and that no other system's system.yaml or slug claims.
     A group whose description carries the `ontology system <slug>; term <id>`
     phrase is that system's alone (`made_by`).
     An ontology system's recorded semantic project carries its id in
@@ -87,6 +85,7 @@ class Asset:
     owned_by: str | None = None
     record: str | None = None
     id: int | None = None
+    excluded_jobs: frozenset[str] = frozenset()
 
     def __str__(self) -> str:
         if self.kind == "job" and self.name.endswith("-*"):
@@ -127,6 +126,20 @@ _GENERATED = {"dbt_project.yml", "models/time_spine.yml", "models/generated.yml"
 _DRAFTED = "models/drafted/"
 # The environment ontology systems share when the image does not ship the pinned app.
 _SHARED_ENV = "ontology-"
+
+# What another system can use without carrying the owner's name.
+SHARED_KINDS = frozenset(
+    {
+        "feature group",
+        "feature view",
+        "data source",
+        "mount",
+        "time spine",
+        "catalog",
+        "shared environment",
+        "semantic project",
+    }
+)
 
 
 def _walk(node: Any, path: tuple = ()):
@@ -338,9 +351,37 @@ def _ontology_records(doc: dict, slug: str) -> list[Asset]:
     return found
 
 
-def _references(doc: dict) -> set[tuple[str, str]]:
-    """The feature groups and feature views `doc` reads, including those it did not create, and the Trino catalogs and the shared environment it uses."""
-    found: set[tuple[str, str]] = set()
+def layer_outputs(doc: dict) -> set[Asset]:
+    """Collect the jobs, versioned tables and services recorded in an analytics layer.
+
+    Args:
+        doc: The layer's parsed system.yaml.
+
+    Returns:
+        The assets named by the layer.
+    """
+    from hopsworks.cli.commands import analytics
+
+    assets = {Asset("job", job["name"]) for job in analytics.layer_jobs(doc)}
+    assets.update(
+        Asset("feature group", table["name"], analytics.table_version(table))
+        for table in analytics.layer_tables(doc)
+    )
+    assets.update(Asset(kind, name) for kind, name in analytics.semantic_outputs(doc))
+    return assets
+
+
+def _references(doc: dict) -> set[Asset]:
+    """The assets the system names, including the feature groups and views it consumes, and the Trino catalogs and the shared environment it uses."""
+    found: set[Asset] = set()
+    groups: list[tuple[str, int | None]] = []
+    if doc.get("layer"):
+        found.update(layer_outputs(doc))
+        groups.extend(
+            (source["name"], _version(source.get("version")))
+            for source in doc.get("sources") or []
+            if isinstance(source, dict) and isinstance(source.get("name"), str)
+        )
 
     def names(value: Any):
         if isinstance(value, str):
@@ -348,25 +389,35 @@ def _references(doc: dict) -> set[tuple[str, str]]:
         elif isinstance(value, list):
             yield from (v for v in value if isinstance(v, str))
 
-    for _path, node in _walk(doc):
-        groups = list(names(node.get("feature_group")))
+    for path, node in _walk(doc):
+        version = _version(node.get("version"))
+        groups.extend((name, version) for name in names(node.get("feature_group")))
         for key in ("reads", "parents"):
-            groups.extend(names(node.get(key)))
+            groups.extend((name, None) for name in names(node.get(key)))
         if node.get("kind") == "feature_group" and isinstance(node.get("name"), str):
-            groups.append(node["name"])
-        # An ontology system lists the groups it mounted and its time spine under
-        # those kinds, and every other system reads them as feature groups.
-        for name in groups:
-            found.update(
-                {("feature group", name), ("mount", name), ("time spine", name)}
-            )
+            groups.append((node["name"], version))
         if isinstance(node.get("feature_view"), str):
-            found.add(("feature view", node["feature_view"]))
+            found.add(Asset("feature view", node["feature_view"]))
         if isinstance(node.get("catalog"), str):
-            found.add(("catalog", node["catalog"]))
+            found.add(Asset("catalog", node["catalog"]))
+        # A data source the system reads, whether it created it or reused it.
+        named_source = path[-1:] == ("connector",) or path == ("ingestion", "sources")
+        if named_source and isinstance(node.get("name"), str):
+            found.add(Asset("data source", node["name"]))
+        # An existing connector chosen as a data source is recorded by its name alone.
+        if path == ("requirements", "data_sources") and isinstance(
+            node.get("connector"), str
+        ):
+            found.add(Asset("data source", node["connector"]))
+    # An ontology system lists the groups it mounted and its time spine under those kinds, and every other system reads them as feature groups.
+    for name, version in groups:
+        found.update(
+            Asset(kind, name, version)
+            for kind in ("feature group", "mount", "time spine")
+        )
     env = (doc.get("env") or {}).get("name")
     if isinstance(env, str):
-        found.add(("shared environment", env))
+        found.add(Asset("shared environment", env))
     return found
 
 
@@ -386,32 +437,78 @@ def derives(name: str, slug: str) -> bool:
     return re.sub(r"[-_]", "", slug.lower()) in plain
 
 
+def unread(others: dict[str, dict | None]) -> list[str]:
+    """The other systems whose system.yaml cannot be read, so whatever they use is unknown.
+
+    Args:
+        others: Every other registered system's system.yaml, None where it cannot be read, by slug.
+
+    Returns:
+        Their slugs.
+    """
+    return [other for other, other_doc in others.items() if other_doc is None]
+
+
+def held_back(doc: dict, slug: str, others: dict[str, dict | None]) -> list[Asset]:
+    """The assets of the system `slug` that `plan` keeps only because another system's system.yaml cannot be read.
+
+    Args:
+        doc: The parsed system.yaml.
+        slug: The system.
+        others: Every other registered system's system.yaml, None where it cannot be read, by slug.
+
+    Returns:
+        The assets.
+    """
+    if not unread(others):
+        return []
+    claimed = claims(others)
+    return [
+        asset
+        for asset in inventory(doc, slug)
+        if asset.kind in SHARED_KINDS
+        and not _claim_owner(claimed, asset.kind, asset.name, asset.version)
+    ]
+
+
 def plan(
-    doc: dict, slug: str, others: dict[str, dict]
+    doc: dict, slug: str, others: dict[str, dict | None]
 ) -> tuple[list[Asset], list[str]]:
     """The assets to delete for the system `slug`, and why each one left out is kept.
 
     A system made from an example starts with the example's system.yaml, so its
     names alone do not prove it created an asset.
-    `others` maps every other registered system's slug to its system.yaml: what
-    any of them names is never deleted, and an asset whose name does not carry
-    `slug` is deleted only where its description names `slug`.
+    `others` maps every other registered system's slug to its system.yaml: what any of them names is never deleted, and an asset whose name does not carry `slug` is deleted only where its description names `slug`.
+    While the system.yaml of another system cannot be read, nothing it could use is deleted, such as a feature group, feature view, data source or semantic project.
 
     Args:
         doc: The parsed system.yaml.
         slug: The system.
-        others: Every other registered system's system.yaml, by slug.
+        others: Every other registered system's system.yaml, None where it cannot be read, by slug.
 
     Returns:
         The assets to delete, and a line for each asset kept.
     """
     claimed = claims(others)
+    unknown = ", ".join(unread(others))
     assets: list[Asset] = []
     kept: list[str] = []
     for asset in inventory(doc, slug):
-        owner = claimed.get((asset.kind, asset.name))
+        owner = _claim_owner(claimed, asset.kind, asset.name, asset.version)
         if owner:
             kept.append(f"kept {asset}: {owner} names it too")
+        elif unknown and asset.kind in SHARED_KINDS:
+            kept.append(
+                f"kept {asset}: cannot read the system.yaml of {unknown}, which may use it"
+            )
+        elif asset.kind == "job" and asset.name.endswith("-*"):
+            prefix = asset.name[:-1]
+            excluded = frozenset(
+                name
+                for kind, name in claimed
+                if kind == "job" and name.startswith(prefix)
+            )
+            assets.append(replace(asset, excluded_jobs=excluded))
         elif asset.owned_by or asset.kind in _RECORDED or derives(asset.name, slug):
             assets.append(asset)
         else:
@@ -450,22 +547,53 @@ def require_data_owner(project: Any) -> None:
         )
 
 
-def claims(others: dict[str, dict]) -> dict[tuple[str, str], str]:
-    """What other systems create or read, as `(kind, name)` mapped to the first system naming it.
+def claims(
+    others: dict[str, dict | None],
+) -> dict[tuple[str, str], dict[int | None, str]]:
+    """Index the versions each system creates or reads.
 
     Args:
-        others: Every other registered system's system.yaml, by slug.
+        others: Every other registered system's system.yaml, None where it cannot be read, by slug.
 
     Returns:
         The claimed assets.
     """
-    claimed: dict[tuple[str, str], str] = {}
+    import click
+
+    claimed: dict[tuple[str, str], dict[int | None, str]] = {}
     for other, other_doc in others.items():
-        for asset in inventory(other_doc, other):
-            claimed.setdefault((asset.kind, asset.name), other)
-        for key in _references(other_doc):
-            claimed.setdefault(key, other)
+        if other_doc is None:
+            continue
+        try:
+            assets = [*inventory(other_doc, other), *_references(other_doc)]
+        except click.ClickException as exc:
+            raise click.ClickException(
+                f"Cannot verify the assets of {other}: {exc.message}"
+            ) from exc
+        for asset in assets:
+            # An asset with `owned_by` is found by its description, so it records no version to claim; a `*` pattern is still claimed, by name.
+            if (
+                asset.kind == "feature group"
+                and asset.owned_by
+                and "*" not in asset.name
+            ):
+                continue
+            versions = claimed.setdefault((asset.kind, asset.name), {})
+            versions.setdefault(asset.version, other)
     return claimed
+
+
+def _claim_owner(
+    claimed: dict[tuple[str, str], dict[int | None, str]],
+    kind: str,
+    name: str,
+    version: int | None = None,
+) -> str | None:
+    """Find a registered owner whose claim overlaps the requested deletion."""
+    versions = claimed.get((kind, name), {})
+    if version is None:
+        return next(iter(versions.values()), None)
+    return versions.get(version) or versions.get(None)
 
 
 def _stem(slug: str) -> str:
@@ -489,15 +617,16 @@ def made_by(description: str | None) -> str | None:
 
 
 def group_claimant(
-    claimed: dict[tuple[str, str], str],
+    claimed: dict[tuple[str, str], dict[int | None, str]],
     other_slugs: tuple[str, ...],
     slug: str,
     name: str,
     description: str | None = None,
+    version: int | None = None,
 ) -> str | None:
     """The other system that claims the feature group `name`, or None when the system `slug` may delete it.
 
-    Another system claims it when its system.yaml names it exactly.
+    Another system claims it when its system.yaml names it exactly, in that version or every version.
     Otherwise a group whose description names its maker (`made_by`) is that system's alone, whatever its name.
     Otherwise another system claims it when its system.yaml names it with a
     `*` pattern, or when its slug starts the name and extends `slug`:
@@ -512,23 +641,28 @@ def group_claimant(
         slug: The system deleting the group.
         name: The feature group's name.
         description: The feature group's description.
+        version: The feature group's version, None for every version.
 
     Returns:
         The other system's slug.
     """
-    if ("feature group", name) in claimed:
-        return claimed[("feature group", name)]
+    named = _claim_owner(claimed, "feature group", name, version)
+    if named:
+        return named
     maker = made_by(description)
     if maker is not None:
         return None if maker == slug else maker
     own = _stem(slug)
-    for (kind, pattern), other in claimed.items():
-        if kind != "feature group" or not fnmatch.fnmatchcase(name, pattern):
+    for (kind, pattern), versions in claimed.items():
+        if kind != "feature group" or "*" not in pattern:
             continue
-        theirs = _stem(other)
-        shorter = theirs != own and own.startswith(theirs)
-        if not (shorter and name.startswith(own)):
-            return other
+        if not fnmatch.fnmatchcase(name, pattern):
+            continue
+        for other in versions.values():
+            theirs = _stem(other)
+            shorter = theirs != own and own.startswith(theirs)
+            if not (shorter and name.startswith(own)):
+                return other
     for other in other_slugs:
         if _stem(other).startswith(own) and name.startswith(_stem(other)):
             return other
@@ -554,10 +688,12 @@ def _missing(exc: Exception) -> bool:
 class Deleter:
     """Deletes assets of one project; each call returns "deleted", "gone" or why it kept the asset, or raises."""
 
-    def __init__(self, project: Any, others: dict[str, dict] | None = None) -> None:
+    def __init__(
+        self, project: Any, others: dict[str, dict | None] | None = None
+    ) -> None:
         self.project = project
         # Every other registered system's system.yaml, by slug; one whose code
-        # this terminal cannot read is empty, so only its slug protects its assets.
+        # this terminal cannot read is None, so only its slug protects its assets.
         self.other_slugs = tuple(others or {})
         self.claimed = claims(others or {})
         self._fs = None
@@ -613,7 +749,7 @@ class Deleter:
 
     def _job(self, asset: Asset) -> str:
         if asset.name.endswith("-*"):
-            return self._jobs_named(asset.name[:-1])
+            return self._jobs_named(asset.name[:-1], asset.excluded_jobs)
         job = self._job_named(asset.name)
         if job is None:
             return "gone"
@@ -676,11 +812,12 @@ class Deleter:
                 return found
         return None
 
-    def _jobs_named(self, prefix: str) -> str:
+    def _jobs_named(self, prefix: str, excluded: frozenset[str]) -> str:
         jobs = [
             j
             for j in self.project.get_job_api().get_jobs() or []
             if j.name.startswith(prefix)
+            and j.name not in excluded
             # `churn-example-v2-train` is churn-example-v2's, not churn-example's.
             and not any(
                 j.name.startswith(f"{o}-")
@@ -743,19 +880,27 @@ class Deleter:
         """Delete the groups a pattern matched that name `asset.owned_by` in their description and that no other system claims."""
         if not asset.owned_by:
             return f"kept {asset}: a pattern deletes only the groups whose description names their system"
-        theirs: dict[str, str] = {}
+        theirs: dict[tuple[str, int], str] = {}
         for g in groups:
             description = getattr(g, "description", None)
             other = group_claimant(
-                self.claimed, self.other_slugs, asset.owned_by, g.name, description
+                self.claimed,
+                self.other_slugs,
+                asset.owned_by,
+                g.name,
+                description,
+                g.version,
             )
             if other:
                 why = "made it" if made_by(description) == other else "names it"
-                theirs[g.name] = f"{other} {why}"
-        outcome = self._each(asset, [g for g in groups if g.name not in theirs])
+                theirs[(g.name, g.version)] = f"{other} {why}"
+        outcome = self._each(
+            asset, [g for g in groups if (g.name, g.version) not in theirs]
+        )
         if theirs:
             outcome += "; kept " + ", ".join(
-                f"{name} ({why})" for name, why in sorted(theirs.items())
+                f"{name} v{version} ({why})"
+                for (name, version), why in sorted(theirs.items())
             )
         return outcome
 
@@ -772,7 +917,7 @@ class Deleter:
                 found.root_path
             ) != ontology_api._project_relative(asset.record):
                 return f"kept {asset}: its root is now {found.root_path}"
-            layer.delete_project(found.name)
+            layer._delete_by_id(found.id)
             return "deleted"
         marker = f"/{asset.owned_by}/semantic/"
         mine = [
@@ -781,7 +926,7 @@ class Deleter:
             if fnmatch.fnmatchcase(p.name, asset.name) and marker in (p.root_path or "")
         ]
         for found in mine:
-            layer.delete_project(found.name)
+            layer._delete_by_id(found.id)
         return "deleted" if mine else "gone"
 
     def _time_spine(self, asset: Asset) -> str:
@@ -1000,11 +1145,127 @@ def repo_of(doc: dict) -> tuple[str, str, str] | None:
         The repository.
     """
     repo = (doc.get("system") or {}).get("repo") or {}
-    url = str(repo.get("url") or "")
-    found = re.match(
-        r"^(?:https://|git@)([^/:]+)[/:]([^/]+)/([^/]+?)(?:\.git)?/?$", url
-    )
-    return (found.group(1), found.group(2), found.group(3)) if found else None
+    return git_repository(str(repo.get("url") or ""))
+
+
+def _ssh_authority(host: str, port: int | None, user: str | None) -> str:
+    """Resolve the checkout's SSH alias without connecting to the remote."""
+    import click
+
+    if shutil.which("ssh"):
+        destination = f"{user}@{host}" if user else host
+        args = ["ssh", "-G"]
+        if port is not None:
+            args.extend(["-p", str(port)])
+        try:
+            config = subprocess.run(
+                [*args, "--", destination],
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                check=True,
+                timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise click.ClickException(
+                f"Cannot resolve the SSH configuration for {host}."
+            ) from exc
+        options = {}
+        for line in config.stdout.splitlines():
+            key, separator, value = line.partition(" ")
+            if separator:
+                options[key] = value
+        host = options.get("hostname", host).lower()
+        if port is None and options.get("port", "").isdecimal():
+            port = int(options["port"])
+    if host == "ssh.github.com":
+        # GitHub's SSH service for networks that block port 22, on port 443.
+        return "github.com"
+    # An SSH service on a custom port does not determine an HTTPS API endpoint.
+    return host if port in (None, 22) else f"ssh://{host}:{port}"
+
+
+def _is_plain_segment(part: str) -> bool:
+    """Whether `part` can be an owner or repository name: no empty, `.` or `..` path segment."""
+    return bool(re.fullmatch(r"[\w.-]+", part)) and part not in {".", ".."}
+
+
+def git_repository(url: str) -> tuple[str, str, str] | None:
+    """Parse the repository identity from an HTTPS or SSH Git remote.
+
+    Args:
+        url: The Git remote URL.
+
+    Returns:
+        The host, owner and repository name, or None for an unsupported URL.
+    """
+    scp = re.fullmatch(r"git@([\w.-]+):(.+)", url)
+    if scp:
+        url = f"ssh://git@{scp[1]}/{scp[2]}"
+    try:
+        parsed = urlsplit(url)
+        host, port = parsed.hostname, parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme not in {"https", "ssh"} or not host:
+        return None
+    if parsed.query or parsed.fragment:
+        return None
+    parts = parsed.path.strip("/").removesuffix(".git").split("/")
+    if len(parts) != 2 or not all(_is_plain_segment(part) for part in parts):
+        return None
+    owner, name = parts
+    if parsed.scheme == "ssh":
+        if not re.fullmatch(r"[\w][\w.-]*", host):
+            return None
+        if parsed.username and not re.fullmatch(r"[\w.-]+", parsed.username):
+            return None
+        host = _ssh_authority(host, port, parsed.username)
+    elif port not in (None, 443):
+        host = f"{host}:{port}"
+    return host, owner, name
+
+
+def _folded(identity: tuple[str, str, str]) -> tuple[str, ...]:
+    return tuple(part.lower() for part in identity)
+
+
+def same_repository(
+    left: tuple[str, str, str] | None, right: tuple[str, str, str] | None
+) -> bool:
+    """Whether two parsed remotes name the same repository.
+
+    github.com ignores the case of owner and repository names; another host, such as a self-hosted Git server, may not.
+
+    Args:
+        left: A remote as `git_repository` parses it.
+        right: Another remote as `git_repository` parses it.
+
+    Returns:
+        Whether they are the same repository.
+    """
+    if left is None or right is None:
+        return False
+    if left[0] == "github.com":
+        return _folded(left) == _folded(right)
+    return left == right
+
+
+def may_be_same_repository(
+    left: tuple[str, str, str] | None, right: tuple[str, str, str] | None
+) -> bool:
+    """Whether two parsed remotes may name the same repository, as on a host that ignores case, such as GitHub Enterprise Server.
+
+    For keeping what another system may use.
+
+    Args:
+        left: A remote as `git_repository` parses it.
+        right: Another remote as `git_repository` parses it.
+
+    Returns:
+        Whether they may be the same repository.
+    """
+    return left is not None and right is not None and _folded(left) == _folded(right)
 
 
 def _github(host: str, method: str, route: str) -> tuple[int, Any]:
@@ -1013,7 +1274,8 @@ def _github(host: str, method: str, route: str) -> tuple[int, Any]:
         done = subprocess.run(
             ["gh", "api", "--hostname", host, "-X", method, "-i", route],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         head, _, body = done.stdout.partition("\r\n\r\n")
@@ -1027,7 +1289,8 @@ def _github(host: str, method: str, route: str) -> tuple[int, Any]:
             ["git", "credential", "fill"],
             input=f"protocol=https\nhost={host}\n\n",
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         ).stdout
         token = dict(
@@ -1074,15 +1337,93 @@ def _git(
         ["git", *helper, *args],
         cwd=directory if directory and directory.is_dir() else None,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=120,
         check=False,
         env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
     )
 
 
+def _peer_branches(
+    found: tuple[str, str, str], peers: Iterable[tuple[str, dict]]
+) -> set[str | None]:
+    """The branches other systems in the repository `found` record, with None for one that records no branch."""
+    branches: set[str | None] = set()
+    for origin, peer in peers:
+        # A peer whose system.yaml cannot be read counts by its registered origin.
+        known = peer or {}
+        record = (known.get("system") or known.get("layer") or {}).get("repo") or {}
+        if may_be_same_repository(git_repository(str(record.get("url") or "")), found):
+            branches.add(record.get("branch") or None)
+        elif may_be_same_repository(git_repository(origin), found):
+            branches.add(None)
+    return branches
+
+
+def _remote_for(doc: dict, found: tuple[str, str, str], directory: Path | None) -> str:
+    """The remote of the repository `found`: the directory's origin, unless it names another repository, such as a fork."""
+    remote = ""
+    if directory is not None:
+        remote = _git(directory, "remote", "get-url", "origin").stdout.strip()
+    # Git resolves an origin this parser does not understand, so it is used as is.
+    if remote:
+        parsed = git_repository(remote)
+        if parsed is None or same_repository(parsed, found):
+            return remote
+    return _recorded_remote(doc, found)
+
+
+def _recorded_remote(doc: dict, found: tuple[str, str, str]) -> str:
+    """The remote of the repository `found`, as system.yaml records it."""
+    host, owner, name = found
+    if host.startswith("ssh://"):
+        return doc["system"]["repo"]["url"]
+    return f"https://{host}/{owner}/{name}.git"
+
+
+def _branches(
+    directory: Path | None, remote: str, found: tuple[str, str, str]
+) -> list[str] | None:
+    """The branches of `remote`, None when the repository is gone."""
+    host, owner, name = found
+    listed = _git(directory, "ls-remote", "--heads", remote, host=host)
+    if listed.returncode != 0:
+        if re.search(r"not found|does not exist", listed.stderr, re.IGNORECASE):
+            return None
+        raise RuntimeError(f"could not read {owner}/{name}: {listed.stderr.strip()}")
+    return [
+        line.split("refs/heads/", 1)[1]
+        for line in listed.stdout.splitlines()
+        if "refs/heads/" in line
+    ]
+
+
+def _is_within(branch: str, parent: str) -> bool:
+    return branch == parent or branch.startswith(f"{parent}/")
+
+
+def _own_branches(branches: list[str], own: str, peer_branches: set) -> list[str]:
+    """The `hops/` branches the build cut: `own` and those under it, but none under another system's branch."""
+    if not own:
+        return []
+    mine = []
+    for branch in branches:
+        if not branch.startswith("hops/") or not _is_within(branch, own):
+            continue
+        if any(_is_within(branch, parent) for parent in peer_branches):
+            continue
+        mine.append(branch)
+    return mine
+
+
 def delete_repo(
-    doc: dict, slug: str, project: str, directory: Path | None = None
+    doc: dict,
+    slug: str,
+    project: str,
+    directory: Path | None = None,
+    *,
+    peers: Iterable[tuple[str, dict]] = (),
 ) -> str:
     """Delete the system's GitHub repository, or only its branch when the repository holds more.
 
@@ -1101,6 +1442,7 @@ def delete_repo(
         slug: The system.
         project: The project's name.
         directory: The system's directory, for its git remote.
+        peers: The registered origins and system.yaml files of other systems in the project.
 
     Returns:
         The outcome.
@@ -1112,33 +1454,33 @@ def delete_repo(
     if found is None:
         return "gone"
     host, owner, name = found
-    remote = ""
-    if directory is not None:
-        remote = _git(directory, "remote", "get-url", "origin").stdout.strip()
-    remote = remote or f"https://{host}/{owner}/{name}.git"
-    listed = _git(directory, "ls-remote", "--heads", remote, host=host)
-    if listed.returncode != 0:
-        if re.search(r"not found|does not exist", listed.stderr, re.IGNORECASE):
-            return "gone"
-        raise RuntimeError(f"could not read {owner}/{name}: {listed.stderr.strip()}")
-    branches = [
-        line.split("refs/heads/", 1)[1]
-        for line in listed.stdout.splitlines()
-        if "refs/heads/" in line
-    ]
+    peer_branches = _peer_branches(found, peers)
     own = str(((doc.get("system") or {}).get("repo") or {}).get("branch") or "")
+    if None in peer_branches or own in peer_branches:
+        return f"kept {owner}/{name}; another registered system shares the repository and may use its branches"
+    # GitHub repository names are case-insensitive, and a project name may have capitals.
+    alone = re.fullmatch(
+        rf"hops-{re.escape(slug)}(-{re.escape(project)}(-\d+)?)?",
+        name,
+        re.IGNORECASE,
+    )
+    remote = _remote_for(doc, found, directory)
+    branches = _branches(directory, remote, found)
+    if branches is None:
+        return "gone"
     # Only branches the build cut are ever deleted: an example that works on
     # the default branch deletes its repository or nothing.
-    mine = [
-        b
-        for b in branches
-        if b.startswith("hops/") and own and (b == own or b.startswith(f"{own}/"))
-    ]
+    mine = _own_branches(branches, own, peer_branches)
     others = [b for b in branches if b.startswith("hops/") and b not in mine]
-    alone = re.fullmatch(
-        rf"hops-{re.escape(slug)}(-{re.escape(project)}(-\d+)?)?", name
-    )
-    if others or not alone:
+    if alone and not peer_branches and not others and git_repository(remote) is None:
+        # An origin this parser cannot read, such as a local mirror, may lack branches the recorded repository holds, so that repository decides.
+        remote = _recorded_remote(doc, found)
+        branches = _branches(directory, remote, found)
+        if branches is None:
+            return "gone"
+        mine = _own_branches(branches, own, peer_branches)
+        others = [b for b in branches if b.startswith("hops/") and b not in mine]
+    if peer_branches or others or not alone:
         if not mine:
             if own in branches:
                 return (
@@ -1150,8 +1492,16 @@ def delete_repo(
             raise RuntimeError(
                 f"could not delete {', '.join(mine)}: {pushed.stderr.strip()}"
             )
-        why = "holds other builds" if others else f"is not named hops-{slug}"
+        why = (
+            "holds other builds"
+            if others or peer_branches
+            else f"is not named hops-{slug}"
+        )
         return f"deleted {', '.join(mine)}; kept {owner}/{name}, which {why}"
+    if host.startswith("ssh://"):
+        raise RuntimeError(
+            "Cannot determine the GitHub API host from a nonstandard SSH port."
+        )
     status, _ = _github(host, "DELETE", f"repos/{owner}/{name}")
     if status == 404:
         return "gone"
@@ -1176,8 +1526,43 @@ def delete_code(directory: Path | None) -> str:
     """
     if directory is None or not directory.exists():
         return "gone"
-    shutil.rmtree(directory)
+    # A removal that fails part way must leave the ownership record and, in a
+    # checkout, the git remote that identifies the system, so it can be repeated,
+    # and the build lease, so no build starts writing into the directory meanwhile.
+    # Those go last, once nothing else is left, and system.yaml is written back if a last step fails.
+    last = [".git", "system.yaml", system_doc.LEASE]
+    spec = directory / "system.yaml"
+    recorded = spec.read_bytes()
+    mode = spec.stat().st_mode & 0o777
+    try:
+        for child in list(directory.iterdir()):
+            if child.name not in last:
+                _remove(child)
+        left = sorted({child.name for child in directory.iterdir()} - set(last))
+        if left:
+            raise OSError(
+                errno.ENOTEMPTY,
+                f"{directory} holds {', '.join(left)}, written while it was deleted",
+            )
+        for name in last:
+            _remove(directory / name)
+        directory.rmdir()
+    except OSError:
+        if directory.is_dir() and not spec.exists():
+            fd = os.open(spec, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode)
+            with os.fdopen(fd, "wb") as document:
+                document.write(recorded)
+        raise
     return "deleted"
+
+
+def _remove(path: Path) -> None:
+    """Delete a file, link or directory tree, if it is there."""
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    else:
+        with contextlib.suppress(FileNotFoundError):
+            path.unlink()
 
 
 # endregion

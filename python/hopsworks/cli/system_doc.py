@@ -514,6 +514,39 @@ def release(directory: Path, token: str | None = None) -> bool:
     return True
 
 
+@contextlib.contextmanager
+def holding(directory: Path) -> Iterator[str]:
+    """Hold the build lease of the system in `directory` for the block, and give its token.
+
+    A lease adopted from `HOPS_LEASE_TOKEN` stays with the caller that holds it.
+
+    Args:
+        directory: The system's directory.
+
+    Returns:
+        A context manager that gives the lease's token while its block runs.
+
+    Raises:
+        LeaseHeld: another invocation holds a lease that has not expired.
+    """
+    token = acquire(directory)["token"]
+    try:
+        yield token
+    finally:
+        release_acquired(directory, token)
+
+
+def release_acquired(directory: Path, token: str) -> None:
+    """Give up the build lease `acquire` gave, unless it was adopted from `HOPS_LEASE_TOKEN`: that one stays with the caller that holds it.
+
+    Args:
+        directory: The system's directory.
+        token: The token `acquire` gave.
+    """
+    if token != os.environ.get(TOKEN_ENV):
+        release(directory, token)
+
+
 def _held_message(directory: Path, held: dict) -> str:
     return (
         f"{directory.name} is being built by {held.get('owner', 'unknown')} "
