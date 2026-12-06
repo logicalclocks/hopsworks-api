@@ -213,6 +213,32 @@ def test_agent_create_invokes_deploy_agent(mock_project, tmp_path):
     assert kwargs["resources"] is None
 
 
+def test_agent_create_prints_the_restart_notice_once_on_its_success_line(
+    mock_project, tmp_path
+):
+    import warnings
+
+    notice = "The deployment restarts: the project's compute quota has no room."
+    ms = mock.MagicMock()
+    created = _agent_mock("entry")
+    created._notice = notice
+
+    def deploy(**_kwargs):
+        warnings.warn(notice, stacklevel=2)
+        return created
+
+    ms.deploy_agent.side_effect = deploy
+    mock_project.get_model_serving.return_value = ms
+    entry = tmp_path / "entry.py"
+    entry.write_text("def predict(x):\n    return x\n")
+
+    result = CliRunner().invoke(cli, ["agent", "create", str(entry)])
+
+    assert result.exit_code == 0, result.output
+    assert f"Created agent entry. {notice}" in result.output
+    assert result.output.count("The deployment restarts") == 1
+
+
 def test_agent_create_sets_a_memory_limit(mock_project, tmp_path):
     ms = mock.MagicMock()
     ms.deploy_agent.return_value = _agent_mock("entry")
