@@ -970,17 +970,23 @@ def test_ctrl_c_stops_the_wait_for_the_topic_metadata():
     assert time.monotonic() - started < 2
 
 
+# Built in the test: pandas 1 cannot hold these columns, and parameters are made at collection.
 @pytest.mark.parametrize(
-    "column",
+    "make_column",
     [
-        pd.Series(np.array(["10000-01-01"], dtype="datetime64[s]")),
-        pd.Series(np.array(["0000-12-31"], dtype="datetime64[s]")),
-        pd.Series(pd.arrays.ArrowExtensionArray(pa.array([2_932_897], pa.date32()))),
+        lambda: pd.Series(np.array(["10000-01-01"], dtype="datetime64[s]")),
+        lambda: pd.Series(np.array(["0000-12-31"], dtype="datetime64[s]")),
+        lambda: pd.Series(
+            pd.arrays.ArrowExtensionArray(pa.array([2_932_897], pa.date32()))
+        ),
     ],
     ids=["after 9999", "before 0001", "arrow date after 9999"],
 )
 @pytest.mark.parametrize("key", [False, True], ids=["feature", "primary key"])
-def test_native_rows_leave_datetimes_python_cannot_hold_to_the_row_loop(column, key):
+def test_native_rows_leave_datetimes_python_cannot_hold_to_the_row_loop(
+    make_column, key
+):
+    column = make_column()
     avro_type = DATE if isinstance(column.dtype, pd.ArrowDtype) else TIMESTAMP
     fg = _feature_group({"id": "long", "t": avro_type}, ["t"] if key else ["id"])
     df = pd.DataFrame({"id": [1], "t": column})
