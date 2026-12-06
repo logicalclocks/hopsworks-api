@@ -240,10 +240,11 @@ jobs:
           cargo clippy --manifest-path rust/Cargo.toml --features python --all-targets -- -D warnings
           cargo test --manifest-path rust/Cargo.toml
 
-      - name: Install dependencies and hopsworks-native
+      - name: Install dependencies, and hopsworks-native as hopsworks_common._native
         run: |
           uv sync --extra dev --project python --reinstall-package hopsworks
-          uv pip install ./rust
+          cargo build --release --manifest-path rust/Cargo.toml --features python,pyo3/extension-module
+          cp rust/target/release/libhopsworks_native.so python/hopsworks_common/_native.abi3.so
 
       # The parity tests compare the native encoding with the fastavro loop of this commit.
       - name: Run the Kafka insert tests

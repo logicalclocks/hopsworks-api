@@ -35,9 +35,12 @@ use crate::PreparedRows;
 pub enum ProduceError {
     /// librdkafka refused the configuration; hopsworks-api produces with confluent-kafka instead.
     Config(String),
-    /// A row was not delivered, or librdkafka refused to produce it: the write is incomplete.
-    /// Carries librdkafka's error code, which confluent-kafka's `KafkaError.code()` gives.
+    /// A row was not delivered: the write is incomplete. Carries librdkafka's error code, which
+    /// confluent-kafka's `KafkaError.code()` gives.
     Delivery(String, Option<i32>),
+    /// librdkafka refused to produce a row, which confluent-kafka's `produce` raises itself
+    /// rather than through the delivery callback. The rows before it were produced.
+    Refused(String, Option<i32>),
     /// Rows were still undelivered when the flush timed out.
     Timeout(String),
     /// The progress callback asked to stop.
@@ -49,6 +52,7 @@ impl std::fmt::Display for ProduceError {
         match self {
             ProduceError::Config(message)
             | ProduceError::Delivery(message, _)
+            | ProduceError::Refused(message, _)
             | ProduceError::Timeout(message) => f.write_str(message),
             ProduceError::Stopped => f.write_str("stopped"),
         }
@@ -211,6 +215,7 @@ pub fn owned_headers(headers: &[(String, Vec<u8>)]) -> OwnedHeaders {
 // empty, so every wait here is kept short.
 const POLL_INTERVAL: Duration = Duration::from_millis(1);
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
+const METADATA_SLICE: Duration = Duration::from_millis(100);
 
 /// A producer for the online topic of one feature group.
 pub struct RowProducer {
@@ -225,11 +230,13 @@ impl RowProducer {
     /// its bootstrap connection once it has learnt the brokers, and a record produced to a topic it
     /// has not looked up yet waits for the next topic scan, a second later. A cluster that does not
     /// answer in time is left to fail the write as it would with confluent-kafka; the wait is no
-    /// longer than `message.timeout.ms`, which bounds the write with confluent-kafka.
+    /// longer than `message.timeout.ms`, which bounds the write with confluent-kafka. `progress`
+    /// is called during the wait and stops it by breaking.
     pub fn new(
         config: &[(String, String)],
         topic: &str,
         metadata_timeout: Duration,
+        progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
     ) -> Result<Self, ProduceError> {
         let client_config = client_config(config);
         let producer: BaseProducer<Deliveries> = client_config
@@ -240,10 +247,24 @@ impl RowProducer {
             .and_then(|ms| ms.parse::<u64>().ok())
             .filter(|ms| *ms > 0)
             .map(Duration::from_millis);
-        let _ = producer.client().fetch_metadata(
-            Some(topic),
-            message_timeout.map_or(metadata_timeout, |timeout| timeout.min(metadata_timeout)),
-        );
+        let deadline = Instant::now()
+            + message_timeout.map_or(metadata_timeout, |timeout| timeout.min(metadata_timeout));
+        // fetch_metadata cannot be interrupted, so it waits in slices short enough for a Ctrl-C.
+        loop {
+            let slice_start = Instant::now();
+            let slice = deadline
+                .saturating_duration_since(slice_start)
+                .min(METADATA_SLICE);
+            let fetched = producer.client().fetch_metadata(Some(topic), slice).is_ok();
+            if fetched || Instant::now() >= deadline {
+                break;
+            }
+            // An error librdkafka returns before the slice is up would otherwise spin.
+            std::thread::sleep(slice.saturating_sub(slice_start.elapsed()));
+            if progress(0).is_break() {
+                return Err(ProduceError::Stopped);
+            }
+        }
         Ok(Self {
             producer,
             topic: topic.to_string(),
@@ -350,7 +371,7 @@ impl RowProducer {
                     }
                 }
                 Err((error, _)) => {
-                    return Err(ProduceError::Delivery(
+                    return Err(ProduceError::Refused(
                         delivery_error(&error, &self.topic, None),
                         error_code(&error),
                     ));
@@ -457,7 +478,7 @@ mod tests {
 
     fn producer(cluster: &MockCluster<'_, impl ProducerContext>, topic: &str) -> RowProducer {
         let config = [("bootstrap.servers".to_string(), cluster.bootstrap_servers())];
-        RowProducer::new(&config, topic, Duration::from_secs(5)).unwrap()
+        RowProducer::new(&config, topic, Duration::from_secs(5), &mut no_progress).unwrap()
     }
 
     /// A consumed record: its key, payload and headers.
@@ -570,11 +591,12 @@ mod tests {
             ("bootstrap.servers".to_string(), cluster.bootstrap_servers()),
             ("message.max.bytes".to_string(), "1000".to_string()),
         ];
-        let producer = RowProducer::new(&config, "fg", Duration::from_secs(5)).unwrap();
+        let producer =
+            RowProducer::new(&config, "fg", Duration::from_secs(5), &mut no_progress).unwrap();
         let error = producer
             .produce("1", &[0; 2000], OwnedHeaders::new(), &mut no_progress)
             .unwrap_err();
-        let ProduceError::Delivery(message, code) = error else {
+        let ProduceError::Refused(message, code) = error else {
             panic!("{error:?}");
         };
         assert!(
@@ -591,7 +613,7 @@ mod tests {
             ("bootstrap.servers".to_string(), "127.0.0.1:1".to_string()),
             ("queue.buffering.max.messages".to_string(), "1".to_string()),
         ];
-        let producer = RowProducer::new(&config, "fg", Duration::ZERO).unwrap();
+        let producer = RowProducer::new(&config, "fg", Duration::ZERO, &mut no_progress).unwrap();
         producer
             .produce("1", b"a", OwnedHeaders::new(), &mut no_progress)
             .unwrap();
@@ -606,7 +628,7 @@ mod tests {
     #[test]
     fn refuses_a_configuration_librdkafka_refuses() {
         let config = [("compression.type".to_string(), "brotli".to_string())];
-        let error = RowProducer::new(&config, "fg", Duration::ZERO)
+        let error = RowProducer::new(&config, "fg", Duration::ZERO, &mut no_progress)
             .err()
             .unwrap();
         assert!(matches!(error, ProduceError::Config(_)), "{error:?}");
@@ -680,7 +702,7 @@ mod tests {
             ("bootstrap.servers".to_string(), "127.0.0.1:1".to_string()),
             ("message.timeout.ms".to_string(), "100".to_string()),
         ];
-        let producer = RowProducer::new(&config, "fg", Duration::ZERO).unwrap();
+        let producer = RowProducer::new(&config, "fg", Duration::ZERO, &mut no_progress).unwrap();
         producer
             .produce("1", b"row", OwnedHeaders::new(), &mut no_progress)
             .unwrap();
@@ -699,9 +721,26 @@ mod tests {
             ("message.timeout.ms".to_string(), "200".to_string()),
         ];
         let started = Instant::now();
-        RowProducer::new(&config, "fg", Duration::from_secs(10)).unwrap();
+        RowProducer::new(&config, "fg", Duration::from_secs(10), &mut no_progress).unwrap();
         assert!(
             started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn the_metadata_wait_stops_when_progress_breaks() {
+        let config = [("bootstrap.servers".to_string(), "127.0.0.1:1".to_string())];
+        let started = Instant::now();
+        let error = RowProducer::new(&config, "fg", Duration::from_secs(10), &mut |_| {
+            ControlFlow::Break(())
+        })
+        .err()
+        .unwrap();
+        assert!(matches!(error, ProduceError::Stopped), "{error:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
             "{:?}",
             started.elapsed()
         );

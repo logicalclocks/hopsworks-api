@@ -30,7 +30,14 @@ Installed with `uv sync --extra <name> ...`.
 
 ## hopsworks-native
 
-`rust/` builds `hopsworks-native`, a Rust extension (PyO3, maturin) released as its own distribution so that `hopsworks` stays pure Python.
+`rust/` builds `hopsworks-native`, a Rust extension (PyO3) that `hopsworks` imports as `hopsworks_common._native`, a private module of the package.
+A development build copies the library into the source tree, where an editable install finds it:
+
+```bash
+cargo build --release --manifest-path rust/Cargo.toml --features python,pyo3/extension-module
+cp rust/target/release/libhopsworks_native.so python/hopsworks_common/_native.abi3.so   # .dylib on macOS
+```
+
 When it is installed, `kafka_engine._native_rows` encodes the rows of a Kafka insert or online delete with it instead of with fastavro.
 Outside Windows its `KafkaProducer` produces them too, through the librdkafka it links (`kafka_engine._init_kafka_producer`), configured as confluent-kafka's producer would be; a configuration it cannot apply, such as a Python callback in `kafka_producer_config`, leaves the write to confluent-kafka.
 Building it needs cmake and perl besides a Rust toolchain and a C compiler, for librdkafka and OpenSSL.

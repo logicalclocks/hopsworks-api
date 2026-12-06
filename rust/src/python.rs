@@ -20,14 +20,14 @@ use pyo3::types::PyBytes;
 use crate::PreparedRows;
 
 pyo3::create_exception!(
-    hopsworks_native,
+    hopsworks_common._native,
     UnsupportedByRust,
     PyNotImplementedError,
     "The data or schema is outside what the native encoder reproduces byte for byte."
 );
 
 /// The encoded rows of one write, in chunks of `(payloads, keys)`.
-#[pyclass(module = "hopsworks_native")]
+#[pyclass(module = "hopsworks_common._native")]
 pub(crate) struct EncodedRows {
     pub(crate) rows: PreparedRows,
     chunk_rows: usize,
@@ -88,7 +88,9 @@ fn encode_rows(
     Ok(EncodedRows { rows, chunk_rows })
 }
 
+// Private to the hopsworks package: packaging/bundle.py places it at hopsworks_common/_native.
 #[pymodule]
+#[pyo3(name = "_native")]
 fn hopsworks_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(encode_rows, module)?)?;
     module.add_class::<EncodedRows>()?;
@@ -98,12 +100,18 @@ fn hopsworks_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     #[cfg(not(windows))]
     {
-        use crate::python_kafka::{KafkaDeliveryError, KafkaProducer, MockKafkaCluster};
+        use crate::python_kafka::{
+            KafkaDeliveryError, KafkaProducer, KafkaRefusedError, MockKafkaCluster,
+        };
         module.add_class::<KafkaProducer>()?;
         module.add_class::<MockKafkaCluster>()?;
         module.add(
             "KafkaDeliveryError",
             module.py().get_type::<KafkaDeliveryError>(),
+        )?;
+        module.add(
+            "KafkaRefusedError",
+            module.py().get_type::<KafkaRefusedError>(),
         )?;
     }
     Ok(())
