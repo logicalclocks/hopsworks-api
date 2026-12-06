@@ -445,36 +445,44 @@ def factory_run(
     create_system(ctx, definition, data, not no_launch)
 
 
-# Hopsworks' answer to registering a new system of a factory that needs Platform Intelligence where it is not set up.
+# Hopsworks' answer to registering a new system of a factory that needs Platform Intelligence where the project cannot use it.
 NEEDS_PLATFORM_INTELLIGENCE = 150132
 
 
-def _needs_platform_intelligence(name: str) -> str:
+def _needs_platform_intelligence(name: str, reason: str | None) -> str:
     return (
-        f"the factory {name} needs Platform Intelligence, which is not set up on this cluster: "
-        "a cluster administrator names a model of the LLM gateway in platform_intelligence_llm_model "
-        "(`hops datasource platform-intelligence` says whether it is on)"
+        f"the factory {name} needs Platform Intelligence, which this project cannot use: "
+        + (
+            reason
+            or "a cluster administrator sets the project's default LLM, or the cluster's, on the LLM gateway"
+        )
     )
 
 
-def _check_requires(name: str, spec: dict) -> None:
-    """Refuse a new system, before asking anything, of a factory that needs what the cluster does not offer.
+def _reason(refusal: str | None) -> str | None:
+    """The reason Hopsworks gave after the colon of its refusal, None when it gave none."""
+    _, _, reason = (refusal or "").partition(": ")
+    return reason.strip() or None
 
-    Where the cluster cannot say, Hopsworks decides when the system registers.
+
+def _check_requires(name: str, spec: dict) -> None:
+    """Refuse a new system, before asking anything, of a factory that needs what the project does not offer the caller.
+
+    Where Hopsworks cannot say, it decides when the system registers.
     """
     from hopsworks_common.client import exceptions
-    from hopsworks_common.core import variable_api
+    from hopsworks_common.core import factory_api
 
     if factory_spec.PLATFORM_INTELLIGENCE not in (spec.get("requires") or []):
         return
     try:
-        enabled = variable_api.VariableApi()._get_variable(
-            "platformIntelligenceEnabled"
-        )
+        availability = factory_api._platform_intelligence()
     except exceptions.RestAPIError:
         return
-    if str(enabled).strip().lower() != "true":
-        raise click.ClickException(_needs_platform_intelligence(name))
+    if availability.get("available") is not True:
+        raise click.ClickException(
+            _needs_platform_intelligence(name, availability.get("reason"))
+        )
 
 
 def _recorded(slug: str | None) -> Path | None:
@@ -1143,7 +1151,9 @@ def _create_own(
         else:
             system_file.unlink(missing_ok=True)
         if getattr(exc, "error_code", None) == NEEDS_PLATFORM_INTELLIGENCE:
-            raise click.ClickException(_needs_platform_intelligence(name)) from exc
+            raise click.ClickException(
+                _needs_platform_intelligence(name, _reason(exc.user_message))
+            ) from exc
         raise click.ClickException(
             f"Hopsworks refused to register {slug}, so it is not recorded: "
             f"{exc.user_message or exc}"

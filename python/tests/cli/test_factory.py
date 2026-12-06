@@ -988,12 +988,22 @@ def test_a_factory_can_require_platform_intelligence():
         )
 
 
-@pytest.mark.parametrize(("enabled", "refused"), [("false", True), ("true", False)])
-def test_a_factory_that_needs_platform_intelligence_runs_only_where_it_is_set_up(
-    tmp_path, monkeypatch, logged_in, enabled, refused
-):
-    from hopsworks_common.core import variable_api
+NO_DEFAULT = (
+    "No LLM is configured for this project: ask a cluster admin to set the project "
+    "default model."
+)
 
+
+@pytest.mark.parametrize(
+    ("availability", "refused"),
+    [
+        ({"available": False, "mode": "GATEWAY", "reason": NO_DEFAULT}, True),
+        ({"available": True, "mode": "GATEWAY", "model": "wwiprov/wwi-chat"}, False),
+    ],
+)
+def test_a_factory_that_needs_platform_intelligence_runs_only_where_the_project_can_use_it(
+    tmp_path, monkeypatch, logged_in, availability, refused
+):
     _recording(monkeypatch, tmp_path)
     needs = PICKER.replace("title:", "requires: [platform_intelligence]\ntitle:", 1)
     monkeypatch.setattr(
@@ -1001,11 +1011,9 @@ def test_a_factory_that_needs_platform_intelligence_runs_only_where_it_is_set_up
     )
     asked = []
     monkeypatch.setattr(
-        variable_api,
-        "VariableApi",
-        lambda: SimpleNamespace(
-            _get_variable=lambda name: asked.append(name) or enabled
-        ),
+        factory_api,
+        "_platform_intelligence",
+        lambda: asked.append("availability") or availability,
     )
 
     done = CliRunner().invoke(
@@ -1014,15 +1022,60 @@ def test_a_factory_that_needs_platform_intelligence_runs_only_where_it_is_set_up
         input="\n".join(["wwi-docs", "n", "y", ""]) + "\n",
     )
 
-    assert asked == ["platformIntelligenceEnabled"]
+    assert asked == ["availability"]
     if refused:
         assert done.exit_code != 0
-        assert "needs Platform Intelligence, which is not set up" in done.output
+        assert (
+            "the factory doc-picker needs Platform Intelligence, which this project "
+            "cannot use: No LLM is configured for this project" in done.output
+        )
         assert "Name" not in done.output
         assert not (tmp_path / "wwi-docs").exists()
     else:
         assert done.exit_code == 0, done.output
         assert (tmp_path / "wwi-docs" / "system.yaml").is_file()
+
+
+def test_a_hopsworks_without_the_availability_endpoint_decides_at_registration(
+    tmp_path, monkeypatch, logged_in
+):
+    from hopsworks_common.client.exceptions import RestAPIError
+
+    _recording(monkeypatch, tmp_path)
+    needs = PICKER.replace("title:", "requires: [platform_intelligence]\ntitle:", 1)
+    monkeypatch.setattr(
+        factory_api, "_get", lambda name, version=None: _definition(needs)
+    )
+    response = mock.Mock(status_code=404, reason="Not Found", content=b"x")
+    response.json.return_value = {"errorCode": 160000, "usrMsg": "not found"}
+
+    def unknown():
+        raise RestAPIError("url", response)
+
+    monkeypatch.setattr(factory_api, "_platform_intelligence", unknown)
+
+    done = CliRunner().invoke(
+        cli,
+        ["factory", "run", "doc-picker", "--no-launch"],
+        input="\n".join(["wwi-docs", "n", "y", ""]) + "\n",
+    )
+
+    assert done.exit_code == 0, done.output
+    assert (tmp_path / "wwi-docs" / "system.yaml").is_file()
+
+
+def test_the_availability_is_asked_of_the_project(monkeypatch):
+    from hopsworks_common import client
+
+    answer = {"available": True, "mode": "GATEWAY", "model": "wwiprov/wwi-chat"}
+    sent = mock.Mock(_project_id=119)
+    sent._send_request.return_value = answer
+    monkeypatch.setattr(client, "_get_instance", lambda: sent)
+
+    assert factory_api._platform_intelligence() == answer
+    sent._send_request.assert_called_once_with(
+        "GET", ["project", 119, "platformIntelligence"]
+    )
 
 
 def _refusing(monkeypatch, status, code, message):
@@ -1049,7 +1102,8 @@ def test_hopsworks_refusing_the_registration_is_said_in_plain_words(
         monkeypatch,
         403,
         factory.NEEDS_PLATFORM_INTELLIGENCE,
-        "This factory needs Platform Intelligence",
+        "The factory doc-picker needs Platform Intelligence, which this project cannot "
+        f"use: {NO_DEFAULT}",
     )
     if existing:
         (tmp_path / "wwi-docs" / "notes").mkdir(parents=True)
@@ -1062,8 +1116,8 @@ def test_hopsworks_refusing_the_registration_is_said_in_plain_words(
 
     assert done.exit_code != 0
     assert (
-        "the factory doc-picker needs Platform Intelligence, which is not set up"
-        in done.output
+        "the factory doc-picker needs Platform Intelligence, which this project cannot "
+        f"use: {NO_DEFAULT}" in done.output
     )
     assert "Metadata operation error" not in done.output
     assert launched == []
