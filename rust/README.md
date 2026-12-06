@@ -9,7 +9,7 @@ Outside Windows the rows are also produced from Rust, through the librdkafka thi
 
 A feature vector read through the RonDB REST server (`FeatureView.get_feature_vector(s)` with the REST client) is sent and decoded in Rust, and handed back as the Python values the Python engine builds, or for a batch returned as pandas or polars as a DataFrame built from Arrow columns.
 It covers the reads the Python engine reads by position: no passed features, vector database features, logging or transformations to apply.
-Any other read, a response whose rows cannot be read by position, and a key value of a type other than int, float, str or bool go through the Python engine as before.
+Any other read, a response whose rows cannot be read by position or that ureq cannot parse, and a key value of a type other than int, float, str, bool or a numpy integer or float go through the Python engine as before.
 
 ## Turning it off
 

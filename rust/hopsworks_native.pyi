@@ -100,7 +100,8 @@ class RestClient:
 
         Returns the vectors read by position (a row is `None` where `drop_missing` drops it), a pyarrow RecordBatch of them with `arrow`, the response body as `bytes` when its rows cannot be read by position, or `(status, body, headers, reason)` for a response other than 200, `reason` the phrase of its status line or `None`.
         A batch whose number of rows is not the number of `entries` comes back as `bytes`.
-        Raises `UnsupportedByRust` for a key value it does not encode as the Python client would, `ConnectTimeout` when it could not connect in time, `TimeoutError` when the call ran out of time after, `TlsError` when the TLS handshake failed, and `ConnectionError`.
+        Raises `UnsupportedByRust` for a key value it does not encode as the Python client would and for a response it cannot parse, `ConnectTimeout` when it could not connect in time, `TimeoutError` when the call ran out of time after, `TlsError` when the TLS handshake failed, and `ConnectionError`.
+        While it waits for the response it runs Python's signal handlers every 100 ms, and raises what one of them raises.
         """
 
 def encode_rows(

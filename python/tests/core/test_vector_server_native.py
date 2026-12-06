@@ -23,7 +23,10 @@ from __future__ import annotations
 
 import datetime
 import json
+import math
+import signal
 import threading
+import time
 import types
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -84,7 +87,7 @@ COMPLEX_AVRO = {
 class _RdrsStandIn(BaseHTTPRequestHandler):
     """Answers as the RonDB REST server does, from the recorded rows: a key it has no row for is MISSING with a 404 read.
 
-    The key 503 gets a 503 with a reason phrase of the server's own, the key 302 a redirect to another host, the key 500 a 200 whose body has no features, and the key 600 a 200 whose body is not JSON; `requests` records the path of every POST and `headers` its headers.
+    The key 503 gets a 503 with a reason phrase of the server's own and a Latin-1 header, the key 101 the same after an interim 100 Continue, the key 302 a redirect to another host, the key 500 a 200 whose body has no features, the key 600 a 200 whose body is not JSON, and the key 700 its answer after three seconds; `requests` records the path of every POST and `headers` its headers.
     """
 
     protocol_version = "HTTP/1.1"
@@ -94,12 +97,22 @@ class _RdrsStandIn(BaseHTTPRequestHandler):
     features = FEATURES
     # Rows a batch answer carries beyond one per key: a copy of its first row each, or fewer rows when negative.
     extra_rows = 0
+    # JSON literals json.dumps cannot write, as the string values they replace in an answer.
+    literals: dict[str, str] = {}
+    # Headers of every answer with feature vectors, as `(name, value)` written as they are.
+    answer_headers: list[tuple[str, str]] = []
 
     def log_message(self, *args):
         pass
 
     def _send(self, body, status=200, headers=(), reason=None):
-        payload = body if isinstance(body, bytes) else json.dumps(body).encode()
+        if isinstance(body, bytes):
+            payload = body
+        else:
+            text = json.dumps(body)
+            for marker, literal in _RdrsStandIn.literals.items():
+                text = text.replace(json.dumps(marker), literal)
+            payload = text.encode()
         self.send_response(status, reason)
         for name, value in headers:
             self.send_header(name, value)
@@ -120,11 +133,18 @@ class _RdrsStandIn(BaseHTTPRequestHandler):
         ids = {
             e.get("id") for e in (entries if isinstance(entries, list) else [entries])
         }
-        if 503 in ids:
+        if 101 in ids:
+            self.wfile.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+        if 503 in ids or 101 in ids:
             self._send(
-                {"message": "unavailable"}, status=503, reason="service in maintenance"
+                {"message": "unavailable"},
+                status=503,
+                headers=[("X-Info", "café")],
+                reason="service in maintenance",
             )
             return
+        if 700 in ids:
+            time.sleep(3)
         if 600 in ids:
             self._send(b"<html>maintenance</html>")
             return
@@ -169,7 +189,7 @@ class _RdrsStandIn(BaseHTTPRequestHandler):
             body = {"features": row, "metadata": [], "status": status}
             if detailed:
                 body["detailedStatus"] = read
-        self._send(body)
+        self._send(body, headers=_RdrsStandIn.answer_headers)
 
 
 @pytest.fixture
@@ -178,6 +198,8 @@ def rdrs():
     _RdrsStandIn.headers.clear()
     _RdrsStandIn.features = FEATURES
     _RdrsStandIn.extra_rows = 0
+    _RdrsStandIn.literals = {}
+    _RdrsStandIn.answer_headers = []
     server = ThreadingHTTPServer(("127.0.0.1", 0), _RdrsStandIn)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -469,20 +491,37 @@ def test_passed_features_are_read_without_native(server, mocker, monkeypatch):
     spy.assert_not_called()
 
 
-def test_numpy_keys_are_read_through_urllib3(server, mocker, monkeypatch):
-    """The Python client's encoder has rules of its own for numpy values, so a numpy key goes its way."""
-    monkeypatch.delenv("HOPSWORKS_DISABLE_NATIVE", raising=False)
-    native_results = _record_native_reads(server, monkeypatch)
+@pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
+def test_numpy_keys_are_read_natively(server, mocker, monkeypatch, batch):
+    """Sent as int() of them, as the Python client's encoder sends them."""
+    keys = [np.int32(3), np.int64(7), np.uint64(12)]
 
-    vectors = server._get_feature_vectors(
-        entries=[{"id": np.int32(3)}],
-        return_type="list",
-        vector_db_features=[],
-        force_rest_client=True,
-    )
+    def call():
+        if batch:
+            return server._get_feature_vectors(
+                entries=[{"id": k} for k in keys],
+                return_type="list",
+                vector_db_features=[],
+                force_rest_client=True,
+            )
+        return server._get_feature_vector(
+            entry={"id": keys[0]},
+            return_type="list",
+            vector_db_features=None,
+            force_rest_client=True,
+        )
 
-    assert native_results == [online_store_rest_client_engine._NOT_NATIVE]
-    assert vectors[0][0] == 3
+    python, rust, _ = _both_ways(server, mocker, monkeypatch, call)
+
+    _assert_same_values(rust, python)
+
+
+def test_finite_numpy_floats_are_keys_hopsworks_native_sends():
+    sends = online_store_rest_client_engine._native_sends_keys
+
+    assert sends({"k": np.float32(1.5), "n": np.uint8(3)})
+    assert not sends({"k": np.float32("nan")})
+    assert not sends({"k": np.bool_(True)})
 
 
 @pytest.mark.parametrize("key", [503, 302])
@@ -505,6 +544,30 @@ def test_an_error_status_is_raised_without_sending_the_read_again(server, key):
         # The server's own reason phrase, as urllib3 reports it.
         assert error.value.response.reason == "service in maintenance"
         assert "service in maintenance" in str(error.value)
+
+
+@pytest.mark.parametrize("key", [503, 101], ids=["final", "after_100_continue"])
+def test_an_error_response_reads_as_without_native(server, monkeypatch, key):
+    """The reason phrase of the final status line, and a header value decoded as Latin-1."""
+
+    def call():
+        with pytest.raises(RestAPIError) as error:
+            server._get_feature_vector(
+                entry={"id": key},
+                return_type="list",
+                vector_db_features=None,
+                force_rest_client=True,
+            )
+        return error.value.response
+
+    monkeypatch.setenv("HOPSWORKS_DISABLE_NATIVE", "1")
+    python = call()
+    monkeypatch.delenv("HOPSWORKS_DISABLE_NATIVE")
+    rust = call()
+
+    assert _RdrsStandIn.headers[-1]["user-agent"].startswith("ureq/")
+    assert rust.reason == python.reason == "service in maintenance"
+    assert rust.headers["X-Info"] == python.headers["X-Info"] == "café"
 
 
 def test_a_feature_declared_in_upper_case_reads_as_the_python_engine_reads_it(
@@ -641,7 +704,7 @@ def test_a_key_hopsworks_native_refuses_takes_no_connection_slot(server):
         slots.acquire()
     try:
         result = server.rest_client_engine._native_read(
-            {"id": np.int64(3)}, False, None, timeout=5.0
+            {"id": datetime.datetime(2026, 1, 1)}, False, None, timeout=5.0
         )
     finally:
         for _ in range(rest._max_connections):
@@ -955,3 +1018,260 @@ def test_preparing_a_native_read_counts_against_its_timeout(server, monkeypatch)
             force_rest_client=True,
             timeout=0.2,
         )
+
+
+class _Interrupted(Exception):
+    pass
+
+
+@pytest.mark.skipif(not hasattr(signal, "setitimer"), reason="no interval timer")
+def test_a_signal_interrupts_a_native_read(server):
+    """Python's signal handlers run while the read waits, so Ctrl-C stops it as it stops a read through urllib3."""
+
+    def interrupt(signum, frame):
+        raise _Interrupted
+
+    previous = signal.signal(signal.SIGALRM, interrupt)
+    signal.setitimer(signal.ITIMER_REAL, 0.3)
+    started = time.monotonic()
+    try:
+        with pytest.raises(_Interrupted):
+            server._get_feature_vector(
+                entry={"id": 700},
+                return_type="list",
+                vector_db_features=None,
+                force_rest_client=True,
+            )
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+    # The stand-in answers after three seconds.
+    assert time.monotonic() - started < 1.5
+    assert _RdrsStandIn.headers[-1]["user-agent"].startswith("ureq/")
+
+
+@pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
+def test_a_key_that_is_not_utf8_reads_through_urllib3(server, monkeypatch, batch):
+    """The Python client sends a lone surrogate as a JSON escape, and the server answers that it has no such row."""
+
+    def call():
+        if batch:
+            return server._get_feature_vectors(
+                entries=[{"id": "\ud800"}],
+                return_type="list",
+                vector_db_features=[],
+                force_rest_client=True,
+            )
+        return server._get_feature_vector(
+            entry={"id": "\ud800"},
+            return_type="list",
+            vector_db_features=None,
+            force_rest_client=True,
+        )
+
+    monkeypatch.setenv("HOPSWORKS_DISABLE_NATIVE", "1")
+    python = call()
+    monkeypatch.delenv("HOPSWORKS_DISABLE_NATIVE")
+    native_results = _record_native_reads(server, monkeypatch)
+    rust = call()
+
+    assert native_results == [online_store_rest_client_engine._NOT_NATIVE]
+    assert rust == python
+
+
+def test_a_response_the_native_client_cannot_parse_is_read_through_urllib3(
+    server, monkeypatch
+):
+    """Even under a caller's timeout, as a key it refuses is: http.client takes a folded header line, which ureq refuses."""
+    _RdrsStandIn.answer_headers = [("X-Folded", "a\r\n b")]
+    native_results = _record_native_reads(server, monkeypatch)
+
+    vector = server._get_feature_vector(
+        entry={"id": 3},
+        return_type="list",
+        vector_db_features=None,
+        force_rest_client=True,
+        timeout=5,
+    )
+
+    assert native_results == [online_store_rest_client_engine._NOT_NATIVE]
+    assert vector[0] == 3
+    assert [h["user-agent"].split("/")[0] for h in _RdrsStandIn.headers] == [
+        "ureq",
+        "python-urllib3",
+    ]
+
+
+@pytest.fixture
+def server_read_by_position(rdrs, monkeypatch):
+    """The view without its timestamp and complex features, whose value handlers keep the Python engine's projection out."""
+    features = [f for f in FEATURES if f[1] != "timestamp" and "<" not in f[1]]
+    _RdrsStandIn.features = features
+    return _vector_server(rdrs, monkeypatch, features)
+
+
+@pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
+def test_allow_missing_reads_natively_where_the_python_engine_reads_by_position(
+    server_read_by_position, mocker, monkeypatch, batch
+):
+    server = server_read_by_position
+    projection_arguments = {
+        "transform": True,
+        "on_demand_features": True,
+        "passed_features": None,
+        "vector_db_features": None,
+        "logging_meta_data": None,
+    }
+    assert server._prepared_rest_projection(**projection_arguments) is not None
+
+    def call():
+        if batch:
+            return server._get_feature_vectors(
+                entries=[{"id": 3}, {"id": 997}],
+                return_type="list",
+                vector_db_features=[],
+                force_rest_client=True,
+                allow_missing=True,
+            )
+        return server._get_feature_vector(
+            entry={"id": 997},
+            return_type="list",
+            vector_db_features=None,
+            force_rest_client=True,
+            allow_missing=True,
+        )
+
+    python, rust, _ = _both_ways(server, mocker, monkeypatch, call)
+
+    _assert_same_values(rust, python)
+
+
+def _with_value(monkeypatch, name, value, keys=(3,)):
+    """The rows of `keys` with the feature `name` set to `value`, a JSON literal when it is one of `_RdrsStandIn.literals`."""
+    names = [n for n, _ in FEATURES]
+    for key in keys:
+        row = list(ROWS[str(key)])
+        row[names.index(name)] = value
+        monkeypatch.setitem(ROWS, str(key), row)
+
+
+@pytest.mark.parametrize(
+    ("name", "literal"),
+    [
+        ("f_double", "1e400"),
+        ("f_double", "-1E400"),
+        ("f_bigint", "1E400"),
+        ("f_decimal", "1e400"),
+        ("f_arr_double", "[1e400, 2]"),
+        ("f_double", "1" + "0" * 400),
+        ("f_arr_double", "[1" + "0" * 400 + "]"),
+    ],
+)
+def test_a_number_beyond_the_float_range_reads_as_without_native(
+    server, monkeypatch, name, literal
+):
+    """Such a float literal reads as infinity, as json reads it, and such an integer in a float feature raises the OverflowError of float()."""
+    _RdrsStandIn.literals = {"@literal": literal}
+    _with_value(monkeypatch, name, "@literal")
+
+    def call():
+        return _outcome(
+            lambda: server._get_feature_vector(
+                entry={"id": 3},
+                return_type="list",
+                vector_db_features=None,
+                force_rest_client=True,
+            )
+        )
+
+    monkeypatch.setenv("HOPSWORKS_DISABLE_NATIVE", "1")
+    python = call()
+    monkeypatch.delenv("HOPSWORKS_DISABLE_NATIVE")
+    rust = call()
+
+    assert _RdrsStandIn.headers[-1]["user-agent"].startswith("ureq/")
+    if isinstance(python, Exception):
+        assert isinstance(python, OverflowError)
+        assert type(rust) is type(python)
+    else:
+        _assert_same_values(rust, python)
+        value = python[[n for n, _ in FEATURES].index(name)]
+        assert math.isinf(value if isinstance(value, float) else value[0])
+
+
+@pytest.mark.parametrize(
+    "return_type", ["list", "pandas"] + (["polars"] if HAS_POLARS else [])
+)
+def test_json_booleans_in_an_integer_feature_read_as_without_native(
+    server_without_decimal, mocker, monkeypatch, return_type
+):
+    """The Python engine keeps them Python bools, which a frame keeps as booleans."""
+    server = server_without_decimal
+    _with_value(monkeypatch, "f_bool", True, keys=PRESENT)
+
+    def call():
+        return server._get_feature_vectors(
+            entries=[{"id": i} for i in PRESENT],
+            return_type=return_type,
+            vector_db_features=[],
+            force_rest_client=True,
+        )
+
+    python, rust, _ = _both_ways(server, mocker, monkeypatch, call)
+
+    _assert_same(rust, python, return_type)
+
+
+@pytest.mark.parametrize("return_type", ["pandas"] + (["polars"] if HAS_POLARS else []))
+def test_a_struct_in_another_order_than_declared_is_read_as_rows(
+    server_without_decimal, mocker, monkeypatch, return_type
+):
+    """The rows keep the server's order, where Arrow would put the declared one."""
+    server = server_without_decimal
+    _with_value(monkeypatch, "f_struct", {"b": "x3", "a": 3, "c": [4.5]})
+
+    def call():
+        return server._get_feature_vectors(
+            entries=[{"id": 3}],
+            return_type=return_type,
+            vector_db_features=[],
+            force_rest_client=True,
+        )
+
+    python, rust, native_results = _both_ways(server, mocker, monkeypatch, call)
+
+    assert isinstance(native_results[0], list)
+    _assert_same(rust, python, return_type)
+
+
+@pytest.mark.parametrize("return_type", RETURN_TYPES)
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [("f_date", "0000-01-01"), ("f_ts", "0000-01-01 00:00:00")],
+)
+def test_year_0_raises_as_without_native(
+    server_without_decimal, monkeypatch, name, value, return_type
+):
+    """Python's date and datetime hold no year 0."""
+    server = server_without_decimal
+    _with_value(monkeypatch, name, value)
+
+    def call():
+        return _outcome(
+            lambda: server._get_feature_vectors(
+                entries=[{"id": 3}],
+                return_type=return_type,
+                vector_db_features=[],
+                force_rest_client=True,
+            )
+        )
+
+    monkeypatch.setenv("HOPSWORKS_DISABLE_NATIVE", "1")
+    python = call()
+    monkeypatch.delenv("HOPSWORKS_DISABLE_NATIVE")
+    rust = call()
+
+    assert isinstance(python, ValueError)
+    assert type(rust) is type(python)
+    assert str(rust) == str(python)

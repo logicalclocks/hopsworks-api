@@ -15,6 +15,7 @@
 //! `hopsworks_native.RestClient`: feature vectors read through the RonDB REST server and handed
 //! back as the Python values, or the Arrow columns, the Python engine would build from them.
 
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -30,7 +31,10 @@ use base64::Engine as _;
 use chrono::{Datelike, Timelike};
 use pyo3::exceptions::{PyConnectionError, PyTimeoutError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyDate, PyDateTime, PyDict, PyFloat, PyInt, PyList, PyString};
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{
+    PyBool, PyBytes, PyDate, PyDateTime, PyDict, PyFloat, PyInt, PyList, PyString, PyType,
+};
 use serde_json::{Map, Value};
 
 use crate::python::{ConnectTimeout, TlsError, UnsupportedByRust};
@@ -40,6 +44,27 @@ use crate::rest::{
 };
 
 static NULL: Value = Value::Null;
+
+/// numpy's `integer` and `floating`, once numpy is imported.
+static NUMPY_SCALARS: PyOnceLock<(Py<PyType>, Py<PyType>)> = PyOnceLock::new();
+
+thread_local! {
+    // The exception a signal handler raised while this thread's read waited for its response.
+    static SIGNALLED: RefCell<Option<PyErr>> = const { RefCell::new(None) };
+}
+
+/// Run Python's signal handlers for a read waiting for its response, so that Ctrl-C interrupts it
+/// as it interrupts a read through urllib3. True when a handler raised; the read then stops and
+/// raises that exception.
+fn signal_raised() -> bool {
+    Python::attach(|py| match py.check_signals() {
+        Ok(()) => false,
+        Err(e) => {
+            SIGNALLED.with_borrow_mut(|signalled| *signalled = Some(e));
+            true
+        }
+    })
+}
 
 /// A RonDB REST server connection pool.
 #[pyclass(module = "hopsworks_native", frozen)]
@@ -85,6 +110,7 @@ impl RestClient {
             ca_pem.as_deref(),
             timeout,
             max_idle,
+            signal_raised,
         )
         .map_err(PyValueError::new_err)?;
         Ok(RestClient { client })
@@ -101,8 +127,9 @@ impl RestClient {
     /// - `(status, body, headers, reason)` for a response other than 200, `reason` the phrase of its
     ///   status line, or `None` when it was not seen.
     ///
-    /// Raises `UnsupportedByRust` for a key value it does not encode as the Python client would,
-    /// `TimeoutError` when the call runs out of time and `ConnectionError` when it cannot reach the server.
+    /// Raises `UnsupportedByRust` for a key value it does not encode as the Python client would and
+    /// for a response it cannot parse, `TimeoutError` when the call runs out of time,
+    /// `ConnectionError` when it cannot reach the server, and what a signal handler raises while it waits.
     #[pyo3(signature = (feature_store, feature_view, version, entries, drop_missing, row_width, positions, types, names, arrow=false, timeout=None))]
     #[allow(clippy::too_many_arguments)]
     fn read<'py>(
@@ -169,6 +196,7 @@ impl RestClient {
         let deadline = timeout.map(|t| Duration::try_from_secs_f64(t).unwrap_or(Duration::ZERO));
 
         let client = &self.client;
+        SIGNALLED.with_borrow_mut(|signalled| *signalled = None);
         let read = py.detach(|| -> Result<Read, RestError> {
             let remaining = match deadline {
                 Some(d) => {
@@ -214,10 +242,16 @@ impl RestClient {
             })
         });
 
+        if let Some(e) = SIGNALLED.with_borrow_mut(Option::take) {
+            return Err(e);
+        }
         match read {
             Err(RestError::ConnectTimeout(message)) => Err(ConnectTimeout::new_err(message)),
             Err(RestError::Timeout(message)) => Err(PyTimeoutError::new_err(message)),
             Err(RestError::Tls(message)) => Err(TlsError::new_err(message)),
+            Err(RestError::Unparsable(message)) => Err(UnsupportedByRust::new_err(format!(
+                "a response the native client cannot parse: {message}"
+            ))),
             Err(RestError::Transport(message)) => Err(PyConnectionError::new_err(message)),
             Err(RestError::Status(..)) => unreachable!("a status is read, not raised"),
             Ok(Read::Status(status, body, headers, reason)) => {
@@ -256,10 +290,20 @@ fn entry_json(entry: &Bound<'_, PyDict>) -> PyResult<Value> {
         if value.is_none() {
             continue;
         }
-        let key: String = key.extract()?;
-        map.insert(key, key_value_json(&value)?);
+        map.insert(utf8(&key)?, key_value_json(&value)?);
     }
     Ok(Value::Object(map))
+}
+
+/// A `str` as UTF-8, or `UnsupportedByRust` for one that is not, as a lone surrogate is: `json`
+/// sends it as an escape, which this does not reproduce.
+fn utf8(value: &Bound<'_, PyAny>) -> PyResult<String> {
+    match value.cast::<PyString>()?.to_str() {
+        Ok(s) => Ok(s.to_owned()),
+        Err(_) => Err(UnsupportedByRust::new_err(
+            "serving key text that is not valid UTF-8",
+        )),
+    }
 }
 
 fn key_value_json(value: &Bound<'_, PyAny>) -> PyResult<Value> {
@@ -267,14 +311,33 @@ fn key_value_json(value: &Bound<'_, PyAny>) -> PyResult<Value> {
         return Ok(Value::Bool(value.extract()?));
     }
     if value.is_instance_of::<PyString>() {
-        return Ok(Value::String(value.extract()?));
+        return Ok(Value::String(utf8(value)?));
     }
-    if value.is_instance_of::<PyFloat>() {
+    // numpy's are sent as `int()` and `float()` of them, as the Python client's encoder sends them.
+    let (numpy_integer, numpy_floating) = match NUMPY_SCALARS.get_or_try_init(value.py(), || {
+        // Left uncached until numpy is imported; before then no key can be a numpy scalar.
+        let numpy = value
+            .py()
+            .import("sys")?
+            .getattr("modules")?
+            .get_item("numpy")?;
+        PyResult::Ok((
+            numpy.getattr("integer")?.cast_into::<PyType>()?.unbind(),
+            numpy.getattr("floating")?.cast_into::<PyType>()?.unbind(),
+        ))
+    }) {
+        Ok((integer, floating)) => (
+            value.is_instance(integer.bind(value.py()))?,
+            value.is_instance(floating.bind(value.py()))?,
+        ),
+        Err(_) => (false, false),
+    };
+    if value.is_instance_of::<PyFloat>() || numpy_floating {
         let f: f64 = value.extract()?;
         if let Some(n) = serde_json::Number::from_f64(f) {
             return Ok(Value::Number(n));
         }
-    } else if value.is_instance_of::<PyInt>() {
+    } else if value.is_instance_of::<PyInt>() || numpy_integer {
         if let Ok(i) = value.extract::<i64>() {
             return Ok(i.into());
         }
@@ -282,7 +345,7 @@ fn key_value_json(value: &Bound<'_, PyAny>) -> PyResult<Value> {
             return Ok(u.into());
         }
     }
-    // A numpy integer, a datetime or a NaN: the Python client's encoder has rules of its own for them.
+    // A datetime or a NaN: the Python client's encoder has rules of its own for them.
     Err(UnsupportedByRust::new_err(format!(
         "serving key value of type {}",
         value.get_type().name()?
@@ -356,22 +419,35 @@ fn top_level<'py>(
             }
         }
         (FeatureType::Date | FeatureType::Timestamp | FeatureType::Binary, _) => return Ok(None),
-        _ => nested(py, value, ty)?,
+        _ => return nested(py, value, ty),
     };
     Ok(Some(decoded))
 }
 
 /// A value inside a complex feature, or a top-level one with no decoding of its own.
-fn nested<'py>(py: Python<'py>, value: &Value, ty: &FeatureType) -> PyResult<Bound<'py, PyAny>> {
-    Ok(match (ty, value) {
+/// `None` when the Python engine raises for it.
+fn nested<'py>(
+    py: Python<'py>,
+    value: &Value,
+    ty: &FeatureType,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    Ok(Some(match (ty, value) {
         (_, Value::Null) => py.None().into_bound(py),
         (FeatureType::Floating, Value::Number(n)) => {
-            PyFloat::new(py, n.as_f64().unwrap_or(f64::NAN)).into_any()
+            let f: f64 = n.as_str().parse().unwrap_or(f64::NAN);
+            if f.is_infinite() && !n.as_str().contains(['.', 'e', 'E']) {
+                // An integer literal beyond the float range, which `float()` refuses with OverflowError.
+                return Ok(None);
+            }
+            PyFloat::new(py, f).into_any()
         }
         (FeatureType::List(item), Value::Array(items)) => {
             let out = PyList::empty(py);
             for v in items {
-                out.append(nested(py, v, item)?)?;
+                let Some(v) = nested(py, v, item)? else {
+                    return Ok(None);
+                };
+                out.append(v)?;
             }
             out.into_any()
         }
@@ -379,19 +455,25 @@ fn nested<'py>(py: Python<'py>, value: &Value, ty: &FeatureType) -> PyResult<Bou
             let out = PyDict::new(py);
             for (k, v) in map {
                 let field = fields.iter().find(|(name, _)| name == k).map(|(_, t)| t);
-                out.set_item(k, nested(py, v, field.unwrap_or(&FeatureType::Other))?)?;
+                let Some(v) = nested(py, v, field.unwrap_or(&FeatureType::Other))? else {
+                    return Ok(None);
+                };
+                out.set_item(k, v)?;
             }
             out.into_any()
         }
         (FeatureType::Map(_, item), Value::Object(map)) => {
             let out = PyDict::new(py);
             for (k, v) in map {
-                out.set_item(k, nested(py, v, item)?)?;
+                let Some(v) = nested(py, v, item)? else {
+                    return Ok(None);
+                };
+                out.set_item(k, v)?;
             }
             out.into_any()
         }
         _ => json_value(py, value)?,
-    })
+    }))
 }
 
 /// A value as Python's `json` decodes it.
@@ -408,7 +490,8 @@ fn json_value<'py>(py: Python<'py>, value: &Value) -> PyResult<Bound<'py, PyAny>
                 // An integer beyond 64 bits, a decimal(38, 0) for one, which json reads exactly.
                 py.get_type::<PyInt>().call1((n.as_str(),))?
             } else {
-                PyFloat::new(py, n.as_f64().unwrap_or(f64::NAN)).into_any()
+                // As `float()` of the literal, which gives infinity beyond the float range.
+                PyFloat::new(py, n.as_str().parse().unwrap_or(f64::NAN)).into_any()
             }
         }
         Value::String(s) => PyString::new(py, s).into_any(),
@@ -503,7 +586,7 @@ fn build(values: &[&Value], data_type: &DataType) -> Option<ArrayRef> {
                 .map(|v| match v {
                     Value::Null => Some(None),
                     Value::Number(n) => n.as_i64().map(Some),
-                    Value::Bool(b) => Some(Some(i64::from(*b))),
+                    // A JSON boolean too, which the rows keep a Python bool.
                     _ => None,
                 })
                 .collect::<Option<Vec<_>>>()?,
@@ -618,11 +701,13 @@ fn build(values: &[&Value], data_type: &DataType) -> Option<ArrayRef> {
                         valid.push(false);
                         children.iter_mut().for_each(|c| c.push(&NULL));
                     }
-                    // A struct whose fields differ from the declared ones is read as rows,
-                    // which keep the fields the server sent.
+                    // A struct whose fields differ from the declared ones, or come in another
+                    // order, is read as rows, which keep the fields the server sent in its order.
                     Value::Object(map)
-                        if map.len() == fields.len()
-                            && fields.iter().all(|f| map.contains_key(f.name())) =>
+                        if map
+                            .keys()
+                            .map(String::as_str)
+                            .eq(fields.iter().map(|f| f.name().as_str())) =>
                     {
                         valid.push(true);
                         for (child, field) in children.iter_mut().zip(fields.iter()) {

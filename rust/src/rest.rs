@@ -19,7 +19,7 @@
 //! that cannot is handed back as its body, so the Python engine reads it as it always has.
 
 use std::cell::RefCell;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{NaiveDate, NaiveDateTime};
 use serde::Deserialize;
@@ -209,17 +209,18 @@ pub fn single_is_projectable(
     }
 }
 
-/// `YYYY-MM-DD`, or `None` for any other shape.
+/// `YYYY-MM-DD`, or `None` for any other shape and for year 0, which chrono takes and Python's
+/// `date` refuses, so that the Python engine raises its `ValueError` for it.
 pub fn parse_date(s: &str) -> Option<NaiveDate> {
     let b = s.as_bytes();
     if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
         return None;
     }
-    NaiveDate::from_ymd_opt(
-        digits(&b[0..4])? as i32,
-        digits(&b[5..7])?,
-        digits(&b[8..10])?,
-    )
+    let year = digits(&b[0..4])?;
+    if year == 0 {
+        return None;
+    }
+    NaiveDate::from_ymd_opt(year as i32, digits(&b[5..7])?, digits(&b[8..10])?)
 }
 
 /// `YYYY-MM-DD HH:MM:SS` with up to six fractional digits, or `None` for any other shape.
@@ -260,8 +261,13 @@ pub enum RestError {
     /// The TLS handshake failed, the server's certificate among the causes.
     Tls(String),
     Timeout(String),
+    /// The response is one ureq refuses to parse and `http.client` may take, an obs-fold header line for one.
+    Unparsable(String),
     Transport(String),
 }
+
+/// How long a read waits for input before it asks whether to stop.
+const INTERRUPT_CHECK: Duration = Duration::from_millis(100);
 
 /// ureq's connector, reporting any timeout while it connects as a connect timeout.
 ///
@@ -269,7 +275,10 @@ pub enum RestError {
 /// a connection it could not make in time from a response that did not come. ureq calls this only
 /// for a new connection, never for one it takes from its pool.
 #[derive(Debug)]
-struct Connecting(DefaultConnector);
+struct Connecting {
+    connector: DefaultConnector,
+    interrupted: fn() -> bool,
+}
 
 impl Connector<()> for Connecting {
     type Out = Box<dyn Transport>;
@@ -280,13 +289,18 @@ impl Connector<()> for Connecting {
         chained: Option<()>,
     ) -> Result<Option<Self::Out>, ureq::Error> {
         let transport = self
-            .0
+            .connector
             .connect(details, chained)
             .map_err(|error| match error {
                 ureq::Error::Timeout(_) => ureq::Error::Timeout(ureq::Timeout::Connect),
                 other => other,
             })?;
-        Ok(transport.map(|t| Box::new(ReasonPhrase(t)) as Box<dyn Transport>))
+        Ok(transport.map(|inner| {
+            Box::new(Observed {
+                inner,
+                interrupted: self.interrupted,
+            }) as Box<dyn Transport>
+        }))
     }
 }
 
@@ -295,51 +309,88 @@ thread_local! {
     static REASON: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
-/// A connection that keeps the reason phrase of the status line it receives, which ureq drops.
+/// A connection that keeps the reason phrase of the status line it receives, which ureq drops,
+/// and stops waiting for input when `interrupted` says so.
 ///
 /// The phrase is the server's own, `service in maintenance` for one, which the urllib3 path reports
 /// in its `RestAPIError`. It is read as `http.client` reads it: Latin-1, stripped, empty when absent.
 #[derive(Debug)]
-struct ReasonPhrase(Box<dyn Transport>);
+struct Observed {
+    inner: Box<dyn Transport>,
+    interrupted: fn() -> bool,
+}
 
-impl Transport for ReasonPhrase {
+impl Transport for Observed {
     fn buffers(&mut self) -> &mut dyn Buffers {
-        self.0.buffers()
+        self.inner.buffers()
     }
 
     fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
-        self.0.transmit_output(amount, timeout)
+        self.inner.transmit_output(amount, timeout)
     }
 
+    /// Waits in slices of `INTERRUPT_CHECK`, asking `interrupted` between them.
+    ///
+    /// The per-read limit is applied here, to the whole wait, since every slice is a read of its own
+    /// below. A read that times out leaves the connection as it was, so the next slice goes on with it.
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
-        let more = self.0.await_input(timeout)?;
+        let timeout = timeout.for_read();
+        let deadline = (!timeout.after.is_not_happening()).then(|| Instant::now() + *timeout.after);
+        let more = loop {
+            let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+            let slice = NextTimeout {
+                after: left
+                    .map_or(INTERRUPT_CHECK, |l| l.min(INTERRUPT_CHECK))
+                    .into(),
+                per_read: None,
+                ..timeout
+            };
+            match self.inner.await_input(slice) {
+                Err(ureq::Error::Timeout(_)) if left.is_none_or(|l| l > INTERRUPT_CHECK) => {
+                    if (self.interrupted)() {
+                        return Err(ureq::Error::Io(std::io::Error::other(
+                            "the read was interrupted",
+                        )));
+                    }
+                }
+                other => break other?,
+            }
+        };
         REASON.with_borrow_mut(|reason| {
             if reason.is_none() {
-                *reason = reason_phrase(self.0.buffers().input());
+                *reason = reason_phrase(self.inner.buffers().input());
             }
         });
         Ok(more)
     }
 
     fn is_open(&mut self) -> bool {
-        self.0.is_open()
+        self.inner.is_open()
     }
 
     fn is_tls(&self) -> bool {
-        self.0.is_tls()
+        self.inner.is_tls()
     }
 }
 
-/// The reason phrase of the status line `input` starts with, once the whole line has arrived.
-fn reason_phrase(input: &[u8]) -> Option<String> {
-    if !input.starts_with(b"HTTP/") {
-        return None;
+/// The reason phrase of the final status line `input` starts with, once the whole line has arrived.
+///
+/// Interim 1xx responses before it are skipped, as `http.client` skips them; ureq may hold one and
+/// the final status line in the same input.
+fn reason_phrase(mut input: &[u8]) -> Option<String> {
+    loop {
+        if !input.starts_with(b"HTTP/") {
+            return None;
+        }
+        let line = &input[..input.windows(2).position(|w| w == b"\r\n")?];
+        let line: String = line.iter().map(|&b| b as char).collect();
+        let mut parts = line.splitn(3, char::is_whitespace);
+        let (_version, status) = (parts.next(), parts.next());
+        if !status.is_some_and(|s| s.starts_with('1')) {
+            return Some(parts.next().unwrap_or("").trim().to_string());
+        }
+        input = &input[input.windows(4).position(|w| w == b"\r\n\r\n")? + 4..];
     }
-    let line = &input[..input.windows(2).position(|w| w == b"\r\n")?];
-    let line: String = line.iter().map(|&b| b as char).collect();
-    let mut parts = line.splitn(3, char::is_whitespace);
-    let (_version, _status) = (parts.next(), parts.next());
-    Some(parts.next().unwrap_or("").trim().to_string())
 }
 
 /// One RonDB REST server, with its connections kept open between calls.
@@ -352,6 +403,8 @@ pub struct Client {
 
 impl Client {
     /// `timeout` bounds each connection attempt and each read, as the Python client's configured timeout does.
+    /// `interrupted` is asked every `INTERRUPT_CHECK` while a call waits for its response, which it
+    /// stops waiting for when the answer is true.
     pub fn new(
         base_url: &str,
         headers: Vec<(String, String)>,
@@ -359,6 +412,7 @@ impl Client {
         ca_pem: Option<&[u8]>,
         timeout: Duration,
         max_idle: usize,
+        interrupted: fn() -> bool,
     ) -> Result<Self, String> {
         let mut tls = ureq::tls::TlsConfig::builder().disable_verification(!verify);
         if let (true, Some(pem)) = (verify, ca_pem) {
@@ -391,7 +445,10 @@ impl Client {
             .build();
         let agent = ureq::Agent::with_parts(
             config,
-            Connecting(DefaultConnector::new()),
+            Connecting {
+                connector: DefaultConnector::new(),
+                interrupted,
+            },
             DefaultResolver::default(),
         );
         let base = base_url.trim_end_matches('/');
@@ -443,11 +500,13 @@ impl Client {
         let headers = if status == 200 {
             Vec::new()
         } else {
+            // A value decoded as Latin-1, as http.client decodes it.
             response
                 .headers()
                 .iter()
-                .filter_map(|(name, value)| {
-                    Some((name.as_str().to_string(), value.to_str().ok()?.to_string()))
+                .map(|(name, value)| {
+                    let value = value.as_bytes().iter().map(|&b| b as char).collect();
+                    (name.as_str().to_string(), value)
                 })
                 .collect()
         };
@@ -484,6 +543,9 @@ fn transport_error(error: ureq::Error) -> RestError {
         ureq::Error::Rustls(_) | ureq::Error::Tls(_) | ureq::Error::Pem(_) => {
             RestError::Tls(error.to_string())
         }
+        ureq::Error::Protocol(_) | ureq::Error::LargeResponseHeader(..) => {
+            RestError::Unparsable(error.to_string())
+        }
         // rustls reports a failed handshake through the stream, as an io::Error around its own.
         ureq::Error::Io(ref io)
             if io
@@ -498,6 +560,8 @@ fn transport_error(error: ureq::Error) -> RestError {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
 
     #[test]
@@ -520,10 +584,133 @@ mod tests {
             None,
             Duration::from_secs(5),
             1,
+            || false,
         )
         .unwrap();
         let error = client.post(true, b"{}", None).unwrap_err();
         assert!(matches!(error, RestError::Tls(_)), "{error:?}");
+    }
+
+    /// A server on a local port that answers one request with `response` as it is, after `delay`.
+    fn answering_after(
+        delay: Duration,
+        response: &'static [u8],
+        timeout: Duration,
+        interrupted: fn() -> bool,
+    ) -> Client {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                use std::io::{Read, Write};
+                let mut request = [0u8; 4096];
+                let _ = stream.read(&mut request);
+                std::thread::sleep(delay);
+                let _ = stream.write_all(response);
+            }
+        });
+        Client::new(
+            &format!("http://127.0.0.1:{port}/0.1.0"),
+            vec![],
+            false,
+            None,
+            timeout,
+            1,
+            interrupted,
+        )
+        .unwrap()
+    }
+
+    fn answering(response: &'static [u8]) -> Client {
+        answering_after(Duration::ZERO, response, Duration::from_secs(5), || false)
+    }
+
+    const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+
+    #[test]
+    fn a_wait_for_the_response_stops_when_interrupted() {
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        fn second_time() -> bool {
+            ASKED.fetch_add(1, Ordering::SeqCst) >= 1
+        }
+        let client = answering_after(
+            Duration::from_secs(3),
+            OK,
+            Duration::from_secs(5),
+            second_time,
+        );
+        let started = Instant::now();
+        assert!(matches!(
+            client.post(true, b"{}", None),
+            Err(RestError::Transport(_))
+        ));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(ASKED.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_wait_in_slices_still_times_out_and_still_answers() {
+        let slow = answering_after(
+            Duration::from_secs(3),
+            OK,
+            Duration::from_millis(350),
+            || false,
+        );
+        let started = Instant::now();
+        assert!(matches!(
+            slow.post(true, b"{}", None),
+            Err(RestError::Timeout(_))
+        ));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        let answered = answering_after(
+            Duration::from_millis(450),
+            OK,
+            Duration::from_secs(5),
+            || false,
+        );
+        assert_eq!(answered.post(true, b"{}", None).unwrap(), b"{}");
+    }
+
+    #[test]
+    fn the_reason_phrase_is_the_final_status_lines() {
+        let client = answering(
+            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 503 service in maintenance\r\nContent-Length: 0\r\n\r\n",
+        );
+        match client.post(true, b"{}", None) {
+            Err(RestError::Status(503, _, _, reason)) => {
+                assert_eq!(reason.as_deref(), Some("service in maintenance"))
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_header_value_is_read_as_latin_1() {
+        let client =
+            answering(b"HTTP/1.1 503 Unavailable\r\nX-Info: caf\xe9\r\nContent-Length: 0\r\n\r\n");
+        match client.post(true, b"{}", None) {
+            Err(RestError::Status(503, _, headers, _)) => {
+                assert!(headers.contains(&("x-info".to_string(), "café".to_string())))
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_response_ureq_cannot_parse_is_unparsable() {
+        // An obs-fold continuation line, which http.client takes.
+        let client =
+            answering(b"HTTP/1.1 200 OK\r\nX-Folded: a\r\n b\r\nContent-Length: 2\r\n\r\n{}");
+        let error = client.post(true, b"{}", None).unwrap_err();
+        assert!(matches!(error, RestError::Unparsable(_)), "{error:?}");
     }
 
     #[test]
@@ -581,6 +768,8 @@ mod tests {
             parse_timestamp("2026-01-02 03:04:05.5"),
             day.and_hms_micro_opt(3, 4, 5, 500_000)
         );
+        assert_eq!(parse_date("0000-01-01"), None);
+        assert_eq!(parse_timestamp("0000-01-01 00:00:00"), None);
         assert_eq!(parse_timestamp("2026-01-02 24:04:05"), None);
         assert_eq!(parse_timestamp("2026-01-02T03:04:05"), None);
         assert_eq!(parse_timestamp("2026-01-02 03:04:05.1234567"), None);
@@ -613,6 +802,14 @@ mod tests {
             Some("service in maintenance".to_string())
         );
         assert_eq!(reason(b"HTTP/1.1 404\r\n"), Some(String::new()));
+        assert_eq!(
+            reason(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 503 service in maintenance\r\n"),
+            Some("service in maintenance".to_string())
+        );
+        assert_eq!(
+            reason(b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n"),
+            None
+        );
         assert_eq!(reason(b"HTTP/1.1 503 Service Unav"), None);
         assert_eq!(reason(b"{\"features\":[]}\r\n"), None);
     }
