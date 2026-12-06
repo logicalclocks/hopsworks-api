@@ -1,3 +1,4 @@
+import sys
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -15,61 +16,63 @@ class EncodedRows(Iterator[tuple[list[bytes], list[str]]]):
 
     def __next__(self) -> tuple[list[bytes], list[str]]: ...
 
-class KafkaDeliveryError(Exception):
-    """A row was not delivered to Kafka: the write is incomplete."""
+# The Kafka producer is not built for Windows.
+if sys.platform != "win32":
+    class KafkaDeliveryError(Exception):
+        """A row was not delivered to Kafka: the write is incomplete."""
 
-class KafkaRefusedError(Exception):
-    """librdkafka refused to produce a row, as confluent-kafka's produce raises: the write is incomplete."""
+    class KafkaRefusedError(Exception):
+        """librdkafka refused to produce a row, as confluent-kafka's produce raises: the write is incomplete."""
 
-class KafkaProducer:
-    """A producer for the online topic of one feature group, through the librdkafka this extension carries (not on Windows)."""
+    class KafkaProducer:
+        """A producer for the online topic of one feature group, through the librdkafka this extension carries (not on Windows)."""
 
-    def __init__(
-        self,
-        config: dict[str, str | int | float | bool],
-        topic: str,
-        metadata_timeout: float = 10.0,
-    ) -> None:
-        """`config` is the configuration confluent-kafka would get; raises `UnsupportedByRust` when librdkafka refuses it or it holds a Python callback."""
+        def __init__(
+            self,
+            config: dict[str, str | int | float | bool],
+            topic: str,
+            metadata_timeout: float = 10.0,
+        ) -> None:
+            """`config` is the configuration confluent-kafka would get; raises `UnsupportedByRust` when librdkafka refuses it or it holds a Python callback."""
 
-    def produce_rows(
-        self,
-        rows: EncodedRows,
-        headers: dict[str, bytes],
-        offline_row_headers: dict[str, bytes] | None = None,
-        online_rows: bytes | None = None,
-        progress: Callable[[int], object] | None = None,
-    ) -> int:
-        """Produce every row of `rows` and return how many were produced, once they are queued.
+        def produce_rows(
+            self,
+            rows: EncodedRows,
+            headers: dict[str, bytes],
+            offline_row_headers: dict[str, bytes] | None = None,
+            online_rows: bytes | None = None,
+            progress: Callable[[int], object] | None = None,
+        ) -> int:
+            """Produce every row of `rows` and return how many were produced, once they are queued.
 
-        `online_rows`, one byte per row, marks with 0 the rows the online store has no use for: they get `offline_row_headers`, or are left out when it is `None`.
-        `progress` is called with the number of rows delivered so far.
-        Raises `KafkaDeliveryError` at the first row that was not delivered, and `KafkaRefusedError` at a row librdkafka refuses to produce.
-        """
+            `online_rows`, one byte per row, marks with 0 the rows the online store has no use for: they get `offline_row_headers`, or are left out when it is `None`.
+            `progress` is called with the number of rows delivered so far.
+            Raises `KafkaDeliveryError` at the first row that was not delivered, and `KafkaRefusedError` at a row librdkafka refuses to produce.
+            """
 
-    def produce(self, key: str, value: bytes, headers: dict[str, bytes]) -> None:
-        """Produce one row, encoded elsewhere; raises `KafkaRefusedError` when librdkafka refuses it."""
+        def produce(self, key: str, value: bytes, headers: dict[str, bytes]) -> None:
+            """Produce one row, encoded elsewhere; raises `KafkaRefusedError` when librdkafka refuses it."""
 
-    def flush(
-        self,
-        timeout: float | None = None,
-        progress: Callable[[int], object] | None = None,
-    ) -> None:
-        """Wait until every produced row is delivered; raises `KafkaDeliveryError`, or `TimeoutError` at `timeout` seconds."""
+        def flush(
+            self,
+            timeout: float | None = None,
+            progress: Callable[[int], object] | None = None,
+        ) -> None:
+            """Wait until every produced row is delivered; raises `KafkaDeliveryError`, or `TimeoutError` at `timeout` seconds."""
 
-    @property
-    def delivered(self) -> int:
-        """The number of rows delivered so far."""
+        @property
+        def delivered(self) -> int:
+            """The number of rows delivered so far."""
 
-    def __len__(self) -> int: ...
+        def __len__(self) -> int: ...
 
-class _MockCluster:
-    """librdkafka's mock Kafka cluster, inside this process, for tests."""
+    class _MockCluster:
+        """librdkafka's mock Kafka cluster, inside this process, for tests."""
 
-    def __init__(self, brokers: int = 1) -> None: ...
-    @property
-    def bootstrap_servers(self) -> str: ...
-    def create_topic(self, topic: str, partitions: int = 1) -> None: ...
+        def __init__(self, brokers: int = 1) -> None: ...
+        @property
+        def bootstrap_servers(self) -> str: ...
+        def create_topic(self, topic: str, partitions: int = 1) -> None: ...
 
 class RestClient:
     """A RonDB REST server connection pool, reading feature vectors in Rust."""
