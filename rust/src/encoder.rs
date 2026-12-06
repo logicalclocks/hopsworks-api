@@ -23,7 +23,9 @@
 //! caller can fall back to fastavro before any record of the write has been produced.
 
 use crate::avro::AvroType;
-use crate::{Result, unsupported};
+use std::ops::RangeInclusive;
+
+use crate::{PYTHON_DAYS, PYTHON_MICROS, Result, check_python_range, unsupported};
 use arrow::array::{
     Array, ArrayRef, AsArray, BinaryArray, BinaryViewArray, BooleanArray, Decimal128Array,
     FixedSizeBinaryArray, Float32Array, Float64Array, Int64Array, LargeBinaryArray,
@@ -210,7 +212,7 @@ fn map_to_long<T: ArrowPrimitiveType>(
 }
 
 fn timestamp_micros(array: &ArrayRef, unit: &TimeUnit) -> Result<ValueEncoder> {
-    match unit {
+    let micros = match unit {
         TimeUnit::Second => map_to_long::<TimestampSecondType>(array, |s| s.checked_mul(1_000_000)),
         TimeUnit::Millisecond => {
             map_to_long::<TimestampMillisecondType>(array, |ms| ms.checked_mul(1_000))
@@ -220,7 +222,20 @@ fn timestamp_micros(array: &ArrayRef, unit: &TimeUnit) -> Result<ValueEncoder> {
         TimeUnit::Nanosecond => {
             map_to_long::<TimestampNanosecondType>(array, |ns| Some(ns.div_euclid(1_000)))
         }
-    }
+    }?;
+    in_python_range(micros, &PYTHON_MICROS, "timestamp")
+}
+
+fn in_python_range(
+    encoder: ValueEncoder,
+    range: &RangeInclusive<i64>,
+    what: &str,
+) -> Result<ValueEncoder> {
+    let ValueEncoder::Long(values) = &encoder else {
+        unreachable!("map_to_long makes a Long")
+    };
+    check_python_range(values, range, what)?;
+    Ok(encoder)
 }
 
 fn decimal_digits(value: i128) -> u32 {
@@ -322,12 +337,16 @@ impl ValueEncoder {
             (AvroType::Bytes, DataType::FixedSizeBinary(_)) => {
                 ValueEncoder::FixedSizeBinary(array.as_fixed_size_binary().clone())
             }
-            (AvroType::Date, DataType::Date32) => {
-                map_to_long::<Date32Type>(array, |d| Some(d as i64))?
-            }
-            (AvroType::Date, DataType::Date64) => {
-                map_to_long::<Date64Type>(array, |ms| Some(ms.div_euclid(MILLIS_PER_DAY)))?
-            }
+            (AvroType::Date, DataType::Date32) => in_python_range(
+                map_to_long::<Date32Type>(array, |d| Some(d as i64))?,
+                &PYTHON_DAYS,
+                "date",
+            )?,
+            (AvroType::Date, DataType::Date64) => in_python_range(
+                map_to_long::<Date64Type>(array, |ms| Some(ms.div_euclid(MILLIS_PER_DAY)))?,
+                &PYTHON_DAYS,
+                "date",
+            )?,
             // fastavro takes the date of a datetime in its own timezone, which only the UTC
             // and naive cases reproduce without a timezone database.
             (AvroType::Date, DataType::Timestamp(unit, timezone)) if is_utc(timezone) => {
@@ -559,6 +578,32 @@ mod tests {
             write_decimal(&mut out, value);
             assert_eq!(out[0] as usize, expected.len() * 2, "{value}");
             assert_eq!(&out[1..], expected.as_slice(), "{value}");
+        }
+    }
+
+    #[test]
+    fn refuses_dates_and_timestamps_python_cannot_hold() {
+        use arrow::array::{Date32Array, Date64Array, TimestampSecondArray};
+        use std::sync::Arc;
+
+        let encodes = |ty: &AvroType, array: ArrayRef| ValueEncoder::non_null(ty, &array).is_ok();
+        let days = |days: i64| Arc::new(Date32Array::from(vec![days as i32])) as ArrayRef;
+        let millis =
+            |days: i64| Arc::new(Date64Array::from(vec![days * MILLIS_PER_DAY])) as ArrayRef;
+        let seconds = |seconds| Arc::new(TimestampSecondArray::from(vec![seconds])) as ArrayRef;
+        for day in [days, millis] {
+            assert!(encodes(&AvroType::Date, day(*PYTHON_DAYS.end())));
+            assert!(encodes(&AvroType::Date, day(*PYTHON_DAYS.start())));
+            assert!(!encodes(&AvroType::Date, day(*PYTHON_DAYS.end() + 1)));
+            assert!(!encodes(&AvroType::Date, day(*PYTHON_DAYS.start() - 1)));
+        }
+        let last_second = PYTHON_MICROS.end().div_euclid(1_000_000);
+        let first_second = PYTHON_MICROS.start() / 1_000_000;
+        for ty in [AvroType::TimestampMicros, AvroType::Date] {
+            assert!(encodes(&ty, seconds(last_second)));
+            assert!(encodes(&ty, seconds(first_second)));
+            assert!(!encodes(&ty, seconds(last_second + 1)));
+            assert!(!encodes(&ty, seconds(first_second - 1)));
         }
     }
 

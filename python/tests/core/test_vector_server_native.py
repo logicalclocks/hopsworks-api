@@ -763,7 +763,7 @@ def test_platform_trust_reads_through_urllib3(server):
 
 
 def test_a_timeout_that_is_no_duration_is_refused():
-    import hopsworks_native
+    from hopsworks_common import _native as hopsworks_native
 
     with pytest.raises(ValueError, match="not a duration"):
         hopsworks_native.RestClient(
@@ -869,7 +869,7 @@ def test_a_read_with_a_timeout_that_cannot_reach_the_server_raises(
     server, monkeypatch, error, raised
 ):
     """No second try through urllib3, which would run past the caller's deadline."""
-    import hopsworks_native
+    from hopsworks_common import _native as hopsworks_native
 
     error = getattr(hopsworks_native, error, ConnectionError)("unreachable")
     rest = online_store_rest_client._get_instance()

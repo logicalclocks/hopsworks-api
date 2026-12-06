@@ -26,10 +26,17 @@ use crate::kafka::{ProduceError, RowProducer, WriteHeaders, owned_headers};
 use crate::python::{EncodedRows, UnsupportedByRust};
 
 pyo3::create_exception!(
-    hopsworks_native,
+    hopsworks_common._native,
     KafkaDeliveryError,
     PyException,
-    "A row was not delivered to Kafka, or could not be produced: the write is incomplete."
+    "A row was not delivered to Kafka: the write is incomplete."
+);
+
+pyo3::create_exception!(
+    hopsworks_common._native,
+    KafkaRefusedError,
+    PyException,
+    "librdkafka refused to produce a row, as confluent-kafka's produce raises: the write is incomplete."
 );
 
 /// The configuration confluent-kafka would get, as librdkafka properties.
@@ -69,7 +76,7 @@ fn dict_headers(headers: &Bound<'_, PyDict>) -> PyResult<OwnedHeaders> {
 }
 
 /// A producer for the online topic of one feature group.
-#[pyclass(module = "hopsworks_native", frozen)]
+#[pyclass(module = "hopsworks_common._native", frozen)]
 pub(crate) struct KafkaProducer {
     producer: RowProducer,
 }
@@ -101,6 +108,7 @@ fn with_progress<T: Send>(
     result.map_err(|error| match error {
         ProduceError::Config(message) => UnsupportedByRust::new_err(message),
         ProduceError::Delivery(message, code) => KafkaDeliveryError::new_err((message, code)),
+        ProduceError::Refused(message, code) => KafkaRefusedError::new_err((message, code)),
         ProduceError::Timeout(message) => PyTimeoutError::new_err(message),
         ProduceError::Stopped => stop.take().expect("a stop carries its Python error"),
     })
@@ -122,7 +130,9 @@ impl KafkaProducer {
     ) -> PyResult<Self> {
         let config = librdkafka_config(config)?;
         let timeout = Duration::from_secs_f64(metadata_timeout.max(0.0));
-        let producer = with_progress(py, None, |_| RowProducer::new(&config, &topic, timeout))?;
+        let producer = with_progress(py, None, |progress| {
+            RowProducer::new(&config, &topic, timeout, progress)
+        })?;
         Ok(Self { producer })
     }
 
@@ -131,7 +141,8 @@ impl KafkaProducer {
     /// `online_rows`, one byte per row, marks with 0 the rows the online store has no use for:
     /// they get `offline_row_headers`, or are left out when it is `None`. Returns once the rows
     /// are queued; `flush` waits for their delivery. `progress` is called with the number of rows
-    /// delivered so far. Raises `KafkaDeliveryError` at the first row that was not delivered.
+    /// delivered so far. Raises `KafkaDeliveryError` at the first row that was not delivered, and
+    /// `KafkaRefusedError` at a row librdkafka refuses to produce.
     #[pyo3(signature = (rows, headers, offline_row_headers=None, online_rows=None, progress=None))]
     fn produce_rows(
         &self,
@@ -153,7 +164,8 @@ impl KafkaProducer {
         })
     }
 
-    /// Produce one row, encoded elsewhere, with `headers`.
+    /// Produce one row, encoded elsewhere, with `headers`; raises `KafkaRefusedError` when
+    /// librdkafka refuses it.
     fn produce(
         &self,
         py: Python<'_>,
@@ -198,7 +210,7 @@ impl KafkaProducer {
 }
 
 /// A Kafka cluster inside this process, librdkafka's mock cluster, for tests.
-#[pyclass(module = "hopsworks_native", name = "_MockCluster", frozen)]
+#[pyclass(module = "hopsworks_common._native", name = "_MockCluster", frozen)]
 pub(crate) struct MockKafkaCluster {
     cluster: SharedMockCluster,
 }

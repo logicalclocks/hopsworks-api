@@ -33,7 +33,7 @@ use arrow::datatypes::{
 };
 use chrono::{DateTime, NaiveDate, Offset, TimeZone, Utc};
 
-use crate::{Result, unsupported};
+use crate::{PYTHON_DAYS, PYTHON_MICROS, Result, check_python_range, unsupported};
 
 /// Builds the key of each row of one record batch.
 pub struct KeyBuilder {
@@ -128,18 +128,24 @@ impl KeyColumn {
             DataType::Utf8 => KeyColumn::Utf8(column.as_string::<i32>().clone()),
             DataType::LargeUtf8 => KeyColumn::LargeUtf8(column.as_string::<i64>().clone()),
             DataType::Utf8View => KeyColumn::Utf8View(column.as_string_view().clone()),
-            DataType::Date32 => KeyColumn::Date(
-                column
-                    .as_primitive::<Date32Type>()
-                    .unary(|days| days as i64),
-            ),
-            DataType::Date64 => KeyColumn::Date(
-                column
-                    .as_primitive::<Date64Type>()
-                    .unary(|ms| ms.div_euclid(86_400_000)),
-            ),
+            DataType::Date32 | DataType::Date64 => {
+                let days = match data_type {
+                    DataType::Date32 => column
+                        .as_primitive::<Date32Type>()
+                        .unary(|days| days as i64),
+                    _ => column
+                        .as_primitive::<Date64Type>()
+                        .unary(|ms| ms.div_euclid(86_400_000)),
+                };
+                check_python_range(&days, &PYTHON_DAYS, &format!("primary key {name}"))?;
+                KeyColumn::Date(days)
+            }
             DataType::Timestamp(unit, timezone) => KeyColumn::Timestamp {
-                micros: floored_micros(&column, unit),
+                micros: {
+                    let micros = floored_micros(&column, unit);
+                    check_python_range(&micros, &PYTHON_MICROS, &format!("primary key {name}"))?;
+                    micros
+                },
                 timezone: timezone
                     .as_deref()
                     .map(Tz::from_str)
@@ -268,6 +274,42 @@ mod tests {
         let batch =
             RecordBatch::try_new(schema, vec![Arc::new(Float64Array::from(vec![2.0]))]).unwrap();
         assert!(KeyBuilder::new(&batch, &["c".to_string()]).is_err());
+    }
+
+    #[test]
+    fn refuses_dates_and_timestamps_python_cannot_hold() {
+        let key = |array: ArrayRef| {
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "k",
+                array.data_type().clone(),
+                true,
+            )]));
+            let batch = RecordBatch::try_new(schema, vec![array]).unwrap();
+            KeyBuilder::new(&batch, &["k".to_string()]).map(|builder| {
+                let mut key = String::new();
+                builder.write_key(0, &mut key);
+                key
+            })
+        };
+        let day = |days: i64| Arc::new(Date32Array::from(vec![days as i32])) as ArrayRef;
+        let micros = |us| Arc::new(TimestampMicrosecondArray::from(vec![us])) as ArrayRef;
+        assert_eq!(key(day(*PYTHON_DAYS.end())).unwrap(), "9999-12-31");
+        assert_eq!(key(day(*PYTHON_DAYS.start())).unwrap(), "0001-01-01");
+        assert!(key(day(*PYTHON_DAYS.end() + 1)).is_err());
+        assert!(key(day(*PYTHON_DAYS.start() - 1)).is_err());
+        assert_eq!(
+            key(micros(*PYTHON_MICROS.end())).unwrap(),
+            "9999-12-31 23:59:59.999999+00:00"
+        );
+        assert_eq!(
+            key(micros(*PYTHON_MICROS.start())).unwrap(),
+            "0001-01-01 00:00:00+00:00"
+        );
+        assert!(key(micros(*PYTHON_MICROS.end() + 1)).is_err());
+        assert!(key(micros(*PYTHON_MICROS.start() - 1)).is_err());
+        // A null slot holds no value to check.
+        let null = Arc::new(Date32Array::from(vec![None::<i32>])) as ArrayRef;
+        assert_eq!(key(null).unwrap(), "None");
     }
 
     #[test]

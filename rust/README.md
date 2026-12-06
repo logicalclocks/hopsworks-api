@@ -39,7 +39,9 @@ A panic in hopsworks-native is raised as a `FeatureStoreException` that names th
 ## Build
 
 ```bash
-uv pip install --python python/.venv/bin/python ./rust   # build and install into the hopsworks dev environment
+# Build it into the source tree, where the editable hopsworks of python/.venv imports it as hopsworks_common._native.
+cargo build --release --manifest-path rust/Cargo.toml --features python,pyo3/extension-module
+cp rust/target/release/libhopsworks_native.so python/hopsworks_common/_native.abi3.so   # .dylib on macOS
 cargo test --manifest-path rust/Cargo.toml               # Rust unit tests
 uv run --project python pytest python/tests/core/test_kafka_engine_native.py   # parity with the fastavro loop
 uv run --project python pytest python/tests/core/test_vector_server_native.py  # parity with the Python REST engine

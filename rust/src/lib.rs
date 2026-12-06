@@ -32,7 +32,9 @@ mod python_kafka;
 #[cfg(feature = "python")]
 mod python_rest;
 
-use arrow::array::RecordBatch;
+use std::ops::RangeInclusive;
+
+use arrow::array::{Int64Array, RecordBatch};
 
 use crate::encoder::RowEncoder;
 use crate::key::KeyBuilder;
@@ -67,6 +69,29 @@ pub type Result<T> = std::result::Result<T, Unsupported>;
 
 pub(crate) fn unsupported(message: impl Into<String>) -> Unsupported {
     Unsupported(message.into())
+}
+
+/// Days since the epoch from 0001-01-01 to 9999-12-31, the range of Python's `date`.
+pub(crate) const PYTHON_DAYS: RangeInclusive<i64> = -719_162..=2_932_896;
+/// Microseconds since the epoch from 0001-01-01 to the end of 9999-12-31, the range of Python's
+/// `datetime`.
+pub(crate) const PYTHON_MICROS: RangeInclusive<i64> =
+    -62_135_596_800_000_000..=253_402_300_799_999_999;
+
+/// Fails unless every valid value of `values` is in `range`: pandas and polars raise for a date or
+/// datetime Python cannot hold before the row loop sees it, and Spark, Hive and RonDB stop at
+/// 9999-12-31 too.
+pub(crate) fn check_python_range(
+    values: &Int64Array,
+    range: &RangeInclusive<i64>,
+    what: &str,
+) -> Result<()> {
+    match values.iter().flatten().find(|value| !range.contains(value)) {
+        Some(value) => Err(unsupported(format!(
+            "{what} {value} outside the range of Python's date and datetime"
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// Encoded rows: their payloads back to back, the end offset of each, and their keys.

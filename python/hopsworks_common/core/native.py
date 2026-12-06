@@ -44,15 +44,15 @@ _PARTS = ("encode", "produce", "read")
 
 
 def _module(part: str) -> ModuleType | None:
-    """The `hopsworks_native` module, or `None` when it is not installed or `HOPSWORKS_DISABLE_NATIVE` turns `part` off.
+    """The extension module, `hopsworks_common._native`, or `None` when it is not installed or `HOPSWORKS_DISABLE_NATIVE` turns `part` off.
 
     Read on every call, so the variable switches it at any time; a multi-part insert keeps the producer it started with until it is finalized.
     """
     if not HAS_HOPSWORKS_NATIVE or part in _disabled_parts():
         return None
-    import hopsworks_native
+    from hopsworks_common import _native
 
-    return hopsworks_native
+    return _native
 
 
 def _disabled_parts() -> frozenset[str]:

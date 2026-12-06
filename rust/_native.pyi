@@ -16,7 +16,10 @@ class EncodedRows(Iterator[tuple[list[bytes], list[str]]]):
     def __next__(self) -> tuple[list[bytes], list[str]]: ...
 
 class KafkaDeliveryError(Exception):
-    """A row was not delivered to Kafka, or could not be produced: the write is incomplete."""
+    """A row was not delivered to Kafka: the write is incomplete."""
+
+class KafkaRefusedError(Exception):
+    """librdkafka refused to produce a row, as confluent-kafka's produce raises: the write is incomplete."""
 
 class KafkaProducer:
     """A producer for the online topic of one feature group, through the librdkafka this extension carries (not on Windows)."""
@@ -41,11 +44,11 @@ class KafkaProducer:
 
         `online_rows`, one byte per row, marks with 0 the rows the online store has no use for: they get `offline_row_headers`, or are left out when it is `None`.
         `progress` is called with the number of rows delivered so far.
-        Raises `KafkaDeliveryError` at the first row that was not delivered.
+        Raises `KafkaDeliveryError` at the first row that was not delivered, and `KafkaRefusedError` at a row librdkafka refuses to produce.
         """
 
     def produce(self, key: str, value: bytes, headers: dict[str, bytes]) -> None:
-        """Produce one row, encoded elsewhere."""
+        """Produce one row, encoded elsewhere; raises `KafkaRefusedError` when librdkafka refuses it."""
 
     def flush(
         self,

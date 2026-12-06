@@ -12,7 +12,7 @@
 //   See the License for the specific language governing permissions and
 //   limitations under the License.
 //
-//! `hopsworks_native.RestClient`: feature vectors read through the RonDB REST server and handed
+//! `hopsworks_common._native.RestClient`: feature vectors read through the RonDB REST server and handed
 //! back as the Python values, or the Arrow columns, the Python engine would build from them.
 
 use std::cell::RefCell;
@@ -67,7 +67,7 @@ fn signal_raised() -> bool {
 }
 
 /// A RonDB REST server connection pool.
-#[pyclass(module = "hopsworks_native", frozen)]
+#[pyclass(module = "hopsworks_common._native", frozen)]
 pub struct RestClient {
     client: Client,
 }

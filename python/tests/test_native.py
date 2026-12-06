@@ -21,6 +21,7 @@ import sys
 import types
 import warnings
 
+import hopsworks_common
 import pytest
 from hopsworks_common.client.exceptions import FeatureStoreException
 from hopsworks_common.core import native
@@ -28,9 +29,11 @@ from hopsworks_common.core import native
 
 @pytest.fixture
 def installed(monkeypatch):
-    """A stand-in hopsworks_native module, so the switch is tested whether or not the extension is built."""
-    module = types.ModuleType("hopsworks_native")
-    monkeypatch.setitem(sys.modules, "hopsworks_native", module)
+    """A stand-in extension module, so the switch is tested whether or not the extension is built."""
+    module = types.ModuleType("hopsworks_common._native")
+    monkeypatch.setitem(sys.modules, "hopsworks_common._native", module)
+    # An earlier import of the real extension leaves it as an attribute of the package.
+    monkeypatch.setattr(hopsworks_common, "_native", module, raising=False)
     monkeypatch.setattr(native, "HAS_HOPSWORKS_NATIVE", True)
     native._warn_unknown_value.cache_clear()
     return module
@@ -60,6 +63,12 @@ def test_turns_off_the_parts_it_names(installed, monkeypatch, value, off):
         enabled = {part for part in native._PARTS if native._module(part) is not None}
 
     assert enabled == (set() if off is EVERY_PART else set(native._PARTS) - off)
+
+
+def test_it_is_the_module_inside_hopsworks_common(installed, monkeypatch):
+    monkeypatch.delenv("HOPSWORKS_DISABLE_NATIVE", raising=False)
+
+    assert native._module("encode") is installed
 
 
 def test_a_value_naming_no_part_turns_everything_off(installed, monkeypatch):

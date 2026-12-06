@@ -593,7 +593,7 @@ class OnlineStoreRestClientEngine:
         native_client = rest._native_client()
         if native_client is None or not _native_sends_keys(entries):
             return _NOT_NATIVE
-        import hopsworks_native
+        from hopsworks_common import _native as hopsworks_native
 
         with rest._admission(timeout, started) as (remaining, deadline, whole_call):
             rest._raise_if_spent(remaining(), deadline)

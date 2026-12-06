@@ -67,9 +67,9 @@ elif HAS_AVRO:
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
-    import hopsworks_native
     import polars as pl
     import pyarrow as pa
+    from hopsworks_common import _native as hopsworks_native
     from hsfs.feature_group import ExternalFeatureGroup, FeatureGroup
 
 
@@ -594,25 +594,30 @@ def _native_producer(
 
 def _is_native_producer(producer: Any) -> bool:
     # By the type's module: `HOPSWORKS_DISABLE_NATIVE` can be set after the producer of a multi-part insert was made.
-    return type(producer).__module__ == "hopsworks_native"
+    return type(producer).__module__ == "hopsworks_common._native"
 
 
 @contextlib.contextmanager
 def _native_delivery_errors(progress_bar: tqdm | None = None):
-    """Raise a row hopsworks-native's producer did not deliver as `_delivery_error` reports one of confluent-kafka's."""
-    import hopsworks_native
+    """Raise a row hopsworks-native's producer did not deliver as `_delivery_error` reports one of confluent-kafka's, and a row it refused as confluent-kafka's `produce` raises it."""
+    from hopsworks_common import _native as hopsworks_native
 
     try:
         yield
-    except hopsworks_native.KafkaDeliveryError as e:
+    except (
+        hopsworks_native.KafkaDeliveryError,
+        hopsworks_native.KafkaRefusedError,
+    ) as e:
         if progress_bar is not None:
             progress_bar.colour = "RED"
         message, code = e.args
-        exception = FeatureStoreException(message)
-        if code is not None and HAS_CONFLUENT_KAFKA:
-            # As `_delivery_error`, so that a caller branching on the error code still can.
-            raise exception from KafkaException(KafkaError(code))
-        raise exception from e
+        if code is None or not HAS_CONFLUENT_KAFKA:
+            raise FeatureStoreException(message) from e
+        if isinstance(e, hopsworks_native.KafkaRefusedError):
+            # confluent-kafka's `produce` raises a row it refuses itself, not through `_delivery_error`.
+            raise KafkaException(KafkaError(code, message)) from e
+        # As `_delivery_error`, so that a caller branching on the error code still can.
+        raise FeatureStoreException(message) from KafkaException(KafkaError(code))
 
 
 def _progress_callback(progress_bar: tqdm | None) -> Callable[[int], None] | None:
