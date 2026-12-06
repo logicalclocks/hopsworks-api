@@ -167,6 +167,58 @@ class TestTransport:
         assert evals.tasks.delete("t") is None
 
 
+class TestRateLimited:
+    # nginx's per-source limit answers 429 with an HTML page. Only JSON was
+    # read, so the limit reached callers as "HTTP 429" with retryable False.
+    @staticmethod
+    def _response(status, body, content_type, headers=None):
+        import requests
+
+        response = requests.Response()
+        response.status_code = status
+        response._content = body.encode()
+        response.headers["Content-Type"] = content_type
+        response.headers.update(headers or {})
+        return response
+
+    HTML = "<html><head><title>429 Too Many Requests</title></head></html>"
+
+    def test_an_html_429_with_retry_after_is_retryable_after_that_wait(self):
+        from hopsworks_agents.eval.sdk._transport import _refusal
+
+        err = _refusal(
+            self._response(429, self.HTML, "text/html", {"Retry-After": "2"})
+        )
+        assert err.status == 429
+        assert err.retryable is True
+        assert err.retry_after == 2
+        assert "rate limited" in str(err)
+
+    def test_an_html_429_without_retry_after_has_no_wait(self):
+        from hopsworks_agents.eval.sdk._transport import _refusal
+
+        err = _refusal(self._response(429, self.HTML, "text/html"))
+        assert err.retryable is True
+        assert err.retry_after is None
+        assert str(err) == "rate limited (HTTP 429)"
+
+    def test_an_agents_own_429_keeps_its_retryable(self):
+        from hopsworks_agents.eval.sdk._transport import _refusal
+
+        envelope = {"detail": {"code": "quota", "message": "no", "retryable": False}}
+        err = _refusal(self._response(429, json.dumps(envelope), "application/json"))
+        assert err.retryable is False
+        assert err.code == "quota"
+
+    def test_an_html_500_is_not_retryable(self):
+        from hopsworks_agents.eval.sdk._transport import _refusal
+
+        err = _refusal(self._response(500, "<html>oops</html>", "text/html"))
+        assert err.retryable is False
+        assert err.retry_after is None
+        assert str(err) == "HTTP 500"
+
+
 class TestSuites:
     def test_create_sends_the_checks_with_it_and_sandboxes_attacks(self):
         evals, session = client(

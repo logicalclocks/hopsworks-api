@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import threading
 from unittest import mock
 
 import hopsworks_common.client as client
@@ -126,6 +127,7 @@ def test_close_forgets_engine_type(monkeypatch):
     conn._feature_store_api_cache = None
     conn._model_registry_api_cache = None
     conn._model_serving_api_cache = None
+    conn._serving_defaults_lock = threading.RLock()
     monkeypatch.setattr(connection, "_hsfs_engine_type", "python")
     monkeypatch.setattr(connection.client, "_stop", lambda: None)
     monkeypatch.delitem(sys.modules, "hsfs.engine", raising=False)
