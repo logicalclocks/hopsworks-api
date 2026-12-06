@@ -1340,7 +1340,7 @@ def test_blueprint_collision_preserves_local_work_before_copying(
     ],
     ids=["recorded-id", "legacy-name"],
 )
-def test_semantic_teardown_deletes_deployed_outputs_and_retries_partial_failure(
+def test_semantic_teardown_waits_for_the_app_and_can_be_retried(
     tmp_path, monkeypatch, record
 ):
     from hopsworks_common import client
@@ -1381,8 +1381,6 @@ def test_semantic_teardown_deletes_deployed_outputs_and_retries_partial_failure(
             }
         if method == "GET" and path[2:] == ["semantic", "projects", 9, "builds"]:
             return {"items": [{"id": 31, "semanticProjectId": 9}]}
-        if method == "DELETE" and path[2:] == ["jobs", "sales-chat"]:
-            return delete("app")
         if method == "DELETE" and path[2:] == ["semantic", "projects", 9]:
             if "semantic" in failing:
                 raise RuntimeError("export cleanup failed")
@@ -1425,15 +1423,22 @@ def test_semantic_teardown_deletes_deployed_outputs_and_retries_partial_failure(
     monkeypatch.setattr(ml_system_api, "_remove", lambda ident: delete("registry"))
     monkeypatch.setattr(mlsystem, "_local_dir", lambda entry: target)
     args = ["factory", "system", "delete", "L", "--assets", "--yes"]
+    blocked = CliRunner().invoke(cli, args)
+    assert blocked.exit_code != 0
+    assert "Kept app sales-chat" in blocked.output
+    assert not events
+    assert (target / "system.yaml").is_file()
+
+    remaining.remove("app")
     failed = CliRunner().invoke(cli, args)
     assert failed.exit_code != 0
     assert "export cleanup failed" in failed.output
-    assert events == ["app"]
+    assert not events
     assert target.exists()
     failing.clear()
     done = CliRunner().invoke(cli, args)
     assert done.exit_code == 0, done.output
-    assert events == ["app", "semantic", "job", "table", "registry"]
+    assert events == ["semantic", "job", "table", "registry"]
     assert not target.exists()
 
 
@@ -1557,6 +1562,22 @@ def test_an_app_the_layer_reused_is_kept(monkeypatch, capsys):
     analytics.delete_assets(None, doc, [], [], whole_layer=True)
     app.delete.assert_not_called()
     assert "kept app sales-chat" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("created", [False, True], ids=["reused", "already-removed"])
+def test_semantic_cleanup_never_deletes_the_recorded_app_name_as_a_job(
+    monkeypatch, created
+):
+    from unittest.mock import Mock
+
+    project = Mock()
+    project.get_app_api.return_value.get_app.return_value = None
+    monkeypatch.setattr(session, "get_project", lambda ctx: project)
+    record = {"name": "sales-chat", "id": 17, "created": created}
+    doc = {"layer": {"kind": "semantic"}, "outputs": {"app": record}}
+    # A same-name job found after the app lookup could be a replacement app.
+    analytics.delete_assets(None, doc, ["sales-chat"], [], whole_layer=True)
+    project.get_job_api.assert_not_called()
 
 
 @pytest.mark.parametrize(

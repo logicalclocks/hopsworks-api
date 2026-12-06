@@ -1130,7 +1130,7 @@ def _created_services(services: dict) -> dict:
 def _delete_semantic_outputs(project: Any, services: dict) -> None:
     from hopsworks.cli.commands.app import _app_job_id
 
-    # Verify all project IDs before removing the app that serves them.
+    # Validate all recorded services before deleting any layer assets.
     api = project.get_semantic_layer_api()
     checked = []
     for (kind, name), record in services.items():
@@ -1148,7 +1148,11 @@ def _delete_semantic_outputs(project: Any, services: dict) -> None:
         app = project.get_app_api().get_app(name)
         if app is not None:
             _check_service_id(kind, record, _app_job_id(app))
-            app.delete()
+            raise click.ClickException(
+                f"Kept app {name} (job ID {record['id']}). The server deletes apps by "
+                "name, so it could delete a replacement. Verify ownership and remove "
+                "the app separately before retrying layer cleanup."
+            )
 
     # By the checked id, so a project created under the same name since is kept.
     for semantic_id in checked:
@@ -1245,7 +1249,10 @@ def delete_assets(
                 f"{fg.name} v{fg.version} is {why}; a system never deletes it"
             )
         found.append(fg)
-    services = _created_services(semantic_outputs(doc)) if whole_layer else {}
+    recorded = semantic_outputs(doc) if whole_layer else {}
+    services = _created_services(recorded)
+    # Apps are backed by jobs. Handle a name recorded in both lists only as an app.
+    job_names = [name for name in job_names if ("app", name) not in recorded]
     if check is not None:
         for service_kind, name in services:
             check(service_kind, name)

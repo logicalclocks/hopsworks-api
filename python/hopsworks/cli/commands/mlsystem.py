@@ -687,7 +687,7 @@ def _authored(project: Any, planned: list) -> list[str]:
     is_flag=True,
     help="Also delete what the system created: its app, deployments, jobs, models, "
     "feature view, the feature groups it writes, cloned environments, Resources/<slug> "
-    "and its code directory.",
+    "and its code directory. For a semantic layer, first remove any app the layer created.",
 )
 @click.option(
     "--repo",
