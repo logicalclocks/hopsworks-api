@@ -248,7 +248,7 @@ jobs:
 
       # The parity tests compare the native encoding with the fastavro loop of this commit.
       - name: Run the Kafka insert tests
-        run: pytest python/tests/core/test_kafka_engine_native.py python/tests/core/test_kafka_engine.py python/tests/engine/test_python.py
+        run: pytest python/tests/core/test_kafka_engine_native.py python/tests/core/test_kafka_engine.py python/tests/engine/test_python.py python/tests/core/test_vector_server_native.py python/tests/core/test_vector_server.py python/tests/core/test_online_store_rest_client_engine.py
 
   unit_tests_no_opt:
     name: Unit Tests (No Optional Dependencies)

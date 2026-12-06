@@ -30,7 +30,7 @@ Installed with `uv sync --extra <name> ...`.
 
 ## hopsworks-native
 
-`rust/` builds `hopsworks-native`, a Rust extension (PyO3) that `hopsworks` imports as `hopsworks_common._native`, a private module of the package.
+`rust/` builds `hopsworks-native`, a Rust extension (PyO3, maturin) that the `hopsworks` wheel for Linux x86_64 carries as `hopsworks_common._native`, a private module of the package; every other platform gets the pure-Python wheel, and an install from git or the sdist comes without it.
 A development build copies the library into the source tree, where an editable install finds it:
 
 ```bash
@@ -38,12 +38,13 @@ cargo build --release --manifest-path rust/Cargo.toml --features python,pyo3/ext
 cp rust/target/release/libhopsworks_native.so python/hopsworks_common/_native.abi3.so   # .dylib on macOS
 ```
 
-When it is installed, `kafka_engine._native_rows` encodes the rows of a Kafka insert or online delete with it instead of with fastavro.
+When it is installed, `kafka_engine._native_rows` encodes the rows of a Kafka insert or online delete with it instead of with fastavro, and `OnlineStoreRestClientEngine._native_read` sends and decodes the feature vector reads `VectorServer` would read by position.
 Outside Windows its `KafkaProducer` produces them too, through the librdkafka it links (`kafka_engine._init_kafka_producer`), configured as confluent-kafka's producer would be; a configuration it cannot apply, such as a Python callback in `kafka_producer_config`, leaves the write to confluent-kafka.
-Building it needs cmake and perl besides a Rust toolchain and a C compiler, for librdkafka and OpenSSL.
-`hopsworks_common.core.native._module(part)` gives the module, or `None` when it is not installed (`HAS_HOPSWORKS_NATIVE`) or `HOPSWORKS_DISABLE_NATIVE` turns `part` off: `1` turns off every part, a comma-separated list of `encode` and `produce` only those.
+Building it needs cmake besides a Rust toolchain and a C compiler, for librdkafka, and OpenSSL's development files with pkg-config, or `OPENSSL_DIR` naming an OpenSSL installation; the published wheel links in OpenSSL 3.5 LTS, which `rust/packaging/build.sh` builds from source, pinned by version and sha256.
+`hopsworks_common.core.native._module(part)` gives the module, or `None` when it is not installed (`HAS_HOPSWORKS_NATIVE`) or `HOPSWORKS_DISABLE_NATIVE` turns `part` off: `1` turns off every part, a comma-separated list of `encode`, `produce` and `read` only those.
 Every call into it runs inside `native._bug_report(part)`, which raises a panic, pyo3's `PanicException` (a `BaseException`), as a `FeatureStoreException` naming the setting that turns the part off.
-No extra depends on it yet.
+Jenkins builds and publishes the wheels with `rust/packaging/build.sh`, which imports the extension from the native wheel before anything is published: releases to PyPI, and every build of `main` and the release branches to `https://repo.hops.works/master/hopsworks/<Maven version>/`, overwritten like the hsfs jars, where SNAPSHOT images and loadtests install them by URL (`rust/README.md`).
+No dependency names it, so its crate version is never released and a release changes nothing in `rust/`.
 Its crates are locked in `rust/Cargo.lock` at the newest versions that build together; `cargo update --manifest-path rust/Cargo.toml --verbose` lists any newer release left out.
 `pyo3` stays on the minor version that the `arrow` release's `pyarrow` feature depends on, since a second `pyo3` cannot be linked into the same extension.
 

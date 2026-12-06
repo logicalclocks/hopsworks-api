@@ -26,6 +26,20 @@ pyo3::create_exception!(
     "The data or schema is outside what the native encoder reproduces byte for byte."
 );
 
+pyo3::create_exception!(
+    hopsworks_common._native,
+    TlsError,
+    pyo3::exceptions::PyConnectionError,
+    "The TLS handshake with the online store failed, the server's certificate among the causes."
+);
+
+pyo3::create_exception!(
+    hopsworks_common._native,
+    ConnectTimeout,
+    pyo3::exceptions::PyTimeoutError,
+    "The connection to the online store could not be made in time."
+);
+
 /// The encoded rows of one write, in chunks of `(payloads, keys)`.
 #[pyclass(module = "hopsworks_common._native")]
 pub(crate) struct EncodedRows {
@@ -94,6 +108,9 @@ fn encode_rows(
 fn hopsworks_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(encode_rows, module)?)?;
     module.add_class::<EncodedRows>()?;
+    module.add_class::<crate::python_rest::RestClient>()?;
+    module.add("ConnectTimeout", module.py().get_type::<ConnectTimeout>())?;
+    module.add("TlsError", module.py().get_type::<TlsError>())?;
     module.add(
         "UnsupportedByRust",
         module.py().get_type::<UnsupportedByRust>(),

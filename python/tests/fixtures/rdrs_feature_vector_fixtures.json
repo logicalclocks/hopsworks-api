@@ -1,0 +1,350 @@
+{
+ "_comment": "Rows the RonDB REST server returned for a feature view with a feature of every type it serves, recorded on a 5.3.0-alpha-1 cluster. Keyed by id; id 7 holds nulls in every feature.",
+ "features": [
+  [
+   "id",
+   "bigint"
+  ],
+  [
+   "f_bool",
+   "boolean"
+  ],
+  [
+   "f_tinyint",
+   "int"
+  ],
+  [
+   "f_smallint",
+   "int"
+  ],
+  [
+   "f_int",
+   "int"
+  ],
+  [
+   "f_bigint",
+   "bigint"
+  ],
+  [
+   "f_float",
+   "float"
+  ],
+  [
+   "f_double",
+   "double"
+  ],
+  [
+   "f_decimal",
+   "decimal(10,2)"
+  ],
+  [
+   "f_decimal38",
+   "decimal(38,18)"
+  ],
+  [
+   "f_ts",
+   "timestamp"
+  ],
+  [
+   "f_ts6",
+   "timestamp"
+  ],
+  [
+   "f_dt6",
+   "timestamp"
+  ],
+  [
+   "f_date",
+   "date"
+  ],
+  [
+   "f_string",
+   "string"
+  ],
+  [
+   "f_text",
+   "string"
+  ],
+  [
+   "f_binary",
+   "binary"
+  ],
+  [
+   "f_arr_int",
+   "array<int>"
+  ],
+  [
+   "f_arr_double",
+   "array<double>"
+  ],
+  [
+   "f_arr_str",
+   "array<string>"
+  ],
+  [
+   "f_arr_arr",
+   "array<array<bigint>>"
+  ],
+  [
+   "f_struct",
+   "struct<a:int,b:string,c:array<double>>"
+  ]
+ ],
+ "rows": {
+  "0": [
+   0,
+   1,
+   -50,
+   -3000,
+   -2000000,
+   -30000000000000,
+   0,
+   0,
+   0.0,
+   0.12345678901234568,
+   "2026-01-01 12:30:15",
+   "2026-02-01 01:02:03.000000",
+   "2026-03-01 00:00:00.000000",
+   "2026-01-01",
+   "s0 é 中 \"q\" \\ \n",
+   "long ",
+   "AAECAwQFBgcI",
+   [
+    0,
+    0,
+    null
+   ],
+   [
+    0.5,
+    0,
+    null
+   ],
+   [
+    "a",
+    "b0",
+    null
+   ],
+   [
+    [
+     0,
+     1
+    ],
+    [],
+    null
+   ],
+   {
+    "a": null,
+    "b": null,
+    "c": null
+   }
+  ],
+  "1": [
+   1,
+   0,
+   -49,
+   -2900,
+   -1900000,
+   -29000000000000,
+   0.333333,
+   0.142857,
+   3.01,
+   1.1234567890123457,
+   "2026-01-02 12:30:15",
+   "2026-02-01 02:02:03.001000",
+   "2026-03-01 00:01:00.000000",
+   "2026-01-02",
+   "s1 é 中 \"q\" \\ \n",
+   "long long ",
+   "AQIDBAUGBwgJ",
+   [
+    1,
+    2
+   ],
+   [
+    0.1111111111111111
+   ],
+   [],
+   [
+    [
+     1
+    ]
+   ],
+   {
+    "a": 1,
+    "b": "x1",
+    "c": [
+     1.5
+    ]
+   }
+  ],
+  "3": [
+   3,
+   0,
+   -47,
+   -2700,
+   -1700000,
+   -27000000000000,
+   1,
+   0.428571,
+   9.03,
+   3.1234567890123457,
+   "2026-01-04 12:30:15",
+   "2026-02-01 04:02:03.003000",
+   "2026-03-01 00:03:00.000000",
+   "2026-01-04",
+   "s3 é 中 \"q\" \\ \n",
+   "long long long long ",
+   "AwQFBgcICQoL",
+   [
+    3,
+    -3,
+    null
+   ],
+   [
+    3.5,
+    3,
+    null
+   ],
+   [
+    "a",
+    "b3",
+    null
+   ],
+   [
+    [
+     3,
+     4
+    ],
+    [],
+    null
+   ],
+   {
+    "a": 3,
+    "b": "x3",
+    "c": [
+     4.5
+    ]
+   }
+  ],
+  "7": [
+   7,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null
+  ],
+  "12": [
+   12,
+   1,
+   -38,
+   -1800,
+   -800000,
+   -18000000000000,
+   4,
+   1.71429,
+   36.12,
+   12.123456789012346,
+   "2026-01-13 12:30:15",
+   "2026-02-01 13:02:03.012000",
+   "2026-03-01 00:12:00.000000",
+   "2026-01-13",
+   "s12 é 中 \"q\" \\ \n",
+   "long long long long long long long long long long long long long ",
+   "BQYHCAkKCwwN",
+   [
+    12,
+    -12,
+    null
+   ],
+   [
+    12.5,
+    12,
+    null
+   ],
+   [
+    "a",
+    "b12",
+    null
+   ],
+   [
+    [
+     12,
+     13
+    ],
+    [],
+    null
+   ],
+   {
+    "a": null,
+    "b": null,
+    "c": null
+   }
+  ],
+  "30": [
+   30,
+   1,
+   -20,
+   0,
+   1000000,
+   0,
+   10,
+   30,
+   90.3,
+   30.123456789012344,
+   "2026-01-31 12:30:15",
+   "2026-02-02 07:02:03.030000",
+   "2026-03-01 00:30:00.000000",
+   "2026-01-31",
+   "s30 é 中 \"q\" \\ \n",
+   "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long ",
+   "AgMEBQYHCAkK",
+   [
+    30,
+    -30,
+    null
+   ],
+   [
+    30.5,
+    30,
+    null
+   ],
+   [
+    "a",
+    "b30",
+    null
+   ],
+   [
+    [
+     30,
+     31
+    ],
+    [],
+    null
+   ],
+   {
+    "a": 30,
+    "b": "x30",
+    "c": [
+     45
+    ]
+   }
+  ]
+ }
+}

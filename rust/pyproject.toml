@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "hopsworks-native"
-description = "Native Kafka encoding and producing for the hopsworks Python client"
+description = "Native Kafka encoding and producing, and feature vector reads, for the hopsworks Python client"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
