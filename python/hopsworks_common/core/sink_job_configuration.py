@@ -303,8 +303,8 @@ class SinkJobConfiguration:
         environment_name: str | None = DEFAULT_ENVIRONMENT_NAME,
         transform_script_path: str | None = None,
         write_mode: WriteMode | str | None = WriteMode.APPEND,
-        batch_size: int | None = 100000,
-        sql_source_fetch_chunk_size: int | None = 50000,
+        batch_size: int | None = None,
+        sql_source_fetch_chunk_size: int | None = None,
         source_read_workers: int | None = 1,
         data_processing_workers: int | None = 1,
         max_upload_batch_size_mb: int | None = 128,
@@ -540,9 +540,9 @@ class SinkJobConfiguration:
             ),
             transform_script_path=json_decamelized.get("transform_script_path"),
             write_mode=json_decamelized.get("write_mode", WriteMode.APPEND.value),
-            batch_size=json_decamelized.get("batch_size", 100000),
+            batch_size=json_decamelized.get("batch_size"),
             sql_source_fetch_chunk_size=json_decamelized.get(
-                "sql_source_fetch_chunk_size", 50000
+                "sql_source_fetch_chunk_size"
             ),
             source_read_workers=json_decamelized.get("source_read_workers", 1),
             data_processing_workers=json_decamelized.get("data_processing_workers", 1),
@@ -587,6 +587,10 @@ class SinkJobConfiguration:
     @public
     @property
     def batch_size(self) -> int | None:
+        """Rows written to the feature group per batch.
+
+        When unset, the server picks a default for the source: 400 rows for REST, CRM and Google Sheets sources, which return rows slowly, and 100000 rows for the others.
+        """
         return self._batch_size
 
     @batch_size.setter
@@ -596,6 +600,10 @@ class SinkJobConfiguration:
     @public
     @property
     def sql_source_fetch_chunk_size(self) -> int | None:
+        """Rows read from the source per chunk.
+
+        When unset, the server picks a default for the source: 200 rows for REST, CRM and Google Sheets sources, and 50000 rows for the others.
+        """
         return self._sql_source_fetch_chunk_size
 
     @sql_source_fetch_chunk_size.setter

@@ -31,8 +31,9 @@ class TestSinkJobConfiguration:
             ),
             "transformScriptPath": None,
             "writeMode": sink_job_configuration.WriteMode.APPEND.value,
-            "batchSize": 100000,
-            "sqlSourceFetchChunkSize": 50000,
+            # unset: the server picks the default for the job's source
+            "batchSize": None,
+            "sqlSourceFetchChunkSize": None,
             "sourceReadWorkers": 1,
             "dataProcessingWorkers": 1,
             "maxUploadBatchSizeMB": 128,
@@ -332,7 +333,7 @@ class TestSinkJobConfigurationMultiTable:
         # multi-table jobs carry no single feature group at the top level
         assert "featuregroupId" not in d
         # job-level scalars stay as defaults for targets to inherit
-        assert d["batchSize"] == 100000
+        assert d["batchSize"] is None
 
     def test_no_targets_keeps_single_table_payload(self):
         config = sink_job_configuration.SinkJobConfiguration(name="single")

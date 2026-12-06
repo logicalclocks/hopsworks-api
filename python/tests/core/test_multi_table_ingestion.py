@@ -161,6 +161,58 @@ class TestMultiTableIngestionJob:
             assert current.config["targets"][0]["enabled"] is False
             assert job.job is updated
 
+    def test_set_resource_config_keeps_target_overrides(self):
+        job = _builder()
+        job.add_target(feature_group_id=1, write_mode="MERGE")
+        job.set_resource_config(
+            feature_group_id=1, resource_config={"memory": 4096, "cores": 2}
+        )
+        target = job.targets[0].to_dict()
+        assert target["resourceConfig"] == {"memory": 4096, "cores": 2}
+        assert target["writeMode"] == "MERGE"
+
+    def test_set_resource_config_unknown_target_raises(self):
+        with pytest.raises(ValueError, match="No target"):
+            _builder().set_resource_config(
+                feature_group_id=9, resource_config={"memory": 2048}
+            )
+
+    def test_set_resource_config_resaves_when_already_saved(self):
+        job = _builder()
+        job.add_target(feature_group_id=1)
+
+        with patch("hopsworks_common.core.job_api.JobApi") as MockJobApi:
+            api = MockJobApi.return_value
+            created = MagicMock()
+            created.config = {"targets": [{"featuregroupId": 1, "enabled": True}]}
+            current = MagicMock()
+            current.config = {"targets": [{"featuregroupId": 1, "enabled": True}]}
+            updated = MagicMock()
+            updated.config = {
+                "targets": [
+                    {
+                        "featuregroupId": 1,
+                        "enabled": True,
+                        "resourceConfig": {"memory": 4096, "cores": 2},
+                    }
+                ]
+            }
+            current.save.return_value = updated
+            api.create.return_value = created
+            api.get.return_value = current
+            job.save()
+
+            job.set_resource_config(
+                feature_group_id=1, resource_config={"memory": 4096, "cores": 2}
+            )
+
+            current.save.assert_called_once()
+            assert current.config["targets"][0]["resourceConfig"] == {
+                "memory": 4096,
+                "cores": 2,
+            }
+            assert job.job is updated
+
     def test_set_table_enabled_resolves_recreated_feature_group_ids(self):
         job = _builder()
         old_fg = _feature_group(1)
