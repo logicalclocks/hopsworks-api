@@ -881,6 +881,12 @@ else:
 ```
 
 **Changing the language later.** Set `ui` in `ontology.yaml` to `{language: <code>}`, with `jobs.translate: <slug>-translate`, or remove both for English.
+A system built before the app had a UI language has no `jobs/translate.py` in this directory, which the job runs: copy it from the skill first, as the app phase copies the launchers.
+
+```bash
+mkdir -p jobs && cp $REF/jobs/translate.py jobs/
+```
+
 Run the block above, which creates `<slug>-translate` when the system has none, then restart the app, which reads the catalog as it starts: `hops app stop <slug>` and `hops app start <slug>`.
 Record the new language in the `app` block, and the job under `features.pipelines` when the block created it.
 

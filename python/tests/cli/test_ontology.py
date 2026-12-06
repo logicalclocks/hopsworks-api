@@ -2267,6 +2267,17 @@ def test_the_ui_language_block_prints_the_log_of_a_failed_run(translate_block):
     ]
 
 
+def test_changing_the_language_later_copies_the_launcher_a_system_built_before_lacks():
+    readme = (REF / "README.md").read_text()
+    later = readme[readme.index("**Changing the language later.**") :]
+    later = later[: later.index("\n## ")]
+    copy = "mkdir -p jobs && cp $REF/jobs/translate.py jobs/"
+
+    assert copy in later
+    assert later.index(copy) < later.index("Run the block above")
+    assert (REF / "jobs" / "translate.py").is_file()
+
+
 @pytest.mark.parametrize(
     "ontology", ["name: sales\n", "name: sales\nui: {language: en}\n"]
 )
