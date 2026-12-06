@@ -230,10 +230,64 @@ class MultiTableIngestionJob:
                 "No target for that feature group; add it with add_target(...) "
                 "or by creating a feature group with sink_job set to this job."
             )
+        self._ensure_target_is_saved(index)
         self._refresh_feature_group_reference(feature_group, index)
         self._targets[index]._enabled = enabled
         if self._job is not None:
             self._save_enabled_state(index, enabled)
+        return self
+
+    @public
+    def set_resource_config(
+        self,
+        feature_group: fg.FeatureGroup | None = None,
+        *,
+        feature_group_id: int | None = None,
+        resource_config: dict,
+    ) -> MultiTableIngestionJob:
+        """Set the worker pod resources of one table of this ingestion job.
+
+        Use it to apply the recommendation of
+        [`DataSource.estimate_ingestion_resources`][hsfs.core.data_source.DataSource.estimate_ingestion_resources]
+        to a table registered with `sink_job=`, keeping the table's column mappings and overrides.
+        If the job has already been saved it is re-saved with the change, which takes effect on the next run.
+
+        Example:
+            ```python
+            est = ds.estimate_ingestion_resources(contacts_fg)
+            job.set_resource_config(
+                contacts_fg,
+                resource_config={"memory": est["recommendedMemoryMb"], "cores": est["recommendedCpuCores"]},
+            )
+            ```
+
+        Parameters:
+            feature_group: The target feature group.
+            feature_group_id: The id of the target feature group, as an alternative to passing the object.
+            resource_config: The worker pod resources, e.g. `{"memory": 4096, "cores": 2}`.
+
+        Returns:
+            This ingestion job, so calls can be chained.
+
+        Raises:
+            ValueError: If no target has been added for the given feature group.
+        """
+        resolved_id = feature_group_id
+        if resolved_id is None and feature_group is not None:
+            resolved_id = feature_group.id
+        if self._job is not None:
+            self._refresh_job_from_server()
+        index = self._target_position(resolved_id) if resolved_id is not None else None
+        if resolved_id is None or index is None:
+            raise ValueError(
+                "No target for that feature group; add it with add_target(...) "
+                "or by creating a feature group with sink_job set to this job."
+            )
+        self._ensure_target_is_saved(index)
+        self._refresh_feature_group_reference(feature_group, index)
+        self._targets[index]._resource_config = resource_config
+        if self._job is not None:
+            self._save_target_field(index, "resourceConfig", resource_config)
         return self
 
     def _add_target_object(self, target: TableIngestionTarget) -> None:
@@ -326,7 +380,29 @@ class MultiTableIngestionJob:
             self._job.config, preserve_staged_targets=True
         )
 
+    def _ensure_target_is_saved(self, index: int) -> None:
+        """Raise unless a saved job's server config holds the target at `index`.
+
+        Checked before the local target changes, so a change the server cannot take
+        leaves the local job as it was.
+        """
+        if self._job is None:
+            return
+        targets = (
+            self._job.config.get("targets")
+            if isinstance(self._job.config, dict)
+            else None
+        )
+        if not targets or index >= len(targets):
+            raise ValueError(
+                "That table was added after the job was saved and is not on the server yet. "
+                "Targets cannot be changed on a saved job; create a new ingestion job for it."
+            )
+
     def _save_enabled_state(self, index: int, enabled: bool) -> None:
+        self._save_target_field(index, "enabled", enabled)
+
+    def _save_target_field(self, index: int, key: str, value) -> None:
         targets = (
             self._job.config.get("targets")
             if isinstance(self._job.config, dict)
@@ -334,7 +410,7 @@ class MultiTableIngestionJob:
         )
         if not targets:
             return
-        targets[index]["enabled"] = enabled
+        targets[index][key] = value
         self._job = self._job.save()
         self._sync_targets_from_job_config(
             self._job.config, preserve_staged_targets=True

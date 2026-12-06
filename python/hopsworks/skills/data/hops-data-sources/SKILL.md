@@ -219,6 +219,19 @@ fg = fs.create_feature_group(
 )
 fg.save()
 
+# size the job's worker from the backend estimate before the first run (see "Size resources before ingesting")
+# pass the knobs the job runs with: the transform script adds to the estimate
+est = fs.get_data_source("my_connector").estimate_ingestion_resources(
+    fg, write_mode="APPEND", transform_script_path="Resources/ingest/transform.py"
+)
+# merge into the existing resources: assigning a fresh dict resets gpus, shmSize and diskGb
+fg.sink_job.config["resourceConfig"] = {
+    **(fg.sink_job.config.get("resourceConfig") or {}),
+    "memory": est["recommendedMemoryMb"],
+    "cores": est["recommendedCpuCores"],
+}
+fg.sink_job.save()
+
 fg.sink_job.run()   # runs the ingestion job server-side (see hops-job to monitor)
 ```
 
@@ -263,7 +276,7 @@ ds = fs.get_data_source("my_connector")   # the source all targets pull from
 # 1. create the ingestion job first
 job = ds.new_ingestion_job(
     name="crm_nightly_ingest",
-    table_parallelism=3,                  # copy at most 3 tables concurrently
+    table_parallelism=2,                  # tables copied concurrently: 1 up to the number of targets
     write_mode="APPEND",                  # job-level default for every target
 )
 
@@ -279,7 +292,12 @@ fs.get_or_create_feature_group(
     sink_job_conf=SinkJobConfiguration(write_mode="MERGE"),   # override this table only
 ).save()                                  # local: registers "contacts" (with its override)
 
-# 3. create the job with all its targets, then run it
+# 3. size each table's worker from the backend estimate (see "Size resources before ingesting")
+for fg in (fs.get_feature_group("accounts", 1), fs.get_feature_group("contacts", 1)):
+    est = ds.estimate_ingestion_resources(fg, write_mode="MERGE" if fg.name == "contacts" else "APPEND")
+    job.set_resource_config(fg, resource_config={"memory": est["recommendedMemoryMb"], "cores": est["recommendedCpuCores"]})
+
+# 4. create the job with all its targets, then run it
 job.save()   # ONE atomic create with both feature groups as targets
 job.run()    # runs the multi-table job server-side (see hops-job to monitor)
 ```
@@ -315,25 +333,27 @@ job.run()                      # "contacts" is skipped; its config and mappings 
 
 ### Size resources before ingesting
 
-Rather than guessing the memory and CPU an ingestion needs, ask the backend with `data_source.estimate_ingestion_resources`. It derives a recommendation from the target feature group's schema and the runtime knobs you pass (the same `write_mode`, `batch_size`, worker counts you intend to run with — a bigger batch or more workers raises the estimate). Use it to set a target's `resource_config`, or a single sink job's worker resources, deliberately.
+**Always** size an ingestion job's workers with `data_source.estimate_ingestion_resources` before its first run; never guess memory and CPU, and never leave the defaults unchecked. The backend derives a recommendation from the target feature group's schema and the runtime knobs you pass, so pass the same `write_mode`, `loading_strategy`, `transform_script_path`, batch sizes and worker counts the job will run with (a bigger batch or more workers raises the estimate). Leave `batch_size` and `sql_source_fetch_chunk_size` out unless you set them on the job too: the backend then applies the same per-source defaults as the job. `batch_size` is 400 rows for REST, CRM and Google Sheets sources, which the job writes while it pages the source, and 100000 for the others. `sql_source_fetch_chunk_size` applies to SQL sources only (default 50000); other sources are read page by page and ignore it.
+
+The estimate needs the feature group to exist, so call it after the feature group's `save()` and before the job runs:
 
 ```python
 est = ds.estimate_ingestion_resources(
     fs.get_feature_group("contacts", 1),
     write_mode="MERGE",
-    batch_size=200000,
 )
 print(est["recommendedMemoryMb"], est["recommendedCpuCores"], est["confidence"])
+resources = {"memory": est["recommendedMemoryMb"], "cores": est["recommendedCpuCores"]}
 
-# Feed the recommendation into a target's worker resources when you build the job:
-job = ds.new_ingestion_job(name="crm_nightly_ingest")
-job.add_target(
-    fs.get_feature_group("contacts", 1),
-    resource_config={"memory": est["recommendedMemoryMb"], "cores": est["recommendedCpuCores"]},
-)
+# multi-table job: set it on the table's target, which keeps the target's column mappings and overrides
+job.set_resource_config(fs.get_feature_group("contacts", 1), resource_config=resources)
+
+# single-table sink job: merge it into the job's resources, keeping gpus, shmSize and diskGb
+fg.sink_job.config["resourceConfig"] = {**(fg.sink_job.config.get("resourceConfig") or {}), **resources}
+fg.sink_job.save()
 ```
 
-The returned dict also carries `peakStage`, `reasons`, and `warnings` explaining the recommendation. Pass `configured_memory_mb`/`configured_cpu_cores` to have the estimate compare against resources you already plan to give the job.
+Do not re-add a table with `job.add_target(fg, resource_config=...)` to set its resources: that replaces the target, dropping the column mappings and overrides it got from `sink_job=`. The returned dict also carries `peakStage`, `reasons`, and `warnings` explaining the recommendation; tell the user about any warning. Pass `configured_memory_mb`/`configured_cpu_cores` to have the estimate compare against resources you already plan to give the job.
 
 ## Ingest from Google Sheets
 
@@ -396,14 +416,17 @@ ds = fs.get_data_source("my_google_sheets_connector")
 job = ds.new_ingestion_job(name="gsheets_ingest", table_parallelism=2)
 
 for tab, fg_name in [("Users", "gs_users"), ("Orders", "gs_orders")]:
-    fs.get_or_create_feature_group(
+    fg = fs.get_or_create_feature_group(
         name=fg_name,
         version=1,
         primary_key=["id"],
         data_source=DataSource(storage_connector=connector, table=tab),
         sink_enabled=True,
         sink_job=job,
-    ).save()                # local: registers the tab as a target
+    )
+    fg.save()               # local: registers the tab as a target
+    est = ds.estimate_ingestion_resources(fg)   # size the tab's worker before the first run
+    job.set_resource_config(fg, resource_config={"memory": est["recommendedMemoryMb"], "cores": est["recommendedCpuCores"]})
 
 job.save()   # ONE atomic create with every tab as a target
 job.run()    # one job copies all tabs, one worker pod per tab
