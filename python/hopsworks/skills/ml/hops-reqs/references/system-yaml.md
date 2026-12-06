@@ -302,7 +302,7 @@ verify:                               # owner: verify; the only thing it writes
   stale: []                           # phases marked stale by this run, e.g. [inference]
   expired: []                         # evidence past its expiry, e.g. [inference.measured[2]]
   failures: []                        # e.g. [{claim: inference.measured meets sla.realtime.p99_ms, owner: inference, declared: 50, observed: 74}]
-  tests: {unit: "36 passed", integration: not run}   # integration and benchmark only with /hops verify integration|benchmark
+  tests: {unit: "36 passed", integration: not run}   # integration and benchmark only with /hops-build verify integration|benchmark
   status: pass | fail
 
 decisions:                            # append-only, one line each, who made it and why

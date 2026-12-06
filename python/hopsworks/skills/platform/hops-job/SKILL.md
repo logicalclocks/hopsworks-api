@@ -194,7 +194,7 @@ hops job history telco-churn-usage-stream      # the check is a RUNNING executio
 hops job stop telco-churn-usage-stream
 ```
 
-Hopsworks jobs have no restart policy. Whatever checks the system (`/hops verify`,
+Hopsworks jobs have no restart policy. Whatever checks the system (`/hops-build verify`,
 `/hops status`) looks for a running execution and, when there is none, reports it
 and starts it again with `hops job run`; the failure alert covers the time in
 between. A continuous job holds a driver and its executors for as long as it
