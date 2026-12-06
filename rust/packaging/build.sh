@@ -3,10 +3,10 @@
 #   hopsworks-<version>.tar.gz                  sdist
 #   hopsworks-<version>-py3-none-any.whl        pure Python, for every platform without a native wheel
 #   hopsworks-<version>-cp310-abi3-manylinux_2_28_x86_64.whl
-#                                               the same with hopsworks_native, for CPython 3.10+ on Linux x86_64
+#                                               the same with hopsworks_common._native, for CPython 3.10+ on Linux x86_64
 #   SHA256SUMS
 # Every step runs in a container pinned by digest, so the agent needs only bash and docker. The build
-# fails unless pip picks the native wheel for Linux x86_64 and hopsworks_native imports from it on the
+# fails unless pip picks the native wheel for Linux x86_64 and hopsworks_common._native imports from it on the
 # oldest and newest Python the SDK supports.
 #
 # usage: [CACHE_SCOPE=<name>] rust/packaging/build.sh <out dir>
@@ -62,7 +62,7 @@ docker run --rm -v "$ROOT:/src:ro" -v "$OUT:/out" -e OWNER="$OWNER" \
     PIP_CONSTRAINT=/tmp/constraints.txt python -m build --outdir /out /tmp/sdk
     chown "$OWNER" /out/*'
 
-echo "=== hopsworks_native for Linux x86_64, and the licenses of what it links in"
+echo "=== hopsworks-native for Linux x86_64, and the licenses of what it links in"
 mkdir "$WORK/native"
 docker run --rm -v "$ROOT:/src:ro" -v "$WORK/native:/out" -v "$CACHE_VOLUME:/cache" \
     -e OWNER="$OWNER" -e RUST_VERSION="$RUST_VERSION" -e RUSTUP_VERSION="$RUSTUP_VERSION" \
@@ -122,20 +122,21 @@ docker run --rm -v "$OUT:/dist:ro" "$MANYLINUX" bash -euc '
     auditwheel show /dist/hopsworks-*-manylinux_2_28_x86_64.whl | grep -q "\"manylinux_2_28_x86_64\""'
 
 for image in "$PYTHON_OLDEST" "$PYTHON_NEWEST"; do
-    echo "=== pip picks the native wheel and hopsworks_native imports, ${image%%@*}"
+    echo "=== pip picks the native wheel and hopsworks_common._native imports, ${image%%@*}"
     # --no-deps: the check is the extension, which imports without pyarrow or any other dependency.
     docker run --rm -v "$OUT:/dist:ro" "$image" bash -euc '
         pip install --quiet --root-user-action=ignore --no-deps --no-index --find-links /dist hopsworks
         python - <<"PY"
 import importlib.metadata
 
-import hopsworks_native
+from hopsworks_common import _native
 
 files = [str(f) for f in importlib.metadata.distribution("hopsworks").files]
-assert any(f.startswith("hopsworks_native/") and f.endswith(".so") for f in files), "pip installed the pure wheel"
+assert "hopsworks_common/_native.abi3.so" in files, "pip installed the pure wheel"
+assert not any(f.startswith("_native/") for f in files), files
 for name in ("encode_rows", "KafkaProducer", "RestClient"):
-    assert hasattr(hopsworks_native, name), name
-print(importlib.metadata.version("hopsworks"), hopsworks_native.__file__)
+    assert hasattr(_native, name), name
+print(importlib.metadata.version("hopsworks"), _native.__file__)
 PY'
 done
 

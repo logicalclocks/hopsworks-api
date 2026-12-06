@@ -94,7 +94,7 @@ def main(target: str, out: Path) -> None:
     if missing:
         sys.exit("No license text found for: " + ", ".join(missing))
     out.write_text(
-        "hopsworks_native links in the following crates and libraries.\n"
+        "hopsworks-native (hopsworks_common._native) links in the following crates and libraries.\n"
         "Their license and notice texts follow.\n\n" + "\n".join(sections)
     )
 
