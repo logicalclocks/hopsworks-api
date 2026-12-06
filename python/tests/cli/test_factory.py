@@ -103,6 +103,14 @@ def test_a_well_formed_definition_has_no_problems():
         (("from: requirements.cadence", "from: x; rm"), "dotted path"),
         (("id: cadence", "id: name"), "unique"),
         (("key: verify", "key: system"), "a block of system.yaml"),
+        (
+            ("min: 1}", "min: 1, default_from: browser_language}"),
+            "default_from is only for a choice field",
+        ),
+        (
+            ("default: weekly}", "default: weekly, default_from: locale}"),
+            "default_from must be browser_language",
+        ),
     ],
 )
 def test_each_rule_names_what_is_wrong(change, problem):
@@ -123,6 +131,23 @@ def test_each_rule_names_what_is_wrong(change, problem):
 )
 def test_unsafe_or_oversized_yaml_is_refused(text, problem):
     assert any(problem in p for p in factory_spec.text_problems(text))
+
+
+def test_a_choice_field_at_any_level_may_take_its_default_from_the_browser_language():
+    from_browser = REVIEW.replace(
+        "default: weekly}", "default: weekly, default_from: browser_language}"
+    ).replace(
+        "options: [{value: daily, label: Daily}, weekly]}",
+        "options: [{value: daily, label: Daily}, weekly], default_from: browser_language}",
+    )
+    assert factory_spec.text_problems(from_browser) == []
+    multi = from_browser.replace(
+        "{id: cadence, type: choice, label: Refresh",
+        "{id: cadence, type: multichoice, label: Refresh",
+    )
+    assert factory_spec.text_problems(multi) == [
+        "form.sections[1].fields[0].fields[1].default_from is only for a choice field."
+    ]
 
 
 def test_answers_are_checked_as_the_form_checks_them():
@@ -345,7 +370,7 @@ form:
       fields:
         - {id: slug, type: slug, label: Name, required: true}
         - {id: repo, type: repository, label: Repository, default: {create: true}}
-        - {id: ui_language, type: choice, label: UI language, default: en, options: [en, fr, es, de, it]}
+        - {id: ui_language, type: choice, label: UI language, default: en, default_from: browser_language, options: [en, fr, es, de, it]}
     - id: sources
       title: Sources
       fields:
@@ -800,6 +825,46 @@ def test_run_asks_each_question_then_resumes_from_system_yaml(
         cli, ["factory", "run", "churn-review", "--preset", "q4"]
     )
     assert preset.exit_code != 0 and "this factory has none" in preset.output
+
+
+LANGUAGE = """\
+apiVersion: hopsworks.ai/factory/v1
+kind: Factory
+name: wwi-language
+title: Order desk app
+form:
+  sections:
+    - id: basics
+      title: Basics
+      fields:
+        - {id: slug, type: slug, label: Name, required: true}
+        - {id: ui_language, type: choice, label: UI language, default: en, default_from: browser_language, options: [en, fr, es, de, it]}
+phases:
+  - {key: build, label: Build}
+build:
+  instructions: Build it.
+"""
+
+
+def test_run_offers_the_default_of_a_field_chosen_from_the_browser_language(
+    tmp_path, monkeypatch, logged_in
+):
+    _recording(monkeypatch, tmp_path)
+    for name in ("LANG", "LC_ALL", "LANGUAGE"):
+        monkeypatch.setenv(name, "fr_FR.UTF-8")
+    monkeypatch.setattr(
+        factory_api, "_get", lambda name, version=None: _definition(LANGUAGE)
+    )
+    typed = ["wwi-orders", ""]
+
+    done = CliRunner().invoke(
+        cli, ["factory", "run", "wwi-language"], input="\n".join(typed) + "\n"
+    )
+
+    assert done.exit_code == 0, done.output
+    assert "UI language (en, fr, es, de, it) [en]" in done.output
+    doc = yaml.safe_load((tmp_path / "wwi-orders" / "system.yaml").read_text())
+    assert doc["requirements"]["ui_language"] == "en"
 
 
 PICKER = """\

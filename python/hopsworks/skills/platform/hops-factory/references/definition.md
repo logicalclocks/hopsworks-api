@@ -43,7 +43,7 @@ Every field has a unique `id`, a `type` and a `label`, and may have `help`, `req
 | `number` | number input; `min`, `max` | number |
 | `datetime` | a date and time picker, in UTC | `YYYY-MM-DDTHH:MMZ` |
 | `boolean` | checkbox | true or false |
-| `choice` | one of `options` | string |
+| `choice` | one of `options`; with `default_from: browser_language`, the Hopsworks form preselects the first of the browser's languages whose primary subtag (`fr` of `fr-CA`) is an option's value, else `default`, and never replaces an answer already given; `hops factory run` offers `default` | string |
 | `multichoice` | some of `options` | list of strings |
 | `feature_group` | one of the project's feature groups; `filter: {layer: [bronze, silver, gold], hide_logging: true}` | `{name, version}` |
 | `feature_groups` | several of them, with the same `filter` | list of `{name, version}` |

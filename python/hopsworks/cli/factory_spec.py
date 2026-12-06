@@ -83,6 +83,9 @@ RESERVED_PHASES = ("system", "factory", "schema_version")
 # What a definition's `requires` can name: its systems start only where the cluster has it.
 PLATFORM_INTELLIGENCE = "platform_intelligence"
 REQUIREMENTS = (PLATFORM_INTELLIGENCE,)
+# The only `default_from` of a choice field: the Hopsworks form preselects the first of the browser's
+# languages that is one of its options; `hops factory run` has no browser and takes the field's default.
+BROWSER_LANGUAGE = "browser_language"
 
 
 class _UniqueKeyLoader(yaml.SafeLoader):
@@ -330,6 +333,11 @@ def _check_field(
             found.append(
                 f"{where}.options must be a non-empty list of text or of {{value, label}}."
             )
+    if "default_from" in field:
+        if kind != "choice":
+            found.append(f"{where}.default_from is only for a choice field.")
+        elif field["default_from"] != BROWSER_LANGUAGE:
+            found.append(f"{where}.default_from must be {BROWSER_LANGUAGE}.")
     for bound in ("min", "max", "min_items", "max_items"):
         if bound in field and (
             isinstance(field[bound], bool) or not isinstance(field[bound], (int, float))
