@@ -353,6 +353,53 @@ class TestSuites:
         # who asks is part of the case, so neither is the other's duplicate
         assert evals.suites.import_tasks("s", rows) == {"imported": 2, "skipped": 0}
 
+    def test_two_plain_prompts_about_one_file_are_two_tasks(
+        self, tmp_path, monkeypatch
+    ):
+        import hashlib
+
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "chart.png").write_bytes(b"\x89PNG\r\n")
+        digest = hashlib.sha256(b"\x89PNG\r\n").hexdigest()
+        held = {
+            "taskId": "t1",
+            # a plain prompt, which the backend and the runner take as it is
+            "inputMessages": "How many red bars?",
+            "attachments": [
+                {"name": "chart.png", "mimeType": "image/png", "sha256": digest}
+            ],
+        }
+        evals, _ = client(
+            Reply([held]),
+            Reply({"taskId": "t2"}),
+            Reply({"name": "chart.png", "size": 6}),
+            Reply({"taskId": "t2"}),
+        )
+        result = evals.suites.import_tasks(
+            "s",
+            [{"inputMessages": "How many blue bars?", "attachments": ["chart.png"]}],
+        )
+        assert result == {"imported": 1, "skipped": 0}
+
+    def test_two_files_of_one_name_in_a_row_are_refused(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        for day in ("today", "yesterday"):
+            (tmp_path / day).mkdir()
+            (tmp_path / day / "report.csv").write_text(day)
+        evals, session = client()
+        with pytest.raises(ValueError, match="two files named report.csv"):
+            evals.suites.import_tasks(
+                "s",
+                [
+                    {
+                        "question": "compare them",
+                        "attachments": ["today/report.csv", "yesterday/report.csv"],
+                    }
+                ],
+            )
+        # refused before anything is created
+        assert session.sent == []
+
     def test_a_failed_import_takes_back_what_it_created(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)
         (tmp_path / "a.png").write_bytes(b"a")

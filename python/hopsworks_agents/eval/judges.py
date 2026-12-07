@@ -556,7 +556,11 @@ class LlmJudgeEvaluator:
                 "nothing to grade against",
             )
         reads_images = "images" in self.config.inputs
-        if not trial.final_output and not (
+        # Whether the reply said anything: a newline beside a picture is not
+        # an answer in words, and treated as one it let a judge grade a reply
+        # whose only content it was never shown.
+        said = bool((trial.final_output or "").strip())
+        if not said and not (
             reads_images and any(p.type == "image" for p in trial.output_parts)
         ):
             # A reply of only a picture is an answer to a judge that is shown
@@ -573,7 +577,7 @@ class LlmJudgeEvaluator:
         images, listing, shown_returned = (
             _images_for(task, trial) if reads_images else ([], "", 0)
         )
-        if not trial.final_output and not shown_returned:
+        if not said and not shown_returned:
             # The reply is only pictures and the judge can be shown none of
             # them (an SVG, a type no provider reads). A score from a judge
             # that never saw the answer is not a grade of it, so this is the

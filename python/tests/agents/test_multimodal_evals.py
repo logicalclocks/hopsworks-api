@@ -233,6 +233,25 @@ class TestReplyParts:
         assert parts[1]._text() == CSV.decode()
         assert parts[2]._text() == "East wins"
 
+    def test_data_that_is_not_base64_is_not_a_picture(self):
+        body = {
+            "message": {
+                "content": [
+                    {"type": "image", "media_type": "image/png", "data": "not base64!"},
+                    {"type": "file", "name": "empty.csv", "media_type": "text/csv"},
+                ]
+            }
+        }
+        broken, empty = _parts_of(body)
+        assert broken.malformed and broken.data == b""
+        # an empty file is a file; a part that cannot be decoded is not one
+        assert not empty.malformed
+        trial_parts = [broken]
+        result = graded(ResponsePartEvaluator(part_type="image"), trial_parts)
+        assert result.passed is False
+        assert "not valid base64" in result.reason
+        assert broken._row()["malformed"] is True
+
     def test_a_url_part_is_kept_without_bytes(self):
         parts = _parts_of(
             {
@@ -905,6 +924,33 @@ class TestJudgeImages:
         assert calls == []
         assert result.ungradable and result.assertions.get("skipped") is True
 
+    def test_a_newline_beside_an_unviewable_picture_is_not_an_answer_in_words(self):
+        calls = []
+
+        def complete(prompt, images=None):
+            calls.append(images)
+            return json.dumps({"scores": {"overall": 5}})
+
+        judge = LlmJudgeEvaluator(
+            complete,
+            JudgeConfig(inputs=("user_request", "agent_response", "rubric", "images")),
+        )
+        the_task = Task("t", "Chart it", expectations={"llm_judge": "a chart"})
+        trial = Trial(
+            "x",
+            "r",
+            "t",
+            1,
+            0,
+            7,
+            final_output="\n",
+            output_parts=[part("chart.svg", "image/svg+xml", b"<svg/>")],
+            parts_captured=True,
+        )
+        result = judge._grade(the_task, trial, None)
+        assert calls == []
+        assert result.ungradable and result.assertions.get("skipped") is True
+
     def test_no_text_and_no_picture_is_still_no_answer(self):
         judge = LlmJudgeEvaluator(
             lambda prompt, images=None: "{}",
@@ -1060,6 +1106,39 @@ class TestJob:
         assert trial.output_parts[0].data == b""
         assert trial.output_parts[0]._row()["size"] == len(PNG)
         assert trial.output_parts[2].data == b""
+
+    def test_bytes_are_let_go_when_storing_fails_or_cannot_happen(self):
+        class Broken:
+            def mkdir(self, path):
+                pass
+
+            def upload(self, local, target, overwrite=False):
+                raise OSError("quota")
+
+        def trials():
+            return [
+                Trial(
+                    f"r/t{i}/1/0",
+                    "r",
+                    f"t{i}",
+                    1,
+                    0,
+                    7,
+                    output_parts=[part("chart.png", "image/png", PNG)],
+                )
+                for i in range(24)
+            ]
+
+        # a storage that refuses every write, and none at all: either way a
+        # run's replies must not pile up in memory waiting for it
+        for api in (Broken(), None):
+            batch = trials()
+            _store_output_parts(api, "proj", "run-1", batch)
+            assert all(p.data == b"" for t in batch for p in t.output_parts)
+            assert all(not p.path for t in batch for p in t.output_parts)
+            assert all(
+                p._row()["size"] == len(PNG) for t in batch for p in t.output_parts
+            )
 
     def test_an_empty_file_and_a_name_with_dots_can_be_read_back(self):
         class DatasetApi:

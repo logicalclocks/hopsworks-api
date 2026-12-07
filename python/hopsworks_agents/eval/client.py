@@ -237,6 +237,9 @@ class HopsworksAgentClient:
                     ),
                     status_code=response.status_code,
                     interrupts=asked,
+                    # as on the first request: the agent refusing the answer
+                    # for its size is the agent's limit, not the harness
+                    agent_at_fault=_refused_for_size(response),
                 )
             body = response.json()
         latency_ms = (time.monotonic() - started) * 1000

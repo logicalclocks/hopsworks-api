@@ -387,6 +387,7 @@ class Suites:
 
         Raises:
             FileNotFoundError: A row attaches a file that is not there.
+            ValueError: A row attaches two files of the same name.
         """
         suite_id, version = _suite_ref(suite, version)
         rows = []
@@ -410,6 +411,18 @@ class Suites:
                 f"attachments not found: {', '.join(missing)} (paths are relative to "
                 "the working directory)"
             )
+        # A file is attached under its own name, so two of one name in one row
+        # are one attachment: the second upload replaces the first, and the
+        # task would be imported, reported as fine, and missing a file.
+        for attached in files:
+            names = [Path(a).name for a in attached]
+            twice = sorted({n for n in names if names.count(n) > 1})
+            if twice:
+                raise ValueError(
+                    f"a task cannot attach two files named {', '.join(twice)}: "
+                    f"{', '.join(a for a in attached if Path(a).name in twice)}; "
+                    "rename one, since a task holds one file per name"
+                )
         plain = [row for row, attached in zip(rows, files, strict=True) if not attached]
 
         def bulk(batch: list[dict[str, Any]]) -> dict[str, int]:
@@ -1635,9 +1648,13 @@ def _user_turns(input_messages: str | None) -> list[str]:
     try:
         messages = json.loads(input_messages)
     except (TypeError, ValueError):
-        return []
+        messages = None
     if not isinstance(messages, list):
-        return []
+        # A plain prompt, which the backend and the runner both take as one
+        # user turn. Read as no turns at all, every such task was the same
+        # empty case: "how many red bars?" and "how many blue bars?" were one.
+        text = str(input_messages).strip()
+        return [text] if text else []
     return [
         str(message.get("content") or "").strip()
         for message in messages

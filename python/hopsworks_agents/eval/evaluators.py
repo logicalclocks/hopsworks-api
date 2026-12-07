@@ -865,7 +865,8 @@ class _PartFilter:
         return [
             part
             for part in trial.output_parts
-            if (self.part_type == "any" or part.type == self.part_type)
+            if not getattr(part, "malformed", False)
+            and (self.part_type == "any" or part.type == self.part_type)
             and (
                 not self.media_type
                 or (part.media_type or "").lower().startswith(self.media_type)
@@ -886,9 +887,23 @@ class _PartFilter:
 
 def _part_summary(parts: Sequence[Any]) -> list[dict[str, Any]]:
     return [
-        {"type": p.type, "media_type": p.media_type, "name": p.name, "size": p.size}
+        {
+            "type": p.type,
+            "media_type": p.media_type,
+            "name": p.name,
+            "size": p.size,
+            **({"malformed": True} if getattr(p, "malformed", False) else {}),
+        }
         for p in parts
     ]
+
+
+def _malformed_note(trial: Trial) -> str:
+    """Said when the reply carried parts whose data could not be decoded, which no check counts."""
+    broken = [p.name for p in trial.output_parts if getattr(p, "malformed", False)]
+    if not broken:
+        return ""
+    return f"; not counted, their data is not valid base64: {', '.join(broken)}"
 
 
 class ResponsePartEvaluator:
@@ -942,7 +957,8 @@ class ResponsePartEvaluator:
             1.0 if passed else 0.0,
             passed,
             f"{count} {self.filter._describe()}"
-            + ("" if passed else f"; expected {wanted}"),
+            + ("" if passed else f"; expected {wanted}")
+            + _malformed_note(trial),
             {
                 "count": count,
                 "matched": _part_summary(matching),

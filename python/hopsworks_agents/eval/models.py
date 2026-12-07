@@ -234,6 +234,10 @@ class Part:
     artifact: str = ""
     #: The address of a part the agent gave by reference rather than inline.
     url: str = ""
+    #: Whether the part's data could not be decoded. It is listed, so a person
+    #: sees the agent sent it, and no part check counts it: a picture that is
+    #: not a picture is not the picture the task asked for.
+    malformed: bool = False
     #: Whether storing the bytes has been settled -- written, or found too large
     #: to keep -- after which they are no longer held in memory.
     kept: bool = False
@@ -267,6 +271,8 @@ class Part:
             value = getattr(self, key)
             if value:
                 row[key] = value
+        if self.malformed:
+            row["malformed"] = True
         return row
 
 

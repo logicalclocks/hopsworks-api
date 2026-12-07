@@ -417,7 +417,16 @@ def _store_output_parts(
         return part.type != "url" and not part.kept
 
     pending = [t for t in trials if any(unsettled(p) for p in t.output_parts)]
-    if not pending or dataset_api is None:
+    if not pending:
+        return
+    if dataset_api is None:
+        # Nowhere to write them, now or later: let go rather than held to the
+        # end of a run that will never store them.
+        for trial in pending:
+            for part in trial.output_parts:
+                if unsettled(part):
+                    part.size = part.size or len(part.data)
+                    part.kept, part.data = True, b""
         return
     root = (
         f"/Projects/{project_name}/Resources/agent_evals/runs/"
@@ -460,6 +469,11 @@ def _store_output_parts(
                     trial.trial_id,
                     exc_info=True,
                 )
+                # One attempt, then let go. Kept for a retry, the bytes of every
+                # trial stayed in memory for as long as the storage stayed
+                # broken, which is the whole run; and the trial's row is
+                # written either way, so nothing would come back for them.
+                part.kept, part.data = True, b""
 
 
 # What pandas infers, against what a feature group declares. Two dtypes per

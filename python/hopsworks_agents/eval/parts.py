@@ -244,13 +244,22 @@ def _deliver(
     return delivery
 
 
-def _decoded(raw: Any) -> bytes:
-    if not raw:
+def _decoded(raw: Any) -> bytes | None:
+    """A part's bytes out of its base64, or None when what it carries is not base64.
+
+    None and empty are different answers: an agent may return an empty file,
+    and a part whose data cannot be decoded returned nothing at all.
+    """
+    if raw is None or raw == "":
         return b""
+    if not isinstance(raw, str):
+        return None
     try:
-        return base64.b64decode(raw)
-    except (ValueError, TypeError):
-        return b""
+        # Line breaks are allowed in base64 and nothing else is: without
+        # `validate` a string of anything decodes to whatever survives.
+        return base64.b64decode("".join(raw.split()), validate=True)
+    except ValueError:
+        return None
 
 
 def _part_from(raw: Any, artifact: str = "", index: int = 0) -> Part | None:
@@ -268,7 +277,8 @@ def _part_from(raw: Any, artifact: str = "", index: int = 0) -> Part | None:
             url=str(raw.get("url") or ""),
             artifact=artifact,
         )
-    data = _decoded(raw.get("data"))
+    decoded = _decoded(raw.get("data"))
+    data = decoded or b""
     media_type = str(raw.get("media_type") or "")
     name = str(raw.get("name") or "") or (artifact if artifact else "")
     if not name:
@@ -281,6 +291,9 @@ def _part_from(raw: Any, artifact: str = "", index: int = 0) -> Part | None:
         data=data,
         size=len(data),
         artifact=artifact,
+        malformed=decoded is None,
+        # nothing to store of a part that carried no readable bytes
+        kept=decoded is None,
     )
 
 
