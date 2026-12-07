@@ -47,6 +47,10 @@ def test_integer_import_preserves_exact_bounds_and_written_decimals():
         with pytest.raises((ValueError, TypeError, OverflowError)):
             fg._as_feature_type(pd.Series([token]), "bigint")
 
+    for source_dtype in ("int64", "Int64"):
+        with pytest.raises((ValueError, TypeError, OverflowError)):
+            fg._as_feature_type(pd.Series([128], dtype=source_dtype), "tinyint")
+
     arrays = fg._as_feature_type(pd.Series([["-3", 7, None], [], None]), "array<int>")
     assert pa.array(arrays).to_pylist() == [[-3, 7, None], [], None]
     for bad in (2**31, -(2**31) - 1, True):
