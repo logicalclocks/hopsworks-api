@@ -22,6 +22,8 @@ import threading
 import urllib.parse
 from typing import TYPE_CHECKING, Any
 
+import click
+
 
 if TYPE_CHECKING:  # pragma: no cover - import only for type hints
     from hopsworks.cli.config import HopsConfig
@@ -44,12 +46,13 @@ def normalize_host(host: str) -> str:
     Returns:
         A canonical ``scheme://netloc`` form with no trailing path.
     """
+    host = host.strip()
     if "://" not in host:
         host = "https://" + host
-    parsed = urllib.parse.urlparse(host.strip())
-    netloc = parsed.netloc or parsed.path
-    base = f"{parsed.scheme or 'https'}://{netloc}"
-    return base.rstrip("/")
+    parsed = urllib.parse.urlsplit(host)
+    if not parsed.hostname or not parsed.hostname.strip():
+        raise click.BadParameter("A hostname is required.", param_hint="--host")
+    return f"{parsed.scheme}://{parsed.netloc}"
 
 
 def api_base(host: str) -> str:

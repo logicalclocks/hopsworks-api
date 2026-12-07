@@ -18,7 +18,7 @@ import sys
 from typing import TYPE_CHECKING, Any
 
 import click
-from hopsworks.cli import config, output
+from hopsworks.cli import auth, config, output
 
 
 if TYPE_CHECKING:
@@ -339,7 +339,13 @@ class LazyGroup(click.Group):
     context_settings={"help_option_names": ["-h", "--help"]},
 )
 @click.version_option(_VERSION, "-v", "--version", prog_name="hops")
-@click.option("--host", "host_flag", help="Hopsworks host URL (overrides config).")
+@click.option(
+    "--host",
+    "host_flag",
+    type=auth.normalize_host,
+    metavar="HOST",
+    help="Hopsworks host URL (overrides config).",
+)
 @click.option(
     "--api-key",
     "api_key_flag",

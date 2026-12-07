@@ -12,7 +12,13 @@ from hopsworks.cli import auth, config, output, session
 
 
 @click.command("login")
-@click.option("--host", "host_flag", help="Hopsworks host URL.")
+@click.option(
+    "--host",
+    "host_flag",
+    type=auth.normalize_host,
+    metavar="HOST",
+    help="Hopsworks host URL.",
+)
 @click.option(
     "--api-key",
     "api_key_flag",

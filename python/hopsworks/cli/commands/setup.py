@@ -237,7 +237,13 @@ def _wait_for_key(
 
 
 @click.command("setup")
-@click.option("--host", "host_flag", help="Hopsworks host URL.")
+@click.option(
+    "--host",
+    "host_flag",
+    type=auth.normalize_host,
+    metavar="HOST",
+    help="Hopsworks host URL.",
+)
 @click.option(
     "--key-name",
     "key_name_flag",

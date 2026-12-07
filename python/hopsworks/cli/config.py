@@ -108,12 +108,14 @@ class HopsConfig:
         """
         from hopsworks.cli import auth
 
-        # The saved host names the port its key was used with, `HOPSWORKS_PORT` included.
-        return bool(
-            self.host
-            and self.saved_host
-            and auth._connection_endpoint(self.host) != auth._endpoint(self.saved_host)
-        )
+        if not self.host or not self.saved_host:
+            return False
+        try:
+            saved_endpoint = auth._endpoint(self.saved_host)
+        except (click.BadParameter, ValueError):
+            # Older versions could save a malformed host. Its credentials have no known destination.
+            return True
+        return auth._connection_endpoint(self.host) != saved_endpoint
 
     def override(self, name: str, value: Any) -> None:
         """Set the field ``name`` from a flag or the environment, so it is no longer the saved login's.
