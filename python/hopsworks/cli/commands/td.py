@@ -213,16 +213,14 @@ def td_read(
                 features, labels = fv.get_training_data(
                     training_dataset_version=td_version, dataframe_type="pandas"
                 )
-        if not output_file and (
-            labels is None or features.index[:n].equals(labels.index[:n])
-        ):
-            features = features.head(n)
-            if labels is not None:
-                labels = labels.head(n)
         df = features
         if labels is not None:
             import pandas as pd
 
+            # Different indexes can reorder the first row when pandas aligns them.
+            if not output_file and features.index.equals(labels.index):
+                features = features.head(n)
+                labels = labels.head(n)
             df = pd.concat([features, labels], axis=1)
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Could not read training data: {exc}") from exc

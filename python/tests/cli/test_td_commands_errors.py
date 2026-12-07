@@ -313,3 +313,16 @@ def test_td_preview_aligns_labels_when_their_index_order_differs(view):
     result = invoke("td", "read", "v", "1", "--td-version", "2", "--n", "1", "--json")
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout) == [{"x": 1, "y": 20}]
+
+
+def test_td_preview_keeps_datetime_order_when_only_the_first_index_matches(view):
+    features = pd.DataFrame(
+        {"x": [30, 10]}, index=pd.to_datetime(["2025-03-01", "2025-01-01"])
+    )
+    labels = pd.DataFrame(
+        {"y": [3, 2]}, index=pd.to_datetime(["2025-03-01", "2025-02-01"])
+    )
+    view.get_training_data.return_value = features, labels
+    result = invoke("td", "read", "v", "1", "--td-version", "2", "--n", "1", "--json")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == [{"x": 10, "y": None}]
