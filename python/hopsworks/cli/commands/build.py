@@ -97,6 +97,7 @@ class _Prefetch(threading.Thread):
         self.project = cfg.project or ""
         # Each feature group's name, version, and the shared store it is in, None in the project's own.
         self.feature_groups: list[tuple[str, int, str | None]] = []
+        self.list_feature_groups = True
         self.error: str | None = None
 
     def run(self) -> None:
@@ -104,6 +105,8 @@ class _Prefetch(threading.Thread):
             session.require_auth(self.ctx)
             project = session.get_project(self.ctx)
             self.project = self.project or getattr(project, "name", "")
+            if not self.list_feature_groups:
+                return
             stores = session.get_accessible_feature_stores(self.ctx)
             for index, fs in enumerate(stores):
                 # The project's own store comes first.
@@ -988,6 +991,13 @@ def _finish(
             _repository(system)
         _launch(ctx, system, launch)
         return
+    asks_requirements = (
+        not system.doc.get("system", {}).get("example")
+        or system.requirements.get("system_type") == "agent"
+    )
+    prefetch.list_feature_groups = asks_requirements and not system.requirements.get(
+        "data_sources"
+    )
     prefetch.start()
     prefetch.ready()
     # Login can select a default project when the local config leaves it blank.
@@ -999,12 +1009,10 @@ def _finish(
         output.warn(
             f"Could not list the project ({prefetch.error}); lists will be empty."
         )
-    if not system.doc.get("system", {}).get("example"):
+    if asks_requirements:
         {"batch": _batch, "realtime": _realtime, "agent": _agent}[
             system.requirements["system_type"]
         ](ctx, system, prefetch)
-    elif system.requirements.get("system_type") == "agent":
-        _agent(ctx, system, prefetch)
     if not system.doc.get("system", {}).get("repo"):
         _repository(system)
     _launch(ctx, system, launch)
