@@ -352,6 +352,7 @@ class TestDeltaEngine:
         engine = DeltaEngine(1, "fs", fg, None, None)
         alias = mock.Mock()
         alias.left_feature_group_end_timestamp = None
+        alias.left_feature_group_end_version = None
         alias.left_feature_group_start_timestamp = None
 
         # Act
@@ -367,6 +368,7 @@ class TestDeltaEngine:
         engine = DeltaEngine(1, "fs", fg, None, None)
         alias = mock.Mock()
         alias.left_feature_group_end_timestamp = 1234567890
+        alias.left_feature_group_end_version = None
         alias.left_feature_group_start_timestamp = None
         mocker.patch("hsfs.util._get_delta_datestr_from_timestamp", return_value="t")
 
@@ -383,6 +385,7 @@ class TestDeltaEngine:
         engine = DeltaEngine(1, "fs", fg, None, None)
         alias = mock.Mock()
         alias.left_feature_group_end_timestamp = 1234567890
+        alias.left_feature_group_end_version = None
         alias.left_feature_group_start_timestamp = None
         mocker.patch("hsfs.util._get_delta_datestr_from_timestamp", return_value="t")
 
@@ -408,6 +411,7 @@ class TestDeltaEngine:
         alias = mock.Mock()
         alias.left_feature_group_start_timestamp = 1000
         alias.left_feature_group_end_timestamp = 5000
+        alias.left_feature_group_end_version = None
         mocker.patch("hsfs.util._get_delta_datestr_from_timestamp", return_value="t")
 
         # Act
@@ -431,6 +435,7 @@ class TestDeltaEngine:
         alias = mock.Mock()
         alias.left_feature_group_start_timestamp = 5000
         alias.left_feature_group_end_timestamp = None
+        alias.left_feature_group_end_version = None
         mocker.patch("hsfs.util._get_delta_datestr_from_timestamp", return_value="t")
 
         # Act
@@ -449,6 +454,7 @@ class TestDeltaEngine:
         alias = mock.Mock()
         alias.left_feature_group_start_timestamp = None
         alias.left_feature_group_end_timestamp = 1000
+        alias.left_feature_group_end_version = None
         mocker.patch.object(engine, "_get_delta_commits", return_value=[(3, 2000)])
 
         # Act
@@ -470,6 +476,7 @@ class TestDeltaEngine:
         alias = mock.Mock()
         alias.left_feature_group_start_timestamp = None
         alias.left_feature_group_end_timestamp = 2000
+        alias.left_feature_group_end_version = None
         mocker.patch.object(
             engine, "_get_delta_commits", return_value=[(0, 1000), (1, 2000), (2, 3000)]
         )
@@ -489,6 +496,7 @@ class TestDeltaEngine:
         alias = mock.Mock()
         alias.left_feature_group_start_timestamp = None
         alias.left_feature_group_end_timestamp = 2000
+        alias.left_feature_group_end_version = None
         mocker.patch.object(engine, "_get_delta_commits", return_value=None)
         mocker.patch("hsfs.util._get_delta_datestr_from_timestamp", return_value="t")
 
@@ -605,6 +613,7 @@ class TestDeltaEngine:
         mocker.patch.object(engine, "_setup_delta_read_opts", return_value={"a": 1})
         alias = mock.Mock()
         alias.alias = "tmp"
+        alias.left_feature_group_end_version = None
 
         # Act
         engine._register_temporary_table(alias, {"b": 2})
@@ -672,6 +681,7 @@ class TestDeltaEngine:
         alias.alias = "tmp"
         alias.left_feature_group_start_timestamp = 1718540946164
         alias.left_feature_group_end_timestamp = None
+        alias.left_feature_group_end_version = None
 
         # Act
         engine._register_temporary_table(alias, read_options=None, is_cdc_query=True)
@@ -741,6 +751,7 @@ class TestDeltaEngine:
         alias.alias = "tmp"
         alias.left_feature_group_start_timestamp = 1718540946164  # 13:29:06.164
         alias.left_feature_group_end_timestamp = 1718540946164  # same — also before
+        alias.left_feature_group_end_version = None
 
         # Act
         engine._register_temporary_table(alias, read_options=None, is_cdc_query=True)
@@ -810,6 +821,7 @@ class TestDeltaEngine:
         alias.alias = "tmp"
         alias.left_feature_group_start_timestamp = 1718540946164  # before earliest
         alias.left_feature_group_end_timestamp = 1718540950000  # well after earliest
+        alias.left_feature_group_end_version = None
 
         # Act
         engine._register_temporary_table(alias, read_options=None, is_cdc_query=True)
@@ -856,6 +868,7 @@ class TestDeltaEngine:
         alias.alias = "tmp"
         alias.left_feature_group_start_timestamp = 5000
         alias.left_feature_group_end_timestamp = None
+        alias.left_feature_group_end_version = None
 
         # Act
         engine._register_temporary_table(alias, read_options=None, is_cdc_query=True)
@@ -896,6 +909,7 @@ class TestDeltaEngine:
         alias.alias = "tmp"
         alias.left_feature_group_start_timestamp = 5000
         alias.left_feature_group_end_timestamp = None
+        alias.left_feature_group_end_version = None
 
         # Act & Assert — original error propagates, no retry, no history lookup
         with pytest.raises(RuntimeError, match="Column 'x' does not exist"):
@@ -3201,6 +3215,7 @@ class TestDeltaVersionAt:
         alias = mocker.Mock()
         alias.left_feature_group_start_timestamp = None
         alias.left_feature_group_end_timestamp = 3000
+        alias.left_feature_group_end_version = None
 
         options = engine._setup_delta_read_opts(alias, location="hdfs:///fg")
 
@@ -3218,6 +3233,7 @@ class TestDeltaVersionAt:
         alias = mocker.Mock()
         alias.left_feature_group_start_timestamp = None
         alias.left_feature_group_end_timestamp = 1500
+        alias.left_feature_group_end_version = None
 
         options = engine._setup_delta_read_opts(alias, location="hdfs:///fg")
 

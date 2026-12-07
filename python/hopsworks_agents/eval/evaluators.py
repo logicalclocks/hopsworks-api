@@ -829,3 +829,279 @@ class ToolLatencyEvaluator:
                 "unclosed": sorted(set(unclosed)),
             },
         )
+
+
+# region Part checks
+
+
+#: Why a part check has nothing to look at on a trial read from a trace.
+NO_PARTS_CAPTURED = (
+    "this trial was read from a trace, which carries no parts; part checks grade "
+    "suite runs only"
+)
+
+PART_TYPES = ("any", "image", "audio", "file")
+
+
+class _PartFilter:
+    """Which of a reply's parts a part check looks at."""
+
+    def __init__(
+        self,
+        part_type: str = "any",
+        media_type: str = "",
+        name_pattern: str = "",
+    ):
+        part_type = (part_type or "any").strip().lower()
+        if part_type not in PART_TYPES:
+            raise ValueError(
+                f"part_type {part_type!r} is not one of {', '.join(PART_TYPES)}"
+            )
+        self.part_type = part_type
+        self.media_type = (media_type or "").strip().lower()
+        self.name_pattern = re.compile(name_pattern) if name_pattern else None
+
+    def _matching(self, trial: Trial) -> list[Any]:
+        return [
+            part
+            for part in trial.output_parts
+            if not getattr(part, "malformed", False)
+            and (self.part_type == "any" or part.type == self.part_type)
+            and (
+                not self.media_type
+                or (part.media_type or "").lower().startswith(self.media_type)
+            )
+            and (self.name_pattern is None or self.name_pattern.search(part.name or ""))
+        ]
+
+    def _describe(self) -> str:
+        pieces = [
+            "parts" if self.part_type == "any" else f"{self.part_type} parts",
+        ]
+        if self.media_type:
+            pieces.append(f"of type {self.media_type}*")
+        if self.name_pattern is not None:
+            pieces.append(f"named /{self.name_pattern.pattern}/")
+        return " ".join(pieces)
+
+
+def _part_summary(parts: Sequence[Any]) -> list[dict[str, Any]]:
+    return [
+        {
+            "type": p.type,
+            "media_type": p.media_type,
+            "name": p.name,
+            "size": p.size,
+            **({"malformed": True} if getattr(p, "malformed", False) else {}),
+        }
+        for p in parts
+    ]
+
+
+def _malformed_note(trial: Trial) -> str:
+    """Said when the reply carried parts whose data could not be decoded, which no check counts."""
+    broken = [p.name for p in trial.output_parts if getattr(p, "malformed", False)]
+    if not broken:
+        return ""
+    return f"; not counted, their data is not valid base64: {', '.join(broken)}"
+
+
+class ResponsePartEvaluator:
+    """The reply carried the pictures, recordings or files it should have.
+
+    Counts the reply's non-text parts that match -- by type, media-type prefix
+    and name -- and passes when the count is within bounds. "Returned a chart"
+    is `part_type="image"`; "returned exactly one CSV" is
+    `media_type="text/csv", min_count=1, max_count=1`; "returned no files" is
+    `part_type="file", min_count=0, max_count=0`.
+    """
+
+    type = "response_part"
+    needs_trace = False
+
+    def __init__(
+        self,
+        name: str = "response_part",
+        *,
+        part_type: str = "any",
+        media_type: str = "",
+        name_pattern: str = "",
+        min_count: int = 1,
+        max_count: int | None = None,
+    ):
+        self.name = name
+        self.filter = _PartFilter(part_type, media_type, name_pattern)
+        if min_count < 0 or (max_count is not None and max_count < min_count):
+            raise ValueError("min_count must be >= 0 and max_count >= min_count")
+        self.min_count = min_count
+        self.max_count = max_count
+
+    def _grade(self, task: Task, trial: Trial, trace: Trace | None) -> EvaluatorResult:
+        if not trial.parts_captured:
+            return _ungradable(self.name, self.type, NO_PARTS_CAPTURED)
+        matching = self.filter._matching(trial)
+        count = len(matching)
+        passed = count >= self.min_count and (
+            self.max_count is None or count <= self.max_count
+        )
+        wanted = (
+            f"at least {self.min_count}"
+            if self.max_count is None
+            else f"exactly {self.min_count}"
+            if self.max_count == self.min_count
+            else f"{self.min_count} to {self.max_count}"
+        )
+        return EvaluatorResult(
+            self.name,
+            self.type,
+            1.0 if passed else 0.0,
+            passed,
+            f"{count} {self.filter._describe()}"
+            + ("" if passed else f"; expected {wanted}")
+            + _malformed_note(trial),
+            {
+                "count": count,
+                "matched": _part_summary(matching),
+                "returned": _part_summary(trial.output_parts),
+            },
+        )
+
+
+class _FilePartCheck:
+    """Shared by the checks that read the text of a file the agent returned."""
+
+    type = "file_part"
+    needs_trace = False
+
+    def __init__(self, name: str, media_type: str = "", name_pattern: str = ""):
+        self.name = name
+        self.filter = _PartFilter("file", media_type, name_pattern)
+
+    def _texts(self, trial: Trial) -> list[tuple[Any, str]]:
+        texts = []
+        for part in self.filter._matching(trial):
+            text = part._text()
+            if text is not None:
+                texts.append((part, text))
+        return texts
+
+    def _no_file(self, trial: Trial) -> EvaluatorResult:
+        # A failure, not ungradable: the agent was asked for a file and the
+        # reply has none to read, which is the agent's doing.
+        return EvaluatorResult(
+            self.name,
+            self.type,
+            0.0,
+            False,
+            f"the reply carried no text file among its {self.filter._describe()}",
+            {"returned": _part_summary(trial.output_parts)},
+        )
+
+
+class FilePartContainsEvaluator(_FilePartCheck):
+    """A file the agent returned contains the expected text.
+
+    The `contains` check for files: case-insensitive, against the decoded text
+    of every returned file that matches the media type and name filters. The
+    needle is the check's `expected`, or each task's own expectation.
+    """
+
+    type = "file_part_contains"
+
+    def __init__(
+        self,
+        name: str = "file_part_contains",
+        *,
+        expected: str | None = None,
+        media_type: str = "",
+        name_pattern: str = "",
+    ):
+        super().__init__(name, media_type, name_pattern)
+        self.expected = expected
+
+    def _grade(self, task: Task, trial: Trial, trace: Trace | None) -> EvaluatorResult:
+        if not trial.parts_captured:
+            return _ungradable(self.name, self.type, NO_PARTS_CAPTURED)
+        needle = (
+            self.expected.strip()
+            if self.expected is not None
+            else task._expects_text(self.name)
+        )
+        if not needle:
+            return _ungradable(
+                self.name, self.type, "the task expects nothing of this check"
+            )
+        texts = self._texts(trial)
+        if not texts:
+            return self._no_file(trial)
+        found = [part.name for part, text in texts if needle.lower() in text.lower()]
+        passed = bool(found)
+        return EvaluatorResult(
+            self.name,
+            self.type,
+            1.0 if passed else 0.0,
+            passed,
+            f"found in {', '.join(found)}"
+            if passed
+            else f"{needle!r} in none of {', '.join(p.name for p, _ in texts)}",
+            {"files": [p.name for p, _ in texts], "found_in": found},
+        )
+
+
+class FilePartRegexEvaluator(_FilePartCheck):
+    """A file the agent returned matches a pattern, or with `should_match` false, none does.
+
+    `^` and `$` match at each line of the file, since a file is read by its
+    lines: `^region,revenue$` finds a CSV's header wherever the row is.
+    With `should_match` false a reply that carried no file passes, as no file
+    matched; with it true such a reply fails, as there was nothing to match.
+    """
+
+    type = "file_part_regex"
+
+    def __init__(
+        self,
+        pattern: str,
+        name: str = "file_part_regex",
+        *,
+        should_match: bool = True,
+        media_type: str = "",
+        name_pattern: str = "",
+    ):
+        super().__init__(name, media_type, name_pattern)
+        self.pattern = re.compile(pattern, re.MULTILINE)
+        self.should_match = should_match
+
+    def _grade(self, task: Task, trial: Trial, trace: Trace | None) -> EvaluatorResult:
+        if not trial.parts_captured:
+            return _ungradable(self.name, self.type, NO_PARTS_CAPTURED)
+        texts = self._texts(trial)
+        if not texts:
+            if self.should_match:
+                return self._no_file(trial)
+            return EvaluatorResult(
+                self.name,
+                self.type,
+                1.0,
+                True,
+                f"the reply carried no text file among its {self.filter._describe()}, "
+                "so none matched",
+                {"files": [], "matched_in": []},
+            )
+        matched = [part.name for part, text in texts if self.pattern.search(text)]
+        passed = bool(matched) is self.should_match
+        return EvaluatorResult(
+            self.name,
+            self.type,
+            1.0 if passed else 0.0,
+            passed,
+            (
+                f"pattern matched in {', '.join(matched)}"
+                if matched
+                else f"pattern matched none of {', '.join(p.name for p, _ in texts)}"
+            ),
+            {"files": [p.name for p, _ in texts], "matched_in": matched},
+        )
+
+
+# endregion

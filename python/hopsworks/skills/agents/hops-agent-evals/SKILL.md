@@ -62,7 +62,8 @@ suite.import_tasks([{"question": "Where is my order?"}, {"question": "Cancel it"
 task = suite.tasks()[0]                     # while the suite is a draft:
 task.edit("Refund order 43")                # what it asks; a list makes it multi-turn
 task.edit(expectations={"quality": "Names the amount."})   # only what you pass changes
-task.attach("chart.png")                    # a picture or a recording the question is about
+task.attach("chart.png")                    # a picture, recording or file the question is about,
+                                            # sent on the first turn as the chat panel sends it
 task.attachment("chart.png")                # its bytes back; remove_attachment() drops it
 suite = suite.publish()                     # frozen; a run records the version it executed
 suite.update(description="Refund flows")    # name, tags, description at any time; checks via set_checks()
@@ -88,7 +89,7 @@ for result in run.results():
     print(result.evaluator_name, result.passed, traces.get(result.trial_id))
 ```
 
-Check kinds, their configuration keys and how each reads a task's expectation are in [references/checks.md](references/checks.md). A check that needs an expected answer cannot grade live traces; the library tells you which.
+Check kinds, their configuration keys and how each reads a task's expectation are in [references/checks.md](references/checks.md), including how attachments reach the agent and the checks for the pictures, recordings and files it returns (`response_part`, `file_part_contains`, `file_part_regex`, a judge with `images` in its inputs). A check that needs an expected answer cannot grade live traces; the library tells you which.
 
 When no built-in kind says what correct means, write your own: functions decorated with `@check` in a file the project owns (uploaded with `agents.checks.upload(path)`, or in the agent's git repository). A suite names the file as one `python` row and every check it declares runs, each reported under its own name; try one locally with `run_check(...)` first. How to write, try and place one is in [references/custom-checks.md](references/custom-checks.md).
 

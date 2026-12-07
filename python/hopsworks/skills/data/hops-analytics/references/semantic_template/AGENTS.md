@@ -1,6 +1,6 @@
 # A semantic layer over generated data, built from system.yaml
 
-This directory is a semantic layer on Hopsworks, built with Claude Code by `/hops-semantic-layer <slug>` (a blueprint under the Factory's **From Template > Analytics > Blueprints** in the Hopsworks UI), where `<slug>` is this directory's name.
+This directory is a semantic layer on Hopsworks, built by Claude Code or GitHub Copilot running `/hops-semantic-layer <slug>` (a blueprint under the Factory's **From Template > Analytics > Blueprints** in the Hopsworks UI), where `<slug>` is this directory's name.
 `system.yaml` is the specification: the generator program and the feature groups it writes, the dbt project registered as the semantic project, the totals its metrics must reconcile with, the chat app, the jobs and their schedules, and the decisions the build made.
 The skills **hops-semantic** (the semantic layer) and **hops-analytics** (the `analytics_table` tag and the layers) describe the parts.
 

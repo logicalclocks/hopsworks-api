@@ -23,7 +23,7 @@ import os
 import re
 import warnings
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from hopsworks_common import client
 from hopsworks_common.client.exceptions import FeatureStoreException
@@ -31,7 +31,12 @@ from hopsworks_common.core import project_api
 from hopsworks_common.core.constants import HAS_POLARS
 from hopsworks_common.core.type_systems import _convert_offline_type_to_pyarrow_type
 from hsfs import feature_group, feature_group_commit, util
-from hsfs.core import feature_group_api, partition_transforms, variable_api
+from hsfs.core import (
+    feature_group_api,
+    partition_transforms,
+    training_snapshot,
+    variable_api,
+)
 
 
 if TYPE_CHECKING:
@@ -222,9 +227,30 @@ class DeltaEngine:
             delta_fg_alias, location=location, read_options=read_options
         )
         if not is_cdc_query:
-            self._spark_session.read.format(self.DELTA_SPARK_FORMAT).options(
-                **delta_options
-            ).load(location).createOrReplaceTempView(delta_fg_alias.alias)
+            pinned_version = getattr(
+                delta_fg_alias, "left_feature_group_end_version", None
+            )
+            try:
+                df = (
+                    self._spark_session.read.format(self.DELTA_SPARK_FORMAT)
+                    .options(**delta_options)
+                    .load(location)
+                )
+            except Exception as e:
+                if pinned_version is not None and self._is_missing_version_error(e):
+                    raise training_snapshot._missing(
+                        self._feature_group,
+                        pinned_version,
+                        delta_fg_alias.left_feature_group_end_timestamp,
+                    ) from e
+                raise
+            if pinned_version is not None:
+                self._check_pinned_files(
+                    location,
+                    pinned_version,
+                    delta_fg_alias.left_feature_group_end_timestamp,
+                )
+            df.createOrReplaceTempView(delta_fg_alias.alias)
         else:
             from pyspark.sql.functions import col
 
@@ -295,7 +321,19 @@ class DeltaEngine:
         read_options: dict[str, Any] | None = None,
     ):
         delta_options = {}
-        if delta_fg_alias.left_feature_group_end_timestamp is None and (
+        pinned_version = getattr(delta_fg_alias, "left_feature_group_end_version", None)
+        if (
+            pinned_version is not None
+            and not delta_fg_alias.left_feature_group_start_timestamp
+        ):
+            training_snapshot._reject_time_travel_options(
+                self._feature_group,
+                read_options,
+                self.PINNED_CONFLICTING_OPTIONS,
+                prefix=self.DELTA_DOT_PREFIX,
+            )
+            delta_options = {self.DELTA_QUERY_TIME_TRAVEL_AS_OF_VERSION: pinned_version}
+        elif delta_fg_alias.left_feature_group_end_timestamp is None and (
             delta_fg_alias.left_feature_group_start_timestamp is None
             or delta_fg_alias.left_feature_group_start_timestamp == 0
         ):
@@ -368,6 +406,102 @@ class DeltaEngine:
         )
 
         return delta_options
+
+    # Read options that would open a pinned read at another version.
+    PINNED_CONFLICTING_OPTIONS = {
+        "versionAsOf",
+        "timestampAsOf",
+        "readChangeFeed",
+        "startingVersion",
+        "startingTimestamp",
+        "endingVersion",
+        "endingTimestamp",
+    }
+
+    @staticmethod
+    def _is_missing_version_error(error: Exception) -> bool:
+        """Whether Delta refused a time travel because the version's log is gone."""
+        text = str(error)
+        return (
+            "VersionNotFound" in text
+            or "DELTA_VERSIONS_NOT_CONTIGUOUS" in text
+            or ("time travel" in text.lower() and "version" in text.lower())
+        )
+
+    def _check_pinned_files(self, location: str, version: int, commit_time: int | None):
+        """Fail now, with the missing-snapshot error, when a vacuum removed files the pinned version reads.
+
+        A vacuum leaves the log alone and shows up only when its files are read, deep inside a later Spark job, and not every vacuum is recorded in the log either.
+        A vacuum deletes only files that the latest version no longer reads, so a file of the pinned version can be gone only if a later commit removed it.
+        The check therefore reads the commits after the pinned version and lists only the directories of the files they removed and did not add back.
+        A pinned version that is still the latest is not checked.
+        """
+        jvm = getattr(self._spark_session, "_jvm", None)
+        jsc = getattr(self._spark_session, "_jsc", None)
+        if jvm is None or jsc is None:
+            return
+        conf = jsc.hadoopConfiguration()
+        log_dir = location.rstrip("/") + "/_delta_log"
+        log_path = jvm.org.apache.hadoop.fs.Path(log_dir)
+        later = sorted(
+            int(match.group(1))
+            for status in log_path.getFileSystem(conf).listStatus(log_path)
+            if (match := self._DELTA_COMMIT_FILE.match(status.getPath().getName()))
+            and int(match.group(1)) > version
+        )
+        if not later:
+            return
+        by_directory = {}
+        for file in self._files_removed_after(location, log_dir, later):
+            path = jvm.org.apache.hadoop.fs.Path(file)
+            by_directory.setdefault(path.getParent().toString(), set()).add(
+                path.getName()
+            )
+        for directory, names in by_directory.items():
+            path = jvm.org.apache.hadoop.fs.Path(directory)
+            fs = path.getFileSystem(conf)
+            present = (
+                {status.getPath().getName() for status in fs.listStatus(path)}
+                if fs.exists(path)
+                else set()
+            )
+            if not names <= present:
+                raise training_snapshot._missing(
+                    self._feature_group, version, commit_time
+                )
+
+    def _files_removed_after(
+        self, location: str, log_dir: str, versions: list[int]
+    ) -> list[str]:
+        """Full paths of the files that the commits `versions` remove and do not add back.
+
+        The commit files are read by Spark and only the resulting paths reach the driver.
+        """
+        from pyspark.sql import functions as F  # noqa: PLC0415
+        from pyspark.sql import types as T  # noqa: PLC0415
+
+        path_struct = T.StructType([T.StructField("path", T.StringType())])
+        commits = self._spark_session.read.schema(
+            T.StructType(
+                [
+                    T.StructField("add", path_struct),
+                    T.StructField("remove", path_struct),
+                ]
+            )
+        ).json([f"{log_dir}/{v:020d}.json" for v in versions])
+        removed = commits.select(F.col("remove.path").alias("path")).where(
+            F.col("path").isNotNull()
+        )
+        added = commits.select(F.col("add.path").alias("path")).where(
+            F.col("path").isNotNull()
+        )
+        # the log keeps paths relative to the table and URI-encoded; a shallow clone's are absolute
+        return [
+            unquote(row.path)
+            if urlparse(row.path).scheme
+            else location.rstrip("/") + "/" + unquote(row.path)
+            for row in removed.subtract(added).collect()
+        ]
 
     _DELTA_COMMIT_FILE = re.compile(r"^(\d{20})\.json$")
     # A commit file lists one action per line and its commitInfo is normally the first one.
@@ -2116,4 +2250,5 @@ class DeltaEngine:
             rows_deleted=rows_deleted,
             last_active_commit_time=oldest_commit_timestamp,
             table_size=table_size,
+            table_version=last_commit.get("version"),
         )

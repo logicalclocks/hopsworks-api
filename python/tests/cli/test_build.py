@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import shlex
 import subprocess
 import sys
 import threading
@@ -107,7 +108,7 @@ def test_an_example_asks_only_where_the_code_goes(tmp_path, monkeypatch, quiet):
     assert (
         "Which data" not in done.output and "How are the predictions" not in done.output
     )
-    assert "claude '/hops-build churn-example'" in done.output
+    assert "hops factory launch -- '/hops-build churn-example'" in done.output
 
 
 def test_the_helpdesk_example_keeps_its_llm_in_account_env_vars(
@@ -183,11 +184,20 @@ def test_the_build_starts_in_the_system_directory(tmp_path, monkeypatch, quiet):
     assert done.exit_code == 0, done.output
     [window] = windows
     assert window[window.index("-c") + 1] == str(tmp_path / "churn-example")
-    # The build holds the lease the run took, and gets its token.
+    # The window adopts the lease the run took, and opens the agent on it.
     lease = json.loads((tmp_path / "churn-example" / ".hops.lock").read_text())
-    assert (
-        window[-1]
-        == f"env HOPS_LEASE_TOKEN={lease['token']} claude '/hops-build churn-example'"
+    assert window[-1] == shlex.join(
+        [
+            "env",
+            f"HOPS_LEASE_TOKEN={lease['token']}",
+            "/usr/bin/hops",
+            "factory",
+            "launch",
+            "--dir",
+            str(tmp_path / "churn-example"),
+            "--",
+            "/hops-build churn-example",
+        ]
     )
     again = CliRunner(env={"HOPS_LEASE_TOKEN": ""}).invoke(
         cli, ["factory", "run", "ml-test", "churn-example"]
@@ -209,7 +219,7 @@ def test_the_ui_starts_an_example_by_name_and_resumes_it(tmp_path, monkeypatch, 
     again = _example(tmp_path, monkeypatch, [], "recs-example")
     assert again.exit_code == 0, again.output
     assert "Where should the code go?" not in again.output
-    assert "claude '/hops-build recs-example'" in again.output
+    assert "hops factory launch -- '/hops-build recs-example'" in again.output
     unknown = _example(tmp_path, monkeypatch, [], "fraud")
     assert unknown.exit_code != 0 and "churn-example" in unknown.output
 
