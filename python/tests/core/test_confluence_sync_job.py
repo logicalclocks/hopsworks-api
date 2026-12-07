@@ -2066,3 +2066,329 @@ def test_a_path_that_would_move_the_host_is_refused():
 
 
 # endregion
+
+# region Deferred removals
+
+
+def test_turning_attachments_off_while_a_space_is_unreadable_keeps_the_files(
+    tmp_path,
+):
+    site, writer = _site(), FakeWriter()
+    _run(tmp_path, site, writer, spaces=["ENG", "OPS"])
+    site.denied.add("OPS")
+
+    with pytest.raises(source_sync._SyncError, match="removed nothing"):
+        _run(
+            tmp_path,
+            site,
+            writer,
+            now_ms=NOW_MS + 3600_000,
+            spaces=["ENG", "OPS"],
+            includeAttachments=False,
+        )
+
+    assert _file(tmp_path, "2", "att5", 1, "diagram.png").exists()
+
+    site.denied.clear()
+    _run(
+        tmp_path,
+        site,
+        writer,
+        now_ms=NOW_MS + 7200_000,
+        spaces=["ENG", "OPS"],
+        includeAttachments=False,
+    )
+
+    assert writer.rows["2"]["attachments"] == []
+    assert not _file(tmp_path, "2", "att5", 1, "diagram.png").exists()
+
+
+def test_a_page_left_incomplete_lets_no_other_page_be_removed(tmp_path):
+    site, writer = _site(), FakeWriter()
+    _run(tmp_path, site, writer)
+    site.content["3"].current = False
+    site.content["2"].version = 2
+    site.incomplete_attachments.add("2")
+
+    with pytest.raises(source_sync._SyncError, match="removed nothing"):
+        _run(tmp_path, site, writer, now_ms=NOW_MS + 3600_000)
+
+    assert "3" in writer.rows and writer.removes == []
+
+    site.incomplete_attachments.clear()
+    result = _run(tmp_path, site, writer, now_ms=NOW_MS + 7200_000)
+
+    assert result.removed == 1 and "3" not in writer.rows
+
+
+# endregion
+
+# region Feature group ownership
+
+
+class FakeFeatureGroup:
+    def __init__(self, description, fg_id=5):
+        self.id = fg_id
+        self.description = description
+        self.saved = None
+
+    def save(self, features):
+        self.saved = features
+        self.id = 5
+
+
+class FakeFeatureStore:
+    def __init__(self, existing=None):
+        self.existing = existing
+
+    def get_or_create_feature_group(self, name, version, description, **kwargs):
+        return self.existing or FakeFeatureGroup(description, fg_id=None)
+
+
+def _description(site, connector_id=7):
+    return f"Pages of Confluence spaces at {site}, copied by its Confluence sync job {m._owner_mark(connector_id)}"
+
+
+def test_a_new_feature_group_records_its_site_and_data_source():
+    fg = c._feature_group(FakeFeatureStore(), "wiki_pages", SITE, 7)
+
+    assert fg.description == _description(SITE)
+    assert fg.saved
+
+
+def test_the_feature_group_of_the_same_site_is_written_into():
+    existing = FakeFeatureGroup(_description(SITE.upper() + "/"))
+
+    assert (
+        c._feature_group(FakeFeatureStore(existing), "wiki_pages", SITE, 7) is existing
+    )
+
+
+def test_a_feature_group_of_another_site_is_refused_whatever_the_attachments_path():
+    # The data source was pointed at another site after its sync job was deleted; a new job's new path holds no
+    # state that could tell, so the feature group's own record decides.
+    existing = FakeFeatureGroup(_description("https://old.atlassian.net"))
+
+    with pytest.raises(
+        source_sync._SyncError,
+        match="pages of https://old.atlassian.net, but the data source now reads https://example.atlassian.net",
+    ):
+        c._feature_group(FakeFeatureStore(existing), "wiki_pages", SITE, 7)
+
+    assert existing.saved is None
+
+
+def test_a_feature_group_of_another_data_source_is_refused():
+    existing = FakeFeatureGroup(_description(SITE, connector_id=8))
+
+    with pytest.raises(source_sync._SyncError, match="not created by the sync"):
+        c._feature_group(FakeFeatureStore(existing), "wiki_pages", SITE, 7)
+
+
+# endregion
+
+# region Attachment owners
+
+DIAGRAM = {"diagram.png": f"{PREFIX}/2/att5/1/diagram.png"}
+
+
+def test_an_attachment_of_another_page_links_to_that_page_not_to_this_pages_file():
+    storage = (
+        '<ac:image><ri:attachment ri:filename="diagram.png">'
+        '<ri:page ri:content-title="Other page" /></ri:attachment></ac:image>'
+        '<p><ac:link><ri:attachment ri:filename="diagram.png">'
+        '<ri:page ri:content-title="Other page" ri:space-key="OPS" /></ri:attachment></ac:link></p>'
+    )
+
+    markdown = c._to_markdown(storage, DIAGRAM, SITE + "/wiki", "ENG", "Design")
+
+    assert PREFIX not in markdown
+    assert f"[diagram.png]({SITE}/wiki/display/ENG/Other+page)" in markdown
+    assert f"[diagram.png]({SITE}/wiki/display/OPS/Other+page)" in markdown
+
+
+def test_an_attachment_naming_this_page_uses_its_copied_file():
+    storage = (
+        '<ac:image><ri:attachment ri:filename="diagram.png">'
+        '<ri:page ri:content-title="Design" /></ri:attachment></ac:image>'
+    )
+
+    markdown = c._to_markdown(storage, DIAGRAM, SITE + "/wiki", "ENG", "Design")
+
+    assert f"![diagram.png]({PREFIX}/2/att5/1/diagram.png)" in markdown
+
+
+def test_an_attachment_of_a_blog_post_keeps_its_name_and_no_link():
+    storage = (
+        '<ac:image><ri:attachment ri:filename="diagram.png">'
+        '<ri:blog-post ri:content-title="News" ri:posting-day="2026/01/02" />'
+        "</ri:attachment></ac:image>"
+    )
+
+    markdown = c._to_markdown(storage, DIAGRAM, SITE + "/wiki", "ENG", "Design")
+
+    assert markdown == "diagram.png"
+
+
+# endregion
+
+# region Private hosts
+
+
+def _addresses(*addresses):
+    return lambda host, port, type: [
+        (None, None, None, "", (a, port)) for a in addresses
+    ]
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "10.1.2.3",
+        "172.20.0.1",
+        "192.168.1.1",
+        "127.0.0.1",
+        "169.254.169.254",
+        "0.0.0.0",
+        "::1",
+        "fe80::1%eth0",
+        "fd00::1",
+        "fec0::1",
+        "::",
+        "::ffff:10.0.0.1",
+    ],
+)
+def test_a_host_resolving_to_a_private_address_is_refused(monkeypatch, address):
+    monkeypatch.setattr(c.socket, "getaddrinfo", _addresses(address))
+
+    with pytest.raises(c._HostRefused, match="confluence_private_hosts"):
+        c._vetted_address("wiki.example", 443, None)
+
+
+def test_a_private_address_among_public_ones_is_refused(monkeypatch):
+    monkeypatch.setattr(
+        c.socket, "getaddrinfo", _addresses("93.184.216.34", "10.0.0.5")
+    )
+
+    with pytest.raises(c._HostRefused):
+        c._vetted_address("wiki.example", 443, None)
+
+
+def test_a_public_host_is_connected_to_at_the_checked_address(monkeypatch):
+    monkeypatch.setattr(
+        c.socket, "getaddrinfo", _addresses("93.184.216.34", "93.184.216.35")
+    )
+
+    assert c._vetted_address("wiki.example", 443, None) == "93.184.216.34"
+
+
+def test_the_allowed_private_host_and_only_it_is_connected_to(monkeypatch):
+    monkeypatch.setattr(c.socket, "getaddrinfo", _addresses("10.1.2.3"))
+
+    assert c._vetted_address("Wiki.Example", 443, "wiki.example") == "10.1.2.3"
+    with pytest.raises(c._HostRefused):
+        c._vetted_address("other.example", 443, "wiki.example")
+
+
+@pytest.fixture
+def local_server():
+    """An HTTP server on loopback recording the Host header of each request."""
+    import http.server
+    import threading
+
+    hosts = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            hosts.append(self.headers["Host"])
+            body = b"{}"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield server.server_address[1], hosts
+    server.shutdown()
+    server.server_close()
+
+
+def _resolving_once(monkeypatch, name, address):
+    """Resolves `name` to `address` once and to an unroutable address after, so a second lookup would not reach it."""
+    import socket as real_socket
+
+    real = real_socket.getaddrinfo
+    lookups = []
+
+    def resolve(host, port, *args, **kwargs):
+        if host != name:
+            return real(host, port, *args, **kwargs)
+        lookups.append(host)
+        resolved = address if len(lookups) == 1 else "203.0.113.1"
+        return [(real_socket.AF_INET, real_socket.SOCK_STREAM, 6, "", (resolved, port))]
+
+    monkeypatch.setattr(c.socket, "getaddrinfo", resolve)
+    return lookups
+
+
+def test_a_pinned_session_connects_to_the_checked_address_and_sends_the_name(
+    monkeypatch, local_server
+):
+    port, hosts = local_server
+    lookups = _resolving_once(monkeypatch, "wiki.example", "127.0.0.1")
+
+    response = c._pinned_session("wiki.example").get(
+        f"http://wiki.example:{port}/rest/api/space", timeout=10
+    )
+
+    assert response.status_code == 200
+    assert hosts == [f"wiki.example:{port}"]
+    assert lookups == ["wiki.example"]
+
+
+def test_a_pinned_session_refuses_a_private_host_before_connecting(
+    monkeypatch, local_server
+):
+    port, hosts = local_server
+    _resolving_once(monkeypatch, "wiki.example", "127.0.0.1")
+
+    with pytest.raises(c._HostRefused):
+        c._pinned_session(None).get(f"http://wiki.example:{port}/", timeout=10)
+
+    assert hosts == []
+
+
+def test_the_tls_server_name_stays_the_host_name(monkeypatch, local_server):
+    port, _ = local_server
+    _resolving_once(monkeypatch, "wiki.example", "127.0.0.1")
+    adapter = c._pinned_session("wiki.example").get_adapter("https://wiki.example")
+    connection = adapter.poolmanager.pool_classes_by_scheme["https"].ConnectionCls(
+        "wiki.example", port
+    )
+
+    sock = connection._new_conn()
+    try:
+        assert sock.getpeername()[0] == "127.0.0.1"
+        assert connection.host == "wiki.example"
+    finally:
+        sock.close()
+
+
+def test_a_refused_host_fails_the_run_with_its_reason(tmp_path):
+    site, writer = _site(), FakeWriter()
+
+    def refused(key):
+        raise c._HostRefused("wiki.example resolves to a private address")
+
+    site._space = refused
+
+    with pytest.raises(c._HostRefused, match="private address"):
+        _run(tmp_path, site, writer)
+
+
+# endregion

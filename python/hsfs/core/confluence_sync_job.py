@@ -34,10 +34,12 @@ This module also runs outside a job, for tests, so the client library is importe
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import logging
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -359,6 +361,107 @@ class _ConfluenceClient(m._RestClient):
         if isinstance(errors, list) and errors and isinstance(errors[0], dict):
             return str(errors[0].get("code") or errors[0].get("title") or "unknown")
         return str(body.get("statusCode") or body.get("reason") or "unknown")
+
+
+class _HostRefused(_SyncError):
+    """A connection to a host that resolves to a private address the data source may not reach."""
+
+
+_SITE_LOCAL = tuple(
+    ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+)
+_UNIQUE_LOCAL = ipaddress.ip_network("fc00::/7")
+
+
+def _is_private_address(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Whether `address` is loopback, site-local, link-local, unique local or the wildcard, as the backend classifies addresses."""
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.ipv4_mapped is not None:
+            return _is_private_address(address.ipv4_mapped)
+        return (
+            address.is_loopback
+            or address.is_link_local
+            or address.is_unspecified
+            or address.is_site_local
+            or address in _UNIQUE_LOCAL
+        )
+    return (
+        address.is_loopback
+        or address.is_link_local
+        or address.is_unspecified
+        or any(address in network for network in _SITE_LOCAL)
+    )
+
+
+def _vetted_address(host: str, port: int, allowed_private_host: str | None) -> str:
+    """The address a connection to `host` goes to, taken from the one resolution that was checked.
+
+    Raises:
+        _HostRefused: When `host` resolves to a private, loopback or link-local address and is not `allowed_private_host`.
+    """
+    bare = host.strip("[]").lower()
+    addresses = [
+        info[4][0] for info in socket.getaddrinfo(bare, port, type=socket.SOCK_STREAM)
+    ]
+    if bare != allowed_private_host:
+        for address in addresses:
+            # A scoped IPv6 address carries its zone after %.
+            if _is_private_address(ipaddress.ip_address(address.split("%", 1)[0])):
+                raise _HostRefused(
+                    f"{bare} resolves to a private, loopback or link-local address, which the sync does not connect to; "
+                    "an administrator can allow a Data Center server by adding its host to confluence_private_hosts"
+                )
+    if not addresses:
+        raise _HostRefused(f"{bare} resolves to no address")
+    return addresses[0]
+
+
+def _pinned_session(allowed_private_host: str | None):
+    """A requests session whose every connection goes to an address `_vetted_address` returned for its host.
+
+    TLS still verifies the host name, and the Host header still names it.
+    A request through a proxy connects to the proxy, which resolves the host itself.
+    """
+    import requests
+    from requests.adapters import HTTPAdapter
+    from urllib3.connection import HTTPConnection, HTTPSConnection
+    from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+
+    def pinned(base: type) -> type:
+        class Pinned(base):
+            def _new_conn(self):
+                if self._tunnel_host is not None:
+                    return super()._new_conn()
+                # urllib3's host is _dns_host, which names the TLS server and the Host header once the socket is open.
+                name = self._dns_host
+                self._dns_host = _vetted_address(
+                    name.rstrip("."), self.port, allowed_private_host
+                )
+                try:
+                    return super()._new_conn()
+                finally:
+                    self._dns_host = name
+
+        return Pinned
+
+    class PinnedHTTPPool(HTTPConnectionPool):
+        ConnectionCls = pinned(HTTPConnection)
+
+    class PinnedHTTPSPool(HTTPSConnectionPool):
+        ConnectionCls = pinned(HTTPSConnection)
+
+    class PinnedAdapter(HTTPAdapter):
+        def init_poolmanager(self, *args: Any, **kwargs: Any) -> None:
+            super().init_poolmanager(*args, **kwargs)
+            self.poolmanager.pool_classes_by_scheme = {
+                "http": PinnedHTTPPool,
+                "https": PinnedHTTPSPool,
+            }
+
+    session = requests.Session()
+    session.mount("https://", PinnedAdapter())
+    session.mount("http://", PinnedAdapter())
+    return session
 
 
 def _chunks(items: list, size: int) -> Iterator[list]:
@@ -957,12 +1060,40 @@ def _require_converter() -> None:
 _PANELS = ("info", "note", "warning", "tip", "panel")
 
 
+def _page_url(web_base: str, space_key: str, title: str) -> str:
+    return f"{web_base}/display/{urllib.parse.quote(space_key, safe='~')}/{urllib.parse.quote_plus(title)}"
+
+
+def _attachment_owner(
+    attachment, web_base: str, space_key: str, page_title: str | None
+) -> tuple[bool, str | None]:
+    """Whether an `ri:attachment` is an attachment of the page being converted, and otherwise the URL of the page that owns it, when it has one.
+
+    Its `ri:page` or `ri:blog-post`, when present, names the owner.
+    """
+    owner = attachment.find(["ri:page", "ri:blog-post"])
+    if owner is None:
+        return True, None
+    title = owner.get("ri:content-title", "")
+    key = owner.get("ri:space-key") or space_key
+    if title == page_title and key == space_key:
+        return True, None
+    if owner.name == "ri:page" and title:
+        return False, _page_url(web_base, key, title)
+    return False, None
+
+
 def _to_markdown(
-    storage: str, attachment_paths: dict[str, str], web_base: str, space_key: str
+    storage: str,
+    attachment_paths: dict[str, str],
+    web_base: str,
+    space_key: str,
+    page_title: str | None = None,
 ) -> str:
     """The Markdown of a body in Confluence's storage format.
 
     Code and noformat macros become fenced code, panels block quotes, other macros their body, links and images point at Confluence or at the copied attachment files, and tasks become `[ ]` and `[x]` items.
+    `attachment_paths` holds the copied files of the attachments of the page titled `page_title`; an attachment of another page links to that page.
     """
     from bs4 import BeautifulSoup
     from markdownify import markdownify
@@ -999,11 +1130,23 @@ def _to_markdown(
         else:
             macro.decompose()
     for link in reversed(soup.find_all("ac:link")):
-        _replace_link(soup, link, attachment_paths, web_base, space_key)
+        _replace_link(soup, link, attachment_paths, web_base, space_key, page_title)
     for image in soup.find_all("ac:image"):
         attachment, url = image.find("ri:attachment"), image.find("ri:url")
         if attachment is not None:
             name = attachment.get("ri:filename", "")
+            own, owner_url = _attachment_owner(
+                attachment, web_base, space_key, page_title
+            )
+            if not own:
+                # Another page's file of the same name is not this page's copy, so the image links to its page.
+                if owner_url:
+                    a = soup.new_tag("a", href=owner_url)
+                    a.string = image.get("ac:alt") or name
+                    image.replace_with(a)
+                else:
+                    image.replace_with(image.get("ac:alt") or name)
+                continue
             src = attachment_paths.get(name, name)
         elif url is not None:
             name = src = url.get("ri:value", "")
@@ -1051,7 +1194,12 @@ def _to_markdown(
 
 
 def _replace_link(
-    soup, link, attachment_paths: dict[str, str], web_base: str, space_key: str
+    soup,
+    link,
+    attachment_paths: dict[str, str],
+    web_base: str,
+    space_key: str,
+    page_title: str | None = None,
 ) -> None:
     body = link.find(["ac:plain-text-link-body", "ac:link-body"])
     text = body.get_text() if body is not None else ""
@@ -1064,13 +1212,14 @@ def _replace_link(
             title = target.get("ri:content-title", "")
             key = target.get("ri:space-key") or space_key
             if title:
-                href = f"{web_base}/display/{urllib.parse.quote(key, safe='~')}/{urllib.parse.quote_plus(title)}"
+                href = _page_url(web_base, key, title)
             text = text or title
         elif target.name == "ri:blog-post":
             text = text or target.get("ri:content-title", "")
         elif target.name == "ri:attachment":
             name = target.get("ri:filename", "")
-            href = attachment_paths.get(name)
+            own, owner_url = _attachment_owner(target, web_base, space_key, page_title)
+            href = attachment_paths.get(name) if own else owner_url
             text = text or name
         elif target.name == "ri:url":
             href = target.get("ri:value") or None
@@ -1257,11 +1406,18 @@ def _write_from_file(name: str, version: int, rows_path: str, remove: bool) -> N
     _write_rows(fg, rows, remove)
 
 
+_DESCRIBED_SITE = re.compile(
+    r"^Pages of Confluence spaces at (?P<site>.+), copied by its Confluence sync job "
+)
+
+
 def _feature_group(fs, name: str, site: str, connector_id: int):
     """The pages feature group, created with its schema on the first run.
 
+    Its description records the site and the data source, and a run writes only into a feature group whose description names both as they are now.
+
     Raises:
-        _SyncError: When a feature group of that name exists that this data source's sync did not create.
+        _SyncError: When a feature group of that name exists that this data source's sync did not create, or that holds the pages of another site.
     """
     from hsfs.feature import Feature
 
@@ -1278,10 +1434,19 @@ def _feature_group(fs, name: str, site: str, connector_id: int):
     )
     if fg.id is None:
         fg.save(features=[Feature(n, type=t) for n, t in COLUMNS])
-    elif not (fg.description or "").endswith(mark):
+        return fg
+    description = fg.description or ""
+    if not description.endswith(mark):
         raise _SyncError(
             f"The feature group {name} was not created by the sync of this data source, so the sync does not write into it; "
             "sync into a new feature group, or delete that one"
+        )
+    described = _DESCRIBED_SITE.match(description)
+    recorded = described.group("site") if described else None
+    if recorded is None or recorded.rstrip("/").lower() != site.rstrip("/").lower():
+        raise _SyncError(
+            f"The feature group {name} holds the pages of {recorded or 'another site'}, but the data source now reads {site}, "
+            "so the sync does not write into it; sync into a new feature group, or delete that one"
         )
     return fg
 
@@ -1450,7 +1615,6 @@ class _SyncRun:
             self._claim_path()
             state = self._start_state()
             self._index = self._writer._index()
-            self._clean_up(state)
             options = self._config._options()
             now_ms = int(self._clock() * 1000)
             full = (
@@ -1487,8 +1651,11 @@ class _SyncRun:
                 self._checkpoint(state)
                 raise _SyncError(
                     f"Could not list the labels or attachments of {self._result.incomplete} pages; "
-                    f"upserted {self._result.upserted} pages and kept the last copy of those, so the next run fetches them again"
+                    f"upserted {self._result.upserted} pages, kept the last copy of those and removed nothing, "
+                    "so the next run fetches them again"
                 )
+            # Every listing and re-check succeeded, so the files no row lists any more can go.
+            self._clean_up(state)
             if full:
                 self._collect_garbage()
                 state.last_full_ms = now_ms
@@ -1570,6 +1737,8 @@ class _SyncRun:
         for key in self._config.spaces:
             try:
                 space = self._source._space(key)
+            except _HostRefused:
+                raise
             except _SyncError as e:
                 _logger.warning("Space %s cannot be read: %s", key, e)
                 space = None
@@ -1585,6 +1754,8 @@ class _SyncRun:
                             duplicates.add(item.id)
                         else:
                             self._listing[item.id] = item
+                except _HostRefused:
+                    raise
                 except _SyncError as e:
                     _logger.warning("Listing space %s stopped: %s", space.key, e)
                     if space.key not in self._result.unlisted_spaces:
@@ -1646,7 +1817,7 @@ class _SyncRun:
     def _copy(self, refs: list[tuple[str, str]], state: _SyncState) -> set[str]:
         """Fetch the pages of `refs` that are current in a selected space and upsert them; the ids of those current pages.
 
-        Each batch's new attachment files are published before its rows are committed, and the files the rows no longer list are deleted after.
+        Each batch's new attachment files are published before its rows are committed; the files the rows no longer list are deleted at the end of a complete run.
         A page whose labels or attachments cannot be listed whole keeps its last copy and is counted in `incomplete`.
         """
         current: set[str] = set()
@@ -1709,6 +1880,7 @@ class _SyncRun:
                 paths,
                 self._source._web_base(),
                 page.space_key,
+                page.title,
             )
         except Exception as e:
             # The type only: a converter's message can quote the page.
@@ -1789,7 +1961,7 @@ class _SyncRun:
         return paths, sorted(files), skipped
 
     def _commit(self, rows: list[dict], state: _SyncState) -> None:
-        """Upsert `rows`, then delete the attachment files they no longer list, recorded in the state before the upsert."""
+        """Upsert `rows`, recording in the state before the upsert the attachment files they no longer list, which a complete run deletes."""
         obsolete = []
         for row in rows:
             indexed = self._index.get(row["page_id"])
@@ -1815,12 +1987,12 @@ class _SyncRun:
                 attachments=row["attachments"],
             )
         _logger.info("Upserted %d pages so far", self._result.upserted)
-        self._clean_up(state)
 
     def _reconcile(self, unseen: list[tuple[str, str]], state: _SyncState) -> None:
-        """Ask Confluence about the pages the listing did not show: upsert those current in a selected space, remove the rows and files of the rest.
+        """Ask Confluence about the pages the listing did not show: upsert those current in a selected space, remove the rows of the rest.
 
         A page of a content type the job no longer selects is removed without asking.
+        Nothing is removed once a page's labels or attachments could not be listed whole, since the run then fails.
         """
         if not unseen:
             return
@@ -1832,6 +2004,8 @@ class _SyncRun:
             self._progress()
             current |= self._source._current(chunk, self._spaces)
         kept = self._copy([ref for ref in selected if ref[0] in current], state)
+        if self._result.incomplete:
+            return
         gone = sorted(
             {
                 page_id
@@ -1854,7 +2028,6 @@ class _SyncRun:
         _logger.info(
             "Removed %d pages that are no longer in the selected spaces", len(gone)
         )
-        self._clean_up(state)
 
     def _relative(self, full_path: str) -> str:
         """An attachment path from a row, relative to the job's path.
@@ -2010,6 +2183,7 @@ def _main(argv: list[str] | None = None) -> None:
     client = _ConfluenceClient(
         access["apiBaseUrl"],
         _access_provider(connector, access["authorization"]),
+        session=_pinned_session(access.get("allowedPrivateHost")),
         media_host=CLOUD_MEDIA_HOST if connector.deployment == "CLOUD" else None,
     )
     source = (
