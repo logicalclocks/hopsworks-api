@@ -205,7 +205,7 @@ class Task(ApiModel):
     #: The request ``context`` replayed with it, as the JSON text the API keeps;
     #: :attr:`request_context` is the same as a dict.
     context: str | None = None
-    #: What the task attaches, as ``{"name", "mimeType", "size"}``; a run sends
+    #: What the task attaches, as ``{"name", "mimeType", "size", "sha256"}``; a run sends
     #: them on the first turn as the chat panel would. ``task.attachment(name)``
     #: reads one back.
     attachments: list[dict[str, Any]] = field(default_factory=list)

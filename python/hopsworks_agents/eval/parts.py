@@ -46,6 +46,10 @@ _TEXT_EXTENSIONS = re.compile(
     re.IGNORECASE,
 )
 
+#: Room left in the request for everything that is not a file or the question:
+#: the JSON around them, the subject, the context.
+_REQUEST_OVERHEAD_BYTES = 16 * 1024
+
 #: The trial's error type when the agent cannot take what the task attaches.
 MODALITY_NOT_ACCEPTED = "MODALITY_NOT_ACCEPTED"
 #: The trial's error type when an attachment, or all of them together, is over
@@ -118,76 +122,111 @@ def _kind(part: Part) -> str:
     return "file"
 
 
-def _deliver(attached: Sequence[Part], manifest: dict[str, Any] | None) -> _Delivery:
-    """The first turn's attachments, as the chat panel would send them.
+def _delivered_as(part: Part, accepts: list[str] | None) -> str | None:
+    """How this file goes to an agent accepting these modalities, or None when it cannot.
 
     An image or a recording the agent does not declare falls through to the
     file rules, as it does in the panel: a PNG sent to an agent that takes files
-    but not images arrives as a file. Anything the agent cannot take at all
-    refuses the trial, named, because sending it anyway would grade the agent on
-    a request it said it cannot read, and dropping it would grade it on a
-    question without the thing the question is about.
+    but not images arrives as a file.
     """
-    delivery = _Delivery()
+
+    def takes(modality: str) -> bool:
+        return accepts is None or modality in accepts
+
+    kind = _kind(part)
+    if kind in ("image", "audio") and not takes(kind):
+        kind = "text" if _TEXT_EXTENSIONS.search(part.name or "") else "file"
+    if kind == "file" and not takes("file"):
+        return None
+    return kind
+
+
+def _size_limit(kind: str, limits: dict[str, int]) -> int:
+    """The largest a file delivered this way may be."""
+    return limits["max_text_bytes"] if kind == "text" else limits["max_file_bytes"]
+
+
+def _refusal(
+    attached: Sequence[Part], manifest: dict[str, Any] | None, text: str = ""
+) -> tuple[str, str] | None:
+    """Why these attachments cannot be sent to this agent, or None when they can.
+
+    Decided from each file's name, type and size alone, so it can be asked of
+    a task's listing before a byte is downloaded and again of the bytes
+    themselves: the two answers come from one rule and cannot disagree.
+    Anything the agent cannot take refuses the trial, named, because sending it
+    anyway would grade the agent on a request it said it cannot read, and
+    dropping it would grade it on a question without the thing the question
+    is about.
+    """
     accepts = _input_modalities(manifest)
     limits = _limits(manifest)
     if len(attached) > limits["max_files"]:
-        delivery.refusal = (
+        return (
             TOO_MANY_ATTACHMENTS,
             f"the task attaches {len(attached)} files and the agent takes "
             f"{limits['max_files']} a message (attachment_limits.max_files in its "
             "manifest)",
         )
-        return delivery
-    total = sum(max(part.size, len(part.data)) for part in attached)
-    if total > limits["max_total_bytes"]:
-        delivery.refusal = (
+    sizes = [max(part.size, len(part.data)) for part in attached]
+    if sum(sizes) > limits["max_total_bytes"]:
+        return (
             ATTACHMENT_TOO_LARGE,
-            f"the task's attachments are {total} bytes together and the agent "
+            f"the task's attachments are {sum(sizes)} bytes together and the agent "
             f"takes {limits['max_total_bytes']} a message "
             "(attachment_limits.max_total_bytes in its manifest)",
         )
-        return delivery
-
-    def takes(modality: str) -> bool:
-        return accepts is None or modality in accepts
-
-    for part in attached:
-        kind = _kind(part)
-        if kind in ("image", "audio") and not takes(kind):
-            kind = "text" if _TEXT_EXTENSIONS.search(part.name or "") else "file"
-        # The listed size when the bytes were not read: an attachment over the
-        # limit is refused without being downloaded.
-        size = max(part.size, len(part.data))
-        if kind == "text":
-            if size > limits["max_text_bytes"]:
-                delivery.refusal = (
-                    ATTACHMENT_TOO_LARGE,
-                    f"{part.name} is {size} bytes; a text file is inlined "
-                    f"into the message up to {limits['max_text_bytes']} bytes, as "
-                    "the chat panel does",
-                )
-                return delivery
-            content = part.data.decode("utf-8", errors="replace")
-            delivery.inlined.append(
-                f"--- Attached file: {part.name} ---\n{content}\n--- End of {part.name} ---"
-            )
-            continue
-        if kind == "file" and not takes("file"):
-            delivery.refusal = (
+    # What the request will weigh: text as it is, anything else in base64.
+    request = len(text.encode()) + _REQUEST_OVERHEAD_BYTES
+    for part, size in zip(attached, sizes, strict=True):
+        kind = _delivered_as(part, accepts)
+        if kind is None:
+            return (
                 MODALITY_NOT_ACCEPTED,
                 f"the task attaches {part.name} ({part.media_type or 'no media type'}) "
                 f"and the agent accepts only {', '.join(accepts or [])}: declare the "
                 "modality on the agent (input_modalities) or attach something it reads",
             )
-            return delivery
-        if size > limits["max_file_bytes"]:
-            delivery.refusal = (
-                ATTACHMENT_TOO_LARGE,
-                f"{part.name} is {size} bytes; an attachment is sent up to "
-                f"{limits['max_file_bytes']} bytes, as the chat panel does",
+        limit = _size_limit(kind, limits)
+        if size > limit:
+            how = (
+                "a text file is inlined into the message"
+                if kind == "text"
+                else "an attachment is sent"
             )
-            return delivery
+            return (
+                ATTACHMENT_TOO_LARGE,
+                f"{part.name} is {size} bytes; {how} up to {limit} bytes, as the "
+                "chat panel does",
+            )
+        request += size if kind == "text" else 4 * ((size + 2) // 3)
+    if request > limits["max_request_bytes"]:
+        return (
+            ATTACHMENT_TOO_LARGE,
+            f"the message would be about {request} bytes as sent and the agent "
+            f"takes a request of {limits['max_request_bytes']} "
+            "(attachment_limits.max_request_bytes in its manifest)",
+        )
+    return None
+
+
+def _deliver(
+    attached: Sequence[Part], manifest: dict[str, Any] | None, text: str = ""
+) -> _Delivery:
+    """The first turn's attachments, as the chat panel would send them."""
+    delivery = _Delivery()
+    delivery.refusal = _refusal(attached, manifest, text)
+    if delivery.refusal is not None:
+        return delivery
+    accepts = _input_modalities(manifest)
+    for part in attached:
+        kind = _delivered_as(part, accepts)
+        if kind == "text":
+            content = part.data.decode("utf-8", errors="replace")
+            delivery.inlined.append(
+                f"--- Attached file: {part.name} ---\n{content}\n--- End of {part.name} ---"
+            )
+            continue
         encoded = base64.b64encode(part.data).decode()
         media_type = part.media_type or "application/octet-stream"
         if kind == "file":
@@ -284,7 +323,9 @@ _UNSAFE = re.compile(r"[^A-Za-z0-9._-]")
 
 def _segment(value: str, fallback: str = "part") -> str:
     """A name safe as one path segment: no separators, no leading dot."""
-    cleaned = _UNSAFE.sub("_", value or "").lstrip(".")[:120]
+    # No run of dots either: the backend reads a stored part back by this name
+    # and refuses one that could climb out of its folder.
+    cleaned = re.sub(r"\.{2,}", ".", _UNSAFE.sub("_", value or "")).lstrip(".")[:120]
     return cleaned or fallback
 
 

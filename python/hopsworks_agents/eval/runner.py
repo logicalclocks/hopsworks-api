@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 import mimetypes
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -40,7 +41,7 @@ from .models import (
     TrialStatus,
     _derive_trial_id,
 )
-from .parts import _deliver, _limits
+from .parts import _deliver, _refusal
 
 
 if TYPE_CHECKING:
@@ -370,7 +371,52 @@ def _run_trial(
     sleep=time.sleep,
     *,
     manifest: dict[str, Any] | None = None,
+    attachments: _Attachments | None = None,
+) -> Trial:
+    """One trial, with the task's attachments held for exactly as long as it runs."""
+
+    def attempt(**found: Any) -> Trial:
+        return _attempt(
+            client,
+            suite,
+            task,
+            trial_index,
+            run_id,
+            deployment_id,
+            evaluators,
+            config,
+            sleep,
+            manifest=manifest,
+            **found,
+        )
+
+    if attachments is None:
+        return attempt()
+    refusal = attachments._refusal(task)
+    if refusal is not None:
+        # Known from the listing, so nothing is downloaded for a task that
+        # will not be sent.
+        return attempt(refusal=refusal)
+    try:
+        return attempt(attachment_error=attachments._acquire(task))
+    finally:
+        attachments._release(task)
+
+
+def _attempt(
+    client: AgentClient,
+    suite: Suite,
+    task: Task,
+    trial_index: int,
+    run_id: str,
+    deployment_id: int,
+    evaluators: Sequence[Evaluator],
+    config: RunnerConfig,
+    sleep=time.sleep,
+    *,
+    manifest: dict[str, Any] | None = None,
     attachment_error: str = "",
+    refusal: tuple[str, str] | None = None,
 ) -> Trial:
     trial_id = _derive_trial_id(run_id, task.task_id, task.task_version, trial_index)
     trace_id, span_id = _new_ids()
@@ -396,14 +442,23 @@ def _run_trial(
         trial.error_message = attachment_error
         trial.completed_at = datetime.now(tz=timezone.utc)
         return trial
-    delivery = _deliver(task.attached, manifest) if task.attached else None
-    if delivery is not None and delivery.refusal is not None:
+    turns = task._turns()
+    # Checked again on the bytes themselves, with the question they travel
+    # with: a listing can be missing a size, and the two answers come from one
+    # rule.
+    delivery = (
+        _deliver(task.attached, manifest, turns[0] if turns else "")
+        if task.attached and refusal is None
+        else None
+    )
+    if delivery is not None:
+        refusal = delivery.refusal
+    if refusal is not None:
         trial.status = TrialStatus.FAILED
-        trial.error_type, trial.error_message = delivery.refusal
+        trial.error_type, trial.error_message = refusal
         trial.completed_at = datetime.now(tz=timezone.utc)
         return trial
 
-    turns = task._turns()
     # One conversation for the whole script, so the agent's memory sees the
     # turns as one exchange -- which is the thing a multi-turn suite is testing.
     conversation_id = trial_id if len(turns) > 1 else None
@@ -651,66 +706,104 @@ def _attachment_kind(media_type: str) -> str:
     return "file"
 
 
-def _fetch_attachments(
-    client: AgentClient,
-    tasks: Sequence[Task],
-    manifest: dict[str, Any] | None = None,
-) -> dict[str, str]:
-    """Read every task's attachments once, before any trial runs.
+def _listed(task: Task) -> list[Part]:
+    """A task's attachments as the backend lists them: name, type and size, no bytes."""
+    listed: list[Part] = []
+    for attachment in task.attachments:
+        name = str(attachment.get("name") or "")
+        # A file attached without a type (from bytes, or by an older client)
+        # is typed by its name, as a browser would type it.
+        media_type = str(
+            attachment.get("mimeType")
+            or attachment.get("media_type")
+            or mimetypes.guess_type(name)[0]
+            or ""
+        )
+        size = attachment.get("size")
+        listed.append(
+            Part(
+                type=_attachment_kind(media_type),
+                media_type=media_type,
+                name=name,
+                size=size if isinstance(size, int) and size > 0 else 0,
+            )
+        )
+    return listed
 
-    Once per run rather than per trial: three trials of a task with a picture
-    would otherwise download it three times. The bytes go on the task, where the
-    trials and a judge shown images read them. A task whose attachments cannot
-    be read is returned with the reason, and each of its trials reports it as
-    the harness's failure rather than running without them -- a question asked
-    without the picture it is about is a different question.
+
+class _Attachments:
+    """A run's task attachments: read when a task starts, dropped when it is done.
+
+    Once per task rather than per trial, since three trials of a task with a
+    picture would otherwise download it three times; and per task rather than
+    for the whole suite up front, since a suite of pictures would otherwise sit
+    in the job's memory from the first trial to the last. The bytes are on the
+    task while any of its trials runs or is being graded -- a judge shown images
+    reads them there -- so what is held is bounded by how many tasks run at once.
+
+    A task that cannot be sent is found from its listing, before anything is
+    read; one whose files cannot be read is reported on each of its trials as
+    the harness's failure rather than run without them, because a question
+    asked without the picture it is about is a different question.
     """
-    unreadable: dict[str, str] = {}
-    fetch = getattr(client, "_fetch_attachment", None)
-    largest = _limits(manifest)["max_file_bytes"]
-    for task in tasks:
-        if not task.attachments or task.attached:
-            continue
-        if fetch is None:
-            unreadable[task.task_id] = "this client cannot read task attachments"
-            continue
-        attached: list[Part] = []
-        for attachment in task.attachments:
-            name = str(attachment.get("name") or "")
-            # A file attached without a type (from bytes, or by an older client)
-            # is typed by its name, as a browser would type it.
-            media_type = str(
-                attachment.get("mimeType")
-                or attachment.get("media_type")
-                or mimetypes.guess_type(name)[0]
-                or ""
-            )
-            kind = _attachment_kind(media_type)
-            listed = attachment.get("size")
-            if isinstance(listed, int) and listed > largest:
-                # Over what any delivery sends, so the trials refuse it by its
-                # listed size: the job does not hold a file it will never send.
-                attached.append(
-                    Part(type=kind, media_type=media_type, name=name, size=listed)
-                )
-                continue
-            try:
-                data = fetch(task.task_id, name)
-            except Exception as err:  # noqa: BLE001 -- reported on the task's trials
-                unreadable[task.task_id] = f"could not read attachment {name}: {err}"
-                break
-            attached.append(
-                Part(
-                    type=kind,
-                    media_type=media_type,
-                    name=name,
-                    data=data,
-                    size=len(data),
-                )
-            )
-        else:
+
+    def __init__(
+        self,
+        client: AgentClient,
+        manifest: dict[str, Any] | None,
+        trials_per_task: int,
+    ):
+        self._fetch = getattr(client, "_fetch_attachment", None)
+        self._manifest = manifest
+        self._trials_per_task = max(1, trials_per_task)
+        self._guard = threading.Lock()
+        self._locks: dict[str, threading.Lock] = {}
+        self._left: dict[str, int] = {}
+        self._errors: dict[str, str] = {}
+
+    def _refusal(self, task: Task) -> tuple[str, str] | None:
+        """Why the task cannot be sent, from its listing alone; None when it can."""
+        if not task.attachments:
+            return None
+        first = task._turns()[0] if task._turns() else ""
+        return _refusal(_listed(task), self._manifest, first)
+
+    def _acquire(self, task: Task) -> str:
+        """Put the task's attachment bytes on it; the reason when they cannot be read."""
+        if not task.attachments:
+            return ""
+        with self._guard:
+            lock = self._locks.setdefault(task.task_id, threading.Lock())
+        with lock:
+            if task.task_id in self._errors:
+                return self._errors[task.task_id]
+            if task.attached:
+                return ""
+            if self._fetch is None:
+                self._errors[task.task_id] = "this client cannot read task attachments"
+                return self._errors[task.task_id]
+            attached = _listed(task)
+            for part in attached:
+                try:
+                    part.data = self._fetch(task.task_id, part.name)
+                except Exception as err:  # noqa: BLE001 -- reported on the trials
+                    self._errors[task.task_id] = (
+                        f"could not read attachment {part.name}: {err}"
+                    )
+                    return self._errors[task.task_id]
+                part.size = len(part.data)
             task.attached = attached
-    return unreadable
+            return ""
+
+    def _release(self, task: Task) -> None:
+        """One trial of the task is done; after its last, the bytes are let go."""
+        if not task.attachments:
+            return
+        with self._guard:
+            left = self._left.get(task.task_id, self._trials_per_task) - 1
+            self._left[task.task_id] = left
+        if left <= 0:
+            task.attached = []
 
 
 def _run_suite(
@@ -772,8 +865,6 @@ def _run_suite(
             f"{sorted(t.task_id for t in empty)}"
         )
 
-    unreadable = _fetch_attachments(client, suite.tasks, manifest)
-
     result = RunResult(
         run_id=run_id, suite_id=suite.suite_id, deployment_id=deployment_id
     )
@@ -786,6 +877,7 @@ def _run_suite(
     # Bounded: a full suite against a shared endpoint is otherwise a
     # self-inflicted load test on production capacity.
     resolve = evaluators if callable(evaluators) else (lambda _task: evaluators)
+    attachments = _Attachments(client, manifest, config.n_trials)
 
     with ThreadPoolExecutor(max_workers=max(1, config.max_concurrency)) as pool:
         futures = [
@@ -801,7 +893,7 @@ def _run_suite(
                 config,
                 sleep,
                 manifest=manifest,
-                attachment_error=unreadable.get(task.task_id, ""),
+                attachments=attachments,
             )
             for task, index in work
         ]

@@ -188,6 +188,11 @@ class HopsworksAgentClient:
                 latency_ms=latency_ms,
                 error=f"agent returned {response.status_code}: {response.text[:200]}",
                 status_code=response.status_code,
+                # The agent's own refusal of a request over its declared size:
+                # the task asked more of it than it takes, which counts against
+                # it like any other task it could not do. A 413 from anything
+                # in between carries no such code and stays the harness's.
+                agent_at_fault=_refused_for_size(response),
             )
 
         body = response.json()
@@ -454,3 +459,14 @@ def _assemble_trace(trace_id: str, trace: dict[str, Any]) -> Trace | None:
         "input_tokens": tokens(conventions.INPUT_TOKEN_KEYS),
         "output_tokens": tokens(conventions.OUTPUT_TOKEN_KEYS),
     }
+
+
+def _refused_for_size(response: Any) -> bool:
+    """Whether the SDK itself refused the request as over ``max_request_bytes``."""
+    if response.status_code != 413:
+        return False
+    try:
+        detail = response.json().get("detail")
+    except Exception:  # noqa: BLE001 -- not the SDK's JSON refusal
+        return False
+    return isinstance(detail, dict) and detail.get("code") == "request_too_large"

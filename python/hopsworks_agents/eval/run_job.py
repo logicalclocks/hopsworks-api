@@ -411,7 +411,12 @@ def _store_output_parts(
 
     from .parts import MAX_STORED_BYTES, _segment, _trial_dir
 
-    pending = [t for t in trials if any(p.data and not p.path for p in t.output_parts)]
+    def unsettled(part: Any) -> bool:
+        # A part given by address has no bytes; one already settled has had
+        # them stored or found too large. An empty file is still a file.
+        return part.type != "url" and not part.kept
+
+    pending = [t for t in trials if any(unsettled(p) for p in t.output_parts)]
     if not pending or dataset_api is None:
         return
     root = (
@@ -425,8 +430,9 @@ def _store_output_parts(
         except Exception as err:  # noqa: BLE001 -- it may exist; the upload says if not
             log.debug("mkdir %s/%s: %s", root, folder, err)
         for index, part in enumerate(trial.output_parts):
-            if not part.data or part.path:
+            if not unsettled(part):
                 continue
+            part.size = part.size or len(part.data)
             if len(part.data) > MAX_STORED_BYTES:
                 log.info(
                     "not storing %s of trial %s: %d bytes is over %d",
@@ -435,6 +441,7 @@ def _store_output_parts(
                     len(part.data),
                     MAX_STORED_BYTES,
                 )
+                part.kept, part.data = True, b""
                 continue
             file_name = f"{index + 1}-{_segment(part.name)}"
             try:
@@ -443,6 +450,9 @@ def _store_output_parts(
                     local.write_bytes(part.data)
                     dataset_api.upload(str(local), f"{root}/{folder}", overwrite=True)
                 part.path = f"{folder}/{file_name}"
+                # Graded and written: the bytes are a file now, and a run of
+                # many charts does not keep them all until it ends.
+                part.kept, part.data = True, b""
             except Exception:  # noqa: BLE001 -- see the docstring
                 log.warning(
                     "could not store %s of trial %s",

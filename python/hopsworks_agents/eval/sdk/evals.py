@@ -8,6 +8,7 @@ calls back through the client it came from.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import mimetypes
@@ -376,8 +377,11 @@ class Suites:
         """Load many tasks at once; each is ``{"inputMessages"|"question", "expectations", ...}``.
 
         A row may carry ``"attachments": ["chart.png", ...]``, files on the local disk that the task attaches: a run sends them on the first turn as the chat panel would.
-        Such a row is added on its own rather than in the bulk import, so it is never skipped as a duplicate.
         The paths are relative to the working directory, and every one is checked before anything is created.
+
+        Rows that attach files are added one at a time, before the rest go in one bulk import.
+        A row the suite already holds, with the same turns and the same files, is skipped, so a call can be repeated.
+        If any step fails, the tasks this call created are deleted before the error is raised, so a failed call leaves the suite as it found it.
 
         Returns ``{"imported": n, "skipped": m}``.
 
@@ -406,38 +410,71 @@ class Suites:
                 f"attachments not found: {', '.join(missing)} (paths are relative to "
                 "the working directory)"
             )
-        if not any(files):
+        plain = [row for row, attached in zip(rows, files, strict=True) if not attached]
+
+        def bulk(batch: list[dict[str, Any]]) -> dict[str, int]:
+            if not batch:
+                return {}
             return (
                 self._http.post(
-                    f"{EVALS}/suites/{suite_id}/tasks/import", rows, version=version
+                    f"{EVALS}/suites/{suite_id}/tasks/import", batch, version=version
                 )
                 or {}
             )
-        # A task that attaches files is added on its own, so the file goes to the
-        # task it belongs to: the bulk import answers with counts, not ids, and
-        # skips duplicates, so its tasks cannot be matched back to their rows.
+
+        if not any(files):
+            return bulk(rows)
+
+        # The bulk import answers with counts, not ids, so a task that attaches
+        # files is created on its own for its files to have somewhere to go.
+        # What the suite already holds is read once, to skip a row it has: the
+        # bulk import skips duplicates itself, and a repeated call must not
+        # make a second copy of every task with a picture.
+        held = {
+            (task.input_messages, _attachment_identity(task.attachments))
+            for task in self.tasks(suite_id, version=version)
+        }
         imported = skipped = 0
-        for row, attached in zip(rows, files, strict=True):
-            if not attached:
-                outcome = (
-                    self._http.post(
-                        f"{EVALS}/suites/{suite_id}/tasks/import",
-                        [row],
-                        version=version,
+        created: list[Task] = []
+        try:
+            for row, attached in zip(rows, files, strict=True):
+                if not attached:
+                    continue
+                identity = "|".join(
+                    sorted(
+                        f"{Path(a).name}:{hashlib.sha256(Path(a).read_bytes()).hexdigest()}"
+                        for a in attached
                     )
-                    or {}
                 )
-                imported += int(outcome.get("imported") or 0)
-                skipped += int(outcome.get("skipped") or 0)
-                continue
-            created = Task.from_api(self._http.post(f"{EVALS}/tasks", row))
-            for file in attached:
-                self._client.tasks.attach(created, file)
-            self._client.tasks.add_to_suite(
-                created, suite_id, version, expectations=row.get("expectations")
-            )
-            imported += 1
-        return {"imported": imported, "skipped": skipped}
+                if (row.get("inputMessages"), identity) in held:
+                    skipped += 1
+                    continue
+                task = Task.from_api(self._http.post(f"{EVALS}/tasks", row))
+                created.append(task)
+                for file in attached:
+                    self._client.tasks.attach(task, file)
+                self._client.tasks.add_to_suite(
+                    task, suite_id, version, expectations=row.get("expectations")
+                )
+                held.add((row.get("inputMessages"), identity))
+                imported += 1
+            outcome = bulk(plain)
+        except Exception:
+            # All or nothing, as the bulk import is on its own: what this call
+            # created is taken back, so a retry starts from the same suite.
+            for task in created:
+                try:
+                    self._client.tasks.delete(task)
+                except Exception:  # noqa: BLE001 -- the first error is the one to raise
+                    log.warning(
+                        "could not delete task %s after a failed import",
+                        task.task_id,
+                    )
+            raise
+        return {
+            "imported": imported + int(outcome.get("imported") or 0),
+            "skipped": skipped + int(outcome.get("skipped") or 0),
+        }
 
 
 class Tasks:
@@ -1944,4 +1981,25 @@ def _case_key(task: Task, turns: list[str]) -> str:
     context = task.request_context
     if context:
         key += "\n\u241econtext:" + json.dumps(context, sort_keys=True)
+    attached = _attachment_identity(task.attachments)
+    if attached:
+        # The same question about two pictures is two cases. Left out for a
+        # task that attaches nothing, so its key is what it always was.
+        key += "\n\u241eattachments:" + attached
     return key
+
+
+def _attachment_identity(attachments: Iterable[dict[str, Any]] | None) -> str:
+    """What a task's attachments are, in one line: each one's name and content digest.
+
+    The digest is the backend's ``sha256`` of the bytes; an attachment listed
+    without one (stored before digests were kept) is told apart by its size.
+    Sorted, since the order files were attached in is not part of the case.
+    """
+    return "|".join(
+        sorted(
+            f"{a.get('name')}:{a.get('sha256') or a.get('size') or ''}"
+            for a in attachments or []
+            if isinstance(a, dict)
+        )
+    )

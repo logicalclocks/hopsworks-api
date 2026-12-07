@@ -529,7 +529,13 @@ class LlmJudgeEvaluator:
                 "no criteria, no rubric and no expected output: there is "
                 "nothing to grade against",
             )
-        if not trial.final_output:
+        reads_images = "images" in self.config.inputs
+        if not trial.final_output and not (
+            reads_images and any(p.type == "image" for p in trial.output_parts)
+        ):
+            # A reply of only a picture is an answer to a judge that is shown
+            # pictures. Left ungradable it would be passed over, and a wrong
+            # chart with no text beside it would pass on its presence alone.
             return _ungradable(self.name, self.type, "the agent produced no answer")
         if self.needs_trace and trace is None:
             return _ungradable(
@@ -538,9 +544,7 @@ class LlmJudgeEvaluator:
                 "no trace: this judge is configured to read the tool calls",
             )
         calls, results = _tool_calls_text(trace)
-        images, listing = (
-            _images_for(task, trial) if "images" in self.config.inputs else ([], "")
-        )
+        images, listing = _images_for(task, trial) if reads_images else ([], "")
         # One value, one slot. A task has a single expectation per check, and
         # passing it as both `expected` and `rubric` rendered it twice under
         # the default inputs -- once as <expected> and once as

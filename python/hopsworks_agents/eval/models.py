@@ -234,6 +234,9 @@ class Part:
     artifact: str = ""
     #: The address of a part the agent gave by reference rather than inline.
     url: str = ""
+    #: Whether storing the bytes has been settled -- written, or found too large
+    #: to keep -- after which they are no longer held in memory.
+    kept: bool = False
 
     def _text(self) -> str | None:
         """The bytes as text, or None when they are not text.

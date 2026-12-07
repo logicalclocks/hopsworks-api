@@ -301,6 +301,25 @@ class TestReplyParts:
         assert [p.type for p in response.parts] == ["image"]
         assert response.parts[0].data == PNG
 
+    def test_the_agents_own_refusal_for_size_counts_against_it(self):
+        from hopsworks_agents.eval.client import _refused_for_size
+
+        class Refusal:
+            status_code = 413
+
+            def __init__(self, body):
+                self._body = body
+
+            def json(self):
+                if self._body is None:
+                    raise ValueError("not JSON")
+                return self._body
+
+        assert _refused_for_size(Refusal({"detail": {"code": "request_too_large"}}))
+        # a 413 from a proxy in between says nothing about the agent
+        assert not _refused_for_size(Refusal(None))
+        assert not _refused_for_size(Refusal({"detail": "Payload Too Large"}))
+
     def test_the_client_reads_an_attachment_through_the_evals_api(self):
         class Session:
             url = ""
@@ -391,7 +410,7 @@ def task(task_id="t1", question="What is in this chart?", attachments=None, **kw
     )
 
 
-def run(client, the_suite, n_trials=1):
+def run(client, the_suite, n_trials=1, **config):
     from hopsworks_agents.eval.evaluator_spec import _evaluators_for_suite
     from hopsworks_agents.eval.runner import RunnerConfig
 
@@ -401,7 +420,7 @@ def run(client, the_suite, n_trials=1):
         run_id="r",
         deployment_id=7,
         evaluators=_evaluators_for_suite(the_suite),
-        config=RunnerConfig(n_trials=n_trials, readiness_poll_s=0),
+        config=RunnerConfig(n_trials=n_trials, readiness_poll_s=0, **config),
         sleep=lambda _s: None,
     )
 
@@ -459,6 +478,63 @@ class TestRunner:
         assert trial.status is TrialStatus.FAILED
         assert trial.error_type == ATTACHMENT_TOO_LARGE
         assert client.calls == []
+
+    def test_a_text_file_within_the_text_limit_is_read_whatever_the_binary_limit(
+        self,
+    ):
+        # one rule decides what is fetched and what is sent: a CSV larger than
+        # the binary limit and well inside the text one must arrive whole
+        csv = b"region,revenue\n" + b"East,2775\n" * 200
+        client = MultimodalClient(files={"sales.csv": csv})
+        client._manifest = manifest(
+            "text",
+            attachment_limits={"max_file_bytes": 1024, "max_total_bytes": 1024 * 1024},
+        )
+        the_task = task(
+            question="Total revenue",
+            attachments=[
+                {"name": "sales.csv", "mimeType": "text/csv", "size": len(csv)}
+            ],
+        )
+        trial = run(client, suite(the_task)).trials[0]
+        assert trial.error_type in (None, "")
+        assert csv.decode() in client.calls[0]["prompt"]
+
+    def test_attachment_bytes_are_held_only_while_the_task_runs(self):
+        client = MultimodalClient()
+        tasks = [task(task_id=f"t{i}") for i in range(3)]
+        seen = []
+        original = client._send_prompt
+
+        def watching(prompt, **kwargs):
+            seen.append(sum(bool(t.attached) for t in tasks))
+            return original(prompt, **kwargs)
+
+        client._send_prompt = watching
+        run(client, suite(*tasks), n_trials=2, max_concurrency=1)
+        # one task's bytes at a time at concurrency one, and none afterwards
+        assert set(seen) == {1}
+        assert all(not t.attached for t in tasks)
+        # still read once per task, not once per trial
+        assert sorted(client.fetched) == [(f"t{i}", "chart.png") for i in range(3)]
+
+    def test_a_message_too_large_once_encoded_fails_the_trial_unsent(self):
+        # each file fits and so do all together, but base64 makes the request
+        # a third larger than the files, and the agent takes only so much
+        client = MultimodalClient(files={"chart.png": b"x" * 30000})
+        client._manifest = manifest(
+            "text", "image", attachment_limits={"max_request_bytes": 50000}
+        )
+        the_task = task(
+            attachments=[{"name": "chart.png", "mimeType": "image/png", "size": 30000}]
+        )
+        trial = run(client, suite(the_task)).trials[0]
+        assert trial.status is TrialStatus.FAILED
+        assert (
+            trial.error_type == ATTACHMENT_TOO_LARGE
+            and "as sent" in trial.error_message
+        )
+        assert client.fetched == [] and client.calls == []
 
     def test_an_agent_that_cannot_take_the_attachment_fails_the_trial_unsent(self):
         client = MultimodalClient(modalities=("text",))
@@ -665,6 +741,46 @@ class TestJudgeImages:
         assert "Image 1: in.png, attached to the question" in seen["prompt"]
         assert "Image 2: out.png, returned by the agent" in seen["prompt"]
 
+    def test_a_reply_of_only_a_picture_is_judged_not_passed_over(self):
+        # the wrong chart with no text beside it: left ungradable it would pass
+        # on its presence alone, since an ungradable check decides nothing
+        calls = []
+
+        def complete(prompt, images=None):
+            calls.append(images)
+            return json.dumps({"scores": {"overall": 1}})
+
+        judge = LlmJudgeEvaluator(
+            complete,
+            JudgeConfig(inputs=("user_request", "agent_response", "rubric", "images")),
+        )
+        the_task = Task(
+            "t", "Chart revenue", expectations={"llm_judge": "a revenue chart"}
+        )
+        trial = Trial(
+            trial_id="x",
+            run_id="r",
+            task_id="t",
+            task_version=1,
+            trial_index=0,
+            deployment_id=7,
+            final_output="",
+            output_parts=[part("wrong.png", "image/png", PNG)],
+            parts_captured=True,
+        )
+        result = judge._grade(the_task, trial, None)
+        assert [i.name for i in calls[0]] == ["wrong.png"]
+        assert result.passed is False and not result.ungradable
+
+    def test_no_text_and_no_picture_is_still_no_answer(self):
+        judge = LlmJudgeEvaluator(
+            lambda prompt, images=None: "{}",
+            JudgeConfig(inputs=("user_request", "agent_response", "rubric", "images")),
+        )
+        the_task = Task("t", "Chart it", expectations={"llm_judge": "a chart"})
+        trial = Trial("x", "r", "t", 1, 0, 7, final_output="", parts_captured=True)
+        assert judge._grade(the_task, trial, None).ungradable
+
     def test_without_the_input_a_prompt_only_completer_still_works(self):
         def complete(prompt):
             return json.dumps({"scores": {"overall": 5}})
@@ -807,6 +923,42 @@ class TestJob:
         # stored once: a second call has nothing left to do
         _store_output_parts(api, "proj", "run-1", [trial])
         assert len(api.uploaded) == 1
+        # and no longer held: the bytes are a file now, the size is kept
+        assert trial.output_parts[0].data == b""
+        assert trial.output_parts[0]._row()["size"] == len(PNG)
+        assert trial.output_parts[2].data == b""
+
+    def test_an_empty_file_and_a_name_with_dots_can_be_read_back(self):
+        class DatasetApi:
+            uploaded: list = []
+
+            def mkdir(self, path):
+                pass
+
+            def upload(self, local, target, overwrite=False):
+                from pathlib import Path
+
+                self.uploaded.append((Path(local).name, Path(local).read_bytes()))
+
+        api = DatasetApi()
+        trial = Trial(
+            "r/t/1/0",
+            "r",
+            "t",
+            1,
+            0,
+            7,
+            output_parts=[
+                part("empty.csv", "text/csv", b""),
+                part("report..final...csv", "text/csv", b"a,b"),
+            ],
+        )
+        _store_output_parts(api, "proj", "run-1", [trial])
+        # an empty file is still a file the agent returned
+        assert api.uploaded[0] == ("1-empty.csv", b"")
+        # the backend refuses a stored name with a run of dots, so none is written
+        assert api.uploaded[1][0] == "2-report.final.csv"
+        assert all(p.path for p in trial.output_parts)
 
 
 # endregion
