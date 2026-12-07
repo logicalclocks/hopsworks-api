@@ -19,6 +19,26 @@ LABELS = {"claude": "Claude Code", "copilot": "GitHub Copilot"}
 # ctx.meta keys `hops factory run` sets for the launch at the end of every create and resume.
 AGENT = "hops.agent"
 HERE = "hops.here"
+NEW_REPO = "hops.new_repo"
+
+
+def with_repo_go_ahead(request: str, slug: str) -> str:
+    """`request` with the user's go-ahead for the new GitHub repository the create form asked for.
+
+    Claude Code's auto mode holds `gh repo create` under the user's account
+    until the user confirms it; the form's answer is that confirmation.
+
+    Args:
+        request: The build command.
+        slug: The new system's slug.
+
+    Returns:
+        The request.
+    """
+    return (
+        f"{request} I confirm: create this system's new private GitHub repository under my GitHub account, "
+        f"hops-{slug}, or the next free name the repository contract gives when that is taken."
+    )
 
 
 def check(agent: str) -> str:

@@ -476,6 +476,11 @@ def factory_run(
         data = {**data, **(chosen.get("fixed") or {})}
     ctx.meta[agents.AGENT] = agent or agents.DEFAULT
     ctx.meta[agents.HERE] = here
+    ctx.meta[agents.NEW_REPO] = any(
+        f.get("type") == "repository"
+        and factory_spec.repo_record(data.get(f.get("id"))).get("url") == "new"
+        for f in factory_spec.fields(spec)
+    )
     create_system(ctx, definition, data, not no_launch)
 
 

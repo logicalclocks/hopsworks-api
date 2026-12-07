@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 
 import pytest
@@ -387,3 +388,62 @@ def test_another_agent_starts_a_new_draft_session(tmp_path, monkeypatch):
     assert switched.exit_code == 0, switched.output
     assert ran[0][0][:3] == ["copilot", "--allow-all", "--session-id"]
     assert (draft / ".agent").read_text(encoding="utf-8").strip() == "copilot"
+
+
+@pytest.mark.parametrize(
+    "repo, confirmed",
+    [
+        ({"create": True}, True),
+        ({"create": False, "url": "https://gitlab.com/acme/churn.git"}, False),
+        ({"create": False, "local": True}, False),
+    ],
+)
+def test_a_new_repository_answer_is_the_go_ahead_to_create_it(
+    tmp_path,
+    monkeypatch,
+    quiet,  # noqa: F811
+    repo,
+    confirmed,
+):
+    from hopsworks.cli import session
+    from hopsworks_common.core import factory_api
+
+    from tests.cli.test_build import FACTORY
+
+    spec = yaml.safe_load(FACTORY)
+    spec["form"]["sections"][0]["fields"].append(
+        {"id": "repo", "type": "repository", "label": "Code"}
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOPSFS_USER_HOME_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        factory_api,
+        "_get",
+        lambda name, version=None: {
+            "name": name,
+            "version": 1,
+            "enabled": True,
+            "definition": yaml.safe_dump(spec),
+            "spec": spec,
+        },
+    )
+    monkeypatch.setattr(session, "get_project", lambda ctx: None)
+    _windows(monkeypatch)
+    ran = []
+    monkeypatch.setattr(
+        agents.os, "execvpe", lambda name, argv, env: ran.append((argv, env))
+    )
+    answers = tmp_path.parent / f"{tmp_path.name}-answers.json"
+    answers.write_text(
+        json.dumps({"slug": "churn-example", "example": "churn-example", "repo": repo}),
+        encoding="utf-8",
+    )
+    done = CliRunner().invoke(
+        cli,
+        ["factory", "run", "ml-test", "--answers", str(answers), "--here"],
+    )
+    monkeypatch.chdir(tmp_path)
+    assert done.exit_code == 0, done.output
+    [(argv, _)] = ran
+    go_ahead = agents.with_repo_go_ahead("/hops-build churn-example", "churn-example")
+    assert argv == ["claude", go_ahead if confirmed else "/hops-build churn-example"]

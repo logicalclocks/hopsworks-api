@@ -572,6 +572,8 @@ def _launch(target: Path, launch: bool, request: str | None = None) -> None:
         agents.record(target, meta[agents.AGENT])
     agent = agents.of(target)
     request = request or f"/hops-silver {target.name}"
+    if meta.get(agents.NEW_REPO):
+        request = agents.with_repo_go_ahead(request, target.name)
     command = agents.argv(agent, request)
     if not launch or not shutil.which(command[0]):
         click.echo(
