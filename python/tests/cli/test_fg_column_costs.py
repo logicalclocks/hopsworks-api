@@ -156,6 +156,10 @@ def test_integer_only_csv_retains_native_columns_and_exact_fallbacks(
     assert result.exit_code == 0, result.output
     assert captured[-1]["amount"].tolist() == [9007199254740993, pd.NA, -7]
 
+    result = run("id,amount\n1,-9223372036854775808\n2,NA\n3,9223372036854775807\n")
+    assert result.exit_code == 0, result.output
+    assert captured[-1]["amount"].tolist() == [-(2**63), pd.NA, 2**63 - 1]
+
     # An extra CSV field before the header columns becomes a pandas index.
     csv = 'id,amount\n"0003",2,4\n"0004",7,8\n'
     result = run(csv)
