@@ -54,8 +54,8 @@
             </div>
         </aside>
         <h2>
-            <span class="text">698 statements &nbsp;</span>
-            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">638<span class="text"> run</span></button>
+            <span class="text">699 statements &nbsp;</span>
+            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">639<span class="text"> run</span></button>
             <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">60<span class="text"> missing</span></button>
             <button type="button" class="exc show_exc button_toggle_exc" value="exc" data-shortcut="x" title="Toggle lines excluded">0<span class="text"> excluded</span></button>
         </h2>
@@ -65,7 +65,7 @@
             <a id="nextFileLink" class="nav" href="z_c096948c7e6b88a0_deployable_component_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.17.5">coverage.py v7.17.5</a>,
-            created at 2026-12-07 10:54 +0000
+            created at 2026-12-07 16:49 +0000
         </p>
         <aside class="hidden">
             <button type="button" class="button_next_chunk" data-shortcut="j"></button>
@@ -1289,11 +1289,11 @@
     <p class="pln"><span class="n"><a id="t1207" href="#t1207">1207</a></span><span class="t">            <span class="com"># The writer uploads what it holds within what is left of the same</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t1208" href="#t1208">1208</a></span><span class="t">            <span class="com"># budget, then the commit job is asked to pick up what was uploaded</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t1209" href="#t1209">1209</a></span><span class="t">            <span class="com"># so a stopped deployment&#x27;s rows reach the log.</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t1210" href="#t1210">1210</a></span><span class="t">            <span class="nam">drained</span> <span class="op">=</span> <span class="op">(</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t1211" href="#t1211">1211</a></span><span class="t">                <span class="nam">self</span><span class="op">.</span><span class="nam">_file_transport</span><span class="op">.</span><span class="nam">_close</span><span class="op">(</span><span class="nam">max</span><span class="op">(</span><span class="num">0.0</span><span class="op">,</span> <span class="nam">deadline</span> <span class="op">-</span> <span class="nam">time</span><span class="op">.</span><span class="nam">monotonic</span><span class="op">(</span><span class="op">)</span><span class="op">)</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t1212" href="#t1212">1212</a></span><span class="t">                <span class="key">and</span> <span class="nam">drained</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t1213" href="#t1213">1213</a></span><span class="t">            <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t1214" href="#t1214">1214</a></span><span class="t">            <span class="nam">self</span><span class="op">.</span><span class="nam">_trigger_commit_job</span><span class="op">(</span><span class="nam">max</span><span class="op">(</span><span class="num">0.0</span><span class="op">,</span> <span class="nam">deadline</span> <span class="op">-</span> <span class="nam">time</span><span class="op">.</span><span class="nam">monotonic</span><span class="op">(</span><span class="op">)</span><span class="op">)</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t1210" href="#t1210">1210</a></span><span class="t">            <span class="nam">left</span> <span class="op">=</span> <span class="nam">max</span><span class="op">(</span><span class="num">0.0</span><span class="op">,</span> <span class="nam">deadline</span> <span class="op">-</span> <span class="nam">time</span><span class="op">.</span><span class="nam">monotonic</span><span class="op">(</span><span class="op">)</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t1211" href="#t1211">1211</a></span><span class="t">            <span class="nam">drained</span> <span class="op">=</span> <span class="nam">self</span><span class="op">.</span><span class="nam">_file_transport</span><span class="op">.</span><span class="nam">_close</span><span class="op">(</span><span class="nam">left</span><span class="op">)</span> <span class="key">and</span> <span class="nam">drained</span>&nbsp;</span><span class="r"></span></p>
+    <p class="pln"><span class="n"><a id="t1212" href="#t1212">1212</a></span><span class="t">            <span class="com"># Never more than the writer had: two clock reads can differ by a</span>&nbsp;</span><span class="r"></span></p>
+    <p class="pln"><span class="n"><a id="t1213" href="#t1213">1213</a></span><span class="t">            <span class="com"># rounding error in either direction on a coarse clock (Windows).</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t1214" href="#t1214">1214</a></span><span class="t">            <span class="nam">self</span><span class="op">.</span><span class="nam">_trigger_commit_job</span><span class="op">(</span><span class="nam">min</span><span class="op">(</span><span class="nam">left</span><span class="op">,</span> <span class="nam">max</span><span class="op">(</span><span class="num">0.0</span><span class="op">,</span> <span class="nam">deadline</span> <span class="op">-</span> <span class="nam">time</span><span class="op">.</span><span class="nam">monotonic</span><span class="op">(</span><span class="op">)</span><span class="op">)</span><span class="op">)</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t1215" href="#t1215">1215</a></span><span class="t">        <span class="key">return</span> <span class="nam">drained</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t1216" href="#t1216">1216</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t1217" href="#t1217">1217</a></span><span class="t">    <span class="key">def</span> <span class="nam">_trigger_commit_job</span><span class="op">(</span><span class="nam">self</span><span class="op">,</span> <span class="nam">timeout</span><span class="op">:</span> <span class="nam">float</span><span class="op">)</span> <span class="op">-&gt;</span> <span class="key">None</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
@@ -1703,7 +1703,7 @@
             <a class="nav" href="z_c096948c7e6b88a0_deployable_component_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.17.5">coverage.py v7.17.5</a>,
-            created at 2026-12-07 10:54 +0000
+            created at 2026-12-07 16:49 +0000
         </p>
     </div>
 </footer>
