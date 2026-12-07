@@ -3847,10 +3847,11 @@ class TestSpark:
             .withColumn("pk", F.col("col_0") * 10)
         )
 
-        first = spark_engine._random_split(first_read, td, ["col_0", "label"])
+        identity = [("col_0", "bigint"), ("label", "bigint")]
+        first = spark_engine._random_split(first_read, td, identity)
         # the backend lists splits in no fixed order
         td._splits = list(reversed(td.splits))
-        second = spark_engine._random_split(reread, td, ["col_0", "label"])
+        second = spark_engine._random_split(reread, td, identity)
 
         for name in ("train", "test"):
             assert sorted(r["col_0"] for r in first[name].collect()) == sorted(

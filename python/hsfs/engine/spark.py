@@ -1266,7 +1266,7 @@ class Engine:
             query_obj,
             training_dataset,
             read_options=read_options,
-            identity_names=seeded_split._identity_names(feature_view_obj),
+            identity=seeded_split._identity(feature_view_obj),
         )
         for key in split_dataset:
             if training_dataset.coalesce:
@@ -1303,9 +1303,7 @@ class Engine:
                 for split in cached_splits:
                     split.unpersist()
 
-    def _split_df(
-        self, query_obj, training_dataset, read_options=None, identity_names=None
-    ):
+    def _split_df(self, query_obj, training_dataset, read_options=None, identity=None):
         if read_options is None:
             read_options = {}
         if (
@@ -1350,10 +1348,10 @@ class Engine:
                 event_time,
             )
         return self._random_split(
-            query_obj.read(read_options=read_options), training_dataset, identity_names
+            query_obj.read(read_options=read_options), training_dataset, identity
         )
 
-    def _random_split(self, dataset, training_dataset, identity_names=None):
+    def _random_split(self, dataset, training_dataset, identity=None):
         splits = [(split.name, split.percentage) for split in training_dataset.splits]
         if training_dataset.reproducibility_protocol:
             # The backend lists splits in no fixed order, and each split's interval follows from the order.
@@ -1365,9 +1363,7 @@ class Engine:
             return {split[0]: split_dataset[i] for i, split in enumerate(splits)}
         # randomSplit depends on how the input is partitioned, which a re-read does not keep;
         # a point from a seeded hash of the row's content does not.
-        point = seeded_split._spark_point(
-            dataset, identity_names, training_dataset.seed
-        )
+        point = seeded_split._spark_point(dataset, identity, training_dataset.seed)
         result, lower = {}, 0.0
         for (name, _), upper in zip(
             splits, seeded_split._upper_bounds(split_weights), strict=True

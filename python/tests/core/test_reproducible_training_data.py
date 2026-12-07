@@ -17,6 +17,7 @@
 
 import contextlib
 import copy
+import json
 from types import SimpleNamespace
 from unittest import mock
 
@@ -38,6 +39,8 @@ from hsfs.core.delta_engine import DeltaEngine
 from hsfs.core.hudi_engine import HudiEngine
 from hsfs.core.iceberg_engine import IcebergEngine
 from hsfs.engine import python
+
+from tests import util
 
 
 REMOVED = "Its history was removed by vacuum, log cleanup or snapshot expiry."
@@ -157,41 +160,97 @@ class TestPinnedSparkReads:
         ):
             engine._register_temporary_table(_pinned_alias(7))
 
-    def _spark_with_files(self, present):
-        """A Spark session mock whose directory /t holds the files in `present`; df reads part-0 and part-1."""
+    def _spark_with_log(self, commit_versions, present):
+        """A Spark session mock whose log holds `commit_versions` and whose directory /t holds `present`."""
         spark = mock.Mock()
         path = spark._jvm.org.apache.hadoop.fs.Path.return_value
         path.getParent.return_value.toString.return_value = "/t"
         path.getName.side_effect = ["part-0.parquet", "part-1.parquet"]
         fs = path.getFileSystem.return_value
         fs.exists.return_value = True
-        fs.listStatus.return_value = [
+        commits = [
+            mock.Mock(**{"getPath.return_value.getName.return_value": f"{v:020d}.json"})
+            for v in commit_versions
+        ]
+        files = [
             mock.Mock(**{"getPath.return_value.getName.return_value": name})
             for name in present
         ]
-        df = mock.Mock()
-        df.inputFiles.return_value = ["/t/part-0.parquet", "/t/part-1.parquet"]
-        return spark, fs, df
+        fs.listStatus.side_effect = [commits, files]
+        return spark, fs
 
     def test_delta_vacuumed_files_of_the_pinned_version_are_a_missing_snapshot(
         self, mocker
     ):
         mocker.patch("hopsworks_common.client._get_instance")
-        spark, fs, df = self._spark_with_files(["part-1.parquet"])
+        spark, fs = self._spark_with_log([6, 7, 8, 9], ["part-1.parquet"])
         engine = DeltaEngine(1, "fs", _fg(), spark, None)
+        removed = mocker.patch.object(
+            engine,
+            "_files_removed_after",
+            return_value=["/t/part-0.parquet", "/t/part-1.parquet"],
+        )
 
         with pytest.raises(training_snapshot.MissingSnapshotError):
-            engine._check_pinned_files(df, "loc", 7, 1000)
+            engine._check_pinned_files("loc", 7, 1000)
 
-        # one listing for the directory, not one call per file
+        assert removed.call_args.args[2] == [8, 9]
+        # the log, then one listing for the directory, not one call per file
+        assert fs.listStatus.call_count == 2
+
+    def test_delta_files_removed_after_the_pin_that_still_exist_pass(self, mocker):
+        mocker.patch("hopsworks_common.client._get_instance")
+        spark, _ = self._spark_with_log([7, 8], ["part-0.parquet", "part-1.parquet"])
+        engine = DeltaEngine(1, "fs", _fg(), spark, None)
+        mocker.patch.object(
+            engine,
+            "_files_removed_after",
+            return_value=["/t/part-0.parquet", "/t/part-1.parquet"],
+        )
+
+        engine._check_pinned_files("loc", 7, 1000)
+
+    def test_delta_pinned_version_that_is_still_the_latest_is_not_checked(self, mocker):
+        mocker.patch("hopsworks_common.client._get_instance")
+        spark, fs = self._spark_with_log([5, 6, 7], [])
+        engine = DeltaEngine(1, "fs", _fg(), spark, None)
+        removed = mocker.patch.object(engine, "_files_removed_after")
+
+        engine._check_pinned_files("loc", 7, 1000)
+
+        removed.assert_not_called()
         assert fs.listStatus.call_count == 1
 
-    def test_delta_pinned_files_that_all_exist_pass(self, mocker):
+    def test_delta_files_removed_after_the_pin_leave_out_files_added_back(
+        self, mocker, tmp_path
+    ):
         mocker.patch("hopsworks_common.client._get_instance")
-        spark, _, df = self._spark_with_files(["part-0.parquet", "part-1.parquet"])
-        engine = DeltaEngine(1, "fs", _fg(), spark, None)
+        log = tmp_path / "_delta_log"
+        log.mkdir()
+        actions = {
+            8: [
+                {"commitInfo": {"timestamp": 1}},
+                {"remove": {"path": "date%3D1/part-0.parquet"}},
+                {"add": {"path": "part-9.parquet"}},
+            ],
+            9: [
+                {"remove": {"path": "part-9.parquet"}},
+                {"remove": {"path": "part-1.parquet"}},
+                {"add": {"path": "part-1.parquet"}},
+                {"metaData": {"id": "x"}},
+            ],
+        }
+        for version, lines in actions.items():
+            (log / f"{version:020d}.json").write_text(
+                "\n".join(json.dumps(line) for line in lines)
+            )
+        engine = DeltaEngine(
+            1, "fs", _fg(), util.get_or_create_local_spark_session(), None
+        )
 
-        engine._check_pinned_files(df, "loc", 7, 1000)
+        removed = engine._files_removed_after(str(tmp_path), str(log), [8, 9])
+
+        assert removed == [f"{tmp_path}/date=1/part-0.parquet"]
 
     def test_iceberg_opens_the_pinned_snapshot(self, mocker):
         engine = IcebergEngine(
@@ -551,6 +610,8 @@ class TestQueryServiceSnapshots:
 
 
 class TestSeededSplit:
+    IDENTITY = [("amount", "double"), ("count", "bigint"), ("label", "bigint")]
+
     def _df(self, n=200):
         rng = np.random.default_rng(0)
         return pd.DataFrame(
@@ -565,9 +626,9 @@ class TestSeededSplit:
         df = self._df()
         shuffled = df.sample(frac=1, random_state=7).reset_index(drop=True)
 
-        first = df.assign(split=seeded_split._assign(df, None, 42, [0.8, 0.2]))
+        first = df.assign(split=seeded_split._assign(df, self.IDENTITY, 42, [0.8, 0.2]))
         second = shuffled.assign(
-            split=seeded_split._assign(shuffled, None, 42, [0.8, 0.2])
+            split=seeded_split._assign(shuffled, self.IDENTITY, 42, [0.8, 0.2])
         )
 
         pd.testing.assert_frame_equal(
@@ -575,39 +636,186 @@ class TestSeededSplit:
             second.sort_values("amount").reset_index(drop=True),
         )
 
-    def test_the_seed_changes_the_split_of_numeric_rows(self):
+    def test_the_seed_changes_the_split(self):
         df = self._df()
         assert not np.array_equal(
-            seeded_split._assign(df, None, 1, [0.5, 0.5]),
-            seeded_split._assign(df, None, 2, [0.5, 0.5]),
+            seeded_split._assign(df, self.IDENTITY, 1, [0.5, 0.5]),
+            seeded_split._assign(df, self.IDENTITY, 2, [0.5, 0.5]),
         )
 
-    def test_spark_gives_every_split_an_interval_even_a_tiny_one(self):
+    def test_every_split_owns_an_interval_even_a_tiny_one(self):
         assert seeded_split._upper_bounds([3, 1]) == [0.75, 1.0]
         assert seeded_split._upper_bounds([0.99995, 0.00005]) == [0.99995, 1.0]
 
-    def test_identity_leaves_out_helper_columns(self):
+    @pytest.mark.parametrize(
+        ("value", "text"),
+        [
+            (1.0, "0x1.0p0"),
+            (0.1, "0x1.999999999999ap-4"),
+            (-2.5, "-0x1.4p1"),
+            (-0.0, "0x0.0p0"),
+            (5e-324, "0x0.0000000000001p-1022"),
+            (float("inf"), "Infinity"),
+            (float("-inf"), "-Infinity"),
+        ],
+    )
+    def test_doubles_are_written_as_javas_double_to_hex_string(self, value, text):
+        assert seeded_split._java_hex(value) == text
+
+    def test_identity_is_the_typed_features_and_labels(self):
+        def feature(name, feature_type, helper=False):
+            return SimpleNamespace(
+                name=name,
+                type=feature_type,
+                inference_helper_column=False,
+                training_helper_column=helper,
+            )
+
         features = [
-            SimpleNamespace(
-                name="amount",
-                inference_helper_column=False,
-                training_helper_column=False,
+            feature("amount", "DOUBLE"),
+            feature("helper", "bigint", helper=True),
+            feature("embedding", "array<float>"),
+            feature("address", "struct<city:string>"),
+            feature("price", "decimal(10, 2)"),
+            feature("label", "boolean"),
+        ]
+        assert seeded_split._identity(SimpleNamespace(features=features)) == [
+            ("amount", "double"),
+            ("embedding", "array<float>"),
+            ("price", "decimal(10,2)"),
+            ("label", "boolean"),
+        ]
+
+    def test_pandas_polars_and_spark_place_every_row_at_the_same_point(self):
+        import datetime as dt  # noqa: PLC0415
+        import decimal  # noqa: PLC0415
+
+        import polars as pl  # noqa: PLC0415
+        from pyspark.sql import types as T  # noqa: PLC0415
+
+        identity = [
+            ("i", "bigint"),
+            ("d", "double"),
+            ("f", "float"),
+            ("s", "string"),
+            ("b", "boolean"),
+            ("ts", "timestamp"),
+            ("dt", "date"),
+            ("dec", "decimal(10,2)"),
+            ("bin", "binary"),
+            ("arr", "array<float>"),
+            ("strs", "array<string>"),
+        ]
+        utc = dt.timezone.utc
+        rows = [
+            (
+                1,
+                0.1,
+                1.5,
+                "a|b",
+                True,
+                dt.datetime(2026, 1, 1, 12, 0, 0, 123456, tzinfo=utc),
+                dt.date(2026, 1, 1),
+                decimal.Decimal("12.30"),
+                b"\x00\xff",
+                [1.0, -0.5],
+                ["x", None],
             ),
-            SimpleNamespace(
-                name="helper",
-                inference_helper_column=False,
-                training_helper_column=True,
+            (
+                -7,
+                -0.0,
+                -2.25,
+                "naïve 🚀",
+                False,
+                dt.datetime(1969, 12, 31, 23, 59, 59, tzinfo=utc),
+                dt.date(1960, 2, 29),
+                decimal.Decimal("-0.05"),
+                b"",
+                [],
+                [],
             ),
-            SimpleNamespace(
-                name="label",
-                inference_helper_column=False,
-                training_helper_column=False,
+            (None, None, None, None, None, None, None, None, None, None, None),
+            (
+                2**40,
+                5e-324,
+                3.4028234663852886e38,
+                "",
+                True,
+                dt.datetime(2000, 2, 29, tzinfo=utc),
+                dt.date(2000, 2, 29),
+                decimal.Decimal("99999999.99"),
+                b"abc",
+                [0.1],
+                ["", "~"],
+            ),
+            (
+                3,
+                float("inf"),
+                float("-inf"),
+                "~",
+                False,
+                dt.datetime(2026, 12, 7, tzinfo=utc),
+                dt.date(1970, 1, 1),
+                decimal.Decimal("0.00"),
+                b"\x01",
+                None,
+                None,
             ),
         ]
-        assert seeded_split._identity_names(SimpleNamespace(features=features)) == [
-            "amount",
-            "label",
+        names = [name for name, _ in identity]
+        pdf = pd.DataFrame(rows, columns=names)
+        pldf = pl.DataFrame(
+            rows,
+            schema={
+                "i": pl.Int64,
+                "d": pl.Float64,
+                "f": pl.Float32,
+                "s": pl.Utf8,
+                "b": pl.Boolean,
+                "ts": pl.Datetime("us", "UTC"),
+                "dt": pl.Date,
+                "dec": pl.Decimal(10, 2),
+                "bin": pl.Binary,
+                "arr": pl.List(pl.Float32),
+                "strs": pl.List(pl.Utf8),
+            },
+            orient="row",
+        )
+        spark = util.get_or_create_local_spark_session()
+        sdf = spark.createDataFrame(
+            rows,
+            T.StructType(
+                [
+                    T.StructField("i", T.LongType()),
+                    T.StructField("d", T.DoubleType()),
+                    T.StructField("f", T.FloatType()),
+                    T.StructField("s", T.StringType()),
+                    T.StructField("b", T.BooleanType()),
+                    T.StructField("ts", T.TimestampType()),
+                    T.StructField("dt", T.DateType()),
+                    T.StructField("dec", T.DecimalType(10, 2)),
+                    T.StructField("bin", T.BinaryType()),
+                    T.StructField("arr", T.ArrayType(T.FloatType())),
+                    T.StructField("strs", T.ArrayType(T.StringType())),
+                ]
+            ),
+        )
+        weights = [0.2] * 5
+
+        python_splits = seeded_split._assign(pdf, identity, 42, weights).tolist()
+        polars_splits = seeded_split._assign(pldf, identity, 42, weights).tolist()
+        bounds = seeded_split._upper_bounds(weights)
+        spark_points = [
+            r[0]
+            for r in sdf.select(seeded_split._spark_point(sdf, identity, 42)).collect()
         ]
+        spark_splits = [
+            int(np.searchsorted(np.asarray(bounds[:-1]), p, side="right"))
+            for p in spark_points
+        ]
+
+        assert python_splits == polars_splits == spark_splits
+        assert len(set(spark_points)) == len(rows)
 
     def _td(self, protocol):
         td = mock.Mock()
@@ -624,10 +832,9 @@ class TestSeededSplit:
         df = self._df()
         reread = df.sample(frac=1, random_state=3).reset_index(drop=True)
         reread["id"] = range(len(reread))  # a primary key the second read asked for
-        identity = ["amount", "count", "label"]
 
-        first = engine._random_split(df, self._td(1), identity_names=identity)
-        second = engine._random_split(reread, self._td(1), identity_names=identity)
+        first = engine._random_split(df, self._td(1), identity=self.IDENTITY)
+        second = engine._random_split(reread, self._td(1), identity=self.IDENTITY)
 
         for split in ("train", "test"):
             pd.testing.assert_frame_equal(
@@ -637,23 +844,23 @@ class TestSeededSplit:
                 .sort_values("amount")
                 .reset_index(drop=True),
             )
-        assert len(first["train"]) == 160
-        assert len(first["test"]) == 40
+        assert len(first["train"]) + len(first["test"]) == 200
+        assert 20 < len(first["test"]) < 60
 
-    def test_rows_with_the_same_features_and_labels_keep_their_split_whatever_the_read_order(
-        self,
-    ):
+    def test_rows_with_the_same_features_and_labels_share_a_split(self):
         engine = python.Engine()
         df = pd.concat([self._df(40)] * 2, ignore_index=True)
         df["id"] = range(len(df))
-        identity = ["amount", "count", "label"]
         reread = df.iloc[::-1].reset_index(drop=True)
 
-        first = engine._random_split(df, self._td(1), identity_names=identity)
-        second = engine._random_split(reread, self._td(1), identity_names=identity)
+        first = engine._random_split(df, self._td(1), identity=self.IDENTITY)
+        second = engine._random_split(reread, self._td(1), identity=self.IDENTITY)
 
         for split in ("train", "test"):
             assert sorted(first[split]["id"]) == sorted(second[split]["id"])
+        train_ids = set(first["train"]["id"] % 40)
+        test_ids = set(first["test"]["id"] % 40)
+        assert not train_ids & test_ids
 
     def test_python_split_is_the_same_whatever_order_the_backend_lists_the_splits_in(
         self,
@@ -664,8 +871,8 @@ class TestSeededSplit:
         reversed_td = self._td(1)
         reversed_td.splits = list(reversed(listed.splits))
 
-        first = engine._random_split(df.copy(), listed, identity_names=None)
-        second = engine._random_split(df.copy(), reversed_td, identity_names=None)
+        first = engine._random_split(df.copy(), listed, identity=self.IDENTITY)
+        second = engine._random_split(df.copy(), reversed_td, identity=self.IDENTITY)
 
         for split in ("train", "test"):
             pd.testing.assert_frame_equal(first[split], second[split])

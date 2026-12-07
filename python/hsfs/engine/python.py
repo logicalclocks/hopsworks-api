@@ -1757,7 +1757,7 @@ class Engine:
             result_dfs = self._random_split(
                 query_obj.read(read_options=read_option, dataframe_type=dataframe_type),
                 training_dataset_obj,
-                identity_names=seeded_split._identity_names(feature_view_obj),
+                identity=seeded_split._identity(feature_view_obj),
             )
 
         return transformation_function_engine.TransformationFunctionEngine._fit_and_transform(
@@ -1775,7 +1775,7 @@ class Engine:
         self,
         df: pd.DataFrame | pl.DataFrame,
         training_dataset_obj: TrainingDataset,
-        identity_names: list[str] | None = None,
+        identity: list[tuple[str, str]] | None = None,
     ) -> dict[str, pd.DataFrame | pl.DataFrame]:
         split_column = f"_SPLIT_INDEX_{uuid.uuid1()}"
         result_dfs = {}
@@ -1798,7 +1798,7 @@ class Engine:
             # A re-read puts the same rows in the same split whatever order the Query Service returns them in.
             groups = seeded_split._assign(
                 df,
-                identity_names,
+                identity,
                 training_dataset_obj.seed,
                 [split.percentage for split in splits],
             ).tolist()

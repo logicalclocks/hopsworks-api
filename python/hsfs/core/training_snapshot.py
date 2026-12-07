@@ -20,7 +20,10 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from hopsworks_common.client.exceptions import FeatureStoreException
+from hopsworks_common.client.exceptions import (
+    FeatureStoreException,
+    MissingSnapshotError,
+)
 
 
 _SNAPSHOT_KINDS = {
@@ -33,13 +36,6 @@ _REMOVED = "Its history was removed by vacuum, log cleanup or snapshot expiry."
 _REFUSED_START = "Feature group "
 _REFUSED = " cannot be read at its recorded snapshot by the Hopsworks Query Service: "
 _REFUSED_END = " Read it with the Spark engine."
-
-
-class MissingSnapshotError(FeatureStoreException):
-    """A recorded feature group snapshot that table maintenance has removed."""
-
-    # The Query Service starts the text of this error with the marker, so the client can tell it apart.
-    MARKER = "HOPSWORKS_MISSING_SNAPSHOT: "
 
 
 def _missing(
