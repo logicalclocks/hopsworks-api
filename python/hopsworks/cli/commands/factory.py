@@ -18,6 +18,7 @@ systems built.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -27,13 +28,13 @@ from typing import Any
 
 import click
 import yaml
-from hopsworks.cli import factory_spec, output, session, system_doc
+from hopsworks.cli import agents, factory_spec, output, session, system_doc
 from hopsworks.cli.commands import analytics, build, mlsystem
 
 
 TEMPLATE = Path(__file__).resolve().parent.parent / "templates" / "hops-factory.md"
 # Subcommands that read only local files, so they run without a cluster.
-CLUSTER_FREE = {"validate"}
+CLUSTER_FREE = {"validate", "launch", "github-token"}
 
 
 @click.group("factory")
@@ -362,7 +363,17 @@ def _review(doc: dict) -> None:
 @click.option(
     "--no-launch",
     is_flag=True,
-    help="Record the system or the change but do not start Claude Code.",
+    help="Record the system or the change but do not start its agent.",
+)
+@click.option(
+    "--agent",
+    type=click.Choice(agents.AGENTS),
+    help="The agent a new system is built with (claude by default); a recorded system keeps its own.",
+)
+@click.option(
+    "--here",
+    is_flag=True,
+    help="Run the agent in this terminal tab instead of a new tmux window.",
 )
 @click.pass_context
 def factory_run(
@@ -373,12 +384,15 @@ def factory_run(
     preset: str | None,
     change_id: str | None,
     no_launch: bool,
+    agent: str | None,
+    here: bool,
 ) -> None:
     """Build a system with the factory NAME, resume the system SLUG, or change it.
 
     A new system's answers come from --answers, or each of the factory's
     questions is asked in turn. The system is recorded in ./<slug>/system.yaml,
-    registered so the Hopsworks UI lists it, and built by Claude Code. A system
+    registered so the Hopsworks UI lists it, and built by its agent, Claude Code
+    or GitHub Copilot (--agent), which it keeps for every later build. A system
     already recorded (SLUG under the current directory, or the current
     directory itself) is resumed from its system.yaml, which holds the
     factory, its version and every answer, so it needs none. With --change,
@@ -392,7 +406,9 @@ def factory_run(
         answers: A JSON file of the answers.
         preset: The example to start from.
         change_id: The change to request.
-        no_launch: Record without starting Claude Code.
+        no_launch: Record without starting the agent.
+        agent: The agent a new system is built with.
+        here: Run the agent in this process.
     """
     from hopsworks_common.core import factory_api
 
@@ -413,19 +429,29 @@ def factory_run(
                 f"{existing.name!r} is not a system slug (lowercase letters, digits and hyphens); "
                 "rename the directory to resume it"
             )
-        if not no_launch:
-            system_doc.check(existing)
+        agents.refuse_other(existing, agent)
         if preset:
             raise click.UsageError(
                 f"{existing} is already recorded; its answers are in its system.yaml"
             )
-        if change_id:
-            _request_change(ctx, definition, existing, change_id, answers)
-        elif answers:
+        if answers and not change_id:
             raise click.UsageError(
                 f"{existing} is already recorded; pass --change with --answers to change it"
             )
-        _resume(ctx, definition, existing, not no_launch)
+        ctx.meta[agents.HERE] = here
+        # The lease is taken before the change is written, so a change never lands
+        # while another builder works on the system; the agent adopts it.
+        adopted = os.environ.get(system_doc.TOKEN_ENV)
+        if not no_launch:
+            os.environ[system_doc.TOKEN_ENV] = system_doc.acquire(existing)["token"]
+        try:
+            if change_id:
+                _request_change(ctx, definition, existing, change_id, answers)
+            _resume(ctx, definition, existing, not no_launch)
+        except BaseException:
+            if not no_launch and not adopted:
+                system_doc.release(existing)
+            raise
         return
     if slug:
         raise click.ClickException(
@@ -440,7 +466,79 @@ def factory_run(
     )
     if chosen:
         data = {**data, **(chosen.get("fixed") or {})}
+    ctx.meta[agents.AGENT] = agent or agents.DEFAULT
+    ctx.meta[agents.HERE] = here
     create_system(ctx, definition, data, not no_launch)
+
+
+@factory_group.command("launch", context_settings={"ignore_unknown_options": True})
+@click.option(
+    "--dir",
+    "directory",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    default=Path("."),
+    help="The system's directory (the current one by default).",
+)
+@click.option(
+    "--agent",
+    type=click.Choice(agents.AGENTS),
+    help="The agent for a directory that holds no system; a system is always opened with its own.",
+)
+@click.option(
+    "--prompt-file",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="A file whose text is the first prompt.",
+)
+@click.argument("prompt", nargs=-1, type=click.UNPROCESSED)
+def factory_launch(
+    directory: Path,
+    agent: str | None,
+    prompt_file: Path | None,
+    prompt: tuple[str, ...],
+) -> None:
+    """Open the agent that builds the system in --dir, in this terminal tab, on PROMPT.
+
+    A system is opened with the agent its system.yaml records (Claude Code for one
+    recorded before agents could be chosen), under its build lease, which refuses
+    while another builder holds it. A directory that holds no system opens --agent,
+    Claude Code by default, with no lease. Put the prompt after `--`, or in
+    --prompt-file.
+
+    Args:
+        directory: The system's directory.
+        agent: The agent for a directory that holds no system.
+        prompt_file: A file holding the first prompt.
+        prompt: The first prompt.
+    """
+    directory = directory.resolve()
+    text = (
+        prompt_file.read_text(encoding="utf-8") if prompt_file else " ".join(prompt)
+    ).strip() or None
+    system = (directory / "system.yaml").is_file()
+    if system:
+        agents.refuse_other(directory, agent)
+    agents.start(
+        directory,
+        agents.of(directory) if system else (agent or agents.DEFAULT),
+        text,
+        lease=system,
+        here=True,
+    )
+
+
+@factory_group.command("github-token")
+def factory_github_token() -> None:
+    """Print the GitHub token the user saved in Hopsworks for the cluster's GitHub host, for `gh` (GH_TOKEN).
+
+    The token is the one the Terminal wrote to ~/.git-credentials for exactly that
+    host; nothing is printed, and the exit status is 1, when there is none.
+    """
+    from hopsworks.cli import github_host
+
+    token = github_host.credential_for(github_host.host())
+    if not token:
+        raise SystemExit(1)
+    click.echo(token)
 
 
 def _recorded(slug: str | None) -> Path | None:
@@ -977,7 +1075,7 @@ def _digest(definition: dict) -> str | None:
 
 
 def _write_build_files(target: Path, definition: dict, spec: dict, slug: str) -> None:
-    """The system's AGENTS.md and the slash command Claude Code builds it with."""
+    """The system's AGENTS.md and the slash command its agent builds it with (Copilot reads `.claude/commands` in the system's directory too)."""
     name = definition["name"]
     build_spec = spec.get("build") or {}
     skills = build_spec.get("skills") or []
@@ -1008,7 +1106,7 @@ def _write_build_files(target: Path, definition: dict, spec: dict, slug: str) ->
         agents.write_text(
             f"# {slug}\n\n"
             f"Built by the {spec.get('title', name)} factory (`{name}`) from `system.yaml`.\n"
-            f'Build or resume it with `claude "/hops-factory-{name} {slug}"` in this directory.\n',
+            f"Build or resume it with `hops factory launch -- /hops-factory-{name} {slug}` in this directory.\n",
             encoding="utf-8",
         )
 

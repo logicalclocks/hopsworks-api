@@ -107,7 +107,7 @@ def test_an_example_asks_only_where_the_code_goes(tmp_path, monkeypatch, quiet):
     assert (
         "Which data" not in done.output and "How are the predictions" not in done.output
     )
-    assert "claude '/hops-build churn-example'" in done.output
+    assert "hops factory launch -- '/hops-build churn-example'" in done.output
 
 
 def test_the_helpdesk_example_keeps_its_llm_in_account_env_vars(
@@ -209,7 +209,7 @@ def test_the_ui_starts_an_example_by_name_and_resumes_it(tmp_path, monkeypatch, 
     again = _example(tmp_path, monkeypatch, [], "recs-example")
     assert again.exit_code == 0, again.output
     assert "Where should the code go?" not in again.output
-    assert "claude '/hops-build recs-example'" in again.output
+    assert "hops factory launch -- '/hops-build recs-example'" in again.output
     unknown = _example(tmp_path, monkeypatch, [], "fraud")
     assert unknown.exit_code != 0 and "churn-example" in unknown.output
 

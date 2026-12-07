@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 import click
-from hopsworks.cli import output, session
+from hopsworks.cli import github_host, output, session
 from hopsworks.cli.commands import fg as fg_cmd
 from hopsworks.cli.commands import git as git_cmd
 from hopsworks_common.client.exceptions import (
@@ -2255,7 +2255,7 @@ def _clone(
 
 
 def _free_repo_name(owner: str, name: str, datasets: Any, parent: str) -> str:
-    """``hops-semantic-<name>``, or the first ``-<n>`` after it that is free on GitHub and in ``parent``."""
+    """``hops-semantic-<name>``, or the first ``-<n>`` after it that is free on the GitHub host (``gh`` follows ``GH_HOST``) and in ``parent``."""
     base = f"hops-semantic-{name}"
     for n in range(1, 100):
         candidate = base if n == 1 else f"{base}-{n}"
@@ -2273,20 +2273,21 @@ def _new_repo(
     Returns:
         The clone's HopsFS path, its git repository id, and the repository URL.
     """
-    status = _sh(["gh", "auth", "status"])
+    host = github_host.host()
+    status = _sh(["gh", "auth", "status", "--hostname", host])
     if status.returncode != 0:
         raise click.ClickException(
             "--repo new needs the GitHub CLI logged in, and `gh auth status` failed: "
             f"{(status.stderr or status.stdout).strip()} Log in with `gh auth login` "
             "(`github-login` in a Hopsworks terminal) and run init again."
         )
-    owner = _checked(["gh", "api", "user", "--jq", ".login"])
+    owner = _checked(["gh", "api", "--hostname", host, "user", "--jq", ".login"])
     parent = _api(ctx)._absolute_path(_SEMANTIC_DIR)
     repo = _free_repo_name(
         owner, name, session.get_project(ctx).get_dataset_api(), parent
     )
-    url = f"https://github.com/{owner}/{repo}.git"
-    register = git_cmd.find_provider("GitHub", "github.com") is None
+    url = f"https://{host}/{owner}/{repo}.git"
+    register = git_cmd.find_provider("GitHub", host) is None
     if not yes and output.JSON_MODE:
         # JSON mode cannot ask, and creating a repository or storing a token needs consent.
         raise click.ClickException(
@@ -2307,14 +2308,14 @@ def _new_repo(
                 abort=True,
             )
     if register:
-        token = _sh(["gh", "auth", "token"])
+        token = _sh(["gh", "auth", "token", "--hostname", host])
         if token.returncode != 0 or not token.stdout.strip():
             raise click.ClickException(
                 f"`gh auth token` failed: {token.stderr.strip()}"
             )
-        git_cmd.register_provider("GitHub", owner, token.stdout.strip(), "github.com")
+        git_cmd.register_provider("GitHub", owner, token.stdout.strip(), host)
         output.info(
-            "Registered your GitHub CLI token for github.com (username %s).", owner
+            "Registered your GitHub CLI token for %s (username %s).", host, owner
         )
     with tempfile.TemporaryDirectory() as tmp:
         local = _write_local(Path(tmp) / repo, files)
@@ -2326,7 +2327,7 @@ def _new_repo(
                 "-c",
                 f"user.name={owner}",
                 "-c",
-                f"user.email={owner}@users.noreply.github.com",
+                f"user.email={owner}@users.noreply.{host}",
             ]
         _checked(
             ["git", *identity, "commit", "-m", f"Scaffold semantic project {name}"],

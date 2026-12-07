@@ -180,7 +180,67 @@ def test_scaffold_degrades_to_create_if_missing_on_a_corrupt_manifest(tmp_path):
 def test_internal_mode_leaves_the_agent_files_to_the_backend():
     files = scaffold.build_files(internal=True, project="fraud")
     assert scaffold.AGENTS_PATH not in files
-    assert set(files) == set(scaffold.CLI_BUNDLE)
+    assert set(files) == set(scaffold.CLI_BUNDLE) | set(scaffold.copilot_bundle())
+
+
+def test_claude_bundle_is_the_templates_unchanged():
+    files = scaffold.build_files(internal=True, project="fraud")
+    for path, name in scaffold.CLI_BUNDLE.items():
+        assert files[path] == scaffold.load_template(name)
+
+
+def test_external_mode_writes_no_copilot_bundle():
+    """Outside a terminal Copilot reads a repository's own skill directories, not these."""
+    files = scaffold.build_files(internal=False, project="fraud")
+    assert not any(path.startswith(".copilot/") for path in files)
+
+
+def test_copilot_bundle_has_the_build_commands_and_sub_agents():
+    files = scaffold.copilot_bundle()
+    assert set(files) == {
+        *(f".copilot/skills/{n}/SKILL.md" for n in scaffold.COPILOT_SKILLS),
+        *(f".copilot/agents/{n}.agent.md" for n in scaffold.COPILOT_AGENTS),
+    }
+    assert "hops" not in scaffold.COPILOT_SKILLS
+    assert "hops-ml" not in scaffold.COPILOT_SKILLS
+
+
+@pytest.mark.parametrize(
+    "leftover",
+    [
+        "AskUserQuestion",
+        "Claude",
+        ".claude/skills/",
+        "!`",
+        "Agent tool",
+        "by: claude",
+        "argument-hint",
+        "model: opus",
+        "tools: Read",
+    ],
+)
+def test_copilot_bundle_keeps_nothing_claude_only(leftover):
+    for path, text in scaffold.copilot_bundle().items():
+        assert leftover not in text, path
+
+
+def test_copilot_front_matter_is_name_and_description():
+    import yaml
+
+    for path, text in scaffold.copilot_bundle().items():
+        head = yaml.safe_load(text.split("---\n")[1])
+        assert set(head) == {"name", "description"}, path
+        assert head["name"] in path
+        assert head["description"]
+
+
+def test_copilot_runs_the_claude_pre_commands_itself():
+    skill = scaffold.copilot_bundle()[".copilot/skills/hops-build/SKILL.md"]
+    assert "Run these commands in one shell call before the first question" in skill
+    assert "- UTC now: `date -u +%FT%H:%MZ`" in skill
+    assert "`ask_user`" in skill
+    assert "`by: copilot`" in skill
+    assert "## In GitHub Copilot" in skill
 
 
 def test_external_mode_adds_a_rendered_agents_file():

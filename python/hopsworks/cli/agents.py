@@ -1,0 +1,232 @@
+"""The coding agents that build a factory system, and how the Terminal starts each one."""
+
+from __future__ import annotations
+
+import os
+import shlex
+import shutil
+import subprocess
+from pathlib import Path
+
+import click
+import yaml
+
+
+AGENTS = ("claude", "copilot")
+DEFAULT = "claude"
+LABELS = {"claude": "Claude Code", "copilot": "GitHub Copilot"}
+
+# ctx.meta keys `hops factory run` sets for the launch at the end of every create and resume.
+AGENT = "hops.agent"
+HERE = "hops.here"
+
+
+def check(agent: str) -> str:
+    """The agent name, refused when the Terminal has no such agent.
+
+    Args:
+        agent: The name.
+
+    Returns:
+        The name.
+
+    Raises:
+        click.BadParameter: an agent the factories do not build with.
+    """
+    if agent not in AGENTS:
+        raise click.BadParameter(
+            f"{agent!r} is not a factory agent; use one of {', '.join(AGENTS)}",
+            param_hint="--agent",
+        )
+    return agent
+
+
+def recorded(target: Path) -> str | None:
+    """The agent `system.yaml` in `target` records, None when it records none or there is no system.
+
+    Args:
+        target: The system's directory.
+
+    Returns:
+        The agent.
+    """
+    try:
+        doc = yaml.safe_load((target / "system.yaml").read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return None
+    agent = ((doc or {}).get("system") or {}).get("agent")
+    return agent if isinstance(agent, str) else None
+
+
+def of(target: Path) -> str:
+    """The agent that builds the system in `target`: the one it records, else Claude Code, which built every system recorded before agents could be chosen.
+
+    Args:
+        target: The system's directory.
+
+    Returns:
+        The agent.
+    """
+    return recorded(target) or DEFAULT
+
+
+def refuse_other(target: Path, requested: str | None) -> None:
+    """Refuse an agent other than the one an existing system is built with: its conversation, and its build, stay with that agent.
+
+    Args:
+        target: The existing system's directory.
+        requested: The agent asked for, or None.
+
+    Raises:
+        click.ClickException: `requested` is not the system's agent.
+    """
+    if requested is not None and requested != of(target):
+        raise click.ClickException(
+            f"{target.name} is built with {LABELS[of(target)]}; it cannot be built with {LABELS[requested]}"
+        )
+
+
+def argv(agent: str, request: str | None) -> list[str]:
+    """The command that starts `agent` in the Terminal, on `request` when there is one.
+
+    Copilot runs with every tool, path and URL allowed: a factory build has no
+    one to answer a permission prompt (`--allow-all-tools` alone still asks for
+    paths outside the directory).
+
+    Args:
+        agent: The agent.
+        request: The first prompt, such as a build command.
+
+    Returns:
+        The command.
+    """
+    if agent == "copilot":
+        return ["copilot", "--allow-all", *(["-i", request] if request else [])]
+    return ["claude", *([request] if request else [])]
+
+
+def trusted(directory: Path) -> bool:
+    """Whether the platform created `directory`, a factory draft or a repository a build created, so an agent may trust it unasked.
+
+    A repository the user named keeps the agent's own trust check, which covers
+    the repository's agent hooks and MCP servers.
+
+    Args:
+        directory: The directory.
+
+    Returns:
+        Whether it is trusted.
+    """
+    from hopsworks.cli import factory_spec
+
+    home = Path(os.environ.get("HOPSFS_USER_HOME_DIR") or os.path.expanduser("~"))
+    resolved = directory.resolve()
+    if resolved.is_relative_to((home / "factory-drafts").resolve()):
+        return True
+    listing = home / factory_spec.TRUSTED_DIRS
+    try:
+        known = listing.read_text("utf-8").splitlines()
+    except OSError:
+        return False
+    return str(resolved) in known
+
+
+def env(agent: str, directory: Path, token: str | None) -> dict[str, str]:
+    """The environment `agent` starts with in `directory`, holding the build lease `token`.
+
+    Args:
+        agent: The agent.
+        directory: Where it starts.
+        token: The build lease's token, None outside a system.
+
+    Returns:
+        The variables to add.
+    """
+    from hopsworks.cli import system_doc
+
+    added = {system_doc.TOKEN_ENV: token} if token else {}
+    # Copilot's one way to trust a folder without writing ~/.copilot/config.json,
+    # which holds the login in plain text. It also allows every tool, as argv does.
+    if agent == "copilot" and trusted(directory):
+        added["COPILOT_ALLOW_ALL"] = "true"
+    return added
+
+
+def record(target: Path, agent: str) -> None:
+    """Write `agent` to the new system's `system.yaml` before its first build.
+
+    Args:
+        target: The system's directory.
+        agent: The agent.
+    """
+    from hopsworks.cli import system_doc
+
+    if recorded(target) == agent:
+        return
+    system_doc.update(
+        target, lambda doc: doc.setdefault("system", {}).__setitem__("agent", agent)
+    )
+
+
+def start(
+    directory: Path,
+    agent: str,
+    request: str | None,
+    lease: bool,
+    here: bool,
+    window: str | None = None,
+) -> None:
+    """Start `agent` in `directory` on `request`, in this process or in a new tmux window.
+
+    With `lease`, the system's build lease is taken first and handed to the
+    agent; a lease another builder holds refuses before anything starts, and a
+    lease taken here is given up when the agent cannot be started.
+
+    Args:
+        directory: Where the agent starts, a system's directory for a build.
+        agent: The agent.
+        request: The first prompt.
+        lease: Take the system's build lease.
+        here: Replace this process (the Terminal tab that ran the command), never a new window.
+        window: The new tmux window's name, the directory's name by default.
+
+    Raises:
+        click.ClickException: the agent is not installed.
+        system_doc.LeaseHeld: another builder holds the lease.
+    """
+    from hopsworks.cli import system_doc
+
+    command = argv(agent, request)
+    if not shutil.which(command[0]):
+        raise click.ClickException(
+            f"{LABELS[agent]} ({command[0]}) is not installed here; start it in a Hopsworks Terminal"
+        )
+    held = system_doc.acquire(directory) if lease else None
+    added = env(agent, directory, held["token"] if held else None)
+    try:
+        if not here and os.environ.get("TMUX") and shutil.which("tmux"):
+            # A tmux window starts from the server's environment, not this one's.
+            line = ["env", *(f"{k}={v}" for k, v in added.items()), *command]
+            subprocess.run(
+                [
+                    "tmux",
+                    "new-window",
+                    "-n",
+                    window or directory.name,
+                    "-c",
+                    str(directory),
+                    shlex.join(line),
+                ],
+                check=True,
+            )
+            click.echo(
+                f"\nBuilding in the tmux window '{window or directory.name}'; the Hopsworks UI shows its progress."
+            )
+            return
+        # In the directory, so the agent reads its AGENTS.md.
+        os.chdir(directory)
+        os.execvpe(command[0], command, {**os.environ, **added})
+    except Exception:
+        if held is not None and not os.environ.get(system_doc.TOKEN_ENV):
+            system_doc.release(directory, held["token"])
+        raise

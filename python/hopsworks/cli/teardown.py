@@ -1008,20 +1008,37 @@ def repo_of(doc: dict) -> tuple[str, str, str] | None:
 
 
 def _github(host: str, method: str, route: str) -> tuple[int, Any]:
-    """Call the GitHub API through `gh` when it is logged in, else with a stored token."""
+    """Call the GitHub API on `host` through `gh` when it is logged in, else with a stored token.
+
+    A token in the environment is the cluster's GitHub host's: it is used, by `gh` or
+    here, only when `host` is that host.
+    """
+    from hopsworks.cli import github_host
+
+    ambient = host.lower() == github_host.host()
     if shutil.which("gh"):
+        env = dict(os.environ)
+        if not ambient:
+            for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN"):
+                env.pop(name, None)
         done = subprocess.run(
             ["gh", "api", "--hostname", host, "-X", method, "-i", route],
             capture_output=True,
             text=True,
             check=False,
+            env=env,
         )
-        head, _, body = done.stdout.partition("\r\n\r\n")
+        # text=True has already turned the header block's CRLFs into LFs.
+        head, _, body = done.stdout.partition("\n\n")
         status = re.match(r"HTTP/\S+ (\d+)", head)
         if status:
             code = int(status.group(1))
             return code, json.loads(body) if body.strip() else None
-    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    token = (
+        (os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN"))
+        if ambient
+        else None
+    )
     if not token:
         filled = subprocess.run(
             ["git", "credential", "fill"],
@@ -1039,9 +1056,7 @@ def _github(host: str, method: str, route: str) -> tuple[int, Any]:
         )
     import requests
 
-    base = (
-        "https://api.github.com" if host == "github.com" else f"https://{host}/api/v3"
-    )
+    base = github_host.api_base(host)
     response = requests.request(
         method,
         f"{base}/{route}",

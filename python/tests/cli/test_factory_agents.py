@@ -1,0 +1,265 @@
+"""A factory system built by Claude Code or GitHub Copilot, and the GitHub host it pushes to."""
+
+from __future__ import annotations
+
+import subprocess
+
+import pytest
+import yaml
+from click.testing import CliRunner
+from hopsworks.cli import agents, factory_spec, system_doc, teardown
+from hopsworks.cli.commands import git as git_cmd
+from hopsworks.cli.main import cli
+
+from tests.cli.test_build import _doc, _example, _run, quiet  # noqa: F401
+
+
+def _windows(monkeypatch):
+    """The tmux windows the build opens, with every agent installed."""
+    windows = []
+    real_run = subprocess.run
+    monkeypatch.setenv("TMUX", "/tmp/tmux-1/default,1,0")
+    monkeypatch.delenv(system_doc.TOKEN_ENV, raising=False)
+    monkeypatch.setattr(agents.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(
+        agents.subprocess,
+        "run",
+        lambda cmd, **kw: (
+            windows.append(cmd) if cmd[0] == "tmux" else real_run(cmd, **kw)
+        ),
+    )
+    return windows
+
+
+def test_a_new_system_records_its_agent(tmp_path, monkeypatch, quiet):  # noqa: F811
+    done = _example(tmp_path, monkeypatch, ["1"], "churn-example")
+    assert done.exit_code == 0, done.output
+    assert _doc(tmp_path / "churn-example")["system"]["agent"] == "claude"
+    copilot = _run(
+        tmp_path,
+        monkeypatch,
+        ["1"],
+        "--agent",
+        "copilot",
+        "--answers",
+        _answers(tmp_path, "recs-example"),
+    )
+    assert copilot.exit_code == 0, copilot.output
+    assert _doc(tmp_path / "recs-example")["system"]["agent"] == "copilot"
+
+
+def _answers(tmp_path, name):
+    from tests.cli.test_build import _answers as answers
+
+    return answers(tmp_path, slug=name, example=name)
+
+
+def test_a_system_is_resumed_with_its_own_agent(tmp_path, monkeypatch, quiet):  # noqa: F811
+    monkeypatch.setenv("HOPSFS_USER_HOME_DIR", str(tmp_path))
+    assert _example(tmp_path, monkeypatch, ["1"], "churn-example").exit_code == 0
+    agents.record(tmp_path / "churn-example", "copilot")
+    windows = _windows(monkeypatch)
+    done = CliRunner().invoke(cli, ["factory", "run", "ml-test", "churn-example"])
+    assert done.exit_code == 0, done.output
+    [window] = windows
+    lease = system_doc.lease(tmp_path / "churn-example")
+    assert window[-1] == (
+        f"env {system_doc.TOKEN_ENV}={lease['token']} COPILOT_ALLOW_ALL=true "
+        "copilot --allow-all -i '/hops-build churn-example'"
+    )
+
+
+def test_a_legacy_system_refuses_another_agent(tmp_path, monkeypatch, quiet):  # noqa: F811
+    assert _example(tmp_path, monkeypatch, ["1"], "churn-example").exit_code == 0
+    target = tmp_path / "churn-example"
+    doc = _doc(target)
+    del doc["system"]["agent"]
+    (target / "system.yaml").write_text(yaml.safe_dump(doc), encoding="utf-8")
+    done = CliRunner().invoke(
+        cli, ["factory", "run", "ml-test", "churn-example", "--agent", "copilot"]
+    )
+    assert done.exit_code != 0
+    assert "built with Claude Code" in done.output
+
+
+def test_here_runs_the_agent_in_this_process(tmp_path, monkeypatch, quiet):  # noqa: F811
+    assert _example(tmp_path, monkeypatch, ["1"], "churn-example").exit_code == 0
+    windows = _windows(monkeypatch)
+    ran = []
+    monkeypatch.setattr(
+        agents.os, "execvpe", lambda name, argv, env: ran.append((argv, env))
+    )
+    done = CliRunner().invoke(
+        cli, ["factory", "run", "ml-test", "churn-example", "--here"]
+    )
+    monkeypatch.chdir(tmp_path)
+    assert done.exit_code == 0, done.output
+    assert windows == []
+    [(argv, env)] = ran
+    assert argv == ["claude", "/hops-build churn-example"]
+    assert (
+        env[system_doc.TOKEN_ENV]
+        == system_doc.lease(tmp_path / "churn-example")["token"]
+    )
+
+
+def test_a_change_waits_for_the_lease_before_writing(tmp_path, monkeypatch, quiet):  # noqa: F811
+    assert _example(tmp_path, monkeypatch, ["1"], "churn-example").exit_code == 0
+    target = tmp_path / "churn-example"
+    monkeypatch.delenv(system_doc.TOKEN_ENV, raising=False)
+    system_doc.acquire(target)
+    before = (target / "system.yaml").read_text(encoding="utf-8")
+    answers = tmp_path / "change.json"
+    answers.write_text("{}", encoding="utf-8")
+    done = CliRunner().invoke(
+        cli,
+        [
+            "factory",
+            "run",
+            "ml-test",
+            "churn-example",
+            "--change",
+            "retrain",
+            "--answers",
+            str(answers),
+            "--here",
+        ],
+    )
+    assert done.exit_code == 4, done.output
+    assert "is being built by" in done.output
+    assert (target / "system.yaml").read_text(encoding="utf-8") == before
+
+
+def _system(tmp_path, agent):
+    target = tmp_path / "churn"
+    target.mkdir()
+    (target / "system.yaml").write_text(
+        yaml.safe_dump(
+            {"schema_version": 1, "system": {"slug": "churn", "agent": agent}}
+        ),
+        encoding="utf-8",
+    )
+    return target
+
+
+def _launch(monkeypatch, *args):
+    ran = []
+    monkeypatch.delenv(system_doc.TOKEN_ENV, raising=False)
+    monkeypatch.setattr(agents.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(
+        agents.os, "execvpe", lambda name, argv, env: ran.append((argv, env))
+    )
+    done = CliRunner().invoke(cli, ["factory", "launch", *args])
+    return done, ran
+
+
+def test_launch_opens_the_systems_agent_on_the_prompt(tmp_path, monkeypatch):
+    target = _system(tmp_path, "copilot")
+    prompt = tmp_path / "prompt.md"
+    prompt.write_text("Why did the training job fail?\n", encoding="utf-8")
+    done, ran = _launch(monkeypatch, "--dir", str(target), "--prompt-file", str(prompt))
+    monkeypatch.chdir(tmp_path)
+    assert done.exit_code == 0, done.output
+    [(argv, env)] = ran
+    assert argv == ["copilot", "--allow-all", "-i", "Why did the training job fail?"]
+    assert env[system_doc.TOKEN_ENV] == system_doc.lease(target)["token"]
+
+
+def test_launch_refuses_another_agent_for_a_system(tmp_path, monkeypatch):
+    target = _system(tmp_path, "copilot")
+    done, ran = _launch(
+        monkeypatch, "--dir", str(target), "--agent", "claude", "--", "/hops-build"
+    )
+    assert done.exit_code != 0
+    assert ran == []
+    assert system_doc.lease(target) is None
+
+
+def test_launch_outside_a_system_takes_no_lease(tmp_path, monkeypatch):
+    done, ran = _launch(
+        monkeypatch,
+        "--dir",
+        str(tmp_path),
+        "--agent",
+        "copilot",
+        "--",
+        "look",
+        "around",
+    )
+    monkeypatch.chdir(tmp_path)
+    assert done.exit_code == 0, done.output
+    [(argv, env)] = ran
+    assert argv == ["copilot", "--allow-all", "-i", "look around"]
+    assert system_doc.TOKEN_ENV not in env
+
+
+@pytest.mark.parametrize(
+    ("url", "provider"),
+    [
+        ("https://github.com/acme/churn.git", "github"),
+        ("https://octo.ghe.com/acme/churn.git", "github"),
+        ("git@octo.ghe.com:acme/churn.git", "github"),
+        ("https://github.mycorp.example/acme/churn.git", "github"),
+        ("https://octo.ghe.com.evil.io/acme/churn.git", "git"),
+        ("https://gitlab.com/acme/churn.git", "gitlab"),
+    ],
+)
+def test_repo_provider(url, provider, monkeypatch):
+    monkeypatch.delenv("GH_HOST", raising=False)
+    assert factory_spec.repo_provider(url) == provider
+
+
+@pytest.mark.parametrize(
+    ("url", "credential"),
+    [
+        ("https://me@github.com/acme/churn.git", True),
+        ("https://me@octo.ghe.com/acme/churn.git", True),
+        ("https://me@bitbucket.org/acme/churn.git", False),
+        ("https://x-access-token:t@gitlab.com/acme/churn.git", True),
+        ("https://octo.ghe.com/acme/churn.git", False),
+    ],
+)
+def test_has_credential(url, credential, monkeypatch):
+    monkeypatch.delenv("GH_HOST", raising=False)
+    assert factory_spec.has_credential(url) is credential
+
+
+def test_teardown_reads_the_body_and_keeps_tokens_to_their_host(monkeypatch):
+    seen = []
+
+    def gh(args, **kw):
+        seen.append(kw["env"])
+        return subprocess.CompletedProcess(
+            args, 0, 'HTTP/2.0 200 OK\nContent-Type: application/json\n\n{"id": 7}', ""
+        )
+
+    monkeypatch.setenv("GH_HOST", "octo.ghe.com")
+    monkeypatch.setenv("GH_TOKEN", "tenant-token")
+    monkeypatch.setattr(teardown.shutil, "which", lambda name: "/usr/bin/gh")
+    monkeypatch.setattr(teardown.subprocess, "run", gh)
+    assert teardown._github("octo.ghe.com", "GET", "repos/a/b") == (200, {"id": 7})
+    assert seen[-1]["GH_TOKEN"] == "tenant-token"
+    assert teardown._github("github.com", "GET", "repos/a/b") == (200, {"id": 7})
+    assert "GH_TOKEN" not in seen[-1]
+
+
+def test_a_new_github_registration_defaults_to_the_cluster_host(monkeypatch):
+    monkeypatch.setenv("GH_HOST", "octo.ghe.com")
+    assert git_cmd.cluster_host("GitHub") == "octo.ghe.com"
+    assert git_cmd.cluster_host("GitLab") == "gitlab.com"
+    assert git_cmd.provider_for_host("octo.ghe.com") == "GitHub"
+    assert git_cmd.default_host("GitHub") == "github.com"
+
+
+def test_github_token_prints_the_token_for_the_cluster_host(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("GH_HOST", "octo.ghe.com")
+    (tmp_path / ".git-credentials").write_text(
+        "https://me:public@github.com\nhttps://me:tenant@octo.ghe.com\n",
+        encoding="utf-8",
+    )
+    done = CliRunner().invoke(cli, ["factory", "github-token"])
+    assert done.exit_code == 0, done.output
+    assert done.output.strip() == "tenant"
+    monkeypatch.setenv("GH_HOST", "other.ghe.com")
+    assert CliRunner().invoke(cli, ["factory", "github-token"]).exit_code == 1
