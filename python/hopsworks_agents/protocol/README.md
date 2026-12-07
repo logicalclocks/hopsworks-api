@@ -94,6 +94,28 @@ async def chat(request):
 
 `request.images` / `request.files` / `request.audio_clips` expose non-text parts; the manifest advertises the modalities so the Hopsworks chat panel enables the matching attachment pickers and renders returned images/files/audio inline. Binary parts don't stream: AG-UI assistant messages carry text only, so on `/v1/run` each one arrives as a `CUSTOM` event named `hopsworks.media`, before `RUN_FINISHED`. Inbound, an AG-UI image, audio or document part must carry its bytes inline (`source.type` `data`).
 
+How much one message may carry is the agent's to say, in `attachment_limits`:
+
+```python
+agent_app = AgentApp(
+    name="Vision agent",
+    input_modalities=["text", "image"],
+    attachment_limits={"max_files": 20, "max_file_bytes": 2 * 1024 * 1024},
+)
+```
+
+| Limit | Default | What it bounds |
+|---|---|---|
+| `max_files` | 10 | files attached to one message |
+| `max_text_bytes` | 256 KB | a text file, which is written into the message |
+| `max_file_bytes` | 5 MB | a picture, a recording or any other file |
+| `max_total_bytes` | 20 MB | the files of one message together, before encoding |
+| `max_request_bytes` | 32 MB | the request as sent; refused with 413 `request_too_large` |
+
+The manifest publishes them (`capabilities.custom.hopsworks.attachment_limits`), and the chat panel and the evaluation runner refuse a file by them before sending it.
+The request size is enforced by the agent itself, on every route a turn arrives by, before the body is parsed.
+Limits that contradict one another are refused when the app is built.
+
 ## Tracing (automatic)
 
 When tracing is enabled on the Hopsworks deployment, the platform injects

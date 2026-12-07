@@ -161,6 +161,11 @@ def _to_suite(run: dict[str, Any], tasks: list[dict[str, Any]]) -> Suite:
                 category=t.get("category") or "",
                 subject=t.get("subject") or "",
                 context=_context(t.get("context")),
+                attachments=[
+                    a
+                    for a in (t.get("attachments") or [])
+                    if isinstance(a, dict) and a.get("name")
+                ],
             )
             for t in tasks
         ],
@@ -246,6 +251,13 @@ def _trial_rows(trials: Sequence[Any], now: datetime) -> list[dict[str, Any]]:
             "output_tokens": t.output_tokens or 0,
             "estimated_cost": t.estimated_cost,
             "final_output": t.final_output,
+            # Without the bytes: those are files under the run's folder, and
+            # each part's `path` says where.
+            "output_parts": (
+                json.dumps([part._row() for part in t.output_parts])
+                if t.output_parts
+                else ""
+            ),
             "error_type": t.error_type,
             "error_message": t.error_message,
             "created_at": now,
@@ -355,7 +367,187 @@ def _insert_online(feature_store: Any, name: str, rows: Sequence[Any]) -> None:
             "Hopsworks provisions it when a run is started -- check the server log for why "
             "that failed"
         )
-    _write_online(feature_store, group, _match_schema(group, pd.DataFrame(rows)))
+    frame = _without_undeclared(group, pd.DataFrame(rows))
+    _write_online(feature_store, group, _match_schema(group, frame))
+
+
+#: Columns added after the feature groups were first created. A project whose
+#: group predates one does not get it -- a group that holds data is never
+#: dropped to add a column -- so the rows are written without it there rather
+#: than refused.
+_LATER_COLUMNS = frozenset({"output_parts"})
+
+
+def _without_undeclared(group: Any, frame: Any) -> Any:
+    declared = {
+        getattr(f, "name", None) for f in getattr(group, "features", None) or []
+    }
+    if not declared:
+        return frame
+    missing = [c for c in _LATER_COLUMNS if c in frame.columns and c not in declared]
+    if missing:
+        log.info(
+            "%s has no %s column (created before it existed); written without it",
+            getattr(group, "name", "the feature group"),
+            ", ".join(missing),
+        )
+        frame = frame.drop(columns=missing)
+    return frame
+
+
+#: How long one call to the dataset service may take while storing a part. The
+#: service's client sets no timeout of its own, and the trial rows -- the
+#: verdicts -- are written after the parts, so a stalled service would hold them.
+PART_STORE_TIMEOUT_S = 60.0
+
+
+class _StorageStalled(Exception):
+    """A call to the dataset service did not come back in time."""
+
+
+def _within(seconds: float, call: Any, *args: Any, **kwargs: Any) -> Any:
+    """Run a call that has no timeout of its own, and stop waiting after ``seconds``.
+
+    On a daemon thread, so a call that never returns does not keep the job
+    alive after everything else is done.
+    """
+    import threading
+
+    outcome: dict[str, Any] = {}
+
+    def run() -> None:
+        try:
+            outcome["value"] = call(*args, **kwargs)
+        except BaseException as err:  # noqa: BLE001 -- handed to the caller
+            outcome["error"] = err
+
+    worker = threading.Thread(target=run, daemon=True, name="eval-store-part")
+    worker.start()
+    worker.join(seconds)
+    if worker.is_alive():
+        raise _StorageStalled(f"no answer in {seconds:.0f} s")
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome.get("value")
+
+
+def _store_output_parts(
+    dataset_api: Any,
+    project_name: str,
+    run_id: str,
+    trials: Sequence[Any],
+    state: dict[str, Any] | None = None,
+    timeout_s: float = PART_STORE_TIMEOUT_S,
+) -> None:
+    """Write the bytes of what each trial's reply returned, for the run's page to show.
+
+    Under ``Resources/agent_evals/runs/<run>/outputs/<trial>/``, one file per
+    part, and the part's ``path`` set to where it went. Best effort: a part
+    that cannot be written -- too large, a filesystem refusal -- keeps no path,
+    and its trial is graded and recorded all the same, because the picture is
+    evidence for a person and the verdict was reached without it.
+    """
+    import tempfile
+    from pathlib import Path
+
+    from .parts import MAX_STORED_BYTES, _segment, _trial_dir
+
+    def unsettled(part: Any) -> bool:
+        # A part given by address has no bytes; one already settled has had
+        # them stored or found too large. An empty file is still a file.
+        return part.type != "url" and not part.kept
+
+    state = state if state is not None else {}
+
+    def let_go(remaining: Sequence[Any]) -> None:
+        for trial in remaining:
+            for part in trial.output_parts:
+                if unsettled(part):
+                    part.size = part.size or len(part.data)
+                    part.kept, part.data = True, b""
+
+    pending = [t for t in trials if any(unsettled(p) for p in t.output_parts)]
+    if not pending:
+        return
+    if dataset_api is None or state.get("stalled"):
+        # Nowhere to write them, now or later -- or a service that has already
+        # stopped answering once this run: let go rather than held to the end
+        # of a run that will not store them, or waited for part by part.
+        let_go(pending)
+        return
+    root = (
+        f"/Projects/{project_name}/Resources/agent_evals/runs/"
+        f"{_segment(run_id, 'run')}/outputs"
+    )
+    for trial in pending:
+        folder = _trial_dir(trial.task_id, trial.task_version, trial.trial_index)
+        try:
+            _within(timeout_s, dataset_api.mkdir, f"{root}/{folder}")
+        except _StorageStalled:
+            state["stalled"] = True
+        except Exception as err:  # noqa: BLE001 -- it may exist; the upload says if not
+            log.debug("mkdir %s/%s: %s", root, folder, err)
+        if state.get("stalled"):
+            log.warning(
+                "the dataset service did not answer in %.0f s; the parts of this run "
+                "are graded and recorded but no longer stored",
+                timeout_s,
+            )
+            let_go(pending)
+            return
+        for index, part in enumerate(trial.output_parts):
+            if not unsettled(part):
+                continue
+            part.size = part.size or len(part.data)
+            if len(part.data) > MAX_STORED_BYTES:
+                log.info(
+                    "not storing %s of trial %s: %d bytes is over %d",
+                    part.name,
+                    trial.trial_id,
+                    len(part.data),
+                    MAX_STORED_BYTES,
+                )
+                part.kept, part.data = True, b""
+                continue
+            file_name = f"{index + 1}-{_segment(part.name)}"
+            try:
+                with tempfile.TemporaryDirectory() as scratch:
+                    local = Path(scratch) / file_name
+                    local.write_bytes(part.data)
+                    _within(
+                        timeout_s,
+                        dataset_api.upload,
+                        str(local),
+                        f"{root}/{folder}",
+                        overwrite=True,
+                    )
+                part.path = f"{folder}/{file_name}"
+                # Graded and written: the bytes are a file now, and a run of
+                # many charts does not keep them all until it ends.
+                part.kept, part.data = True, b""
+            except _StorageStalled:
+                state["stalled"] = True
+                log.warning(
+                    "storing %s of trial %s got no answer in %.0f s; the parts of "
+                    "this run are graded and recorded but no longer stored",
+                    part.name,
+                    trial.trial_id,
+                    timeout_s,
+                )
+                let_go(pending)
+                return
+            except Exception:  # noqa: BLE001 -- see the docstring
+                log.warning(
+                    "could not store %s of trial %s",
+                    part.name,
+                    trial.trial_id,
+                    exc_info=True,
+                )
+                # One attempt, then let go. Kept for a retry, the bytes of every
+                # trial stayed in memory for as long as the storage stayed
+                # broken, which is the whole run; and the trial's row is
+                # written either way, so nothing would come back for them.
+                part.kept, part.data = True, b""
 
 
 # What pandas infers, against what a feature group declares. Two dtypes per
@@ -506,8 +698,25 @@ def _execute(run_id: str, session, base: str, project, host: str, args) -> bool:
         # The ids are remembered so the final write does not append them twice.
         written: set[str] = set()
         store = project.get_feature_store()
+        try:
+            outputs_api = project.get_dataset_api()
+        except Exception:  # noqa: BLE001 -- then output parts are not stored
+            outputs_api = None
+
+        storing: dict[str, Any] = {}
+
+        def keep_parts(trials: list) -> None:
+            # Never in the way of the rows: a verdict is written whether or not
+            # the picture beside it could be kept.
+            try:
+                _store_output_parts(
+                    outputs_api, project.name, run_id, trials, state=storing
+                )
+            except Exception:  # noqa: BLE001 -- the trial rows are written all the same
+                log.exception("could not store what %d trials returned", len(trials))
 
         def record(finished: list) -> None:
+            keep_parts(finished)
             _write_trials(store, finished)
             written.update(t.trial_id for t in finished)
 
@@ -572,6 +781,7 @@ def _execute(run_id: str, session, base: str, project, host: str, args) -> bool:
             ),
             on_progress=record,
         )
+        keep_parts([t for t in result.trials if t.trial_id not in written])
         _write_results(store, result, run, tasks, already_written=written)
         report(result.status)
         log.info("run %s finished: %s", run_id, result.status)

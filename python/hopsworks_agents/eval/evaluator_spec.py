@@ -29,16 +29,20 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import TYPE_CHECKING, Any
 
 from .evaluators import (
     ContainsEvaluator,
     Evaluator,
     ExactMatchEvaluator,
+    FilePartContainsEvaluator,
+    FilePartRegexEvaluator,
     HumanReviewEvaluator,
     JsonSchemaEvaluator,
     NoToolErrorEvaluator,
     RegexEvaluator,
+    ResponsePartEvaluator,
     SkippedEvaluator,
     SqlStateEvaluator,
     ToolArgumentEvaluator,
@@ -86,6 +90,9 @@ SPEC_TYPES = (
     "sql_state",
     "human_review",
     "python",
+    "response_part",
+    "file_part_contains",
+    "file_part_regex",
 )
 
 
@@ -135,7 +142,7 @@ def _one(
         return RegexEvaluator(
             pattern=str(pattern),
             name=name,
-            should_match=bool(entry.get("should_match", True)),
+            should_match=_flag(entry.get("should_match"), True, "should_match"),
         )
     if kind == "json_schema":
         keys = entry.get("required_keys") or entry.get("requiredKeys") or []
@@ -172,6 +179,50 @@ def _one(
         return ToolLatencyEvaluator(
             max_ms=float(budget), tool=str(entry.get("tool") or ""), name=name
         )
+    if kind in ("response_part", "file_part_contains", "file_part_regex"):
+        filters = {
+            "media_type": str(entry.get("media_type") or ""),
+            "name_pattern": str(entry.get("name_pattern") or ""),
+        }
+        try:
+            if kind == "response_part":
+                return ResponsePartEvaluator(
+                    name=name,
+                    part_type=str(entry.get("part_type") or "any"),
+                    min_count=_count(entry.get("min_count"), 1, "min_count"),
+                    max_count=(
+                        None
+                        if entry.get("max_count") is None
+                        else _count(entry.get("max_count"), 0, "max_count")
+                    ),
+                    **filters,
+                )
+            if kind == "file_part_contains":
+                expected = entry.get("expected")
+                return FilePartContainsEvaluator(
+                    name=name,
+                    expected=None if expected in (None, "") else str(expected),
+                    **filters,
+                )
+            pattern = entry.get("pattern")
+            if not pattern:
+                raise SpecError("a file_part_regex evaluator needs a pattern")
+            return FilePartRegexEvaluator(
+                str(pattern),
+                name=name,
+                should_match=_flag(entry.get("should_match"), True, "should_match"),
+                **filters,
+            )
+        except re.error as err:
+            # Saved through a validator that reads another dialect, so a
+            # pattern can reach a run that cannot compile it. The check then
+            # reports that it could not run, on every trial, rather than the
+            # run ending before the first one.
+            return SkippedEvaluator(
+                name, kind, f"not a valid regular expression: {err}"
+            )
+        except ValueError as err:
+            raise SpecError(str(err)) from err
     if kind == "human_review":
         return HumanReviewEvaluator(prompt=str(entry.get("prompt") or ""), name=name)
     if kind == "sql_state":
@@ -250,6 +301,36 @@ def _one(
     raise SpecError(
         f"unknown evaluator type {kind!r}; expected one of {', '.join(SPEC_TYPES)}"
     )
+
+
+def _flag(raw: Any, default: bool, key: str) -> bool:
+    """A yes or no from a spec, or the default when absent.
+
+    Refused when it is anything else: ``bool("false")`` is true, so a spec
+    written as JSON with the flag in quotes would run the check inverted.
+    """
+    if raw is None:
+        return default
+    if not isinstance(raw, bool):
+        raise SpecError(f"{key} must be true or false, not {raw!r}")
+    return raw
+
+
+def _count(raw: Any, default: int, key: str) -> int:
+    """A whole, non-negative count from a spec, or the default when absent."""
+    if raw is None or raw == "":
+        return default
+    if isinstance(raw, bool):
+        raise SpecError(f"{key} must be a whole number")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as err:
+        raise SpecError(f"{key} must be a whole number") from err
+    if value != raw and not (isinstance(raw, str) and raw.strip().isdigit()):
+        raise SpecError(f"{key} must be a whole number")
+    if value < 0:
+        raise SpecError(f"{key} must not be negative")
+    return value
 
 
 def _evaluators_from_spec(
