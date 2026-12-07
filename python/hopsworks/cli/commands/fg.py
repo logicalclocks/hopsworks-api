@@ -1132,22 +1132,20 @@ def _json_input(file_path: str | None) -> str:
     Raises:
         click.ClickException: If the file cannot be read or decompressed, or the input is not UTF-8.
     """
-    import tarfile
-    import zipfile
-
-    from pandas.io.common import get_handle, infer_compression
-
     source = file_path or "Standard input"
     try:
         if not file_path:
             return sys.stdin.read()
-        # Open the local path ourselves so URL-like filenames stay local.
-        compression = infer_compression(file_path, "infer")
-        if compression == "zip":
+        name = file_path.lower()
+        if name.endswith(".zip"):
+            import zipfile
+
             with zipfile.ZipFile(file_path) as archive:
                 files = [member for member in archive.infolist() if not member.is_dir()]
                 return archive.read(_single_member(files)).decode("utf-8-sig")
-        if compression == "tar":
+        if name.endswith((".tar", ".tar.gz", ".tar.bz2", ".tar.xz")):
+            import tarfile
+
             with tarfile.open(file_path, encoding="utf-8") as archive:
                 files = [member for member in archive if not member.isdir()]
                 member = _single_member(files)
@@ -1155,13 +1153,22 @@ def _json_input(file_path: str | None) -> str:
                     raise ValueError("The archived JSON must be a regular file.")
                 with archive.extractfile(member) as stream:
                     return stream.read().decode("utf-8-sig")
-        with (
-            open(file_path, "rb") as source_file,
-            get_handle(
-                source_file, "r", compression=compression, encoding="utf-8-sig"
-            ) as handles,
-        ):
-            return handles.handle.read()
+        if name.endswith(".gz"):
+            from gzip import open as open_text
+        elif name.endswith(".bz2"):
+            from bz2 import open as open_text
+        elif name.endswith(".xz"):
+            from lzma import open as open_text
+        elif name.endswith(".zst"):
+            try:
+                from zstandard import open as open_text
+            except ImportError as exc:
+                raise ValueError("Install zstandard to read .zst files.") from exc
+        else:
+            open_text = open
+
+        with open_text(file_path, "rt", encoding="utf-8-sig", newline="") as stream:
+            return stream.read()
     except UnicodeDecodeError as exc:
         raise click.ClickException(f"{source} is not UTF-8 text: {exc}") from exc
     except Exception as exc:  # noqa: BLE001 - each decompressor raises its own error

@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import sys
 from datetime import date, datetime, timezone
 from types import SimpleNamespace
 from unittest import mock
@@ -1472,16 +1473,31 @@ def test_insert_refuses_a_file_its_suffix_misnames(fg, tmp_path, suffix):
     fg.insert.assert_not_called()
 
 
-def test_insert_reads_a_compressed_json_file(fg, tmp_path):
-    import gzip
-
+@pytest.mark.parametrize(
+    ("suffix", "codec"),
+    [(".GZ", "gzip"), (".bz2", "bz2"), (".xz", "lzma"), (".zst", "zstandard")],
+)
+def test_insert_reads_a_compressed_json_file(fg, tmp_path, suffix, codec):
+    compressor = pytest.importorskip(codec)
     fg.columns = [Feature("id", "bigint")]
     fg.insert.return_value = (None, None)
-    path = tmp_path / "rows.json.gz"
-    path.write_bytes(gzip.compress(b'[{"id": 42}]'))
+    path = tmp_path / f"rows.json{suffix}"
+    path.write_bytes(compressor.compress('[{"id": 42}]'.encode("utf-8-sig")))
     result = invoke("fg", "insert", "txn", "--file", str(path))
     assert result.exit_code == 0, result.output
     assert list(fg.insert.call_args.args[0]["id"]) == [42]
+
+
+def test_insert_explains_how_to_read_zst_without_the_optional_codec(
+    fg, tmp_path, monkeypatch
+):
+    path = tmp_path / "rows.json.zst"
+    path.touch()
+    monkeypatch.setitem(sys.modules, "zstandard", None)
+    result = invoke("fg", "insert", "txn", "--file", str(path))
+    assert result.exit_code == 1
+    assert "Install zstandard to read .zst files." in result.output
+    fg.insert.assert_not_called()
 
 
 def test_insert_leaves_types_it_does_not_convert_to_the_sdk(fg):
@@ -1785,7 +1801,7 @@ def test_sdk_failures_are_clean_errors(fg, args, method, message):
     assert f"{message}: denied" in result.output
 
 
-@pytest.mark.parametrize("extension", ["zip", "tar", "tar.gz"])
+@pytest.mark.parametrize("extension", ["zip", "tar", "tar.gz", "tar.bz2", "TAR.XZ"])
 @pytest.mark.parametrize("count", [0, 1, 2])
 def test_archive_import_requires_one_json_file_before_any_write(
     fg, tmp_path, extension, count
@@ -1802,8 +1818,8 @@ def test_archive_import_requires_one_json_file_before_any_write(
             for index in range(count):
                 archive.writestr(f"data/{index}.json", data)
     else:
-        mode = "w:gz" if extension == "tar.gz" else "w"
-        with tarfile.open(path, mode) as archive:
+        compression = extension.lower().partition(".")[2]
+        with tarfile.open(path, f"w:{compression}") as archive:
             directory = tarfile.TarInfo("data")
             directory.type = tarfile.DIRTYPE
             archive.addfile(directory)
