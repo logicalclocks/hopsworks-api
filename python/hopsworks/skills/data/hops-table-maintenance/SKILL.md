@@ -21,7 +21,7 @@ it and generate a controlled, native maintenance program.
 
 ## Phase 0: ask before scanning
 
-Use AskUserQuestion to settle four things up front:
+Use AskUserQuestion (`ask_user` in GitHub Copilot) to settle four things up front:
 
 1. **Which tables** — a named feature group, the largest N by size (list them
    with `ls -s` on the mounted db dir), or every offline feature group.
@@ -64,7 +64,7 @@ is the classic one). Gather it from:
   `query.joins` and `query.filters`.
 - The feature group's `event_time` column: time filters dominate training
   data reads, so it is the default sort/cluster candidate.
-- The user: AskUserQuestion for the columns their queries filter and join on,
+- The user: AskUserQuestion (`ask_user` in GitHub Copilot) for the columns their queries filter and join on,
   and roughly how often.
 
 Pass what you learn to the planner as `--filter-columns`; it refuses to

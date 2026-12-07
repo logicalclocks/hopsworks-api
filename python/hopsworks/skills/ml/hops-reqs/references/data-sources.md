@@ -48,7 +48,7 @@ into, so the data phase offers two ways, in this order:
   ```
 
   One `read -rsp` per secret the chosen mode needs. Tell the user not to run it
-  with Claude Code's `!` prefix, which puts the command and its output into the
+  with the agent's `!` prefix (Claude Code and GitHub Copilot both have one), which puts the command and its output into the
   conversation, and not to use `--password -` at a terminal, which echoes what
   is typed.
 - The user writes the secret to a file outside the repository (`chmod 600`),

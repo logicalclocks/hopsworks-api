@@ -17,11 +17,9 @@ commands.
 from __future__ import annotations
 
 import json
-import os
 import re
 import shlex
 import shutil
-import signal
 import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -638,46 +636,34 @@ def _create_bronze(cwd: Path, answers: dict) -> Path:
 
 
 def _launch(target: Path, launch: bool, request: str | None = None) -> None:
-    """Start Claude Code on the system in `target` with the build lease: `request` is the slash command, /hops-silver <slug> by default."""
-    import hopsworks
-    from hopsworks.cli import system_doc
+    """Start the system's agent on the system in `target` with the build lease: `request` is the slash command, /hops-silver <slug> by default.
 
-    slug = target.name
-    request = request or f"/hops-silver {slug}"
-    claude = shutil.which("claude")
-    if not launch or not claude:
+    Every create and resume ends here. A new system records the agent
+    `hops factory run --agent` chose (ctx.meta) before anything starts, also
+    with --no-launch; `hops factory run --here` runs the agent in this process.
+    """
+    from hopsworks.cli import agents
+
+    ctx = click.get_current_context(silent=True)
+    meta = ctx.meta if ctx is not None else {}
+    if agents.AGENT in meta:
+        # A create that resolved to a recorded system resumes it with its own agent.
+        if meta.get(agents.NEW_SYSTEM) and agents.recorded(target) is None:
+            agents.record(target, meta[agents.AGENT] or agents.DEFAULT)
+        else:
+            agents.refuse_other(target, meta[agents.AGENT])
+    agent = agents.of(target)
+    request = request or f"/hops-silver {target.name}"
+    if meta.get(agents.NEW_REPO):
+        request = agents.with_repo_go_ahead(request, target.name)
+    command = agents.argv(agent, request)
+    if not launch or not shutil.which(command[0]):
         click.echo(
-            f"\nBuild it with:  cd {shlex.quote(str(target))} && claude {shlex.quote(request)}"
+            f"\nBuild it with:  cd {shlex.quote(str(target))} && hops factory launch -- {shlex.quote(request)}"
         )
         return
-    token = system_doc.acquire(target)["token"]
-    if os.environ.get("TMUX") and shutil.which("tmux"):
-        # A tmux window starts from the server's environment, not this one's.
-        command = ["env", f"{system_doc.TOKEN_ENV}={token}", "claude", request]
-        subprocess.run(
-            ["tmux", "new-window", "-n", slug, "-c", str(target), shlex.join(command)],
-            check=True,
-        )
-        click.echo(
-            f"\nBuilding in the tmux window '{slug}'; the Hopsworks UI shows its progress."
-        )
-        return
-    # In the system directory, so Claude Code reads its AGENTS.md.
-    os.chdir(target)
-    env = {**os.environ, system_doc.TOKEN_ENV: token}
-    if output.WINDOWS:
-        # Windows has no exec: this process would end at once and give the console back to the shell while Claude Code still reads it.
-        # So Claude Code runs as a child, and Ctrl+C, which Windows sends to both, only interrupts Claude Code.
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
-        try:
-            done = subprocess.run([claude, request], env=env, check=False)
-        finally:
-            # The build ends with Claude Code.
-            system_doc.release_acquired(target, token)
-        raise SystemExit(done.returncode)
-    # Exec skips the exit handlers, and with them the deletion of this process's client certificates.
-    hopsworks.logout()
-    os.execvpe("claude", ["claude", request], env)
+    agents.start(target, agent, request, lease=True, here=bool(meta.get(agents.HERE)))
+    meta[agents.HANDED] = True
 
 
 def _register(ctx: click.Context, target: Path, name: str, layer: str) -> None:
@@ -1379,16 +1365,16 @@ def layer_status(
         directory: The layer's directory.
         doc: The layer's system.yaml.
         hours: How far back to read the job runs.
-        no_summary: Skip the summary Claude writes.
+        no_summary: Skip the summary the layer's agent writes.
         out: Where to write the page; default: status/report.html in the layer's directory.
     """
-    from hopsworks.cli import health, silver_status
+    from hopsworks.cli import agents, health, silver_status
 
     facts = silver_status.collect(project, doc, directory.name, hours)
     if output.JSON_MODE:
         output.print_json(facts)
         return
-    summary = None if no_summary else health.summarize(facts)
+    summary = None if no_summary else health.summarize(facts, agents.of(directory))
     target = out or directory / "status" / "report.html"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(health.render(facts, summary), encoding="utf-8")

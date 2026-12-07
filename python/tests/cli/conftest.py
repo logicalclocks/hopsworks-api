@@ -7,11 +7,56 @@ customise the returned ``Project`` mock to shape the command's output.
 
 from __future__ import annotations
 
+import os
+import subprocess
+from pathlib import Path
 from unittest import mock
 
 import pytest
-from hopsworks.cli import config, output, session
+from hopsworks.cli import agents, config, output, session, system_doc
 from hopsworks.cli.commands import factory
+
+
+def _is_agent(args) -> bool:
+    return (
+        isinstance(args, (list, tuple))
+        and bool(args)
+        and Path(str(args[0])).name in agents.AGENTS
+    )
+
+
+@pytest.fixture(autouse=True)
+def agents_started(monkeypatch):
+    """The agents a test starts, recorded instead of run: no test ever starts a real Claude Code or GitHub Copilot.
+
+    Each is `(argv, env, lease)`, the lease being the one on the directory it
+    started in, taken while it ran. One run as a child (a leased start) exits 0
+    at once; one exec'd (an unleased start, a draft) ends the command as an exec
+    would, with SystemExit(0). A test that patches `subprocess.run` or
+    `os.execvpe` itself replaces this, and a capture of `subprocess.run` it makes
+    first (to pass other commands through) still records agents.
+    """
+    started = []
+    run = subprocess.run
+    # A launch changes into the system's directory before it starts the agent.
+    # monkeypatch restores the directory of its first chdir, so that is this one.
+    monkeypatch.chdir(os.getcwd())
+
+    def child(args, *rest, **kwargs):
+        if not _is_agent(args):
+            return run(args, *rest, **kwargs)
+        started.append((list(args), kwargs.get("env"), system_doc.lease(Path.cwd())))
+        return subprocess.CompletedProcess(args, 0)
+
+    def execvpe(file, args, env):
+        if not _is_agent(args):
+            raise AssertionError(f"a test exec'd {args}, which would replace pytest")
+        started.append((list(args), env, system_doc.lease(Path.cwd())))
+        raise SystemExit(0)
+
+    monkeypatch.setattr(subprocess, "run", child)
+    monkeypatch.setattr(os, "execvpe", execvpe)
+    return started
 
 
 @pytest.fixture(autouse=True)
@@ -24,6 +69,13 @@ def reset_output_mode(monkeypatch):
 def factory_enabled():
     """Run `hops factory` commands as on a cluster with the Factory enabled; test_factory_enabled checks the check."""
     with mock.patch.object(factory, "_require_enabled"):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def copilot_signed_in():
+    """Start GitHub Copilot as a signed-in Terminal does, whatever `gh` on this machine says; test_agents checks the check."""
+    with mock.patch.object(agents, "copilot_signed_in", return_value=True):
         yield
 
 

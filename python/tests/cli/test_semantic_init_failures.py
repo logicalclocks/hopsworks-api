@@ -77,10 +77,13 @@ def no_provider(monkeypatch):
 
 
 def test_a_failed_gh_command_names_it_with_its_error(sl, datasets, monkeypatch):
-    _shell(monkeypatch, {("gh", "api", "user"): (1, "", "HTTP 401: Bad credentials\n")})
+    _shell(
+        monkeypatch,
+        {("gh", "api", "--hostname"): (1, "", "HTTP 401: Bad credentials\n")},
+    )
     result = _init_new()
     assert result.exit_code == 1
-    assert "`gh api user` failed: HTTP 401: Bad credentials" in result.output
+    assert "`gh api --hostname` failed: HTTP 401: Bad credentials" in result.output
     sl.create_project.assert_not_called()
 
 
@@ -91,7 +94,7 @@ def test_a_failed_gh_command_without_stderr_shows_its_stdout(sl, datasets, monke
     _shell(
         monkeypatch,
         {
-            ("gh", "api", "user"): (0, "octo\n", ""),
+            ("gh", "api", "--hostname"): (0, "octo\n", ""),
             ("gh", "repo", "view"): (1, "", ""),
             ("gh", "repo", "create"): (1, "name already exists\n", ""),
         },
@@ -104,7 +107,7 @@ def test_a_failed_gh_command_without_stderr_shows_its_stdout(sl, datasets, monke
 def test_without_a_free_repository_name_nothing_is_created(
     sl, datasets, no_provider, monkeypatch
 ):
-    calls = _shell(monkeypatch, {("gh", "api", "user"): (0, "octo\n", "")})
+    calls = _shell(monkeypatch, {("gh", "api", "--hostname"): (0, "octo\n", "")})
     result = _init_new()
     assert result.exit_code == 1
     assert "No free repository name after hops-semantic-sales-99." in result.output
@@ -121,7 +124,7 @@ def test_a_missing_gh_token_registers_nothing(
     calls = _shell(
         monkeypatch,
         {
-            ("gh", "api", "user"): (0, "octo\n", ""),
+            ("gh", "api", "--hostname"): (0, "octo\n", ""),
             ("gh", "repo", "view"): (1, "", ""),
             ("gh", "auth", "token"): answer,
         },

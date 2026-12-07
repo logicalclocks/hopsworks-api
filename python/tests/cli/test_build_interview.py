@@ -454,7 +454,7 @@ def test_a_system_whose_requirements_are_met_goes_straight_to_the_build(
     )
     assert again.exit_code == 0, again.output
     assert "Where should the code go?" not in again.output
-    assert "claude '/hops-build churn-example'" in again.output
+    assert "hops factory launch -- '/hops-build churn-example'" in again.output
     assert _doc(tmp_path, "churn-example")["requirements"] == doc["requirements"]
     catalog.assert_not_called()
     register.assert_called_once()

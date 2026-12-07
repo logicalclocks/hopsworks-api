@@ -444,8 +444,9 @@ def github(monkeypatch, tmp_path):
 @pytest.mark.parametrize(
     ("stdout", "expected"),
     [
-        ("HTTP/2.0 204 No Content\r\nX: y\r\n\r\n", (204, None)),
-        ('HTTP/2.0 200 OK\r\n\r\n{"full_name": "o/r"}', (200, {"full_name": "o/r"})),
+        # gh's CRLF header lines, as text mode reads them.
+        ("HTTP/2.0 204 No Content\nX: y\n\n", (204, None)),
+        ('HTTP/2.0 200 OK\n\n{"full_name": "o/r"}', (200, {"full_name": "o/r"})),
     ],
 )
 def test_github_through_gh(github, monkeypatch, stdout, expected):

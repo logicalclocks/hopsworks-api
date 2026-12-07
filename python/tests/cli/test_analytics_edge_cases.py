@@ -1,15 +1,12 @@
-"""Edge cases of analytics layers: answer validation, generated files, recorded services, cleanup and the build launch."""
+"""Edge cases of analytics layers: answer validation, generated files, recorded services and cleanup."""
 
 from __future__ import annotations
 
 import json
-import signal
 from unittest import mock
 
 import click
-import hopsworks
 import pytest
-import yaml
 from hopsworks.cli import output, session, system_doc
 from hopsworks.cli.commands import analytics
 from hsfs import feature_group
@@ -281,99 +278,3 @@ def test_layer_status_as_json(project, tmp_path, monkeypatch, capsys):
 
 
 # endregion
-
-
-def test_a_launched_build_replaces_this_process_in_the_layer_directory(
-    tmp_path, monkeypatch
-):
-    target = tmp_path / "orders-silver"
-    target.mkdir()
-    system_doc.create(target, {"layer": {"kind": "silver"}})
-    monkeypatch.delenv("TMUX", raising=False)
-    monkeypatch.setattr(output, "WINDOWS", False)
-    monkeypatch.setattr(analytics.shutil, "which", lambda name: f"/bin/{name}")
-    chdir, execvpe = mock.Mock(), mock.Mock()
-    monkeypatch.setattr(analytics.os, "chdir", chdir)
-    monkeypatch.setattr(analytics.os, "execvpe", execvpe)
-    analytics._launch(target, True)
-    chdir.assert_called_once_with(target)
-    program, argv, env = execvpe.call_args.args
-    assert (program, argv) == ("claude", ["claude", "/hops-silver orders-silver"])
-    assert env[system_doc.TOKEN_ENV] == system_doc.lease(target)["token"]
-    assert yaml.safe_load((target / "system.yaml").read_text()) == {
-        "layer": {"kind": "silver"}
-    }
-
-
-def test_a_launched_build_deletes_the_client_certificates_before_exec(
-    tmp_path, monkeypatch
-):
-    target = tmp_path / "orders-silver"
-    target.mkdir()
-    system_doc.create(target, {"layer": {"kind": "silver"}})
-    monkeypatch.delenv("TMUX", raising=False)
-    monkeypatch.setattr(output, "WINDOWS", False)
-    monkeypatch.setattr(analytics.shutil, "which", lambda name: f"/bin/{name}")
-    monkeypatch.setattr(analytics.os, "chdir", mock.Mock())
-    steps = []
-    monkeypatch.setattr(hopsworks, "logout", lambda: steps.append("logout"))
-    monkeypatch.setattr(analytics.os, "execvpe", lambda *args: steps.append("exec"))
-    analytics._launch(target, True)
-    assert steps == ["logout", "exec"]
-
-
-def test_a_launched_build_on_windows_runs_claude_and_exits_with_its_code(
-    tmp_path, monkeypatch
-):
-    target = tmp_path / "orders-silver"
-    target.mkdir()
-    system_doc.create(target, {"layer": {"kind": "silver"}})
-    monkeypatch.delenv("TMUX", raising=False)
-    monkeypatch.setattr(output, "WINDOWS", True)
-    claude = r"C:\npm\claude.cmd"
-    monkeypatch.setattr(analytics.shutil, "which", lambda name: claude)
-    chdir, execvpe = mock.Mock(), mock.Mock()
-    held = []
-
-    def run(command, env, check):
-        held.append(system_doc.lease(target))
-        return mock.Mock(returncode=3)
-
-    run = mock.Mock(side_effect=run)
-    handle = mock.Mock()
-    monkeypatch.setattr(analytics.os, "chdir", chdir)
-    monkeypatch.setattr(analytics.os, "execvpe", execvpe)
-    monkeypatch.setattr(analytics.subprocess, "run", run)
-    monkeypatch.setattr(analytics.signal, "signal", handle)
-    with pytest.raises(SystemExit) as exited:
-        analytics._launch(target, True)
-    assert exited.value.code == 3
-    # Ctrl+C reaches both processes on Windows, and is Claude Code's to handle.
-    handle.assert_called_once_with(signal.SIGINT, signal.SIG_IGN)
-    chdir.assert_called_once_with(target)
-    assert run.call_args.args[0] == [claude, "/hops-silver orders-silver"]
-    env = run.call_args.kwargs["env"]
-    assert env[system_doc.TOKEN_ENV] == held[0]["token"]
-    assert system_doc.lease(target) is None
-    execvpe.assert_not_called()
-
-
-def test_a_build_on_windows_leaves_a_lease_adopted_from_its_caller(
-    tmp_path, monkeypatch
-):
-    target = tmp_path / "orders-silver"
-    target.mkdir()
-    system_doc.create(target, {"layer": {"kind": "silver"}})
-    lease = system_doc.acquire(target)
-    monkeypatch.setenv(system_doc.TOKEN_ENV, lease["token"])
-    monkeypatch.delenv("TMUX", raising=False)
-    monkeypatch.setattr(output, "WINDOWS", True)
-    monkeypatch.setattr(analytics.shutil, "which", lambda name: r"C:\npm\claude.cmd")
-    monkeypatch.setattr(analytics.os, "chdir", mock.Mock())
-    monkeypatch.setattr(analytics.signal, "signal", mock.Mock())
-    monkeypatch.setattr(
-        analytics.subprocess, "run", mock.Mock(return_value=mock.Mock(returncode=1))
-    )
-    with pytest.raises(SystemExit):
-        analytics._launch(target, True)
-    assert system_doc.lease(target)["token"] == lease["token"]

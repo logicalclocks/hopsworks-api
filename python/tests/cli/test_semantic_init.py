@@ -998,12 +998,14 @@ class FakeShell:
     def __call__(self, args, cwd=None, timeout=120):
         self.calls.append(list(args))
         if args[:3] == ["gh", "auth", "status"]:
+            assert args[3:] == ["--hostname", "github.com"]
             return self._done(args, 0 if self.logged_in else 1, err="not logged in")
-        if args[:3] == ["gh", "api", "user"]:
+        if args[:5] == ["gh", "api", "--hostname", "github.com", "user"]:
             return self._done(args, 0, out="octo\n")
         if args[:3] == ["gh", "repo", "view"]:
             return self._done(args, 0 if args[3] in self.taken else 1)
         if args[:3] == ["gh", "auth", "token"]:
+            assert args[3:] == ["--hostname", "github.com"]
             return self._done(args, 0, out="gho_secret\n")
         if args[:3] == ["git", "config", "user.email"]:
             return self._done(args, 0 if self.email else 1)
@@ -1200,7 +1202,7 @@ class TestInitInANewRepository:
 
         assert result.exit_code == 1
         assert "gh auth login" in result.output
-        assert shell.calls == [["gh", "auth", "status"]]
+        assert shell.calls == [["gh", "auth", "status", "--hostname", "github.com"]]
         providers.register.assert_not_called()
         sl.create_project.assert_not_called()
 

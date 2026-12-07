@@ -500,7 +500,7 @@ def _break(path: list, value):
         (["training", "runs", 0, "model", "name"], "telco_churn_model", "_research"),
         (["training", "model", "name"], "telco_churn_research", "_model"),
         (["inference", "measured", 0, "execution"], None, "no execution"),
-        (["decisions", 0, "by"], "robot", "user or claude"),
+        (["decisions", 0, "by"], "robot", "user, claude or copilot"),
         (["verify", "status"], "ok", "verify.status"),
         (["training", "estimate"], "soon", "training.estimate"),
     ],

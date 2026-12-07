@@ -283,18 +283,19 @@ def collect(project: Any, doc: dict, slug: str, hours: int = 24) -> dict:
     }
 
 
-def summarize(facts: dict, timeout: int = 180) -> str | None:
-    """Claude's short account of what failed and why, as HTML paragraphs and lists, or None.
+def summarize(facts: dict, agent: str = "claude", timeout: int = 180) -> str | None:
+    """The system's agent's short account of what failed and why, as HTML paragraphs and lists, or None.
 
     Args:
         facts: The facts of the report.
-        timeout: Seconds to wait for Claude.
+        agent: The agent that builds the system, claude or copilot.
+        timeout: Seconds to wait for the agent.
 
     Returns:
-        The summary, None when Claude is not there or did not answer.
+        The summary, None when the agent is not there or did not answer.
     """
-    claude = shutil.which("claude")
-    if not claude:
+    executable = shutil.which("copilot" if agent == "copilot" else "claude")
+    if not executable:
         return None
     prompt = (
         "You are writing the summary section of a health report for an ML system or an analytics layer on Hopsworks. "
@@ -306,12 +307,17 @@ def summarize(facts: dict, timeout: int = 180) -> str | None:
         "is healthy. No headings, no markdown, no preamble.\n\n"
         + json.dumps(facts, default=str)
     )
-    try:
-        # The prompt goes on standard input.
+    if agent == "copilot":
+        # Copilot's -p takes the prompt as its value.
+        command, stdin = [executable, "-s", "--no-ask-user", "-p", prompt], None
+    else:
+        # Claude Code reads the prompt on standard input.
         # On Windows `claude` may be claude.cmd, which hands its arguments to cmd.exe, and the facts hold the quotes and ampersands of log lines.
+        command, stdin = [executable, "-p", "--model", "haiku"], prompt
+    try:
         done = subprocess.run(
-            [claude, "-p", "--model", "haiku"],
-            input=prompt,
+            command,
+            input=stdin,
             capture_output=True,
             encoding="utf-8",
             errors="replace",

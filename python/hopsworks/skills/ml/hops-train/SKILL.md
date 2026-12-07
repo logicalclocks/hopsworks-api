@@ -218,7 +218,7 @@ Three parts: train, validation (selection) and test (acceptance), the last two
 - `problem.generalises_to: new_periods` gives a **time-ordered** split with test
   last and validation before it; `new_entities` gives a split **grouped by the
   entity**, so no entity appears in two parts. Ask the user with
-  `AskUserQuestion` when it is unclear which applies.
+  `AskUserQuestion` (`ask_user` in GitHub Copilot) when it is unclear which applies.
 - Rows younger than `problem.label_maturity` have no final label and fall in no
   part; record the label cutoff.
 - Transformation statistics are fitted on the train part only, which is how

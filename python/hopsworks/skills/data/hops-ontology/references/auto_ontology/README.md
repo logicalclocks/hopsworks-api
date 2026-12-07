@@ -1,6 +1,6 @@
 # Building an ontology system
 
-The build of the `ontology` factory, phase by phase, for Claude Code in a Hopsworks terminal, run as `/hops-factory-ontology <slug>` in the system's directory.
+The build of the `ontology` factory, phase by phase, for the system's agent (Claude Code or GitHub Copilot) in a Hopsworks terminal, run as `/hops-factory-ontology <slug>` in the system's directory.
 Each phase starts with `status: running` and `started` in its block of `system.yaml` and ends with `status: met` and `finished`, written as the factory command says (never in place: `hops factory system write-doc`).
 Names and shapes are fixed by the HWORKS-3744 contract; nothing here may rename them.
 

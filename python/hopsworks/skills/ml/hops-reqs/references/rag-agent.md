@@ -23,7 +23,7 @@ the code is tested as it is.
 
 Create the docs directory without asking: `hops files mkdir <data.docs.path>`
 (`Resources/helpdesk-docs` for the example; creating an existing one is fine).
-Then ask with `AskUserQuestion`, printing where and what:
+Then ask with `AskUserQuestion` (`ask_user` in GitHub Copilot), printing where and what:
 
 > Upload the help desk documents to `Resources/helpdesk-docs` (in the Hopsworks
 > file browser: Resources, then helpdesk-docs, then drag the files in). PDF, TXT,

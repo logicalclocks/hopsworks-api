@@ -80,7 +80,7 @@ worked example.
 
 ## The requirements conversation
 
-Through `AskUserQuestion`, two or three questions per call with the recommended
+Through `AskUserQuestion` (`ask_user` in GitHub Copilot), two or three questions per call with the recommended
 option first. Never ask what the `hops` CLI can answer: run `hops context`,
 `hops fg list` and `hops datasource list` first. In this order:
 
@@ -154,7 +154,7 @@ When the training agent returns `unmet`, act on its recommendation:
 
 | Recommendation | Action | Autonomous? |
 | --- | --- | --- |
-| a concrete feature from the declared sources | build it, add it to `requirements.features` with `by: claude`, new feature view and training dataset versions with the same split policy, short checks, a new round from a fresh baseline | yes, at most one feature per round, three rounds per invocation |
+| a concrete feature from the declared sources | build it, add it to `requirements.features` with `by:` the agent (`claude` or `copilot`), new feature view and training dataset versions with the same split policy, short checks, a new round from a fresh baseline | yes, at most one feature per round, three rounds per invocation |
 | a missing kind of data | ask: add a source, accept the best model, stop | no |
 | target not reachable | ask, with the runs table and the best validation and test metrics: relax the target, add data, accept the best model, stop | no |
 
