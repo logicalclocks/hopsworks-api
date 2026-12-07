@@ -10,8 +10,9 @@ from unittest import mock
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
-from hopsworks.cli import session
+from hopsworks.cli import output, session
 from hsfs.core.feature_descriptive_statistics import FeatureDescriptiveStatistics
 from hsfs.feature import Feature
 from hsfs.feature_group import ExternalFeatureGroup, FeatureGroup
@@ -921,6 +922,24 @@ def test_truncated_json_file_never_inserts_the_valid_prefix(fg, tmp_path):
     result = invoke("fg", "insert", "txn", "--file", str(path))
     assert result.exit_code != 0
     fg.insert.assert_not_called()
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=pa.ArrowTypeError,
+    reason="PR 1539: nested CSV import leaves non-UTF-8 binary as an array of integers",
+)
+def test_nested_binary_csv_export_reimports_as_the_declared_feature_type(fg, tmp_path):
+    dtype = pa.list_(pa.binary())
+    values = [[b"hello", bytes.fromhex("ff 8a"), b"", None], []]
+    path = tmp_path / "events.csv"
+    output.write_dataframe(pd.DataFrame({"payloads": values}), str(path))
+    fg.columns = [Feature("payloads", "array<binary>")]
+    fg.insert.return_value = (None, None)
+    result = invoke("fg", "insert", "txn", "--file", str(path))
+    assert result.exit_code == 0, result.output
+    rows = fg.insert.call_args.args[0]["payloads"]
+    assert pa.array(rows, type=dtype).to_pylist() == values
 
 
 def test_csv_double_column_preserves_precision_and_rejects_late_overflow(fg, tmp_path):
