@@ -860,10 +860,10 @@ def fg_insert(
     if generate is not None and generate > 0:
         df = _generate_dataframe(fg, generate)
     else:
-        # The rows stay untyped until `_conform_to_schema`, which keeps large integers exact.
+        # Preserve numeric tokens until schema conversion unless the CSV parser retains exact integers.
         types = _feature_types(fg)
         if file_path and Path(file_path).suffix.lower() == ".csv":
-            df = pd.read_csv(file_path, dtype=str)
+            df = _read_csv(file_path, types)
         else:
             data = _json_input(file_path)
             if not data or data.isspace():
@@ -895,6 +895,35 @@ def fg_insert(
         output.info("Materialization job: %s", getattr(job, "name", "?"))
     if output.JSON_MODE:
         output.print_json({"rows": len(df), "feature_group": getattr(fg, "name", name)})
+
+
+def _read_csv(path: str, types: dict[str, str]) -> Any:
+    """Let pandas parse integer-only tables natively when it infers exact signed integers."""
+    import pandas as pd
+    from hopsworks_common import util
+
+    with open(path, "rb") as source:
+        if (
+            types
+            and all(kind in _INTEGER_DTYPES for kind in types.values())
+            and source.seekable()
+        ):
+            # A decimal or missing cell can promote even a BIGINT beyond 2**53
+            # to float. Recover its original spelling (and any implicit index)
+            # from the same file before schema conversion.
+            inferred = pd.read_csv(source, low_memory=False)
+            if (
+                isinstance(inferred.index, pd.RangeIndex)
+                and all(dtype.kind == "i" for dtype in inferred.dtypes)
+                and all(
+                    util._autofix_feature_name(name) in types
+                    for name in inferred.columns
+                )
+            ):
+                return inferred
+            del inferred
+            source.seek(0)
+        return pd.read_csv(source, dtype=str)
 
 
 class _NeedsNumberText(Exception):
@@ -1093,6 +1122,9 @@ def _as_feature_type(
     if feature_type in _INTEGER_DTYPES:
         # Keep integers beyond 2**53 exact; a float intermediate would round them.
         dtype = _INTEGER_DTYPES[feature_type]
+        if values.dtype == "int64":
+            # A native array is safely range-checked by pandas, including when narrowing.
+            return pd.array(values, dtype=dtype)
         if pd.api.types.infer_dtype(values, skipna=True) == "string":
             integers = _string_integers(values, dtype)
             if integers is not None:
