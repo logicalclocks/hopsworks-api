@@ -17,6 +17,7 @@
 
 import contextlib
 import copy
+import decimal
 import json
 from types import SimpleNamespace
 from unittest import mock
@@ -41,6 +42,10 @@ from hsfs.core.iceberg_engine import IcebergEngine
 from hsfs.engine import python
 
 from tests import util
+
+
+# the points of the first three rows of _read_like_frames at seed 42
+POINTS = [0.9556875052487779, 0.3793422111840947, 0.9239813505415284]
 
 
 REMOVED = "Its history was removed by vacuum, log cleanup or snapshot expiry."
@@ -648,19 +653,30 @@ class TestSeededSplit:
         assert seeded_split._upper_bounds([0.99995, 0.00005]) == [0.99995, 1.0]
 
     @pytest.mark.parametrize(
-        ("value", "text"),
+        ("value", "feature_type", "text"),
         [
-            (1.0, "0x1.0p0"),
-            (0.1, "0x1.999999999999ap-4"),
-            (-2.5, "-0x1.4p1"),
-            (-0.0, "0x0.0p0"),
-            (5e-324, "0x0.0000000000001p-1022"),
-            (float("inf"), "Infinity"),
-            (float("-inf"), "-Infinity"),
+            (0.1, "double", "4591870180066957722"),
+            (0.1, "float", "4591870180174331904"),
+            (-0.0, "double", "0"),
+            (float("inf"), "double", "9218868437227405312"),
+            (float("nan"), "double", "~"),
+            (None, "double", "~"),
+            (3, "bigint", "4613937818241073152"),
+            (3.0, "bigint", "4613937818241073152"),
+            (2**53 + 1, "bigint", "4845873199050653696"),
+            (True, "boolean", "true"),
+            ("naïve", "string", "5:naïve"),
+            (
+                decimal.Decimal("12345678901234.123456789012345678"),
+                "decimal(38,18)",
+                "12345678901234123456789012345678",
+            ),
+            (decimal.Decimal("1E-7"), "decimal(38,18)", "100000000000"),
+            (decimal.Decimal("-0.05"), "decimal(10,2)", "-5"),
         ],
     )
-    def test_doubles_are_written_as_javas_double_to_hex_string(self, value, text):
-        assert seeded_split._java_hex(value) == text
+    def test_one_value_encodes_by_its_feature_type(self, value, feature_type, text):
+        assert seeded_split._encode(value, feature_type) == text
 
     def test_identity_is_the_typed_features_and_labels(self):
         def feature(name, feature_type, helper=False):
@@ -686,9 +702,9 @@ class TestSeededSplit:
             ("label", "boolean"),
         ]
 
-    def test_pandas_polars_and_spark_place_every_row_at_the_same_point(self):
+    def _read_like_frames(self):
+        """The same rows as pandas and Polars hold them after a read, and as Spark holds them."""
         import datetime as dt  # noqa: PLC0415
-        import decimal  # noqa: PLC0415
 
         import polars as pl  # noqa: PLC0415
         from pyspark.sql import types as T  # noqa: PLC0415
@@ -701,7 +717,7 @@ class TestSeededSplit:
             ("b", "boolean"),
             ("ts", "timestamp"),
             ("dt", "date"),
-            ("dec", "decimal(10,2)"),
+            ("dec", "decimal(38,18)"),
             ("bin", "binary"),
             ("arr", "array<float>"),
             ("strs", "array<string>"),
@@ -716,7 +732,7 @@ class TestSeededSplit:
                 True,
                 dt.datetime(2026, 1, 1, 12, 0, 0, 123456, tzinfo=utc),
                 dt.date(2026, 1, 1),
-                decimal.Decimal("12.30"),
+                decimal.Decimal("12345678901234.123456789012345678"),
                 b"\x00\xff",
                 [1.0, -0.5],
                 ["x", None],
@@ -729,21 +745,21 @@ class TestSeededSplit:
                 False,
                 dt.datetime(1969, 12, 31, 23, 59, 59, tzinfo=utc),
                 dt.date(1960, 2, 29),
-                decimal.Decimal("-0.05"),
+                decimal.Decimal("0.000000100000000000"),
                 b"",
                 [],
                 [],
             ),
             (None, None, None, None, None, None, None, None, None, None, None),
             (
-                2**40,
+                2**53 + 1,
                 5e-324,
                 3.4028234663852886e38,
                 "",
                 True,
                 dt.datetime(2000, 2, 29, tzinfo=utc),
                 dt.date(2000, 2, 29),
-                decimal.Decimal("99999999.99"),
+                decimal.Decimal("-0.050000000000000000"),
                 b"abc",
                 [0.1],
                 ["", "~"],
@@ -756,30 +772,30 @@ class TestSeededSplit:
                 False,
                 dt.datetime(2026, 12, 7, tzinfo=utc),
                 dt.date(1970, 1, 1),
-                decimal.Decimal("0.00"),
+                decimal.Decimal("0"),
                 b"\x01",
                 None,
                 None,
             ),
         ]
         names = [name for name, _ in identity]
-        pdf = pd.DataFrame(rows, columns=names)
-        pldf = pl.DataFrame(
-            rows,
-            schema={
-                "i": pl.Int64,
-                "d": pl.Float64,
-                "f": pl.Float32,
-                "s": pl.Utf8,
-                "b": pl.Boolean,
-                "ts": pl.Datetime("us", "UTC"),
-                "dt": pl.Date,
-                "dec": pl.Decimal(10, 2),
-                "bin": pl.Binary,
-                "arr": pl.List(pl.Float32),
-                "strs": pl.List(pl.Utf8),
-            },
-            orient="row",
+        table = pyarrow.table(
+            {name: [row[i] for row in rows] for i, name in enumerate(names)},
+            schema=pyarrow.schema(
+                [
+                    ("i", pyarrow.int64()),
+                    ("d", pyarrow.float64()),
+                    ("f", pyarrow.float32()),
+                    ("s", pyarrow.string()),
+                    ("b", pyarrow.bool_()),
+                    ("ts", pyarrow.timestamp("us", tz="UTC")),
+                    ("dt", pyarrow.date32()),
+                    ("dec", pyarrow.decimal128(38, 18)),
+                    ("bin", pyarrow.binary()),
+                    ("arr", pyarrow.list_(pyarrow.float32())),
+                    ("strs", pyarrow.list_(pyarrow.string())),
+                ]
+            ),
         )
         spark = util.get_or_create_local_spark_session()
         sdf = spark.createDataFrame(
@@ -793,29 +809,46 @@ class TestSeededSplit:
                     T.StructField("b", T.BooleanType()),
                     T.StructField("ts", T.TimestampType()),
                     T.StructField("dt", T.DateType()),
-                    T.StructField("dec", T.DecimalType(10, 2)),
+                    T.StructField("dec", T.DecimalType(38, 18)),
                     T.StructField("bin", T.BinaryType()),
                     T.StructField("arr", T.ArrayType(T.FloatType())),
                     T.StructField("strs", T.ArrayType(T.StringType())),
                 ]
             ),
         )
-        weights = [0.2] * 5
+        # a read converts Arrow as read_pandas and from_arrow do: the nullable bigint becomes float64 in pandas
+        return identity, table.to_pandas(), pl.from_arrow(table), sdf
 
-        python_splits = seeded_split._assign(pdf, identity, 42, weights).tolist()
-        polars_splits = seeded_split._assign(pldf, identity, 42, weights).tolist()
-        bounds = seeded_split._upper_bounds(weights)
-        spark_points = [
+    def test_pandas_polars_and_spark_encode_every_value_the_same(self):
+        identity, pdf, pldf, sdf = self._read_like_frames()
+        assert str(pdf["i"].dtype) == "float64"
+
+        for name, feature_type in identity:
+            in_pandas = seeded_split._encode_column(pdf[name], feature_type)
+            in_polars = seeded_split._encode_column(
+                seeded_split._column(pldf, name, 0, len(pldf)), feature_type
+            )
+            in_spark = [
+                r[0] if r[0] is not None else seeded_split._NULL
+                for r in sdf.selectExpr(
+                    seeded_split._spark_encoding(f"`{name}`", feature_type)
+                ).collect()
+            ]
+            assert in_pandas == in_polars == in_spark, name
+
+    def test_pandas_polars_and_spark_place_every_row_at_the_same_point(self):
+        identity, pdf, pldf, sdf = self._read_like_frames()
+
+        in_pandas = seeded_split._points(pdf, identity, 42).tolist()
+        in_polars = seeded_split._points(pldf, identity, 42).tolist()
+        in_spark = [
             r[0]
             for r in sdf.select(seeded_split._spark_point(sdf, identity, 42)).collect()
         ]
-        spark_splits = [
-            int(np.searchsorted(np.asarray(bounds[:-1]), p, side="right"))
-            for p in spark_points
-        ]
 
-        assert python_splits == polars_splits == spark_splits
-        assert len(set(spark_points)) == len(rows)
+        assert in_pandas == in_polars == in_spark
+        # pinned, so a change to the encoding or the hash fails here
+        assert in_pandas[:3] == POINTS
 
     def _td(self, protocol):
         td = mock.Mock()
