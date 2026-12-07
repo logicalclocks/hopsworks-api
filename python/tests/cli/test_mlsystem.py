@@ -1387,6 +1387,81 @@ def test_an_adopted_semantic_project_rooted_in_the_systems_directory_keeps_its_f
     assert gone == ["Resources/sales/wwi_notes.md", "Resources/ontology/sales"]
 
 
+ADOPTED = {"create": False, "name": "wwi_orders", "id": 3001}
+
+
+def _adopting(doc: dict) -> dict:
+    """`doc` once compile recorded the adopted project wwi_orders, rooted in the system's directory."""
+    doc["semantic_project"] = {
+        "id": 3001,
+        "name": "wwi_orders",
+        "root": "Resources/sales/dbt",
+        "created": False,
+    }
+    return doc
+
+
+def _cloned(doc: dict, system_type: str | None = "ontology") -> dict:
+    """`doc` as a system of `hops factory clone ontology finance-ontology` records it: the build's answers stay, the factory's name does not."""
+    doc = copy.deepcopy(doc)
+    doc["factory"] = {"name": "finance-ontology", "version": 1}
+    doc["requirements"] = {"system_type": system_type} if system_type else {}
+    return doc
+
+
+@pytest.mark.parametrize(
+    "doc",
+    [
+        _cloned(_adopting(_recorded("sales"))),
+        _cloned(_adopting(_recorded("sales")), system_type=None),
+        # Before compile recorded it, as the answers of another factory's form.
+        {
+            "factory": {"name": "wwi-marts"},
+            "requirements": {"system_type": "custom", "semantic_project": ADOPTED},
+        },
+    ],
+    ids=["clone", "recorded-project", "answered-project"],
+)
+def test_a_system_of_another_factory_keeps_the_adopted_root_in_its_directory(doc):
+    from hopsworks.cli import teardown
+
+    projects = [
+        SimpleNamespace(
+            name="wwi_orders", id=3001, root_path="/Projects/demo/Resources/sales/dbt"
+        )
+    ]
+    tree = {
+        "Resources/sales": ["/Resources/sales/dbt", "/Resources/sales/wwi_notes.md"]
+    }
+    gone = []
+    datasets = SimpleNamespace(
+        exists=lambda path: True, list=tree.__getitem__, remove=gone.append
+    )
+    deleter = teardown.Deleter(
+        SimpleNamespace(
+            get_dataset_api=lambda: datasets,
+            get_semantic_layer_api=lambda: _layer(projects, []),
+        )
+    )
+    [directory] = [
+        a for a in teardown.plan(doc, "sales", {})[0] if a.name == "Resources/sales"
+    ]
+
+    assert (
+        deleter.delete(directory)
+        == "deleted all but Resources/sales/dbt (semantic project wwi_orders)"
+    )
+    assert gone == ["Resources/sales/wwi_notes.md"]
+
+
+def test_a_clone_of_the_ontology_factory_tears_down_as_an_ontology_system():
+    from hopsworks.cli import teardown
+
+    assert teardown.inventory(_cloned(_recorded("sales")), "sales") == (
+        teardown.inventory(_recorded("sales"), "sales")
+    )
+
+
 @pytest.mark.parametrize(
     ("root", "outcomes", "removed"),
     [
@@ -1464,9 +1539,28 @@ def test_a_directory_inside_the_root_of_a_registered_semantic_project_is_kept(
         ("/Projects/demo/Resources/sales-eu/dbt", None, "deleted"),
     ],
 )
+@pytest.mark.parametrize("clone", [False, True], ids=["ontology", "clone"])
 def test_the_code_directory_keeps_the_root_of_a_registered_semantic_project(
-    tmp_path, monkeypatch, root, left, outcome
+    tmp_path, monkeypatch, root, left, outcome, clone
 ):
+    removed = []
+    code = _code_directory(tmp_path, monkeypatch, root, removed.append, clone)
+
+    done = CliRunner().invoke(
+        cli, ["factory", "system", "delete", "sales", "--assets", "--yes"]
+    )
+
+    assert done.exit_code == 0, done.output
+    assert outcome in done.output
+    if left is None:
+        assert not code.exists()
+    else:
+        assert _files(code) == left
+    assert removed == [9]
+
+
+def _code_directory(tmp_path, monkeypatch, root, remove, clone=False) -> Path:
+    """The code directory of the ontology system sales, which adopted wwi_orders at `root`, set up for `hops factory system delete sales --assets`."""
     import yaml
     from hopsworks.cli import teardown
 
@@ -1486,12 +1580,11 @@ def test_the_code_directory_keeps_the_root_of_a_registered_semantic_project(
         "root": root,
         "created": False,
     }
-    (code / "system.yaml").write_text(yaml.safe_dump(doc))
+    (code / "system.yaml").write_text(yaml.safe_dump(_cloned(doc) if clone else doc))
     monkeypatch.setenv("HOPSFS_USER_HOME_DIR", str(tmp_path / "Users" / "meb10000"))
     entry = {"id": 9, "name": "sales", "pathToCode": "/Projects/demo/Resources/sales"}
     monkeypatch.setattr(ml_system_api, "_list", lambda factory=None: [entry])
-    removed = []
-    monkeypatch.setattr(ml_system_api, "_remove", removed.append)
+    monkeypatch.setattr(ml_system_api, "_remove", remove)
     projects = [SimpleNamespace(name="wwi_orders", id=3001, root_path=root)]
     project = SimpleNamespace(
         name="demo", get_semantic_layer_api=lambda: _layer(projects, [])
@@ -1499,19 +1592,65 @@ def test_the_code_directory_keeps_the_root_of_a_registered_semantic_project(
     monkeypatch.setattr(session, "get_project", lambda ctx: project)
     monkeypatch.setattr(teardown, "require_data_owner", lambda project: None)
     monkeypatch.setattr(teardown.Deleter, "delete", lambda self, asset: "gone")
+    return code
+
+
+def _files(directory: Path) -> set[str]:
+    return {
+        p.relative_to(directory).as_posix() for p in directory.rglob("*") if p.is_file()
+    }
+
+
+def test_a_delete_that_kept_an_adopted_root_in_the_code_directory_can_be_run_again(
+    tmp_path, monkeypatch
+):
+    removed = []
+    failures = [RuntimeError("HTTP 503")]
+
+    def remove(system_id):
+        if failures:
+            raise failures.pop()
+        removed.append(system_id)
+
+    code = _code_directory(
+        tmp_path, monkeypatch, "/Projects/demo/Resources/sales/dbt", remove
+    )
+    args = ["factory", "system", "delete", "sales", "--assets", "--yes"]
+
+    first = CliRunner().invoke(cli, args)
+    assert first.exit_code != 0 and "still registered" in first.output
+    assert _files(code) == {
+        "system.yaml",
+        "dbt/dbt_project.yml",
+        "dbt/models/wwi_orders.sql",
+    }
+
+    again = CliRunner().invoke(cli, args)
+    assert again.exit_code == 0, again.output
+    assert removed == [9]
+    assert _files(code) == {"dbt/dbt_project.yml", "dbt/models/wwi_orders.sql"}
+
+
+def test_a_system_yaml_left_after_the_registry_entry_is_deleted_by_hand(
+    tmp_path, monkeypatch
+):
+    from hopsworks.cli import teardown
+
+    removed = []
+    _code_directory(
+        tmp_path, monkeypatch, "/Projects/demo/Resources/sales/dbt", removed.append
+    )
+
+    def refuse(*args):
+        raise PermissionError("read-only file system")
+
+    monkeypatch.setattr(teardown, "delete_spec", refuse)
 
     done = CliRunner().invoke(
         cli, ["factory", "system", "delete", "sales", "--assets", "--yes"]
     )
 
-    assert done.exit_code == 0, done.output
-    assert outcome in done.output
-    if left is None:
-        assert not code.exists()
-    else:
-        assert {
-            p.relative_to(code).as_posix() for p in code.rglob("*") if p.is_file()
-        } == left
+    assert done.exit_code != 0 and "no longer registered" in done.output
     assert removed == [9]
 
 

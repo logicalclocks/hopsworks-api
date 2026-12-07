@@ -328,8 +328,10 @@ def system_delete(
     run stops at the first failure. Then the
     repository (with --repo; only the system's branch when the repository holds
     other builds), the code directory and the registry entry, so after a failure
-    the system is still listed and the same command can be run again. Without
-    --assets only the registry entry goes and the code is kept.
+    the system is still listed and the same command can be run again; a code
+    directory that keeps a semantic project's root keeps its system.yaml until
+    the entry is gone. Without --assets only the registry entry goes and the
+    code is kept.
 
     Args:
         ctx: Click context.
@@ -352,6 +354,8 @@ def system_delete(
     if assets:
         teardown.require_data_owner(project)
     steps: list = []
+    # Steps after the registry entry, deleting what a retry reads.
+    after: list = []
     kept: list[str] = []
     notes: list[str] = []
     doc: dict = {}
@@ -394,22 +398,34 @@ def system_delete(
                         ),
                     )
                 )
+
+            def roots() -> dict[str, str] | None:
+                return deleter.semantic_roots() if teardown.keeps_roots(doc) else None
+
             steps.append(
                 (
                     f"code directory {directory}",
                     lambda: teardown.delete_code(
-                        directory,
-                        entry.get("pathToCode"),
-                        deleter.semantic_roots() if teardown.keeps_roots(doc) else None,
+                        directory, entry.get("pathToCode"), roots()
                     ),
                 )
             )
+            if teardown.keeps_roots(doc):
+                after.append(
+                    (
+                        f"system.yaml of {directory}",
+                        lambda: teardown.delete_spec(
+                            directory, entry.get("pathToCode"), roots()
+                        ),
+                    )
+                )
     steps.append(
         (
             f"registry entry {entry.get('name')}",
             lambda: ml_system_api._remove(entry["id"]) or "deleted",
         )
     )
+    steps += after
 
     if not output.JSON_MODE:
         click.echo(f"Deleting {entry.get('name')} ({entry.get('pathToCode')}):")
@@ -442,6 +458,10 @@ def system_delete(
                 "notes": notes,
                 "failed": failed,
             }
+        )
+    if failed in {label for label, _ in after}:
+        raise click.ClickException(
+            f"stopped at {failed}; {entry.get('name')} is no longer registered, so delete it by hand"
         )
     if failed:
         raise click.ClickException(

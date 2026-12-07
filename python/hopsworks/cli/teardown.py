@@ -13,12 +13,15 @@ semantic project by id and root, and each Trino catalog and mounted feature
 group with whether the system created it; its build records the time spine
 likewise. Only what is recorded as created is deleted, the semantic project
 only while the project of that name is still the recorded one, and a mount
-only while its feature group has the recorded id. Of the directories an
-ontology system's teardown deletes, its code directory included, the root of
-each semantic project that stays registered stays, such as an adopted one
-(``created: false``) rooted in ``Resources/<slug>``, with the directories that
-lead to it, and a directory inside such a root stays whole, such as
-``Resources/<slug>`` while a dbt project is rooted at ``Resources``.
+only while its feature group has the recorded id. An ontology system is one
+whose build records ``system_type: ontology``, which a clone of the factory
+keeps under its own name. Of the directories the teardown of an ontology
+system, or of any system that records a semantic project, deletes, its code
+directory included, the root of each semantic project that stays registered
+stays, such as an adopted one (``created: false``) rooted in
+``Resources/<slug>``, with the directories that lead to it, and a directory
+inside such a root stays whole, such as ``Resources/<slug>`` while a dbt
+project is rooted at ``Resources``.
 
 Every step treats an asset that is already gone as done, and the steps run
 downstream first (an app before the model it serves, a feature view before the
@@ -28,7 +31,9 @@ The GitHub repository (or only the system's branch, when the repository holds
 other builds), the code directory and the registry entry go last, in that
 order, and only after every asset step succeeded: while the entry exists, the
 system stays listed and the delete can be retried, and a retry that finds the
-code already gone goes straight to the entry.
+code already gone goes straight to the entry. A code directory that keeps a
+semantic project's root keeps its system.yaml too until the entry is gone, so
+a retry reads it again, and then loses it.
 """
 
 from __future__ import annotations
@@ -83,7 +88,7 @@ class Asset:
     `version` and its root in `record`; a recorded catalog carries the data
     source it was created from in `record`; a recorded mount carries its
     feature group's id in `id`, `None` when the record has none.
-    A directory with `keep_roots`, an ontology system's, keeps the root of
+    A directory with `keep_roots` (see `keeps_roots`) keeps the root of
     each semantic project still registered and the directories that lead to
     it, and stays whole when it lies inside such a root.
     """
@@ -264,10 +269,9 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
             groups.append(Asset("feature group", group, owned_by=slug))
     # Jobs follow the <slug>-<purpose> naming; some are named only in prose.
     add(Asset("job", f"{slug}-*"))
-    ontology = keeps_roots(doc)
     if f"Resources/{slug}" != _ONTOLOGY_COPIES:
-        add(Asset("directory", f"Resources/{slug}", keep_roots=ontology))
-    if ontology:
+        add(Asset("directory", f"Resources/{slug}", keep_roots=keeps_roots(doc)))
+    if _ontology(doc):
         # The project's copy of an ontology system's graph, which its jobs
         # write, and the root of its semantic project.
         add(Asset("directory", f"{_ONTOLOGY_COPIES}/{slug}", keep_roots=True))
@@ -295,15 +299,30 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
 def keeps_roots(doc: dict) -> bool:
     """Whether the teardown of the system `doc` describes keeps the roots of the semantic projects still registered, and what lies inside them.
 
-    Only an ontology system records or adopts a semantic project, and a cluster may run without the semantic layer, so no other system's teardown reads it.
+    An ontology system keeps them, whatever its factory is named, and so does any system whose answers or records name a semantic project, created or adopted.
+    A cluster may run without the semantic layer, so no other system's teardown reads it.
 
     Args:
         doc: The parsed system.yaml.
 
     Returns:
-        True for an ontology system.
+        True for a system that keeps them.
     """
-    return (doc.get("factory") or {}).get("name") == "ontology"
+    requirements = doc.get("requirements") or {}
+    return (
+        _ontology(doc)
+        or "semantic_project" in doc
+        or "semantic_project" in requirements
+    )
+
+
+def _ontology(doc: dict) -> bool:
+    """Whether `doc` is an ontology system's: its build records `system_type: ontology`, which a clone of the factory keeps, or its factory is `ontology`."""
+    requirements = doc.get("requirements") or {}
+    return (
+        requirements.get("system_type") == "ontology"
+        or (doc.get("factory") or {}).get("name") == "ontology"
+    )
 
 
 def _ontology_records(doc: dict, slug: str) -> list[Asset]:
@@ -1225,6 +1244,7 @@ def delete_code(
     """Delete the system's code directory, its git work tree included, but the roots of `roots` in it and the directories that lead to them.
 
     A directory that is or lies inside one of `roots` stays whole.
+    One that keeps a root below it keeps its system.yaml too, which a retry reads while the registry entry stays; `delete_spec` deletes it after the entry.
 
     Args:
         directory: The system's directory.
@@ -1249,12 +1269,46 @@ def delete_code(
     def local(inner: str) -> Path:
         return directory / inner[len(path) + 1 :]
 
+    spec = f"{path}/system.yaml"
     return _delete_around(
         path,
         roots,
-        lambda inner: [f"{inner}/{child.name}" for child in local(inner).iterdir()],
+        lambda inner: [
+            f"{inner}/{child.name}"
+            for child in local(inner).iterdir()
+            if f"{inner}/{child.name}" != spec
+        ],
         lambda inner: _remove_local(local(inner)),
     )
+
+
+def delete_spec(
+    directory: Path | None,
+    location: str | None = None,
+    roots: dict[str, str] | None = None,
+) -> str:
+    """Delete the system.yaml that `delete_code` kept beside the roots it kept, once the registry entry is gone.
+
+    One in a code directory that is or lies inside one of `roots` stays with it.
+
+    Args:
+        directory: The system's directory.
+        location: Where the registry says the code is.
+        roots: The roots of the semantic projects to keep, as `delete_code` takes them.
+
+    Returns:
+        The outcome.
+    """
+    spec = directory / "system.yaml" if directory is not None else None
+    if spec is None or not spec.is_file():
+        return "gone"
+    where = str(location or "")
+    if where.startswith("/Projects/"):
+        held = _held(ontology_api._project_relative(where), roots or {})
+        if held:
+            return f"kept {spec}: {held}"
+    spec.unlink()
+    return "deleted"
 
 
 def _remove_local(path: Path) -> None:
