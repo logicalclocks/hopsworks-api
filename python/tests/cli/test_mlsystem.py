@@ -1844,7 +1844,8 @@ def retail(tmp_path, monkeypatch, logged_in):
 
     repo = tmp_path / "retail"
     silver, gold = repo / "layers" / "silver", repo / "layers" / "gold"
-    origin = "git@github.com:example/retail.git"
+    origin = str(tmp_path / "retail.git")
+    run_git(tmp_path, "init", "--bare", "-q", origin)
     monkeypatch.delenv("HOPSFS_USER_HOME_DIR", raising=False)
     silver.mkdir(parents=True)
     gold.mkdir()
@@ -2145,6 +2146,9 @@ def test_shared_repository_teardown_only_removes_branches_exclusive_to_the_selec
         if args[0] == "remote":
             # A renamed local origin must not redirect deletion of the recorded branch.
             value = "https://github.com/example/scratch.git"
+        elif args[:3] == ("ls-remote", "--symref", "origin"):
+            # Both Factory systems in this fixture are still unpublished.
+            value = ""
         elif args[0] == "ls-remote":
             assert args[-1] == CRM_REMOTE
             value = "a\trefs/heads/main\nb\trefs/heads/hops/crm\n"
@@ -2210,6 +2214,46 @@ def test_ml_code_in_its_resources_directory_is_deleted_once(
     assert result.exit_code == 0, result.output
     assert not directory.exists()
     assert removed == [7]
+
+
+@pytest.mark.parametrize("layer", [False, True], ids=["ml", "analytics"])
+def test_delete_preserves_a_file_under_the_code_directory_read_by_a_peer(
+    tmp_path, monkeypatch, logged_in, layer
+):
+    from hopsworks.cli import teardown
+
+    directory = tmp_path / "Resources" / "orders"
+    shared = directory / "results" / "daily.csv"
+    shared.parent.mkdir(parents=True)
+    shared.write_text("orders\n")
+    manifest = (
+        "layer: {kind: silver, slug: orders}" if layer else "system: {slug: orders}"
+    )
+    (directory / "system.yaml").write_text(manifest)
+    reader = tmp_path / "Users" / "reader"
+    reader.mkdir(parents=True)
+    (reader / "system.yaml").write_text(
+        "features: {pipelines: [{reads: [{path: Resources/orders/results}]}]}"
+    )
+    entries = [
+        {"id": 1, "name": "orders", "pathToCode": "/Projects/demo/Resources/orders"},
+        {"id": 2, "name": "reader", "pathToCode": "/Projects/demo/Users/reader"},
+    ]
+    monkeypatch.setenv("HOPSFS_USER_HOME_DIR", str(tmp_path / "Users" / "owner"))
+    monkeypatch.setattr(ml_system_api, "_list", lambda: entries)
+    removed = mock.Mock()
+    monkeypatch.setattr(ml_system_api, "_remove", removed)
+    monkeypatch.setattr(teardown.Deleter, "delete", removed)
+    monkeypatch.setattr(
+        session, "get_project", lambda ctx: SimpleNamespace(name="demo")
+    )
+    result = CliRunner().invoke(
+        cli, ["factory", "system", "delete", "orders", "--assets", "--yes"]
+    )
+    assert result.exit_code == 1, result.output
+    assert "reader" in result.output and "Resources/orders" in result.output
+    assert shared.read_text() == "orders\n"
+    removed.assert_not_called()
 
 
 def test_failed_ml_directory_cleanup_keeps_its_record_for_the_same_delete(
@@ -2470,6 +2514,10 @@ def _commit(repo: Path, message: str) -> None:
 
 def _shop(tmp_path: Path, origin: str = SHOP) -> Path:
     """A repository of the systems sales and reader, where reader reads sales_total on its own branch, and sales is checked out."""
+    if origin == SHOP:
+        bare = tmp_path / "remote.git"
+        run_git(tmp_path, "init", "-q", "--bare", str(bare))
+        origin = str(bare)
     repo = tmp_path / "shop"
     (repo / "sales").mkdir(parents=True)
     (repo / "reader").mkdir()
@@ -2525,6 +2573,43 @@ def test_a_peer_in_the_same_checkout_is_read_from_its_own_commits(
     assert others["reader"]["requirements"]["data_sources"]
     assert "feature group sales_total v1" not in [str(a) for a in assets]
     assert "kept feature group sales_total v1: reader names it too" in kept
+
+
+def test_cleanup_verifies_pushed_peer_claims_before_relying_on_local_refs(
+    tmp_path, monkeypatch
+):
+    remote = tmp_path / "central.git"
+    run_git(tmp_path, "init", "--bare", "-q", "-b", "main", str(remote))
+    author = _shop(tmp_path, str(remote))
+    run_git(author, "push", "-q", "origin", "main")
+    checkout = tmp_path / "cleanup"
+    run_git(tmp_path, "clone", "-q", str(remote), str(checkout))
+    entries = [
+        {"id": i, "name": name, "pathToCode": f"{remote}#hopsworks-path=/{name}"}
+        for i, name in enumerate(("sales", "reader"), 1)
+    ]
+    from hopsworks.cli import system_doc
+
+    monkeypatch.setattr(ml_system_api, "_list", lambda: entries)
+    directory = checkout / "sales"
+    doc, _ = system_doc.read(directory)
+    peers = mlsystem._other_systems(entries[0], directory, removing_code=True)
+    run_git(author, "push", "-q", "origin", "hops/reader")
+    delete = mock.Mock()
+    with pytest.raises(click.ClickException, match="fetch"):
+        mlsystem._run_as_planned(
+            entries[0], directory, doc, peers, [("sales_total", delete)], mock.Mock()
+        )
+    delete.assert_not_called()
+    with pytest.raises(click.ClickException, match="fetch"):
+        _plan_of_sales(checkout, entries, monkeypatch)
+    run_git(checkout, "fetch", "-q", "origin")
+    _, (planned, kept) = _plan_of_sales(checkout, entries, monkeypatch)
+    assert "kept feature group sales_total v1: reader names it too" in kept
+    assert not any(asset.name == "sales_total" for asset in planned)
+    run_git(checkout, "remote", "set-url", "origin", str(tmp_path / "unavailable"))
+    with pytest.raises(click.ClickException, match="origin"):
+        _plan_of_sales(checkout, entries, monkeypatch)
 
 
 def test_a_peer_that_may_be_another_repository_is_not_read_from_this_checkout(
@@ -2734,7 +2819,9 @@ def test_a_peer_protects_a_semantic_project_it_may_reuse(peer, reason):
     assert "semantic project" not in {asset.kind for asset in assets}
 
 
-@pytest.mark.parametrize("contents", ["layer: [", "[]"])
+@pytest.mark.parametrize(
+    "contents", ["layer: [", "[]", "system: {slug: ''}", "system: [broken]"]
+)
 def test_invalid_peer_manifest_names_peer_and_preserves_registry(
     tmp_path, monkeypatch, logged_in, contents
 ):

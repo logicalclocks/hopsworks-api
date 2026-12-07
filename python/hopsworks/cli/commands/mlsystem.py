@@ -393,11 +393,82 @@ class _Committed:
         return int(written[0]) if written else 0
 
 
+@dataclass
+class _PeerCheckout:
+    """Read the remote branch tips once per ownership check, including the check under the lease."""
+
+    root: Path
+
+    @cached_property
+    def remote_branches(self) -> tuple[str, dict[str, str]]:
+        from hopsworks.cli import teardown
+
+        result = teardown._git(
+            self.root, "ls-remote", "--symref", "origin", "HEAD", "refs/heads/hops/*"
+        )
+        if result.returncode:
+            raise click.ClickException(
+                "Cannot verify the peer manifests on origin. Check access to the repository and retry cleanup."
+            )
+        default = "main"
+        heads = {}
+        for line in result.stdout.splitlines():
+            value, ref = line.split("\t")
+            if value.startswith("ref: refs/heads/"):
+                default = value.removeprefix("ref: refs/heads/")
+            elif ref == "HEAD":
+                heads[default] = value
+            else:
+                heads[ref.removeprefix("refs/heads/")] = value
+        return default, heads
+
+    def tips_for(self, directory: Path, project: str | None) -> list[str]:
+        """Published and unpublished revisions that can hold this peer's manifest."""
+        branch = f"hops/{directory.name}"
+        branches = [branch, f"{branch}-{project}"] if project else [branch]
+        default, remote = self.remote_branches
+        prefixes = tuple(name + "/" for name in branches)
+        tips = {
+            name: commit
+            for name, commit in remote.items()
+            if name == default or name in branches or name.startswith(prefixes)
+        }
+        for commit in set(tips.values()):
+            if _git_lines(self.root, "cat-file", "-t", commit) != ["commit"]:
+                raise click.ClickException(
+                    f"The current origin revision for {directory.name} is missing locally. "
+                    "Run git fetch origin and retry cleanup."
+                )
+
+        # A local-only branch can contain a peer's latest build. A divergent
+        # published branch has two possible definitions, so refuse to choose.
+        refs = [f"refs/heads/{name}" for name in [*branches, default]]
+        for ref in _git_lines(
+            self.root,
+            "for-each-ref",
+            "--format=%(refname:strip=2)%09%(objectname)",
+            *refs,
+        ):
+            name, local = ref.split("\t")
+            published = tips.setdefault(name, local)
+            if local != published and _git_lines(
+                self.root, "merge-base", local, published
+            ) != [local]:
+                raise click.ClickException(
+                    f"Local branch {name} has changes not on origin. Reconcile the peer branch and retry cleanup."
+                )
+
+        # The Factory branch wins a timestamp tie with the default branch.
+        if default in tips:
+            tips[default] = tips.pop(default)
+        return list(dict.fromkeys(tips.values()))
+
+
 def _manifest_of(
     other: dict,
     other_directory: Path | None,
-    root: Path | None = None,
-    project: str | None = None,
+    checkout: _PeerCheckout | None,
+    project: str | None,
 ) -> Path | _Committed | str | None:
     """Where another system's system.yaml is: committed in this checkout, here, in HopsFS, or None where it cannot be read.
 
@@ -405,12 +476,12 @@ def _manifest_of(
     A commit of a build in another project, on a branch of the same name, holds that build's copy, so it is passed over.
     """
     in_checkout = (
-        root is not None
+        checkout is not None
         and other_directory is not None
-        and (other_directory == root or root in other_directory.parents)
+        and other_directory.is_relative_to(checkout.root)
     )
     if in_checkout:
-        committed = _committed_manifests(root, other_directory, project)
+        committed = _committed_manifests(checkout, other_directory, project)
         if committed:
             fallback = None
             for manifest in committed:  # newest first
@@ -427,7 +498,7 @@ def _manifest_of(
 
 
 def _committed_manifests(
-    root: Path, directory: Path, project: str | None
+    checkout: _PeerCheckout, directory: Path, project: str | None
 ) -> list[_Committed]:
     """Where the system.yaml of the system in `directory` is committed in the checkout at `root`, the newest copy first.
 
@@ -436,27 +507,11 @@ def _committed_manifests(
     So the work tree may hold another branch's copy of it, or none.
     A copy is as new as the commit that last wrote it, since a merged branch may be kept while the system moves on elsewhere.
     """
+    root = checkout.root
     path = (directory / "system.yaml").relative_to(root).as_posix()
-    branches = [f"hops/{directory.name}"]
-    if project:
-        branches.append(f"hops/{directory.name}-{project}")
-    own = [
-        f"refs/{place}/{branch}{below}"
-        for place in ("heads", "remotes/*")
-        for branch in branches
-        for below in ("", "/*")
-    ]
-    tips = _git_lines(
-        root,
-        "for-each-ref",
-        "--format=%(objectname)",
-        *own,
-        "refs/remotes/origin/HEAD",
-        "refs/heads/main",
-    )
     manifests = [
         _Committed(root, commit, path)
-        for commit in dict.fromkeys(tips)
+        for commit in checkout.tips_for(directory, project)
         if _git_lines(root, "cat-file", "-t", f"{commit}:{path}") == ["blob"]
     ]
     if len(manifests) > 1:
@@ -521,8 +576,8 @@ def _peer_doc(
     slug: str,
     other_directory: Path | None,
     removing: Path | None,
-    root: Path | None = None,
-    project: str | None = None,
+    checkout: _PeerCheckout | None,
+    project: str | None,
 ) -> dict | None:
     """Another system's system.yaml, None when there is none to read.
 
@@ -539,7 +594,7 @@ def _peer_doc(
             f"{removing} also holds the registered system {other.get('name') or slug} "
             f"(id {other.get('id')}) at {other_directory}."
         )
-    manifest = _manifest_of(other, other_directory, root, project)
+    manifest = _manifest_of(other, other_directory, checkout, project)
     if manifest is None:
         return None
     try:
@@ -618,6 +673,7 @@ def _other_systems(
     from hopsworks_common.core import ml_system_api
 
     origin, root, repository = _checkout_root(entry, directory)
+    checkout = _PeerCheckout(root) if root is not None else None
     removing = directory.resolve() if directory and removing_code else None
     peers: dict[str, tuple[str, dict | None]] = {}
     for other in ml_system_api._list():
@@ -626,9 +682,19 @@ def _other_systems(
         other_origin = str(other.get("pathToCode") or "").partition(_GIT_DIRECTORY)[0]
         other_directory = _peer_directory(other, root, origin, repository)
         doc = _peer_doc(
-            other, _entry_slug(other), other_directory, removing, root, project
+            other, _entry_slug(other), other_directory, removing, checkout, project
         )
-        recorded = _recorded_slug(doc)
+        try:
+            recorded = _recorded_slug(doc)
+        except click.ClickException as exc:
+            location = (
+                other_directory / "system.yaml"
+                if other_directory
+                else other.get("pathToCode")
+            )
+            raise click.ClickException(
+                f"Invalid manifest for {other.get('name')} (id {other.get('id')}) at {location}: {exc.message}"
+            ) from exc
         slugs = (recorded,) if recorded else _registered_slugs(other, project)
         for slug in slugs:
             key = slug if slug not in peers else f"{slug} (id {other.get('id')})"
@@ -643,7 +709,8 @@ def _docs_of(
         origin, _ = peers[deleting_slug]
         raise click.ClickException(
             f"The registration at {origin} can also own jobs named {deleting_slug}-*. "
-            "Verify its slug in system.yaml before cleanup. Nothing was deleted."
+            "Check out its current system.yaml to verify the slug, or remove an obsolete registration "
+            "with hops factory system remove <peer-id>. Nothing was deleted."
         )
     return {slug: doc for slug, (_, doc) in peers.items()}
 
@@ -785,6 +852,11 @@ def system_delete(
             )
         doc = yaml.safe_load(spec.read_text(encoding="utf-8")) or {}
         slug = _cleanup_slug(entry, doc, getattr(project, "name", None))
+        peers = _other_systems(
+            entry, directory, removing_code=True, project=getattr(project, "name", None)
+        )
+        others = _docs_of(peers, deleting_slug=slug)
+        _check_code_directory(entry, doc, others)
         if "layer" in doc:
             if repo:
                 raise click.ClickException(
@@ -797,28 +869,11 @@ def system_delete(
                         ctx,
                         directory,
                         doc,
-                        _owned_check(
-                            doc,
-                            slug,
-                            _other_docs(
-                                entry,
-                                directory,
-                                removing_code=True,
-                                deleting_slug=slug,
-                                project=getattr(project, "name", None),
-                            ),
-                        ),
+                        _owned_check(doc, slug, others),
                     ),
                 )
             ]
         else:
-            peers = _other_systems(
-                entry,
-                directory,
-                removing_code=True,
-                project=getattr(project, "name", None),
-            )
-            others = _docs_of(peers, deleting_slug=slug)
             deleter = teardown.Deleter(project, others)
             planned, kept = teardown.plan(doc, slug, others)
             notes = _authored(project, planned)
@@ -941,6 +996,34 @@ def system_delete(
         else f"; its code in {directory or entry.get('pathToCode')} is kept"
     )
     output.success(f"Deleted {entry.get('name')}{kept}")
+
+
+def _check_code_directory(
+    entry: dict, doc: dict, others: dict[str, dict | None]
+) -> None:
+    """Refuse recursive deletion of mounted code overlapping a protected data path."""
+    from hopsworks.cli import teardown
+
+    location = str(entry.get("pathToCode") or "")
+    if not location.startswith("/Projects/"):
+        return
+    path = location.removeprefix("/Projects/").partition("/")[2].rstrip("/")
+    if not path:
+        raise click.ClickException(
+            f"Cannot remove the project root as a code directory: {location}."
+        )
+    owner = teardown._claim_owner(teardown.claims(others), "directory", path)
+    if owner:
+        raise click.ClickException(
+            f"Kept code directory {path}: it overlaps a directory used by {owner}."
+        )
+    if any(
+        teardown._overlap(path, source)
+        for source in teardown._pipeline_paths(doc, "reads")
+    ):
+        raise click.ClickException(
+            f"Kept code directory {path}: it overlaps a pipeline input."
+        )
 
 
 def _holder(peers: dict[str, tuple[str, dict | None]], location: str) -> str | None:

@@ -1502,8 +1502,8 @@ def test_full_semantic_teardown_stops_before_removing_a_consumers_table(
     consumer = {"layer": {"kind": "gold"}, "sources": [{"name": "sales", "version": 2}]}
     monkeypatch.setattr(
         mlsystem,
-        "_other_docs",
-        lambda entry, directory, **kwargs: {"reports": consumer},
+        "_other_systems",
+        lambda entry, directory, **kwargs: {"reports": ("reports.git", consumer)},
     )
     done, events = _delete(
         monkeypatch,
@@ -1565,8 +1565,9 @@ def test_an_app_the_layer_reused_is_kept(monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("created", [False, True], ids=["reused", "already-removed"])
+@pytest.mark.parametrize("whole_layer", [False, True], ids=["partial", "whole-layer"])
 def test_semantic_cleanup_never_deletes_the_recorded_app_name_as_a_job(
-    monkeypatch, created
+    monkeypatch, created, whole_layer
 ):
     from unittest.mock import Mock
 
@@ -1576,7 +1577,7 @@ def test_semantic_cleanup_never_deletes_the_recorded_app_name_as_a_job(
     record = {"name": "sales-chat", "id": 17, "created": created}
     doc = {"layer": {"kind": "semantic"}, "outputs": {"app": record}}
     # A same-name job found after the app lookup could be a replacement app.
-    analytics.delete_assets(None, doc, ["sales-chat"], [], whole_layer=True)
+    analytics.delete_assets(None, doc, ["sales-chat"], [], whole_layer=whole_layer)
     project.get_job_api.assert_not_called()
 
 

@@ -1249,8 +1249,8 @@ def delete_assets(
                 f"{fg.name} v{fg.version} is {why}; a system never deletes it"
             )
         found.append(fg)
-    recorded = semantic_outputs(doc) if whole_layer else {}
-    services = _created_services(recorded)
+    recorded = semantic_outputs(doc)
+    services = _created_services(recorded) if whole_layer else {}
     # Apps are backed by jobs. Handle a name recorded in both lists only as an app.
     job_names = [name for name in job_names if ("app", name) not in recorded]
     if check is not None:
