@@ -459,3 +459,59 @@ class TestATrialThatPausesToAskAPerson:
             "q", traceparent="t", baggage="b", timeout_s=10
         )
         assert "kept asking" in result.error
+
+
+class TestARateLimitedTurn:
+    def test_the_turn_is_sent_again_until_the_limit_lets_it_through(self):
+        # A real server on loopback: nginx's limit answers 429 with HTML and no
+        # Retry-After, then lets the turn through.
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        import requests
+
+        posts = []
+
+        class Agent(BaseHTTPRequestHandler):
+            def do_POST(self):  # noqa: N802 -- the stdlib's name
+                self.rfile.read(int(self.headers["Content-Length"]))
+                posts.append(self.path)
+                if len(posts) <= 2:
+                    body, status, kind = b"<html>429</html>", 429, "text/html"
+                else:
+                    body, status = json.dumps(REPLY).encode(), 200
+                    kind = "application/json"
+                self.send_response(status)
+                self.send_header("Content-Type", kind)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Agent)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            c = HopsworksAgentClient(
+                session=requests.Session(),
+                api_base="http://unused",
+                project_id=1,
+                project_name="proj",
+                deployment_id=7,
+                agent_url=f"http://127.0.0.1:{server.server_port}",
+            )
+            result = c._send_prompt(
+                "2+2?", traceparent="00-t-s-01", baggage="b", timeout_s=10
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(5)
+
+        assert posts == ["/v1/chat"] * 3
+        assert result.status_code == 200
+        assert result.text == "4"
+        assert result.error == ""
