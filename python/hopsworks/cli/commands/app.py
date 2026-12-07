@@ -110,6 +110,18 @@ def app_info(ctx: click.Context, name: str) -> None:
     output.print_table(["FIELD", "VALUE"], rows)
 
 
+# `hops app status` is what agents type first; it answers as `info`, with the same options.
+app_group.add_command(
+    click.Command(
+        "status",
+        params=list(app_info.params),
+        callback=app_info.callback,
+        help=app_info.help,
+        hidden=True,
+    )
+)
+
+
 @app_group.command("url")
 @click.argument("name")
 @click.pass_context

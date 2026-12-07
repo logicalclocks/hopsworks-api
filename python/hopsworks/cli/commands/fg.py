@@ -665,6 +665,9 @@ def fg_create_external(
         data_source.query = query
     if path:
         data_source.path = path
+        connector = getattr(data_source, "storage_connector", None)
+        if connector is not None and connector.type == "HOPSFS":
+            _check_hopsfs_path(session.get_project(ctx), connector, path)
     if database is not None:
         data_source.database = database
     if table is not None:
@@ -763,6 +766,7 @@ def fg_insert(
             )
         df = pd.DataFrame(json.loads(data))
 
+    _parse_time_columns(df, fg)
     write_options = {"start_offline_materialization": False} if online else None
 
     try:
@@ -1320,6 +1324,86 @@ def _split_csv(value: str | None) -> list[str]:
     if not value:
         return []
     return [v.strip() for v in value.split(",") if v.strip()]
+
+
+def _parse_time_columns(df: Any, fg: Any) -> None:
+    """Turn the string columns of a file into the timestamps and dates the group declares.
+
+    A CSV or JSON file holds a timestamp as text, and the insert refuses text for a
+    timestamp column after the group exists. Only ISO 8601 text is parsed, a time without an
+    offset as UTC; any other value stops here.
+
+    Args:
+        df: The rows to insert; changed in place.
+        fg: The feature group they go into.
+
+    Raises:
+        click.ClickException: If a value of a timestamp or date column does not parse.
+    """
+    import pandas as pd  # noqa: PLC0415 - pandas import cost is high
+
+    columns = {str(c).lower().replace(" ", "_"): c for c in df.columns}
+    for feature in getattr(fg, "features", None) or []:
+        kind = str(getattr(feature, "type", "")).lower()
+        column = columns.get(str(feature.name).lower())
+        if kind not in ("timestamp", "date") or column is None:
+            continue
+        if not (
+            pd.api.types.is_object_dtype(df[column])
+            or pd.api.types.is_string_dtype(df[column])
+        ):
+            continue
+        # ISO 8601 only: any other text form is ambiguous (05/11/2026 is May 11 or 5 November),
+        # and a guess would store some days in the month without an error.
+        parsed = pd.to_datetime(df[column], utc=True, format="ISO8601", errors="coerce")
+        bad = parsed.isna() & df[column].notna()
+        if bad.any():
+            raise click.ClickException(
+                f"Column '{column}' is {kind} in the feature group, but {int(bad.sum())} of "
+                f"{len(df)} values are not ISO 8601, e.g. {df[column][bad].iloc[0]!r}. "
+                "Write them as 2026-11-05 or 2026-11-05T10:00:00Z; a time without an offset "
+                "is taken as UTC. Nothing was inserted."
+            )
+        df[column] = parsed.dt.date if kind == "date" else parsed
+
+
+def _check_hopsfs_path(project: Any, connector: Any, path: str) -> None:
+    """Refuse a path that is not in the HopsFS data source's dataset, before Hopsworks fails on it.
+
+    Hopsworks answers a missing path with "Schema fetch failed ... Detail: Failed". A
+    dataset outside this project, or a listing that fails, is left to Hopsworks.
+
+    Args:
+        project: The SDK project.
+        connector: The HopsFS storage connector.
+        path: The `--path`, relative to the connector's dataset.
+
+    Raises:
+        click.ClickException: If the path does not exist, naming what the dataset holds.
+    """
+    root = (getattr(connector, "_hopsfs_path", None) or "").rstrip("/")
+    prefix = f"/Projects/{getattr(project, 'backing_name', None)}/"
+    if not root.startswith(prefix):
+        return
+    dataset = getattr(connector, "_dataset_name", None) or root.rsplit("/", 1)[-1]
+    sub = path.strip("/")
+    api = project.get_dataset_api()
+    try:
+        if not sub or api.exists(f"{root}/{sub}"[len(prefix) :]):
+            return
+        names = sorted(
+            e.rstrip("/").rsplit("/", 1)[-1] for e in api.list(root[len(prefix) :])
+        )
+    except Exception:  # noqa: BLE001
+        return
+    if not names:
+        raise click.ClickException(
+            f"{sub} does not exist in dataset {dataset}: the dataset is empty."
+        )
+    shown = ", ".join(names[:10]) + (", ..." if len(names) > 10 else "")
+    raise click.ClickException(
+        f"{sub} does not exist in dataset {dataset}; it has {len(names)} entries: {shown}."
+    )
 
 
 def _build_features(spec: str | None) -> list[Any]:
