@@ -1581,6 +1581,28 @@ def test_semantic_cleanup_never_deletes_the_recorded_app_name_as_a_job(
     project.get_job_api.assert_not_called()
 
 
+def test_deleting_the_job_of_a_recorded_app_says_what_happened(monkeypatch, capsys):
+    """A build that names an app's job learns that the job stays with the app, or went with it."""
+    from unittest.mock import Mock
+
+    project = Mock()
+    monkeypatch.setattr(session, "get_project", lambda ctx: project)
+    doc = {
+        "layer": {"kind": "semantic"},
+        "outputs": {"app": {"name": "sales-chat", "id": 17}},
+    }
+    with pytest.raises(click.ClickException) as refused:
+        analytics.delete_assets(None, doc, ["nightly", "sales-chat"], [])
+    assert "Kept job sales-chat" in refused.value.message
+    assert "hops app delete sales-chat" in refused.value.message
+    project.get_job_api.assert_not_called()
+
+    project.get_app_api.return_value.get_app.return_value = None
+    analytics.delete_assets(None, doc, ["sales-chat"], [])
+    assert "job sales-chat: gone with the app" in capsys.readouterr().err
+    project.get_job_api.assert_not_called()
+
+
 @pytest.mark.parametrize(
     ("kind", "answers"), [("bronze", BRONZE_ANSWERS), ("semantic", SEMANTIC_ANSWERS)]
 )

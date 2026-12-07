@@ -379,6 +379,58 @@ def test_remote_git_signs_in_through_gh_when_it_is_there(monkeypatch):
     assert ran[2] == ["git", "ls-remote", "x"]
 
 
+def test_remote_git_that_does_not_finish_fails_as_git_does(monkeypatch):
+    """A remote that never answers is an error each caller reports, not a traceback."""
+    from hopsworks.cli import teardown
+
+    def hang(cmd, **kw):
+        raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+
+    monkeypatch.setattr(teardown.subprocess, "run", hang)
+    result = teardown._git(None, "ls-remote", "origin")
+    assert result.returncode != 0
+    assert result.stderr == "git did not finish within 120 seconds"
+
+
+@pytest.mark.parametrize(
+    ("stderr", "reason"),
+    [
+        (
+            "fatal: could not read Username for 'https://github.com': terminal prompts disabled\n",
+            "fatal: could not read Username for 'https://github.com': terminal prompts disabled",
+        ),
+        ("", "git exited with 128"),
+    ],
+)
+def test_peer_check_reports_why_origin_cannot_be_read(
+    monkeypatch, tmp_path, stderr, reason
+):
+    from hopsworks.cli import teardown
+
+    calls = []
+
+    def git(directory, *args, host=None):
+        calls.append((args, host))
+        if args[:2] == ("remote", "get-url"):
+            return SimpleNamespace(
+                returncode=0, stdout="https://github.com/o/r.git\n", stderr=""
+            )
+        return SimpleNamespace(returncode=128, stdout="", stderr=stderr)
+
+    monkeypatch.setattr(teardown, "_git", git)
+    with pytest.raises(click.ClickException) as refused:
+        mlsystem._PeerCheckout(tmp_path).remote_branches  # noqa: B018
+    assert f"Cannot verify the peer manifests on origin: {reason}." in (
+        refused.value.message
+    )
+    assert "without --assets" in refused.value.message
+    # Signed in through gh, as cleanup's other remote operations are.
+    assert calls[-1] == (
+        ("ls-remote", "--symref", "origin", "HEAD", "refs/heads/hops/*"),
+        "github.com",
+    )
+
+
 def test_only_the_versions_the_system_made_are_deleted():
     from hopsworks.cli import teardown
 

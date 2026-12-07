@@ -200,6 +200,16 @@ def test_td_delete_names_what_it_deletes_before_asking(view, args, target, delet
         view.delete_training_dataset.assert_called_once_with(training_dataset_version=3)
 
 
+@pytest.mark.parametrize("flag", ["--yes", "--json"])
+def test_td_delete_refuses_version_0_which_the_sdk_reads_as_every_version(view, flag):
+    args = ["td", "delete", "view", "1", "--td-version", "0"]
+    result = invoke(*(["--json", *args] if flag == "--json" else [*args, flag]))
+    assert result.exit_code == 2
+    assert "--td-version" in result.output
+    view.delete_training_dataset.assert_not_called()
+    view.delete_all_training_datasets.assert_not_called()
+
+
 def test_td_delete_declined_deletes_nothing(view):
     result = invoke("td", "delete", "view", "1", input="n\n")
     assert result.exit_code == 1

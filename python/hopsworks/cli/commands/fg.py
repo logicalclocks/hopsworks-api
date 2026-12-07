@@ -16,7 +16,7 @@ import math
 import random
 import re
 import sys
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from functools import cache
 from itertools import islice
@@ -990,13 +990,28 @@ def _holds_naive_time(value: Any, nested: bool = False) -> bool:
     if isinstance(value, dict):
         return any(_holds_naive_time(item, True) for item in value.values())
     if isinstance(value, np.ndarray):
-        # The SDK writes an array as its list, where only an object array holds times.
-        return value.dtype == object and any(
+        # The SDK writes an array as its list: a NumPy time array, as an array<timestamp> reads, yields naive datetimes.
+        kind = value.dtype.kind
+        if kind == "M":
+            return _is_numpy_times(value)
+        return kind == "O" and any(
             _holds_naive_time(item, True) for item in value.tolist()
         )
     if isinstance(value, (list, tuple)):
         return any(_holds_naive_time(item, True) for item in value)
     return False
+
+
+# The NumPy time units of a day or longer, whose arrays list dates rather than datetimes.
+_NUMPY_DAY_UNITS = ("Y", "M", "W", "D")
+
+
+def _is_numpy_times(value: Any) -> bool:
+    """Whether `value` is a NumPy array of times, which its list holds as naive datetimes."""
+    import numpy as np  # noqa: PLC0415 - numpy import cost is high
+
+    unit = np.datetime_data(value.dtype)[0] if value.dtype.kind == "M" else None
+    return unit is not None and unit not in _NUMPY_DAY_UNITS
 
 
 def _utc_times(value: Any) -> Any:
@@ -1007,6 +1022,12 @@ def _utc_times(value: Any) -> Any:
         return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
     if isinstance(value, dict):
         return {key: _utc_times(item) for key, item in value.items()}
+    if isinstance(value, np.ndarray) and _is_numpy_times(value):
+        # A timestamp feature holds microseconds; a nanosecond array's list would hold integers.
+        return [
+            None if time is None else time.replace(tzinfo=timezone.utc)
+            for time in value.astype("datetime64[us]").tolist()
+        ]
     if isinstance(value, np.ndarray) and value.dtype == object:
         return [_utc_times(item) for item in value.tolist()]
     if isinstance(value, (list, tuple)):
@@ -1276,15 +1297,18 @@ def _as_feature_type(
         )
 
         dtype = _convert_offline_type_to_pyarrow_type(feature_type)
+        times = _NestedTimes()
         cells = each(
             lambda value: _decode_binary_fields(
                 json.loads(value, parse_float=_json_float)
                 if isinstance(value, str)
                 else value,
                 dtype,
-                epoch_unit,
+                times,
             )
         )
+        if times:
+            cells = times.fill(cells, epoch_unit)
         return pd.Series(cells, dtype=pd.ArrowDtype(dtype), index=values.index)
     if feature_type in _INTEGER_DTYPES:
         # Keep integers beyond 2**53 exact; a float intermediate would round them.
@@ -1372,8 +1396,13 @@ _NUMPY_ELEMENTS = {
 }
 
 
-def _decode_binary_fields(value: Any, dtype: Any, epoch_unit: str | None) -> Any:
-    """Restore binary fields from the octets in a nested CSV cell or JSON record."""
+def _decode_binary_fields(
+    value: Any, dtype: Any, times: _NestedTimes, path: tuple = ()
+) -> Any:
+    """Restore binary fields from the octets in a nested CSV cell or JSON record.
+
+    Each time and date is left to `times`, which reads those of one field of the column together.
+    """
     import pyarrow as pa
 
     if value is None:
@@ -1390,7 +1419,8 @@ def _decode_binary_fields(value: Any, dtype: Any, epoch_unit: str | None) -> Any
         if not isinstance(value, list):
             raise ValueError("An array field must be a JSON list.")
         return [
-            _decode_binary_fields(item, dtype.value_type, epoch_unit) for item in value
+            _decode_binary_fields(item, dtype.value_type, times, (*path, "[]"))
+            for item in value
         ]
     if pa.types.is_struct(dtype):
         if not isinstance(value, dict):
@@ -1398,31 +1428,85 @@ def _decode_binary_fields(value: Any, dtype: Any, epoch_unit: str | None) -> Any
         if unknown := value.keys() - set(dtype.names):
             raise ValueError(f"Unknown struct fields: {', '.join(sorted(unknown))}")
         return {
-            key: _decode_binary_fields(item, dtype.field(key).type, epoch_unit)
+            key: _decode_binary_fields(item, dtype.field(key).type, times, (*path, key))
             for key, item in value.items()
         }
     if pa.types.is_map(dtype):
         pairs = value.items() if isinstance(value, dict) else value
         return [
             (
-                _decode_binary_fields(key, dtype.key_type, epoch_unit),
-                _decode_binary_fields(item, dtype.item_type, epoch_unit),
+                _decode_binary_fields(key, dtype.key_type, times, (*path, "{key}")),
+                _decode_binary_fields(item, dtype.item_type, times, (*path, "{value}")),
             )
             for key, item in pairs
         ]
-    if pa.types.is_timestamp(dtype) or pa.types.is_date(dtype):
-        # Arrow interprets bare integers in the physical unit of the field.
-        # Apply the same epoch rules as a top-level CLI feature first.
-        import pandas as pd
-
-        kind = "timestamp" if pa.types.is_timestamp(dtype) else "date"
-        text = _timestamp_texts([value], epoch_unit, kind)[0]
-        if kind == "date":
-            return date.fromisoformat(text[:10])
-        return pd.Timestamp(text)
+    if pa.types.is_timestamp(dtype):
+        return times.add(path, "timestamp", value)
+    if pa.types.is_date(dtype):
+        return times.add(path, "date", value)
     if pa.types.is_decimal(dtype):
         return Decimal(_written(value))
     return value
+
+
+class _NestedTimes:
+    """The times and dates inside the nested values of one column, read as a top-level column of their type is.
+
+    The epoch unit is guessed from all the numbers of one field, and text must be ISO 8601.
+    """
+
+    def __init__(self) -> None:
+        self._values: dict[tuple, list[Any]] = {}
+        self._kinds: dict[tuple, str] = {}
+
+    def __bool__(self) -> bool:
+        return bool(self._values)
+
+    def add(self, path: tuple, kind: str, value: Any) -> _TimeSlot:
+        """Hold `value`, a time or date of the field at `path`, and return its place."""
+        values = self._values.setdefault(path, [])
+        self._kinds[path] = kind
+        values.append(value)
+        return _TimeSlot(path, len(values) - 1)
+
+    def fill(self, cells: list[Any], epoch_unit: str | None) -> list[Any]:
+        """`cells` with each held value converted in its place."""
+        import pandas as pd  # noqa: PLC0415 - pandas import cost is high
+
+        converted = {}
+        for path, values in self._values.items():
+            column = _as_feature_type(
+                pd.Series(values, dtype=object), self._kinds[path], epoch_unit
+            )
+            if column.dtype.kind == "M":
+                # As `_python_value` gives each: naive UTC in microseconds, None for NaT.
+                micros = column.dt.floor("us").to_numpy(dtype="datetime64[us]")
+                converted[path] = micros.tolist()
+            else:
+                converted[path] = [_python_value(item) for item in column.tolist()]
+
+        def put(value: Any) -> Any:
+            if isinstance(value, _TimeSlot):
+                return converted[value.path][value.index]
+            if isinstance(value, dict):
+                return {key: put(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [put(item) for item in value]
+            if isinstance(value, tuple):
+                return tuple(put(item) for item in value)
+            return value
+
+        return [put(cell) for cell in cells]
+
+
+class _TimeSlot:
+    """The place of a nested time or date in the values `_NestedTimes` holds."""
+
+    __slots__ = ("index", "path")
+
+    def __init__(self, path: tuple, index: int) -> None:
+        self.path = path
+        self.index = index
 
 
 def _array_values(value: Any) -> list:

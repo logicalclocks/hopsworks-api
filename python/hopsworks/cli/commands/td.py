@@ -241,7 +241,11 @@ def td_read(
 @click.argument("feature_view")
 @click.argument("fv_version", type=int)
 @click.option(
-    "--td-version", "td_version", type=int, help="Specific TD version to delete."
+    "--td-version",
+    "td_version",
+    # The SDK reads version 0 as no version and deletes every training dataset.
+    type=click.IntRange(min=1),
+    help="Specific TD version to delete.",
 )
 @click.option("--yes", is_flag=True, help="Skip confirmation prompt.")
 @click.pass_context

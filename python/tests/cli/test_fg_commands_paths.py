@@ -744,6 +744,52 @@ def test_insert_into_a_kafka_group_hands_aware_times_inside_arrow_structs(
         )
 
 
+@pytest.mark.parametrize("library", ["fastavro", "avro"])
+def test_derive_into_a_kafka_group_hands_aware_times_inside_numpy_time_arrays(
+    mock_project, monkeypatch, library
+):
+    """A read returns an array<timestamp> cell as a NumPy time array, whose list the SDK would take as naive times."""
+    from hsfs.engine import python
+
+    base = _fg(name="txn")
+    fs = _groups(mock_project, {"txn": base})
+    derived = _fg(name="enriched", stream=True)
+    derived.insert.return_value = (None, None)
+    fs.create_feature_group.return_value = derived
+    times = pa.array([[datetime(2024, 1, 2, 10), None]], pa.list_(pa.timestamp("us")))
+    read = pa.table({"id": [1], "values": times}).to_pandas()
+    # pandas 2 keeps the microseconds, pandas 1 reads nanoseconds.
+    assert read["values"].iloc[0].dtype.kind == "M"
+    base.select_all.return_value.read.return_value = read
+    result = invoke("fg", "derive", "enriched", "--base", "txn", "--primary-key", "id")
+    assert result.exit_code == 0, result.output
+    frame = derived.insert.call_args.args[0]
+    assert list(frame["values"]) == [_UTC_TIMES]
+    schema = _avro_schema("array<timestamp>")
+    writer = _avro_writer(library, schema, monkeypatch)
+    fastavro = pytest.importorskip("fastavro")
+    for row in python.Engine._iter_dataframe_rows(frame):
+        stream = io.BytesIO()
+        writer(row["values"], stream)
+        stream.seek(0)
+        assert fastavro.schemaless_reader(stream, fastavro.parse_schema(schema)) == (
+            _UTC_TIMES
+        )
+
+
+def test_kafka_rows_read_numpy_times_in_microseconds_and_leave_numpy_days():
+    from hopsworks.cli.commands import fg as fg_cmd
+
+    times = np.array(["2024-01-02T10:00:00.123456789"], dtype="datetime64[ns]")
+    days = np.array(["2024-01-02"], dtype="datetime64[D]")
+    rows = fg_cmd._kafka_rows(pd.DataFrame({"times": [times], "days": [days]}))
+    assert rows["times"].iloc[0] == [
+        datetime(2024, 1, 2, 10, 0, 0, 123456, tzinfo=timezone.utc)
+    ]
+    # The list of a NumPy day array holds dates, which the SDK writes as they are.
+    assert rows["days"].iloc[0] is days
+
+
 def test_insert_into_an_online_iceberg_group_writes_each_store_from_its_own_rows(fg):
     """PyIceberg takes the naive times of the offline table, and Kafka the aware ones, so each store gets its own rows."""
     fg.online_enabled, fg.time_travel_format = True, "ICEBERG"
@@ -1247,6 +1293,35 @@ def test_csv_binary_inside_a_struct_and_map(fg, tmp_path):
     assert result.exit_code == 0, result.output
     restored = fg.insert.call_args.args[0]["details"]
     assert pa.array(restored, type=field).to_pylist() == cells
+
+
+def test_times_beside_a_binary_field_guess_their_epoch_unit_per_field(fg):
+    """As in a time column, the unit comes from every number of the field, not from each value."""
+    fg.columns = [Feature("details", "struct<at:timestamp,seen:timestamp,raw:binary>")]
+    # Offline, the group takes the naive UTC times its table holds.
+    fg.online_enabled = False
+    fg.insert.return_value = (None, None)
+    rows = [
+        {"details": {"at": 86400000, "seen": 86400, "raw": [1]}},
+        {"details": {"at": 1767225600000, "seen": 1767225600, "raw": [2]}},
+    ]
+    result = invoke("fg", "insert", "txn", input=json.dumps(rows))
+    assert result.exit_code == 0, result.output
+    details = fg.insert.call_args.args[0]["details"].tolist()
+    expected = [datetime(1970, 1, 2), datetime(2026, 1, 1)]
+    assert [cell["at"] for cell in details] == expected
+    assert [cell["seen"] for cell in details] == expected
+    assert [cell["raw"] for cell in details] == [b"\x01", b"\x02"]
+
+
+@pytest.mark.parametrize("text", ["01/02/2024", "now", "Jan 2 2024 10:00"])
+def test_times_beside_a_binary_field_must_be_iso_8601(fg, text):
+    fg.columns = [Feature("details", "struct<at:timestamp,raw:binary>")]
+    rows = [{"details": {"at": text, "raw": [1]}}]
+    result = invoke("fg", "insert", "txn", input=json.dumps(rows))
+    assert result.exit_code == 1
+    assert f"{text!r} is not an ISO 8601 timestamp" in result.output
+    fg.insert.assert_not_called()
 
 
 def test_csv_double_column_preserves_precision_and_rejects_late_overflow(fg, tmp_path):

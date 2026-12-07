@@ -1251,8 +1251,11 @@ def delete_assets(
         found.append(fg)
     recorded = semantic_outputs(doc)
     services = _created_services(recorded) if whole_layer else {}
+    app_jobs = {name for name in job_names if ("app", name) in recorded}
+    if not whole_layer:
+        _check_app_jobs(project, app_jobs)
     # Apps are backed by jobs. Handle a name recorded in both lists only as an app.
-    job_names = [name for name in job_names if ("app", name) not in recorded]
+    job_names = [name for name in job_names if name not in app_jobs]
     if check is not None:
         for service_kind, name in services:
             check(service_kind, name)
@@ -1277,6 +1280,24 @@ def delete_assets(
     for fg in found:
         fg.delete()
         output.success(f"✓ Deleted feature group {fg.name} v{fg.version}")
+
+
+def _check_app_jobs(project: Any, names: set[str]) -> None:
+    """Refuse, before anything is deleted, to delete a job that runs an app the layer recorded.
+
+    The app is deleted with its whole layer, or by hand, and its job goes with it.
+    A job of its name found once the app is gone could be a replacement app's, so it is never looked up.
+    """
+    for name in sorted(names):
+        if project.get_app_api().get_app(name) is not None:
+            raise click.ClickException(
+                f"Kept job {name}: it runs the app {name} this layer recorded. "
+                "The server deletes apps by name, so it could delete a replacement. "
+                f"Verify ownership and remove the app separately (hops app delete {name}). "
+                "Nothing was deleted."
+            )
+    for name in sorted(names):
+        output.info(f"job {name}: gone with the app this layer recorded")
 
 
 def delete_layer(

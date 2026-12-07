@@ -403,12 +403,26 @@ class _PeerCheckout:
     def remote_branches(self) -> tuple[str, dict[str, str]]:
         from hopsworks.cli import teardown
 
+        origin = teardown._git(self.root, "remote", "get-url", "origin").stdout.strip()
+        repository = teardown.git_repository(origin) if origin else None
         result = teardown._git(
-            self.root, "ls-remote", "--symref", "origin", "HEAD", "refs/heads/hops/*"
+            self.root,
+            "ls-remote",
+            "--symref",
+            "origin",
+            "HEAD",
+            "refs/heads/hops/*",
+            # Sign in to GitHub through gh, as the other remote operations of cleanup do.
+            host=repository[0] if repository else None,
         )
         if result.returncode:
+            errors = result.stderr.strip().splitlines()
+            reason = errors[-1] if errors else f"git exited with {result.returncode}"
             raise click.ClickException(
-                "Cannot verify the peer manifests on origin. Check access to the repository and retry cleanup."
+                f"Cannot verify the peer manifests on origin: {reason}. "
+                "Cleanup reads them to keep what other systems use. Check access to the "
+                "repository and retry cleanup; without --assets, hops factory system delete "
+                "removes only the registry entry."
             )
         default = "main"
         heads = {}
@@ -437,7 +451,8 @@ class _PeerCheckout:
             if _git_lines(self.root, "cat-file", "-t", commit) != ["commit"]:
                 raise click.ClickException(
                     f"The current origin revision for {directory.name} is missing locally. "
-                    "Run git fetch origin and retry cleanup."
+                    # A single-branch clone fetches only its own branch.
+                    'Run git fetch origin "+refs/heads/*:refs/remotes/origin/*" and retry cleanup.'
                 )
 
         # A local-only branch can contain a peer's latest build. A divergent

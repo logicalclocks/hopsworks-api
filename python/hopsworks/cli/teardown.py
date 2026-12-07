@@ -1439,6 +1439,9 @@ def _github(host: str, method: str, route: str) -> tuple[int, Any]:
     return response.status_code, response.json() if response.content else None
 
 
+_GIT_TIMEOUT_SECONDS = 120
+
+
 def _git(
     directory: Path | None, *args: str, host: str | None = None
 ) -> subprocess.CompletedProcess:
@@ -1455,16 +1458,26 @@ def _git(
         if host and shutil.which("gh") and _github_host(host)
         else []
     )
-    return subprocess.run(
-        ["git", *helper, *args],
-        cwd=directory if directory and directory.is_dir() else None,
-        capture_output=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=120,
-        check=False,
-        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-    )
+    command = ["git", *helper, *args]
+    try:
+        return subprocess.run(
+            command,
+            cwd=directory if directory and directory.is_dir() else None,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_GIT_TIMEOUT_SECONDS,
+            check=False,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        )
+    except subprocess.TimeoutExpired:
+        # Fail as git does, so each caller reports it as it reports git's own errors.
+        return subprocess.CompletedProcess(
+            command,
+            returncode=1,
+            stdout="",
+            stderr=f"git did not finish within {_GIT_TIMEOUT_SECONDS} seconds",
+        )
 
 
 def _peer_branches(

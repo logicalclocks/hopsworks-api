@@ -11,6 +11,7 @@ from __future__ import annotations
 import builtins
 import codecs
 import contextlib
+import errno
 import functools
 import io
 import json
@@ -559,9 +560,10 @@ def _write_frame_csv(frame: Any, path: Path | TextIO) -> None:
     import numpy as np
     import pandas as pd
 
+    # By position: a read can return columns of one name.
     nested_columns = [
-        name
-        for name, series in frame.items()
+        position
+        for position, (_, series) in enumerate(frame.items())
         if _is_arrow_nested(series.dtype)
         or (
             series.dtype == object
@@ -584,12 +586,14 @@ def _write_frame_csv(frame: Any, path: Path | TextIO) -> None:
             ).handle
         for offset in range(0, max(1, len(frame)), _CHUNK_ROWS):
             chunk = frame.iloc[offset : offset + _CHUNK_ROWS].copy(deep=False)
-            for name in nested_columns:
+            for position in nested_columns:
                 values = [
                     _nested_json(value, list) if isinstance(value, nested) else value
-                    for value in chunk[name]
+                    for value in chunk.iloc[:, position]
                 ]
-                chunk[name] = pd.Series(values, dtype=object, index=chunk.index)
+                chunk.isetitem(
+                    position, pd.Series(values, dtype=object, index=chunk.index)
+                )
             chunk.to_csv(stream, index=False, header=offset == 0)
 
 
@@ -764,6 +768,9 @@ class _LocalExportBuffer(io.BufferedIOBase):
             self._overflow.write(view[keep:])
         return len(view)
 
+    def size(self) -> int:
+        return max(self._overflow.seek(0, os.SEEK_END), self._prefix.getbuffer().nbytes)
+
     def copy_to(self, target):
         target.write(self._prefix.getbuffer())
         size = self._overflow.seek(0, os.SEEK_END)
@@ -791,8 +798,39 @@ def _buffered_overwrite(destination: Path, suffix: str):
             )
         yield stream
         stream.flush()
+        _check_room(destination, buffer.size())
         with destination.open("wb") as target:
             buffer.copy_to(target)
+
+
+def _check_room(destination: Path, size: int) -> None:
+    """Refuse an overwrite of `destination` by `size` bytes that the disk or the file size limit cannot hold, while the file is still intact.
+
+    A file written over in place is truncated first, so a write that fails afterwards would leave only part of the new export.
+    """
+    old_size = destination.stat().st_size
+    if size <= old_size:
+        return
+    try:
+        import resource
+    except ImportError:  # Windows
+        pass
+    else:
+        limit, _ = resource.getrlimit(resource.RLIMIT_FSIZE)
+        if limit != resource.RLIM_INFINITY and size > limit:
+            raise OSError(
+                errno.EFBIG,
+                f"The export is {size} bytes, over this process's file size limit of {limit} bytes. "
+                f"{destination} is unchanged",
+            )
+    usage = shutil.disk_usage(destination.parent)
+    # A filesystem that reports no capacity, as some FUSE mounts do, cannot be checked.
+    if usage.total and usage.free + old_size < size:
+        raise OSError(
+            errno.ENOSPC,
+            f"The export is {size} bytes, and the disk has room for {usage.free + old_size} bytes in its place. "
+            f"{destination} is unchanged",
+        )
 
 
 @contextlib.contextmanager

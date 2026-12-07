@@ -8,6 +8,7 @@ import json
 import os
 import stat
 from decimal import Decimal
+from types import SimpleNamespace
 
 import click
 import fsspec
@@ -189,6 +190,74 @@ def test_overwrite_supports_seeks_across_the_memory_limit(tmp_path, monkeypatch)
         staged.write(b"z")
         staged.seek(0)
     assert dest.read_bytes() == b"\x00" * 5 + b"12345abz"
+
+
+def _disk(free: int, total: int = 10**12):
+    usage = SimpleNamespace(total=total, used=total - free, free=free)
+    return lambda path: usage
+
+
+@pytest.mark.parametrize("suffix", [".csv", ".json", ".parquet"])
+def test_an_overwrite_the_disk_cannot_hold_keeps_the_previous_file(
+    tmp_path, monkeypatch, suffix
+):
+    """A file written over in place is truncated first, so the room is checked while it is intact."""
+    path = tmp_path / f"existing{suffix}"
+    path.write_bytes(b"previous")
+    monkeypatch.setattr(output.shutil, "disk_usage", _disk(free=16))
+    frame = pd.DataFrame({"n": range(1000)})
+    with pytest.raises(click.ClickException, match="is unchanged"):
+        output.write_dataframe(frame, str(path))
+    assert path.read_bytes() == b"previous"
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_an_overwrite_over_the_file_size_limit_keeps_the_previous_file(
+    tmp_path, monkeypatch
+):
+    resource = pytest.importorskip("resource")
+    path = tmp_path / "existing.csv"
+    path.write_bytes(b"previous")
+    monkeypatch.setattr(
+        resource, "getrlimit", lambda kind: (64, resource.RLIM_INFINITY)
+    )
+    with pytest.raises(click.ClickException, match="file size limit of 64 bytes"):
+        output.write_dataframe(pd.DataFrame({"n": range(1000)}), str(path))
+    assert path.read_bytes() == b"previous"
+
+
+@pytest.mark.parametrize(
+    ("previous", "disk"),
+    [
+        # The new export takes no more room than the file it replaces.
+        (b"x" * 10_000, _disk(free=0)),
+        # A filesystem that reports no capacity, as some FUSE mounts do.
+        (b"previous", _disk(free=0, total=0)),
+    ],
+    ids=["no-larger", "unknown-capacity"],
+)
+def test_an_overwrite_is_written_where_the_room_is_known_or_not_needed(
+    tmp_path, monkeypatch, previous, disk
+):
+    path = tmp_path / "existing.csv"
+    path.write_bytes(previous)
+    monkeypatch.setattr(output.shutil, "disk_usage", disk)
+    output.write_dataframe(pd.DataFrame({"n": [1, 2]}), str(path))
+    assert path.read_text().splitlines() == ["n", "1", "2"]
+
+
+@pytest.mark.parametrize("rows", [2, 3])
+def test_a_csv_export_writes_the_nested_cells_of_columns_of_one_name(tmp_path, rows):
+    frame = pd.DataFrame(
+        [[n, [n, n + 1], n * 10] for n in range(rows)], columns=["v", "v", "w"]
+    )
+    path = tmp_path / "out.csv"
+    output.write_dataframe(frame, str(path))
+    with path.open(newline="") as stream:
+        assert list(csv.reader(stream)) == [
+            ["v", "v", "w"],
+            *([str(n), f"[{n},{n + 1}]", str(n * 10)] for n in range(rows)),
+        ]
 
 
 @pytest.mark.skipif(not hasattr(os, "setxattr"), reason="needs extended attributes")
