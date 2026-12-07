@@ -515,6 +515,40 @@ class TestPollDeploymentStatus:
             )
         assert deployment.get_state.call_count == 1
 
+    def test_timeout_names_the_last_status_and_condition_reason(self, mocker):
+        eng = serving_engine.ServingEngine.__new__(serving_engine.ServingEngine)
+        mocker.patch("time.sleep")
+        eng._get_available_instances = mocker.Mock(return_value=0)
+        reason = "Project quota exceeded: this deployment needs 2.35 CPU cores but only 0.19 are free"
+        deployment = mocker.Mock()
+        deployment.get_state.return_value = mocker.Mock(
+            status=PREDICTOR_STATE.STATUS_STARTING,
+            condition=mocker.Mock(reason=reason),
+        )
+
+        with pytest.raises(ModelServingException) as exc:
+            eng._poll_deployment_status(deployment, PREDICTOR_STATE.STATUS_RUNNING, 10)
+        assert str(exc.value).startswith(
+            f"Deployment is still {PREDICTOR_STATE.STATUS_STARTING}: {reason}. "
+        )
+        assert "has not reached the desired status" in str(exc.value)
+
+    def test_timeout_without_a_condition_names_the_last_status(self, mocker):
+        eng = serving_engine.ServingEngine.__new__(serving_engine.ServingEngine)
+        mocker.patch("time.sleep")
+        eng._get_available_instances = mocker.Mock(return_value=0)
+        deployment = mocker.Mock()
+        deployment.get_state.return_value = mocker.Mock(
+            status=PREDICTOR_STATE.STATUS_STARTING, condition=None
+        )
+
+        with pytest.raises(ModelServingException) as exc:
+            eng._poll_deployment_status(deployment, PREDICTOR_STATE.STATUS_RUNNING, 10)
+        assert str(exc.value).startswith(
+            f"Deployment is still {PREDICTOR_STATE.STATUS_STARTING}. "
+        )
+        assert "has not reached the desired status" in str(exc.value)
+
 
 class TestSchemaPublishing:
     """The stub and the content-addressed schema file are in place before the PUT."""
@@ -1762,3 +1796,42 @@ def test_dropped_scaling_fields_names_what_an_older_backend_left_out():
     )
     assert _dropped_scaling_fields(None, {}) == []
     assert _dropped_scaling_fields(sent, None) == []
+
+
+class TestRestartNotice:
+    """A save or rollback the backend had to restart for warns with the backend's notice."""
+
+    NOTICE = "The deployment restarts: the project's compute quota has no room."
+
+    def _engine(self, mocker, notice):
+        eng = serving_engine.ServingEngine.__new__(serving_engine.ServingEngine)
+        eng._serving_api = mocker.Mock()
+
+        def answer(deployment_instance, *args):
+            deployment_instance._notice = notice
+            return deployment_instance
+
+        eng._serving_api._put.side_effect = answer
+        eng._serving_api._rollback.side_effect = answer
+        return eng
+
+    @staticmethod
+    def _deployment():
+        import types
+
+        return types.SimpleNamespace(predictor=None, transformer=None, _notice=None)
+
+    def test_a_save_that_restarted_warns_with_the_notice(self, mocker):
+        eng = self._engine(mocker, self.NOTICE)
+
+        with pytest.warns(UserWarning, match="The deployment restarts") as warned:
+            eng._put_and_check(self._deployment())
+
+        assert [str(w.message) for w in warned] == [self.NOTICE]
+        assert warned[0].filename == __file__
+
+    def test_a_rollback_that_restarted_warns_with_the_notice(self, mocker):
+        eng = self._engine(mocker, self.NOTICE)
+
+        with pytest.warns(UserWarning, match="The deployment restarts"):
+            eng._rollback_and_check(self._deployment(), 1)

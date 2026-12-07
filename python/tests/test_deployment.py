@@ -2385,6 +2385,24 @@ class TestDeployment:
             model_server=p_json["model_server"],
         )
 
+    def test_update_from_response_json_keeps_the_notice_of_the_write(
+        self, mocker, backend_fixtures
+    ):
+        # Arrange
+        self._mock_deployment_deserialization(mocker)
+        d = deployment.Deployment.from_response_json(
+            self._serving_json(backend_fixtures, "ns")
+        )
+        restarted = self._serving_json(backend_fixtures, "ns")
+        restarted["notice"] = "The deployment restarts."
+
+        # Act and assert: set by a write that restarted, cleared by the next answer without one
+        assert d._notice is None
+        d.update_from_response_json(restarted)
+        assert d._notice == "The deployment restarts."
+        d.update_from_response_json(self._serving_json(backend_fixtures, "ns"))
+        assert d._notice is None
+
     def _mock_deployment_deserialization(self, mocker):
         mocker.patch(
             "hopsworks_common.client._get_serving_num_instances_limits",
