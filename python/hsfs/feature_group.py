@@ -72,6 +72,7 @@ from hsfs.core import (
     feature_store_api,
     great_expectation_engine,
     job_api,
+    kafka_engine,
     online_ingestion,
     online_ingestion_api,
     partition_transforms,
@@ -4931,8 +4932,9 @@ class FeatureGroup(FeatureGroupBase):
             Note that the first call to `multi_part_insert` initiates the context and be sure to finalize it.
             The `finalize_multi_part_insert` is a blocking call that returns once all rows have been transmitted.
         """
+        # Cleared only once the flush succeeds, so that a failed or interrupted one can be retried.
         if self._kafka_producer is not None:
-            self._kafka_producer.flush()
+            kafka_engine._flush_producer(self._kafka_producer)
             self._kafka_producer = None
         self._feature_writers = None
         self._writer = None

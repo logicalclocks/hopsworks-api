@@ -38,6 +38,7 @@ from .agui import RunStream, _resume_answer, _to_chat_request
 from .context import HandlerContext, Interrupted, _question_fingerprint
 from .evaluation import RunVerifier, env_eval_mode, parse_baggage
 from .evaluation import active as eval_active
+from .limits import _RequestSizeLimit, _resolve_limits
 from .memory import TURN_ABANDONED, TURN_CLOSED, ChatMemory, MemoryEraseError
 from .memory_config import memory_from_env
 from .models import (
@@ -137,6 +138,7 @@ class AgentApp(FastAPI):
         input_media_types: list[str] | None = None,
         output_media_types: list[str] | None = None,
         platform_skills: Sequence[str] | None = None,
+        attachment_limits: dict[str, int] | None = None,
         **fastapi_kwargs: Any,
     ):
         super().__init__(title=name, description=description, **fastapi_kwargs)
@@ -159,6 +161,9 @@ class AgentApp(FastAPI):
         self._public_url = public_url
         self._fetch_urls = [h.lower() for h in fetch_urls or []]
         self._input_media_types = input_media_types
+        # How much one message may carry: published in the manifest for every
+        # client to read, and the request size enforced at the door. See limits.py.
+        self._attachment_limits = _resolve_limits(attachment_limits)
         self._output_media_types = output_media_types
         # Set when the pod was told to stop: /ready says so, and turns still
         # running get the drain window to finish (see _drain). The window is
@@ -320,6 +325,12 @@ class AgentApp(FastAPI):
             from .autoevents import install_auto_tool_events
 
             self._auto_tool_events = install_auto_tool_events(self.tracer_provider)
+
+        # Added before CORS so CORS wraps it: a refusal for size still carries
+        # the headers a browser needs to read it.
+        self.add_middleware(
+            _RequestSizeLimit, max_bytes=self._attachment_limits["max_request_bytes"]
+        )
 
         if allow_cors:
             self.add_middleware(
@@ -520,6 +531,10 @@ class AgentApp(FastAPI):
             "attachments": any(m != "text" for m in self._input_modalities),
             "input_modalities": self._input_modalities,
             "output_modalities": self._output_modalities,
+            # How many files a message may attach and how large; a client
+            # refuses a file by these before sending it. Absent means an SDK
+            # that declared none and enforced none.
+            "attachment_limits": dict(self._attachment_limits),
             "citations": False,
             "tool_events": self._tool_events,
             # a structure graph is available to visualize the agent

@@ -80,7 +80,8 @@ python = [
     "pyiceberg>=0.11.0,<0.13.0",
     "httpx<=0.28.1",
     # ModelServing.get_workload_llm_client in jobs, notebooks and apps, whose images install this extra.
-    "openai>=1.55.3,<4",
+    # Below 3 because the python-feature-pipeline image installs auto-ontology-server on top of it, which requires openai<3.
+    "openai>=1.55.3,<3",
 ]
 sqlalchemy-1 = [
     "pandas<2.2.0; python_version < '3.13'",

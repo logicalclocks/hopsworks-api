@@ -316,17 +316,22 @@ class TestSyncHandlersOffTheLoop:
         # blocking model call. Run inline it holds the event loop for the whole
         # turn: other conversations wait, and so does the liveness probe --
         # which on timing out restarts the pod mid-chat.
-        import time
+        import threading
 
         import httpx
 
         app = AgentApp(tracing=False, memory=None)
         events = []
+        started = threading.Event()
+        answered = threading.Event()
 
         @app.chat
         def chat(request):
             events.append("chat-start")
-            time.sleep(0.1)
+            started.set()
+            # Off the loop, the health check is answered while the handler waits.
+            # Inline, it cannot be, and the wait runs out first.
+            answered.wait(5)
             events.append("chat-end")
             return "hello"
 
@@ -336,8 +341,10 @@ class TestSyncHandlersOffTheLoop:
             ) as client:
 
                 async def health():
+                    await asyncio.to_thread(started.wait, 5)
                     await client.get("/health")
                     events.append("health")
+                    answered.set()
 
                 await asyncio.gather(
                     client.post("/v1/chat", json=make_request("q")), health()

@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import contextlib
 import json
+import keyword
+import logging
 import time
 import warnings
 from datetime import datetime, timezone
@@ -25,6 +27,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from hopsworks_common import client
 from hopsworks_common.client.exceptions import FeatureStoreException
+from hopsworks_common.core import native
 from hopsworks_common.core.constants import (
     HAS_AVRO,
     HAS_CONFLUENT_KAFKA,
@@ -33,7 +36,7 @@ from hopsworks_common.core.constants import (
     HAS_PANDAS,
     avro_not_installed_message,
 )
-from hopsworks_common.decorators import _uses_confluent_kafka
+from hopsworks_common.decorators import _uses_confluent_kafka, _uses_pyarrow
 from hsfs.core import online_ingestion, online_ingestion_api, storage_connector_api
 from tqdm import tqdm
 
@@ -62,9 +65,15 @@ elif HAS_AVRO:
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
+    import polars as pl
+    import pyarrow as pa
+    from hopsworks_common import _native as hopsworks_native
     from hsfs.feature_group import ExternalFeatureGroup, FeatureGroup
+
+
+_logger = logging.getLogger(__name__)
 
 
 # region Storage header
@@ -109,7 +118,8 @@ def _get_kafka_resources(
     Producer, dict[str, bytes], dict[str, Callable[..., bytes]], Callable[..., bytes] :
 ]:
     # this function is a caching wrapper around _init_kafka_resources
-    if feature_group._multi_part_insert and feature_group._kafka_producer:
+    # `is not None`: a producer with an empty queue has a length of 0.
+    if feature_group._multi_part_insert and feature_group._kafka_producer is not None:
         return (
             feature_group._kafka_producer,
             feature_group._kafka_headers,
@@ -137,7 +147,9 @@ def _init_kafka_resources(
 ]:
     # setup kafka producer
     producer = _init_kafka_producer(
-        feature_group.feature_store_id, offline_write_options
+        feature_group.feature_store_id,
+        offline_write_options,
+        topic_name=feature_group._online_topic_name,
     )
     # setup headers
     headers = _get_headers(
@@ -272,9 +284,15 @@ def _wait_for_online_ingestion(
 def _init_kafka_producer(
     feature_store_id: int,
     offline_write_options: dict[str, Any],
-) -> Producer:
-    # setup kafka producer
-    return Producer(_get_kafka_config(feature_store_id, offline_write_options))
+    topic_name: str | None = None,
+) -> Producer | hopsworks_native.KafkaProducer:
+    """The producer of a write to `topic_name`: hopsworks-native's where it can produce, else confluent-kafka's."""
+    config = _get_kafka_config(feature_store_id, offline_write_options)
+    if topic_name is not None:
+        producer = _native_producer(config, topic_name)
+        if producer is not None:
+            return producer
+    return Producer(config)
 
 
 def _get_watermark_offsets(
@@ -413,7 +431,7 @@ def _kafka_get_offsets_for_times(
 
 
 def _kafka_produce(
-    producer: Producer,
+    producer: Producer | hopsworks_native.KafkaProducer,
     key: str,
     encoded_row: bytes,
     topic_name: str,
@@ -421,6 +439,11 @@ def _kafka_produce(
     acked: callable,
     debug_kafka: bool = False,
 ) -> None:
+    if _is_native_producer(producer):
+        # It produces to the topic it was created for, `topic_name`, and counts deliveries itself.
+        with _native_delivery_errors(), native._bug_report("produce"):
+            producer.produce(key, encoded_row, headers)
+        return
     while True:
         # if BufferError is thrown, we can be sure, message hasn't been send so we retry
         try:
@@ -492,6 +515,408 @@ def _encode_row(complex_feature_writers, writer, row):
     with BytesIO() as outf:
         writer(row, outf)
         return outf.getvalue()
+
+
+# region Native encoding and producer
+# hopsworks-native encodes the rows of a write in Rust, byte for byte as `_encode_row` does, and
+# keys them as `_produce_row_kafka` does. Its producer sends them with the headers of the write,
+# through the librdkafka it carries, configured as confluent-kafka's producer would be.
+
+
+def _prepare_native_rows(
+    feature_group: FeatureGroup | ExternalFeatureGroup,
+    dataframe: pd.DataFrame | pl.DataFrame,
+    primary_key_only: bool = False,
+) -> hopsworks_native.EncodedRows | None:
+    """Every row of `dataframe`, validated by hopsworks-native and encoded as its producer or `_encoded_row_pairs` takes them.
+
+    With `primary_key_only`, every field but the primary key is null, as in an online delete tombstone.
+    Returns `None` when the rows have to go through `_encode_row` instead: hopsworks-native is not installed, `HOPSWORKS_DISABLE_NATIVE` is set, or the data is outside what it reproduces exactly.
+    Every row is validated before this returns, so a caller can fall back without producing a row twice.
+    """
+    hopsworks_native = native._module("encode")
+    if hopsworks_native is None:
+        return None
+    table = _dataframe_to_arrow(feature_group, dataframe, primary_key_only)
+    if table is None:
+        return None
+    try:
+        with native._bug_report("encode"):
+            return hopsworks_native.encode_rows(
+                table,
+                feature_group.avro_schema,
+                feature_group.primary_key,
+                feature_group.get_complex_features(),
+            )
+    except hopsworks_native.UnsupportedByRust as e:
+        _logger.debug("Encoding the rows with fastavro: %s", e)
+        return None
+
+
+def _encoded_row_pairs(
+    rows: hopsworks_native.EncodedRows,
+) -> Iterator[tuple[bytes, str]]:
+    """The Avro payload and the Kafka key of every row of `rows`, which are encoded as they are taken."""
+    with native._bug_report("encode"):
+        for payloads, keys in rows:
+            yield from zip(payloads, keys, strict=True)
+
+
+def _native_rows(
+    feature_group: FeatureGroup | ExternalFeatureGroup,
+    dataframe: pd.DataFrame | pl.DataFrame,
+    primary_key_only: bool = False,
+) -> Iterator[tuple[bytes, str]] | None:
+    """The Avro payload and the Kafka key of every row of `dataframe`, encoded by hopsworks-native, or `None` as `_prepare_native_rows` returns it."""
+    rows = _prepare_native_rows(feature_group, dataframe, primary_key_only)
+    return None if rows is None else _encoded_row_pairs(rows)
+
+
+def _native_producer(
+    config: dict[str, Any], topic_name: str
+) -> hopsworks_native.KafkaProducer | None:
+    """hopsworks-native's producer for `topic_name` with `config`.
+
+    Returns `None` when confluent-kafka has to produce instead: hopsworks-native is not installed, `HOPSWORKS_DISABLE_NATIVE` turns its producer off, it has no producer on this platform (Windows), or `config` is one it cannot apply, such as a Python callback.
+    """
+    hopsworks_native = native._module("produce")
+    if hopsworks_native is None or not hasattr(hopsworks_native, "KafkaProducer"):
+        return None
+    try:
+        with native._bug_report("produce"):
+            return hopsworks_native.KafkaProducer(config, topic_name)
+    except hopsworks_native.UnsupportedByRust as e:
+        _logger.debug("Producing with confluent-kafka: %s", e)
+        return None
+
+
+def _is_native_producer(producer: Any) -> bool:
+    # By the type's module: `HOPSWORKS_DISABLE_NATIVE` can be set after the producer of a multi-part insert was made.
+    return type(producer).__module__ == "hopsworks_common._native"
+
+
+@contextlib.contextmanager
+def _native_delivery_errors(progress_bar: tqdm | None = None):
+    """Raise a row hopsworks-native's producer did not deliver as `_delivery_error` reports one of confluent-kafka's, and a row it refused as confluent-kafka's `produce` raises it."""
+    from hopsworks_common import _native as hopsworks_native
+
+    try:
+        yield
+    except (
+        hopsworks_native.KafkaDeliveryError,
+        hopsworks_native.KafkaRefusedError,
+    ) as e:
+        if progress_bar is not None:
+            progress_bar.colour = "RED"
+        message, code = e.args
+        if code is None or not HAS_CONFLUENT_KAFKA:
+            raise FeatureStoreException(message) from e
+        if isinstance(e, hopsworks_native.KafkaRefusedError):
+            # confluent-kafka's `produce` raises a row it refuses itself, not through `_delivery_error`.
+            raise KafkaException(KafkaError(code, message)) from e
+        # As `_delivery_error`, so that a caller branching on the error code still can.
+        raise FeatureStoreException(message) from KafkaException(KafkaError(code))
+
+
+def _progress_callback(progress_bar: tqdm | None) -> Callable[[int], None] | None:
+    if progress_bar is None:
+        return None
+    return lambda delivered: progress_bar.update(delivered - progress_bar.n)
+
+
+def _produce_native_rows(
+    producer: hopsworks_native.KafkaProducer,
+    rows: hopsworks_native.EncodedRows,
+    headers: dict[str, bytes],
+    offline_row_headers: dict[str, bytes] | None,
+    online_flags: list[bool] | None,
+    progress_bar: tqdm | None,
+) -> None:
+    """Produce `rows` with hopsworks-native's producer, as the row loop of `_write_dataframe_kafka` does.
+
+    A row `online_flags` marks false gets `offline_row_headers`, or is left out when they are `None`.
+    Returns once the rows are queued; `_flush_producer` waits for their delivery.
+    """
+    online_rows = (
+        None if online_flags is None else np.asarray(online_flags, dtype=bool).tobytes()
+    )
+    # The rows are encoded as they are produced, so a panic can come from either part.
+    with _native_delivery_errors(progress_bar), native._bug_report("encode", "produce"):
+        producer.produce_rows(
+            rows,
+            headers,
+            offline_row_headers,
+            online_rows,
+            _progress_callback(progress_bar),
+        )
+
+
+def _flush_producer(
+    producer: Producer | hopsworks_native.KafkaProducer,
+    progress_bar: tqdm | None = None,
+) -> None:
+    """Wait until every row `producer` was given is delivered."""
+    if not _is_native_producer(producer):
+        producer.flush()
+        return
+    with _native_delivery_errors(progress_bar), native._bug_report("produce"):
+        producer.flush(progress=_progress_callback(progress_bar))
+
+
+@_uses_pyarrow
+def _dataframe_to_arrow(
+    feature_group: FeatureGroup | ExternalFeatureGroup,
+    dataframe: pd.DataFrame | pl.DataFrame,
+    primary_key_only: bool,
+) -> pa.Table | None:
+    """The columns of `dataframe` that `_encode_row` reads, as Arrow holding the values it is handed.
+
+    Returns `None` when pyarrow cannot convert a column, or when `PythonEngine._iter_dataframe_rows` would hand the rows over under other column names.
+    """
+    import pyarrow as pa
+
+    fields = {
+        field["name"]: field["type"]
+        for field in json.loads(feature_group.avro_schema)["fields"]
+    }
+    if any(name not in dataframe.columns for name in feature_group.primary_key):
+        # The row loop raises KeyError for it.
+        return None
+    names = feature_group.primary_key if primary_key_only else list(fields)
+    names = [name for name in names if name in dataframe.columns]
+    is_pandas = HAS_PANDAS and isinstance(dataframe, pd.DataFrame)
+    # itertuples renames columns that are not valid namedtuple fields, so `_encode_row` misses them.
+    if is_pandas and (
+        dataframe.columns.has_duplicates
+        or any(
+            not name.isidentifier() or keyword.iskeyword(name) or name.startswith("_")
+            for name in names
+        )
+    ):
+        return None
+    if is_pandas and any(
+        dataframe[name].dtype == object
+        and _is_avro_bytes(fields[name])
+        and not all(
+            isinstance(v, (bytes, bytearray)) or v is None for v in dataframe[name]
+        )
+        for name in names
+    ):
+        # fastavro refuses a str for bytes, where pyarrow would encode it.
+        return None
+    complex_features = set(feature_group.get_complex_features())
+    if is_pandas and any(
+        dataframe[name].dtype == object
+        and any(isinstance(v, np.ma.MaskedArray) for v in dataframe[name])
+        for name in names
+        if name in complex_features
+    ):
+        # pyarrow reads the data of a masked array and drops its mask, where the row loop's tolist() writes a masked element as null.
+        return None
+    try:
+        if is_pandas:
+            table = pa.Table.from_arrays(
+                [
+                    _pandas_column_to_arrow(dataframe[name], fields[name])
+                    for name in names
+                ],
+                names=names,
+            )
+        else:
+            table = dataframe.select(names).to_arrow()
+    except (pa.ArrowException, TypeError, ValueError, OverflowError) as e:
+        _logger.debug("Encoding the rows with fastavro: %s", e)
+        return None
+    if is_pandas and any(
+        dataframe[name].dtype == object
+        and not (
+            pa.types.is_null(table.column(name).type)
+            or (
+                pa.types.is_string(table.column(name).type)
+                and all(type(v) is str or v is None for v in dataframe[name])
+            )
+        )
+        for name in feature_group.primary_key
+        if name in table.column_names
+    ):
+        # The row loop keys a row with str() of the objects in the column, which pyarrow's values do not always spell back: datetimes with offsets, a date written to a date feature, or a str enum, whose str() is its name.
+        return None
+    if is_pandas and any(
+        isinstance(dataframe[name].dtype, pd.CategoricalDtype)
+        and not all(
+            type(c) in (str, int, float, bool) for c in dataframe[name].dtype.categories
+        )
+        for name in feature_group.primary_key
+    ):
+        # The same for the categories of a categorical key, such as str enums.
+        return None
+    if any(
+        pa.types.is_timestamp(_value_type(table.column(name).type))
+        and _value_type(table.column(name).type).tz is not None
+        for name in feature_group.primary_key
+        if name in table.column_names
+    ):
+        # The row loop keys a row with str() of each timestamp, whose offset is what the column's own timezone implementation computes: pytz rounds historical offsets to the minute and knows no transitions after 2037.
+        return None
+    if is_pandas and any(
+        dataframe[name].dtype == object and _arrow_map_type(fields[name]) is not None
+        for name in table.column_names
+        if name in complex_features
+    ):
+        # The map conversion takes the schema's types, so pyarrow coerces values fastavro refuses, such as bytes for a string or True for a double, and reads a list of pairs as a map.
+        return None
+    if is_pandas and any(
+        dataframe[name].dtype == object
+        and _has_exact_leaves(fields[name])
+        and not _round_trips(dataframe[name], table.column(name))
+        for name in table.column_names
+        if name in complex_features
+    ):
+        # pyarrow coerces some values inside lists, structs and maps that fastavro refuses, such as a str in a nested bytes field or 1.9 in a map of longs.
+        return None
+    if any(_has_naive_nested_timestamp(field.type) for field in table.schema):
+        # fastavro writes a datetime without a timezone in the client's local time, and the row loop leaves one inside an array or a struct as it is.
+        return None
+    if primary_key_only:
+        # An absent complex feature is an error, as it is for `_encode_complex_features`, but a delete fills it with None.
+        for name in feature_group.get_complex_features():
+            if name not in table.column_names:
+                table = table.append_column(name, pa.nulls(table.num_rows))
+    return table
+
+
+def _pandas_column_to_arrow(series: pd.Series, avro_type: Any) -> pa.Array:
+    import pyarrow as pa
+
+    # pandas 1.5 added ArrowDtype.
+    arrow_dtype = getattr(pd, "ArrowDtype", None)
+    if arrow_dtype is not None and isinstance(series.dtype, arrow_dtype):
+        # Already Arrow. Taken through Python objects, its nulls become pd.NA, which pyarrow refuses for a list or a map.
+        return pa.array(series.array)
+    map_type = _arrow_map_type(avro_type)
+    if map_type is not None:
+        return pa.array(series.tolist(), type=map_type)
+    if isinstance(series.dtype, pd.CategoricalDtype):
+        # The row loop hands over a missing category as NaN, not as None.
+        return pa.array(series.to_numpy(dtype=object), from_pandas=False)
+    if series.dtype == object and _is_avro_date(avro_type):
+        # fastavro writes the calendar date a datetime has in its own timezone, while pyarrow would
+        # convert datetimes with different offsets to UTC first. A NaN fails the conversion, and the
+        # row loop raises for it as before.
+        return pa.array(
+            [v.date() if isinstance(v, datetime) else v for v in series],
+            type=pa.date32(),
+            from_pandas=False,
+        )
+    if isinstance(series.dtype, np.dtype) and series.dtype.kind in "fO":
+        # pyarrow reads NaN as null when converting from pandas, but the row loop hands fastavro a NaN, which it writes as one.
+        return pa.array(series.to_numpy(), from_pandas=False)
+    return pa.Array.from_pandas(series)
+
+
+def _value_type(arrow_type: pa.DataType) -> pa.DataType:
+    """The type of the values, through a dictionary encoding."""
+    import pyarrow as pa
+
+    return arrow_type.value_type if pa.types.is_dictionary(arrow_type) else arrow_type
+
+
+def _has_exact_leaves(avro_type: Any) -> bool:
+    """Whether a complex feature holds ints, longs or bytes somewhere, values pyarrow may coerce on the way in."""
+    if isinstance(avro_type, list):
+        return any(_has_exact_leaves(branch) for branch in avro_type)
+    if isinstance(avro_type, str):
+        return avro_type in ("int", "long", "bytes")
+    if not isinstance(avro_type, dict):
+        return False
+    kind = avro_type.get("type")
+    if kind == "record":
+        return any(_has_exact_leaves(field["type"]) for field in avro_type["fields"])
+    if kind == "array":
+        return _has_exact_leaves(avro_type["items"])
+    if kind == "map":
+        return _has_exact_leaves(avro_type["values"])
+    return _has_exact_leaves(kind)
+
+
+def _round_trips(series: pd.Series, column: pa.ChunkedArray) -> bool:
+    """Whether pyarrow kept every value of `series` as it was."""
+    try:
+        return bool(column.to_pylist() == series.tolist())
+    except (TypeError, ValueError):
+        # A numpy array among the values, whose comparison has no single truth value.
+        return False
+
+
+def _is_avro_bytes(avro_type: Any) -> bool:
+    branches = avro_type if isinstance(avro_type, list) else [avro_type]
+    return any(
+        branch == "bytes"
+        or (
+            isinstance(branch, dict)
+            and branch.get("type") == "bytes"
+            and "logicalType" not in branch
+        )
+        for branch in branches
+    )
+
+
+def _has_naive_nested_timestamp(arrow_type: pa.DataType, nested: bool = False) -> bool:
+    import pyarrow as pa
+
+    if pa.types.is_timestamp(arrow_type):
+        return nested and arrow_type.tz is None
+    if pa.types.is_map(arrow_type):
+        return _has_naive_nested_timestamp(
+            arrow_type.key_type, True
+        ) or _has_naive_nested_timestamp(arrow_type.item_type, True)
+    if (
+        pa.types.is_list(arrow_type)
+        or pa.types.is_large_list(arrow_type)
+        or pa.types.is_fixed_size_list(arrow_type)
+    ):
+        return _has_naive_nested_timestamp(arrow_type.value_type, True)
+    if pa.types.is_struct(arrow_type):
+        return any(
+            _has_naive_nested_timestamp(field.type, True) for field in arrow_type
+        )
+    return False
+
+
+def _is_avro_date(avro_type: Any) -> bool:
+    branches = avro_type if isinstance(avro_type, list) else [avro_type]
+    return any(
+        isinstance(branch, dict) and branch.get("logicalType") == "date"
+        for branch in branches
+    )
+
+
+def _arrow_map_type(avro_type: Any) -> pa.DataType | None:
+    """The Arrow type of a map feature with primitive values, which pyarrow would infer from Python dicts as a struct."""
+    import pyarrow as pa
+
+    def non_null(branches):
+        if isinstance(branches, list) and len(branches) == 2 and "null" in branches:
+            return branches[1 - branches.index("null")]
+        return branches
+
+    map_schema = non_null(avro_type)
+    if not isinstance(map_schema, dict) or map_schema.get("type") != "map":
+        return None
+    values = non_null(map_schema["values"])
+    value_type = {
+        "boolean": pa.bool_(),
+        "int": pa.int32(),
+        "long": pa.int64(),
+        "float": pa.float32(),
+        "double": pa.float64(),
+        "string": pa.string(),
+        "bytes": pa.binary(),
+    }.get(values if isinstance(values, str) else None)
+    return None if value_type is None else pa.map_(pa.string(), value_type)
+
+
+# endregion
 
 
 def _get_kafka_config(

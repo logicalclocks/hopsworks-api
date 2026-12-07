@@ -44,6 +44,7 @@ from hsfs.core import (
     statistics_engine,
     tags_api,
     training_dataset_engine,
+    training_snapshot,
     transformation_execution_dag,
     transformation_function_engine,
 )
@@ -394,6 +395,7 @@ class FeatureViewEngine:
         extra_filter=None,
         lookback=None,
         inference_spine=None,
+        training_data=False,
     ):
         extra_filter = self._normalize_extra_filter(extra_filter)
 
@@ -421,6 +423,7 @@ class FeatureViewEngine:
                 inference_helper_columns=inference_helper_columns,
                 training_helper_columns=training_helper_columns,
                 extra_filter=extra_filter,
+                training_data=training_data,
             )
             # Attach the lookback config to the Query so it rides on the wire as
             # `QueryDTO.lookback` (top-level). The backend resolves it against the
@@ -693,8 +696,12 @@ class FeatureViewEngine:
                 spine=spine,
                 lookback=td_updated._lookback,
                 inference_spine=query_spine,
+                training_data=True,
             )
-            with contextlib.ExitStack() as stack:
+            with (
+                contextlib.ExitStack() as stack,
+                self._recreating(feature_view_obj, td_updated.version),
+            ):
                 if query_spine is not None:
                     stack.enter_context(self._staged_spine(query_spine))
                 split_df = engine._get_instance()._get_training_data(
@@ -1002,6 +1009,7 @@ class FeatureViewEngine:
             spine=spine,
             lookback=getattr(training_dataset_obj, "_lookback", None),
             inference_spine=materialisation_spine,
+            training_data=True,
         )
 
         # for spark job
@@ -1009,7 +1017,10 @@ class FeatureViewEngine:
         user_write_options["primary_keys"] = primary_keys
         user_write_options["event_time"] = event_time
 
-        with contextlib.ExitStack() as stack:
+        with (
+            contextlib.ExitStack() as stack,
+            self._recreating(feature_view_obj, training_dataset_obj.version),
+        ):
             if materialisation_spine is not None:
                 # The job reads the spine after this call returns, so the file outlives the
                 # request and the backend sweeper reclaims it rather than this finally block.
@@ -1106,9 +1117,27 @@ class FeatureViewEngine:
         return [super(td.__class__, td) for td in tds]
 
     def _create_training_data_metadata(self, feature_view_obj, training_dataset_obj):
-        return self._feature_view_api._create_training_dataset(
+        created = self._feature_view_api._create_training_dataset(
             feature_view_obj.name, feature_view_obj.version, training_dataset_obj
         )
+        if created.reproducible is False:
+            warnings.warn(
+                f"Training dataset version {created.version} cannot be re-created exactly: "
+                + " ".join(created.not_reproducible_reasons or []),
+                stacklevel=3,
+            )
+        return created
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _recreating(feature_view_obj, training_dataset_version):
+        """Report a removed snapshot as the training dataset version it stops from being re-created."""
+        try:
+            yield
+        except training_snapshot.MissingSnapshotError as e:
+            raise training_snapshot._for_training_dataset(
+                e, feature_view_obj, training_dataset_version
+            ) from e
 
     def _delete_training_data(self, feature_view_obj, training_data_version=None):
         if training_data_version:
