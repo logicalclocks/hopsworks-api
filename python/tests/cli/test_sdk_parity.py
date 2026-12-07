@@ -12,7 +12,6 @@ import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-import click
 import hopsworks
 import pandas as pd
 import pytest
@@ -45,15 +44,7 @@ from tests.cli.helpers import use_python_engine
     ("unit", "ticks"),
     [
         ("us", 1773730800123456),
-        pytest.param(
-            "ns",
-            1773730800123456789,
-            marks=pytest.mark.xfail(
-                strict=True,
-                raises=click.ClickException,
-                reason="PR 1539: fv read loses nanosecond map units in the Flight-to-pandas conversion",
-            ),
-        ),
+        ("ns", 1773730800123456789),
     ],
 )
 def test_flight_map_timestamps_survive_feature_view_parquet_export(
@@ -91,9 +82,6 @@ def test_flight_map_timestamps_survive_feature_view_parquet_export(
         standalone_mode=False,
     )
     if result.exception:
-        assert "cannot recover the unit of an integer map timestamp" in str(
-            result.exception
-        )
         raise result.exception
     assert pq.read_table(path).column("clocks").combine_chunks().equals(column)
 

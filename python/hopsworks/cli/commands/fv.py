@@ -516,12 +516,13 @@ def fv_read(
     else:
         limit = _DISPLAY_ROWS
     try:
-        if limit is None:
-            df = fv.get_batch_data(
-                start_time=start_time, end_time=end_time, dataframe_type="pandas"
-            )
-        else:
-            df = _read_bounded_batch(fv, start_time, end_time, limit)
+        with output.parquet_read_scope(output_file):
+            if limit is None:
+                df = fv.get_batch_data(
+                    start_time=start_time, end_time=end_time, dataframe_type="pandas"
+                )
+            else:
+                df = _read_bounded_batch(fv, start_time, end_time, limit)
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Batch read failed: {exc}") from exc
 

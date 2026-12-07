@@ -459,10 +459,13 @@ def _column_json(series: Any) -> list[str]:
             values = series.to_numpy(dtype=native, na_value=np.nan)
             return _numeric_json(values)[1:-1].split(",")
         # Keep nullable integers as integers, including unsigned values above 2**53.
-        values = series.to_numpy(dtype=native, na_value=False if kind == "b" else 0)
-        texts = _numeric_json(values)[1:-1].split(",")
-        if series.hasnans:
-            for index in np.flatnonzero(series.isna().to_numpy()):
+        # Pandas 1.x casts Arrow-backed values before applying to_numpy's na_value.
+        missing = series.isna().to_numpy() if series.hasnans else None
+        if missing is not None:
+            series = series.fillna(False if kind == "b" else 0)
+        texts = _numeric_json(series.to_numpy(dtype=native))[1:-1].split(",")
+        if missing is not None:
+            for index in np.flatnonzero(missing):
                 texts[index] = "null"
         return texts
     if kind in ("M", "m"):
@@ -550,14 +553,6 @@ def _python_scalar(value: Any) -> Any:
     return value.item()
 
 
-def _csv_binary(value: bytes) -> str | list[int]:
-    """Keep UTF-8 bytes as text. Represent other binary values as JSON arrays of octets."""
-    try:
-        return value.decode("utf-8")
-    except UnicodeDecodeError:
-        return list(value)
-
-
 def _write_frame_csv(frame: Any, path: Path | TextIO) -> None:
     """Write nested cells as JSON without retaining their text for the entire export."""
     import numpy as np
@@ -590,9 +585,7 @@ def _write_frame_csv(frame: Any, path: Path | TextIO) -> None:
             chunk = frame.iloc[offset : offset + _CHUNK_ROWS].copy(deep=False)
             for name in nested_columns:
                 values = [
-                    _nested_json(value, _csv_binary)
-                    if isinstance(value, nested)
-                    else value
+                    _nested_json(value, list) if isinstance(value, nested) else value
                     for value in chunk[name]
                 ]
                 chunk[name] = pd.Series(values, dtype=object, index=chunk.index)
@@ -1139,6 +1132,15 @@ def _write_parquet(frame, path, options):
         empty, schema=table.schema, preserve_index=False
     ).schema.metadata
     pq.write_table(table.replace_schema_metadata(metadata), path)
+
+
+def parquet_read_scope(path: str | None):
+    """Keep Arrow map types through a pandas read for Parquet export."""
+    if path and Path(path).suffix.lower() == ".parquet":
+        from hsfs.engine._pandas_export import _preserve_parquet_maps
+
+        return _preserve_parquet_maps()
+    return contextlib.nullcontext()
 
 
 def write_dataframe(

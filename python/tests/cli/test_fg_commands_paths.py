@@ -1014,11 +1014,6 @@ def test_truncated_json_file_never_inserts_the_valid_prefix(fg, tmp_path):
     fg.insert.assert_not_called()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=pa.ArrowTypeError,
-    reason="PR 1539: nested CSV import leaves non-UTF-8 binary as an array of integers",
-)
 def test_nested_binary_csv_export_reimports_as_the_declared_feature_type(fg, tmp_path):
     dtype = pa.list_(pa.binary())
     values = [[b"hello", bytes.fromhex("ff 8a"), b"", None], []]
@@ -1030,6 +1025,33 @@ def test_nested_binary_csv_export_reimports_as_the_declared_feature_type(fg, tmp
     assert result.exit_code == 0, result.output
     rows = fg.insert.call_args.args[0]["payloads"]
     assert pa.array(rows, type=dtype).to_pylist() == values
+
+
+def test_csv_binary_inside_a_struct_and_map(fg, tmp_path):
+    field = pa.struct(
+        [
+            ("label", pa.string()),
+            ("at", pa.timestamp("us")),
+            ("blobs", pa.map_(pa.string(), pa.binary())),
+        ]
+    )
+    cells = [
+        {
+            "label": "hello",
+            "at": pd.Timestamp("2026-03-17 01:02:03.123456"),
+            "blobs": [("empty", b""), ("raw", b"\xff"), ("text", b"hello")],
+        }
+    ]
+    path = tmp_path / "events.csv"
+    output.write_dataframe(pd.DataFrame({"details": cells}), str(path))
+    fg.columns = [
+        Feature("details", "struct<label:string,at:timestamp,blobs:map<string,binary>>")
+    ]
+    fg.insert.return_value = (None, None)
+    result = invoke("fg", "insert", "txn", "--file", str(path))
+    assert result.exit_code == 0, result.output
+    restored = fg.insert.call_args.args[0]["details"]
+    assert pa.array(restored, type=field).to_pylist() == cells
 
 
 def test_csv_double_column_preserves_precision_and_rejects_late_overflow(fg, tmp_path):

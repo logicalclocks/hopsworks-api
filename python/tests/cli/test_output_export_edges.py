@@ -466,7 +466,7 @@ def test_csv_preserves_nested_binary_values(tmp_path, arrow_backed):
     cells = pd.read_csv(path)
     encoded, *rest = json.loads(cells.loc[0, "values"])
     assert bytes(encoded) == binary
-    assert rest == ["hello", "", None]
+    assert rest == [list(b"hello"), [], None]
     assert json.loads(cells.loc[0, "details"]) == {
         "payload": [255, 138],
         "label": "ff8a",

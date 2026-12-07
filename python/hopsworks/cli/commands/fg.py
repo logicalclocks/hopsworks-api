@@ -16,7 +16,7 @@ import math
 import random
 import re
 import sys
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from functools import cache
 from itertools import islice
@@ -836,6 +836,8 @@ def fg_insert(
 ) -> None:
     """Insert rows into a feature group from a file, stdin, or synthetic data.
 
+    In nested CSV cells, each binary value is a JSON array of octets (0 through 255).
+
     Args:
         ctx: Click context.
         name: Feature group name.
@@ -1119,6 +1121,22 @@ def _as_feature_type(
     def each(convert: Callable[[Any], Any]) -> list[Any]:
         return [None if _is_missing(value) else convert(value) for value in values]
 
+    if "binary" in feature_type and re.search(r"[<:,]\s*binary\s*[,>]", feature_type):
+        from hopsworks_common.core.type_systems import (
+            _convert_offline_type_to_pyarrow_type,
+        )
+
+        dtype = _convert_offline_type_to_pyarrow_type(feature_type)
+        cells = each(
+            lambda value: _decode_binary_fields(
+                json.loads(value, parse_float=_json_float)
+                if isinstance(value, str)
+                else value,
+                dtype,
+                epoch_unit,
+            )
+        )
+        return pd.Series(cells, dtype=pd.ArrowDtype(dtype), index=values.index)
     if feature_type in _INTEGER_DTYPES:
         # Keep integers beyond 2**53 exact; a float intermediate would round them.
         dtype = _INTEGER_DTYPES[feature_type]
@@ -1203,6 +1221,59 @@ _NUMPY_ELEMENTS = {
     "smallint": "int16",
     "tinyint": "int8",
 }
+
+
+def _decode_binary_fields(value: Any, dtype: Any, epoch_unit: str | None) -> Any:
+    """Restore binary fields from the octets in a nested CSV cell or JSON record."""
+    import pyarrow as pa
+
+    if value is None:
+        return None
+    if pa.types.is_binary(dtype):
+        if isinstance(value, str):  # Older exports wrote valid UTF-8 as text.
+            return value.encode("utf-8")
+        if isinstance(value, bytes):
+            return value
+        if not isinstance(value, list) or not all(type(byte) is int for byte in value):
+            raise ValueError("A binary field must contain a list of octets.")
+        return bytes(value)
+    if pa.types.is_list(dtype):
+        if not isinstance(value, list):
+            raise ValueError("An array field must be a JSON list.")
+        return [
+            _decode_binary_fields(item, dtype.value_type, epoch_unit) for item in value
+        ]
+    if pa.types.is_struct(dtype):
+        if not isinstance(value, dict):
+            raise ValueError("A struct field must be a JSON object.")
+        if unknown := value.keys() - set(dtype.names):
+            raise ValueError(f"Unknown struct fields: {', '.join(sorted(unknown))}")
+        return {
+            key: _decode_binary_fields(item, dtype.field(key).type, epoch_unit)
+            for key, item in value.items()
+        }
+    if pa.types.is_map(dtype):
+        pairs = value.items() if isinstance(value, dict) else value
+        return [
+            (
+                _decode_binary_fields(key, dtype.key_type, epoch_unit),
+                _decode_binary_fields(item, dtype.item_type, epoch_unit),
+            )
+            for key, item in pairs
+        ]
+    if pa.types.is_timestamp(dtype) or pa.types.is_date(dtype):
+        # Arrow interprets bare integers in the physical unit of the field.
+        # Apply the same epoch rules as a top-level CLI feature first.
+        import pandas as pd
+
+        kind = "timestamp" if pa.types.is_timestamp(dtype) else "date"
+        text = _timestamp_texts([value], epoch_unit, kind)[0]
+        if kind == "date":
+            return date.fromisoformat(text[:10])
+        return pd.Timestamp(text)
+    if pa.types.is_decimal(dtype):
+        return Decimal(_written(value))
+    return value
 
 
 def _array_values(value: Any) -> list:
