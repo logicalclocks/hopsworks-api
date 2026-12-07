@@ -2394,3 +2394,238 @@ def test_files_jobs_lists_the_jobs():
 
 
 # endregion
+
+
+# region Snowflake authentication
+
+_SF = [
+    "snowflake",
+    "s",
+    "--url",
+    "u",
+    "--user",
+    "svc_hops",
+    "--database",
+    "DB",
+    "--schema",
+    "PUBLIC",
+    "--warehouse",
+    "WH",
+]
+
+
+def _snowflake_key_file(tmp_path, text=_PEM):
+    key = tmp_path / "k.pem"
+    key.write_text(text)
+    return str(key)
+
+
+def test_snowflake_password_and_token_build_their_body():
+    body = _create([*_SF, "--password", "p"])
+    assert body["password"] == "p" and "token" not in body and "privateKey" not in body
+
+    body = _create([*_SF, "--token", "tok"])
+    assert body["token"] == "tok" and "password" not in body
+
+
+def test_snowflake_key_file_sends_the_pem_and_the_passphrase(tmp_path):
+    path = _snowflake_key_file(tmp_path)
+
+    body = _create([*_SF, "--private-key-file", path, "--passphrase", "pp"])
+
+    assert body["privateKey"] == _PEM and body["passphrase"] == "pp"
+    assert "password" not in body and "token" not in body
+
+    body = _create([*_SF, "--private-key-file", path])
+    assert "passphrase" not in body
+
+
+def test_snowflake_passphrase_dash_reads_stdin(tmp_path):
+    path = _snowflake_key_file(tmp_path)
+    with mock.patch.object(ds, "_create_connector") as create:
+        result = CliRunner().invoke(
+            cli,
+            [
+                "datasource",
+                "create",
+                *_SF,
+                "--private-key-file",
+                path,
+                "--passphrase",
+                "-",
+            ],
+            input="from-stdin\n",
+        )
+    assert result.exit_code == 0, result.output
+    assert create.call_args.args[1]["passphrase"] == "from-stdin"
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        [],
+        ["--password", "p", "--token", "t"],
+        ["--password", "p", "--generate-key", "--egress-ip", "1.2.3.4"],
+        ["--token", "t", "--private-key-file", "PEM"],
+    ],
+)
+def test_snowflake_takes_exactly_one_way_to_authenticate(argv, tmp_path):
+    path = _snowflake_key_file(tmp_path)
+    argv = [path if a == "PEM" else a for a in argv]
+
+    output = _refused([*_SF, *argv])
+
+    assert "snowflake takes exactly one of --password, --token" in output
+
+
+def test_snowflake_refuses_a_passphrase_without_a_key_file():
+    assert "--passphrase needs --private-key-file" in _refused(
+        [*_SF, "--password", "p", "--passphrase", "x"]
+    )
+
+
+def test_snowflake_refuses_a_key_file_that_is_not_pem(tmp_path):
+    path = _snowflake_key_file(tmp_path, "not a key\n")
+
+    assert "is not a PEM private key" in _refused([*_SF, "--private-key-file", path])
+
+
+def test_snowflake_refuses_an_egress_ip_without_generate_key():
+    assert "--egress-ip needs --generate-key" in _refused(
+        [*_SF, "--password", "p", "--egress-ip", "1.2.3.4"]
+    )
+
+
+def test_snowflake_generate_key_needs_the_egress_ip():
+    assert "--generate-key needs --egress-ip" in _refused([*_SF, "--generate-key"])
+
+
+def _generate(extra=(), argv=_SF):
+    with mock.patch.object(ds, "_create_connector", return_value={"id": 7}) as create:
+        result = CliRunner().invoke(
+            cli,
+            [
+                "datasource",
+                *extra,
+                "create",
+                *argv,
+                "--generate-key",
+                "--egress-ip",
+                "203.0.113.9",
+            ],
+        )
+    return result, create
+
+
+def test_snowflake_generate_key_sends_a_pem_and_prints_the_setup_script():
+    from cryptography.hazmat.primitives import serialization
+
+    result, create = _generate()
+
+    assert result.exit_code == 0, result.output
+    body = create.call_args.args[1]
+    pem = body["privateKey"]
+    assert pem.startswith("-----BEGIN PRIVATE KEY-----")
+    key = serialization.load_pem_private_key(pem.encode(), password=None)
+    assert key.key_size == 2048
+    public = (
+        key.public_key()
+        .public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        .decode()
+    )
+    body_b64 = "".join(ln for ln in public.splitlines() if not ln.startswith("-----"))
+    sql = result.stdout
+    assert f"rsa_public_key = '{body_b64}'" in sql
+    assert "allowed_ip_list = ('203.0.113.9')" in sql
+    assert "PRIVATE KEY" not in sql and pem.splitlines()[1] not in sql
+    assert body["role"] == "svc_hops"
+    for line in (
+        "create role if not exists svc_hops;",
+        "grant usage on warehouse WH to role svc_hops;",
+        "grant usage on database DB to role svc_hops;",
+        "grant usage on schema DB.PUBLIC to role svc_hops;",
+        "grant select on all tables in schema DB.PUBLIC to role svc_hops;",
+        "grant select on all views in schema DB.PUBLIC to role svc_hops;",
+        "grant select on future tables in schema DB.PUBLIC to role svc_hops;",
+        "grant select on future views in schema DB.PUBLIC to role svc_hops;",
+        "create network policy if not exists svc_hops allowed_ip_list",
+        "create user if not exists svc_hops type = service",
+        "default_role = svc_hops default_warehouse = WH network_policy = svc_hops;",
+        "grant role svc_hops to user svc_hops;",
+    ):
+        assert line in sql
+
+
+def test_snowflake_generate_key_refuses_a_role():
+    result, create = _invoke(
+        [*_SF, "--generate-key", "--egress-ip", "1.2.3.4", "--role", "OTHER"]
+    )
+
+    assert result.exit_code == 2 and "does not take --role" in result.output
+    create.assert_not_called()
+
+
+def test_snowflake_generate_key_prints_json_under_json():
+    result, _ = _generate(extra=["--json"])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["name"] == "s" and payload["id"] == 7
+    assert "rsa_public_key" in payload["setup_sql"]
+    assert "PRIVATE KEY" not in result.output
+
+
+@pytest.mark.parametrize(
+    ("flag", "value"),
+    [
+        ("--user", "x; drop user y"),
+        ("--user", "svc\n"),
+        ("--user", "1abc"),
+        ("--database", "D B"),
+        ("--schema", "S'--"),
+        ("--warehouse", "w-h"),
+    ],
+)
+def test_snowflake_generate_key_refuses_hostile_identifiers(flag, value):
+    argv = list(_SF)
+    argv[argv.index(flag) + 1] = value
+
+    result, create = _generate(argv=argv)
+
+    assert result.exit_code == 2 and flag in result.output
+    create.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "ip", ["1.2.3.4') or ('0.0.0.0", "999.1.1.1", "::1", "1.2.3", "1.2.3.4/32"]
+)
+def test_snowflake_generate_key_refuses_a_bad_egress_ip(ip):
+    result, create = _invoke([*_SF, "--generate-key", "--egress-ip", ip])
+
+    assert result.exit_code == 2 and "--egress-ip is not an IPv4" in result.output
+    create.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["tables", "ghost"],
+        ["databases", "ghost"],
+        ["preview", "ghost"],
+        ["infer-metadata", "ghost", "T"],
+    ],
+)
+def test_every_browse_command_names_a_missing_data_source(argv):
+    fs = mock.MagicMock()
+    fs.get_data_source.return_value.storage_connector = None
+    with mock.patch.object(ds.session, "get_feature_store", return_value=fs):
+        result = CliRunner().invoke(cli, ["datasource", *argv])
+
+    assert result.exit_code != 0
+    assert "does not exist in the project" in result.output
+
+
+# endregion
