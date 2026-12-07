@@ -316,24 +316,42 @@ class TestSuites:
         monkeypatch.chdir(tmp_path)
         (tmp_path / "chart.png").write_bytes(b"\x89PNG\r\n")
         digest = hashlib.sha256(b"\x89PNG\r\n").hexdigest()
-        messages = json.dumps([{"role": "user", "content": "what is in the chart?"}])
-        evals, session = client(
-            Reply(
-                [
-                    {
-                        "taskId": "t1",
-                        "inputMessages": messages,
-                        "attachments": [{"name": "chart.png", "sha256": digest}],
-                    }
-                ]
-            ),
-        )
+        held = {
+            "taskId": "t1",
+            # as the backend returns it: compact, where the SDK writes spaces
+            "inputMessages": '[{"role":"user","content":"what is in the chart?"}]',
+            "attachments": [
+                {"name": "chart.png", "mimeType": "image/png", "sha256": digest}
+            ],
+        }
+        evals, session = client(Reply([held]))
         result = evals.suites.import_tasks(
-            "s", [{"inputMessages": messages, "attachments": ["chart.png"]}]
+            "s", [{"question": "what is in the chart?", "attachments": ["chart.png"]}]
         )
-        # a repeated call makes no second copy
+        # a repeated call makes no second copy, however the JSON is spelled
         assert result == {"imported": 0, "skipped": 1}
         assert [m for m, _, _, _ in session.sent] == ["GET"]
+
+    def test_the_same_question_and_file_for_two_people_are_two_tasks(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "chart.png").write_bytes(b"\x89PNG\r\n")
+        evals, session = client(
+            Reply([]),
+            Reply({"taskId": "t1"}),
+            Reply({"name": "chart.png", "size": 6}),
+            Reply({"taskId": "t1"}),
+            Reply({"taskId": "t2"}),
+            Reply({"name": "chart.png", "size": 6}),
+            Reply({"taskId": "t2"}),
+        )
+        rows = [
+            {"question": "my chart?", "subject": who, "attachments": ["chart.png"]}
+            for who in ("ada@example.com", "bo@example.com")
+        ]
+        # who asks is part of the case, so neither is the other's duplicate
+        assert evals.suites.import_tasks("s", rows) == {"imported": 2, "skipped": 0}
 
     def test_a_failed_import_takes_back_what_it_created(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)
@@ -3142,15 +3160,22 @@ class TestCaseIdentity:
             return _case_key(Task(task_id="t", **fields), ["Describe this image"])
 
         cat = asked(attachments=[{"name": "image.png", "sha256": "aa", "size": 10}])
+        # how a file is sent is part of the case: a picture stored as a plain
+        # file reaches the agent as a file part, which is another request
+        as_file = asked(
+            attachments=[{"name": "image.png", "sha256": "aa", "mimeType": "image/png"}]
+        )
+        assert as_file != cat
         dog = asked(attachments=[{"name": "image.png", "sha256": "bb", "size": 10}])
         assert cat != dog
         # stored before digests were kept: told apart by size
         assert asked(attachments=[{"name": "a.png", "size": 1}]) != asked(
             attachments=[{"name": "a.png", "size": 2}]
         )
-        # the order files were attached in is not part of the case
+        # the order is part of the case: "which picture is first?" about the
+        # same two pictures swapped is sent as a different request
         both = [{"name": "a.png", "sha256": "aa"}, {"name": "b.png", "sha256": "bb"}]
-        assert asked(attachments=both) == asked(attachments=both[::-1])
+        assert asked(attachments=both) != asked(attachments=both[::-1])
 
     def test_a_task_that_attaches_nothing_keeps_the_key_it_had(self):
         from hopsworks_agents.eval.sdk.evals import _case_key

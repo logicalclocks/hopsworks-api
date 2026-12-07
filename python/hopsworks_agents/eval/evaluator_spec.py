@@ -214,7 +214,13 @@ def _one(
                 **filters,
             )
         except re.error as err:
-            raise SpecError(f"not a valid regular expression: {err}") from err
+            # Saved through a validator that reads another dialect, so a
+            # pattern can reach a run that cannot compile it. The check then
+            # reports that it could not run, on every trial, rather than the
+            # run ending before the first one.
+            return SkippedEvaluator(
+                name, kind, f"not a valid regular expression: {err}"
+            )
         except ValueError as err:
             raise SpecError(str(err)) from err
     if kind == "human_review":

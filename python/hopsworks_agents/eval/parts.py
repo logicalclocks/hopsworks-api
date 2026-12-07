@@ -46,10 +46,6 @@ _TEXT_EXTENSIONS = re.compile(
     re.IGNORECASE,
 )
 
-#: Room left in the request for everything that is not a file or the question:
-#: the JSON around them, the subject, the context.
-_REQUEST_OVERHEAD_BYTES = 16 * 1024
-
 #: The trial's error type when the agent cannot take what the task attaches.
 MODALITY_NOT_ACCEPTED = "MODALITY_NOT_ACCEPTED"
 #: The trial's error type when an attachment, or all of them together, is over
@@ -176,8 +172,11 @@ def _refusal(
             f"takes {limits['max_total_bytes']} a message "
             "(attachment_limits.max_total_bytes in its manifest)",
         )
-    # What the request will weigh: text as it is, anything else in base64.
-    request = len(text.encode()) + _REQUEST_OVERHEAD_BYTES
+    # The least the request can weigh: the question as it is and every other
+    # file in base64, with nothing for the JSON around them. A floor, so a
+    # task is refused here only when it cannot fit; one that is close is sent,
+    # and the agent, which measures the request itself, has the last word.
+    request = len(text.encode())
     for part, size in zip(attached, sizes, strict=True):
         kind = _delivered_as(part, accepts)
         if kind is None:
@@ -203,7 +202,7 @@ def _refusal(
     if request > limits["max_request_bytes"]:
         return (
             ATTACHMENT_TOO_LARGE,
-            f"the message would be about {request} bytes as sent and the agent "
+            f"the message would be at least {request} bytes as sent and the agent "
             f"takes a request of {limits['max_request_bytes']} "
             "(attachment_limits.max_request_bytes in its manifest)",
         )

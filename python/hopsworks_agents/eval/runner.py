@@ -18,7 +18,7 @@ import mimetypes
 import re
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Protocol
@@ -879,24 +879,14 @@ def _run_suite(
     resolve = evaluators if callable(evaluators) else (lambda _task: evaluators)
     attachments = _Attachments(client, manifest, config.n_trials)
 
-    with ThreadPoolExecutor(max_workers=max(1, config.max_concurrency)) as pool:
-        futures = [
-            pool.submit(
-                _run_trial,
-                client,
-                suite,
-                task,
-                index,
-                run_id,
-                deployment_id,
-                resolve(task),
-                config,
-                sleep,
-                manifest=manifest,
-                attachments=attachments,
-            )
-            for task, index in work
-        ]
+    workers = max(1, config.max_concurrency)
+    # No more than this many trials are running or waiting to be recorded. All
+    # of a suite submitted at once finishes in whatever order it likes while
+    # results are taken in submission order, so one slow trial held every later
+    # reply -- pictures and files included -- until it was done.
+    window = workers * 2
+    finished_at: dict[int, Trial] = {}
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         batch: list[Trial] = []
 
         def report_batch(force: bool = False) -> None:
@@ -910,35 +900,63 @@ def _run_suite(
                 log.exception("could not record %d finished trials", len(batch))
             batch.clear()
 
-        for (task, index), future in zip(work, futures, strict=True):
-            try:
-                finished = future.result()
-                result.trials.append(finished)
-                batch.append(finished)
-            except Exception as err:  # noqa: BLE001 — one trial must not lose the run
-                # Everything inside _run_trial that can fail on the agent's
-                # behalf is already caught and classified; reaching here is the
-                # harness itself breaking on one trial. Raised through, it threw
-                # away every other trial of the run as well -- the whole suite's
-                # work, written nowhere, because one evaluator had a bug.
-                log.exception("trial %s/%s could not be run", task.task_id, index)
-                broken = Trial(
-                    trial_id=_derive_trial_id(
-                        run_id, task.task_id, task.task_version, index
-                    ),
-                    run_id=run_id,
-                    task_id=task.task_id,
-                    task_version=task.task_version,
-                    trial_index=index,
-                    deployment_id=deployment_id,
-                    status=TrialStatus.INFRA_ERROR,
-                    error_type=type(err).__name__,
-                    error_message=str(err),
-                    completed_at=datetime.now(tz=timezone.utc),
+        queue = iter(enumerate(work))
+        outstanding: dict[Any, tuple[int, Task, int]] = {}
+        while True:
+            while len(outstanding) < window:
+                upcoming = next(queue, None)
+                if upcoming is None:
+                    break
+                position, (task, index) = upcoming
+                future = pool.submit(
+                    _run_trial,
+                    client,
+                    suite,
+                    task,
+                    index,
+                    run_id,
+                    deployment_id,
+                    resolve(task),
+                    config,
+                    sleep,
+                    manifest=manifest,
+                    attachments=attachments,
                 )
-                result.trials.append(broken)
-                batch.append(broken)
-            report_batch()
+                outstanding[future] = (position, task, index)
+            if not outstanding:
+                break
+            done, _ = wait(outstanding, return_when=FIRST_COMPLETED)
+            for future in done:
+                position, task, index = outstanding.pop(future)
+                try:
+                    finished = future.result()
+                except Exception as err:  # noqa: BLE001 — one trial must not lose the run
+                    # Everything inside _run_trial that can fail on the agent's
+                    # behalf is already caught and classified; reaching here is
+                    # the harness itself breaking on one trial. Raised through,
+                    # it threw away every other trial of the run as well.
+                    log.exception("trial %s/%s could not be run", task.task_id, index)
+                    finished = Trial(
+                        trial_id=_derive_trial_id(
+                            run_id, task.task_id, task.task_version, index
+                        ),
+                        run_id=run_id,
+                        task_id=task.task_id,
+                        task_version=task.task_version,
+                        trial_index=index,
+                        deployment_id=deployment_id,
+                        status=TrialStatus.INFRA_ERROR,
+                        error_type=type(err).__name__,
+                        error_message=str(err),
+                        completed_at=datetime.now(tz=timezone.utc),
+                    )
+                finished_at[position] = finished
+                batch.append(finished)
+                # After each one, so a batch is the size asked for however
+                # many trials finished together.
+                report_batch()
+        # In the order the suite lists them, whatever order they finished in.
+        result.trials.extend(finished_at[position] for position in sorted(finished_at))
         report_batch(force=True)
 
     result.trials.sort(key=lambda t: (t.task_id, t.trial_index))

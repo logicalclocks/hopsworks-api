@@ -431,7 +431,7 @@ class Suites:
         # bulk import skips duplicates itself, and a repeated call must not
         # make a second copy of every task with a picture.
         held = {
-            (task.input_messages, _attachment_identity(task.attachments))
+            _case_key(task, [t for t in _user_turns(task.input_messages) if t])
             for task in self.tasks(suite_id, version=version)
         }
         imported = skipped = 0
@@ -440,13 +440,8 @@ class Suites:
             for row, attached in zip(rows, files, strict=True):
                 if not attached:
                     continue
-                identity = "|".join(
-                    sorted(
-                        f"{Path(a).name}:{hashlib.sha256(Path(a).read_bytes()).hexdigest()}"
-                        for a in attached
-                    )
-                )
-                if (row.get("inputMessages"), identity) in held:
+                identity = _row_case_key(row, attached)
+                if identity in held:
                     skipped += 1
                     continue
                 task = Task.from_api(self._http.post(f"{EVALS}/tasks", row))
@@ -456,7 +451,7 @@ class Suites:
                 self._client.tasks.add_to_suite(
                     task, suite_id, version, expectations=row.get("expectations")
                 )
-                held.add((row.get("inputMessages"), identity))
+                held.add(identity)
                 imported += 1
             outcome = bulk(plain)
         except Exception:
@@ -1990,16 +1985,47 @@ def _case_key(task: Task, turns: list[str]) -> str:
 
 
 def _attachment_identity(attachments: Iterable[dict[str, Any]] | None) -> str:
-    """What a task's attachments are, in one line: each one's name and content digest.
+    """What a task's attachments are, in one line: each one's name, type and content digest.
 
+    In the order they are attached, and with the media type, because a run
+    sends them in that order and the type decides how each is sent: "which
+    picture is first?" about the same two pictures swapped is another case,
+    and so is a picture sent as a file. Mirrors the backend's case digest.
     The digest is the backend's ``sha256`` of the bytes; an attachment listed
     without one (stored before digests were kept) is told apart by its size.
-    Sorted, since the order files were attached in is not part of the case.
     """
     return "|".join(
-        sorted(
-            f"{a.get('name')}:{a.get('sha256') or a.get('size') or ''}"
-            for a in attachments or []
-            if isinstance(a, dict)
-        )
+        f"{a.get('name')}:{a.get('mimeType') or _DEFAULT_MEDIA_TYPE}:"
+        f"{a.get('sha256') or a.get('size') or ''}"
+        for a in attachments or []
+        if isinstance(a, dict)
     )
+
+
+#: What the backend records for an attachment sent without a media type.
+_DEFAULT_MEDIA_TYPE = "application/octet-stream"
+
+
+def _row_case_key(row: dict[str, Any], attached: Sequence[str]) -> str:
+    """The case an import row would become, by the key its task would have.
+
+    The same identity as a task already in the suite has -- its user turns, who
+    asks, the context, and what is attached -- so a row is matched to a held
+    task by what it is rather than by how its JSON happens to be spelled.
+    """
+    context = row.get("context")
+    task = Task(
+        task_id="",
+        subject=str(row.get("subject") or ""),
+        # the JSON text the API keeps, whichever way the row spelled it
+        context=context if isinstance(context, str) else json.dumps(context or {}),
+        attachments=[
+            {
+                "name": Path(a).name,
+                "mimeType": mimetypes.guess_type(Path(a).name)[0],
+                "sha256": hashlib.sha256(Path(a).read_bytes()).hexdigest(),
+            }
+            for a in attached
+        ],
+    )
+    return _case_key(task, [t for t in _user_turns(row.get("inputMessages")) if t])

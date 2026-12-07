@@ -518,12 +518,76 @@ class TestRunner:
         # still read once per task, not once per trial
         assert sorted(client.fetched) == [(f"t{i}", "chart.png") for i in range(3)]
 
+    def test_a_small_request_fits_a_small_request_limit(self):
+        # the estimate is a floor: a one-byte file under a 4 KiB request limit
+        # is sent, and the agent, which measures the request, decides
+        client = MultimodalClient(files={"chart.png": b"x"})
+        client._manifest = manifest(
+            "text",
+            "image",
+            attachment_limits={
+                "max_request_bytes": 4096,
+                "max_total_bytes": 1024,
+                "max_file_bytes": 512,
+            },
+        )
+        the_task = task(
+            attachments=[{"name": "chart.png", "mimeType": "image/png", "size": 1}]
+        )
+        trial = run(client, suite(the_task)).trials[0]
+        assert trial.error_type in (None, "")
+        assert len(client.calls) == 1
+
+    def test_one_slow_trial_does_not_hold_the_rest_unrecorded(self):
+        import threading
+
+        release = threading.Event()
+        recorded: list[str] = []
+
+        class Slow(MultimodalClient):
+            def _send_prompt(self, prompt, **kwargs):
+                if prompt == "slow":
+                    release.wait(timeout=10)
+                return super()._send_prompt(prompt, **kwargs)
+
+        client = Slow()
+        tasks = [task(task_id="t0", question="slow", attachments=[])] + [
+            task(task_id=f"t{i}", question="quick", attachments=[])
+            for i in range(1, 20)
+        ]
+
+        def on_progress(batch):
+            recorded.extend(t.task_id for t in batch)
+            if len(recorded) >= 5:
+                release.set()
+
+        from hopsworks_agents.eval.evaluator_spec import _evaluators_for_suite
+        from hopsworks_agents.eval.runner import RunnerConfig
+
+        the_suite = suite(*tasks)
+        result = _run_suite(
+            client,
+            the_suite,
+            run_id="r",
+            deployment_id=7,
+            evaluators=_evaluators_for_suite(the_suite),
+            config=RunnerConfig(readiness_poll_s=0, max_concurrency=2, write_batch=1),
+            sleep=lambda _s: None,
+            on_progress=on_progress,
+        )
+        # the quick trials were recorded while the slow one was still running
+        assert recorded.index("t0") >= 5
+        # and every trial is in the result, once
+        assert sorted(t.task_id for t in result.trials) == sorted(
+            t.task_id for t in the_suite.tasks
+        )
+
     def test_a_message_too_large_once_encoded_fails_the_trial_unsent(self):
         # each file fits and so do all together, but base64 makes the request
         # a third larger than the files, and the agent takes only so much
         client = MultimodalClient(files={"chart.png": b"x" * 30000})
         client._manifest = manifest(
-            "text", "image", attachment_limits={"max_request_bytes": 50000}
+            "text", "image", attachment_limits={"max_request_bytes": 35000}
         )
         the_task = task(
             attachments=[{"name": "chart.png", "mimeType": "image/png", "size": 30000}]
@@ -696,16 +760,26 @@ class TestPartChecks:
             {"type": "response_part", "min_count": 1.5},
             {"type": "response_part", "min_count": 2, "max_count": 1},
             {"type": "file_part_regex"},
-            {"type": "file_part_regex", "pattern": "("},
-            {"type": "response_part", "name_pattern": "["},
         ):
             with pytest.raises(SpecError):
                 _evaluators_from_spec([bad])
 
+    # endregion
 
-# endregion
+    # region the judge
 
-# region the judge
+    def test_a_pattern_the_run_cannot_compile_fails_the_check_not_the_run(self):
+        # saved through a validator that reads another dialect; the run goes on
+        # and every trial says why this one check could not grade it
+        built = _evaluators_from_spec(
+            [
+                {"type": "file_part_regex", "name": "bad", "pattern": "(?<=a{1,2})b"},
+                {"type": "response_part", "name": "also bad", "name_pattern": "["},
+            ]
+        )
+        results = [graded(check, []) for check in built]
+        assert all(r.ungradable and r.assertions.get("skipped") for r in results)
+        assert "regular expression" in results[0].reason
 
 
 class TestJudgeImages:
@@ -772,6 +846,65 @@ class TestJudgeImages:
         assert [i.name for i in calls[0]] == ["wrong.png"]
         assert result.passed is False and not result.ungradable
 
+    def test_the_returned_picture_is_shown_however_many_the_task_attaches(self):
+        # eight attached pictures used to fill every place, and the judge
+        # graded an answer it was never shown
+        seen = {}
+
+        def complete(prompt, images=None):
+            seen["images"] = images
+            return json.dumps({"scores": {"overall": 5}})
+
+        judge = LlmJudgeEvaluator(
+            complete,
+            JudgeConfig(inputs=("user_request", "agent_response", "rubric", "images")),
+        )
+        the_task = Task("t", "Which is it?", expectations={"llm_judge": "the chart"})
+        the_task.attached = [part(f"in{i}.png", "image/png", PNG) for i in range(8)]
+        trial = Trial(
+            "x",
+            "r",
+            "t",
+            1,
+            0,
+            7,
+            final_output="",
+            output_parts=[part("out.png", "image/png", PNG)],
+            parts_captured=True,
+        )
+        judge._grade(the_task, trial, None)
+        names = [i.name for i in seen["images"]]
+        assert "out.png" in names and len(names) == 8
+
+    def test_an_answer_the_judge_cannot_be_shown_is_not_graded(self):
+        # an SVG-only reply: a score from a judge that saw nothing is not a
+        # grade, and it must not pass as one
+        calls = []
+
+        def complete(prompt, images=None):
+            calls.append(images)
+            return json.dumps({"scores": {"overall": 5}})
+
+        judge = LlmJudgeEvaluator(
+            complete,
+            JudgeConfig(inputs=("user_request", "agent_response", "rubric", "images")),
+        )
+        the_task = Task("t", "Chart it", expectations={"llm_judge": "a chart"})
+        trial = Trial(
+            "x",
+            "r",
+            "t",
+            1,
+            0,
+            7,
+            final_output="",
+            output_parts=[part("chart.svg", "image/svg+xml", b"<svg/>")],
+            parts_captured=True,
+        )
+        result = judge._grade(the_task, trial, None)
+        assert calls == []
+        assert result.ungradable and result.assertions.get("skipped") is True
+
     def test_no_text_and_no_picture_is_still_no_answer(self):
         judge = LlmJudgeEvaluator(
             lambda prompt, images=None: "{}",
@@ -795,7 +928,7 @@ class TestJudgeImages:
         the_task = Task("t", "q")
         the_task.attached = [part("in.svg", "image/svg+xml", b"<svg/>")]
         trial = Trial("x", "r", "t", 1, 0, 7)
-        images, listing = _images_for(the_task, trial)
+        images, listing, _ = _images_for(the_task, trial)
         assert images == []
         assert "not shown: image/svg+xml" in listing
 
