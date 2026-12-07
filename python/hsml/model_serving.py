@@ -1300,12 +1300,11 @@ class ModelServing:
             ```
         """
         pick = util._normalize_llm_pick(llm)
-        response = self._serving_api._set_llm_default(pick)
-        return (
-            self._llm_models_from_response(response)
-            if response
-            else self.get_llm_models()
-        )
+        # The handle's project, not the session's: a later login may have moved the session elsewhere.
+        response = self._serving_api._set_llm_default(self._project_id, pick)
+        if not response:
+            response = self._serving_api._get_llm_models(self._project_id)
+        return self._llm_models_from_response(response)
 
     def _resolve_project_namespace(self) -> str:
         """Return the project's Kubernetes namespace.

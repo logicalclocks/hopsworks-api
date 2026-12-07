@@ -592,6 +592,14 @@ class TestServingApi:
         args, _ = hopsworks_client._send_request.call_args
         assert args[:2] == ("GET", ["project", 1, "llm", "models"])
 
+    def test_llm_models_reads_the_given_project(self, mocker):
+        api = ServingApi()
+        hopsworks_client = _patch_client(mocker, {"available": True, "items": []})
+
+        api._get_llm_models(7)
+        args, _ = hopsworks_client._send_request.call_args
+        assert args[:2] == ("GET", ["project", 7, "llm", "models"])
+
     @pytest.mark.parametrize(
         ("pick", "body"),
         [
@@ -608,10 +616,10 @@ class TestServingApi:
             mocker, _switch_response(200, {"available": True, "items": []})
         )
 
-        assert api._set_llm_default(pick) == {"available": True, "items": []}
+        assert api._set_llm_default(7, pick) == {"available": True, "items": []}
 
         args, kwargs = hopsworks_client._send_request.call_args
-        assert args[:2] == ("PUT", ["project", 1, "llm", "default"])
+        assert args[:2] == ("PUT", ["project", 7, "llm", "default"])
         assert json.loads(kwargs["data"]) == body
 
     def test_llm_gateway_switch_addresses_the_project_serving_path(self, mocker):

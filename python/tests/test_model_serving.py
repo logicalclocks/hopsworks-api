@@ -1274,7 +1274,7 @@ class TestLlmGateway:
 
         llms = ms.set_llm_default_model(llm)
 
-        put.assert_called_once_with(sent)
+        put.assert_called_once_with(1, sent)
         assert llms["default_model"] == sent
         assert llms["models"][0]["project_owned"] is True
 
@@ -1291,7 +1291,7 @@ class TestLlmGateway:
 
         llms = ms.set_llm_default_model(None)
 
-        get.assert_called_once_with()
+        get.assert_called_once_with(1)
         assert llms["default_model"] is None
 
     def test_set_llm_default_model_rejects_a_bad_pick(self, mocker, istio):
