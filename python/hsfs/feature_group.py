@@ -3302,9 +3302,11 @@ class FeatureGroupBase:
         """
         return [f.name for f in self.columns if f.is_complex()]
 
-    def _get_encoded_avro_schema(self) -> str:
-        complex_features = self.get_complex_features()
-        schema = json.loads(self.avro_schema)
+    def _get_encoded_avro_schema(self, schema: dict | None = None) -> str:
+        """Replace complex fields in a freshly decoded Avro schema with nullable bytes."""
+        complex_features = set(self.get_complex_features())
+        if schema is None:
+            schema = json.loads(self.avro_schema)
 
         for field in schema["fields"]:
             if field["name"] in complex_features:

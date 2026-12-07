@@ -1092,7 +1092,12 @@ def _as_feature_type(
 
     if feature_type in _INTEGER_DTYPES:
         # Keep integers beyond 2**53 exact; a float intermediate would round them.
-        return pd.array(each(_exact_int), dtype=_INTEGER_DTYPES[feature_type])
+        dtype = _INTEGER_DTYPES[feature_type]
+        if pd.api.types.infer_dtype(values, skipna=True) == "string":
+            integers = _string_integers(values, dtype)
+            if integers is not None:
+                return integers
+        return pd.array(each(_exact_int), dtype=dtype)
     if feature_type in ("double", "float"):
         dtype = "float64" if feature_type == "double" else "float32"
         return _float_column(values, dtype)
@@ -1112,13 +1117,11 @@ def _as_feature_type(
     if feature_type.startswith("array<") and feature_type.endswith(">"):
         element_type = feature_type[len("array<") : -1]
         rows = each(_array_values)
-        native_type = {"bigint": int, "string": str, "boolean": bool}.get(element_type)
+        if element_type in _INTEGER_DTYPES:
+            return _integer_arrays(rows, element_type, values.index)
+        native_type = {"string": str, "boolean": bool}.get(element_type)
         if native_type and all(
-            item is None
-            or (
-                type(item) is native_type
-                and (native_type is not int or _BIGINT_MIN <= item <= _BIGINT_MAX)
-            )
+            item is None or type(item) is native_type
             for row in rows
             if row is not None
             for item in row
@@ -1183,6 +1186,29 @@ def _array_values(value: Any) -> list:
     if not isinstance(value, list):
         raise ValueError(f"{_written(value)} is not an array")
     return value
+
+
+def _integer_arrays(rows: list[Any], element_type: str, index: Any) -> Any:
+    """Keep integer conversion local to each row, including when a token needs parsing."""
+    import numpy as np
+
+    dtype = _NUMPY_ELEMENTS.get(element_type)
+    high = int(_integer_max(element_type))
+    low = -high - 1
+    for i, row in enumerate(rows):
+        if row is None:
+            continue
+        if not all(
+            item is None or (type(item) is int and low <= item <= high) for item in row
+        ):
+            row = [None if _is_missing(item) else _exact_int(item) for item in row]
+            for item in row:
+                if item is not None and not low <= item <= high:
+                    raise ValueError(f"{item} is out of range for {element_type}")
+        # A nullable row stays a list until the Arrow column is built. Dense rows
+        # can release their parsed Python integers as soon as the NumPy array owns them.
+        rows[i] = np.asarray(row, dtype=dtype) if dtype and None not in row else row
+    return _array_column(rows, element_type, index)
 
 
 def _python_value(element: Any) -> Any:
@@ -1310,6 +1336,34 @@ def _written(value: Any) -> str:
     return getattr(value, "text", None) or str(value)
 
 
+def _string_integers(values: Any, dtype: str) -> Any:
+    """Parse a column of signed integer tokens in bulk without a float intermediate."""
+    import numpy as np
+    import pandas as pd
+
+    missing = values.isna().to_numpy()
+    tokens = values.to_numpy()
+    present = tokens[~missing] if missing.any() else tokens
+    try:
+        numbers = pd.to_numeric(present)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    # Decimal/exponent tokens and out-of-range numbers require their original digits.
+    if numbers.dtype.kind not in "iu":
+        return None
+    bounds = np.iinfo(dtype.lower())
+    if numbers.size and (
+        int(numbers.min()) < bounds.min or int(numbers.max()) > bounds.max
+    ):
+        return None
+    if missing.any():
+        data = np.zeros(len(tokens), dtype=bounds.dtype)
+        data[~missing] = numbers
+    else:
+        data = numbers.astype(bounds.dtype, copy=False)
+    return pd.arrays.IntegerArray(data, missing)
+
+
 def _exact_int(value: Any) -> int:
     """An integer feature's value: an integer, or a whole number written as a JSON number or as text."""
     if isinstance(value, bool):
@@ -1317,7 +1371,8 @@ def _exact_int(value: Any) -> int:
     if isinstance(value, int):
         return value
     text = _written(value).strip()
-    if len(text) <= 18 and text.isdecimal():
+    digits = text[1:] if text.startswith(("-", "+")) else text
+    if len(digits) <= 18 and digits.isdecimal():
         return int(text)
     if not _NUMBER.fullmatch(text):
         raise ValueError(f"{text!r} is not a number")
@@ -1328,6 +1383,9 @@ def _exact_int(value: Any) -> int:
     if not _BIGINT_MIN <= exact <= _BIGINT_MAX:
         raise ValueError(f"{text} is out of range for an integer feature")
     return int(exact)
+
+
+_INFINITIES = {"inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"}
 
 
 def _float_column(values: Any, dtype: str) -> Any:
@@ -1343,8 +1401,15 @@ def _float_column(values: Any, dtype: str) -> Any:
         except (ValueError, TypeError, OverflowError):
             pass  # The scalar check identifies the invalid value below.
         else:
-            for index in np.flatnonzero(np.isinf(numbers)):
-                _float_in(dtype)(values.iloc[index])
+            infinite = np.isinf(numbers)
+            if infinite.any():
+                for value in values.to_numpy()[infinite]:
+                    # An explicit infinity is valid. Only overflow of a finite token is an error.
+                    text = _written(value)
+                    if text.strip().lower() in _INFINITIES:
+                        continue
+                    if Decimal(text).is_finite():
+                        raise ValueError(f"{text} is out of range for {dtype}")
             return pd.Series(numbers, index=values.index)
     convert = _float_in(dtype)
     numbers = [None if _is_missing(value) else convert(value) for value in values]
@@ -2041,13 +2106,13 @@ def _truncate_cell(value: Any, width: int = 60) -> str:
     )
     if is_seq:
         try:
-            seq = list(value)
+            size = len(value)
+            head = ", ".join(str(x)[:12] for x in islice(value, 3))
         except TypeError:
-            seq = None
-        if seq is not None:
-            head = ", ".join(str(x)[:12] for x in seq[:3])
-            tail = ", …" if len(seq) > 3 else ""
-            return f"[len={len(seq)}] {head}{tail}"
+            pass  # A zero-dimensional array displays as a scalar.
+        else:
+            tail = ", …" if size > 3 else ""
+            return f"[len={size}] {head}{tail}"
     text = str(value)
     return text if len(text) <= width else text[: width - 1] + "…"
 

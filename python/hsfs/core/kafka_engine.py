@@ -154,15 +154,17 @@ def _init_kafka_resources(
 def _get_writer_function(
     feature_group: FeatureGroup | ExternalFeatureGroup,
 ) -> tuple[dict[str, Callable[..., bytes]], Callable[..., bytes]]:
-    # setup complex feature writers
+    complex_features = feature_group.get_complex_features()
+    if not complex_features:
+        return {}, _get_encoder_func(feature_group._get_encoded_avro_schema())
+
+    schema = json.loads(feature_group.avro_schema)
+    field_types = {field["name"]: field["type"] for field in schema["fields"]}
     feature_writers = {
-        feature: _complex_feature_writer(
-            feature_group._get_feature_avro_schema(feature)
-        )
-        for feature in feature_group.get_complex_features()
+        name: _complex_feature_writer(json.dumps(field_types[name]))
+        for name in complex_features
     }
-    # setup row writer function
-    writer = _get_encoder_func(feature_group._get_encoded_avro_schema())
+    writer = _get_encoder_func(feature_group._get_encoded_avro_schema(schema))
     return (feature_writers, writer)
 
 
