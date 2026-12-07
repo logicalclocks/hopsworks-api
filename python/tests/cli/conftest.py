@@ -38,6 +38,9 @@ def agents_started(monkeypatch):
     """
     started = []
     run = subprocess.run
+    # A launch changes into the system's directory before it starts the agent.
+    # monkeypatch restores the directory of its first chdir, so that is this one.
+    monkeypatch.chdir(os.getcwd())
 
     def child(args, *rest, **kwargs):
         if not _is_agent(args):
