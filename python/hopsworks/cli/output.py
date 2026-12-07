@@ -256,6 +256,10 @@ def print_frame(frame: Any, *, format_cell: Callable[[Any], Any] | None = None) 
     import pandas as pd
 
     def cell(value: Any) -> Any:
+        if type(value) is float:
+            return value if math.isfinite(value) else None
+        if value is None or type(value) in (str, int, bool):
+            return value
         if isinstance(value, np.ndarray):
             return cell(list(value) if value.ndim else value[()])
         if isinstance(value, (list, tuple)):
