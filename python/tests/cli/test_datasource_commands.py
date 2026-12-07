@@ -18,7 +18,7 @@ from hsfs.core.files_ingestion import FilesIngestionJob
 from hsfs.core.inferred_metadata import InferredMetadata
 from hsfs.core.sharepoint_sync import SharePointSync
 
-from tests.cli.helpers import invoke, set_outcome
+from tests.cli.helpers import invoke, rest_error, set_outcome
 
 
 @pytest.fixture
@@ -1245,16 +1245,18 @@ def test_snowflake_requires_one_authentication_mode(fs, send, options):
     send.assert_not_called()
 
 
-def test_snowflake_creation_failure_hides_the_key_pair(fs, send, monkeypatch):
+@pytest.mark.parametrize("flags", [(), ("--json",)], ids=["text", "json"])
+def test_snowflake_creation_failure_hides_the_key_pair(fs, send, monkeypatch, flags):
     monkeypatch.setenv("HOPSWORKS_DS_SNOWFLAKE_PRIVATE_KEY", "sensitive-pem")
     monkeypatch.setenv("HOPSWORKS_DS_SNOWFLAKE_PASSPHRASE", "sensitive-passphrase")
-    send.side_effect = RuntimeError(
-        "request failed with sensitive-pem and sensitive-passphrase"
+    send.side_effect = rest_error(
+        400, {"usrMsg": "request failed with sensitive-pem and sensitive-passphrase"}
     )
-    result = invoke(*SNOWFLAKE_CREATE)
+    result = invoke(*flags, *SNOWFLAKE_CREATE)
     assert result.exit_code == 1
     assert "Snowflake connector creation failed" in result.output
-    assert "sensitive" not in result.output
+    assert "sensitive" not in result.stdout
+    assert "sensitive" not in result.stderr
 
 
 def test_kafka_sasl_ssl_takes_the_ssl_stores_as_optional(fs, send):

@@ -291,7 +291,9 @@ class LazyGroup(click.Group):
         try:
             return super().invoke(ctx)
         except click.ClickException as exc:
-            cause = exc.__cause__ or exc.__context__
+            cause = exc.__cause__
+            if cause is None and not exc.__suppress_context__:
+                cause = exc.__context__
             friendly = _explain_rest_error(cause)
             if friendly:
                 raw = str(cause)
