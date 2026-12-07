@@ -1126,6 +1126,7 @@ def test_test_connection_outcomes(fs, send, response, exit_code, message):
 
 # The types whose connection the backend tests; it refuses the others as not yet supported.
 TESTABLE = {
+    "confluence",
     "elasticsearch",
     "gmail",
     "google-drive",

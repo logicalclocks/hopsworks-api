@@ -2002,6 +2002,7 @@ def _option(opt: _Opt, connector: str) -> Callable[[Any], Any]:
 
 # The types the backend can test a connection of; it refuses the others as not yet supported.
 _TESTABLE_TYPES = {
+    "CONFLUENCE",
     "ELASTICSEARCH",
     "GMAIL",
     "GOOGLE_DRIVE",
