@@ -979,27 +979,36 @@ def _parquet_schema(frame: Any, parquet_features: Callable | None, empty: bool) 
             original = schema
     if parquet_features is None:
         return schema if empty else None
+    arrow_type = functools.cache(_declared_arrow_type)
+    fields = list(schema)
+    changed = False
     for index in _columns_to_retype(frame, schema, empty):
         field = schema.field(index)
-        dtype = _declared_arrow_type(declared().get(field.name))
-        if dtype is None:
+        dtype = arrow_type(declared().get(field.name))
+        if dtype is None or (dtype == field.type and not pa.types.is_nested(dtype)):
             continue
+        series = frame.iloc[:, index]
         if (
-            frame.iloc[:, index].dtype == object
+            series.dtype == object
             and _contains_type(dtype, pa.types.is_map)
             and _contains_type(dtype, pa.types.is_timestamp)
         ):
-            for value in frame.iloc[:, index].dropna():
+            for value in series.dropna():
                 _check_timestamp_units(value, dtype, field.name)
-        if pa.types.is_integer(dtype) and _past_exact_floats(frame.iloc[:, index]):
+        if pa.types.is_integer(dtype) and _past_exact_floats(series):
             warn(
                 "%s holds integers past 2**53, which were read as floats and may be "
                 "rounded; it is written as floats.",
                 field.name,
             )
             continue
-        schema = schema.set(index, field.with_type(_restored_type(field.type, dtype)))
-    return schema if empty or schema != original else None
+        restored = _restored_type(field.type, dtype)
+        if restored != field.type:
+            fields[index] = field.with_type(restored)
+            changed = True
+    if changed:
+        return pa.schema(fields, metadata=schema.metadata)
+    return schema if empty or original is None else None
 
 
 def _write_parquet(frame, path, options):
