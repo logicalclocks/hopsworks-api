@@ -1341,6 +1341,69 @@ def test_the_copy_keeps_the_root_of_a_semantic_project_the_teardown_kept(
     assert gone == removed
 
 
+def test_an_adopted_semantic_project_rooted_in_the_systems_directory_keeps_its_files():
+    from hopsworks.cli import teardown
+
+    doc = _recorded("sales")
+    doc["semantic_project"] = {
+        "id": 3001,
+        "name": "wwi_orders",
+        "root": "Resources/sales/dbt",
+        "created": False,
+    }
+    projects = [
+        SimpleNamespace(
+            name="wwi_orders", id=3001, root_path="/Projects/demo/Resources/sales/dbt"
+        )
+    ]
+    layer_deleted = []
+    tree = {
+        "Resources/sales": ["/Resources/sales/dbt", "/Resources/sales/wwi_notes.md"],
+        "Resources/ontology/sales": ["/Resources/ontology/sales/graph"],
+    }
+    gone = []
+    datasets = SimpleNamespace(
+        exists=lambda path: True, list=tree.__getitem__, remove=gone.append
+    )
+    deleter = teardown.Deleter(
+        SimpleNamespace(
+            get_dataset_api=lambda: datasets,
+            get_semantic_layer_api=lambda: _layer(projects, layer_deleted),
+        )
+    )
+    assets, _ = teardown.plan(doc, "sales", {})
+
+    outcomes = {
+        a.name: deleter.delete(a)
+        for a in assets
+        if a.kind in {"semantic project", "directory"}
+    }
+
+    assert layer_deleted == []
+    assert outcomes == {
+        "Resources/sales": "deleted all but Resources/sales/dbt (semantic project wwi_orders)",
+        "Resources/ontology/sales": "deleted",
+    }
+    assert gone == ["Resources/sales/wwi_notes.md", "Resources/ontology/sales"]
+
+
+def test_a_system_that_is_not_an_ontology_system_deletes_its_directory_whole():
+    from hopsworks.cli import teardown
+
+    gone = []
+    datasets = SimpleNamespace(exists=lambda path: True, remove=gone.append)
+    # No semantic layer: a system of another factory never records or adopts a semantic project.
+    deleter = teardown.Deleter(SimpleNamespace(get_dataset_api=lambda: datasets))
+    [directory] = [
+        a
+        for a in teardown.plan({"factory": {"name": "fraud"}}, "fraud", {})[0]
+        if a.kind == "directory"
+    ]
+
+    assert deleter.delete(directory) == "deleted"
+    assert gone == ["Resources/fraud"]
+
+
 @pytest.mark.parametrize(
     "reader",
     [

@@ -13,8 +13,10 @@ semantic project by id and root, and each Trino catalog and mounted feature
 group with whether the system created it; its build records the time spine
 likewise. Only what is recorded as created is deleted, the semantic project
 only while the project of that name is still the recorded one, and a mount
-only while its feature group has the recorded id; the root of a semantic
-project that stays registered stays in the copy.
+only while its feature group has the recorded id. Of the directories an
+ontology system's teardown deletes, the root of each semantic project that
+stays registered stays, such as an adopted one (``created: false``) rooted in
+``Resources/<slug>``, with the directories that lead to it.
 
 Every step treats an asset that is already gone as done, and the steps run
 downstream first (an app before the model it serves, a feature view before the
@@ -79,6 +81,8 @@ class Asset:
     `version` and its root in `record`; a recorded catalog carries the data
     source it was created from in `record`; a recorded mount carries its
     feature group's id in `id`, `None` when the record has none.
+    A directory with `keep_roots`, an ontology system's, keeps the root of
+    each semantic project still registered and the directories that lead to it.
     """
 
     kind: str
@@ -87,6 +91,7 @@ class Asset:
     owned_by: str | None = None
     record: str | None = None
     id: int | None = None
+    keep_roots: bool = False
 
     def __str__(self) -> str:
         if self.kind == "job" and self.name.endswith("-*"):
@@ -256,12 +261,15 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
             groups.append(Asset("feature group", group, owned_by=slug))
     # Jobs follow the <slug>-<purpose> naming; some are named only in prose.
     add(Asset("job", f"{slug}-*"))
+    # Only an ontology system records or adopts a semantic project, and a
+    # cluster may run without the semantic layer.
+    ontology = (doc.get("factory") or {}).get("name") == "ontology"
     if f"Resources/{slug}" != _ONTOLOGY_COPIES:
-        add(Asset("directory", f"Resources/{slug}"))
-    if (doc.get("factory") or {}).get("name") == "ontology":
+        add(Asset("directory", f"Resources/{slug}", keep_roots=ontology))
+    if ontology:
         # The project's copy of an ontology system's graph, which its jobs
         # write, and the root of its semantic project.
-        add(Asset("directory", f"{_ONTOLOGY_COPIES}/{slug}"))
+        add(Asset("directory", f"{_ONTOLOGY_COPIES}/{slug}", keep_roots=True))
         for asset in _ontology_records(doc, slug):
             add(asset)
         # Its entity resolution groups, also of a system whose system.yaml
@@ -918,15 +926,15 @@ class Deleter:
         return "deleted"
 
     def _directory(self, asset: Asset) -> str:
-        """Delete the directory, but in an ontology system's copy the root of every semantic project still registered and the directories that lead to it.
+        """Delete the directory, but with `keep_roots` the root of every semantic project still registered and the directories that lead to it.
 
-        Such a project is one the semantic project step kept, such as one a member created again under the same root.
+        Such a project is one the system adopted, or one the semantic project step kept, such as one a member created again under the same root.
         """
         datasets = self.project.get_dataset_api()
         if not datasets.exists(asset.name):
             return "gone"
         roots: dict[str, str] = {}
-        if asset.name.startswith(f"{_ONTOLOGY_COPIES}/"):
+        if asset.keep_roots:
             for found in self.project.get_semantic_layer_api().get_projects() or []:
                 root = ontology_api._project_relative(found.root_path)
                 if root == asset.name or root.startswith(f"{asset.name}/"):

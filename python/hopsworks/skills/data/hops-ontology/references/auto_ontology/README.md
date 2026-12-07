@@ -87,7 +87,7 @@ serving:
 
 The jobs record the rest, and nothing else writes it: the ingest job's sources stage records each Trino catalog and each mounted feature group under `sources.catalogs` and `sources.mounts`, with `created: true` for what it made and `created: false` for what it found; compile records the semantic project as `semantic_project: {id, name, root, created}`; the documents job records its three feature groups under `documents.writes`.
 `hops factory system delete <slug> --assets` deletes by these records: the semantic project by its id, the documents groups, and only the catalogs, mounts and time spine the system created.
-An adopted semantic project is recorded with `created: false`, and the delete keeps it.
+An adopted semantic project is recorded with `created: false`, and the delete keeps it and the files under its root.
 The app records the `documents` pipeline too when it creates the documents job for files added in its **Data** view.
 
 ## reqs
@@ -226,7 +226,7 @@ The app records the `documents` pipeline too when it creates the documents job f
    Above about 30,000 passages, also tell the user that the passages live in the cluster's OpenSearch, whose memory bounds them ([Large document sets](#large-document-sets)).
    Above about 200 files that are not `other`, tell the user too that the extraction reads at most 200 sections a run, so their terms and processes reach the ontology over several runs, while their passages are searchable after the first.
 6. **The semantic project.** A new one, `{create: true}` with or without a `name`, or an older name: compile creates it under `Resources/ontology/$SLUG/semantic`, and stops when a project of its name is already rooted elsewhere, so check that `project.get_semantic_layer_api().get_project(<name>)` is None or rooted there.
-   An existing one, `{create: false, name, id}`, is adopted: compile writes its `models/generated.yml` into it, beside what members wrote there, never creates it or writes its `dbt_project.yml`, and deleting the system keeps it.
+   An existing one, `{create: false, name, id}`, is adopted: compile writes its `models/generated.yml` into it, beside what members wrote there, never creates it or writes its `dbt_project.yml`, and deleting the system keeps it and the files under its root, also a root in `Resources/$SLUG`, whose other files the delete removes.
    Check it:
 
    ```python

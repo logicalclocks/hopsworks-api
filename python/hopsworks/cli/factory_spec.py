@@ -76,6 +76,9 @@ SEMANTIC_NAME = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
 # and the control characters (Unicode category Cc) none may hold, as hopsworks-ee's Glob refuses them.
 MAX_PATTERN = 200
 CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+# What the ontology app's guard (auto_ontology/documents/guard.py) and hopsworks-ee's ProjectFiles refuse in a files
+# item's path: `:` starts a scheme or a shared dataset's alias, `%` an encoded character.
+REFUSED_IN_PATH = re.compile(r"[:%\\\x00-\x1f\x7f-\x9f]")
 # The extensions of the formats the ontology's documents job reads, hopsworks-ee's ProjectFiles.READ.
 READ_EXTENSIONS = ("pdf", "docx", "xlsx", "pptx", "md", "markdown", "txt")
 # Blocks of system.yaml a phase cannot be named after.
@@ -712,11 +715,29 @@ def _pattern_problem(pattern: str) -> str | None:
     return None
 
 
+def _entry_problem(path: str) -> str | None:
+    # The ontology app's entry rules that need no system or member: its documents job fails its run on an entry it refuses.
+    parts = path.split("/")
+    if (
+        any(part in ("", ".") for part in parts)
+        or parts[0] == "Projects"
+        or REFUSED_IN_PATH.search(path)
+    ):
+        return (
+            f"{CONTROL.sub('?', path)} is not a path in the project as its datasets name it, such as Resources/handbooks,"
+            " without :, %, a backslash, a control character or a . or .. part."
+        )
+    if path == "Users":
+        return "Users holds every member's home: choose a directory in your own."
+    return None
+
+
 def files_problems(value: Any, kinds: list[str], label: str) -> list[str]:
     """What is wrong with a files answer: each item a path in the project with one of `kinds` or none, and a directory's patterns below it.
 
     A file is `{path, kind}`, with `dir: false` or no `dir`, a directory `{path, dir: true, kind, recursive, include, exclude}`; the shape before files fields, `{path, kinds, include: "a, b"}`, is read too.
     An item that names no kind is left for the system to classify from its text.
+    A path the ontology app refuses to read is a problem too: `Users` itself, or one with a first part `Projects`, an empty or `.` part, a `:`, `%`, backslash or control character.
 
     Args:
         value: The answer.
@@ -736,6 +757,10 @@ def files_problems(value: Any, kinds: list[str], label: str) -> list[str]:
             found.append(f"{label}: {path or 'an item'} is not a path in the project.")
             continue
         path = path.strip("/")
+        refused = _entry_problem(path)
+        if refused:
+            found.append(f"{label}: {refused}")
+            continue
         if path in seen:
             found.append(f"{label}: {path} is chosen twice.")
         seen.add(path)

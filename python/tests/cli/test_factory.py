@@ -1489,6 +1489,54 @@ def test_a_pattern_is_refused_as_the_backend_refuses_it(pattern, problem):
         assert "\t" not in found[0] and "\x85" not in found[0]
 
 
+@pytest.mark.parametrize(
+    ("path", "problem"),
+    [
+        ("Users", "Users holds every member's home: choose a directory in your own."),
+        ("Users/", "Users holds every member's home: choose a directory in your own."),
+        ("Users/meb10000/wwi_handbooks", None),
+        (
+            "Resources/wwi_documents/wwi_50%_discounts.md",
+            "not a path in the project as its datasets name it",
+        ),
+        (
+            "Resources/wwi_documents/q1:returns",
+            "not a path in the project as its datasets name it",
+        ),
+        (
+            "Resources\\wwi_documents",
+            "not a path in the project as its datasets name it",
+        ),
+        (
+            "Resources/wwi\tdocuments",
+            "not a path in the project as its datasets name it",
+        ),
+        (
+            "Projects/other/Resources",
+            "not a path in the project as its datasets name it",
+        ),
+        (
+            "Resources//wwi_documents",
+            "not a path in the project as its datasets name it",
+        ),
+        (
+            "Resources/./wwi_documents",
+            "not a path in the project as its datasets name it",
+        ),
+        ("Resources/wwi_documents/", None),
+    ],
+)
+def test_a_path_the_ontology_app_refuses_is_refused_with_its_reason(path, problem):
+    found = factory_spec.files_problems(
+        [{"path": path, "dir": True, "kind": "guide"}], ["guide"], "Documents"
+    )
+    if problem is None:
+        assert found == []
+    else:
+        assert len(found) == 1 and problem in found[0], found
+        assert "\t" not in found[0]
+
+
 def test_create_writes_the_system_and_its_build_command(
     tmp_path, monkeypatch, logged_in
 ):
