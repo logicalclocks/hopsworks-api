@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import io
 import json
 import os
@@ -321,8 +322,6 @@ def test_a_csv_export_writes_each_vector_whole_as_json(tmp_path):
 
 
 def test_csv_keeps_rows_and_quotes_when_nested_values_start_mid_file(tmp_path):
-    import csv
-
     count = 8200
     values = [None] * count
     values[8191:8194] = [[], {"label": 'a,"quoted"\nvalue'}, [2**53 + 1]]
@@ -645,14 +644,83 @@ def test_python_dates_of_any_year_are_written_as_epoch_milliseconds(tmp_path):
     ]
 
 
-def test_native_s3_parquet_write_preserves_existing_object_on_encoding_failure(
+def test_s3_parquet_stream_commits_complete_files_and_aborts_failed_uploads(
+    monkeypatch,
+):
+    import boto3
+    import pyarrow.parquet as pq
+    from moto import mock_aws
+    from smart_open import s3
+
+    # Moto 5.0 cannot decode the optional SDK checksum trailer on an uploaded part.
+    monkeypatch.setenv("AWS_REQUEST_CHECKSUM_CALCULATION", "when_required")
+    with mock_aws():
+        client = boto3.client("s3", region_name="us-east-1")
+        client.create_bucket(Bucket="exports")
+        monkeypatch.setattr(output, "_S3_BUFFER_BYTES", 5 * 1024**2 - 1)
+        # Use the S3 minimum part size so the failure happens after a part was sent.
+        open_upload = s3.open
+        monkeypatch.setattr(
+            s3,
+            "open",
+            lambda *args, **kwargs: open_upload(
+                *args, **kwargs, client=client, min_part_size=5 * 1024**2
+            ),
+        )
+        url = "s3://exports/a%20b.parquet"
+        frame = pd.DataFrame({"n": [1]})
+        output.write_dataframe(frame, url)
+        key = {"Bucket": "exports", "Key": "a b.parquet"}
+        original = client.get_object(**key)["Body"].read()
+        assert pq.read_table(io.BytesIO(original)).to_pylist() == [{"n": 1}]
+
+        blob = np.random.default_rng(42).bytes(5 * 1024**2 + 1024)
+        large = pd.DataFrame({"blob": [blob]})
+        output.write_dataframe(large, url)
+        completed = client.get_object(**key)["Body"].read()
+        assert pq.read_table(io.BytesIO(completed))["blob"][0].as_py() == blob
+        assert not client.list_multipart_uploads(Bucket="exports").get("Uploads")
+
+        with monkeypatch.context() as failed:
+
+            def refuse(**kwargs):
+                raise ValueError("multipart completion failed")
+
+            failed.setattr(client, "complete_multipart_upload", refuse)
+            with pytest.raises(
+                click.ClickException, match="multipart completion failed"
+            ):
+                output.write_dataframe(large, url)
+        assert not client.list_multipart_uploads(Bucket="exports").get("Uploads")
+        assert client.get_object(**key)["Body"].read() == completed
+
+        def fail(frame, destination, **kwargs):
+            destination.write(b"x" * (5 * 1024**2))
+            upload = client.list_multipart_uploads(Bucket="exports")["Uploads"][0]
+            assert client.list_parts(**key, UploadId=upload["UploadId"])["Parts"]
+            raise ValueError("encoding failed")
+
+        monkeypatch.setattr(pd.DataFrame, "to_parquet", fail)
+        for existing in (True, False):
+            if not existing:
+                client.delete_object(**key)
+            with pytest.raises(click.ClickException, match="encoding failed"):
+                output.write_dataframe(frame, url)
+            assert not client.list_multipart_uploads(Bucket="exports").get("Uploads")
+            if existing:
+                assert client.get_object(**key)["Body"].read() == completed
+            else:
+                assert not client.list_objects_v2(Bucket="exports").get("Contents")
+
+
+def test_native_s3_uri_options_preserve_existing_object_on_encoding_failure(
     tmp_path, monkeypatch
 ):
     import fsspec.core
     import pyarrow.fs as fs
 
     bucket = fs.SubTreeFileSystem(str(tmp_path), fs.LocalFileSystem())
-    url = "s3://example/results.parquet"
+    url = "s3://test-id:test-key@example/results.parquet"
 
     def resolve(path):
         assert path == url
@@ -699,3 +767,119 @@ def test_unitless_timestamp_in_map_leaves_destination_untouched(tmp_path):
             ],
         )
     assert target.read_bytes() == b"previous"
+
+
+@pytest.mark.parametrize("suffix", [".json", ".jsonl"])
+def test_numeric_array_exports_preserve_narrow_non_native_and_strided_values(
+    tmp_path, suffix
+):
+    vectors = [
+        np.array([0.1, -0.0, np.inf, np.nan], dtype=np.float16),
+        np.arange(10, dtype=">i8")[::3],
+        np.array([0.1, np.nextafter(1.0, 2.0)], dtype=">f8"),
+        np.array(2**64 - 1, dtype="uint64"),
+    ]
+    frame = pd.DataFrame({"value%s": vectors, "remaining%": [1.0] * len(vectors)})
+    path = tmp_path / f"vectors{suffix}"
+    output.write_dataframe(frame, str(path))
+
+    rows = _json_records(path, parse_float=Decimal, parse_constant=pytest.fail)
+    assert [row["value%s"] for row in rows] == [
+        [Decimal("0.1"), Decimal("-0.0"), None, None],
+        [0, 3, 6, 9],
+        [Decimal("0.1"), Decimal("1.0000000000000002")],
+        2**64 - 1,
+    ]
+    assert rows[0]["value%s"][1].is_signed()
+    assert all(row["remaining%"] == Decimal("1.0") for row in rows)
+
+
+@pytest.mark.skipif(
+    int(pd.__version__.split(".")[0]) < 2,
+    reason="pandas 1 does not support a float32 categorical index",
+)
+def test_numeric_categories_keep_uint64_labels_and_native_float32_precision(tmp_path):
+    frame = pd.DataFrame(
+        {
+            "id": pd.Categorical.from_codes(
+                [0, -1, 0], pd.Index([2**64 - 1, 0], dtype="uint64")
+            ),
+            "ratio": pd.Categorical.from_codes(
+                [1, 0, -1], pd.Index([0.1, -0.0, 0.9], dtype="float32")
+            ),
+        }
+    )
+    path = tmp_path / "categories.json"
+    output.write_dataframe(frame, str(path))
+
+    rows = json.loads(path.read_text(), parse_float=Decimal)
+    assert rows == [
+        {"id": 2**64 - 1, "ratio": Decimal("-0.0")},
+        {"id": None, "ratio": Decimal("0.1")},
+        {"id": 2**64 - 1, "ratio": None},
+    ]
+    assert rows[0]["ratio"].is_signed()
+
+
+def test_mixed_json_preserves_sparse_and_nullable_boolean_columns(tmp_path):
+    frame = pd.DataFrame(
+        {
+            "sparse": pd.arrays.SparseArray([0, 3, 0], dtype="int64"),
+            "flag": pd.Series([None, True, False], dtype=pd.ArrowDtype(pa.bool_())),
+            "ratio": [0.1, None, -0.0],
+        }
+    )
+    path = tmp_path / "extensions.json"
+    output.write_dataframe(frame, str(path))
+
+    assert json.loads(path.read_text()) == [
+        {"sparse": 0, "flag": None, "ratio": 0.1},
+        {"sparse": 3, "flag": True, "ratio": None},
+        {"sparse": 0, "flag": False, "ratio": -0.0},
+    ]
+
+
+def test_categorical_json_escapes_lone_surrogates(tmp_path):
+    frame = pd.DataFrame({"value": pd.Categorical(["x\ud800", None])})
+    path = tmp_path / "categories.json"
+    output.write_dataframe(frame, str(path))
+    assert json.loads(path.read_text()) == [{"value": "x\ud800"}, {"value": None}]
+
+
+@pytest.mark.parametrize("suffix", [".csv", ".json"])
+def test_nested_enums_use_the_scalar_export_representation(tmp_path, suffix):
+    from enum import Enum
+
+    class State(Enum):
+        READY = 17
+
+    class Key(str, Enum):
+        READY = "ready"
+
+    frame = pd.DataFrame({"payload": [[{"state": State.READY}, {Key.READY: 17}]]})
+    path = tmp_path / f"enums{suffix}"
+    output.write_dataframe(frame, str(path))
+    if suffix == ".csv":
+        with path.open(newline="") as stream:
+            value = json.loads(next(csv.DictReader(stream))["payload"])
+    else:
+        value = json.loads(path.read_text())[0]["payload"]
+    assert value == [{"state": "State.READY"}, {"Key.READY": 17}]
+
+
+@pytest.mark.skipif(
+    os.name == "nt", reason="creating symlinks requires a Windows privilege"
+)
+def test_nested_csv_uses_the_compression_of_the_resolved_destination(tmp_path):
+    import gzip
+
+    actual = tmp_path / "values.csv.gz"
+    link = tmp_path / "values.csv"
+    link.symlink_to(actual)
+    frame = pd.DataFrame({"values": [[1, 2], []]})
+    output.write_dataframe(frame, str(link))
+    with gzip.open(actual, "rt", newline="") as stream:
+        assert [json.loads(row["values"]) for row in csv.DictReader(stream)] == [
+            [1, 2],
+            [],
+        ]

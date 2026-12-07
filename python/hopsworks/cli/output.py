@@ -22,6 +22,8 @@ import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import orjson
+
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -320,6 +322,39 @@ def _millis_text(ticks: int, unit: str) -> str:
     return f"{sign}{whole}.{fraction:0{digits}d}"
 
 
+def _nested_json(value: Any, encode_bytes: Callable[[bytes], str | list[int]]) -> str:
+    """Encode common JSON containers directly, preserving exact SDK types through the scalar encoder."""
+    if not isinstance(value, (list, tuple, dict)):
+        # The other nested object produced by Arrow-to-pandas is a NumPy array.
+        if value.ndim and value.dtype.kind in "biuf" and value.dtype.itemsize <= 8:
+            return _numeric_json(value)
+        return _exact_json(list(value) if value.ndim else value[()], encode_bytes)
+    # orjson handles Enum and datetime objects itself, with different output
+    # from the SDK scalar formatter. Only fast-encode plain JSON scalars here.
+    if type(value) is dict:
+        plain = all(
+            type(key) is str and type(item) in _JSON_SCALAR_TYPES
+            for key, item in value.items()
+        )
+    else:
+        plain = type(value) in (list, tuple) and all(
+            type(item) in _JSON_SCALAR_TYPES for item in value
+        )
+    if plain:
+        try:
+            return orjson.dumps(value).decode()
+        except orjson.JSONEncodeError:
+            # E.g. a non-string key, a lone surrogate, or a wider-than-64-bit integer.
+            pass
+    if isinstance(value, (list, tuple)):
+        return "[" + ",".join(_exact_json(item, encode_bytes) for item in value) + "]"
+    members = [
+        json.dumps(str(k)) + ":" + _exact_json(v, encode_bytes)
+        for k, v in value.items()
+    ]
+    return "{" + ",".join(members) + "}"
+
+
 def _exact_json(
     value: Any, encode_bytes: Callable[[bytes], str | list[int]] = bytes.decode
 ) -> str:
@@ -332,16 +367,8 @@ def _exact_json(
 
     if isinstance(value, Decimal):
         return str(value) if value.is_finite() else "null"
-    if isinstance(value, np.ndarray):
-        return _exact_json(list(value) if value.ndim else value[()], encode_bytes)
-    if isinstance(value, (list, tuple)):
-        return "[" + ",".join(_exact_json(item, encode_bytes) for item in value) + "]"
-    if isinstance(value, dict):
-        members = [
-            json.dumps(str(k)) + ":" + _exact_json(v, encode_bytes)
-            for k, v in value.items()
-        ]
-        return "{" + ",".join(members) + "}"
+    if isinstance(value, (list, tuple, dict, np.ndarray)):
+        return _nested_json(value, encode_bytes)
     if value is None or pd.isna(value):
         return "null"
     if isinstance(value, (date, np.datetime64, timedelta, np.timedelta64)):
@@ -355,6 +382,17 @@ def _exact_json(
     return json.dumps(value, default=str, allow_nan=False)
 
 
+def _numeric_json(values: Any) -> str:
+    """Encode a NumPy array with shortest decimals at its native precision and nonfinite numbers as null."""
+    import numpy as np
+
+    if values.dtype.kind == "f" and values.dtype.itemsize == 2:
+        # orjson formats half-precision numbers as single precision.
+        values = values.astype(str).astype(np.float64)
+    values = np.ascontiguousarray(values, dtype=values.dtype.newbyteorder("="))
+    return orjson.dumps(values, option=orjson.OPT_SERIALIZE_NUMPY).decode()
+
+
 # What pandas writes before the value of a one-column record named "v".
 _ONE_VALUE_PREFIX = '{"v":'
 
@@ -362,18 +400,44 @@ _ONE_VALUE_PREFIX = '{"v":'
 def _column_json(series: Any) -> list[str]:
     """The JSON text of each value of `series`, value by value only where pandas cannot write the column exactly."""
     import numpy as np
+    import pandas as pd
 
     kind = _column_kind(series)
+    if kind == "categorical":
+        # Encode each distinct label once, keeping the label's dtype. Pandas
+        # yields widened Python floats when iterating over a float32 categorical.
+        categories = series.array.remove_unused_categories()
+        labels = (
+            [json.dumps(label) for label in categories.categories]
+            if categories.categories.inferred_type == "string"
+            else _column_json(pd.Series(categories.categories))
+        )
+        labels.append("null")  # missing categories have the code -1
+        return [labels[code] for code in categories.codes.tolist()]
+    if kind in {"i", "u", "b", "f"}:
+        dtype = series.dtype
+        native = np.dtype(
+            dtype.subtype
+            if isinstance(dtype, pd.SparseDtype)
+            else getattr(dtype, "numpy_dtype", dtype)
+        )
+        if kind == "f":
+            if native.itemsize > 8:
+                native = np.dtype("float64")
+            values = series.to_numpy(dtype=native, na_value=np.nan)
+            return _numeric_json(values)[1:-1].split(",")
+        # Keep nullable integers as integers, including unsigned values above 2**53.
+        values = series.to_numpy(dtype=native, na_value=False if kind == "b" else 0)
+        texts = _numeric_json(values)[1:-1].split(",")
+        if series.hasnans:
+            for index in np.flatnonzero(series.isna().to_numpy()):
+                texts[index] = "null"
+        return texts
     if kind in _PANDAS_EXACT_KINDS:
         records = series.to_frame("v").to_json(orient="records", lines=True)
         lines = records.removesuffix("\n").split("\n")
         start = len(_ONE_VALUE_PREFIX)
         return [line[start:-1] for line in lines]
-    if kind == "f":
-        # Python's encoder keeps every digit of a float, where pandas keeps 15.
-        values = series.to_numpy(dtype="float64", na_value=np.nan).tolist()
-        finite = [value if math.isfinite(value) else None for value in values]
-        return _COMPACT_JSON.encode(finite)[1:-1].split(",")
     if kind in ("M", "m"):
         ticks, missing, unit = _time_ticks(series)
         return [
@@ -406,21 +470,19 @@ def _time_ticks(series: Any) -> tuple[Any, Any, str]:
 
 def _exact_json_records(frame: Any, names: list[str], separator: str) -> str:
     """Encode records with columns that need special handling, encoding the others as pandas does."""
-    keys = [json.dumps(name) + ":" for name in names]
-    columns = [
-        [key + text for text in _column_json(series)]
-        for key, (_, series) in zip(keys, frame.items(), strict=True)
-    ]
-    return separator.join(
-        "{" + ",".join(members) + "}" for members in zip(*columns, strict=True)
-    )
+    # Substitute complete JSON tokens into a fixed record shape. Percent signs
+    # in column names are literal, including names containing "%s".
+    members = [json.dumps(name).replace("%", "%%") + ":%s" for name in names]
+    record = "{" + ",".join(members) + "}"
+    columns = [_column_json(series) for _, series in frame.items()]
+    return separator.join(record % values for values in zip(*columns, strict=True))
 
 
 # How many rows are encoded at a time, which bounds the memory of a large export.
 _CHUNK_ROWS = 8192
+_JSON_SCALAR_TYPES = {type(None), bool, int, float, str}
 # The column kinds pandas writes exactly; it caps floats at 15 digits.
 _PANDAS_EXACT_KINDS = frozenset({"i", "u", "b", "U", "string", "empty", "boolean"})
-_COMPACT_JSON = json.JSONEncoder(separators=(",", ":"), allow_nan=False)
 
 
 def _with_whole_millis(frame: Any) -> Any:
@@ -461,26 +523,6 @@ def _python_scalar(value: Any) -> Any:
     return value.item()
 
 
-def _with_shortest_floats(frame: Any) -> Any:
-    """`frame` with each float column narrower than a double as `_python_scalar` reads its values."""
-    import numpy as np
-
-    converted = {}
-    for name, series in frame.items():
-        if series.dtype.kind != "f":
-            continue
-        native = np.dtype(getattr(series.dtype, "numpy_dtype", series.dtype))
-        if native.itemsize < 8:
-            values = series.to_numpy(dtype=native, na_value=np.nan)
-            converted[name] = np.array([_python_scalar(value) for value in values])
-    if not converted:
-        return frame
-    shortest = frame.copy(deep=False)
-    for name, values in converted.items():
-        shortest[name] = values
-    return shortest
-
-
 def _csv_binary(value: bytes) -> str | list[int]:
     """Keep UTF-8 bytes as text. Represent other binary values as JSON arrays of octets."""
     try:
@@ -489,29 +531,45 @@ def _csv_binary(value: bytes) -> str | list[int]:
         return list(value)
 
 
-def _with_nested_as_json(frame: Any) -> Any:
-    """`frame` with each array, map or struct as its JSON text, which a CSV cell holds, and from which `hops fg insert` reads an array back.
-
-    Left to pandas, a NumPy array is written as NumPy prints it, which wraps and elides a long vector.
-    """
+def _write_frame_csv(frame: Any, path: Path | TextIO) -> None:
+    """Write nested cells as JSON without retaining their text for the entire export."""
     import numpy as np
+    import pandas as pd
 
-    nested = (list, tuple, dict, np.ndarray)
-    converted = {
-        name: [
-            _exact_json(value, _csv_binary) if isinstance(value, nested) else value
-            for value in series
-        ]
+    nested_columns = [
+        name
         for name, series in frame.items()
-        if (series.dtype == object or _is_arrow_nested(series.dtype))
-        and any(isinstance(value, nested) for value in series)
-    }
-    if not converted:
-        return frame
-    texts = frame.copy(deep=False)
-    for name, values in converted.items():
-        texts[name] = values
-    return texts
+        if _is_arrow_nested(series.dtype)
+        or (
+            series.dtype == object
+            and _column_kind(series) in {"mixed", "mixed-integer"}
+        )
+    ]
+    if not nested_columns:
+        frame.to_csv(path, index=False)
+        return
+    nested = (list, tuple, dict, np.ndarray)
+    with contextlib.ExitStack() as stack:
+        stream = path
+        if isinstance(path, Path):
+            # Use the same handle as pandas.to_csv, including its compression
+            # inference when a .csv symlink points at a compressed filename.
+            stream = stack.enter_context(
+                pd.io.common.get_handle(
+                    path, "w", encoding="utf-8", compression="infer"
+                )
+            ).handle
+        for offset in range(0, max(1, len(frame)), _CHUNK_ROWS):
+            chunk = frame.iloc[offset : offset + _CHUNK_ROWS].copy(deep=False)
+            for name in nested_columns:
+                values = [
+                    _nested_json(value, _csv_binary)
+                    if isinstance(value, nested)
+                    else value
+                    for value in chunk[name]
+                ]
+                chunk[name] = pd.Series(values, dtype=object, index=chunk.index)
+            chunk.to_csv(stream, index=False, header=offset == 0)
 
 
 def _is_arrow_nested(dtype: Any) -> bool:
@@ -538,28 +596,11 @@ def _column_kinds(frame: Any) -> set[str]:
     return {_column_kind(series) for _, series in frame.items()}
 
 
-def _float_records_json(chunk: Any, names: list[str], lines: bool) -> str:
-    """Encode records through Python's encoder, which keeps every digit of a float, with NaN and infinities as null."""
-    import numpy as np
-
-    missing = chunk.isna() | chunk.isin([np.inf, -np.inf])
-    values = chunk.copy(deep=False)
-    for column in chunk.columns[missing.any()]:
-        values[column] = chunk[column].astype(object).mask(missing[column], None)
-    values.columns = names
-    records = values.to_dict("records")
-    if lines:
-        return "\n".join(map(_COMPACT_JSON.encode, records))
-    return _COMPACT_JSON.encode(records)[1:-1]
-
-
 def _encode_chunk(chunk: Any, kinds: set[str], names: list[str], lines: bool) -> str:
     """The JSON text of a chunk's records, without the brackets of the enclosing list."""
     if kinds <= _PANDAS_EXACT_KINDS:
         text = chunk.to_json(orient="records", lines=lines)
         return text.removesuffix("\n") if lines else text[1:-1]
-    if kinds <= _PANDAS_EXACT_KINDS | {"f"}:
-        return _float_records_json(chunk, names, lines)
     return _exact_json_records(chunk, names, "\n" if lines else ",")
 
 
@@ -578,7 +619,7 @@ def _write_frame_json(frame: Any, path: Path | TextIO, *, lines: bool) -> None:
         for offset in range(0, len(frame), _CHUNK_ROWS):
             # Converted a chunk at a time, so the copies a conversion makes are of one chunk.
             chunk = frame.iloc[offset : offset + _CHUNK_ROWS]
-            chunk = _with_shortest_floats(_with_whole_millis(chunk))
+            chunk = _with_whole_millis(chunk)
             text = _encode_chunk(chunk, _column_kinds(chunk), names, lines)
             if offset:
                 stream.write(separator)
@@ -603,6 +644,54 @@ def _arrow_s3_destination(path: str):
         return None
 
 
+_S3_BUFFER_BYTES = 32 * 1024**2
+
+
+class _S3ParquetWriter(io.BufferedIOBase):
+    """Buffer small exports for PutObject and upload larger exports in abortable parts."""
+
+    def __init__(self, bucket: str, key: str):
+        self._bucket = bucket
+        self._key = key
+        self._buffer = io.BytesIO()
+        self._stream = self._buffer
+
+    def writable(self):
+        return True
+
+    def tell(self):
+        return self._stream.tell()
+
+    def write(self, data):
+        if self._stream is self._buffer and self.tell() + len(data) > _S3_BUFFER_BYTES:
+            from smart_open import s3
+
+            self._stream = s3.open(bucket_id=self._bucket, key_id=self._key, mode="wb")
+            self._stream.write(self._buffer.getvalue())
+            self._buffer.close()
+        return self._stream.write(data)
+
+    def _publish(self):
+        if self._stream is self._buffer:
+            import boto3
+
+            self._buffer.seek(0)
+            boto3.client("s3").put_object(
+                Bucket=self._bucket, Key=self._key, Body=self._buffer
+            )
+        else:
+            self._stream.close()
+
+    def close(self):
+        try:
+            # An encoding error or failed multipart completion leaves the old object in place.
+            if self._stream is not self._buffer and not self._stream.closed:
+                self._stream.terminate()
+        finally:
+            self._buffer.close()
+            super().close()
+
+
 @contextlib.contextmanager
 def _export_destination(path: str, suffix: str):
     """Stage local replacements beside the destination, and use the URL filesystem for remote files."""
@@ -610,12 +699,21 @@ def _export_destination(path: str, suffix: str):
 
     protocol, _ = split_protocol(path)
     if protocol == "s3" and suffix == ".parquet":
+        from urllib.parse import unquote, urlsplit
+
+        uri = urlsplit(path)
+        if uri.netloc and "@" not in uri.netloc and not (uri.query or uri.fragment):
+            with _S3ParquetWriter(uri.netloc, unquote(uri.path[1:])) as writer:
+                yield writer
+                writer._publish()
+            return
         destination = _arrow_s3_destination(path)
         if destination is not None:
             import pyarrow.fs as arrow_fs
 
+            # Native URI settings can select a different endpoint and credentials.
+            # Keep Arrow's native copy of a completed file: its Python output stream also closes on errors.
             filesystem, key = destination
-            # Finish serialization before opening the destination object.
             with tempfile.TemporaryDirectory() as directory:
                 staged = Path(directory) / "export.parquet"
                 yield staged
@@ -789,6 +887,7 @@ def _check_timestamp_units(value: Any, dtype: Any, column: str) -> None:
 
 def _parquet_schema(frame: Any, parquet_features: Callable | None, empty: bool) -> Any:
     """Fill pandas' missing type information from the projected feature declarations."""
+    import pandas as pd
     import pyarrow as pa
     from hsfs.engine._pandas_export import _contains_type
 
@@ -806,11 +905,51 @@ def _parquet_schema(frame: Any, parquet_features: Callable | None, empty: bool) 
             return {}
         return {f.name: f.type for f in features if f.type}
 
+    # Object strings have a known Arrow type. Inferring them with Arrow would
+    # build their entire buffers here and build the same buffers again to write.
+    texts = {
+        name
+        for name, series in frame.items()
+        if series.dtype == object and _column_kind(series) == "string"
+    }
+    if not (empty or frame.empty) and all(
+        name in texts
+        or (
+            series.dtype.kind != "O"
+            and (series.dtype.kind != "f" or not series.hasnans)
+        )
+        for name, series in frame.items()
+    ):
+        return None
+
+    remaining = (
+        pd.DataFrame(
+            {name: series for name, series in frame.items() if name not in texts},
+            index=frame.index,
+            copy=False,
+        )
+        if texts
+        else frame
+    )
     try:
-        original = pa.Schema.from_pandas(frame, preserve_index=False)
+        original = pa.Schema.from_pandas(remaining, preserve_index=False)
     except (pa.ArrowInvalid, pa.ArrowTypeError):
         original = None
-    schema = original if original is not None else _schema_by_column(frame, declared)
+    schema = (
+        original if original is not None else _schema_by_column(remaining, declared)
+    )
+    if texts:
+        # Passing an explicit schema to from_pandas regenerates the pandas metadata.
+        schema = pa.schema(
+            [
+                pa.field(str(name), pa.string())
+                if name in texts
+                else schema.field(str(name))
+                for name in frame.columns
+            ]
+        )
+        if original is not None:
+            original = schema
     if parquet_features is None:
         return schema if empty else None
     for index in _columns_to_retype(frame, schema, empty):
@@ -899,7 +1038,7 @@ def write_dataframe(
             frame = frame.head(0)
         with _export_destination(path, suffix) as staged:
             if suffix == ".csv":
-                _with_nested_as_json(frame).to_csv(staged, index=False)
+                _write_frame_csv(frame, staged)
             elif suffix == ".parquet":
                 _write_parquet(frame, staged, parquet_options)
             else:
