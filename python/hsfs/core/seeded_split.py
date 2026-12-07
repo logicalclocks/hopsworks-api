@@ -205,6 +205,10 @@ def _temporal(values: pd.Series, feature_type: str) -> list[str]:
 
 
 def _unscaled(value: Any, scale: int) -> str:
+    if isinstance(value, (float, np.floating)):
+        # Polars before 1.0 reads decimals as floats; the shortest text of the float is the decimal it
+        # came from, as far as a double holds it, where its exact binary value would not be
+        value = repr(float(value))
     with decimal.localcontext(decimal.Context(prec=100)):
         return str(int(decimal.Decimal(value).scaleb(scale).to_integral_value()))
 

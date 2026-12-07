@@ -673,6 +673,9 @@ class TestSeededSplit:
             ),
             (decimal.Decimal("1E-7"), "decimal(38,18)", "100000000000"),
             (decimal.Decimal("-0.05"), "decimal(10,2)", "-5"),
+            # Polars before 1.0 holds decimals as floats
+            (-0.05, "decimal(38,18)", "-50000000000000000"),
+            (12.3, "decimal(10,2)", "1230"),
         ],
     )
     def test_one_value_encodes_by_its_feature_type(self, value, feature_type, text):
@@ -706,7 +709,6 @@ class TestSeededSplit:
         """The same rows as pandas and Polars hold them after a read, and as Spark holds them."""
         import datetime as dt  # noqa: PLC0415
 
-        import polars as pl  # noqa: PLC0415
         from pyspark.sql import types as T  # noqa: PLC0415
 
         identity = [
@@ -817,38 +819,72 @@ class TestSeededSplit:
             ),
         )
         # a read converts Arrow as read_pandas and from_arrow do: the nullable bigint becomes float64 in pandas
-        return identity, table.to_pandas(), pl.from_arrow(table), sdf
+        try:
+            import polars as pl  # noqa: PLC0415
+        except ImportError:
+            pldf = None
+        else:
+            pldf = pl.from_arrow(table)
+        return identity, table.to_pandas(), pldf, sdf
+
+    @staticmethod
+    def _polars_identity(identity, pldf):
+        """The columns Polars can be compared on: all of them, less decimals that Polars before 1.0 holds as floats."""
+        import polars as pl  # noqa: PLC0415
+
+        return [
+            (name, feature_type)
+            for name, feature_type in identity
+            if not (
+                feature_type.startswith("decimal")
+                and pldf.schema[name] in (pl.Float32, pl.Float64)
+            )
+        ]
 
     def test_pandas_polars_and_spark_encode_every_value_the_same(self):
         identity, pdf, pldf, sdf = self._read_like_frames()
         assert str(pdf["i"].dtype) == "float64"
+        in_polars_too = (
+            {name for name, _ in self._polars_identity(identity, pldf)}
+            if pldf is not None
+            else set()
+        )
 
         for name, feature_type in identity:
             in_pandas = seeded_split._encode_column(pdf[name], feature_type)
-            in_polars = seeded_split._encode_column(
-                seeded_split._column(pldf, name, 0, len(pldf)), feature_type
-            )
             in_spark = [
                 r[0] if r[0] is not None else seeded_split._NULL
                 for r in sdf.selectExpr(
                     seeded_split._spark_encoding(f"`{name}`", feature_type)
                 ).collect()
             ]
-            assert in_pandas == in_polars == in_spark, name
+            assert in_pandas == in_spark, name
+            if name in in_polars_too:
+                in_polars = seeded_split._encode_column(
+                    seeded_split._column(pldf, name, 0, len(pldf)), feature_type
+                )
+                assert in_polars == in_spark, name
 
     def test_pandas_polars_and_spark_place_every_row_at_the_same_point(self):
         identity, pdf, pldf, sdf = self._read_like_frames()
 
-        in_pandas = seeded_split._points(pdf, identity, 42).tolist()
-        in_polars = seeded_split._points(pldf, identity, 42).tolist()
-        in_spark = [
-            r[0]
-            for r in sdf.select(seeded_split._spark_point(sdf, identity, 42)).collect()
-        ]
+        def spark_points(identity):
+            return [
+                r[0]
+                for r in sdf.select(
+                    seeded_split._spark_point(sdf, identity, 42)
+                ).collect()
+            ]
 
-        assert in_pandas == in_polars == in_spark
+        in_pandas = seeded_split._points(pdf, identity, 42).tolist()
+        assert in_pandas == spark_points(identity)
         # pinned, so a change to the encoding or the hash fails here
         assert in_pandas[:3] == POINTS
+        if pldf is not None:
+            polars_identity = self._polars_identity(identity, pldf)
+            assert seeded_split._points(
+                pldf, polars_identity, 42
+            ).tolist() == spark_points(polars_identity)
 
     def _td(self, protocol):
         td = mock.Mock()
