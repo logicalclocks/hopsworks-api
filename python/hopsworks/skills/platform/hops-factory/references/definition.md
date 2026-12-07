@@ -64,7 +64,7 @@ The build writes each phase's `status` (`pending`, `running`, `met`, `unmet`), `
 
 ## Build
 
-- `instructions`: what Claude Code does, in prose. It runs as `/hops-factory-<name> <slug>` in the system's directory, wrapped in the rules every factory shares: resume from `system.yaml`, record phases, record `outputs`, keep the code in a `hops-<slug>` GitHub repository.
+- `instructions`: what the system's agent (Claude Code or GitHub Copilot) does, in prose. It runs as `/hops-factory-<name> <slug>` in the system's directory, wrapped in the rules every factory shares: resume from `system.yaml`, record phases, record `outputs`, keep the code in a `hops-<slug>` GitHub repository.
 - `skills`: skills to load before the instructions.
 - `answers`: constants every system gets in `requirements`. `system_type` also places a project's factory in the Factory page's New menu: `analytics`, `pipeline` or `ingestion` (or a `builtin` starting with `analytics`) lists it under Analytics, anything else under ML System.
 - `builtin: mlsystem | analytics-bronze | analytics-silver | analytics-gold`: build with that built-in instead. `answers` are constants every system gets (`{system_type: batch}`); the answers that built-in reads go to it, the others to `requirements.extra`, and `instructions` to `factory.instructions`, which the built-in build follows too.

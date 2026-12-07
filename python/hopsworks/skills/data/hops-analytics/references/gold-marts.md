@@ -6,7 +6,7 @@ One gold layer is one directory, in the GitHub repository it shares with the sil
 
 ## The data mart's requirements
 
-The Factory's form asks these questions and `system.yaml` records the answers under `marts[].requirements`; `/hops-gold` asks the ones left blank, one `AskUserQuestion` call at a time, before designing anything.
+The Factory's form asks these questions and `system.yaml` records the answers under `marts[].requirements`; `/hops-gold` asks the ones left blank, one `AskUserQuestion` (`ask_user` in GitHub Copilot) call at a time, before designing anything.
 
 | Key | Question |
 | --- | --- |

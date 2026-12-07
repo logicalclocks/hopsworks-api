@@ -91,6 +91,7 @@ system:
   #     kind: initial (0.1.0) | patch (bug fixes) | minor (new or changed specification) | major (breaking, stable: 1.0.0)
   #     a version not in releases is the release still to come: 0.2.0 here, released when PR 14 merges
   created: 2026-09-22
+  agent: claude                       # claude | copilot: the agent that builds it, chosen at creation and kept; absent means claude
   edits: [{id: e1a2b3c, paths: ["features.pipelines[0]"], box: telco_churn_features, phase: features,
            at: 2026-09-23T10:02Z, by: meb10000}]   # UI edits not yet applied; /hops-build removes an entry once applied
   versions: {hopsworks: 4.6.0, cli: 4.6.0, skills: 2026-09-22, protocol: hops-train/references/autoresearch.md@1133d9c}
@@ -336,7 +337,7 @@ redo the edit) and 2 when the new file is not valid YAML. The Hopsworks UI saves
 an edited `system.yaml` the same way.
 
 The lock is the build lease `<slug>/.hops.lock`, JSON written by
-`hops factory run` before it starts Claude Code, which gets its token as
+`hops factory run` before it starts the system's agent (Claude Code or GitHub Copilot), which gets its token as
 `$HOPS_LEASE_TOKEN`:
 
 ```json

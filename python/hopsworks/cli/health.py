@@ -278,17 +278,23 @@ def collect(project: Any, doc: dict, slug: str, hours: int = 24) -> dict:
     }
 
 
-def summarize(facts: dict, timeout: int = 180) -> str | None:
-    """Claude's short account of what failed and why, as HTML paragraphs and lists, or None.
+def summarize(facts: dict, agent: str = "claude", timeout: int = 180) -> str | None:
+    """The system's agent's short account of what failed and why, as HTML paragraphs and lists, or None.
 
     Args:
         facts: The facts of the report.
-        timeout: Seconds to wait for Claude.
+        agent: The agent that builds the system, claude or copilot.
+        timeout: Seconds to wait for the agent.
 
     Returns:
-        The summary, None when Claude is not there or did not answer.
+        The summary, None when the agent is not there or did not answer.
     """
-    if not shutil.which("claude"):
+    command = (
+        ["copilot", "-s", "--no-ask-user", "-p"]
+        if agent == "copilot"
+        else ["claude", "-p", "--model", "haiku"]
+    )
+    if not shutil.which(command[0]):
         return None
     prompt = (
         "You are writing the summary section of a health report for an ML system or an analytics layer on Hopsworks. "
@@ -302,7 +308,7 @@ def summarize(facts: dict, timeout: int = 180) -> str | None:
     )
     try:
         done = subprocess.run(
-            ["claude", "-p", "--model", "haiku", prompt],
+            [*command, prompt],
             capture_output=True,
             text=True,
             timeout=timeout,

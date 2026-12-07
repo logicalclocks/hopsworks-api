@@ -47,6 +47,7 @@ def _english(ctx):
 | `ctx.trace` | the raw trace dict, or `None` |
 | `ctx.trial`, `ctx.task` | ids, status, latency, tokens; task type, category, tags, subject, context |
 | `ctx.params` | the parameters it was configured with, merged over the defaults |
+| `ctx.attachments`, `ctx.output_parts` | what the task attached and what the reply carried beyond text (artifacts' parts included): `type`, `media_type`, `name`, `data` (bytes), `text` (decoded, for a text file), `artifact`; `ctx.parts_captured` is false on live traffic, whose traces keep no parts |
 
 ## Try it before a run does
 

@@ -539,8 +539,27 @@ REPO_URL = re.compile(r"^(https://[^\s/]+/\S+|ssh://\S+|git@[^\s:]+:\S+)$")
 REPO_PROVIDERS = ("github", "gitlab", "bitbucket")
 
 
+def repo_host(url: str) -> str:
+    """The host of a repository URL, lower case.
+
+    Args:
+        url: The repository URL.
+
+    Returns:
+        The host.
+    """
+    return (
+        re.sub(r"^(https?://|ssh://)?([^@/]*@)?", "", url)
+        .split("/")[0]
+        .split(":")[0]
+        .lower()
+    )
+
+
 def repo_provider(url: str) -> str:
     """The git host a repository URL is on: github, gitlab, bitbucket, or git for any other.
+
+    GitHub is github.com, the cluster's GitHub host, a `<tenant>.ghe.com` tenant, or a host named after GitHub.
 
     Args:
         url: The repository URL.
@@ -548,23 +567,37 @@ def repo_provider(url: str) -> str:
     Returns:
         The provider.
     """
-    host = (
-        re.sub(r"^(https://|ssh://)?([^@/]*@)?", "", url)
-        .split("/")[0]
-        .split(":")[0]
-        .lower()
-    )
+    from hopsworks.cli import github_host
+
+    host = repo_host(url)
+    if github_host.is_github(host):
+        return "github"
     return next((name for name in REPO_PROVIDERS if name in host), "git")
 
 
-# A password, a token-shaped user, or any user on GitHub, whose HTTPS URLs never carry one;
-# a bare username, as Bitbucket's clone URLs give, is not a credential.
+# A password or a token-shaped user; a bare username, as Bitbucket's clone URLs give,
+# is not a credential, except on GitHub (has_credential).
 CREDENTIAL_URL = re.compile(
     r"^https?://(?:[^/@\s]*:[^/@\s]*@"
-    r"|(?:gh[pousr]_|github_pat_|glpat-|x-access-token|x-token-auth|oauth2)[^/@\s]*@"
-    r"|[^/@\s]+@github\.com[/:])",
+    r"|(?:gh[pousr]_|github_pat_|glpat-|x-access-token|x-token-auth|oauth2)[^/@\s]*@)",
     re.IGNORECASE,
 )
+
+
+def has_credential(url: str) -> bool:
+    """Whether an HTTPS repository URL carries a credential: a password, a token-shaped user, or any user on GitHub, whose HTTPS URLs never carry one.
+
+    Args:
+        url: The repository URL.
+
+    Returns:
+        Whether it does.
+    """
+    if CREDENTIAL_URL.match(url):
+        return True
+    return bool(
+        re.match(r"^https?://[^/@\s]+@", url) and repo_provider(url) == "github"
+    )
 
 
 def repository_problems(value: Any, label: str) -> list[str]:
@@ -586,7 +619,7 @@ def repository_problems(value: Any, label: str) -> list[str]:
         return [
             f"{label} is unchecked: give the URL of the repository to store the code in, or keep the code in Hopsworks only."
         ]
-    if CREDENTIAL_URL.match(url):
+    if has_credential(url):
         return [
             f"{label}: the URL must not carry a password or token; the build pushes with the terminal's git login."
         ]
