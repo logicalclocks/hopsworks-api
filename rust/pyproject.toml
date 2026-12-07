@@ -1,0 +1,20 @@
+[build-system]
+requires = ["maturin>=1.16,<2"]
+build-backend = "maturin"
+
+[project]
+name = "hopsworks-native"
+description = "Native Kafka encoding and producing, and feature vector reads, for the hopsworks Python client"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+dynamic = ["version"]
+dependencies = ["pyarrow>=17"]
+
+[project.urls]
+Source = "https://github.com/logicalclocks/hopsworks-api"
+
+[tool.maturin]
+# The wheel is an intermediate: the extension is the hopsworks package's hopsworks_common._native.
+module-name = "_native"
+features = ["python", "pyo3/extension-module"]
