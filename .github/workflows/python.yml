@@ -201,6 +201,55 @@ jobs:
       - name: Run Pytest suite
         run: pytest python/tests
 
+  native:
+    name: Native Kafka encoder
+    needs: lint_stylecheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v7
+      - name: Copy README
+        run: cp README.md python/
+
+      - uses: actions/setup-python@v7
+        name: Setup Python
+        with:
+          python-version: "3.13"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.0
+        with:
+          enable-cache: false
+          activate-environment: true
+          working-directory: python
+
+      - name: Install the latest stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
+          rustup default stable
+
+      - name: Check the locked crates against the RustSec advisories
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit --file rust/Cargo.lock
+
+      - name: Rust format, lints and tests
+        run: |
+          cargo fmt --manifest-path rust/Cargo.toml --check
+          cargo clippy --manifest-path rust/Cargo.toml --features python --all-targets -- -D warnings
+          cargo test --manifest-path rust/Cargo.toml
+
+      - name: Install dependencies, and hopsworks-native as hopsworks_common._native
+        run: |
+          uv sync --extra dev --project python --reinstall-package hopsworks
+          cargo build --release --manifest-path rust/Cargo.toml --features python,pyo3/extension-module
+          cp rust/target/release/libhopsworks_native.so python/hopsworks_common/_native.abi3.so
+
+      # The parity tests compare the native encoding with the fastavro loop of this commit.
+      - name: Run the Kafka insert tests
+        run: pytest python/tests/core/test_kafka_engine_native.py python/tests/core/test_kafka_engine.py python/tests/engine/test_python.py python/tests/core/test_vector_server_native.py python/tests/core/test_vector_server.py python/tests/core/test_online_store_rest_client_engine.py
+
   unit_tests_no_opt:
     name: Unit Tests (No Optional Dependencies)
     needs: lint_stylecheck
@@ -237,6 +286,11 @@ jobs:
         run: |
           uv cache clean hopsworks
           uv sync --extra dev-no-opt --project python --reinstall-package hopsworks
+
+      # The python extra brings openai for the workload images; this job must
+      # run without it to catch an unguarded import openai.
+      - name: Remove openai
+        run: uv pip uninstall openai
 
       # A transient Maven Central failure while resolving spark-avro kills the
       # Spark JVM at launch (JAVA_GATEWAY_EXITED) and fails every Spark test in

@@ -28,6 +28,11 @@ avro_not_installed_message = (
     "You will need to restart your kernel if applicable."
 )
 
+# hopsworks-native, the Rust extension the Linux x86_64 wheel carries as hopsworks_common._native
+HAS_HOPSWORKS_NATIVE: bool = (
+    importlib.util.find_spec("hopsworks_common._native") is not None
+)
+
 # Confluent Kafka
 HAS_CONFLUENT_KAFKA: bool = importlib.util.find_spec("confluent_kafka") is not None
 confluent_kafka_not_installed_message = (

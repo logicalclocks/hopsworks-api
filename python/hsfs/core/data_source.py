@@ -446,7 +446,7 @@ class DataSource:
             An object containing the suggested feature renames, types, descriptions, primary key, event time, and feature group description.
 
         Raises:
-            hopsworks.client.exceptions.PlatformIntelligenceException: If platform intelligence is not available to the project, its credential for the LLM Gateway cannot be made, or the LLM call fails.
+            hopsworks.client.exceptions.PlatformIntelligenceException: If platform intelligence is not available to the project, the LLM Gateway cannot be used right now, or the LLM call fails.
         """
         return self._storage_connector.infer_metadata(self, preview_data=preview_data)
 

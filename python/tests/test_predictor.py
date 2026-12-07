@@ -1879,6 +1879,62 @@ class TestPredictor:
         # Assert
         assert p.loading_strategy == "STREAM_V2"
 
+    def test_llm_this_client_does_not_know_is_read_as_it_is(
+        self, mocker, backend_fixtures
+    ):
+        self._mock_serving_variables(mocker, SERVING_NUM_INSTANCES_NO_LIMIT)
+        p_json = copy.deepcopy(
+            backend_fixtures["predictor"]["get_deployment_vllm_kserve_vllm_variant"][
+                "response"
+            ]
+        )
+        p_json["llm"] = {"source": "FUTURE", "id": "m"}
+
+        p = predictor.Predictor.from_response_json(copy.deepcopy(p_json))
+        assert p.llm == {"source": "FUTURE", "id": "m"}
+        p.update_from_response_json(copy.deepcopy(p_json))
+        assert p.llm == {"source": "FUTURE", "id": "m"}
+
+    def test_stored_llm_is_sent_only_after_the_caller_sets_one(
+        self, mocker, backend_fixtures
+    ):
+        self._mock_serving_variables(mocker, SERVING_NUM_INSTANCES_NO_LIMIT)
+        p_json = copy.deepcopy(
+            backend_fixtures["predictor"]["get_deployment_vllm_kserve_vllm_variant"][
+                "response"
+            ]
+        )
+        p_json["llm"] = {"source": "SHARED", "id": "other/qwen"}
+
+        # A stored pick is read, and an unrelated save keeps it by not sending it.
+        p = predictor.Predictor.from_response_json(copy.deepcopy(p_json))
+        assert p.llm == {"source": "SHARED", "id": "other/qwen"}
+        assert "llm" not in p.to_dict()
+
+        p.llm = {"source": "PROJECT", "id": "mine"}
+        assert p.to_dict()["llm"] == {"source": "PROJECT", "id": "mine"}
+
+        # The backend's answer is the stored pick again, not sent on the next save.
+        p.update_from_response_json(copy.deepcopy(p_json))
+        assert "llm" not in p.to_dict()
+
+        p.llm = {"source": "default"}
+        assert p.to_dict()["llm"] == {"source": "DEFAULT"}
+
+    def test_llm_given_on_creation_is_sent(self, mocker):
+        self._mock_serving_variables(mocker, SERVING_NUM_INSTANCES_NO_LIMIT)
+
+        p = predictor.Predictor(
+            name="my_model",
+            model_server=PREDICTOR.MODEL_SERVER_PYTHON,
+            model_name="my_model",
+            model_version=1,
+            model_framework=MODEL.FRAMEWORK_SKLEARN,
+            llm={"source": "EXTERNAL", "id": "acme/big"},
+        )
+
+        assert p.to_dict()["llm"] == {"source": "EXTERNAL", "id": "acme/big"}
+
     def test_loading_strategy_this_client_does_not_know_is_refused_when_set(
         self, mocker
     ):
@@ -2821,3 +2877,65 @@ class TestPredictorDefaultPredictor:
             _fv(), training_dataset_version=1, script_file=str(script)
         )
         assert p.script_file == str(script)
+
+
+class TestPredictorLlm:
+    def _predictor(self, mocker, **kwargs):
+        mocker.patch(
+            "hopsworks_common.client._get_serving_num_instances_limits",
+            return_value=-1,
+        )
+        mocker.patch(
+            "hopsworks_common.client._is_scale_to_zero_required", return_value=False
+        )
+        mocker.patch("hopsworks_common.client._is_saas_connection", return_value=False)
+        mocker.patch("hopsworks_common.client._is_kserve_installed", return_value=True)
+        return predictor.Predictor(
+            name="my_agent",
+            model_server=PREDICTOR.MODEL_SERVER_PYTHON,
+            script_file="/Projects/p/Resources/agents/my_agent/agent.py",
+            **kwargs,
+        )
+
+    def test_to_dict_sends_the_pick(self, mocker):
+        p = self._predictor(mocker, llm={"source": "SHARED", "id": "owner/dep"})
+
+        assert p.to_dict()["llm"] == {"source": "SHARED", "id": "owner/dep"}
+
+    def test_to_dict_leaves_an_untouched_pick_out(self, mocker):
+        assert "llm" not in self._predictor(mocker).to_dict()
+
+    def test_to_dict_sends_the_explicit_default(self, mocker):
+        p = self._predictor(mocker)
+
+        p.llm = {"source": "DEFAULT"}
+
+        assert p.to_dict()["llm"] == {"source": "DEFAULT"}
+
+    def test_response_pick_is_read_and_not_resent(self, mocker):
+        p = self._predictor(mocker)
+        body = p.to_dict()
+        body["llm"] = {"source": "PROJECT", "id": "mymodel"}
+
+        p.update_from_response_json(body)
+
+        assert p.llm == {"source": "PROJECT", "id": "mymodel"}
+        assert "llm" not in p.to_dict()
+
+    def test_null_response_clears_the_local_value(self, mocker):
+        p = self._predictor(mocker)
+        p.llm = {"source": "DEFAULT"}
+        body = p.to_dict()
+        body["llm"] = None
+
+        p.update_from_response_json(body)
+
+        assert p.llm is None
+        assert "llm" not in p.to_dict()
+
+    @pytest.mark.parametrize(
+        "llm", ["gpt", {"source": "OTHER", "id": "x"}, {"source": "PROJECT"}]
+    )
+    def test_invalid_pick_is_refused(self, mocker, llm):
+        with pytest.raises(ValueError):
+            self._predictor(mocker, llm=llm)
