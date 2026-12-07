@@ -55,8 +55,8 @@
         </aside>
         <h2>
             <span class="text">3067 statements &nbsp;</span>
-            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">2698<span class="text"> run</span></button>
-            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">369<span class="text"> missing</span></button>
+            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">2701<span class="text"> run</span></button>
+            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">366<span class="text"> missing</span></button>
             <button type="button" class="exc show_exc button_toggle_exc" value="exc" data-shortcut="x" title="Toggle lines excluded">17<span class="text"> excluded</span></button>
         </h2>
         <p class="text">
@@ -65,7 +65,7 @@
             <a id="nextFileLink" class="nav" href="z_da8e84f0b8994780___init___py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.17.5">coverage.py v7.17.5</a>,
-            created at 2026-12-07 21:40 +0000
+            created at 2026-12-07 21:59 +0000
         </p>
         <aside class="hidden">
             <button type="button" class="button_next_chunk" data-shortcut="j"></button>
@@ -1356,7 +1356,7 @@
     <p class="run run2"><span class="n"><a id="t1274" href="#t1274">1274</a></span><span class="t">                <span class="fst">f&quot;</span><span class="fst">No data was returned for </span><span class="op">{</span><span class="nam">self</span><span class="op">.</span><span class="nam">_describe_source</span><span class="op">(</span><span class="nam">data_source</span><span class="op">)</span><span class="op">}</span><span class="fst">,</span><span class="fst">&quot;</span>&nbsp;</span><span class="r"></span></p>
     <p class="run run2"><span class="n"><a id="t1275" href="#t1275">1275</a></span><span class="t">                <span class="str">&quot; so there is nothing to infer metadata from.&quot;</span>&nbsp;</span><span class="r"></span></p>
     <p class="run run2"><span class="n"><a id="t1276" href="#t1276">1276</a></span><span class="t">            <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t1277" href="#t1277">1277</a></span><span class="t">        <span class="key">return</span> <span class="nam">self</span><span class="op">.</span><span class="nam">_data_source_api</span><span class="op">.</span><span class="nam">_infer_metadata</span><span class="op">(</span><span class="nam">self</span><span class="op">,</span> <span class="nam">preview_data</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t1277" href="#t1277">1277</a></span><span class="t">        <span class="key">return</span> <span class="nam">self</span><span class="op">.</span><span class="nam">_data_source_api</span><span class="op">.</span><span class="nam">_infer_metadata</span><span class="op">(</span><span class="nam">self</span><span class="op">,</span> <span class="nam">preview_data</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t1278" href="#t1278">1278</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t1279" href="#t1279">1279</a></span><span class="t">    <span class="key">def</span> <span class="nam">_get_no_sql_data</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
     <p class="run run2"><span class="n"><a id="t1280" href="#t1280">1280</a></span><span class="t">        <span class="nam">self</span><span class="op">,</span> <span class="nam">data_source</span><span class="op">:</span> <span class="nam">ds</span><span class="op">.</span><span class="nam">DataSource</span><span class="op">,</span> <span class="nam">use_cached</span><span class="op">=</span><span class="key">True</span>&nbsp;</span><span class="r"></span></p>
@@ -7455,7 +7455,7 @@
     <p class="run"><span class="n"><a id="t7373" href="#t7373">7373</a></span><span class="t">    <span class="op">@</span><span class="nam">property</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t7374" href="#t7374">7374</a></span><span class="t">    <span class="key">def</span> <span class="nam">path</span><span class="op">(</span><span class="nam">self</span><span class="op">)</span> <span class="op">-&gt;</span> <span class="nam">str</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t7375" href="#t7375">7375</a></span><span class="t">        <span class="str">&quot;&quot;&quot;Directory the attachments are written to, relative to the project root.&quot;&quot;&quot;</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t7376" href="#t7376">7376</a></span><span class="t">        <span class="key">return</span> <span class="nam">self</span><span class="op">.</span><span class="nam">_path</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t7376" href="#t7376">7376</a></span><span class="t">        <span class="key">return</span> <span class="nam">self</span><span class="op">.</span><span class="nam">_path</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t7377" href="#t7377">7377</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t7378" href="#t7378">7378</a></span><span class="t">    <span class="op">@</span><span class="nam">public</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t7379" href="#t7379">7379</a></span><span class="t">    <span class="op">@</span><span class="nam">property</span>&nbsp;</span><span class="r"></span></p>
@@ -7473,7 +7473,7 @@
     <p class="run"><span class="n"><a id="t7391" href="#t7391">7391</a></span><span class="t">    <span class="op">@</span><span class="nam">property</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t7392" href="#t7392">7392</a></span><span class="t">    <span class="key">def</span> <span class="nam">loading_strategy</span><span class="op">(</span><span class="nam">self</span><span class="op">)</span> <span class="op">-&gt;</span> <span class="nam">str</span> <span class="op">|</span> <span class="key">None</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t7393" href="#t7393">7393</a></span><span class="t">        <span class="str">&quot;&quot;&quot;`FULL_LOAD` or `INCREMENTAL_TIMESTAMP`.&quot;&quot;&quot;</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t7394" href="#t7394">7394</a></span><span class="t">        <span class="key">return</span> <span class="nam">self</span><span class="op">.</span><span class="nam">_loading_strategy</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t7394" href="#t7394">7394</a></span><span class="t">        <span class="key">return</span> <span class="nam">self</span><span class="op">.</span><span class="nam">_loading_strategy</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t7395" href="#t7395">7395</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t7396" href="#t7396">7396</a></span><span class="t">    <span class="op">@</span><span class="nam">public</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t7397" href="#t7397">7397</a></span><span class="t">    <span class="op">@</span><span class="nam">property</span>&nbsp;</span><span class="r"></span></p>
@@ -8590,7 +8590,7 @@
             <a class="nav" href="z_da8e84f0b8994780___init___py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.17.5">coverage.py v7.17.5</a>,
-            created at 2026-12-07 21:40 +0000
+            created at 2026-12-07 21:59 +0000
         </p>
     </div>
 </footer>

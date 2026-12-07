@@ -54,18 +54,18 @@
             </div>
         </aside>
         <h2>
-            <span class="text">136 statements &nbsp;</span>
-            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">128<span class="text"> run</span></button>
+            <span class="text">139 statements &nbsp;</span>
+            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">131<span class="text"> run</span></button>
             <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">8<span class="text"> missing</span></button>
             <button type="button" class="exc show_exc button_toggle_exc" value="exc" data-shortcut="x" title="Toggle lines excluded">0<span class="text"> excluded</span></button>
         </h2>
         <p class="text">
-            <a id="prevFileLink" class="nav" href="z_96900d0d060b49ca___main___py.html">&#xab; prev</a> &nbsp; &nbsp;
+            <a id="prevFileLink" class="nav" href="z_96900d0d060b49ca_agent_chat_py.html">&#xab; prev</a> &nbsp; &nbsp;
             <a id="indexLink" class="nav" href="index.html">&Hat; index</a> &nbsp; &nbsp;
             <a id="nextFileLink" class="nav" href="z_96900d0d060b49ca_auth_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.17.5">coverage.py v7.17.5</a>,
-            created at 2026-12-07 21:40 +0000
+            created at 2026-12-07 21:59 +0000
         </p>
         <aside class="hidden">
             <button type="button" class="button_next_chunk" data-shortcut="j"></button>
@@ -490,22 +490,26 @@
     <p class="pln"><span class="n"><a id="t408" href="#t408">408</a></span><span class="t">    <span class="com"># SIGQUIT and SIGHUP are POSIX only.</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t409" href="#t409">409</a></span><span class="t">    <span class="nam">names</span> <span class="op">=</span> <span class="op">(</span><span class="str">&quot;SIGINT&quot;</span><span class="op">,</span> <span class="str">&quot;SIGQUIT&quot;</span><span class="op">,</span> <span class="str">&quot;SIGHUP&quot;</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t410" href="#t410">410</a></span><span class="t">    <span class="nam">signals</span> <span class="op">=</span> <span class="op">[</span><span class="nam">getattr</span><span class="op">(</span><span class="nam">signal</span><span class="op">,</span> <span class="nam">n</span><span class="op">)</span> <span class="key">for</span> <span class="nam">n</span> <span class="key">in</span> <span class="nam">names</span> <span class="key">if</span> <span class="nam">hasattr</span><span class="op">(</span><span class="nam">signal</span><span class="op">,</span> <span class="nam">n</span><span class="op">)</span><span class="op">]</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t411" href="#t411">411</a></span><span class="t">    <span class="nam">previous</span> <span class="op">=</span> <span class="op">{</span><span class="nam">s</span><span class="op">:</span> <span class="nam">signal</span><span class="op">.</span><span class="nam">signal</span><span class="op">(</span><span class="nam">s</span><span class="op">,</span> <span class="key">lambda</span> <span class="op">*</span><span class="nam">_</span><span class="op">:</span> <span class="key">None</span><span class="op">)</span> <span class="key">for</span> <span class="nam">s</span> <span class="key">in</span> <span class="nam">signals</span><span class="op">}</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t412" href="#t412">412</a></span><span class="t">    <span class="key">try</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t413" href="#t413">413</a></span><span class="t">        <span class="key">return</span> <span class="nam">subprocess</span><span class="op">.</span><span class="nam">run</span><span class="op">(</span><span class="nam">command</span><span class="op">,</span> <span class="nam">env</span><span class="op">=</span><span class="nam">environment</span><span class="op">,</span> <span class="nam">check</span><span class="op">=</span><span class="key">False</span><span class="op">)</span><span class="op">.</span><span class="nam">returncode</span>&nbsp;</span><span class="r"></span></p>
-    <p class="pln"><span class="n"><a id="t414" href="#t414">414</a></span><span class="t">    <span class="key">finally</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t415" href="#t415">415</a></span><span class="t">        <span class="key">for</span> <span class="nam">s</span><span class="op">,</span> <span class="nam">handler</span> <span class="key">in</span> <span class="nam">previous</span><span class="op">.</span><span class="nam">items</span><span class="op">(</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t416" href="#t416">416</a></span><span class="t">            <span class="nam">signal</span><span class="op">.</span><span class="nam">signal</span><span class="op">(</span><span class="nam">s</span><span class="op">,</span> <span class="nam">handler</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="pln"><span class="n"><a id="t411" href="#t411">411</a></span><span class="t">    <span class="com"># On Windows npm installs the agent as a .cmd script, which CreateProcess finds only by its path.</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t412" href="#t412">412</a></span><span class="t">    <span class="nam">found</span> <span class="op">=</span> <span class="nam">shutil</span><span class="op">.</span><span class="nam">which</span><span class="op">(</span><span class="nam">command</span><span class="op">[</span><span class="num">0</span><span class="op">]</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t413" href="#t413">413</a></span><span class="t">    <span class="key">if</span> <span class="nam">found</span> <span class="key">and</span> <span class="nam">found</span><span class="op">.</span><span class="nam">lower</span><span class="op">(</span><span class="op">)</span><span class="op">.</span><span class="nam">endswith</span><span class="op">(</span><span class="op">(</span><span class="str">&quot;.cmd&quot;</span><span class="op">,</span> <span class="str">&quot;.bat&quot;</span><span class="op">)</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t414" href="#t414">414</a></span><span class="t">        <span class="nam">command</span> <span class="op">=</span> <span class="op">[</span><span class="nam">found</span><span class="op">,</span> <span class="op">*</span><span class="nam">command</span><span class="op">[</span><span class="num">1</span><span class="op">:</span><span class="op">]</span><span class="op">]</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t415" href="#t415">415</a></span><span class="t">    <span class="nam">previous</span> <span class="op">=</span> <span class="op">{</span><span class="nam">s</span><span class="op">:</span> <span class="nam">signal</span><span class="op">.</span><span class="nam">signal</span><span class="op">(</span><span class="nam">s</span><span class="op">,</span> <span class="key">lambda</span> <span class="op">*</span><span class="nam">_</span><span class="op">:</span> <span class="key">None</span><span class="op">)</span> <span class="key">for</span> <span class="nam">s</span> <span class="key">in</span> <span class="nam">signals</span><span class="op">}</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t416" href="#t416">416</a></span><span class="t">    <span class="key">try</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t417" href="#t417">417</a></span><span class="t">        <span class="key">return</span> <span class="nam">subprocess</span><span class="op">.</span><span class="nam">run</span><span class="op">(</span><span class="nam">command</span><span class="op">,</span> <span class="nam">env</span><span class="op">=</span><span class="nam">environment</span><span class="op">,</span> <span class="nam">check</span><span class="op">=</span><span class="key">False</span><span class="op">)</span><span class="op">.</span><span class="nam">returncode</span>&nbsp;</span><span class="r"></span></p>
+    <p class="pln"><span class="n"><a id="t418" href="#t418">418</a></span><span class="t">    <span class="key">finally</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t419" href="#t419">419</a></span><span class="t">        <span class="key">for</span> <span class="nam">s</span><span class="op">,</span> <span class="nam">handler</span> <span class="key">in</span> <span class="nam">previous</span><span class="op">.</span><span class="nam">items</span><span class="op">(</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t420" href="#t420">420</a></span><span class="t">            <span class="nam">signal</span><span class="op">.</span><span class="nam">signal</span><span class="op">(</span><span class="nam">s</span><span class="op">,</span> <span class="nam">handler</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
 </main>
 <footer>
     <div class="content">
         <p>
-            <a class="nav" href="z_96900d0d060b49ca___main___py.html">&#xab; prev</a> &nbsp; &nbsp;
+            <a class="nav" href="z_96900d0d060b49ca_agent_chat_py.html">&#xab; prev</a> &nbsp; &nbsp;
             <a class="nav" href="index.html">&Hat; index</a> &nbsp; &nbsp;
             <a class="nav" href="z_96900d0d060b49ca_auth_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.17.5">coverage.py v7.17.5</a>,
-            created at 2026-12-07 21:40 +0000
+            created at 2026-12-07 21:59 +0000
         </p>
     </div>
 </footer>

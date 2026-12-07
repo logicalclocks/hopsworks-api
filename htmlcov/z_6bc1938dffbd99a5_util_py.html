@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
-    <title>Coverage for python/hopsworks_common/util.py: 88%</title>
+    <title>Coverage for python/hopsworks_common/util.py: 89%</title>
     <link rel="icon" sizes="32x32" href="favicon_32_cb_c827f16f.png">
     <link rel="stylesheet" href="style_cb_4667309f.css" type="text/css">
     <script src="coverage_html_cb_54cfdca1.js" defer></script>
@@ -12,7 +12,7 @@
     <div class="content">
         <h1>
             <span class="text">Coverage for </span><b>python<span class="sep">/</span>hopsworks_common<span class="sep">/</span>util.py</b>:
-            <span class="pc_cov">88%</span>
+            <span class="pc_cov">89%</span>
         </h1>
         <aside id="help_panel_wrapper">
             <input id="help_panel_state" type="checkbox">
@@ -55,8 +55,8 @@
         </aside>
         <h2>
             <span class="text">676 statements &nbsp;</span>
-            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">598<span class="text"> run</span></button>
-            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">78<span class="text"> missing</span></button>
+            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">602<span class="text"> run</span></button>
+            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">74<span class="text"> missing</span></button>
             <button type="button" class="exc show_exc button_toggle_exc" value="exc" data-shortcut="x" title="Toggle lines excluded">6<span class="text"> excluded</span></button>
         </h2>
         <p class="text">
@@ -65,7 +65,7 @@
             <a id="nextFileLink" class="nav" href="z_6bc1938dffbd99a5_version_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.17.5">coverage.py v7.17.5</a>,
-            created at 2026-12-07 21:40 +0000
+            created at 2026-12-07 21:59 +0000
         </p>
         <aside class="hidden">
             <button type="button" class="button_next_chunk" data-shortcut="j"></button>
@@ -749,13 +749,13 @@
     <p class="run run2"><span class="n"><a id="t667" href="#t667">667</a></span><span class="t">    <span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t668" href="#t668">668</a></span><span class="t">        <span class="key">raise</span> <span class="nam">JobException</span><span class="op">(</span><span class="str">&quot;&#x27;appPath&#x27; not set in job configuration&quot;</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t669" href="#t669">669</a></span><span class="t">    <span class="key">if</span> <span class="str">&quot;appPath&quot;</span> <span class="key">in</span> <span class="nam">config</span> <span class="key">and</span> <span class="key">not</span> <span class="nam">config</span><span class="op">[</span><span class="str">&quot;appPath&quot;</span><span class="op">]</span><span class="op">.</span><span class="nam">startswith</span><span class="op">(</span><span class="str">&quot;hdfs://&quot;</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t670" href="#t670">670</a></span><span class="t">        <span class="nam">config</span><span class="op">[</span><span class="str">&quot;appPath&quot;</span><span class="op">]</span> <span class="op">=</span> <span class="str">&quot;hdfs://&quot;</span> <span class="op">+</span> <span class="nam">_convert_to_abs</span><span class="op">(</span><span class="nam">config</span><span class="op">[</span><span class="str">&quot;appPath&quot;</span><span class="op">]</span><span class="op">,</span> <span class="nam">project_name</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t670" href="#t670">670</a></span><span class="t">        <span class="nam">config</span><span class="op">[</span><span class="str">&quot;appPath&quot;</span><span class="op">]</span> <span class="op">=</span> <span class="str">&quot;hdfs://&quot;</span> <span class="op">+</span> <span class="nam">_convert_to_abs</span><span class="op">(</span><span class="nam">config</span><span class="op">[</span><span class="str">&quot;appPath&quot;</span><span class="op">]</span><span class="op">,</span> <span class="nam">project_name</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t671" href="#t671">671</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t672" href="#t672">672</a></span><span class="t">    <span class="com"># If PYSPARK application set the mainClass, if SPARK validate there is a mainClass set</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t673" href="#t673">673</a></span><span class="t">    <span class="key">if</span> <span class="nam">config</span><span class="op">[</span><span class="str">&quot;type&quot;</span><span class="op">]</span> <span class="op">==</span> <span class="str">&quot;sparkJobConfiguration&quot;</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t674" href="#t674">674</a></span><span class="t">        <span class="key">if</span> <span class="nam">config</span><span class="op">[</span><span class="str">&quot;appPath&quot;</span><span class="op">]</span><span class="op">.</span><span class="nam">endswith</span><span class="op">(</span><span class="str">&quot;.py&quot;</span><span class="op">)</span> <span class="key">or</span> <span class="nam">config</span><span class="op">[</span><span class="str">&quot;appPath&quot;</span><span class="op">]</span><span class="op">.</span><span class="nam">endswith</span><span class="op">(</span><span class="str">&quot;.ipynb&quot;</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t675" href="#t675">675</a></span><span class="t">            <span class="nam">config</span><span class="op">[</span><span class="str">&quot;mainClass&quot;</span><span class="op">]</span> <span class="op">=</span> <span class="str">&quot;org.apache.spark.deploy.PythonRunner&quot;</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t676" href="#t676">676</a></span><span class="t">        <span class="key">elif</span> <span class="str">&quot;mainClass&quot;</span> <span class="key">not</span> <span class="key">in</span> <span class="nam">config</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t674" href="#t674">674</a></span><span class="t">        <span class="key">if</span> <span class="nam">config</span><span class="op">[</span><span class="str">&quot;appPath&quot;</span><span class="op">]</span><span class="op">.</span><span class="nam">endswith</span><span class="op">(</span><span class="str">&quot;.py&quot;</span><span class="op">)</span> <span class="key">or</span> <span class="nam">config</span><span class="op">[</span><span class="str">&quot;appPath&quot;</span><span class="op">]</span><span class="op">.</span><span class="nam">endswith</span><span class="op">(</span><span class="str">&quot;.ipynb&quot;</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t675" href="#t675">675</a></span><span class="t">            <span class="nam">config</span><span class="op">[</span><span class="str">&quot;mainClass&quot;</span><span class="op">]</span> <span class="op">=</span> <span class="str">&quot;org.apache.spark.deploy.PythonRunner&quot;</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t676" href="#t676">676</a></span><span class="t">        <span class="key">elif</span> <span class="str">&quot;mainClass&quot;</span> <span class="key">not</span> <span class="key">in</span> <span class="nam">config</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis show_mis"><span class="n"><a id="t677" href="#t677">677</a></span><span class="t">            <span class="key">raise</span> <span class="nam">JobException</span><span class="op">(</span><span class="str">&quot;&#x27;mainClass&#x27; needs to be set in the job configuration&quot;</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t678" href="#t678">678</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t679" href="#t679">679</a></span><span class="t">    <span class="key">return</span> <span class="nam">config</span>&nbsp;</span><span class="r"></span></p>
@@ -1574,7 +1574,7 @@
             <a class="nav" href="z_6bc1938dffbd99a5_version_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.17.5">coverage.py v7.17.5</a>,
-            created at 2026-12-07 21:40 +0000
+            created at 2026-12-07 21:59 +0000
         </p>
     </div>
 </footer>
