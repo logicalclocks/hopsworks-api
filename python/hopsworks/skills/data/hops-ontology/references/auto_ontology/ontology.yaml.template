@@ -41,6 +41,7 @@ documents:                                   # one entry per requirements.docume
     # recursive: false                       # only for a directory item with recursive: false: its own files, none of its subdirectories
     # role_addresses: [planering]            # only when the item has it: words a kept role e-mail address may be made of
     # removed: [old_returns.pdf]             # never from the build: the app's Remove lists the exclude patterns it adds; keep both
+    # added_by: curator                      # never from the build: the app names a member other than the owner who added the entry; keep it
 semantic_project:
   name: <the name of requirements.semantic_project, or the slug with underscores>
   mode: <requirements.semantic_mode>         # FOLLOW | PINNED; drop it for an adopted project, which keeps its own
