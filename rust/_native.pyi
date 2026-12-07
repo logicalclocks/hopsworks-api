@@ -88,6 +88,8 @@ class RestClient:
     ) -> None:
         """`base_url` ends with the API version; `timeout` bounds each connection attempt and read of a call that sets none."""
 
+    def close(self) -> None: ...
+
     def read(
         self,
         feature_store: str,

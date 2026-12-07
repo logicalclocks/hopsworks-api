@@ -74,9 +74,18 @@ def test_it_is_the_module_inside_hopsworks_common(installed, monkeypatch):
 def test_a_value_naming_no_part_turns_everything_off(installed, monkeypatch):
     monkeypatch.setenv("HOPSWORKS_DISABLE_NATIVE", "producer")
 
-    with pytest.warns(UserWarning, match="names no part of hopsworks-native"):
+    with pytest.warns(UserWarning, match="contains an unrecognized value"):
         assert native._module("encode") is None
     assert native._module("produce") is None
+
+
+def test_changing_invalid_settings_warns_once(installed, monkeypatch):
+    with pytest.warns(UserWarning, match="contains an unrecognized value") as emitted:
+        for value in ("invalid-one", "invalid-two", "invalid-three"):
+            monkeypatch.setenv("HOPSWORKS_DISABLE_NATIVE", value)
+            assert native._module("encode") is None
+            assert native._module("read") is None
+    assert len(emitted) == 1
 
 
 def test_nothing_is_on_when_it_is_not_installed(monkeypatch):

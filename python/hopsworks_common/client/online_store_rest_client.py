@@ -42,6 +42,8 @@ if TYPE_CHECKING:
 _logger = logging.getLogger(__name__)
 
 _online_store_rest_client = None
+# Initialization includes a network ping. Logout must wait for the client that owns it.
+_client_lock = threading.Lock()
 
 
 class _OnlineStoreTimeout(requests.exceptions.ReadTimeout, TimeoutError):
@@ -91,16 +93,16 @@ def _init_or_reset_online_store_rest_client(
     reset_client: bool = False,
 ):
     global _online_store_rest_client
-    if not _online_store_rest_client:
-        _online_store_rest_client = OnlineStoreRestClientSingleton(
-            transport=transport, optional_config=optional_config
-        )
-    elif reset_client:
-        _online_store_rest_client._reset_client(
-            transport=transport, optional_config=optional_config
-        )
-    else:
-        if _logger.isEnabledFor(logging.WARNING):
+    with _client_lock:
+        if _online_store_rest_client is None:
+            _online_store_rest_client = OnlineStoreRestClientSingleton(
+                transport=transport, optional_config=optional_config
+            )
+        elif reset_client:
+            _online_store_rest_client._reset_client(
+                transport=transport, optional_config=optional_config
+            )
+        elif _logger.isEnabledFor(logging.WARNING):
             _logger.warning(
                 "Online Store Rest Client is already initialised. To reset connection or/and override configuration, "
                 "use reset_online_store_rest_client flag.",
@@ -108,18 +110,28 @@ def _init_or_reset_online_store_rest_client(
             )
 
 
+def _stop() -> None:
+    global _online_store_rest_client
+    with _client_lock:
+        client = _online_store_rest_client
+        _online_store_rest_client = None
+        if client is not None:
+            client._close()
+
+
 @also_available_as("hsfs.client.online_store_rest_client._get_instance")
 def _get_instance() -> OnlineStoreRestClientSingleton:
     global _online_store_rest_client
-    if _online_store_rest_client is None:
-        if _logger.isEnabledFor(logging.WARNING):
-            _logger.warning(
-                "Online Store Rest Client is not initialised. Initialising with default configuration."
-            )
-        _online_store_rest_client = OnlineStoreRestClientSingleton()
-    if _logger.isEnabledFor(logging.DEBUG):
-        _logger.debug("Accessing global Online Store Rest Client instance.")
-    return _online_store_rest_client
+    with _client_lock:
+        if _online_store_rest_client is None:
+            if _logger.isEnabledFor(logging.WARNING):
+                _logger.warning(
+                    "Online Store Rest Client is not initialised. Initialising with default configuration."
+                )
+            _online_store_rest_client = OnlineStoreRestClientSingleton()
+        if _logger.isEnabledFor(logging.DEBUG):
+            _logger.debug("Accessing global Online Store Rest Client instance.")
+        return _online_store_rest_client
 
 
 @also_available_as(
@@ -163,6 +175,7 @@ class OnlineStoreRestClientSingleton:
         self.variable_api = variable_api.VariableApi()
         self._auth: client.auth.OnlineStoreKeyAuth
         self._pool: urllib3.PoolManager | None = None
+        self._native = None
         self._current_config: dict[str, Any]
         self._base_url: furl
         self._endpoint_urls: dict[tuple[str, ...], str] = {}
@@ -175,6 +188,19 @@ class OnlineStoreRestClientSingleton:
             use_current_config=False,
         )
         self._is_connected()
+
+    def _close_native_client(self) -> None:
+        client = self._native
+        self._native = None
+        if client:
+            client.close()
+
+    def _close(self) -> None:
+        self._native_configuration = None
+        self._close_native_client()
+        if self._pool is not None:
+            self._pool.clear()
+            self._pool = None
 
     def _reset_client(
         self,
@@ -267,8 +293,7 @@ class OnlineStoreRestClientSingleton:
         self._setup_pool()
         # The auth object rewrites a request's headers; urllib3 is handed the result instead, worked out once rather than per call.
         self._auth_header_cache = self._auth_headers()
-        # Built from this configuration on first use, and again after it changes.
-        self._native = None
+        self._close_native_client()
         self._native_configuration = object()
 
         assert self._pool is not None, "Online Store REST Client failed to initialise."
@@ -395,6 +420,8 @@ class OnlineStoreRestClientSingleton:
             )
         else:
             self._pool = urllib3.PoolManager(num_pools=2, **options)
+        # Close idle connections even when an exception traceback still references its host pool.
+        self._pool.pools.dispose_func = lambda pool: pool.close()
         if previous is not None:
             # Closes the idle keep-alive sockets now rather than when the pool is collected.
             # A read still using one of them finishes on it.
@@ -441,11 +468,13 @@ class OnlineStoreRestClientSingleton:
             # A CA file urllib3 reads and the native client does not, such as OpenSSL's TRUSTED CERTIFICATE blocks.
             _logger.debug("Reading through urllib3: %s", e)
             client = False
-        if configuration is not self._native_configuration:
-            # The configuration changed while the client was built from it, perhaps half-way: urllib3 sends this request.
-            return None
-        self._native = client
-        return client or None
+        with _client_lock:
+            if configuration is not self._native_configuration:
+                # The configuration changed while the client was built from it, perhaps half-way: urllib3 sends this request.
+                return None
+            if self._native is None:
+                self._native = client
+            return self._native or None
 
     @staticmethod
     def _proxy_auth_headers(proxy: str) -> dict[str, str] | None:
@@ -573,8 +602,11 @@ class OnlineStoreRestClientSingleton:
         if headers:
             sent.update(headers)
         body = data.encode() if isinstance(data, str) else data
+        pool = self._pool
+        if pool is None:
+            raise FeatureStoreException("RonDB REST client is closed.")
         try:
-            raw = self._pool.request(
+            raw = pool.request(
                 method,
                 url,
                 body=body,
