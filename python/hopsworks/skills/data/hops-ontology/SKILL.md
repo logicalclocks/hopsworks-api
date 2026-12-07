@@ -256,7 +256,7 @@ Only Data owners and Data scientists can mint the proxy token, so only they can 
 - the Trino catalogs and the mounted feature groups the system created, never those it found, and a deleted catalog's connection secret when it is among the caller's secrets (else the delete says whose it is);
 - the time spine when the system created it and no other semantic project is left;
 - a cloned `ontology-<commit>` environment when no other system names it and no job, app or deployment runs in it (never `python-agent-pipeline` or `python-feature-pipeline`);
-- the system's directory with the graph store and the vectors store in it, `Resources/<slug>`, and `Resources/ontology/<slug>`, the project's copy of the graph and the semantic project's root; of the last two, the root of a semantic project that is still registered stays, such as an adopted one or one a member created again under it.
+- the system's directory with the graph store and the vectors store in it, `Resources/<slug>`, and `Resources/ontology/<slug>`, the project's copy of the graph and the semantic project's root; of all three, the root of a semantic project that is still registered stays with the directories that lead to it, such as an adopted one or one a member created again under it, and a directory inside such a root stays whole, such as `Resources/<slug>` while a dbt project is rooted at `Resources`.
 
 The data sources and the example's tables are kept, and so are the shared models and deployments while another system names them; they go with the last one only when their description names it.
 
