@@ -121,9 +121,12 @@ def test_an_interactive_build_records_the_project_selected_at_login(
 ):
     authed_config.project = ""
     monkeypatch.setattr(session, "get_config", lambda ctx: authed_config)
+    catalog = mock.Mock()
+    monkeypatch.setattr(session, "get_accessible_feature_stores", catalog)
     result = _interview(tmp_path, ["1"], slug="sales", example="churn-example")
     assert result.exit_code == 0, result.output
     assert _doc(tmp_path, "sales")["system"]["target"]["project"] == "demo"
+    catalog.assert_not_called()
 
 
 def test_a_batch_interview_records_every_kind_of_source(tmp_path, cluster):
@@ -458,10 +461,11 @@ def test_a_system_whose_requirements_are_met_goes_straight_to_the_build(
     assert register.call_args.args[1] == spec.parent
 
 
-def test_a_recorded_source_survives_an_unavailable_catalog_during_the_interview(
-    tmp_path, cluster
+def test_an_interview_with_recorded_sources_skips_the_catalog(
+    tmp_path, cluster, monkeypatch
 ):
-    cluster.error = ConnectionError("catalog offline")
+    catalog = mock.Mock(side_effect=ConnectionError("catalog offline"))
+    monkeypatch.setattr(session, "get_accessible_feature_stores", catalog)
     source = {"name": "customers", "kind": "feature_group", "version": 4}
     result = _interview(
         tmp_path,
@@ -477,6 +481,7 @@ def test_a_recorded_source_survives_an_unavailable_catalog_during_the_interview(
     doc = _doc(tmp_path, "churn")
     assert doc["requirements"]["data_sources"] == [{**source, "status": "present"}]
     assert doc["app"] == {"wanted": False, "status": "skipped"}
+    catalog.assert_not_called()
 
 
 @pytest.mark.parametrize(

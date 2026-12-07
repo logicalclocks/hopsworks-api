@@ -80,6 +80,48 @@ def test_a_file_url_writes_over_the_destination_and_keeps_its_mode(tmp_path):
     assert [p.name for p in tmp_path.iterdir()] == ["out.csv"]
 
 
+@pytest.mark.parametrize("ext", ["parquet", "csv", "json", "jsonl"])
+def test_overwriting_a_small_export_needs_only_one_disk_write(
+    tmp_path, monkeypatch, ext
+):
+    frame = pd.DataFrame({"n": [2, 1]})
+    expected = tmp_path / f"reference.{ext}"
+    output.write_dataframe(frame, str(expected))
+    path = tmp_path / f"actual.{ext}"
+    path.write_bytes(b"previous contents" * 1000)
+    inode = path.stat().st_ino
+
+    def unexpected_disk_copy(*args, **kwargs):
+        pytest.fail("the encoded file was written to disk and copied a second time")
+
+    monkeypatch.setattr(output.shutil, "copyfile", unexpected_disk_copy)
+    output.write_dataframe(frame, str(path))
+    assert path.read_bytes() == expected.read_bytes()
+    assert path.stat().st_ino == inode
+
+
+def test_failed_parquet_overwrite_preserves_original_after_staging_spills_to_disk(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "existing.parquet"
+    path.write_bytes(b"previous contents")
+    monkeypatch.setattr(output, "_LOCAL_EXPORT_BUFFER_BYTES", 64, raising=False)
+
+    def fail(frame, staged, **kwargs):
+        if hasattr(staged, "write"):
+            staged.write(b"x" * 1024)
+        else:
+            staged.write_bytes(b"x" * 1024)
+        assert path.read_bytes() == b"previous contents"
+        raise ValueError("encoding failed")
+
+    monkeypatch.setattr(pd.DataFrame, "to_parquet", fail)
+    with pytest.raises(click.ClickException, match="encoding failed"):
+        output.write_dataframe(pd.DataFrame({"n": [1]}), str(path))
+    assert path.read_bytes() == b"previous contents"
+    assert list(tmp_path.iterdir()) == [path]
+
+
 @pytest.mark.skipif(not hasattr(os, "setxattr"), reason="needs extended attributes")
 def test_an_export_keeps_the_extended_attributes_of_the_file_it_writes_over(tmp_path):
     # A POSIX ACL is one of them, as `system.posix_acl_access`.
