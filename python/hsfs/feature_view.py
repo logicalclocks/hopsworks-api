@@ -3509,10 +3509,6 @@ class FeatureView:
                 Ignored by the Spark engine, which pushes transformations down to Spark.
             tags: Tags to attach to the training dataset for better discoverability.
 
-            seed:
-                Seed for the random split.
-                Without one, the backend generates a seed and stores it with the training dataset, so every read of this version splits the same rows the same way.
-
             spine_df:
                 A dataframe of rows to build the training data from, one row per example,
                 carrying the serving keys, the event time of that example, and any label or
@@ -3526,6 +3522,9 @@ class FeatureView:
                 recreating that version later requires the same `spine_df` again.
                 Cannot be combined with `spine`.
                 Accepts a pandas or polars DataFrame, a list of dicts, or, under the Spark engine, a Spark DataFrame.
+            seed:
+                Seed for the random split.
+                Without one, the backend generates a seed and stores it with the training dataset, so every read of this version splits the same rows the same way.
 
         Returns:
             (X_train, X_test, y_train, y_test):
@@ -3762,10 +3761,6 @@ class FeatureView:
                 Ignored by the Spark engine, which pushes transformations down to Spark.
             tags: Tags to attach to the training dataset for better discoverability.
 
-            seed:
-                Seed for the random split.
-                Without one, the backend generates a seed and stores it with the training dataset, so every read of this version splits the same rows the same way.
-
             spine_df:
                 A dataframe of rows to build the training data from, one row per example,
                 carrying the serving keys, the event time of that example, and any label or
@@ -3779,6 +3774,9 @@ class FeatureView:
                 recreating that version later requires the same `spine_df` again.
                 Cannot be combined with `spine`.
                 Accepts a pandas or polars DataFrame, a list of dicts, or, under the Spark engine, a Spark DataFrame.
+            seed:
+                Seed for the random split.
+                Without one, the backend generates a seed and stores it with the training dataset, so every read of this version splits the same rows the same way.
 
         Returns:
             (X_train, X_val, X_test, y_train, y_val, y_test):
