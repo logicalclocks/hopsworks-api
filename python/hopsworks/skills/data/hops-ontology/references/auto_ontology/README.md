@@ -89,6 +89,8 @@ The jobs record the rest, and nothing else writes it: the ingest job's sources s
 `hops factory system delete <slug> --assets` deletes by these records: the semantic project by its id, the documents groups, and only the catalogs, mounts and time spine the system created.
 An adopted semantic project is recorded with `created: false`, and the delete keeps it and the files under its root.
 Of the system's directory, `Resources/$SLUG` and `Resources/ontology/$SLUG`, the delete keeps the root of every semantic project still registered with the directories that lead to it, and keeps whole one that lies inside such a root.
+When the system's directory keeps such a root, its `system.yaml` stays until the registry entry is removed, so a delete that stops there can be run again.
+A system of a clone of this factory (`hops factory clone ontology <name>`) is deleted the same way, since its `requirements.system_type` is still `ontology`.
 The app records the `documents` pipeline too when it creates the documents job for files added in its **Data** view.
 
 ## reqs
