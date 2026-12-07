@@ -39,6 +39,13 @@ MAX_TEXT_BYTES = DEFAULT_ATTACHMENT_LIMITS["max_text_bytes"]
 MAX_BINARY_BYTES = DEFAULT_ATTACHMENT_LIMITS["max_file_bytes"]
 #: The largest output part whose bytes are stored with the run.
 MAX_STORED_BYTES = 10 * 1024 * 1024
+#: How much of one reply is held for grading: this many parts and this many
+#: bytes of them, decoded. A reply is not bounded by its agent -- nothing stops
+#: one returning a dozen large artifacts -- and each is otherwise decoded and
+#: held at once. A part past the budget is listed with its type and size, and
+#: neither graded on its content nor stored.
+MAX_REPLY_PARTS = 64
+MAX_REPLY_BYTES = 64 * 1024 * 1024
 
 _TEXT_EXTENSIONS = re.compile(
     r"\.(txt|md|markdown|csv|tsv|json|jsonl|yaml|yml|xml|html|css|js|ts|tsx|jsx|py"
@@ -71,19 +78,21 @@ class _Delivery:
         return "\n\n".join(piece for piece in (text, *self.inlined) if piece)
 
 
-def _input_modalities(manifest: dict[str, Any] | None) -> list[str] | None:
-    """What the agent says it accepts, or None when its manifest does not say.
+def _input_modalities(manifest: dict[str, Any] | None) -> list[str]:
+    """What the agent accepts, as the chat panel reads it: text alone unless it says more.
 
-    None is an older SDK, which had no word for it: everything is sent and the
-    agent answers for itself, rather than a run refusing tasks the agent might
-    well handle.
+    The panel's rule exactly (``parseModalities`` in hopsworks-front): the
+    declared list when it is a list of strings, and text only otherwise -- for
+    an agent that declares nothing and for a list that is not what it should
+    be. A run that sent such an agent a picture would be grading a message the
+    panel never sends it.
     """
     custom = ((manifest or {}).get("capabilities") or {}).get("custom") or {}
     hopsworks = custom.get("hopsworks") if isinstance(custom, dict) else None
     declared = (hopsworks or {}).get("input_modalities")
-    if isinstance(declared, list):
-        return [str(m) for m in declared]
-    return None
+    if isinstance(declared, list) and all(isinstance(m, str) for m in declared):
+        return list(declared)
+    return ["text"]
 
 
 def _limits(manifest: dict[str, Any] | None) -> dict[str, int]:
@@ -118,21 +127,17 @@ def _kind(part: Part) -> str:
     return "file"
 
 
-def _delivered_as(part: Part, accepts: list[str] | None) -> str | None:
+def _delivered_as(part: Part, accepts: list[str]) -> str | None:
     """How this file goes to an agent accepting these modalities, or None when it cannot.
 
     An image or a recording the agent does not declare falls through to the
     file rules, as it does in the panel: a PNG sent to an agent that takes files
     but not images arrives as a file.
     """
-
-    def takes(modality: str) -> bool:
-        return accepts is None or modality in accepts
-
     kind = _kind(part)
-    if kind in ("image", "audio") and not takes(kind):
+    if kind in ("image", "audio") and kind not in accepts:
         kind = "text" if _TEXT_EXTENSIONS.search(part.name or "") else "file"
-    if kind == "file" and not takes("file"):
+    if kind == "file" and "file" not in accepts:
         return None
     return kind
 
@@ -183,7 +188,7 @@ def _refusal(
             return (
                 MODALITY_NOT_ACCEPTED,
                 f"the task attaches {part.name} ({part.media_type or 'no media type'}) "
-                f"and the agent accepts only {', '.join(accepts or [])}: declare the "
+                f"and the agent accepts only {', '.join(accepts)}: declare the "
                 "modality on the agent (input_modalities) or attach something it reads",
             )
         limit = _size_limit(kind, limits)
@@ -262,8 +267,14 @@ def _decoded(raw: Any) -> bytes | None:
         return None
 
 
-def _part_from(raw: Any, artifact: str = "", index: int = 0) -> Part | None:
-    """One protocol content part as a :class:`Part`, or None for text."""
+def _part_from(
+    raw: Any, artifact: str = "", index: int = 0, room: int | None = None
+) -> Part | None:
+    """One protocol content part as a :class:`Part`, or None for text.
+
+    ``room`` is how many bytes may still be held of this reply; a part that
+    does not fit is listed by its size without being decoded.
+    """
     if not isinstance(raw, dict):
         return None
     kind = str(raw.get("type") or "")
@@ -277,54 +288,85 @@ def _part_from(raw: Any, artifact: str = "", index: int = 0) -> Part | None:
             url=str(raw.get("url") or ""),
             artifact=artifact,
         )
-    decoded = _decoded(raw.get("data"))
-    data = decoded or b""
     media_type = str(raw.get("media_type") or "")
+    encoded = raw.get("data")
+    # the decoded size, from the encoded length less its padding
+    estimate = len(encoded.rstrip("=")) * 3 // 4 if isinstance(encoded, str) else 0
+    over_budget = room is not None and estimate > room
+    decoded = b"" if over_budget else _decoded(encoded)
+    data = decoded or b""
+    kind_out = kind if kind in ("image", "audio", "file") else "file"
+    # No bytes is a file an agent may mean to return, and a picture or a
+    # recording it cannot: an agent whose chart failed to render sends an image
+    # part with nothing in it, and that is not the chart the task asked for.
+    malformed = decoded is None or (
+        not over_budget and not data and kind_out in ("image", "audio")
+    )
     name = str(raw.get("name") or "") or (artifact if artifact else "")
     if not name:
         extension = media_type.split("/", 1)[-1].split(";", 1)[0].strip() or "bin"
         name = f"{kind}-{index + 1}.{extension}"
     return Part(
-        type=kind if kind in ("image", "audio", "file") else "file",
+        type=kind_out,
         media_type=media_type,
         name=name,
         data=data,
-        size=len(data),
+        size=estimate if over_budget else len(data),
         artifact=artifact,
-        malformed=decoded is None,
-        # nothing to store of a part that carried no readable bytes
-        kept=decoded is None,
+        malformed=malformed,
+        # nothing to store of a part with no readable bytes, or one not held
+        kept=malformed or over_budget,
+        not_held=over_budget,
     )
 
 
 def _parts_of(body: dict[str, Any]) -> list[Part]:
-    """Everything a reply carried beyond text: its message's parts, then its artifacts'."""
+    """Everything a reply carried beyond text: its message's parts, then its artifacts'.
+
+    Held up to a budget (``MAX_REPLY_PARTS``, ``MAX_REPLY_BYTES``); what is past
+    it is still listed, so the trial shows the agent returned it.
+    """
     parts: list[Part] = []
+    held = 0
+
+    def add(raw: Any, artifact: str = "") -> bool:
+        nonlocal held
+        room = MAX_REPLY_BYTES - held if len(parts) < MAX_REPLY_PARTS else 0
+        part = _part_from(raw, artifact=artifact, index=len(parts), room=room)
+        if part is None:
+            return False
+        held += len(part.data)
+        parts.append(part)
+        return True
+
     content = (body.get("message") or {}).get("content") or []
     for raw in content if isinstance(content, list) else []:
-        part = _part_from(raw, index=len(parts))
-        if part is not None:
-            parts.append(part)
+        add(raw)
     for artifact in body.get("artifacts") or []:
         if not isinstance(artifact, dict):
             continue
         name = str(artifact.get("name") or artifact.get("id") or "")
         for raw in artifact.get("parts") or []:
-            part = _part_from(raw, artifact=name, index=len(parts))
-            if part is not None:
-                parts.append(part)
-            elif isinstance(raw, dict) and raw.get("type") == "text":
+            if add(raw, name):
+                continue
+            if isinstance(raw, dict) and raw.get("type") == "text":
                 # An artifact made of text is a file the agent returned, not
                 # more of its reply: kept, so a file check can read it.
                 text = str(raw.get("text") or "").encode()
+                fits = len(parts) < MAX_REPLY_PARTS and held + len(text) <= (
+                    MAX_REPLY_BYTES
+                )
+                held += len(text) if fits else 0
                 parts.append(
                     Part(
                         type="file",
                         media_type="text/plain",
                         name=name or f"artifact-{len(parts) + 1}.txt",
-                        data=text,
+                        data=text if fits else b"",
                         size=len(text),
                         artifact=name,
+                        kept=not fits,
+                        not_held=not fits,
                     )
                 )
     return parts

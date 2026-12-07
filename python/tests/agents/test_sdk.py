@@ -400,6 +400,39 @@ class TestSuites:
         # refused before anything is created
         assert session.sent == []
 
+    def test_a_row_cannot_attach_a_file_outside_the_base_directory(
+        self, tmp_path, monkeypatch
+    ):
+        # the rows may come from a file someone else wrote, and they decide
+        # which local files are uploaded into the project
+        inside = tmp_path / "tasks"
+        inside.mkdir()
+        (tmp_path / "secret.txt").write_text("not for upload")
+        monkeypatch.chdir(inside)
+        evals, session = client()
+        for path in ("../secret.txt", str(tmp_path / "secret.txt")):
+            with pytest.raises(ValueError, match="outside"):
+                evals.suites.import_tasks(
+                    "s", [{"question": "q", "attachments": [path]}]
+                )
+        assert session.sent == []
+
+    def test_attachments_are_read_from_the_base_directory_given(self, tmp_path):
+        (tmp_path / "chart.png").write_bytes(b"\x89PNG\r\n")
+        evals, session = client(
+            Reply([]),
+            Reply({"taskId": "t1"}),
+            Reply({"name": "chart.png", "size": 6}),
+            Reply({"taskId": "t1"}),
+        )
+        result = evals.suites.import_tasks(
+            "s",
+            [{"question": "q", "attachments": ["chart.png"]}],
+            base_dir=tmp_path,
+        )
+        assert result == {"imported": 1, "skipped": 0}
+        assert session.sent[2][3] == b"\x89PNG\r\n"
+
     def test_a_failed_import_takes_back_what_it_created(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)
         (tmp_path / "a.png").write_bytes(b"a")

@@ -759,7 +759,6 @@ class _Attachments:
         self._guard = threading.Lock()
         self._locks: dict[str, threading.Lock] = {}
         self._left: dict[str, int] = {}
-        self._errors: dict[str, str] = {}
 
     def _refusal(self, task: Task) -> tuple[str, str] | None:
         """Why the task cannot be sent, from its listing alone; None when it can."""
@@ -775,22 +774,18 @@ class _Attachments:
         with self._guard:
             lock = self._locks.setdefault(task.task_id, threading.Lock())
         with lock:
-            if task.task_id in self._errors:
-                return self._errors[task.task_id]
             if task.attached:
                 return ""
             if self._fetch is None:
-                self._errors[task.task_id] = "this client cannot read task attachments"
-                return self._errors[task.task_id]
+                return "this client cannot read task attachments"
             attached = _listed(task)
             for part in attached:
                 try:
                     part.data = self._fetch(task.task_id, part.name)
-                except Exception as err:  # noqa: BLE001 -- reported on the trials
-                    self._errors[task.task_id] = (
-                        f"could not read attachment {part.name}: {err}"
-                    )
-                    return self._errors[task.task_id]
+                except Exception as err:  # noqa: BLE001 -- reported on the trial
+                    # Not remembered: the next trial of the task reads again,
+                    # so one passing storage error costs one trial, not all.
+                    return f"could not read attachment {part.name}: {err}"
                 part.size = len(part.data)
             task.attached = attached
             return ""

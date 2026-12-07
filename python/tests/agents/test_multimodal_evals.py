@@ -182,10 +182,17 @@ class TestDelivery:
         assert _limits(odd)["max_files"] == 10
         assert _limits(manifest("text"))["max_files"] == 10
 
-    def test_an_older_manifest_that_names_no_modalities_is_sent_everything(self):
-        delivery = _deliver([part("chart.png", "image/png", PNG)], manifest())
-        assert delivery.refusal is None
-        assert delivery.parts[0]["type"] == "image"
+    def test_an_agent_that_declares_no_modalities_takes_text_as_in_the_panel(self):
+        # the chat panel reads a missing list, or one that is not strings, as
+        # text only; a run that sent a picture would send what the panel never does
+        for undeclared in (
+            manifest(),
+            {"capabilities": {"custom": {"hopsworks": {"input_modalities": [1]}}}},
+        ):
+            refused = _deliver([part("chart.png", "image/png", PNG)], undeclared)
+            assert refused.refusal[0] == MODALITY_NOT_ACCEPTED
+            inlined = _deliver([part("sales.csv", "text/csv", CSV)], undeclared)
+            assert inlined.refusal is None and inlined.inlined
 
 
 # endregion
@@ -251,6 +258,43 @@ class TestReplyParts:
         assert result.passed is False
         assert "not valid base64" in result.reason
         assert broken._row()["malformed"] is True
+
+    def test_a_picture_with_no_bytes_is_not_a_picture_and_an_empty_file_is_a_file(
+        self,
+    ):
+        # an agent whose chart failed to render sends an image part with nothing in it
+        body = {
+            "message": {
+                "content": [
+                    {"type": "image", "media_type": "image/png", "data": ""},
+                    {"type": "audio", "media_type": "audio/wav"},
+                    {"type": "file", "name": "empty.csv", "media_type": "text/csv"},
+                ]
+            }
+        }
+        picture, clip, empty = _parts_of(body)
+        assert picture.malformed and clip.malformed and not empty.malformed
+        assert not graded(ResponsePartEvaluator(part_type="image"), [picture]).passed
+        assert graded(ResponsePartEvaluator(part_type="file"), [empty]).passed
+
+    def test_a_reply_is_held_up_to_a_budget_and_listed_past_it(self, monkeypatch):
+        import hopsworks_agents.eval.parts as parts_module
+
+        monkeypatch.setattr(parts_module, "MAX_REPLY_BYTES", 100)
+        big = base64.b64encode(b"x" * 80).decode()
+        body = {
+            "message": {
+                "content": [
+                    {"type": "file", "name": "a.bin", "media_type": "x/y", "data": big},
+                    {"type": "file", "name": "b.bin", "media_type": "x/y", "data": big},
+                ]
+            }
+        }
+        first, second = _parts_of(body)
+        assert first.data and not first.not_held
+        # listed, with its size, and not decoded into memory
+        assert second.not_held and second.data == b"" and second.size == 80
+        assert second._row()["not_held"] is True and not second.malformed
 
     def test_a_url_part_is_kept_without_bytes(self):
         parts = _parts_of(
@@ -619,6 +663,21 @@ class TestRunner:
         )
         assert client.fetched == [] and client.calls == []
 
+    def test_a_passing_storage_error_costs_one_trial_not_the_task(self):
+        class Flaky(MultimodalClient):
+            failures = 1
+
+            def _fetch_attachment(self, task_id, name):
+                if Flaky.failures:
+                    Flaky.failures -= 1
+                    raise OSError("try again")
+                return super()._fetch_attachment(task_id, name)
+
+        client = Flaky()
+        trials = run(client, suite(task()), n_trials=3, max_concurrency=1).trials
+        unreadable = [t for t in trials if t.error_type == "ATTACHMENT_UNREADABLE"]
+        assert len(unreadable) == 1 and len(client.calls) == 2
+
     def test_an_agent_that_cannot_take_the_attachment_fails_the_trial_unsent(self):
         client = MultimodalClient(modalities=("text",))
         result = run(client, suite(task()))
@@ -748,6 +807,20 @@ class TestPartChecks:
         assert not graded(
             FilePartRegexEvaluator(r"East", should_match=False), parts
         ).passed
+
+    def test_a_flag_in_quotes_is_refused_not_read_as_true(self):
+        # bool("false") is true: the check would run inverted
+        for entry in (
+            {"type": "file_part_regex", "pattern": "x", "should_match": "false"},
+            {"type": "regex", "pattern": "x", "should_match": "false"},
+            {"type": "regex", "pattern": "x", "should_match": 0},
+        ):
+            with pytest.raises(SpecError, match="true or false"):
+                _evaluators_from_spec([entry])
+        built = _evaluators_from_spec(
+            [{"type": "file_part_regex", "pattern": "x", "should_match": False}]
+        )
+        assert built[0].should_match is False
 
     def test_file_part_regex_anchors_at_each_line(self):
         parts = [part("totals.csv", "text/csv", b"region,revenue\nEast,2775\n")]
@@ -1106,6 +1179,46 @@ class TestJob:
         assert trial.output_parts[0].data == b""
         assert trial.output_parts[0]._row()["size"] == len(PNG)
         assert trial.output_parts[2].data == b""
+
+    def test_a_dataset_service_that_stalls_does_not_hold_the_rows(self):
+        import threading
+        import time
+
+        gate = threading.Event()
+
+        class Stalled:
+            calls = 0
+
+            def mkdir(self, path):
+                pass
+
+            def upload(self, local, target, overwrite=False):
+                Stalled.calls += 1
+                gate.wait(timeout=30)
+
+        def trial(i):
+            return Trial(
+                f"r/t{i}/1/0",
+                "r",
+                f"t{i}",
+                1,
+                0,
+                7,
+                output_parts=[part("chart.png", "image/png", PNG)],
+            )
+
+        state: dict = {}
+        first, later = [trial(0), trial(1)], [trial(2)]
+        started = time.monotonic()
+        _store_output_parts(Stalled(), "proj", "r", first, state=state, timeout_s=0.2)
+        _store_output_parts(Stalled(), "proj", "r", later, state=state, timeout_s=0.2)
+        gate.set()
+        # one wait, not one per part: the service is given up on for this run
+        assert time.monotonic() - started < 5 and Stalled.calls == 1
+        assert state["stalled"] is True
+        assert all(
+            p.data == b"" and not p.path for t in first + later for p in t.output_parts
+        )
 
     def test_bytes_are_let_go_when_storing_fails_or_cannot_happen(self):
         class Broken:

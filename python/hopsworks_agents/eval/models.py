@@ -238,6 +238,9 @@ class Part:
     #: sees the agent sent it, and no part check counts it: a picture that is
     #: not a picture is not the picture the task asked for.
     malformed: bool = False
+    #: Whether the bytes were left out of memory because the reply was past
+    #: what one reply is held to. Listed by type and size; not readable.
+    not_held: bool = False
     #: Whether storing the bytes has been settled -- written, or found too large
     #: to keep -- after which they are no longer held in memory.
     kept: bool = False
@@ -249,6 +252,8 @@ class Part:
         UTF-8 without a NUL: an agent that returns a CSV as
         ``application/octet-stream`` still returned a CSV.
         """
+        if self.not_held or self.malformed:
+            return None
         if not self.data:
             return "" if self.type == "file" and _textual(self.media_type) else None
         if _textual(self.media_type):
@@ -273,6 +278,8 @@ class Part:
                 row[key] = value
         if self.malformed:
             row["malformed"] = True
+        if self.not_held:
+            row["not_held"] = True
         return row
 
 

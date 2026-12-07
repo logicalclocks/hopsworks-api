@@ -142,7 +142,7 @@ def _one(
         return RegexEvaluator(
             pattern=str(pattern),
             name=name,
-            should_match=bool(entry.get("should_match", True)),
+            should_match=_flag(entry.get("should_match"), True, "should_match"),
         )
     if kind == "json_schema":
         keys = entry.get("required_keys") or entry.get("requiredKeys") or []
@@ -210,7 +210,7 @@ def _one(
             return FilePartRegexEvaluator(
                 str(pattern),
                 name=name,
-                should_match=bool(entry.get("should_match", True)),
+                should_match=_flag(entry.get("should_match"), True, "should_match"),
                 **filters,
             )
         except re.error as err:
@@ -301,6 +301,19 @@ def _one(
     raise SpecError(
         f"unknown evaluator type {kind!r}; expected one of {', '.join(SPEC_TYPES)}"
     )
+
+
+def _flag(raw: Any, default: bool, key: str) -> bool:
+    """A yes or no from a spec, or the default when absent.
+
+    Refused when it is anything else: ``bool("false")`` is true, so a spec
+    written as JSON with the flag in quotes would run the check inverted.
+    """
+    if raw is None:
+        return default
+    if not isinstance(raw, bool):
+        raise SpecError(f"{key} must be true or false, not {raw!r}")
+    return raw
 
 
 def _count(raw: Any, default: int, key: str) -> int:

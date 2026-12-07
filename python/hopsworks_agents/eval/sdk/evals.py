@@ -373,11 +373,15 @@ class Suites:
         suite: Suite | str,
         tasks: Iterable[dict[str, Any]],
         version: int | None = None,
+        *,
+        base_dir: str | Path | None = None,
     ) -> dict[str, int]:
         """Load many tasks at once; each is ``{"inputMessages"|"question", "expectations", ...}``.
 
         A row may carry ``"attachments": ["chart.png", ...]``, files on the local disk that the task attaches: a run sends them on the first turn as the chat panel would.
-        The paths are relative to the working directory, and every one is checked before anything is created.
+        The paths are relative to ``base_dir``, the working directory unless given, and must stay inside it: an absolute path, or one that climbs out with ``..``, is refused.
+        The rows may come from a file someone else wrote, and they decide which local files are uploaded into the project.
+        Every path is checked before anything is created.
 
         Rows that attach files are added one at a time, before the rest go in one bulk import.
         A row the suite already holds, with the same turns and the same files, is skipped, so a call can be repeated.
@@ -387,9 +391,12 @@ class Suites:
 
         Raises:
             FileNotFoundError: A row attaches a file that is not there.
-            ValueError: A row attaches two files of the same name.
+            ValueError: A row attaches two files of the same name, or a file outside ``base_dir``.
         """
         suite_id, version = _suite_ref(suite, version)
+        root = (
+            Path(base_dir).resolve() if base_dir is not None else Path.cwd().resolve()
+        )
         rows = []
         files: list[list[str]] = []
         for task in tasks:
@@ -401,7 +408,7 @@ class Suites:
             attached = row.pop("attachments", None) or []
             if isinstance(attached, (str, Path)):
                 attached = [attached]
-            files.append([str(a) for a in attached])
+            files.append([_inside(root, a) for a in attached])
             rows.append(row)
         # Before anything is created: a missing file found halfway would leave
         # the tasks before it imported and its own task created but unattached.
@@ -409,7 +416,7 @@ class Suites:
         if missing:
             raise FileNotFoundError(
                 f"attachments not found: {', '.join(missing)} (paths are relative to "
-                "the working directory)"
+                f"{root})"
             )
         # A file is attached under its own name, so two of one name in one row
         # are one attachment: the second upload replaces the first, and the
@@ -1999,6 +2006,18 @@ def _case_key(task: Task, turns: list[str]) -> str:
         # task that attaches nothing, so its key is what it always was.
         key += "\n\u241eattachments:" + attached
     return key
+
+
+def _inside(root: Path, attachment: str | Path) -> str:
+    """An attachment's path under ``root``, refused when it would leave it."""
+    given = Path(attachment)
+    resolved = (root / given).resolve()
+    if given.is_absolute() or not resolved.is_relative_to(root):
+        raise ValueError(
+            f"attachment {str(attachment)!r} is outside {root}: a row attaches files "
+            "by a path relative to base_dir, and may not leave it"
+        )
+    return str(resolved)
 
 
 def _attachment_identity(attachments: Iterable[dict[str, Any]] | None) -> str:

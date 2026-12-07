@@ -395,8 +395,49 @@ def _without_undeclared(group: Any, frame: Any) -> Any:
     return frame
 
 
+#: How long one call to the dataset service may take while storing a part. The
+#: service's client sets no timeout of its own, and the trial rows -- the
+#: verdicts -- are written after the parts, so a stalled service would hold them.
+PART_STORE_TIMEOUT_S = 60.0
+
+
+class _StorageStalled(Exception):
+    """A call to the dataset service did not come back in time."""
+
+
+def _within(seconds: float, call: Any, *args: Any, **kwargs: Any) -> Any:
+    """Run a call that has no timeout of its own, and stop waiting after ``seconds``.
+
+    On a daemon thread, so a call that never returns does not keep the job
+    alive after everything else is done.
+    """
+    import threading
+
+    outcome: dict[str, Any] = {}
+
+    def run() -> None:
+        try:
+            outcome["value"] = call(*args, **kwargs)
+        except BaseException as err:  # noqa: BLE001 -- handed to the caller
+            outcome["error"] = err
+
+    worker = threading.Thread(target=run, daemon=True, name="eval-store-part")
+    worker.start()
+    worker.join(seconds)
+    if worker.is_alive():
+        raise _StorageStalled(f"no answer in {seconds:.0f} s")
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome.get("value")
+
+
 def _store_output_parts(
-    dataset_api: Any, project_name: str, run_id: str, trials: Sequence[Any]
+    dataset_api: Any,
+    project_name: str,
+    run_id: str,
+    trials: Sequence[Any],
+    state: dict[str, Any] | None = None,
+    timeout_s: float = PART_STORE_TIMEOUT_S,
 ) -> None:
     """Write the bytes of what each trial's reply returned, for the run's page to show.
 
@@ -416,17 +457,23 @@ def _store_output_parts(
         # them stored or found too large. An empty file is still a file.
         return part.type != "url" and not part.kept
 
-    pending = [t for t in trials if any(unsettled(p) for p in t.output_parts)]
-    if not pending:
-        return
-    if dataset_api is None:
-        # Nowhere to write them, now or later: let go rather than held to the
-        # end of a run that will never store them.
-        for trial in pending:
+    state = state if state is not None else {}
+
+    def let_go(remaining: Sequence[Any]) -> None:
+        for trial in remaining:
             for part in trial.output_parts:
                 if unsettled(part):
                     part.size = part.size or len(part.data)
                     part.kept, part.data = True, b""
+
+    pending = [t for t in trials if any(unsettled(p) for p in t.output_parts)]
+    if not pending:
+        return
+    if dataset_api is None or state.get("stalled"):
+        # Nowhere to write them, now or later -- or a service that has already
+        # stopped answering once this run: let go rather than held to the end
+        # of a run that will not store them, or waited for part by part.
+        let_go(pending)
         return
     root = (
         f"/Projects/{project_name}/Resources/agent_evals/runs/"
@@ -435,9 +482,19 @@ def _store_output_parts(
     for trial in pending:
         folder = _trial_dir(trial.task_id, trial.task_version, trial.trial_index)
         try:
-            dataset_api.mkdir(f"{root}/{folder}")
+            _within(timeout_s, dataset_api.mkdir, f"{root}/{folder}")
+        except _StorageStalled:
+            state["stalled"] = True
         except Exception as err:  # noqa: BLE001 -- it may exist; the upload says if not
             log.debug("mkdir %s/%s: %s", root, folder, err)
+        if state.get("stalled"):
+            log.warning(
+                "the dataset service did not answer in %.0f s; the parts of this run "
+                "are graded and recorded but no longer stored",
+                timeout_s,
+            )
+            let_go(pending)
+            return
         for index, part in enumerate(trial.output_parts):
             if not unsettled(part):
                 continue
@@ -457,11 +514,28 @@ def _store_output_parts(
                 with tempfile.TemporaryDirectory() as scratch:
                     local = Path(scratch) / file_name
                     local.write_bytes(part.data)
-                    dataset_api.upload(str(local), f"{root}/{folder}", overwrite=True)
+                    _within(
+                        timeout_s,
+                        dataset_api.upload,
+                        str(local),
+                        f"{root}/{folder}",
+                        overwrite=True,
+                    )
                 part.path = f"{folder}/{file_name}"
                 # Graded and written: the bytes are a file now, and a run of
                 # many charts does not keep them all until it ends.
                 part.kept, part.data = True, b""
+            except _StorageStalled:
+                state["stalled"] = True
+                log.warning(
+                    "storing %s of trial %s got no answer in %.0f s; the parts of "
+                    "this run are graded and recorded but no longer stored",
+                    part.name,
+                    trial.trial_id,
+                    timeout_s,
+                )
+                let_go(pending)
+                return
             except Exception:  # noqa: BLE001 -- see the docstring
                 log.warning(
                     "could not store %s of trial %s",
@@ -629,8 +703,17 @@ def _execute(run_id: str, session, base: str, project, host: str, args) -> bool:
         except Exception:  # noqa: BLE001 -- then output parts are not stored
             outputs_api = None
 
+        storing: dict[str, Any] = {}
+
         def keep_parts(trials: list) -> None:
-            _store_output_parts(outputs_api, project.name, run_id, trials)
+            # Never in the way of the rows: a verdict is written whether or not
+            # the picture beside it could be kept.
+            try:
+                _store_output_parts(
+                    outputs_api, project.name, run_id, trials, state=storing
+                )
+            except Exception:  # noqa: BLE001 -- the trial rows are written all the same
+                log.exception("could not store what %d trials returned", len(trials))
 
         def record(finished: list) -> None:
             keep_parts(finished)
