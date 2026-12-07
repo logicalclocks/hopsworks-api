@@ -238,8 +238,10 @@ class TestCallingAnAgent:
             inner = inner_app()
             inner.release = asyncio.Event()
             agent = remote(inner, streaming=False)
+            # The timeout also covers reading the card and sending the message.
+            # On a slow runner those alone took longer than 0.2 s, so the task was never created.
             with pytest.raises(RemoteAgentError) as late:
-                await agent.ask("wait forever", timeout=0.2)
+                await agent.ask("wait forever", timeout=2.0)
             assert late.value.code == "delegation_timeout"
             assert late.value.retryable is True
             states = [state_name(t) for t in await tasks_of(inner)]

@@ -33,7 +33,28 @@ BASE = "http://agent.test"
 
 
 def run(coro):
-    return asyncio.run(coro)
+    return asyncio.run(_then_stopped(coro))
+
+
+async def _then_stopped(coro):
+    """Run the scenario, then stop what it left running, including what stopping starts.
+
+    The loop's shutdown cancels the tasks it finds once, and then waits for them.
+    A cancelled producer of the SDK (a2a-sdk 1.3.1) closes its queues in new tasks, which wait for its consumer to drain them.
+    The consumer was cancelled too and waits for the producer, so the shutdown never returned.
+    Cancelling again until nothing is left also stops those new tasks.
+    """
+    try:
+        return await coro
+    finally:
+        current = asyncio.current_task()
+        for _ in range(10):
+            left = [t for t in asyncio.all_tasks() if t is not current]
+            if not left:
+                break
+            for task in left:
+                task.cancel()
+            await asyncio.wait(left, timeout=1)
 
 
 #: A MySQL to run this module against instead of SQLite, as an async SQLAlchemy
@@ -411,6 +432,9 @@ class TestAnyReplicaServesATask:
                 return seen.get("started")
 
             await wait_for(started)
+            # A cancel that lands before WORKING is stored stops the handler through
+            # the SDK's consumer instead, and that leaves the lease to a reaper.
+            await stored_as_working(a, task.id)
             cancelled = await b.cancel_task(CancelTaskRequest(id=task.id))
             assert state_name(cancelled) == "TASK_STATE_CANCELED"
 

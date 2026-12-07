@@ -41,6 +41,8 @@ class Receiver:
 
     def __init__(self, status=200, hang=0.0, location=None):
         self.requests = []
+        # set on close, so a hanging answer does not outlive the test
+        self.closed = threading.Event()
         receiver = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -54,7 +56,7 @@ class Receiver:
                     }
                 )
                 if hang:
-                    threading.Event().wait(hang)
+                    receiver.closed.wait(hang)
                 self.send_response(status)
                 if location:
                     self.send_header("Location", location)
@@ -69,6 +71,7 @@ class Receiver:
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def close(self):
+        self.closed.set()
         self.server.shutdown()
         self.server.server_close()
 
@@ -186,7 +189,8 @@ class TestDelivery:
         assert states.index("TASK_STATE_WORKING") < states.index("TASK_STATE_COMPLETED")
 
     def test_a_receiver_that_hangs_does_not_hold_the_tasks_own_answer(self, receiver):
-        hook = receiver(hang=1.0)
+        hang = 5.0
+        hook = receiver(hang=hang)
         app = echo_app()
 
         async def scenario():
@@ -200,8 +204,9 @@ class TestDelivery:
             ]
             took = asyncio.get_running_loop().time() - started
             assert TaskState.Name(events[0].task.status.state) == "TASK_STATE_COMPLETED"
-            # every notification of the task would have taken a second each
-            assert took < 0.8, took
+            # Waiting for any notification of the task would have taken the whole hang.
+            # The answer itself took up to 0.9 s on a slow runner.
+            assert took < hang, took
             await app._a2a.push_sender._drain(0.05)
 
         run(scenario())
