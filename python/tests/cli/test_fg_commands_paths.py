@@ -49,7 +49,13 @@ def _stores(monkeypatch, **groups_by_store):
         store.get_feature_groups.side_effect = lambda name, groups=groups: groups.get(
             name, []
         )
+        store._get_feature_group_in_store.side_effect = (
+            lambda name, version, groups=groups: next(
+                (fg for fg in groups.get(name, []) if fg.version == version), None
+            )
+        )
         stores.append(store)
+    session.get_feature_store.return_value = stores[0]
     monkeypatch.setattr(session, "get_accessible_feature_stores", lambda ctx: stores)
     return stores
 
@@ -100,12 +106,13 @@ def test_a_group_only_in_one_shared_store_resolves_there(mock_project, monkeypat
     [
         ([], "own_v3"),
         (["--version", "1"], "own_v1"),
+        (["--version", "0"], None),
         (["--version", "2"], "partner_v2"),
         (["--featurestore", "partner", "--version", "3"], "partner_v3"),
     ],
 )
 def test_group_lookup_resolves_the_store_and_version_together(
-    authed_config, monkeypatch, options, column
+    mock_project, monkeypatch, options, column
 ):
     from hopsworks_common import client
     from hsfs.core.feature_store_api import FeatureStoreApi
@@ -123,12 +130,18 @@ def test_group_lookup_resolves_the_store_and_version_together(
         )
         for i, name in [(11, "own"), (12, "partner")]
     ]
-    monkeypatch.setattr(session, "get_feature_store", lambda ctx: own)
-    monkeypatch.setattr(FeatureStoreApi, "_get_all", lambda self: [partner, own])
+    session.get_feature_store.return_value = own
+    FeatureStoreApi._get_all.return_value = [partner, own]
     groups = {11: ("own", [3, 1]), 12: ("partner", [4, 3, 2, 1])}
 
     def get(method, path, query):
         assert method == "GET" and path[-2:] == ["featuregroups", "sales"]
+        expected_version = (
+            int(options[options.index("--version") + 1])
+            if "--version" in options
+            else None
+        )
+        assert query.get("version") == expected_version
         store, versions = groups[path[3]]
         return [
             {
@@ -146,8 +159,14 @@ def test_group_lookup_resolves_the_store_and_version_together(
     transport = SimpleNamespace(_project_id=119, _send_request=get)
     monkeypatch.setattr(client, "_get_instance", lambda: transport)
     result = invoke("--json", "fg", "features", "sales", *options)
+    if column is None:
+        assert result.exit_code == 1
+        assert "Feature group 'sales' version 0 not found" in result.output
+        return
     assert result.exit_code == 0, result.output
     assert [row["NAME"] for row in json.loads(result.stdout)] == [column]
+    if column.startswith("own_"):
+        FeatureStoreApi._get_all.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -461,6 +480,30 @@ def test_insert_hands_the_sdk_other_arrays_of_their_declared_type(
     assert _sdk_types(frame)["values"] == feature_type
     values = frame["values"][0]
     assert [v.tolist() if isinstance(v, np.ndarray) else v for v in values] == kept
+
+
+def test_insert_keeps_dense_and_nullable_float_rows_in_order(fg):
+    fg.columns = [Feature("values", "array<float>")]
+    fg.insert.return_value = (None, None)
+    vectors = [[0.25, 1.0], None, [0.5, None], [], [0.75]]
+    rows = json.dumps([{"values": row} for row in vectors])
+    result = invoke("fg", "insert", "txn", input=rows)
+    assert result.exit_code == 0, result.output
+    frame = fg.insert.call_args.args[0]
+    column = pa.Array.from_pandas(frame["values"])
+    assert column.type == pa.list_(pa.float32())
+    assert column.to_pylist() == vectors
+
+
+def test_insert_preserves_nested_type_when_every_array_is_null(fg):
+    fg.columns = [Feature("values", "array<array<int>>")]
+    fg.insert.return_value = (None, None)
+    result = invoke("fg", "insert", "txn", input='[{"values":null},{"values":null}]')
+    assert result.exit_code == 0, result.output
+    frame = fg.insert.call_args.args[0]
+    column = pa.Array.from_pandas(frame["values"])
+    assert column.type == pa.list_(pa.list_(pa.int32()))
+    assert column.to_pylist() == [None, None]
 
 
 # The Avro types of an online feature group's complex features, by the feature type of an element.

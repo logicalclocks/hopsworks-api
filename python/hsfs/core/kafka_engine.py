@@ -41,6 +41,8 @@ from tqdm import tqdm
 if HAS_NUMPY:
     import numpy as np
 
+    _NUMPY_NUMERIC_TYPES = (np.bool_, np.integer, np.floating)
+
 if HAS_PANDAS:
     import pandas as pd
 
@@ -473,7 +475,70 @@ def _complex_feature_writer(writer_schema: str) -> callable:
     write = _get_encoder_func(writer_schema)
     if '"timestamp-' not in writer_schema:
         return write
-    return lambda value, outf: write(_utc_aware(value), outf)
+    convert = _timestamp_converter(json.loads(writer_schema))
+    if convert is None:
+        return write
+    return lambda value, outf: write(convert(value), outf)
+
+
+def _timestamp_converter(schema: Any) -> Callable | None:
+    """Compile conversions only for branches that can hold timestamps."""
+    if isinstance(schema, list):
+        branches = [branch for branch in schema if branch != "null"]
+        # The feature store uses nullable unions. A general union needs value-based dispatch.
+        return _timestamp_converter(branches[0]) if len(branches) == 1 else _utc_aware
+    if isinstance(schema, str):
+        if schema in {
+            "null",
+            "boolean",
+            "int",
+            "long",
+            "float",
+            "double",
+            "bytes",
+            "string",
+        }:
+            return None
+        # A reference to a named type can also refer to an enclosing record.
+        return _utc_aware
+    if str(schema.get("logicalType", "")).startswith("timestamp-"):
+        return _utc_aware
+    kind = schema["type"]
+    if kind == "record":
+        converters = {
+            field["name"]: convert
+            for field in schema["fields"]
+            if (convert := _timestamp_converter(field["type"])) is not None
+        }
+        if converters:
+
+            def record(value):
+                if not isinstance(value, dict):
+                    return value
+                result = value.copy()
+                for name, convert in converters.items():
+                    if name in value:
+                        result[name] = convert(value[name])
+                return result
+
+            return record
+    elif kind == "array":
+        convert = _timestamp_converter(schema["items"])
+        if convert is not None:
+            return lambda value: (
+                [convert(item) for item in value] if isinstance(value, list) else value
+            )
+    elif kind == "map":
+        convert = _timestamp_converter(schema["values"])
+        if convert is not None:
+            return lambda value: (
+                {key: convert(item) for key, item in value.items()}
+                if isinstance(value, dict)
+                else value
+            )
+    elif kind not in ("enum", "fixed"):
+        return _timestamp_converter(kind)
+    return None
 
 
 def _utc_aware(value: Any) -> Any:
@@ -488,29 +553,23 @@ def _utc_aware(value: Any) -> Any:
 
 
 def _encode_row(complex_feature_writers, writer, row):
-    # transform special data types
-    # here we might need to handle also timestamps and other complex types
-    # possible optimizaiton: make it based on type so we don't need to loop over
-    # all keys in the row
     if isinstance(row, dict):
-        for k in row:
-            # NaT is a datetime subclass, so it would pass the timezone branch below and reach avro as a
-            # timestamp it cannot write.
-            if HAS_PANDAS and row[k] is pd.NaT:
-                row[k] = None
+        for key, value in row.items():
+            if value is None or type(value) in (int, float, str, bool, bytes):
                 continue
-            # for avro to be able to serialize them, they need to be python data types
-            if HAS_NUMPY and isinstance(row[k], np.ndarray):
-                row[k] = row[k].tolist()
-            if HAS_PANDAS and isinstance(row[k], pd.Timestamp):
-                row[k] = row[k].to_pydatetime()
-            if isinstance(row[k], datetime) and row[k].tzinfo is None:
-                row[k] = row[k].replace(tzinfo=timezone.utc)
-            if HAS_PANDAS and isinstance(row[k], pd._libs.missing.NAType):
-                row[k] = None
-            # A nullable column (pandas' "boolean", "Int64" or "Float32") yields NumPy scalars from itertuples, which Apache Avro matches to no branch of ["null", "long"].
-            if HAS_NUMPY and isinstance(row[k], (np.bool_, np.integer, np.floating)):
-                row[k] = row[k].item()
+            if HAS_NUMPY and isinstance(value, np.ndarray):
+                value = value.tolist()
+            # NaT is a datetime subclass. Avro needs a null for missing values.
+            if HAS_PANDAS and (value is pd.NaT or value is pd.NA):
+                value = None
+            elif HAS_PANDAS and isinstance(value, pd.Timestamp):
+                value = value.to_pydatetime()
+            if isinstance(value, datetime) and value.tzinfo is None:
+                value = value.replace(tzinfo=timezone.utc)
+            elif HAS_NUMPY and isinstance(value, _NUMPY_NUMERIC_TYPES):
+                # Apache Avro's nullable unions take native Python scalars.
+                value = value.item()
+            row[key] = value
     # encode complex features
     row = _encode_complex_features(complex_feature_writers, row)
     # encode feature row

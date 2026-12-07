@@ -1320,6 +1320,39 @@ class TestKafkaEngine:
         }
         assert record["times"]["start"].tzinfo is None
 
+    def test_complex_feature_converts_timestamps_in_named_record_references(
+        self, avro_backend
+    ):
+        fastavro = pytest.importorskip("fastavro")
+
+        record = {
+            "type": "record",
+            "name": "observation",
+            "fields": [
+                {
+                    "name": "time",
+                    "type": {"type": "long", "logicalType": "timestamp-micros"},
+                }
+            ],
+        }
+        schema = {
+            "type": "record",
+            "name": "window",
+            "fields": [
+                {"name": "start", "type": record},
+                {"name": "end", "type": ["null", "observation"]},
+            ],
+        }
+        when = datetime(2026, 9, 10, 4)
+        value = {"start": {"time": when}, "end": {"time": when}}
+        with io.BytesIO() as stream:
+            avro_backend._complex_feature_writer(json.dumps(schema))(value, stream)
+            stream.seek(0)
+            decoded = fastavro.schemaless_reader(stream, schema)
+        utc = when.replace(tzinfo=timezone.utc)
+        assert decoded == {"start": {"time": utc}, "end": {"time": utc}}
+        assert value["end"]["time"].tzinfo is None
+
     @pytest.mark.parametrize(
         "avro_type, dtype, values",
         [

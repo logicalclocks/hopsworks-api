@@ -89,6 +89,9 @@ def mock_project(authed_config):
 
         return listed
 
+    fs._get_feature_group_in_store.side_effect = lambda name, version: (
+        fs.get_feature_group(name, version=version)
+    )
     fs.get_feature_groups.side_effect = versions_of(fs.get_feature_group)
     fs.get_feature_views.side_effect = versions_of(fs.get_feature_view)
 

@@ -223,6 +223,9 @@ def test_ambiguous_shared_feature_group_writes_require_a_store(
     for store, name in zip(stores, ("sales_store", "billing_store"), strict=True):
         store.name = name
         store.get_feature_group.return_value = mock.Mock(version=1)
+        store._get_feature_group_in_store.return_value = (
+            store.get_feature_group.return_value
+        )
         store.get_feature_groups.return_value = [store.get_feature_group.return_value]
     monkeypatch.setattr(
         FeatureStoreApi, "_get_all", lambda self: [stores[i] for i in order]
