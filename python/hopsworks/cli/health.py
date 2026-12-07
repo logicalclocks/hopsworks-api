@@ -115,7 +115,12 @@ def _kubectl(*args: str) -> str:
     if not shutil.which("kubectl"):
         return ""
     done = subprocess.run(
-        ["kubectl", *args], capture_output=True, text=True, timeout=60, check=False
+        ["kubectl", *args],
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        check=False,
     )
     return done.stdout if done.returncode == 0 else ""
 
@@ -289,12 +294,8 @@ def summarize(facts: dict, agent: str = "claude", timeout: int = 180) -> str | N
     Returns:
         The summary, None when the agent is not there or did not answer.
     """
-    command = (
-        ["copilot", "-s", "--no-ask-user", "-p"]
-        if agent == "copilot"
-        else ["claude", "-p", "--model", "haiku"]
-    )
-    if not shutil.which(command[0]):
+    executable = shutil.which("copilot" if agent == "copilot" else "claude")
+    if not executable:
         return None
     prompt = (
         "You are writing the summary section of a health report for an ML system or an analytics layer on Hopsworks. "
@@ -306,15 +307,24 @@ def summarize(facts: dict, agent: str = "claude", timeout: int = 180) -> str | N
         "is healthy. No headings, no markdown, no preamble.\n\n"
         + json.dumps(facts, default=str)
     )
+    if agent == "copilot":
+        # Copilot's -p takes the prompt as its value.
+        command, stdin = [executable, "-s", "--no-ask-user", "-p", prompt], None
+    else:
+        # Claude Code reads the prompt on standard input.
+        # On Windows `claude` may be claude.cmd, which hands its arguments to cmd.exe, and the facts hold the quotes and ampersands of log lines.
+        command, stdin = [executable, "-p", "--model", "haiku"], prompt
     try:
         done = subprocess.run(
-            [*command, prompt],
+            command,
+            input=stdin,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             check=False,
         )
-    except subprocess.TimeoutExpired:
+    except (OSError, subprocess.TimeoutExpired):
         return None
     text = done.stdout.strip() if done.returncode == 0 else ""
     # Only the tags asked for survive; anything else is shown as text.

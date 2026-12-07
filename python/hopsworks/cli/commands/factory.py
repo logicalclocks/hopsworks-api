@@ -430,6 +430,7 @@ def factory_run(
                 f"{existing.name!r} is not a system slug (lowercase letters, digits and hyphens); "
                 "rename the directory to resume it"
             )
+        system_doc.check(existing)
         agents.refuse_other(existing, agent)
         if preset:
             raise click.UsageError(
@@ -1044,12 +1045,16 @@ def _request_change(
 
 
 def _in_git(target: Path) -> bool:
-    done = subprocess.run(
-        ["git", "-C", str(target), "rev-parse", "--is-inside-work-tree"],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(target), "rev-parse", "--is-inside-work-tree"],
+            check=False,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except OSError:  # No git installed, as is common on Windows.
+        return False
     return done.returncode == 0
 
 
@@ -1069,6 +1074,20 @@ def _resume(ctx: click.Context, definition: dict, target: Path, launch: bool) ->
     else:
         _write_build_files(target, definition, definition["spec"], target.name)
         analytics._launch(target, launch, f"/hops-factory-{name} {target.name}")
+
+
+def _resume_if_recorded(
+    ctx: click.Context, definition: dict, slug: object, launch: bool
+) -> Path | None:
+    """Resume the ML system `slug` when its system.yaml is in the working directory, and return its directory."""
+    if not isinstance(slug, str) or not factory_spec.SLUG.fullmatch(slug):
+        return None
+    target = Path.cwd() / slug
+    if not (target / "system.yaml").is_file():
+        return None
+    system_doc.check(target)
+    _resume(ctx, definition, target, launch)
+    return target
 
 
 # endregion
@@ -1095,15 +1114,19 @@ def create_system(
         The system's directory.
     """
     spec = definition["spec"]
+    build_spec = spec.get("build") or {}
+    builtin = build_spec.get("builtin")
+    merged = {**answers, **(build_spec.get("answers") or {})}
+    if builtin == "mlsystem":
+        resumed = _resume_if_recorded(ctx, definition, merged.get("slug"), launch)
+        if resumed is not None:
+            return resumed
     found = factory_spec.answer_problems(spec, answers)
     if found:
         raise click.ClickException("\n  ".join(["invalid answers:", *found]))
-    build_spec = spec.get("build") or {}
-    builtin = build_spec.get("builtin")
     if not builtin:
         return _create_own(ctx, definition, spec, answers, launch)
     known = BUILTIN_KEYS[builtin]
-    merged = {**answers, **(build_spec.get("answers") or {})}
     ctx.meta[factory_spec.META] = {
         "name": definition["name"],
         "version": definition["version"],
@@ -1144,9 +1167,7 @@ def _create_own(
     target = Path.cwd() / slug
     system_file = target / "system.yaml"
     if system_file.exists():
-        output.info(f"{slug} already exists here; resuming it.")
-        if launch:
-            system_doc.check(target)
+        system_doc.check(target)
         _resume(ctx, definition, target, launch)
         return target
     target.mkdir(parents=True, exist_ok=True)

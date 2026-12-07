@@ -408,6 +408,10 @@ def _supervise(command: list[str], environment: dict[str, str]) -> int:
     # SIGQUIT and SIGHUP are POSIX only.
     names = ("SIGINT", "SIGQUIT", "SIGHUP")
     signals = [getattr(signal, n) for n in names if hasattr(signal, n)]
+    # On Windows npm installs the agent as a .cmd script, which CreateProcess finds only by its path.
+    found = shutil.which(command[0])
+    if found and found.lower().endswith((".cmd", ".bat")):
+        command = [found, *command[1:]]
     previous = {s: signal.signal(s, lambda *_: None) for s in signals}
     try:
         return subprocess.run(command, env=environment, check=False).returncode

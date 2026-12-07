@@ -164,13 +164,17 @@ def _init_kafka_resources(
 def _get_writer_function(
     feature_group: FeatureGroup | ExternalFeatureGroup,
 ) -> tuple[dict[str, Callable[..., bytes]], Callable[..., bytes]]:
-    # setup complex feature writers
+    complex_features = feature_group.get_complex_features()
+    if not complex_features:
+        return {}, _get_encoder_func(feature_group._get_encoded_avro_schema())
+
+    schema = json.loads(feature_group.avro_schema)
+    field_types = {field["name"]: field["type"] for field in schema["fields"]}
     feature_writers = {
-        feature: _get_encoder_func(feature_group._get_feature_avro_schema(feature))
-        for feature in feature_group.get_complex_features()
+        name: _get_encoder_func(json.dumps(field_types[name]))
+        for name in complex_features
     }
-    # setup row writer function
-    writer = _get_encoder_func(feature_group._get_encoded_avro_schema())
+    writer = _get_encoder_func(feature_group._get_encoded_avro_schema(schema))
     return (feature_writers, writer)
 
 
@@ -487,30 +491,24 @@ def _get_encoder_func(writer_schema: str) -> callable:
 
 
 def _encode_row(complex_feature_writers, writer, row):
-    # transform special data types
-    # here we might need to handle also timestamps and other complex types
-    # possible optimizaiton: make it based on type so we don't need to loop over
-    # all keys in the row
     if isinstance(row, dict):
-        for k in row:
-            # NaT is a datetime subclass, so it would pass the timezone branch below and reach avro as a
-            # timestamp it cannot write.
-            if HAS_PANDAS and row[k] is pd.NaT:
-                row[k] = None
+        for key, value in row.items():
+            if value is None or type(value) in (int, float, str, bool, bytes):
                 continue
-            # for avro to be able to serialize them, they need to be python data types
-            if HAS_NUMPY and isinstance(row[k], np.ndarray):
-                row[k] = row[k].tolist()
-            if HAS_PANDAS and isinstance(row[k], pd.Timestamp):
-                row[k] = row[k].to_pydatetime()
-            if isinstance(row[k], datetime) and row[k].tzinfo is None:
-                row[k] = row[k].replace(tzinfo=timezone.utc)
-            if HAS_PANDAS and isinstance(row[k], pd._libs.missing.NAType):
-                row[k] = None
+            if HAS_NUMPY and isinstance(value, np.ndarray):
+                value = value.tolist()
+            # NaT is a datetime subclass. Avro needs a null for missing values.
+            if HAS_PANDAS and (value is pd.NaT or value is pd.NA):
+                value = None
+            elif HAS_PANDAS and isinstance(value, pd.Timestamp):
+                value = value.to_pydatetime()
+            if isinstance(value, datetime) and value.tzinfo is None:
+                value = value.replace(tzinfo=timezone.utc)
             # A nullable boolean column (pandas' "boolean") yields numpy.bool_ from itertuples,
             # which is not a bool, so avro matches it to no branch of ["null", "boolean"].
-            if HAS_NUMPY and isinstance(row[k], np.bool_):
-                row[k] = bool(row[k])
+            elif HAS_NUMPY and isinstance(value, np.bool_):
+                value = bool(value)
+            row[key] = value
     # encode complex features
     row = _encode_complex_features(complex_feature_writers, row)
     # encode feature row

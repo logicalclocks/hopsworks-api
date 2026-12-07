@@ -18,6 +18,8 @@ from hopsworks.cli.commands import analytics, build, mlsystem
 from hopsworks.cli.main import cli
 from hopsworks_common.core import factory_api
 
+from tests.cli.helpers import without_git
+
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -97,7 +99,10 @@ def _doc(target: Path) -> dict:
     return yaml.safe_load((target / "system.yaml").read_text(encoding="utf-8"))
 
 
-def test_an_example_asks_only_where_the_code_goes(tmp_path, monkeypatch, quiet):
+@pytest.mark.parametrize("git", [True, False], ids=["git", "no-git"])
+def test_an_example_asks_only_where_the_code_goes(tmp_path, monkeypatch, quiet, git):
+    if not git:
+        without_git(monkeypatch, tmp_path)
     done = _example(tmp_path, monkeypatch, ["1"], "churn-example")
     assert done.exit_code == 0, done.output
     doc = _doc(tmp_path / "churn-example")
@@ -343,7 +348,8 @@ def test_the_uis_answers_override_an_example(tmp_path, monkeypatch, quiet):
     assert doc["data"]["user_events"]["writes"]["feature_group"] == "user_events"
     # A second Create resumes the system rather than failing on it.
     again = _run(tmp_path, monkeypatch, [], "--answers", path)
-    assert again.exit_code == 0 and "resuming" in again.output
+    assert again.exit_code == 0
+    assert "Resuming my-helpdesk" in again.output
 
 
 def test_answers_are_checked(tmp_path, monkeypatch, quiet):
@@ -423,8 +429,10 @@ def test_code_outside_hopsfs_is_registered_by_its_repository(tmp_path, monkeypat
         check=True,
     )
     assert (
-        mlsystem.code_location(repo / "churn-example") == "git@github.com:o/churn.git"
+        mlsystem.code_location(repo / "churn-example")
+        == "git@github.com:o/churn.git#hopsworks-path=/churn-example"
     )
+    assert mlsystem.code_location(repo) == "git@github.com:o/churn.git"
     (tmp_path / "loose").mkdir()
     with pytest.raises(click.ClickException):
         mlsystem.code_location(tmp_path / "loose")

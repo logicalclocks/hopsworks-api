@@ -111,7 +111,7 @@ requirements:                         # owner: reqs
     generalises_to: new_periods | new_entities   # new_periods: time-ordered split; new_entities: split grouped by entity
   system_type: batch | realtime | agent
   data_sources:                       # one of the three routes per source; the data phase turns every status into present
-    - {name: telco_customers, kind: feature_group, version: 1, grain: one row per customer, status: present}
+    - {name: telco_customers, kind: feature_group, version: 1, grain: one row per customer, status: present}   # feature_store: <store> when shared with the project
     - {name: billing, kind: datasource, type: snowflake, connector: acme_snowflake, table: BILLING.INVOICES,
        grain: one row per invoice, event_time: invoice_date, status: needs_connection,
        needs: [account url, user, database, schema, warehouse; password by stdin or HOPSWORKS_DS_SNOWFLAKE_PASSWORD]}
@@ -303,7 +303,7 @@ verify:                               # owner: verify; the only thing it writes
   stale: []                           # phases marked stale by this run, e.g. [inference]
   expired: []                         # evidence past its expiry, e.g. [inference.measured[2]]
   failures: []                        # e.g. [{claim: inference.measured meets sla.realtime.p99_ms, owner: inference, declared: 50, observed: 74}]
-  tests: {unit: "36 passed", integration: not run}   # integration and benchmark only with /hops verify integration|benchmark
+  tests: {unit: "36 passed", integration: not run}   # integration and benchmark only with /hops-build verify integration|benchmark
   status: pass | fail
 
 decisions:                            # append-only, one line each, who made it and why
