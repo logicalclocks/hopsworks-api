@@ -112,18 +112,18 @@ def _float_array(values: list[float | None] | None) -> list[float | None] | None
 def _iter_rows(cursor: Any, limit: int) -> Iterator[tuple[Any, ...]]:
     """Yield rows up to ``limit`` (0 = unlimited)."""
     pulled = 0
-    while True:
-        batch = cursor.fetchmany(_FETCH_BATCH)
+    while limit == 0 or pulled < limit:
+        size = min(_FETCH_BATCH, limit - pulled) if limit else _FETCH_BATCH
+        batch = cursor.fetchmany(size)
         if not batch:
             return
-        for row in batch:
-            if limit and pulled >= limit:
-                return
-            yield row
-            pulled += 1
+        yield from batch
+        pulled += len(batch)
 
 
-def _render_rows(description: list, rows: list[tuple[Any, ...]]) -> None:
+def _render_rows(
+    description: list, rows: Iterator[tuple[Any, ...]], limit: int
+) -> None:
     """Print rows as a table, or a list-of-dicts when in JSON mode."""
     headers = [str(column[0]) for column in description]
     if output.JSON_MODE:
@@ -145,10 +145,10 @@ def _render_rows(description: list, rows: list[tuple[Any, ...]]) -> None:
             ]
         )
         return
-    output.print_table(
-        [h.upper() for h in headers],
-        [[_stringify(v) for v in r] for r in rows],
-    )
+    text_rows = [[_stringify(v) for v in r] for r in rows]
+    output.print_table([h.upper() for h in headers], text_rows)
+    if limit and len(text_rows) >= limit:
+        output.warn(f"Output truncated to {limit} rows. Pass --limit 0 for unlimited.")
 
 
 def _jsonable(value: Any) -> Any:
@@ -194,6 +194,7 @@ def _execute(
     if not sql:
         raise click.ClickException("Empty SQL.")
     conn = _connect(ctx, catalog, schema)
+    cur = None
     try:
         cur = conn.cursor()
         cur.execute(sql)
@@ -208,14 +209,12 @@ def _execute(
             else:
                 output.print_json({"affected_rows": affected})
             return
-        rows = list(_iter_rows(cur, limit))
-        _render_rows(description, rows)
-        if limit and len(rows) >= limit and not output.JSON_MODE:
-            output.warn(
-                f"Output truncated to {limit} rows. Pass --limit 0 for unlimited."
-            )
+        _render_rows(description, _iter_rows(cur, limit), limit)
     finally:
-        # close-time errors are non-fatal
+        # Closing the Trino cursor cancels outstanding pages. Closing the connection only closes HTTP.
+        if cur is not None:
+            with contextlib.suppress(Exception):
+                cur.close()
         with contextlib.suppress(Exception):
             conn.close()
 

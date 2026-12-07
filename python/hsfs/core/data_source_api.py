@@ -451,11 +451,17 @@ def _inference_value(value: Any) -> Any:
     """Keep enough of a long cell for the server to produce the same prompt."""
     if not isinstance(value, str) or len(value) <= _INFERENCE_VALUE_CHARS:
         return value
-    normalized = _INFERENCE_WHITESPACE.sub(" ", value).strip(_INFERENCE_TRIM)
-    if len(normalized) <= _INFERENCE_VALUE_CHARS:
-        return normalized
-    # Python counts Unicode code points, so this retains at least the 120 UTF-16 units the server uses.
-    return normalized[:_INFERENCE_VALUE_CHARS] + "…"
+    # Trimming the prefix also removes an incomplete whitespace run at its end.
+    # Once more than 120 characters remain, no suffix can change the first 120.
+    end = _INFERENCE_VALUE_CHARS * 2
+    while True:
+        normalized = _INFERENCE_WHITESPACE.sub(" ", value[:end]).strip(_INFERENCE_TRIM)
+        if len(normalized) > _INFERENCE_VALUE_CHARS:
+            # This many code points retain at least the 120 UTF-16 units the server uses.
+            return normalized[:_INFERENCE_VALUE_CHARS] + "…"
+        if end >= len(value):
+            return normalized
+        end *= 2
 
 
 def _cells(row: Any) -> list[dict]:
