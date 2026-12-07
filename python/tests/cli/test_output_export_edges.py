@@ -147,6 +147,48 @@ def test_spilled_parquet_preserves_bytes_and_links_on_short_filesystem_copies(
     assert path.samefile(alias)
 
 
+def test_large_overwrite_stages_only_bytes_beyond_the_memory_limit(tmp_path, monkeypatch):
+    destination = tmp_path / "existing.parquet"
+    destination.write_bytes(b"old")
+    disk_writes = []
+    open_temporary = output.tempfile.TemporaryFile
+
+    def tracked_file(*args, **kwargs):
+        stream = open_temporary(*args, **kwargs)
+        write = stream.write
+
+        def count(data):
+            disk_writes.append(len(data))
+            return write(data)
+
+        stream.write = count
+        return stream
+
+    monkeypatch.setattr(output.tempfile, "TemporaryFile", tracked_file)
+    monkeypatch.setattr(output, "_LOCAL_EXPORT_BUFFER_BYTES", 64)
+    with output._export_destination(str(destination), ".parquet") as staged:
+        staged.write(b"x" * 50)
+        staged.write(b"y" * 50)
+        assert destination.read_bytes() == b"old"
+    assert destination.read_bytes() == b"x" * 50 + b"y" * 50
+    assert sum(disk_writes) == 36
+
+
+def test_overwrite_supports_seeks_across_the_memory_limit(tmp_path, monkeypatch):
+    dest = tmp_path / "seek.parquet"
+    dest.touch()
+    monkeypatch.setattr(output, "_LOCAL_EXPORT_BUFFER_BYTES", 8)
+    with output._export_destination(str(dest), ".parquet") as staged:
+        staged.seek(10)
+        staged.write(b"abc")
+        assert staged.seek(-8, os.SEEK_CUR) == 5
+        staged.write(b"12345")
+        assert staged.seek(-1, os.SEEK_END) == 12
+        staged.write(b"z")
+        staged.seek(0)
+    assert dest.read_bytes() == b"\x00" * 5 + b"12345abz"
+
+
 @pytest.mark.skipif(not hasattr(os, "setxattr"), reason="needs extended attributes")
 def test_an_export_keeps_the_extended_attributes_of_the_file_it_writes_over(tmp_path):
     # A POSIX ACL is one of them, as `system.posix_acl_access`.
