@@ -600,6 +600,17 @@ def test_a_repository_on_a_custom_ssh_port_is_not_deleted_through_the_api(
     assert remote.call_args.args[-1] == "ssh://git@github.com:2222/o/hops-churn"
 
 
+def test_a_repository_with_a_differently_capitalized_name_is_kept(remote, monkeypatch):
+    github = mock.Mock(return_value=(204, None))
+    monkeypatch.setattr(teardown, "_github", github)
+    remote.return_value = completed(stdout="a\trefs/heads/main\n")
+    doc = {"system": {"repo": {"url": "https://github.com/o/Hops-Demo"}}}
+
+    teardown.delete_repo(doc, "demo", "p")
+
+    github.assert_not_called()
+
+
 def test_a_repository_named_after_a_project_with_capitals_is_deleted(
     remote, monkeypatch
 ):

@@ -1580,11 +1580,9 @@ def delete_repo(
     own = str(((doc.get("system") or {}).get("repo") or {}).get("branch") or "")
     if None in peer_branches or own in peer_branches:
         return f"kept {owner}/{name}; another registered system shares the repository and may use its branches"
-    # GitHub repository names are case-insensitive, and a project name may have capitals.
+    # Whole-repository deletion requires the exact spelling Factory generates.
     alone = re.fullmatch(
-        rf"hops-{re.escape(slug)}(-{re.escape(project)}(-\d+)?)?",
-        name,
-        re.IGNORECASE,
+        rf"hops-{re.escape(slug)}(-{re.escape(project)}(-\d+)?)?", name
     )
     remote = _remote_for(doc, found, directory)
     branches = _branches(directory, remote, found)
