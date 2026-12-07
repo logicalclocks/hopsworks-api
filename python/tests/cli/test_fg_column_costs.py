@@ -66,7 +66,9 @@ def test_infinity_import_does_not_build_a_scalar_converter_per_cell(monkeypatch)
 
     for kind, token in [("double", "1e999"), ("float", "1e100")]:
         with pytest.raises(ValueError, match="out of range"):
-            fg._as_feature_type(pd.Series([float("inf"), fg._json_float(token)]), kind)
+            fg._as_feature_type(
+                pd.Series([float("inf"), fg._json_float(token)], dtype=object), kind
+            )
 
 
 def test_json_preview_skips_pandas_missing_checks_for_native_values(
