@@ -401,6 +401,34 @@ def test_context_summarizes_the_expanded_response_without_hydrating_features(
     hydrate.assert_not_called()
 
 
+@pytest.mark.parametrize("names", [[], ["description"], ["description", "description"]])
+def test_context_preserves_spine_online_and_description_defaults(
+    context_project, names
+):
+    # A spine exposes a unique feature called "description" through SDK attribute access.
+    # Its wire description is not the value that older context output displays.
+    features = [{"name": name, "type": "string"} for name in names]
+    group = {
+        "type": "onDemandFeaturegroupDTO",
+        "spine": True,
+        "id": 5,
+        "name": "sample",
+        "version": 1,
+        "featurestoreId": 67,
+        "description": "wire description",
+        "features": features,
+    }
+    fs = context_project.get_feature_store.return_value
+    fs._feature_group_api._get_all_metadata.return_value = [group]
+    result = CliRunner().invoke(cli, ["--json", "context"])
+    assert result.exit_code == 0, result.output
+    summary = json.loads(result.stdout)["feature_groups"][0]
+    assert summary["online_enabled"] is True
+    assert summary["description"] == (
+        str(Feature.from_response_json(features[0])) if len(names) == 1 else None
+    )
+
+
 def test_context_skips_sections_it_could_not_read(context_project, monkeypatch):
     context_project.get_job_api.return_value.get_jobs.side_effect = RuntimeError
     context_project.get_model_serving.side_effect = RuntimeError
