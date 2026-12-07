@@ -245,6 +245,32 @@ def test_td_read_without_labels_shows_the_features_only(view):
     assert json.loads(result.stdout) == [{"x": 1}]
 
 
+@pytest.mark.parametrize("limit", [0, 2])
+def test_td_preview_limits_aligned_features_and_labels_but_export_keeps_all_rows(
+    view, tmp_path, limit
+):
+    index = [91, 4, 17]
+    features = pd.DataFrame({"value": [7, 9, 3]}, index=index)
+    labels = pd.DataFrame(
+        {"label": pd.array([None, 2**53 + 1, 5], dtype="Int64")}, index=index
+    )
+    view.get_training_data.return_value = features, labels
+    args = ("td", "read", "v", "1", "--td-version", "2", "--n", str(limit))
+    rows = [
+        {"value": 7, "label": None},
+        {"value": 9, "label": 2**53 + 1},
+        {"value": 3, "label": 5},
+    ]
+    preview = invoke(*args, "--json")
+    assert preview.exit_code == 0, preview.output
+    assert json.loads(preview.stdout) == rows[:limit]
+
+    path = tmp_path / "training.json"
+    exported = invoke(*args, "--output", str(path))
+    assert exported.exit_code == 0, exported.output
+    assert json.loads(path.read_text()) == rows
+
+
 @pytest.mark.parametrize(
     ("split", "message"),
     [

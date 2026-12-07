@@ -95,6 +95,61 @@ def test_a_group_only_in_one_shared_store_resolves_there(mock_project, monkeypat
 
 
 @pytest.mark.parametrize(
+    ("options", "column"),
+    [
+        ([], "own_v3"),
+        (["--version", "1"], "own_v1"),
+        (["--version", "2"], "partner_v2"),
+        (["--featurestore", "partner", "--version", "3"], "partner_v3"),
+    ],
+)
+def test_group_lookup_resolves_the_store_and_version_together(
+    authed_config, monkeypatch, options, column
+):
+    from hopsworks_common import client
+    from hsfs.core.feature_store_api import FeatureStoreApi
+    from hsfs.feature_store import FeatureStore
+
+    own, partner = [
+        FeatureStore(
+            featurestore_id=i,
+            featurestore_name=name,
+            created="2026-01-01",
+            project_name="demo",
+            project_id=119,
+            offline_featurestore_name=name,
+            online_enabled=False,
+        )
+        for i, name in [(11, "own"), (12, "partner")]
+    ]
+    monkeypatch.setattr(session, "get_feature_store", lambda ctx: own)
+    monkeypatch.setattr(FeatureStoreApi, "_get_all", lambda self: [partner, own])
+    groups = {11: ("own", [3, 1]), 12: ("partner", [4, 3, 2, 1])}
+
+    def get(method, path, query):
+        assert method == "GET" and path[-2:] == ["featuregroups", "sales"]
+        store, versions = groups[path[3]]
+        return [
+            {
+                "type": "cachedFeaturegroupDTO",
+                "name": "sales",
+                "id": path[3] * 10 + version,
+                "version": version,
+                "featurestoreId": path[3],
+                "features": [{"name": f"{store}_v{version}", "type": "bigint"}],
+            }
+            for version in versions
+            if query.get("version") in (None, version)
+        ]
+
+    transport = SimpleNamespace(_project_id=119, _send_request=get)
+    monkeypatch.setattr(client, "_get_instance", lambda: transport)
+    result = invoke("--json", "fg", "features", "sales", *options)
+    assert result.exit_code == 0, result.output
+    assert [row["NAME"] for row in json.loads(result.stdout)] == [column]
+
+
+@pytest.mark.parametrize(
     ("version", "named"),
     [([], "'sales'"), (["--version", "2"], "'sales' version 2")],
 )
@@ -818,6 +873,78 @@ def test_insert_reads_a_fraction_of_a_millisecond_exactly(fg):
     ]
 
 
+def test_integer_epoch_column_keeps_nanoseconds_on_both_sides_of_1970(fg):
+    values = [None, -1_704_067_200_000_000_001, 0, 1_704_067_200_123_456_789]
+    fg.columns = [Feature("event_time", "timestamp")]
+    fg.insert.return_value = (None, None)
+    result = invoke(
+        "fg", "insert", "txn", input=json.dumps([{"event_time": v} for v in values])
+    )
+    assert result.exit_code == 0, result.output
+    series = fg.insert.call_args.args[0]["event_time"]
+    assert pd.isna(series.iloc[0])
+    assert [timestamp.value for timestamp in series.iloc[1:]] == values[1:]
+
+
+def test_json_file_preserves_numeric_tokens_and_ragged_array_rows(fg, tmp_path):
+    fg.columns = [
+        Feature("key", "string"),
+        Feature("ids", "array<bigint>"),
+        Feature("vector", "array<double>"),
+        Feature("text", "string"),
+    ]
+    path = tmp_path / "events.json"
+    path.write_text(
+        '[{"key":9.007199254740993e15,"ids":[9007199254740993.0,null],'
+        '"vector":[0.25,-0.0],"text":"café\\n東京"},'
+        '{"key":"b","ids":[],"vector":null,"text":""},'
+        '{"key":"c","ids":null,"vector":[],"text":null},'
+        '{"key":"d","ids":[-3],"vector":[4,0.5],"text":"last"}]',
+        encoding="utf-8",
+    )
+    fg.insert.return_value = (None, None)
+    result = invoke("fg", "insert", "txn", "--file", str(path))
+    assert result.exit_code == 0, result.output
+    frame = fg.insert.call_args.args[0]
+    assert _sdk_types(frame) == {feature.name: feature.type for feature in fg.columns}
+    assert frame["key"].tolist() == ["9.007199254740993e15", "b", "c", "d"]
+    assert frame["ids"].tolist() == [[2**53 + 1, None], [], None, [-3]]
+    assert frame["vector"].tolist() == [[0.25, -0.0], None, [], [4.0, 0.5]]
+    assert np.signbit(frame["vector"].iloc[0][1])
+    assert frame["text"].tolist() == ["café\n東京", "", None, "last"]
+
+
+def test_truncated_json_file_never_inserts_the_valid_prefix(fg, tmp_path):
+    fg.columns = [Feature("id", "bigint"), Feature("text", "string")]
+    path = tmp_path / "events.json"
+    path.write_text('[{"id":1,"text":"complete"},{"id":2,"text":', encoding="utf-8")
+    result = invoke("fg", "insert", "txn", "--file", str(path))
+    assert result.exit_code != 0
+    fg.insert.assert_not_called()
+
+
+def test_csv_double_column_preserves_precision_and_rejects_late_overflow(fg, tmp_path):
+    fg.columns = [Feature("id", "bigint"), Feature("value", "double")]
+    fg.insert.return_value = (None, None)
+    path = tmp_path / "events.csv"
+    valid = "id,value\n1,-0.0\n2,\n3,1.0000000000000002\n4,5e-324\n"
+    path.write_text(valid, encoding="utf-8")
+    result = invoke("fg", "insert", "txn", "--file", str(path))
+    assert result.exit_code == 0, result.output
+    values = fg.insert.call_args.args[0]["value"]
+    assert values.dtype == np.dtype("float64")
+    assert values.iloc[0] == 0 and np.signbit(values.iloc[0])
+    assert np.isnan(values.iloc[1])
+    assert values.iloc[2:].tolist() == [1.0000000000000002, 5e-324]
+
+    fg.insert.reset_mock()
+    path.write_text(valid + "5,1e400\n", encoding="utf-8")
+    result = invoke("fg", "insert", "txn", "--file", str(path))
+    assert result.exit_code == 1
+    assert "out of range for float64" in result.output
+    fg.insert.assert_not_called()
+
+
 @pytest.mark.parametrize(
     ("number", "stored"),
     [("9007199254740993.0", 2**53 + 1), ("9.007199254740993e15", 2**53 + 1)],
@@ -1086,8 +1213,7 @@ def test_generated_small_integers_are_numbers_within_their_type(
     result = invoke("fg", "insert", "txn", "--generate", "200")
     assert result.exit_code == 0, result.output
     frame = fg.insert.call_args.args[0]
-    assert frame["small"].between(1, largest).all()
-    assert frame["small"].tolist()[:2] == [1, 2]
+    assert frame["small"].tolist() == [i % largest + 1 for i in range(200)]
     assert all(
         all(1 <= element <= largest for element in array) for array in frame["smalls"]
     )

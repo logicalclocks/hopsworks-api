@@ -422,7 +422,7 @@ def test_an_agent_without_readable_account_variables_names_what_to_set(
 
 
 def test_a_system_whose_requirements_are_met_goes_straight_to_the_build(
-    tmp_path, cluster
+    tmp_path, cluster, monkeypatch
 ):
     answers = {"slug": "churn-example", "example": "churn-example"}
     first = _interview(tmp_path, [""], **answers)
@@ -432,12 +432,39 @@ def test_a_system_whose_requirements_are_met_goes_straight_to_the_build(
     doc["requirements"]["status"] = "met"
     del doc["system"]["repo"]
     spec.write_text(yaml.safe_dump(doc), encoding="utf-8")
+    cluster.error = ConnectionError("catalog offline")
+    register = mock.Mock()
+    monkeypatch.setattr(mlsystem, "register", register)
     again = CliRunner().invoke(
         cli, ["factory", "run", "ml-test", "churn-example", "--no-launch"]
     )
     assert again.exit_code == 0, again.output
     assert "Where should the code go?" not in again.output
     assert "claude '/hops-build churn-example'" in again.output
+    assert _doc(tmp_path, "churn-example")["requirements"] == doc["requirements"]
+    register.assert_called_once()
+    assert register.call_args.args[1] == spec.parent
+
+
+def test_a_recorded_source_survives_an_unavailable_catalog_during_the_interview(
+    tmp_path, cluster
+):
+    cluster.error = ConnectionError("catalog offline")
+    source = {"name": "customers", "kind": "feature_group", "version": 4}
+    result = _interview(
+        tmp_path,
+        ["3"],
+        slug="churn",
+        system_type="batch",
+        data_sources=[source],
+        sla={"batch": {"cadence": "daily"}},
+        repo={"create": True},
+    )
+    assert result.exit_code == 0, result.output
+    assert "Which data should it learn from?" not in result.output
+    doc = _doc(tmp_path, "churn")
+    assert doc["requirements"]["data_sources"] == [{**source, "status": "present"}]
+    assert doc["app"] == {"wanted": False, "status": "skipped"}
 
 
 @pytest.mark.parametrize(

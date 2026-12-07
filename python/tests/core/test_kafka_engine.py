@@ -18,7 +18,7 @@ import io
 import json
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from hopsworks_common.client.exceptions import FeatureStoreException
@@ -1239,20 +1239,24 @@ class TestKafkaEngine:
         )
         assert decoded["observed_at"] == expected
 
-    @pytest.mark.parametrize("fast", [True, False], ids=["fastavro", "avro"])
-    def test_complex_feature_writer_takes_naive_times_inside_as_utc(
-        self, monkeypatch, fast
-    ):
-        # fastavro would write a naive datetime in the local time zone, and Apache Avro writes none.
-        fastavro = pytest.importorskip("fastavro")
-        monkeypatch.setattr(kafka_engine, "HAS_FAST_AVRO", fast)
-        if not fast:
+    @pytest.fixture(params=[True, False], ids=["fastavro", "avro"])
+    def avro_backend(self, request, monkeypatch):
+        """Select the SDK's fastavro or Apache Avro encoder."""
+        monkeypatch.setattr(kafka_engine, "HAS_FAST_AVRO", request.param)
+        if request.param:
+            pytest.importorskip("fastavro")
+        else:
             pytest.importorskip("avro.io")
             pytest.importorskip("avro.schema")
             monkeypatch.setattr(kafka_engine, "HAS_AVRO", True)
             monkeypatch.setattr(
                 kafka_engine, "avro", sys.modules["avro"], raising=False
             )
+        return kafka_engine
+
+    def test_complex_feature_writer_takes_naive_times_inside_as_utc(self, avro_backend):
+        # fastavro would write a naive datetime in the local time zone, and Apache Avro writes none.
+        fastavro = pytest.importorskip("fastavro")
         schema = [
             "null",
             {
@@ -1260,7 +1264,7 @@ class TestKafkaEngine:
                 "items": ["null", {"type": "long", "logicalType": "timestamp-micros"}],
             },
         ]
-        writer = kafka_engine._complex_feature_writer(json.dumps(schema))
+        writer = avro_backend._complex_feature_writer(json.dumps(schema))
 
         with io.BytesIO() as outf:
             writer([datetime(2024, 1, 2, 10), None], outf)
@@ -1271,7 +1275,51 @@ class TestKafkaEngine:
         )
         assert decoded == [datetime(2024, 1, 2, 10, tzinfo=timezone.utc), None]
 
-    @pytest.mark.parametrize("fast", [True, False], ids=["fastavro", "avro"])
+    def test_complex_feature_preserves_nested_times_and_vector(self, avro_backend):
+        timestamp = ["null", {"type": "long", "logicalType": "timestamp-micros"}]
+        schema = {
+            "type": "record",
+            "name": "observation",
+            "fields": [
+                {"name": "times", "type": {"type": "map", "values": timestamp}},
+                {
+                    "name": "vector",
+                    "type": {"type": "array", "items": ["null", "double"]},
+                },
+            ],
+        }
+        naive = datetime(2026, 9, 10, 4, 0, 0, 123456)
+        aware = naive.replace(tzinfo=timezone(timedelta(hours=2)))
+        vector = [0.25, None, -12.5]
+        record = {
+            "times": {"start": naive, "end": aware, "missing": None},
+            "vector": vector,
+        }
+        schema_text = json.dumps(schema)
+        writer = avro_backend._complex_feature_writer(schema_text)
+        with io.BytesIO() as stream:
+            writer(record, stream)
+            stream.seek(0)
+            if avro_backend.HAS_FAST_AVRO:
+                import fastavro
+
+                decoded = fastavro.schemaless_reader(stream, schema)
+            else:
+                import avro.io
+                import avro.schema
+
+                reader = avro.io.DatumReader(avro.schema.parse(schema_text))
+                decoded = reader.read(avro.io.BinaryDecoder(stream))
+        assert decoded == {
+            "times": {
+                "start": naive.replace(tzinfo=timezone.utc),
+                "end": aware.astimezone(timezone.utc),
+                "missing": None,
+            },
+            "vector": [0.25, None, -12.5],
+        }
+        assert record["times"]["start"].tzinfo is None
+
     @pytest.mark.parametrize(
         "avro_type, dtype, values",
         [
@@ -1280,28 +1328,17 @@ class TestKafkaEngine:
             ("float", "Float32", [1.5, None, -2.0]),
         ],
     )
-    def test_encode_row_nullable_column(
-        self, monkeypatch, fast, avro_type, dtype, values
-    ):
+    def test_encode_row_nullable_column(self, avro_backend, avro_type, dtype, values):
         # A nullable column yields NumPy scalars from itertuples, which avro matched to
         # no branch of ["null", ...], so the whole insert failed.
         pd = pytest.importorskip("pandas")
         fastavro = pytest.importorskip("fastavro")
-        monkeypatch.setattr(kafka_engine, "HAS_FAST_AVRO", fast)
-        if not fast:
-            # The module imports Apache Avro only where fastavro is missing.
-            pytest.importorskip("avro.io")
-            pytest.importorskip("avro.schema")
-            monkeypatch.setattr(kafka_engine, "HAS_AVRO", True)
-            monkeypatch.setattr(
-                kafka_engine, "avro", sys.modules["avro"], raising=False
-            )
         schema = {
             "type": "record",
             "name": "row",
             "fields": [{"name": "value", "type": ["null", avro_type]}],
         }
-        writer = kafka_engine._get_encoder_func(json.dumps(schema))
+        writer = avro_backend._get_encoder_func(json.dumps(schema))
         frame = pd.DataFrame({"value": pd.Series(values).astype(dtype)})
 
         decoded = [

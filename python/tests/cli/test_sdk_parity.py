@@ -9,12 +9,16 @@ from __future__ import annotations
 
 import builtins
 import json
+from types import SimpleNamespace
 from unittest.mock import Mock
 
+import click
 import hopsworks
 import pandas as pd
 import pytest
+from click.testing import CliRunner
 from hopsworks.cli import auth
+from hopsworks.cli.commands import fv
 from hopsworks.cli.commands.agent import _query_chat
 from hopsworks.cli.commands.fv import _read_bounded_batch
 from hopsworks.cli.commands.td import _read_split
@@ -36,6 +40,63 @@ from tests.cli.helpers import use_python_engine
 
 
 # region Batch read
+
+
+@pytest.mark.parametrize(
+    ("unit", "ticks"),
+    [
+        ("us", 1773730800123456),
+        pytest.param(
+            "ns",
+            1773730800123456789,
+            marks=pytest.mark.xfail(
+                strict=True,
+                raises=click.ClickException,
+                reason="PR 1539: fv read loses nanosecond map units in the Flight-to-pandas conversion",
+            ),
+        ),
+    ],
+)
+def test_flight_map_timestamps_survive_feature_view_parquet_export(
+    tmp_path, mock_project, unit, ticks
+):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    column = pa.array(
+        [[("visited", ticks)], [], None], type=pa.map_(pa.string(), pa.timestamp(unit))
+    )
+    table = pa.table({"clocks": column})
+    flight = Mock()
+    flight._get_flight_info.return_value.endpoints = [SimpleNamespace(ticket=b"test")]
+    flight._connection.do_get.return_value = table.to_reader()
+
+    def batch(**kwargs):
+        return arrow_flight_client.ArrowFlightClient._get_dataset(
+            flight,
+            "test",
+            timeout=1,
+            headers=[],
+            dataframe_type=kwargs["dataframe_type"],
+        )
+
+    view = mock_project.get_feature_store.return_value.get_feature_view.return_value
+    view.get_batch_data.side_effect = batch
+    view.get_training_dataset_schema.return_value = [
+        SimpleNamespace(name="clocks", type="map<string,timestamp>")
+    ]
+    path = tmp_path / "events.parquet"
+    result = CliRunner().invoke(
+        fv.fv_group,
+        ["read", "events", "--version", "1", "--output", str(path)],
+        standalone_mode=False,
+    )
+    if result.exception:
+        assert "cannot recover the unit of an integer map timestamp" in str(
+            result.exception
+        )
+        raise result.exception
+    assert pq.read_table(path).column("clocks").combine_chunks().equals(column)
 
 
 ROWS = pd.DataFrame(

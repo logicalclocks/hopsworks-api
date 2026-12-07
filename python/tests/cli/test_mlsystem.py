@@ -2548,6 +2548,33 @@ def _reader_of(project: str, reads: bool) -> str:
     return doc + READS_SALES_TOTAL.split("\n", 1)[1] if reads else doc
 
 
+def test_peer_directories_at_the_same_commit_keep_their_own_asset_claims(
+    tmp_path, monkeypatch
+):
+    repo = _shop(tmp_path)
+    run_git(repo, "switch", "-q", "main")
+    (repo / "reader" / "system.yaml").write_text(_reader_of("p1", reads=True))
+    (repo / "observer").mkdir()
+    (repo / "observer" / "system.yaml").write_text(
+        "system: {slug: observer, target: {project: p1}}\n"
+    )
+    _commit(repo, "build reader and observer in p1")
+    for peer in ("reader", "observer"):
+        run_git(repo, "branch", f"hops/{peer}-p1", "main")
+    run_git(repo, "switch", "-q", "hops/sales")
+    entries = [
+        *_shop_entries(),
+        {"id": 3, "name": "observer", "pathToCode": f"{SHOP}#hopsworks-path=/observer"},
+    ]
+    peers, (assets, kept) = _plan_of_sales(repo, entries, monkeypatch, "p1")
+    assert set(peers) == {"reader", "observer"}
+    assert peers["observer"] == {
+        "system": {"slug": "observer", "target": {"project": "p1"}}
+    }
+    assert "feature group sales_total v1" not in [str(asset) for asset in assets]
+    assert "kept feature group sales_total v1: reader names it too" in kept
+
+
 @pytest.mark.parametrize("built", [True, False], ids=["built-here", "built-elsewhere"])
 def test_a_peer_built_in_another_project_on_the_same_branch_is_passed_over(
     tmp_path, monkeypatch, built

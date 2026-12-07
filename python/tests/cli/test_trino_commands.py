@@ -182,6 +182,46 @@ def test_query_json_coerces_values(trino_api):
     ]
 
 
+def test_sql_json_preserves_array_types_and_nulls_across_pages(trino_api, monkeypatch):
+    from trino.dbapi import ColumnDescription
+
+    description = [
+        ColumnDescription(name, kind, None, None, None, None, None)
+        for name, kind in [
+            ("ids", "array(integer)"),
+            ("scores", "array(array(double))"),
+            ("chunks", "array(varbinary)"),
+        ]
+    ]
+    monkeypatch.setattr(trino, "_FETCH_BATCH", 1)
+    _serve(
+        trino_api,
+        description,
+        [
+            ([], None, []),
+            (
+                [3, None, -7, 3],
+                [[float("inf"), 0.25], [], [float("nan")]],
+                [b"\x00\xff", None],
+            ),
+            (None, [[float("-inf")]], [b""]),
+        ],
+    )
+    result = CliRunner().invoke(
+        cli, ["--json", "sql", "select ids, scores, chunks from samples"]
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == [
+        {"ids": [], "scores": None, "chunks": []},
+        {
+            "ids": [3, None, -7, 3],
+            "scores": [[None, 0.25], [], [None]],
+            "chunks": ["00ff", None],
+        },
+        {"ids": None, "scores": [[None]], "chunks": [""]},
+    ]
+
+
 def test_a_close_failure_is_not_fatal(trino_api):
     _serve(trino_api)
     trino_api.connect.return_value.close.side_effect = RuntimeError("gone")

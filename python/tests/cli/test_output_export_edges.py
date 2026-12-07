@@ -242,11 +242,68 @@ def _vectors() -> pd.DataFrame:
     )
 
 
+def _json_records(path, **kwargs):
+    text = path.read_text()
+    if path.suffix == ".jsonl":
+        return [json.loads(line, **kwargs) for line in text.splitlines()]
+    return json.loads(text, **kwargs)
+
+
 @pytest.mark.parametrize("suffix", [".json", ".jsonl"])
 def test_an_exported_float32_vector_keeps_its_shortest_digits(tmp_path, suffix):
     path = tmp_path / f"out{suffix}"
-    output.write_dataframe(_vectors(), str(path))
-    assert '"emb":[0.1,0.2]' in path.read_text()
+    frame = _vectors()
+    edges = [0.1, -0.0, np.finfo(np.float32).max, np.inf, -np.inf, np.nan]
+    frame.loc[len(frame)] = [3, np.array(edges, dtype=np.float32)]
+    output.write_dataframe(frame, str(path))
+
+    rows = _json_records(path, parse_float=Decimal, parse_constant=pytest.fail)
+    assert rows[0]["emb"] == [Decimal("0.1"), Decimal("0.2")]
+    assert rows[1]["emb"] == [Decimal(str(value)) for value in LONG]
+    assert rows[2]["emb"] == [
+        Decimal("0.1"),
+        Decimal("-0.0"),
+        Decimal("3.4028235e38"),
+        None,
+        None,
+        None,
+    ]
+    assert rows[2]["emb"][1].is_signed()
+
+
+@pytest.mark.parametrize("suffix", [".json", ".jsonl"])
+def test_integer_vectors_preserve_unsigned_range_empty_and_missing(tmp_path, suffix):
+    dtype = pa.list_(pa.uint64())
+    vectors = pa.array([[2**64 - 1, 0], [], None, [2**53 + 1]], type=dtype)
+    frame = pa.table({"ids": vectors}).to_pandas()
+    path = tmp_path / f"rows{suffix}"
+    output.write_dataframe(frame, str(path))
+
+    rows = _json_records(path)
+    assert [row["ids"] for row in rows] == [[2**64 - 1, 0], [], None, [2**53 + 1]]
+    assert type(rows[0]["ids"][0]) is int
+
+
+@pytest.mark.parametrize("suffix", [".json", ".jsonl"])
+def test_categorical_json_preserves_labels_nulls_and_exact_numbers(tmp_path, suffix):
+    city = 'Göteborg, "centrum"\n'
+    frame = pd.DataFrame(
+        {
+            "city": pd.Categorical.from_codes([1, -1, 0], ["null", city, "unused"]),
+            "id": pd.array([2**53 + 1, None, 2**64 - 1], dtype="UInt64"),
+            "ratio": [-0.0, float("inf"), np.nextafter(1.0, 2.0)],
+        }
+    )
+    path = tmp_path / f"rows{suffix}"
+    output.write_dataframe(frame, str(path))
+
+    rows = _json_records(path, parse_float=Decimal, parse_constant=pytest.fail)
+    assert rows == [
+        {"city": city, "id": 2**53 + 1, "ratio": Decimal("-0.0")},
+        {"city": None, "id": None, "ratio": None},
+        {"city": "null", "id": 2**64 - 1, "ratio": Decimal("1.0000000000000002")},
+    ]
+    assert rows[0]["ratio"].is_signed()
 
 
 def test_a_printed_float32_vector_keeps_its_shortest_digits(capsys, monkeypatch):
@@ -261,6 +318,28 @@ def test_a_csv_export_writes_each_vector_whole_as_json(tmp_path):
     cells = pd.read_csv(path)["emb"]
     assert json.loads(cells[0]) == [0.1, 0.2]
     assert json.loads(cells[1]) == [float(str(value)) for value in LONG]
+
+
+def test_csv_keeps_rows_and_quotes_when_nested_values_start_mid_file(tmp_path):
+    import csv
+
+    count = 8200
+    values = [None] * count
+    values[8191:8194] = [[], {"label": 'a,"quoted"\nvalue'}, [2**53 + 1]]
+    notes = [""] * count
+    notes[8192] = 'two lines\nand a "quote"'
+    frame = pd.DataFrame({"id": range(count), "nested": values, "note": notes})
+    path = tmp_path / "rows.csv"
+    output.write_dataframe(frame, str(path))
+
+    with path.open(encoding="utf-8", newline="") as stream:
+        reader = csv.DictReader(stream)
+        assert reader.fieldnames == ["id", "nested", "note"]
+        rows = list(reader)
+    assert [int(row["id"]) for row in rows] == list(range(count))
+    assert [row["nested"] for row in rows[:8191]] == [""] * 8191
+    assert [json.loads(row["nested"]) for row in rows[8191:8194]] == values[8191:8194]
+    assert [row["note"] for row in rows] == notes
 
 
 @pytest.mark.parametrize("arrow_backed", [False, True], ids=["pandas", "arrow"])
@@ -313,6 +392,25 @@ def test_integers_past_what_floats_hold_stay_floats(tmp_path, capsys):
     )
     assert pq.read_table(path).schema.field("id").type == pa.float64()
     assert "id holds integers past 2**53" in capsys.readouterr().err
+
+
+def test_parquet_preserves_text_columns_and_omits_the_dataframe_index(tmp_path):
+    frame = pd.DataFrame(
+        {
+            "tag": ["", None, 'Göteborg, "centrum"'],
+            "status": pd.array(["ready", None, "ready"], dtype="string"),
+        },
+        index=pd.Index([5, 0, 3], name="offset"),
+    )
+    path = tmp_path / "strings.parquet"
+    output.write_dataframe(
+        frame,
+        str(path),
+        parquet_features=lambda: [
+            TrainingDatasetFeature(name, "string") for name in frame.columns
+        ],
+    )
+    pd.testing.assert_frame_equal(pd.read_parquet(path), frame.reset_index(drop=True))
 
 
 def test_an_export_keeps_the_inferred_types_when_the_declared_ones_cannot_be_read(
@@ -571,14 +669,21 @@ def test_native_s3_parquet_write_preserves_existing_object_on_encoding_failure(
     assert pd.read_parquet(target)["n"].tolist() == [1]
     original = target.read_bytes()
 
-    def fail(frame, staged, **kwargs):
-        staged.write_bytes(b"unfinished serialization")
+    def fail(frame, destination, **kwargs):
+        if hasattr(destination, "write"):
+            destination.write(b"unfinished serialization")
+        else:
+            destination.write_bytes(b"unfinished serialization")
         raise ValueError("encoding failed")
 
     monkeypatch.setattr(pd.DataFrame, "to_parquet", fail)
     with pytest.raises(click.ClickException, match="encoding failed"):
         output.write_dataframe(pd.DataFrame({"n": [2]}), url)
     assert target.read_bytes() == original
+    target.unlink()
+    with pytest.raises(click.ClickException, match="encoding failed"):
+        output.write_dataframe(pd.DataFrame({"n": [2]}), url)
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_unitless_timestamp_in_map_leaves_destination_untouched(tmp_path):

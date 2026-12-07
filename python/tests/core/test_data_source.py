@@ -15,6 +15,7 @@
 #
 
 import json
+import re
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -266,6 +267,55 @@ class TestInferredMetadata:
 
 
 class TestDataSourceApiInferMetadata:
+    @pytest.mark.parametrize(("width", "sample_rows"), [(2, 50), (20, 14), (40, 3)])
+    def test_inference_preserves_the_samples_visible_in_the_backend_prompt(
+        self, width, sample_rows
+    ):
+        names = ["memo", "row_id", *(f"extra_{i}" for i in range(width - 2))]
+        # A long multiline cell, an internal nonbreaking space, and an exact-length cell.
+        memos = ["\t head\n🧾  " + "x" * 200, "a\N{NO-BREAK SPACE}b", "y" * 120]
+        expected = ["head 🧾 " + "x" * 112 + "…", "a\N{NO-BREAK SPACE}b", "y" * 120]
+        preview = dsd.DataSourceData(
+            features=[feature.Feature(name=name, type="string") for name in names],
+            preview=[
+                {
+                    "values": [
+                        {"value0": "row_id", "value1": str(i)},
+                        {"value0": "memo", "value1": memos[i % len(memos)]},
+                    ]
+                }
+                for i in range(50)
+            ],
+        )
+        transport = MagicMock(_project_id=1)
+        transport._send_request.return_value = {"features": []}
+        with patch(
+            "hsfs.core.data_source_api.client._get_instance", return_value=transport
+        ):
+            data_source_api.DataSourceApi()._infer_metadata(MagicMock(), preview)
+        columns = json.loads(transport._send_request.call_args.kwargs["data"])[
+            "columns"
+        ]
+        assert [c["name"] for c in columns] == names
+
+        # DataSourceInferenceController consumes the first samples in row order.
+        # It folds ASCII whitespace and clips a cell at 120 UTF-16 code units.
+        def prompt_cell(value):
+            normalized = re.sub(r"\s+", " ", value, flags=re.ASCII).strip()
+            encoded = normalized.encode("utf-16-le")
+            if len(encoded) <= 240:
+                return normalized
+            return encoded[:240].decode("utf-16-le") + "…"
+
+        assert [prompt_cell(v) for v in columns[0]["values"][:sample_rows]] == [
+            expected[i % len(expected)] for i in range(sample_rows)
+        ]
+        assert columns[1]["values"][:sample_rows] == [
+            str(i) for i in range(sample_rows)
+        ]
+        for column in columns[2:]:
+            assert column["values"][:sample_rows] == [None] * sample_rows
+
     def test_builds_columns_payload_from_preview(self):
         # Arrange — features and a 2-row preview where each row.values is a list
         # of {value0=col_name, value1=cell_value} pairs (mirrors the Java DTO).

@@ -7,6 +7,7 @@ from unittest import mock
 
 import pytest
 from hopsworks.cli.commands import datasource as ds
+from hopsworks_common import client
 from hopsworks_common.client.exceptions import PlatformIntelligenceException
 from hopsworks_common.core import rest
 from hsfs import storage_connector as sc_mod
@@ -470,6 +471,72 @@ def test_preview_reads_the_table_of_the_named_schema(data_source):
     )
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout)["rows"] == [{"v": "archive"}]
+
+
+@pytest.fixture
+def bigquery_orders(fs, monkeypatch):
+    """The same BigQuery table name occurs in two datasets outside the configured project."""
+    connector = sc_mod.BigQueryConnector(
+        3,
+        "warehouse",
+        fs.id,
+        query_project="sandbox",
+        dataset="daily",
+        query_table="drafts",
+    )
+    fs.get_data_source.return_value = DataSource(storage_connector=connector)
+    tables = [
+        {"database": "billing", "group": dataset, "table": "orders"}
+        for dataset in ("daily", "archive")
+    ]
+
+    def request(method, path, params=None, **kwargs):
+        if method == "GET" and path[-1] == "tables":
+            return {"items": [t for t in tables if t["database"] == params["database"]]}
+        if method == "GET" and path[-1] == "data":
+            table = ".".join(params[k] for k in ("database", "group", "table"))
+            return _one_row("source", table)
+        assert (method, path[-1]) == ("POST", "infer-metadata")
+        [column] = json.loads(kwargs["data"])["columns"]
+        return {"suggestedDescription": column["values"][0], "features": []}
+
+    transport = mock.Mock(_project_id=1)
+    transport._send_request.side_effect = request
+    monkeypatch.setattr(client, "_get_instance", lambda: transport)
+
+
+@pytest.mark.parametrize("command", ["preview", "infer-metadata"])
+def test_qualified_bigquery_table_overrides_the_saved_selection(
+    bigquery_orders, command
+):
+    result = invoke(
+        "--json",
+        "datasource",
+        command,
+        "warehouse",
+        "orders",
+        "--database",
+        "billing",
+        "--schema",
+        "archive",
+    )
+    assert result.exit_code == 0, result.output
+    reply = json.loads(result.stdout)
+    if command == "preview":
+        assert reply["rows"] == [{"source": "billing.archive.orders"}]
+    else:
+        assert reply["suggestedDescription"] == "billing.archive.orders"
+
+
+def test_bigquery_requests_a_dataset_when_two_hold_the_requested_name(bigquery_orders):
+    result = invoke(
+        "datasource", "preview", "warehouse", "orders", "--database", "billing"
+    )
+    assert result.exit_code == 1
+    assert (
+        "billing.archive.orders, billing.daily.orders. Choose one with --schema."
+        in result.output
+    )
 
 
 def _files(data_source, *paths):

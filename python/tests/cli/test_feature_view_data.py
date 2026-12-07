@@ -135,6 +135,8 @@ def test_feature_view_query_limit_reaches_reader(
         "1",
         "--start-time",
         "2026-03-02",
+        "--end-time",
+        "2026-03-03",
         "--json",
     ]
     if explicit is None:
@@ -148,7 +150,7 @@ def test_feature_view_query_limit_reaches_reader(
     assert len(planned[0]["joins"]) == 1
     assert planned[0]["lookback"] == query.lookback.to_dict()
     call = batch_query.call_args
-    assert call.args[:4] == ("events_fv", 1, START_MS, None)
+    assert call.args[:4] == ("events_fv", 1, START_MS, START_MS + 86_400_000)
     # A new feature view is initialized like `get_batch_data` does, without a training dataset version.
     assert call.kwargs["training_dataset_version"] is None
     assert not any(
@@ -525,6 +527,84 @@ def test_sparse_parquet_preserves_declared_types(
     assert data.equals(sample.slice(0, size))
 
 
+def test_td_parquet_uses_the_one_hot_schema_for_the_requested_version(
+    mock_project, monkeypatch, tmp_path
+):
+    from hsfs.builtin_transformations import one_hot_encoder
+    from hsfs.core.feature_descriptive_statistics import FeatureDescriptiveStatistics
+    from hsfs.training_dataset_feature import TrainingDatasetFeature
+
+    use_python_engine(monkeypatch)
+    group = FeatureGroup(
+        "events",
+        1,
+        1,
+        id=7,
+        featurestore_name="demo_featurestore",
+        features=[Feature("city", type="string")],
+    )
+    view = _batch_view(
+        mock_project,
+        Query(group, group.columns, "demo_featurestore", 1),
+        [one_hot_encoder("city")],
+    )
+    view.schema = [TrainingDatasetFeature("city", type="string", index=0)]
+    cities = {1: ["Lund", "Oslo"], 2: ["Lund", "Oslo", "Umeå"]}
+
+    def metadata(feature_view, version):
+        return Mock(
+            version=version,
+            splits=[],
+            data_format="parquet",
+            training_dataset_type="HOPSFS_TRAINING_DATASET",
+            missing_mandatory_tags=[],
+        )
+
+    def statistics(feature_view, *, before_transformation, training_dataset_version):
+        return Mock(
+            feature_descriptive_statistics=[
+                FeatureDescriptiveStatistics(
+                    feature_name="city",
+                    extended_statistics={
+                        "unique_values": cities[training_dataset_version]
+                    },
+                )
+            ]
+        )
+
+    def read_materialized(dataset, *args, **kwargs):
+        # A sparse materialized batch provides column names but no values to infer their types from.
+        return pd.DataFrame(
+            {
+                f"one_hot_encoder_city_{i}": [None]
+                for i in range(len(cities[dataset.version]))
+            }
+        )
+
+    monkeypatch.setattr(
+        view._feature_view_engine, "_get_training_dataset_metadata", metadata
+    )
+    monkeypatch.setattr(view._statistics_engine, "_get", statistics)
+    monkeypatch.setattr(
+        view._feature_view_engine, "_read_from_storage_connector", read_materialized
+    )
+    path = tmp_path / "training.parquet"
+    for version in (1, 2):
+        run(
+            "td",
+            "read",
+            "events_fv",
+            "1",
+            "--td-version",
+            str(version),
+            "--output",
+            str(path),
+        )
+        names = [f"one_hot_encoder_city_{i}" for i in range(len(cities[version]))]
+        expected = pa.table({name: pa.array([None], type=pa.bool_()) for name in names})
+        assert pq.read_table(path).equals(expected)
+
+
 @pytest.mark.parametrize("source", ["fv", "td"])
 @pytest.mark.parametrize("extension", ["csv", "json", "jsonl", "parquet"])
 def test_exports_support_storage_urls(mock_project, tmp_path, source, extension):
@@ -610,7 +690,10 @@ def test_split_shorthand_accepts_final_comma():
 
 
 @pytest.mark.parametrize("extension", ["json", "jsonl"])
-def test_bulk_float_json_preserves_precision_and_boundaries(tmp_path, extension):
+@pytest.mark.parametrize("with_event_time", [False, True])
+def test_bulk_float_json_preserves_precision_and_boundaries(
+    tmp_path, extension, with_event_time
+):
     count = 8200
     values = [np.nextafter(1.0, 2.0), float("inf"), -0.0, None]
     df = pd.DataFrame(
@@ -620,6 +703,9 @@ def test_bulk_float_json_preserves_precision_and_boundaries(tmp_path, extension)
             "name": ["x"] * count,
         }
     )
+    times = [-1, 0, None, 1772409600000] * (count // 4)
+    if with_event_time:
+        df["event_time"] = pd.to_datetime(times, unit="ms", utc=True)
     path = tmp_path / f"numeric.{extension}"
     output.write_dataframe(df, str(path))
     text = path.read_text()
@@ -632,4 +718,10 @@ def test_bulk_float_json_preserves_precision_and_boundaries(tmp_path, extension)
     )
     assert len(rows) == count
     assert [r["score"] for r in rows[:4]] == [values[0], None, -0.0, None]
+    assert np.signbit(rows[2]["score"])
     assert [r["id"] for r in rows] == list(range(2**53, 2**53 + count))
+    if with_event_time:
+        assert [r["event_time"] for r in rows] == times
+        assert all(
+            r["event_time"] is None or type(r["event_time"]) is int for r in rows
+        )
