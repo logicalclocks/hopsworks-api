@@ -226,7 +226,7 @@ def test_failed_export_preserves_previous_file(tmp_path, monkeypatch, ext):
     frame = pd.DataFrame({"score": [10]})
 
     def fail_after_write(staged, *args, **kwargs):
-        staged.write_bytes(b"partial output")
+        staged.write(b"partial output" if ext == "parquet" else "partial output")
         raise OSError("interrupted")
 
     if ext in ("json", "jsonl"):

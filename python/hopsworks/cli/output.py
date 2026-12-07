@@ -719,6 +719,53 @@ class _S3ParquetWriter(io.BufferedIOBase):
             super().close()
 
 
+_LOCAL_EXPORT_BUFFER_BYTES = 64 * 1024**2
+
+
+def _copy_spilled_binary(source, target, size: int) -> None:
+    """Let the filesystem clone extents where it supports efficient file copies."""
+    if hasattr(os, "copy_file_range"):
+        while size:
+            try:
+                copied = os.copy_file_range(
+                    source.fileno(), target.fileno(), min(size, 1024**3)
+                )
+            except OSError:
+                break
+            if not copied:
+                break
+            size -= copied
+    if size:
+        # A partial copy leaves both descriptors positioned at the remaining bytes.
+        shutil.copyfileobj(source, target, length=1024**2)
+
+
+@contextlib.contextmanager
+def _buffered_overwrite(destination: Path, suffix: str):
+    """Finish encoding before opening the existing inode, spilling large exports to disk."""
+    binary = suffix == ".parquet"
+    mode = "wb" if binary else "w"
+    # CSV supplies its own platform line endings. JSON uses the text writer's.
+    options = (
+        {}
+        if binary
+        else {"encoding": "utf-8", "newline": "" if suffix == ".csv" else None}
+    )
+    # Keep a spilled file on the same filesystem when the directory permits it.
+    directory = destination.parent if os.access(destination.parent, os.W_OK) else None
+    with tempfile.SpooledTemporaryFile(
+        max_size=_LOCAL_EXPORT_BUFFER_BYTES, mode=mode + "+", dir=directory, **options
+    ) as staged:
+        yield staged
+        size = staged.seek(0, os.SEEK_END)
+        staged.seek(0)
+        with destination.open(mode, **options) as target:
+            if binary and size > _LOCAL_EXPORT_BUFFER_BYTES:
+                _copy_spilled_binary(staged, target, size)
+            else:
+                shutil.copyfileobj(staged, target, length=1024**2)
+
+
 @contextlib.contextmanager
 def _export_destination(path: str, suffix: str):
     """Stage local replacements beside the destination, and use the URL filesystem for remote files."""
@@ -765,6 +812,13 @@ def _export_destination(path: str, suffix: str):
         return
     if destination.exists() and not os.access(destination, os.W_OK):
         raise PermissionError(f"{destination} is read-only")
+    # A CSV symlink can select compression through its target's filename.
+    if destination.is_file() and (
+        suffix != ".csv" or destination.suffix.lower() == ".csv"
+    ):
+        with _buffered_overwrite(destination, suffix) as stream:
+            yield stream
+        return
     try:
         beside = tempfile.TemporaryDirectory(dir=destination.parent)
     except PermissionError:

@@ -122,6 +122,31 @@ def test_failed_parquet_overwrite_preserves_original_after_staging_spills_to_dis
     assert list(tmp_path.iterdir()) == [path]
 
 
+@pytest.mark.parametrize("partial_copy", [False, True])
+def test_spilled_parquet_preserves_bytes_and_links_on_short_filesystem_copies(
+    tmp_path, monkeypatch, partial_copy
+):
+    frame = pd.DataFrame({"n": range(1000)})
+    expected = tmp_path / "reference.parquet"
+    output.write_dataframe(frame, str(expected))
+    path = tmp_path / "current.parquet"
+    path.write_bytes(b"old" * 10000)
+    alias = tmp_path / "linked.parquet"
+    os.link(path, alias)
+    monkeypatch.setattr(output, "_LOCAL_EXPORT_BUFFER_BYTES", 64)
+
+    def short_copy(src, dst, size):
+        if os.lseek(src, 0, os.SEEK_CUR) >= 1024:
+            raise OSError("filesystem stopped supporting the optimized copy")
+        return os.write(dst, os.read(src, min(256, size)))
+
+    if partial_copy:
+        monkeypatch.setattr(os, "copy_file_range", short_copy, raising=False)
+    output.write_dataframe(frame, str(path))
+    assert alias.read_bytes() == expected.read_bytes()
+    assert path.samefile(alias)
+
+
 @pytest.mark.skipif(not hasattr(os, "setxattr"), reason="needs extended attributes")
 def test_an_export_keeps_the_extended_attributes_of_the_file_it_writes_over(tmp_path):
     # A POSIX ACL is one of them, as `system.posix_acl_access`.
