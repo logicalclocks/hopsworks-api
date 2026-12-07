@@ -19,6 +19,44 @@ from hopsworks_common.client import exceptions, online_store_rest_client
 
 
 class TestOnlineStoreRestClient:
+    def test_stop_closes_a_client_being_initialized(self, monkeypatch, mocker):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        initializing = threading.Event()
+        finish_ping = threading.Event()
+        stopping = threading.Event()
+        instance = mocker.Mock()
+
+        def create(**kwargs):
+            initializing.set()
+            assert finish_ping.wait(timeout=5)
+            return instance
+
+        def stop():
+            stopping.set()
+            online_store_rest_client._stop()
+
+        monkeypatch.setattr(online_store_rest_client, "_online_store_rest_client", None)
+        monkeypatch.setattr(
+            online_store_rest_client, "OnlineStoreRestClientSingleton", create
+        )
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            started = executor.submit(
+                online_store_rest_client._init_or_reset_online_store_rest_client
+            )
+            try:
+                assert initializing.wait(timeout=5)
+                stopped = executor.submit(stop)
+                assert stopping.wait(timeout=5)
+            finally:
+                finish_ping.set()
+            started.result(timeout=5)
+            stopped.result(timeout=5)
+
+        instance._close.assert_called_once_with()
+        assert online_store_rest_client._online_store_rest_client is None
+
     def test_setup_rest_client_external(self, mocker):
         # Arrange
         online_store_rest_client._online_store_rest_client = None
