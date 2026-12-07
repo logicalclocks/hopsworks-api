@@ -958,6 +958,53 @@ def test_json_file_preserves_numeric_tokens_and_ragged_array_rows(fg, tmp_path):
     assert frame["text"].tolist() == ["café\n東京", "", None, "last"]
 
 
+def test_vector_import_keeps_numeric_spelling_in_later_scalar_fields(fg):
+    fg.columns = [
+        Feature("id", "bigint"),
+        Feature("label", "string"),
+        Feature("ts", "timestamp"),
+        Feature("vector", "array<double>"),
+    ]
+    fg.insert.return_value = (None, None)
+    data = (
+        '[{"id":1,"label":"first","ts":null,"vector":[0.2500,null]},'
+        '{"id":9007199254740993.0,"label":2.5000,"ts":1704067200123.457,"vector":[-0.00]}]'
+    )
+    result = invoke("fg", "insert", "txn", input=data)
+    assert result.exit_code == 0, result.output
+    frame = fg.insert.call_args.args[0]
+    assert frame["id"].tolist() == [1, 9007199254740993]
+    assert frame["label"].tolist() == ["first", "2.5000"]
+    assert frame["ts"].iloc[1] == pd.Timestamp("2024-01-01 00:00:00.123457")
+    assert frame["vector"].tolist() == [[0.25, None], [-0.0]]
+    assert np.signbit(frame["vector"].iloc[1][0])
+
+
+def test_vector_import_rejects_a_boolean_decimal_rounded_to_one(fg):
+    fg.columns = [Feature("vector", "array<double>"), Feature("flag", "boolean")]
+    result = invoke(
+        "fg",
+        "insert",
+        "txn",
+        input='[{"vector":[0.2500],"flag":1.00000000000000001}]',
+    )
+    assert result.exit_code == 1
+    assert "1.00000000000000001" in result.output
+    fg.insert.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("element", "token"), [("float", "1.2000e39"), ("double", "1.2000e309")]
+)
+def test_vector_import_reports_the_original_overflowing_token(fg, element, token):
+    fg.columns = [Feature("vector", f"array<{element}>")]
+    data = '[{"vector":[0.2500,null]},{"vector":[' + token + "]}]"
+    result = invoke("fg", "insert", "txn", input=data)
+    assert result.exit_code == 1
+    assert f"{token} is out of range" in result.output
+    fg.insert.assert_not_called()
+
+
 def test_truncated_json_file_never_inserts_the_valid_prefix(fg, tmp_path):
     fg.columns = [Feature("id", "bigint"), Feature("text", "string")]
     path = tmp_path / "events.json"

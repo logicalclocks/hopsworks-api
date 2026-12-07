@@ -861,6 +861,7 @@ def fg_insert(
         df = _generate_dataframe(fg, generate)
     else:
         # The rows stay untyped until `_conform_to_schema`, which keeps large integers exact.
+        types = _feature_types(fg)
         if file_path and Path(file_path).suffix.lower() == ".csv":
             df = pd.read_csv(file_path, dtype=str)
         else:
@@ -869,11 +870,11 @@ def fg_insert(
                 raise click.ClickException(
                     "No data provided. Pass --file, --generate N, or pipe JSON on stdin."
                 )
-            records = json.loads(data, parse_float=_json_float)
+            records = _json_records(data, types)
             del data
             df = pd.DataFrame(records, dtype=object)
             del records
-        df = _conform_to_schema(df, fg, epoch_unit).infer_objects()
+        df = _conform_to_schema(df, fg, types, epoch_unit).infer_objects()
 
     options: dict[str, Any] = {"write_options": None}
     if online:
@@ -894,6 +895,52 @@ def fg_insert(
         output.info("Materialization job: %s", getattr(job, "name", "?"))
     if output.JSON_MODE:
         output.print_json({"rows": len(df), "feature_group": getattr(fg, "name", name)})
+
+
+class _NeedsNumberText(Exception):
+    """Retry a vector import with the original spelling of its numbers."""
+
+
+def _json_records(data: str, types: dict[str, str]) -> Any:
+    """Decode finite float vectors directly when their other fields retain exact values."""
+    vector_types = ("array<float>", "array<double>")
+    if not any(t in vector_types for t in types.values()) or not re.match(
+        r"\s*\[", data
+    ):
+        return json.loads(data, parse_float=_json_float)
+    import numpy as np
+    from hopsworks_common import util
+
+    # Keep the original token for overflows of either declared floating point type.
+    limit = float(np.finfo("float32").max)
+
+    def number(token: str) -> float:
+        value = float(token)
+        if not -limit <= value <= limit:
+            raise _NeedsNumberText
+        return value
+
+    def check_fields(row: dict) -> dict:
+        for name, value in row.items():
+            if value is None or type(value) in (str, int, bool):
+                continue
+            dtype = types.get(util._autofix_feature_name(name))
+            if isinstance(value, float) and dtype in ("float", "double"):
+                continue
+            if isinstance(value, list) and dtype in vector_types:
+                continue
+            raise _NeedsNumberText
+        return row
+
+    try:
+        records = json.loads(data, parse_float=number, object_hook=check_fields)
+    except _NeedsNumberText:
+        pass
+    else:
+        if isinstance(records, list) and all(isinstance(row, dict) for row in records):
+            return records
+        del records
+    return json.loads(data, parse_float=_json_float)
 
 
 def _json_input(file_path: str | None) -> str:
@@ -954,7 +1001,19 @@ def _single_member(files: list) -> Any:
     return files[0]
 
 
-def _conform_to_schema(df: Any, fg: Any, epoch_unit: str | None = None) -> Any:
+def _feature_types(fg: Any) -> dict[str, str]:
+    from hopsworks_common import util
+
+    # A column fills the feature the SDK would match it to: names in lower case, with spaces as underscores.
+    return {
+        util._autofix_feature_name(f.name): str(f.type).lower()
+        for f in fg.columns or []
+    }
+
+
+def _conform_to_schema(
+    df: Any, fg: Any, types: dict[str, str], epoch_unit: str | None = None
+) -> Any:
     """Type the columns of a CSV or JSON load as the feature group's schema declares them.
 
     Neither format carries the types a feature group needs: CSV cells are text, and JSON has no timestamps and turns nullable integers and booleans into floats.
@@ -963,6 +1022,7 @@ def _conform_to_schema(df: Any, fg: Any, epoch_unit: str | None = None) -> Any:
     Args:
         df: The loaded rows.
         fg: The feature group the rows go into.
+        types: Declared types keyed by the SDK's normalized feature names.
         epoch_unit: The unit of epoch numbers in time columns; inferred per column when None.
 
     Returns:
@@ -973,11 +1033,6 @@ def _conform_to_schema(df: Any, fg: Any, epoch_unit: str | None = None) -> Any:
     """
     from hopsworks_common import util
 
-    # A column fills the feature the SDK would match it to: names in lower case, with spaces as underscores.
-    types = {
-        util._autofix_feature_name(f.name): str(f.type).lower()
-        for f in fg.columns or []
-    }
     dimensions = {
         util._autofix_feature_name(e["name"]): e["dimension"] for e in _embeddings(fg)
     }
