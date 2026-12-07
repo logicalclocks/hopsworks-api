@@ -87,10 +87,14 @@ class _VerifyingSession(requests.Session):
         return settings
 
 
-def _column_names(cursor: Any) -> list[str]:
-    """Pull column names from a DBAPI cursor.description."""
-    desc = getattr(cursor, "description", None) or []
-    return [str(c[0]) for c in desc]
+def _native_json_column(column: Any) -> bool:
+    """Whether the driver returns only JSON-native values, including inside arrays."""
+    kind = getattr(column, "type_code", None)
+    if not isinstance(kind, str):
+        return False
+    while kind.startswith("array(") and kind.endswith(")"):
+        kind = kind[6:-1]
+    return kind in {"boolean", "tinyint", "smallint", "integer", "bigint", "varchar"}
 
 
 def _iter_rows(cursor: Any, limit: int) -> Iterator[tuple[Any, ...]]:
@@ -107,15 +111,26 @@ def _iter_rows(cursor: Any, limit: int) -> Iterator[tuple[Any, ...]]:
             pulled += 1
 
 
-def _render_rows(headers: list[str], rows: list[tuple[Any, ...]]) -> None:
+def _render_rows(description: list, rows: list[tuple[Any, ...]]) -> None:
     """Print rows as a table, or a list-of-dicts when in JSON mode."""
+    headers = [str(column[0]) for column in description]
     if output.JSON_MODE:
         if len(set(headers)) != len(headers):
             raise click.ClickException(
                 "Duplicate result column names. Give each column a unique SQL alias for JSON output."
             )
+        columns = [
+            (name, _native_json_column(col))
+            for name, col in zip(headers, description, strict=True)
+        ]
         output.print_json(
-            [dict(zip(headers, [_jsonable(v) for v in r], strict=False)) for r in rows]
+            [
+                {
+                    name: value if native else _jsonable(value)
+                    for (name, native), value in zip(columns, row, strict=False)
+                }
+                for row in rows
+            ]
         )
         return
     output.print_table(
@@ -170,7 +185,8 @@ def _execute(
     try:
         cur = conn.cursor()
         cur.execute(sql)
-        if cur.description is None:
+        description = cur.description
+        if description is None:
             # Statement that returned no rowset (e.g. CREATE/INSERT). Most users
             # don't run these from the CLI, but report the rowcount if the
             # driver provides one.
@@ -180,9 +196,8 @@ def _execute(
             else:
                 output.print_json({"affected_rows": affected})
             return
-        headers = _column_names(cur)
         rows = list(_iter_rows(cur, limit))
-        _render_rows(headers, rows)
+        _render_rows(description, rows)
         if limit and len(rows) >= limit and not output.JSON_MODE:
             output.warn(
                 f"Output truncated to {limit} rows. Pass --limit 0 for unlimited."

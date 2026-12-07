@@ -56,10 +56,25 @@ def _data_source(ctx: click.Context, name: str) -> Any:
 def _table(
     ds: Any, name: str, table: str, database: str | None, schema: str | None = None
 ) -> Any:
-    """The table *table* of data source *name*, as the source lists it, or the file at that path in an object store.
+    """Resolve a table or object-store path in the data source.
 
-    A listed table carries the database and schema the source needs to read it.
+    BigQuery can read a fully qualified table directly, while listing enumerates every dataset in the project.
+    Resolve special names through the catalog so a wildcard or partition decorator cannot expand a literal table selection.
     """
+    if (
+        database
+        and schema
+        and ds.storage_connector.type == "BIGQUERY"
+        and all(re.fullmatch(r"[\w-]+", part) for part in (database, schema, table))
+    ):
+        from hsfs.core.data_source import DataSource
+
+        return DataSource(
+            storage_connector=ds.storage_connector,
+            database=database,
+            group=schema,
+            table=table,
+        )
     try:
         tables = ds.get_tables(database=database) or []
     except Exception as exc:  # noqa: BLE001

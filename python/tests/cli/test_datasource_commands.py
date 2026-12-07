@@ -503,6 +503,7 @@ def bigquery_orders(fs, monkeypatch):
     transport = mock.Mock(_project_id=1)
     transport._send_request.side_effect = request
     monkeypatch.setattr(client, "_get_instance", lambda: transport)
+    return transport._send_request
 
 
 @pytest.mark.parametrize("command", ["preview", "infer-metadata"])
@@ -522,10 +523,13 @@ def test_qualified_bigquery_table_overrides_the_saved_selection(
     )
     assert result.exit_code == 0, result.output
     reply = json.loads(result.stdout)
+    endpoints = [call.args[1][-1] for call in bigquery_orders.call_args_list]
     if command == "preview":
         assert reply["rows"] == [{"source": "billing.archive.orders"}]
+        assert endpoints == ["data"]
     else:
         assert reply["suggestedDescription"] == "billing.archive.orders"
+        assert endpoints == ["data", "infer-metadata"]
 
 
 def test_bigquery_requests_a_dataset_when_two_hold_the_requested_name(bigquery_orders):
@@ -537,6 +541,22 @@ def test_bigquery_requests_a_dataset_when_two_hold_the_requested_name(bigquery_o
         "billing.archive.orders, billing.daily.orders. Choose one with --schema."
         in result.output
     )
+
+
+def test_qualified_bigquery_patterns_keep_literal_table_semantics(bigquery_orders):
+    result = invoke(
+        "datasource",
+        "preview",
+        "warehouse",
+        "order*",
+        "--database",
+        "billing",
+        "--schema",
+        "archive",
+    )
+    assert result.exit_code == 1
+    assert "Table 'order*' not found" in result.output
+    assert [call.args[1][-1] for call in bigquery_orders.call_args_list] == ["tables"]
 
 
 def _files(data_source, *paths):

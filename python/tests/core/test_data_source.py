@@ -297,6 +297,8 @@ class TestDataSourceApiInferMetadata:
             "columns"
         ]
         assert [c["name"] for c in columns] == names
+        assert all(len(column["values"]) == sample_rows for column in columns)
+        assert max(map(len, columns[0]["values"])) <= 121
 
         # DataSourceInferenceController consumes the first samples in row order.
         # It folds ASCII whitespace and clips a cell at 120 UTF-16 code units.
@@ -307,14 +309,12 @@ class TestDataSourceApiInferMetadata:
                 return normalized
             return encoded[:240].decode("utf-16-le") + "…"
 
-        assert [prompt_cell(v) for v in columns[0]["values"][:sample_rows]] == [
+        assert [prompt_cell(v) for v in columns[0]["values"]] == [
             expected[i % len(expected)] for i in range(sample_rows)
         ]
-        assert columns[1]["values"][:sample_rows] == [
-            str(i) for i in range(sample_rows)
-        ]
+        assert columns[1]["values"] == [str(i) for i in range(sample_rows)]
         for column in columns[2:]:
-            assert column["values"][:sample_rows] == [None] * sample_rows
+            assert column["values"] == [None] * sample_rows
 
     def test_builds_columns_payload_from_preview(self):
         # Arrange — features and a 2-row preview where each row.values is a list

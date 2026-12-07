@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections import Counter
 from typing import TYPE_CHECKING, Any
 
@@ -46,6 +47,12 @@ _PI_NOT_AVAILABLE = (
     _PI_LLM_NOT_CONFIGURED_FOR_PROJECT,
     _PI_LLM_ACCESS_DENIED,
 )
+
+# The inference endpoint's DataSourceInferenceController.formatPreview reads fewer rows for wider schemas.
+# truncateValue folds ASCII whitespace, trims U+0000 through U+0020 and clips at 120 UTF-16 code units.
+_INFERENCE_VALUE_CHARS = 120
+_INFERENCE_WHITESPACE = re.compile(r"\s+", re.ASCII)
+_INFERENCE_TRIM = "".join(map(chr, range(33)))
 
 
 class DataSourceApi:
@@ -432,11 +439,23 @@ def _column_samples(features: list, rows: list) -> list[list]:
     """
     names = [feature.name for feature in features]
     samples: list[list] = [[] for _ in features]
-    for row in rows:
+    row_limit = max(3, int(100 * 1.1 ** -len(features)))
+    for row in rows[:row_limit]:
         values = _row_values(_cells(row), names)
         for sample, value in zip(samples, values, strict=True):
-            sample.append(value)
+            sample.append(_inference_value(value))
     return samples
+
+
+def _inference_value(value: Any) -> Any:
+    """Keep enough of a long cell for the server to produce the same prompt."""
+    if not isinstance(value, str) or len(value) <= _INFERENCE_VALUE_CHARS:
+        return value
+    normalized = _INFERENCE_WHITESPACE.sub(" ", value).strip(_INFERENCE_TRIM)
+    if len(normalized) <= _INFERENCE_VALUE_CHARS:
+        return normalized
+    # Python counts Unicode code points, so this retains at least the 120 UTF-16 units the server uses.
+    return normalized[:_INFERENCE_VALUE_CHARS] + "…"
 
 
 def _cells(row: Any) -> list[dict]:
