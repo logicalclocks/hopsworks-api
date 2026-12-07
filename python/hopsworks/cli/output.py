@@ -16,6 +16,7 @@ import io
 import json
 import math
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -397,8 +398,9 @@ def _numeric_json(values: Any) -> str:
     return orjson.dumps(values, option=orjson.OPT_SERIALIZE_NUMPY).decode()
 
 
-# What pandas writes before the value of a one-column record named "v".
-_ONE_VALUE_PREFIX = '{"v":'
+# Tokens in a JSON array containing only strings and nulls. Escaped quotes,
+# commas and newlines inside a string belong to the same token.
+_STRING_OR_NULL = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"|null')
 
 
 def _column_json(series: Any) -> list[str]:
@@ -418,6 +420,32 @@ def _column_json(series: Any) -> list[str]:
         )
         labels.append("null")  # missing categories have the code -1
         return [labels[code] for code in categories.codes.tolist()]
+    if kind in {"string", "U"}:
+        return _STRING_OR_NULL.findall(series.to_json(orient="values"))
+    if kind == "empty":
+        return ["null"] * len(series)
+    if kind == "bytes":
+        quote = json.encoder.encode_basestring_ascii
+        return [
+            "null" if value is None else quote(value.decode())
+            for value in series.to_numpy(dtype=object, na_value=None)
+        ]
+    if kind == "date":
+        from datetime import date
+
+        epoch = date(1970, 1, 1).toordinal()
+        tokens = ["null"] * len(series)
+        for index, value in enumerate(series.to_numpy(dtype=object, na_value=None)):
+            if type(value) is date:
+                tokens[index] = str((value.toordinal() - epoch) * 86_400_000)
+            elif value is not None:
+                # infer_dtype also calls a mixture of date and datetime "date".
+                tokens[index] = _exact_json(value)
+        return tokens
+    if kind == "boolean":
+        # An object column of booleans and missing values.
+        series = series.astype("boolean")
+        kind = "b"
     if kind in {"i", "u", "b", "f"}:
         dtype = series.dtype
         native = np.dtype(
@@ -437,11 +465,6 @@ def _column_json(series: Any) -> list[str]:
             for index in np.flatnonzero(series.isna().to_numpy()):
                 texts[index] = "null"
         return texts
-    if kind in _PANDAS_EXACT_KINDS:
-        records = series.to_frame("v").to_json(orient="records", lines=True)
-        lines = records.removesuffix("\n").split("\n")
-        start = len(_ONE_VALUE_PREFIX)
-        return [line[start:-1] for line in lines]
     if kind in ("M", "m"):
         ticks, missing, unit = _time_ticks(series)
         return [
