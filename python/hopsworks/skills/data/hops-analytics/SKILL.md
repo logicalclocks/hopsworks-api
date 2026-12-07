@@ -94,7 +94,7 @@ A table that references one of a slower cadence (an hourly fact keyed on a daily
 
 Each silver job is a Hopsworks job with a cron schedule.
 Every scheduled run gets `HOPS_START_TIME` and `HOPS_END_TIME` (ISO-8601 UTC) in its environment: one cron interval, consecutive runs tiling with no gap or overlap, and a re-run of an execution gets the same window.
-A scheduled run also gets `-start_time <fire instant>` (and may get `-end_time`) appended to its arguments: the instant the schedule fired, which ends the window rather than starting it. The program accepts both and ignores them, naming them in its parser rather than switching to `parse_known_args`, and never reads its window from them (**hops-job**, Windows and backfill).
+On a cluster that sets `job_start_time_argument_enabled` (off by default), a scheduled run also gets `-start_time <fire instant>` (and may get `-end_time`) appended to its arguments: the instant the schedule fired, which ends the window rather than starting it. The program accepts both and ignores them, naming them in its parser rather than switching to `parse_known_args`, and never reads its window from them (**hops-job**, Windows and backfill).
 The job processes only the bronze rows whose arrival column falls in `[HOPS_START_TIME, HOPS_END_TIME)`:
 
 - The arrival column is the bronze feature group's `event_time`, or a load timestamp the ingestion writes; the build records it per source in `system.yaml` `sources[].arrival_column`.

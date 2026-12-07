@@ -136,7 +136,8 @@ spaces (`run3_baseline`), or put free text in the bundle instead.
 
 A scheduled program processes one data window per fire. The scheduler sets
 `HOPS_START_TIME` and `HOPS_END_TIME` (ISO-8601 with a trailing `Z`) on every
-execution; the window is the previous fire to this one. A scheduled run also
+execution; the window is the previous fire to this one. On a cluster that sets
+`job_start_time_argument_enabled` (off by default), a scheduled run also
 gets `-start_time <fire instant>` (and may get `-end_time`) appended to its
 arguments: that is the instant the schedule fired, the end of the window, not
 its start. A program that parses its arguments strictly must accept those two
