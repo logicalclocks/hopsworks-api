@@ -645,7 +645,7 @@ Its credentials are write-only; code that calls Gmail itself asks for a short-li
 It is not browsed or mounted: a sync job upserts its emails into a Delta feature group named after the mailbox (`jane.doe@gmail.com` → `jane_doe_gmails`), partitioned by the `day` of the UTC receive time (an hourly job adds a file per run, and the first run after midnight compacts the finished day), and writes attachments as files whose paths the `attachments` column lists.
 
 ```bash
-hops datasource create gmail support_inbox --mailbox support@example.com --auth-type OAUTH --client-id CID --client-secret - --refresh-token - < secrets.txt
+hops datasource create gmail support_inbox --mailbox support@example.com --auth-type OAUTH --client-id CID --client-secret - < client_secret.txt   # HOPSWORKS_DS_GMAIL_REFRESH_TOKEN for the refresh token
 hops datasource labels support_inbox    # label ids and names: INBOX, SENT, Label_12 (receipts), ...
 hops datasource sync support_inbox --label INBOX --label SENT --start-date 2026-01-01 --schedule hourly
 hops datasource sync-jobs support_inbox

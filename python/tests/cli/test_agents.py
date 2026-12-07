@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shlex
 import subprocess
+from unittest import mock
 
 import click
 import pytest
@@ -138,6 +139,24 @@ def test_a_leased_start_here_gives_the_lease_back_when_the_agent_exits(
     assert argv == ["claude", "/hops-build churn"]
     assert env[system_doc.TOKEN_ENV] == held["token"]
     assert system_doc.lease(target) is None
+
+
+def test_a_leased_start_runs_an_npm_script_by_its_path(tmp_path, monkeypatch):
+    # npm installs Claude Code on Windows as claude.cmd.
+    target = _system(tmp_path)
+    monkeypatch.delenv(system_doc.TOKEN_ENV, raising=False)
+    monkeypatch.delenv("TMUX", raising=False)
+    script = "C:/npm/claude.cmd"
+    monkeypatch.setattr(agents.shutil, "which", lambda name: script)
+    run = mock.Mock(return_value=subprocess.CompletedProcess([], 0))
+    monkeypatch.setattr(agents.subprocess, "run", run)
+    cwd = os.getcwd()
+    try:
+        with pytest.raises(SystemExit):
+            agents.start(target, "claude", "/hops-build churn", lease=True, here=True)
+    finally:
+        os.chdir(cwd)
+    assert run.call_args.args[0] == [script, "/hops-build churn"]
 
 
 def test_start_hands_the_lease_to_a_new_window(tmp_path, monkeypatch):

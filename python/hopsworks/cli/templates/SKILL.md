@@ -152,6 +152,8 @@ hops td lineage <fv> <fv-version> [--td-version N]   # Parent FGs + trained mode
 hops td delete <fv> <fv-version> [--td-version N] --yes
 ```
 
+In CSV exports from `fv read` and `td read`, arrays and structs are stored as JSON inside each cell. Nested binary values that contain valid UTF-8 become strings. Other binary values become arrays of byte values, so the bytes `ff 8a` appear as `[255, 138]`.
+
 ## Transformations
 
 ```bash
@@ -222,7 +224,7 @@ hops datasource list
 hops datasource info <name>
 hops datasource databases <name>
 hops datasource tables <name> --database X
-hops datasource preview <name>
+hops datasource preview <name> <table> [--database X]
 hops datasource delete <name> --yes
 ```
 
@@ -233,7 +235,8 @@ hops datasource create jdbc <name> --url "jdbc:..." --user u --password p
 hops datasource create s3 <name> --bucket b --access-key ... --secret-key ... [--region eu-west-1]
 hops datasource create snowflake <name> --url ... --user u --password p \
   --database D --schema S --warehouse W [--role R]
-hops datasource create bigquery <name> --project-id gcp-proj --dataset D --key-path /Resources/key.json
+hops datasource create bigquery <name> --parent-project billing-proj --project-id gcp-proj \
+  --dataset D --key-path /Projects/<project>/Resources/key.json
 ```
 
 ## Superset

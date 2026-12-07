@@ -193,7 +193,10 @@ hops agent stop my_agent
 hops agent delete my_agent --yes
 ```
 
-`create` re-run uploads the latest code and rewrites the predictor; a running agent is left untouched (`start`, or `restart` from Python, rolls it onto the new code). `hops agent query` posts a predictor-style body and is for the legacy `Predict` class contract; a protocol agent is spoken to with `agent.chat()` below or the UI chat panel.
+`create` re-run uploads the latest code and rewrites the predictor; a running agent is left untouched (`start`, or `restart` from Python, rolls it onto the new code).
+`hops agent query my_agent --data '{"prompt": "hello"}'` sends one chat turn through the agent's chat contract: the one set with `--chat-contract`, or else the one its manifest or OpenAPI document publishes.
+A body with `instances` or `inputs` goes to KServe `predict` instead, which is what the legacy `Predict` class contract expects.
+From Python, a protocol agent is spoken to with `agent.chat()`; the UI chat panel works too.
 
 A model loaded inside the agent (torch, an embedder) needs more than the default 1 GB of memory: pass `--memory` to `hops agent create`, or the pod is OOM-killed while it loads.
 

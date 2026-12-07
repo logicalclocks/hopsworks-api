@@ -581,9 +581,16 @@ class Engine:
             return pd.read_csv(obj)
         if data_format.lower() == "tsv":
             return pd.read_csv(obj, sep="\t")
-        if data_format.lower() == "parquet" and isinstance(obj, StreamingBody):
-            return pd.read_parquet(BytesIO(obj.read()))
         if data_format.lower() == "parquet":
+            from hsfs.engine import _pandas_export
+
+            if isinstance(obj, StreamingBody):
+                obj = BytesIO(obj.read())
+            if _pandas_export._enabled.get():
+                import pyarrow.parquet as pq
+
+                table = pq.read_table(obj, use_pandas_metadata=True)
+                return table.to_pandas(types_mapper=_pandas_export._map_dtype)
             return pd.read_parquet(obj)
         raise TypeError(
             f"{data_format} training dataset format is not supported to read as pandas dataframe."

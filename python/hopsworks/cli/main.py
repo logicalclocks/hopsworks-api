@@ -11,13 +11,14 @@ like ``--help`` measurably slow (~2 s+); deferring keeps them snappy.
 from __future__ import annotations
 
 import importlib
+import json
 import logging
 import re
 import sys
 from typing import TYPE_CHECKING, Any
 
 import click
-from hopsworks.cli import config, output
+from hopsworks.cli import auth, config, output
 
 
 if TYPE_CHECKING:
@@ -67,6 +68,44 @@ _LAZY_SUBCOMMANDS: dict[str, str] = {
 _NO_VALID_SCOPE = 320004
 
 
+def _model_server_detail(body: dict) -> dict | None:
+    """The structured error a deployment's model server answers with, also when the inference proxy wraps it in its message."""
+    detail = body.get("detail")
+    if detail is None and isinstance(body.get("usrMsg"), str):
+        try:
+            detail = json.loads(body["usrMsg"]).get("detail")
+        except (ValueError, AttributeError):
+            return None
+    if isinstance(detail, dict) and detail.get("code"):
+        return detail
+    return None
+
+
+def _model_server_text(detail: dict) -> str:
+    """A model server's error message, followed by what it found wrong in each row."""
+    errors = detail.get("errors")
+    reasons = [_located_reason(e) for e in errors] if isinstance(errors, list) else []
+    return "; ".join([str(detail.get("message") or detail["code"]), *reasons])
+
+
+def _located_reason(error: object) -> str:
+    """One `{"row", "field", "reason"}` error as `row 0, x: reason`, leaving out what it does not name; any other error as its text."""
+    if not isinstance(error, dict):
+        return str(error)
+    where = []
+    if error.get("row") is not None:
+        where.append(f"row {error['row']}")
+    if error.get("field"):
+        where.append(str(error["field"]))
+    reason = str(error.get("reason"))
+    return f"{', '.join(where)}: {reason}" if where else reason
+
+
+def _text(value: object) -> str | None:
+    """`value` when it is a message, as a model server's plain `error` or `detail` is."""
+    return value if isinstance(value, str) else None
+
+
 def _explain_rest_error(exc: BaseException | None) -> str | None:
     """Reduce a REST failure to the one line a user can act on.
 
@@ -76,6 +115,7 @@ def _explain_rest_error(exc: BaseException | None) -> str | None:
     API key scope names the scope the endpoint wanted and how to grant it; every
     other REST error keeps the status, the error code and the server's own user
     message and drops the URL and raw body that ``str(exc)`` carries.
+    A model server's error keeps its code, its message and the reason for each row, and a plain one its message.
     """
     from hopsworks_common.client import (
         exceptions,  # noqa: PLC0415 - loaded once the SDK has raised
@@ -96,9 +136,15 @@ def _explain_rest_error(exc: BaseException | None) -> str | None:
     detail = (
         body.get("usrMsg")
         or body.get("errorMsg")
+        or _text(body.get("error"))
+        or _text(body.get("detail"))
         or getattr(response, "reason", "")
         or ""
     )
+    served = _model_server_detail(body)
+    if served is not None:
+        code = served["code"]
+        detail = _model_server_text(served)
     if code == _NO_VALID_SCOPE:
         wanted = re.search(r"\[([^\]]+)\]", detail)
         scopes = [s.strip() for s in wanted.group(1).split(",")] if wanted else []
@@ -245,7 +291,9 @@ class LazyGroup(click.Group):
         try:
             return super().invoke(ctx)
         except click.ClickException as exc:
-            cause = exc.__cause__ or exc.__context__
+            cause = exc.__cause__
+            if cause is None and not exc.__suppress_context__:
+                cause = exc.__context__
             friendly = _explain_rest_error(cause)
             if friendly:
                 raw = str(cause)
@@ -291,7 +339,13 @@ class LazyGroup(click.Group):
     context_settings={"help_option_names": ["-h", "--help"]},
 )
 @click.version_option(_VERSION, "-v", "--version", prog_name="hops")
-@click.option("--host", "host_flag", help="Hopsworks host URL (overrides config).")
+@click.option(
+    "--host",
+    "host_flag",
+    type=auth.normalize_host,
+    metavar="HOST",
+    help="Hopsworks host URL (overrides config).",
+)
 @click.option(
     "--api-key",
     "api_key_flag",
@@ -315,8 +369,7 @@ class LazyGroup(click.Group):
         "Verify the Hopsworks TLS certificate (hostname verification). Use "
         "--no-verify to skip verification when a cluster serves a self-signed "
         "or IP-SAN-mismatched certificate. Maps to the SDK's "
-        "hopsworks.login(hostname_verification=...); overridden by "
-        "HOPSWORKS_HOSTNAME_VERIFICATION when that env var is set."
+        "hostname verification setting and overrides HOPSWORKS_HOSTNAME_VERIFICATION."
     ),
 )
 @click.option("--json", "json_flag", is_flag=True, help="Output as JSON (for LLMs).")
@@ -346,6 +399,8 @@ def cli(
     # closed") would print on every command; a CLI reports through output.*.
     logging.getLogger().setLevel(logging.WARNING)
     output.set_json_mode(json_flag)
+    # A subcommand's own --json turns JSON mode on later, so this checks the mode per print.
+    ctx.with_resource(output.sdk_prints_to_stderr())
     if api_key_stdin:
         if api_key_flag:
             raise click.UsageError("Pass --api-key or --api-key-stdin, not both.")
@@ -361,6 +416,7 @@ def cli(
 
 def main() -> None:
     """Console-script entry point referenced by ``pyproject.toml``."""
+    output.use_utf8_streams()
     cli.main(prog_name="hops")
 
 

@@ -15,14 +15,16 @@ per-command, e.g. ``--catalog iceberg`` for Iceberg feature groups, or
 from __future__ import annotations
 
 import contextlib
+import math
 from typing import TYPE_CHECKING, Any
 
 import click
+import requests
 from hopsworks.cli import output, session
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
 
 # Soft cap on rows pulled back into the terminal. ``--limit 0`` removes it.
@@ -62,42 +64,91 @@ def _connect(ctx: click.Context, catalog: str | None, schema: str | None) -> Any
     cfg = session.get_config(ctx)
     verify = cfg.hostname_verification if cfg.hostname_verification_explicit else True
     try:
-        return api.connect(catalog=cat, schema=sch, verify=verify)
+        http = _VerifyingSession()
+        http.verify = api._get_ca_chain_path(verify)
+        return api.connect(catalog=cat, schema=sch, verify=verify, http_session=http)
     except Exception as exc:  # noqa: BLE001 - SDK raises a mix of types
         raise click.ClickException(f"Trino connect failed: {exc}") from exc
 
 
-def _column_names(cursor: Any) -> list[str]:
-    """Pull column names from a DBAPI cursor.description."""
-    desc = getattr(cursor, "description", None) or []
-    return [str(c[0]) for c in desc]
+class _VerifyingSession(requests.Session):
+    """A session on which `--no-verify` wins over REQUESTS_CA_BUNDLE, as a request's `verify` does.
+
+    The Trino client sets `verify` only on its session, and requests lets REQUESTS_CA_BUNDLE replace a session's `verify`, so `--no-verify` would verify again.
+    While verifying, the variable's bundle replaces the cluster's CA, as requests has it.
+    """
+
+    def merge_environment_settings(self, url, proxies, stream, verify, cert):
+        settings = super().merge_environment_settings(
+            url, proxies, stream, verify, cert
+        )
+        if verify is None and self.verify is False:
+            settings["verify"] = False
+        return settings
+
+
+def _column_converter(column: Any) -> Callable[[Any], Any] | None:
+    """Choose the JSON conversion once using the type the driver reports for this column."""
+    kind = getattr(column, "type_code", None)
+    if not isinstance(kind, str):
+        return _jsonable
+    if kind in {"array(real)", "array(double)"}:
+        return _float_array
+    while kind.startswith("array(") and kind.endswith(")"):
+        kind = kind[6:-1]
+    if kind in {"boolean", "tinyint", "smallint", "integer", "bigint", "varchar"}:
+        return None
+    return _jsonable
+
+
+def _float_array(values: list[float | None] | None) -> list[float | None] | None:
+    """Reuse an ordinary vector and convert its nonfinite entries to JSON null when needed."""
+    # Null and signed zero are already valid JSON, so only nonzero floats need a finiteness check.
+    if values is None or all(map(math.isfinite, filter(None, values))):
+        return values
+    return _jsonable(values)
 
 
 def _iter_rows(cursor: Any, limit: int) -> Iterator[tuple[Any, ...]]:
     """Yield rows up to ``limit`` (0 = unlimited)."""
     pulled = 0
-    while True:
-        batch = cursor.fetchmany(_FETCH_BATCH)
+    while limit == 0 or pulled < limit:
+        size = min(_FETCH_BATCH, limit - pulled) if limit else _FETCH_BATCH
+        batch = cursor.fetchmany(size)
         if not batch:
             return
-        for row in batch:
-            if limit and pulled >= limit:
-                return
-            yield row
-            pulled += 1
+        yield from batch
+        pulled += len(batch)
 
 
-def _render_rows(headers: list[str], rows: list[tuple[Any, ...]]) -> None:
+def _render_rows(
+    description: list, rows: Iterator[tuple[Any, ...]], limit: int
+) -> None:
     """Print rows as a table, or a list-of-dicts when in JSON mode."""
+    headers = [str(column[0]) for column in description]
     if output.JSON_MODE:
+        if len(set(headers)) != len(headers):
+            raise click.ClickException(
+                "Duplicate result column names. Give each column a unique SQL alias for JSON output."
+            )
+        columns = [
+            (name, _column_converter(col))
+            for name, col in zip(headers, description, strict=True)
+        ]
         output.print_json(
-            [dict(zip(headers, [_jsonable(v) for v in r], strict=False)) for r in rows]
+            [
+                {
+                    name: convert(value) if convert else value
+                    for (name, convert), value in zip(columns, row, strict=False)
+                }
+                for row in rows
+            ]
         )
         return
-    output.print_table(
-        [h.upper() for h in headers],
-        [[_stringify(v) for v in r] for r in rows],
-    )
+    text_rows = [[_stringify(v) for v in r] for r in rows]
+    output.print_table([h.upper() for h in headers], text_rows)
+    if limit and len(text_rows) >= limit:
+        output.warn(f"Output truncated to {limit} rows. Pass --limit 0 for unlimited.")
 
 
 def _jsonable(value: Any) -> Any:
@@ -109,6 +160,19 @@ def _jsonable(value: Any) -> Any:
     """
     if isinstance(value, (bytes, bytearray)):
         return value.hex()
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        result = {}
+        for key, item in value.items():
+            if isinstance(key, bool):
+                key = str(key).lower()
+            elif isinstance(key, (bytes, bytearray)):
+                key = key.hex()
+            result[str(key)] = _jsonable(item)
+        return result
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(item) for item in value]
     return value
 
 
@@ -130,10 +194,12 @@ def _execute(
     if not sql:
         raise click.ClickException("Empty SQL.")
     conn = _connect(ctx, catalog, schema)
+    cur = None
     try:
         cur = conn.cursor()
         cur.execute(sql)
-        if cur.description is None:
+        description = cur.description
+        if description is None:
             # Statement that returned no rowset (e.g. CREATE/INSERT). Most users
             # don't run these from the CLI, but report the rowcount if the
             # driver provides one.
@@ -143,15 +209,12 @@ def _execute(
             else:
                 output.print_json({"affected_rows": affected})
             return
-        headers = _column_names(cur)
-        rows = list(_iter_rows(cur, limit))
-        _render_rows(headers, rows)
-        if limit and len(rows) >= limit and not output.JSON_MODE:
-            output.warn(
-                f"Output truncated to {limit} rows. Pass --limit 0 for unlimited."
-            )
+        _render_rows(description, _iter_rows(cur, limit), limit)
     finally:
-        # close-time errors are non-fatal
+        # Closing the Trino cursor cancels outstanding pages. Closing the connection only closes HTTP.
+        if cur is not None:
+            with contextlib.suppress(Exception):
+                cur.close()
         with contextlib.suppress(Exception):
             conn.close()
 

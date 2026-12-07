@@ -45,7 +45,8 @@ installed in the environment (see [hops-environments](../../platform/hops-enviro
 hops app list                 # apps + state; verify RUNNING/serving after
 hops app info <name>          # detail (id, type, source, monitoring state and routes)
 hops app url <name>           # the app URL
-hops app start <name> / stop <name>
+hops app start <name>         # start a stopped app
+hops app stop <name>          # stop a running app
 hops app logs <name>          # tail logs (a running app is directed to the live logs in the UI)
 hops app delete <name> --yes  # non-interactive
 ```

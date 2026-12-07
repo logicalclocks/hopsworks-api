@@ -87,6 +87,7 @@ COMMANDS = [
     "hops-bronze.md",
     "hops-silver.md",
     "hops-gold.md",
+    "hops-semantic-layer.md",
 ]
 AGENTS = {
     # The ML agents inherit the model of /hops-build, the session's own.
@@ -291,6 +292,26 @@ def test_the_repository_dev_copies_match_the_templates():
             TEMPLATES / template
         ).read_text(encoding="utf-8")
     assert not (repo_claude / "agents" / "hops-fti.md").exists()
+
+
+@pytest.mark.parametrize(
+    ("template", "output"),
+    [
+        ("silver_template", "semantic_project"),
+        ("semantic_template", "semantic_project"),
+        ("semantic_template", "app"),
+    ],
+)
+def test_a_layer_template_records_what_a_layer_delete_needs(template, output):
+    """A layer delete deletes a service only by the id recorded, and only when a build of the layer created it."""
+    spec = SKILLS / "data" / "hops-analytics" / "references" / template / "system.yaml"
+    line = next(
+        line
+        for line in spec.read_text(encoding="utf-8").splitlines()
+        if line.strip().startswith(f"{output}: {{}}")
+    )
+    fields = re.search(r"# \{([^}]*)\}", line).group(1).split(", ")
+    assert {"name", "id", "created"} <= set(fields)
 
 
 def test_setup_removes_an_unedited_fti_agent_and_keeps_an_edited_one(tmp_path):

@@ -12,10 +12,10 @@ import click
 import pytest
 import yaml
 from click.testing import CliRunner
-from hopsworks.cli import factory_spec, session
+from hopsworks.cli import factory_spec, session, system_doc
 from hopsworks.cli.commands import analytics, factory, mlsystem
 from hopsworks.cli.main import cli
-from hopsworks_common.core import factory_api
+from hopsworks_common.core import factory_api, ml_system_api
 
 
 REVIEW = """\
@@ -2163,3 +2163,119 @@ def test_the_repository_prompt_keeps_code_in_hopsworks_on_local(
     monkeypatch.setattr(factory.click, "prompt", lambda *a, **k: typed)
     field = {"id": "repo", "type": "repository"}
     assert factory._prompt(field, {"create": False, "local": True}, "Repo") == expected
+
+
+def test_ml_answers_retry_preserves_original_factory_version_and_rejects_reassignment(
+    tmp_path, monkeypatch
+):
+    home = tmp_path / "Users" / "owner"
+    home.mkdir(parents=True)
+    monkeypatch.chdir(home)
+    monkeypatch.setenv("HOPSFS_USER_HOME_DIR", str(home))
+    monkeypatch.setenv("HOPS_NO_INPUT", "1")
+    project = mock.Mock()
+    project.name = "demo"
+    monkeypatch.setattr(session, "get_project", lambda ctx: project)
+    registrations = []
+
+    def register(location, name, factory_name, **metadata):
+        registrations.append((factory_name, metadata))
+        return {}
+
+    monkeypatch.setattr(ml_system_api, "_register", register)
+    published = {"version": 1}
+
+    def get(name, version=None):
+        revision = version or published["version"]
+        text = (
+            CLONE.replace("name: fraud-ml", f"name: {name}")
+            + f"\n# revision {revision}\n"
+        )
+        return _definition(text, revision)
+
+    monkeypatch.setattr(factory_api, "_get", get)
+    answers = home / "answers.json"
+    answers.write_text(
+        json.dumps(
+            {
+                "slug": "fraud",
+                "description": "Predict daily risk",
+                "repo": {"create": True},
+            }
+        )
+    )
+
+    def run(name):
+        return CliRunner().invoke(
+            cli, ["factory", "run", name, "--answers", str(answers), "--no-launch"]
+        )
+
+    first = run("fraud-ml")
+    assert first.exit_code == 0, first.output
+    target = home / "fraud" / "system.yaml"
+    original = yaml.safe_load(target.read_text())["factory"]
+    published["version"] = 2
+    again = run("fraud-ml")
+    assert again.exit_code == 0, again.output
+    refused = run("other-ml")
+    assert refused.exit_code != 0
+    assert "was built by the factory fraud-ml" in refused.output
+    assert yaml.safe_load(target.read_text())["factory"] == original
+    registration = (
+        "fraud-ml",
+        {"factory_version": 1, "factory_digest": original["digest"]},
+    )
+    assert registrations == [registration, registration]
+
+
+def test_ml_answers_retry_uses_the_same_fixed_slug_as_creation(
+    tmp_path, monkeypatch, logged_in
+):
+    monkeypatch.chdir(tmp_path)
+    text = CLONE.replace(
+        "answers: {system_type:", "answers: {slug: official, system_type:"
+    )
+    monkeypatch.setattr(
+        factory_api, "_get", lambda name, version=None: _definition(text, 1)
+    )
+    answers = tmp_path / "answers.json"
+    answers.write_text(json.dumps({"slug": "sandbox", "description": "Predict risk"}))
+    built = "system: {}\nfactory: {name: fraud-ml, version: 1}\n"
+    opened = []
+
+    def create(ctx, data, launch):
+        target = tmp_path / data["slug"]
+        target.mkdir()
+        (target / "system.yaml").write_text(built)
+        return target
+
+    monkeypatch.setattr(factory.build, "create", create)
+    monkeypatch.setattr(
+        factory.build, "resume", lambda ctx, target, launch: opened.append(target.name)
+    )
+    args = ["factory", "run", "fraud-ml", "--answers", str(answers), "--no-launch"]
+    runner = CliRunner()
+    first = runner.invoke(cli, args)
+    assert first.exit_code == 0, first.output
+    assert (tmp_path / "official" / "system.yaml").exists(), first.output
+    sandbox = tmp_path / "sandbox"
+    sandbox.mkdir()
+    (sandbox / "system.yaml").write_text(built)
+    again = runner.invoke(cli, args)
+    assert again.exit_code == 0, again.output
+    assert opened == ["official"]
+
+
+@pytest.mark.parametrize("launch", [True, False])
+def test_answer_file_resume_checks_lease_before_resuming(tmp_path, monkeypatch, launch):
+    monkeypatch.chdir(tmp_path)
+    target = tmp_path / "churn"
+    target.mkdir()
+    (target / "system.yaml").write_text("system: {slug: churn}")
+    system_doc.acquire(target, token="other-build")
+    resume = mock.Mock()
+    monkeypatch.setattr(factory, "_resume", resume)
+    definition = {"spec": {"build": {"builtin": "mlsystem"}}}
+    with pytest.raises(system_doc.LeaseHeld):
+        factory.create_system(None, definition, {"slug": "churn"}, launch=launch)
+    resume.assert_not_called()

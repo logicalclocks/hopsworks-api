@@ -12,7 +12,7 @@ import urllib.parse
 from typing import TYPE_CHECKING, Any
 
 import click
-from hopsworks.cli import auth, config
+from hopsworks.cli import auth, config, output
 
 
 if TYPE_CHECKING:
@@ -50,6 +50,14 @@ def require_auth(ctx: click.Context) -> config.HopsConfig:
         The HopsConfig, guaranteed to have ``is_authenticated()`` true.
     """
     cfg = get_config(ctx)
+    if not cfg.is_authenticated() and cfg.on_another_host():
+        from hopsworks.cli import auth
+
+        raise click.ClickException(
+            f"The saved login is for {cfg.saved_host}, not {auth.connection_host(cfg.host)}. "
+            f"Run `hops login --host {cfg.host}`, or give its API key with "
+            "--api-key or HOPSWORKS_API_KEY."
+        )
     if not cfg.is_authenticated():
         raise click.ClickException(
             "Not authenticated. Run `hops setup` to get started."
@@ -148,8 +156,14 @@ def get_accessible_feature_stores(ctx: click.Context) -> list[Any]:
     from hsfs.core.feature_store_api import FeatureStoreApi
 
     try:
-        stores = FeatureStoreApi().get_all()
-    except Exception:  # noqa: BLE001 - degrade to just the project store
+        stores = FeatureStoreApi()._get_all()
+    except Exception as exc:  # noqa: BLE001 - degrade to just the project store
+        output.warn(
+            "Could not list the feature stores shared with this project (%s); "
+            "only its own is used.",
+            exc,
+            always=True,
+        )
         stores = [own]
     own_id = getattr(own, "id", None)
     ordered = [own] + [s for s in stores if getattr(s, "id", None) != own_id]

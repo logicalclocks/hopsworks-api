@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -1227,6 +1228,17 @@ class TestShell:
 
         assert result.returncode == 127
         assert "not found" in result.stderr
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+    def test_a_program_that_is_not_executable_exits_126(self, tmp_path, monkeypatch):
+        (tmp_path / "gh").write_text("#!/bin/sh\n")
+        (tmp_path / "gh").chmod(0o644)
+        monkeypatch.setenv("PATH", str(tmp_path))
+
+        result = semantic._sh(["gh", "auth", "status"])
+
+        assert result.returncode == 126
+        assert result.stderr == "gh: permission denied"
 
     def test_a_timeout_exits_124(self, mocker):
         mocker.patch("subprocess.run", side_effect=subprocess.TimeoutExpired(["gh"], 1))

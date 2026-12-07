@@ -59,12 +59,18 @@ def _prefer_host_scheme(web_url: str, host: str) -> str:
     from that, so the CLI would print an http link to a cluster the user
     reached over https (the browser then redirects, and the page's service
     worker fails on the mixed origin).
+    The ingress names the server without a port, or with the one of ``host``.
     """
     web = urllib.parse.urlsplit(web_url)
     wanted = urllib.parse.urlsplit(host)
-    if web.netloc != wanted.netloc or web.scheme == wanted.scheme:
+    _, _, port = auth._endpoint(host)
+    if (
+        web.scheme == wanted.scheme
+        or web.hostname != wanted.hostname
+        or web.port not in (None, port)
+    ):
         return web_url
-    return urllib.parse.urlunsplit((wanted.scheme,) + web[1:])
+    return urllib.parse.urlunsplit((wanted.scheme, wanted.netloc) + web[2:])
 
 
 def _open_browser(url: str, headless: bool) -> bool:
@@ -231,7 +237,13 @@ def _wait_for_key(
 
 
 @click.command("setup")
-@click.option("--host", "host_flag", help="Hopsworks host URL.")
+@click.option(
+    "--host",
+    "host_flag",
+    type=auth.normalize_host,
+    metavar="HOST",
+    help="Hopsworks host URL.",
+)
 @click.option(
     "--key-name",
     "key_name_flag",
@@ -323,12 +335,21 @@ def setup_cmd(
         and not shared.hostname_verification
     ):
         insecure = True
+    # A key is checked through hopsworks.login(), under the setting --verify,
+    # HOPSWORKS_HOSTNAME_VERIFICATION or the saved config gives, and against
+    # --ca-bundle as the token flow is, unless --insecure.
+    verification = (shared if shared is not None else cfg).hostname_verification
+    verification = (verification or bool(ca_bundle)) and not insecure
 
     if cfg.internal:
-        _handle_internal(cfg, no_scaffold)
+        _handle_internal(cfg, verification, ca_bundle, no_scaffold)
         return None
 
-    if not force and cfg.is_authenticated() and _cached_key_works(cfg):
+    if (
+        not force
+        and cfg.is_authenticated()
+        and _cached_key_works(cfg, verification, ca_bundle)
+    ):
         # Still scaffold: the cached key short-circuit is the path a returning
         # user takes, so skipping it would leave a new repository with no
         # instruction file and would never refresh one after an SDK upgrade.
@@ -369,7 +390,14 @@ def setup_cmd(
         server_key_name = key_name
         # Skip the browser-flow block below by jumping to the verify+save tail.
         return _finalize_setup(
-            host, api_key, project, server_key_name, cfg, no_scaffold
+            host,
+            api_key,
+            project,
+            server_key_name,
+            cfg,
+            verification,
+            no_scaffold,
+            ca_bundle,
         )
     except requests.RequestException as exc:
         raise _failed(host, exc) from exc
@@ -402,7 +430,16 @@ def setup_cmd(
     if not api_key:
         raise _failed(host, "the server did not return an API key")
 
-    _finalize_setup(host, api_key, project, server_key_name, cfg, no_scaffold)
+    _finalize_setup(
+        host,
+        api_key,
+        project,
+        server_key_name,
+        cfg,
+        verification,
+        no_scaffold,
+        ca_bundle,
+    )
     return None
 
 
@@ -465,7 +502,9 @@ def _finalize_setup(
     project: str | None,
     server_key_name: str | None,
     cfg: config.HopsConfig,
+    hostname_verification: bool,
     no_scaffold: bool = False,
+    ca_bundle: str | None = None,
 ) -> None:
     """Verify the freshly-minted API key, then persist it to ``~/.hops.toml``.
 
@@ -475,7 +514,13 @@ def _finalize_setup(
     remains unchanged.
     """
     try:
-        auth.verify(host=host, api_key_value=api_key, project=project)
+        auth.verify(
+            host=host,
+            api_key_value=api_key,
+            project=project,
+            hostname_verification=hostname_verification,
+            ca_bundle=ca_bundle,
+        )
     except Exception as exc:  # noqa: BLE001 - SDK raises a bag of types
         # Nothing is written until the key verifies, so a failure here leaves the
         # previous configuration intact and `hops setup` can simply be run again.
@@ -491,7 +536,12 @@ def _finalize_setup(
     _scaffold_here(internal=False, project=project, skip=no_scaffold)
 
 
-def _handle_internal(cfg: config.HopsConfig, no_scaffold: bool = False) -> None:
+def _handle_internal(
+    cfg: config.HopsConfig,
+    hostname_verification: bool,
+    ca_bundle: str | None = None,
+    no_scaffold: bool = False,
+) -> None:
     """Internal mode: JWT is already mounted, no browser flow needed.
 
     Pass ``internal=True`` so ``auth.login`` invokes ``hopsworks.login()``
@@ -504,10 +554,17 @@ def _handle_internal(cfg: config.HopsConfig, no_scaffold: bool = False) -> None:
     The terminal images call this command at container start purely to lay the
     files down, and making that wait on a backend round trip would skip it
     entirely whenever the cluster is briefly unreachable.
+    The login verifies as the resolved setting, which also wins over ``HOPSWORKS_HOSTNAME_VERIFICATION`` in the pod.
     """
     _scaffold_here(internal=True, project=cfg.project, skip=no_scaffold)
     try:
-        project = auth.login(host=cfg.host or "", project=cfg.project, internal=True)
+        project = auth.login(
+            host=cfg.host or "",
+            project=cfg.project,
+            internal=True,
+            hostname_verification=hostname_verification,
+            ca_bundle=ca_bundle,
+        )
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Internal login failed: {exc}") from exc
     output.success(
@@ -552,7 +609,9 @@ def _is_ssl_error(exc: BaseException) -> bool:
     return False
 
 
-def _cached_key_works(cfg: config.HopsConfig) -> bool:
+def _cached_key_works(
+    cfg: config.HopsConfig, hostname_verification: bool, ca_bundle: str | None = None
+) -> bool:
     """Report whether the cached key still authenticates, and say so in one line.
 
     A key that no longer works is not a failure of this command: the caller falls
@@ -564,6 +623,8 @@ def _cached_key_works(cfg: config.HopsConfig) -> bool:
             host=cfg.host or "",
             api_key_value=cfg.api_key or "",
             project=cfg.project,
+            hostname_verification=hostname_verification,
+            ca_bundle=ca_bundle,
         )
     except Exception as exc:  # noqa: BLE001 - SDK raises a bag of types
         output.info(
