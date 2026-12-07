@@ -14,9 +14,11 @@ group with whether the system created it; its build records the time spine
 likewise. Only what is recorded as created is deleted, the semantic project
 only while the project of that name is still the recorded one, and a mount
 only while its feature group has the recorded id. Of the directories an
-ontology system's teardown deletes, the root of each semantic project that
-stays registered stays, such as an adopted one (``created: false``) rooted in
-``Resources/<slug>``, with the directories that lead to it.
+ontology system's teardown deletes, its code directory included, the root of
+each semantic project that stays registered stays, such as an adopted one
+(``created: false``) rooted in ``Resources/<slug>``, with the directories that
+lead to it, and a directory inside such a root stays whole, such as
+``Resources/<slug>`` while a dbt project is rooted at ``Resources``.
 
 Every step treats an asset that is already gone as done, and the steps run
 downstream first (an app before the model it serves, a feature view before the
@@ -82,7 +84,8 @@ class Asset:
     source it was created from in `record`; a recorded mount carries its
     feature group's id in `id`, `None` when the record has none.
     A directory with `keep_roots`, an ontology system's, keeps the root of
-    each semantic project still registered and the directories that lead to it.
+    each semantic project still registered and the directories that lead to
+    it, and stays whole when it lies inside such a root.
     """
 
     kind: str
@@ -261,9 +264,7 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
             groups.append(Asset("feature group", group, owned_by=slug))
     # Jobs follow the <slug>-<purpose> naming; some are named only in prose.
     add(Asset("job", f"{slug}-*"))
-    # Only an ontology system records or adopts a semantic project, and a
-    # cluster may run without the semantic layer.
-    ontology = (doc.get("factory") or {}).get("name") == "ontology"
+    ontology = keeps_roots(doc)
     if f"Resources/{slug}" != _ONTOLOGY_COPIES:
         add(Asset("directory", f"Resources/{slug}", keep_roots=ontology))
     if ontology:
@@ -289,6 +290,20 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
         + groups
         + [a for a in rest if rank[a.kind] > at]
     )
+
+
+def keeps_roots(doc: dict) -> bool:
+    """Whether the teardown of the system `doc` describes keeps the roots of the semantic projects still registered, and what lies inside them.
+
+    Only an ontology system records or adopts a semantic project, and a cluster may run without the semantic layer, so no other system's teardown reads it.
+
+    Args:
+        doc: The parsed system.yaml.
+
+    Returns:
+        True for an ontology system.
+    """
+    return (doc.get("factory") or {}).get("name") == "ontology"
 
 
 def _ontology_records(doc: dict, slug: str) -> list[Asset]:
@@ -925,44 +940,73 @@ class Deleter:
         env.delete()
         return "deleted"
 
-    def _directory(self, asset: Asset) -> str:
-        """Delete the directory, but with `keep_roots` the root of every semantic project still registered and the directories that lead to it.
+    def semantic_roots(self) -> dict[str, str]:
+        """The root of each semantic project still registered, relative to the project, with the project's name.
 
-        Such a project is one the system adopted, or one the semantic project step kept, such as one a member created again under the same root.
+        At a teardown's directory steps these are projects the system did not create: one it adopted, or one the semantic project step kept, such as one a member created again under the same root.
+
+        Returns:
+            The roots.
         """
+        return {
+            ontology_api._project_relative(found.root_path): found.name
+            for found in self.project.get_semantic_layer_api().get_projects() or []
+        }
+
+    def _directory(self, asset: Asset) -> str:
+        """Delete the directory, but with `keep_roots` the root of every semantic project still registered and the directories that lead to it, and nothing when the directory lies inside such a root."""
         datasets = self.project.get_dataset_api()
         if not datasets.exists(asset.name):
             return "gone"
-        roots: dict[str, str] = {}
-        if asset.keep_roots:
-            for found in self.project.get_semantic_layer_api().get_projects() or []:
-                root = ontology_api._project_relative(found.root_path)
-                if root == asset.name or root.startswith(f"{asset.name}/"):
-                    roots[root] = found.name
-        if not roots:
-            datasets.remove(asset.name)
-            return "deleted"
-        if asset.name in roots:
-            return (
-                f"kept {asset}: it is the root of semantic project {roots[asset.name]}"
-            )
-        self._remove_around(datasets, asset.name, roots)
-        return "deleted all but " + ", ".join(
-            f"{root} (semantic project {name})" for root, name in sorted(roots.items())
+        roots = self.semantic_roots() if asset.keep_roots else {}
+        held = _held(asset.name, roots)
+        if held:
+            return f"kept {asset}: {held}"
+        return _delete_around(
+            asset.name,
+            roots,
+            lambda path: [
+                ontology_api._project_relative(p) for p in datasets.list(path)
+            ],
+            datasets.remove,
         )
 
-    def _remove_around(
-        self, datasets: Any, directory: str, roots: dict[str, str]
-    ) -> None:
-        """Remove what `directory` holds but `roots` and the directories that lead to them."""
-        for path in datasets.list(directory):
-            path = ontology_api._project_relative(path)
-            if path in roots:
+
+def _held(path: str, roots: dict[str, str]) -> str | None:
+    """Why `path` stays whole, when it is one of `roots` or lies inside one."""
+    for root in sorted(roots, key=len, reverse=True):
+        if path == root:
+            return f"it is the root of semantic project {roots[root]}"
+        if path.startswith(f"{root}/"):
+            return f"it is inside {root}, the root of semantic project {roots[root]}"
+    return None
+
+
+def _delete_around(
+    path: str,
+    roots: dict[str, str],
+    children: Callable[[str], list[str]],
+    remove: Callable[[str], None],
+) -> str:
+    """Remove `path` but the roots of `roots` below it and the directories that lead to them; `children` lists a directory's paths."""
+    below = {root: name for root, name in roots.items() if root.startswith(f"{path}/")}
+    if not below:
+        remove(path)
+        return "deleted"
+
+    def around(directory: str) -> None:
+        for child in children(directory):
+            if child in below:
                 continue
-            if any(root.startswith(f"{path}/") for root in roots):
-                self._remove_around(datasets, path, roots)
+            if any(root.startswith(f"{child}/") for root in below):
+                around(child)
             else:
-                datasets.remove(path)
+                remove(child)
+
+    around(path)
+    return "deleted all but " + ", ".join(
+        f"{root} (semantic project {name})" for root, name in sorted(below.items())
+    )
 
 
 def authored_definitions(project: Any, asset: Asset) -> list[str]:
@@ -1173,19 +1217,51 @@ def delete_repo(
     return "deleted"
 
 
-def delete_code(directory: Path | None) -> str:
-    """Delete the system's code directory, its git work tree included.
+def delete_code(
+    directory: Path | None,
+    location: str | None = None,
+    roots: dict[str, str] | None = None,
+) -> str:
+    """Delete the system's code directory, its git work tree included, but the roots of `roots` in it and the directories that lead to them.
+
+    A directory that is or lies inside one of `roots` stays whole.
 
     Args:
         directory: The system's directory.
+        location: Where the registry says the code is: `/Projects/<project>/<path>` for a directory in HopsFS.
+        roots: The roots of the semantic projects to keep, relative to the project, with each project's name, as `Deleter.semantic_roots` gives them.
 
     Returns:
         The outcome.
     """
     if directory is None or not directory.exists():
         return "gone"
-    shutil.rmtree(directory)
-    return "deleted"
+    where = str(location or "")
+    # A semantic project's root is a HopsFS path; a clone elsewhere holds none.
+    if not roots or not where.startswith("/Projects/"):
+        shutil.rmtree(directory)
+        return "deleted"
+    path = ontology_api._project_relative(where)
+    held = _held(path, roots)
+    if held:
+        return f"kept {path}: {held}"
+
+    def local(inner: str) -> Path:
+        return directory / inner[len(path) + 1 :]
+
+    return _delete_around(
+        path,
+        roots,
+        lambda inner: [f"{inner}/{child.name}" for child in local(inner).iterdir()],
+        lambda inner: _remove_local(local(inner)),
+    )
+
+
+def _remove_local(path: Path) -> None:
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    else:
+        path.unlink()
 
 
 # endregion

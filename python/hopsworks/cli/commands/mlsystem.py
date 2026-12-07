@@ -395,7 +395,14 @@ def system_delete(
                     )
                 )
             steps.append(
-                (f"code directory {directory}", lambda: teardown.delete_code(directory))
+                (
+                    f"code directory {directory}",
+                    lambda: teardown.delete_code(
+                        directory,
+                        entry.get("pathToCode"),
+                        deleter.semantic_roots() if teardown.keeps_roots(doc) else None,
+                    ),
+                )
             )
     steps.append(
         (

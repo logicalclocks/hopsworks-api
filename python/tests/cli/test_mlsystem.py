@@ -1387,6 +1387,134 @@ def test_an_adopted_semantic_project_rooted_in_the_systems_directory_keeps_its_f
     assert gone == ["Resources/sales/wwi_notes.md", "Resources/ontology/sales"]
 
 
+@pytest.mark.parametrize(
+    ("root", "outcomes", "removed"),
+    [
+        # A dbt project rooted at Resources: the system's directory is its models directory.
+        (
+            "/Projects/demo/Resources",
+            {
+                "Resources/models": "kept directory Resources/models: it is inside "
+                "Resources, the root of semantic project wwi_orders",
+                "Resources/ontology/models": "kept directory Resources/ontology/models: "
+                "it is inside Resources, the root of semantic project wwi_orders",
+            },
+            [],
+        ),
+        (
+            "hdfs:///Projects/demo/Resources/ontology/",
+            {
+                "Resources/models": "deleted",
+                "Resources/ontology/models": "kept directory Resources/ontology/models: "
+                "it is inside Resources/ontology, the root of semantic project wwi_orders",
+            },
+            ["Resources/models"],
+        ),
+        # A root that only shares a prefix with a directory does not hold it.
+        (
+            "/Projects/demo/Resources/model",
+            {"Resources/models": "deleted", "Resources/ontology/models": "deleted"},
+            ["Resources/models", "Resources/ontology/models"],
+        ),
+    ],
+)
+def test_a_directory_inside_the_root_of_a_registered_semantic_project_is_kept(
+    root, outcomes, removed
+):
+    from hopsworks.cli import teardown
+
+    projects = [SimpleNamespace(name="wwi_orders", id=3001, root_path=root)]
+    gone = []
+    datasets = SimpleNamespace(exists=lambda path: True, remove=gone.append)
+    deleter = teardown.Deleter(
+        SimpleNamespace(
+            get_dataset_api=lambda: datasets,
+            get_semantic_layer_api=lambda: _layer(projects, []),
+        )
+    )
+    assets, _ = teardown.plan(_recorded("models"), "models", {})
+
+    assert {
+        a.name: deleter.delete(a) for a in assets if a.kind == "directory"
+    } == outcomes
+    assert gone == removed
+
+
+@pytest.mark.parametrize(
+    ("root", "left", "outcome"),
+    [
+        # The adopted project below the code directory stays, with the directory leading to it.
+        (
+            "/Projects/demo/Resources/sales/dbt",
+            {"dbt/dbt_project.yml", "dbt/models/wwi_orders.sql"},
+            "deleted all but Resources/sales/dbt (semantic project wwi_orders)",
+        ),
+        # A code directory inside the root of a registered project stays whole.
+        (
+            "/Projects/demo/Resources",
+            {
+                "system.yaml",
+                ".git/HEAD",
+                "pipelines/ingest.py",
+                "dbt/dbt_project.yml",
+                "dbt/models/wwi_orders.sql",
+            },
+            "it is inside Resources, the root of semantic project wwi_orders",
+        ),
+        ("/Projects/demo/Resources/sales-eu/dbt", None, "deleted"),
+    ],
+)
+def test_the_code_directory_keeps_the_root_of_a_registered_semantic_project(
+    tmp_path, monkeypatch, root, left, outcome
+):
+    import yaml
+    from hopsworks.cli import teardown
+
+    code = tmp_path / "Resources" / "sales"
+    for name in (
+        ".git/HEAD",
+        "pipelines/ingest.py",
+        "dbt/dbt_project.yml",
+        "dbt/models/wwi_orders.sql",
+    ):
+        (code / name).parent.mkdir(parents=True, exist_ok=True)
+        (code / name).write_text("select 1\n")
+    doc = _recorded("sales")
+    doc["semantic_project"] = {
+        "id": 3001,
+        "name": "wwi_orders",
+        "root": root,
+        "created": False,
+    }
+    (code / "system.yaml").write_text(yaml.safe_dump(doc))
+    monkeypatch.setenv("HOPSFS_USER_HOME_DIR", str(tmp_path / "Users" / "meb10000"))
+    entry = {"id": 9, "name": "sales", "pathToCode": "/Projects/demo/Resources/sales"}
+    monkeypatch.setattr(ml_system_api, "_list", lambda factory=None: [entry])
+    removed = []
+    monkeypatch.setattr(ml_system_api, "_remove", removed.append)
+    projects = [SimpleNamespace(name="wwi_orders", id=3001, root_path=root)]
+    project = SimpleNamespace(
+        name="demo", get_semantic_layer_api=lambda: _layer(projects, [])
+    )
+    monkeypatch.setattr(session, "get_project", lambda ctx: project)
+    monkeypatch.setattr(teardown, "require_data_owner", lambda project: None)
+    monkeypatch.setattr(teardown.Deleter, "delete", lambda self, asset: "gone")
+
+    done = CliRunner().invoke(
+        cli, ["factory", "system", "delete", "sales", "--assets", "--yes"]
+    )
+
+    assert done.exit_code == 0, done.output
+    assert outcome in done.output
+    if left is None:
+        assert not code.exists()
+    else:
+        assert {
+            p.relative_to(code).as_posix() for p in code.rglob("*") if p.is_file()
+        } == left
+    assert removed == [9]
+
+
 def test_a_system_that_is_not_an_ontology_system_deletes_its_directory_whole():
     from hopsworks.cli import teardown
 
