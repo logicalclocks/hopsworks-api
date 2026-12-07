@@ -25,7 +25,14 @@ from tests.cli.helpers import invoke, use_python_engine
 @pytest.mark.parametrize("names", [("train", "test"), ("train", "validation", "test")])
 def test_td_selected_materialized_split_reads_one_partition(monkeypatch, names):
     use_python_engine(monkeypatch)
-    group = FeatureGroup("events", 1, 1, id=7, features=[Feature("id", type="int")])
+    group = FeatureGroup(
+        "events",
+        1,
+        1,
+        id=7,
+        featurestore_name="demo_featurestore",
+        features=[Feature("id", type="int")],
+    )
     view = FeatureView(
         "events_fv",
         Query(group, group.columns, "store", 1),
