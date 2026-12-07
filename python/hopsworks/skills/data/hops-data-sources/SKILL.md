@@ -7,7 +7,7 @@ Prefer the `hops` CLI for mounting or ingesting external tables from a datasourc
 
 A secret option of `hops datasource create` (`--password`, `--api-key`, ...) takes the value itself, `-` to read it from stdin, or `account:NAME` to read your account variable `NAME`. Use `account:NAME` for a credential the user saved in their account (the Factory's forms do): the value goes to the data source without a shell, a file or a printout, and never through `$(...)` around a command that also prints, such as `hopsworks.login()`.
 
-Never ask the user for a password, token or key in the conversation, in a message or with AskUserQuestion: whatever is typed there reaches the model. In the Factory's chat, end your reply with a `hops-secret` block instead. It is a form: the secret as a hidden field, the plain settings that go with it (`fields`, never a secret) and, for a data source, a `test` command the form's Test button runs:
+Never ask the user for a password, token or key in the conversation, in a message or with AskUserQuestion (`ask_user` in GitHub Copilot): whatever is typed there reaches the model. In the Factory's chat, end your reply with a `hops-secret` block instead. It is a form: the secret as a hidden field, the plain settings that go with it (`fields`, never a secret) and, for a data source, a `test` command the form's Test button runs:
 
 ```hops-secret
 {"name": "CRM_PASSWORD", "label": "CRM password", "description": "Password of the hopsworks_reader user",

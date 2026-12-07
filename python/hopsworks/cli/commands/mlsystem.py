@@ -467,7 +467,9 @@ def system_delete(
     type=click.Path(dir_okay=False, path_type=Path),
     help="Where to write the HTML report; default: status/report.html in the system directory.",
 )
-@click.option("--no-summary", is_flag=True, help="Skip the summary Claude writes.")
+@click.option(
+    "--no-summary", is_flag=True, help="Skip the summary the system's agent writes."
+)
 @click.pass_context
 def system_status(
     ctx: click.Context,
@@ -493,10 +495,10 @@ def system_status(
         hours: How far back to read job runs.
         path: The system's directory.
         out: Where to write the report.
-        no_summary: Skip the Claude summary.
+        no_summary: Skip the agent's summary.
     """
     import yaml
-    from hopsworks.cli import health
+    from hopsworks.cli import agents, health
     from hopsworks.cli.commands import analytics
 
     project = session.get_project(ctx)
@@ -515,7 +517,7 @@ def system_status(
     if output.JSON_MODE:
         output.print_json(facts)
         return
-    summary = None if no_summary else health.summarize(facts)
+    summary = None if no_summary else health.summarize(facts, agents.of(directory))
     target = out or directory / "status" / "report.html"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(health.render(facts, summary), encoding="utf-8")
