@@ -261,6 +261,8 @@ Only Data owners and Data scientists can mint the proxy token, so only they can 
 - the system's directory with the graph store and the vectors store in it, `Resources/<slug>`, and `Resources/ontology/<slug>`, the project's copy of the graph and the semantic project's root; of all three, the root of a semantic project that is still registered stays with the directories that lead to it, such as an adopted one or one a member created again under it, and a directory inside such a root stays whole, such as `Resources/<slug>` while a dbt project is rooted at `Resources`.
 
 When the system's directory keeps such a root, its `system.yaml` stays until the registry entry is removed, so a delete that stops there can be run again.
+A directory that holds the system's code directory or another registered system's code stays whole, and so does one that overlaps a pipeline input; whatever another system's `system.yaml` names is kept.
+While the `system.yaml` of another registered system cannot be read, the delete keeps what that system could use (feature groups, feature views, data sources, mounts, catalogs, the time spine, a shared environment, the semantic project and the directories the pipelines write), keeps the repository, the code directory and the registry entry, and exits 1; run it again once that `system.yaml` can be read.
 A system of a clone of the factory is deleted the same way.
 The data sources and the example's tables are kept, and so are the shared models and deployments while another system names them; they go with the last one only when their description names it.
 

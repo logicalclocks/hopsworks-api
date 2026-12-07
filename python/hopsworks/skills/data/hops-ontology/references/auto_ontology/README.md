@@ -90,6 +90,8 @@ The jobs record the rest, and nothing else writes it: the ingest job's sources s
 An adopted semantic project is recorded with `created: false`, and the delete keeps it and the files under its root.
 Of the system's directory, `Resources/$SLUG` and `Resources/ontology/$SLUG`, the delete keeps the root of every semantic project still registered with the directories that lead to it, and keeps whole one that lies inside such a root.
 When the system's directory keeps such a root, its `system.yaml` stays until the registry entry is removed, so a delete that stops there can be run again.
+A directory that holds the system's code directory or another registered system's code stays whole, and so does one that overlaps a pipeline input; whatever another system's `system.yaml` names is kept.
+While the `system.yaml` of another registered system cannot be read, the delete keeps what that system could use, the repository, the code directory and the registry entry, and exits 1, so it can be run again once that `system.yaml` can be read.
 A system of a clone of this factory (`hops factory clone ontology <name>`) is deleted the same way, since its `requirements.system_type` is still `ontology`.
 The app records the `documents` pipeline too when it creates the documents job for files added in its **Data** view.
 
