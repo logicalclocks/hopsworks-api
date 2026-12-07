@@ -755,29 +755,21 @@ def test_python_dates_of_any_year_are_written_as_epoch_milliseconds(tmp_path):
     ]
 
 
-def test_s3_parquet_stream_commits_complete_files_and_aborts_failed_uploads(
+def test_s3_parquet_export_uploads_complete_files_and_aborts_failed_uploads(
     monkeypatch,
 ):
     import boto3
     import pyarrow.parquet as pq
     from moto import mock_aws
-    from smart_open import s3
 
     # Moto 5.0 cannot decode the optional SDK checksum trailer on an uploaded part.
     monkeypatch.setenv("AWS_REQUEST_CHECKSUM_CALCULATION", "when_required")
     with mock_aws():
         client = boto3.client("s3", region_name="us-east-1")
         client.create_bucket(Bucket="exports")
-        monkeypatch.setattr(output, "_S3_BUFFER_BYTES", 5 * 1024**2 - 1)
-        # Use the S3 minimum part size so the failure happens after a part was sent.
-        open_upload = s3.open
-        monkeypatch.setattr(
-            s3,
-            "open",
-            lambda *args, **kwargs: open_upload(
-                *args, **kwargs, client=client, min_part_size=5 * 1024**2
-            ),
-        )
+        monkeypatch.setattr(boto3, "client", lambda *args, **kwargs: client)
+        # Stage a large export on disk rather than in memory.
+        monkeypatch.setattr(output, "_S3_BUFFER_BYTES", 1024**2)
         url = "s3://exports/a%20b.parquet"
         frame = pd.DataFrame({"n": [1]})
         output.write_dataframe(frame, url)
@@ -785,7 +777,8 @@ def test_s3_parquet_stream_commits_complete_files_and_aborts_failed_uploads(
         original = client.get_object(**key)["Body"].read()
         assert pq.read_table(io.BytesIO(original)).to_pylist() == [{"n": 1}]
 
-        blob = np.random.default_rng(42).bytes(5 * 1024**2 + 1024)
+        # Larger than boto3's multipart threshold, so it goes up in parts.
+        blob = np.random.default_rng(42).bytes(9 * 1024**2)
         large = pd.DataFrame({"blob": [blob]})
         output.write_dataframe(large, url)
         completed = client.get_object(**key)["Body"].read()
@@ -806,9 +799,7 @@ def test_s3_parquet_stream_commits_complete_files_and_aborts_failed_uploads(
         assert client.get_object(**key)["Body"].read() == completed
 
         def fail(frame, destination, **kwargs):
-            destination.write(b"x" * (5 * 1024**2))
-            upload = client.list_multipart_uploads(Bucket="exports")["Uploads"][0]
-            assert client.list_parts(**key, UploadId=upload["UploadId"])["Parts"]
+            destination.write(b"x" * (2 * 1024**2))
             raise ValueError("encoding failed")
 
         monkeypatch.setattr(pd.DataFrame, "to_parquet", fail)
@@ -817,6 +808,7 @@ def test_s3_parquet_stream_commits_complete_files_and_aborts_failed_uploads(
                 client.delete_object(**key)
             with pytest.raises(click.ClickException, match="encoding failed"):
                 output.write_dataframe(frame, url)
+            # Nothing is uploaded before the export is complete.
             assert not client.list_multipart_uploads(Bucket="exports").get("Uploads")
             if existing:
                 assert client.get_object(**key)["Body"].read() == completed
@@ -932,11 +924,12 @@ def test_numeric_categories_keep_uint64_labels_and_native_float32_precision(tmp_
     assert rows[0]["ratio"].is_signed()
 
 
-def test_mixed_json_preserves_sparse_and_nullable_boolean_columns(tmp_path):
+def test_mixed_json_preserves_sparse_and_nullable_arrow_columns(tmp_path):
     frame = pd.DataFrame(
         {
             "sparse": pd.arrays.SparseArray([0, 3, 0], dtype="int64"),
             "flag": pd.Series([None, True, False], dtype=pd.ArrowDtype(pa.bool_())),
+            "count": pd.Series([2**62 + 1, None, 3], dtype=pd.ArrowDtype(pa.int64())),
             "ratio": [0.1, None, -0.0],
         }
     )
@@ -944,9 +937,9 @@ def test_mixed_json_preserves_sparse_and_nullable_boolean_columns(tmp_path):
     output.write_dataframe(frame, str(path))
 
     assert json.loads(path.read_text()) == [
-        {"sparse": 0, "flag": None, "ratio": 0.1},
-        {"sparse": 3, "flag": True, "ratio": None},
-        {"sparse": 0, "flag": False, "ratio": -0.0},
+        {"sparse": 0, "flag": None, "count": 2**62 + 1, "ratio": 0.1},
+        {"sparse": 3, "flag": True, "count": None, "ratio": None},
+        {"sparse": 0, "flag": False, "count": 3, "ratio": -0.0},
     ]
 
 

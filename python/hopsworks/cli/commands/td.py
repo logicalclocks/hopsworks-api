@@ -200,11 +200,15 @@ def td_read(
     fv = _get_fv(ctx, feature_view, fv_version)
     try:
         with output.parquet_read_scope(output_file) as parquet_read:
-            features, labels = fv.get_training_data(
-                training_dataset_version=td_version,
-                dataframe_type="pandas",
-                split=split,
-            )
+            if split is None:
+                features, labels = fv.get_training_data(
+                    training_dataset_version=td_version, dataframe_type="pandas"
+                )
+            else:
+                # Reads only the requested partition of a materialized version.
+                features, labels = fv._get_training_data_split(
+                    td_version, split, dataframe_type="pandas"
+                )
         df = features
         if labels is not None:
             import pandas as pd

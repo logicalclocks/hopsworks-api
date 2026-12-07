@@ -614,14 +614,18 @@ def test_preview_and_infer_metadata_read_the_file_at_the_path_given(data_source)
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout)["rows"] == [{"v": "south/orders.csv"}]
     invoke("datasource", "infer-metadata", "s3", "south/orders.csv")
-    south.infer_metadata.assert_called_once_with()
+    # The SDK takes the rows the backend nests, each with a cell per feature.
+    preview = south.infer_metadata.call_args.kwargs["preview_data"]
+    assert preview.preview == [
+        {"values": [{"value0": "v", "value1": "south/orders.csv"}]}
+    ]
     north.infer_metadata.assert_not_called()
 
 
 def test_infer_metadata_reads_the_table_of_the_named_schema(data_source):
     daily, archive = _in_schemas(data_source, "daily", "archive")
     invoke("datasource", "infer-metadata", "sf", "orders", "--schema", "archive")
-    archive.infer_metadata.assert_called_once_with()
+    archive.infer_metadata.assert_called_once()
     daily.infer_metadata.assert_not_called()
 
 

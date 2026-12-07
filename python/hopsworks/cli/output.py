@@ -23,8 +23,6 @@ import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import orjson
-
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -334,8 +332,7 @@ def _nested_json(value: Any, encode_bytes: Callable[[bytes], str | list[int]]) -
         if value.ndim and value.dtype.kind in "biuf" and value.dtype.itemsize <= 8:
             return _numeric_json(value)
         return _exact_json(list(value) if value.ndim else value[()], encode_bytes)
-    # orjson handles Enum and datetime objects itself, with different output
-    # from the SDK scalar formatter. Only fast-encode plain JSON scalars here.
+    # Only containers of plain JSON scalars take the compact encoder, which writes them as the scalar formatter does.
     if type(value) is dict:
         plain = all(
             type(key) is str and type(item) in _JSON_SCALAR_TYPES
@@ -347,9 +344,9 @@ def _nested_json(value: Any, encode_bytes: Callable[[bytes], str | list[int]]) -
         )
     if plain:
         try:
-            return orjson.dumps(value).decode()
-        except orjson.JSONEncodeError:
-            # E.g. a non-string key, a lone surrogate, or a wider-than-64-bit integer.
+            return _COMPACT_JSON.encode(value)
+        except ValueError:
+            # A nonfinite float, which the scalar formatter writes as null.
             pass
     if isinstance(value, (list, tuple)):
         return "[" + ",".join(_exact_json(item, encode_bytes) for item in value) + "]"
@@ -389,13 +386,16 @@ def _exact_json(
 
 def _numeric_json(values: Any) -> str:
     """Encode a NumPy array with shortest decimals at its native precision and nonfinite numbers as null."""
-    import numpy as np
-
-    if values.dtype.kind == "f" and values.dtype.itemsize == 2:
-        # orjson formats half-precision numbers as single precision.
-        values = values.astype(str).astype(np.float64)
-    values = np.ascontiguousarray(values, dtype=values.dtype.newbyteorder("="))
-    return orjson.dumps(values, option=orjson.OPT_SERIALIZE_NUMPY).decode()
+    if values.dtype.kind != "f":
+        return _COMPACT_JSON.encode(values.tolist())
+    if values.dtype.itemsize < 8:
+        # The double of each float's shortest decimal, as `_python_scalar` reads it.
+        numbers = [float(str(value)) for value in values]
+    else:
+        numbers = values.tolist()
+    return _COMPACT_JSON.encode(
+        [number if math.isfinite(number) else None for number in numbers]
+    )
 
 
 # Tokens in a JSON array containing only strings and nulls. Escaped quotes,
@@ -511,6 +511,7 @@ def _exact_json_records(frame: Any, names: list[str], separator: str) -> str:
 # How many rows are encoded at a time, which bounds the memory of a large export.
 _CHUNK_ROWS = 8192
 _JSON_SCALAR_TYPES = {type(None), bool, int, float, str}
+_COMPACT_JSON = json.JSONEncoder(separators=(",", ":"), allow_nan=False)
 # The column kinds pandas writes exactly; it caps floats at 15 digits.
 _PANDAS_EXACT_KINDS = frozenset({"i", "u", "b", "U", "string", "empty", "boolean"})
 
@@ -668,47 +669,34 @@ _S3_BUFFER_BYTES = 32 * 1024**2
 
 
 class _S3ParquetWriter(io.BufferedIOBase):
-    """Buffer small exports for PutObject and upload larger exports in abortable parts."""
+    """Stage an export in memory, or on local disk once it outgrows `_S3_BUFFER_BYTES`, and upload it when it is complete."""
 
     def __init__(self, bucket: str, key: str):
         self._bucket = bucket
         self._key = key
-        self._buffer = io.BytesIO()
-        self._stream = self._buffer
+        # Closed by close(), which a failed export reaches as well.
+        self._staged = tempfile.SpooledTemporaryFile(max_size=_S3_BUFFER_BYTES)  # noqa: SIM115
 
     def writable(self):
         return True
 
     def tell(self):
-        return self._stream.tell()
+        return self._staged.tell()
 
     def write(self, data):
-        if self._stream is self._buffer and self.tell() + len(data) > _S3_BUFFER_BYTES:
-            from smart_open import s3
-
-            self._stream = s3.open(bucket_id=self._bucket, key_id=self._key, mode="wb")
-            self._stream.write(self._buffer.getvalue())
-            self._buffer.close()
-        return self._stream.write(data)
+        return self._staged.write(data)
 
     def _publish(self):
-        if self._stream is self._buffer:
-            import boto3
+        import boto3
 
-            self._buffer.seek(0)
-            boto3.client("s3").put_object(
-                Bucket=self._bucket, Key=self._key, Body=self._buffer
-            )
-        else:
-            self._stream.close()
+        self._staged.seek(0)
+        # A large export goes up in parts, which a failed upload aborts, leaving the old object in place.
+        boto3.client("s3").upload_fileobj(self._staged, self._bucket, self._key)
 
     def close(self):
         try:
-            # An encoding error or failed multipart completion leaves the old object in place.
-            if self._stream is not self._buffer and not self._stream.closed:
-                self._stream.terminate()
+            self._staged.close()
         finally:
-            self._buffer.close()
             super().close()
 
 

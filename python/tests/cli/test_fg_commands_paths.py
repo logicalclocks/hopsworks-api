@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from types import SimpleNamespace
 from unittest import mock
 
@@ -541,7 +542,7 @@ def _avro_writer(library: str, schema: list, monkeypatch):
         monkeypatch.setattr(kafka_engine, "HAS_AVRO", True)
         monkeypatch.setattr(kafka_engine, "avro", sys.modules["avro"], raising=False)
     monkeypatch.setattr(kafka_engine, "HAS_FAST_AVRO", library == "fastavro")
-    return kafka_engine._complex_feature_writer(json.dumps(schema))
+    return kafka_engine._get_encoder_func(json.dumps(schema))
 
 
 @pytest.mark.parametrize("library", ["fastavro", "avro"])
@@ -569,6 +570,8 @@ def test_insert_hands_the_sdk_arrays_its_avro_writers_take(
     from hsfs.core import kafka_engine
     from hsfs.engine import python
 
+    # The SDK writes a stream group's rows through Kafka.
+    fg.stream = True
     fg.columns = [Feature("values", feature_type)]
     fg.insert.return_value = (None, None)
     rows = json.dumps([{"values": cell}, {"values": None}])
@@ -602,6 +605,7 @@ def test_insert_hands_the_sdk_times_in_arrays_an_iceberg_table_takes(
     from hsfs.core.delta_engine import DeltaEngine
     from hsfs.core.iceberg_engine import IcebergEngine
 
+    fg.online_enabled, fg.time_travel_format = False, "ICEBERG"
     fg.columns = [Feature("values", "array<timestamp>")]
     fg.insert.return_value = (None, None)
     result = invoke("fg", "insert", "txn", input=json.dumps([{"values": cell}]))
@@ -617,6 +621,196 @@ def test_insert_hands_the_sdk_times_in_arrays_an_iceberg_table_takes(
     frame = DeltaEngine._prepare_df_for_delta(fg.insert.call_args.args[0])
     table.append(IcebergEngine._reconcile_timestamp_tz(frame, table))
     assert table.scan().to_arrow().to_pylist() == [{"values": written}]
+
+
+_ROUTES = [
+    (FeatureGroup, {"stream": True, "online_enabled": False}, None),
+    (FeatureGroup, {"stream": True, "online_enabled": True}, "online"),
+    (FeatureGroup, {"time_travel_format": "ICEBERG", "online_enabled": True}, None),
+    (
+        FeatureGroup,
+        {"time_travel_format": "ICEBERG", "online_enabled": True},
+        "online",
+    ),
+    (FeatureGroup, {"time_travel_format": "ICEBERG", "online_enabled": False}, None),
+    (FeatureGroup, {"time_travel_format": "DELTA", "online_enabled": True}, None),
+    (FeatureGroup, {"time_travel_format": "HUDI", "online_enabled": True}, None),
+    (FeatureGroup, {"time_travel_format": "HUDI", "online_enabled": False}, None),
+    (ExternalFeatureGroup, {"online_enabled": True}, None),
+    (ExternalFeatureGroup, {"online_enabled": False}, None),
+]
+
+
+@pytest.mark.parametrize(("cls", "attrs", "storage"), _ROUTES)
+def test_insert_paths_are_the_python_engines(monkeypatch, cls, attrs, storage):
+    """The CLI's view of an insert's writes is the one the SDK's Python engine takes."""
+    from hopsworks.cli.commands import fg as fg_cmd
+    from hsfs.engine import python
+
+    group = _fg(cls, **{"stream": False, **attrs})
+    engine = python.Engine()
+    writes = set()
+    monkeypatch.setattr(
+        engine, "_run_materialization_job", lambda *a, **k: writes.add("kafka")
+    )
+    monkeypatch.setattr(
+        engine, "_write_dataframe_kafka", lambda *a, **k: writes.add("kafka")
+    )
+    monkeypatch.setattr(engine, "_legacy_save_dataframe", lambda *a, **k: None)
+    iceberg = mock.Mock()
+    iceberg.return_value._save_iceberg_fg.side_effect = lambda *a, **k: writes.add(
+        "iceberg"
+    )
+    monkeypatch.setattr(python.iceberg_engine, "IcebergEngine", iceberg)
+    monkeypatch.setattr(python.delta_engine, "DeltaEngine", mock.Mock())
+    engine._save_dataframe(
+        group, pd.DataFrame(), "insert", group.online_enabled, storage, {}, {}
+    )
+    assert fg_cmd._insert_paths(group, storage) == (
+        "kafka" in writes,
+        "iceberg" in writes,
+    )
+
+
+_UTC_TIMES = [datetime(2024, 1, 2, 10, tzinfo=timezone.utc), None]
+
+
+@pytest.mark.parametrize("library", ["fastavro", "avro"])
+def test_insert_into_a_kafka_group_hands_aware_times_inside_arrays(
+    fg, monkeypatch, library
+):
+    """The SDK takes a naive time inside an array in the local time zone (fastavro) or refuses it (Apache Avro)."""
+    from hsfs.engine import python
+
+    fg.stream = True
+    fg.columns = [Feature("values", "array<timestamp>")]
+    fg.insert.return_value = (None, None)
+    rows = json.dumps([{"values": ["2024-01-02T12:00:00+02:00", None]}])
+    result = invoke("fg", "insert", "txn", input=rows)
+    assert result.exit_code == 0, result.output
+    frame = fg.insert.call_args.args[0]
+    assert list(frame["values"]) == [_UTC_TIMES]
+    assert _sdk_types(frame)["values"] == "array<timestamp>"
+    schema = _avro_schema("array<timestamp>")
+    writer = _avro_writer(library, schema, monkeypatch)
+    fastavro = pytest.importorskip("fastavro")
+    for row in python.Engine._iter_dataframe_rows(frame):
+        stream = io.BytesIO()
+        writer(row["values"], stream)
+        stream.seek(0)
+        assert fastavro.schemaless_reader(stream, fastavro.parse_schema(schema)) == (
+            _UTC_TIMES
+        )
+
+
+@pytest.mark.parametrize("library", ["fastavro", "avro"])
+def test_insert_into_a_kafka_group_hands_aware_times_inside_arrow_structs(
+    fg, tmp_path, monkeypatch, library
+):
+    """A struct with a binary field arrives as an Arrow column, whose naive times the SDK would take as it does in an object column."""
+    from hsfs.engine import python
+
+    fg.stream = True
+    feature_type = "struct<at:timestamp,raw:binary>"
+    fg.columns = [Feature("details", feature_type)]
+    fg.insert.return_value = (None, None)
+    path = tmp_path / "events.csv"
+    cell = {"at": pd.Timestamp("2024-01-02 10:00"), "raw": b"\xff"}
+    output.write_dataframe(pd.DataFrame({"details": [cell]}), str(path))
+    result = invoke("fg", "insert", "txn", "--file", str(path))
+    assert result.exit_code == 0, result.output
+    frame = fg.insert.call_args.args[0]
+    assert isinstance(frame["details"].dtype, pd.ArrowDtype)
+    assert _sdk_types(frame)["details"] == feature_type
+    record = {
+        "type": "record",
+        "name": "details",
+        "fields": [
+            {"name": "at", "type": ["null", _AVRO_TYPES["timestamp"]]},
+            {"name": "raw", "type": ["null", "bytes"]},
+        ],
+    }
+    schema = ["null", record]
+    writer = _avro_writer(library, schema, monkeypatch)
+    fastavro = pytest.importorskip("fastavro")
+    expected = {"at": datetime(2024, 1, 2, 10, tzinfo=timezone.utc), "raw": b"\xff"}
+    for row in python.Engine._iter_dataframe_rows(frame):
+        stream = io.BytesIO()
+        writer(row["details"], stream)
+        stream.seek(0)
+        assert fastavro.schemaless_reader(stream, fastavro.parse_schema(schema)) == (
+            expected
+        )
+
+
+def test_insert_into_an_online_iceberg_group_writes_each_store_from_its_own_rows(fg):
+    """PyIceberg takes the naive times of the offline table, and Kafka the aware ones, so each store gets its own rows."""
+    fg.online_enabled, fg.time_travel_format = True, "ICEBERG"
+    fg.columns = [Feature("values", "array<timestamp>")]
+    fg.insert.return_value = (None, None)
+    rows = json.dumps([{"values": ["2024-01-02T12:00:00+02:00", None]}])
+    result = invoke("fg", "insert", "txn", input=rows)
+    assert result.exit_code == 0, result.output
+    offline, online = fg.insert.call_args_list
+    assert offline.kwargs["storage"] == "offline"
+    assert list(offline.args[0]["values"]) == [[datetime(2024, 1, 2, 10), None]]
+    assert online.kwargs["storage"] == "online"
+    assert online.kwargs["validation_options"] == {"run_validation": False}
+    assert list(online.args[0]["values"]) == [_UTC_TIMES]
+
+
+def test_insert_into_an_online_iceberg_group_without_nested_times_is_one_write(fg):
+    fg.online_enabled, fg.time_travel_format = True, "ICEBERG"
+    fg.columns = [Feature("id", "bigint")]
+    fg.insert.return_value = (None, None)
+    result = invoke("fg", "insert", "txn", input=json.dumps([{"id": 1}]))
+    assert result.exit_code == 0, result.output
+    assert fg.insert.call_count == 1
+    assert "storage" not in fg.insert.call_args.kwargs
+
+
+def test_insert_reports_an_online_write_failing_after_the_offline_table(fg):
+    fg.online_enabled, fg.time_travel_format = True, "ICEBERG"
+    fg.columns = [Feature("values", "array<timestamp>")]
+    fg.insert.side_effect = [(None, None), RuntimeError("broker down")]
+    rows = json.dumps([{"values": ["2024-01-02T12:00:00Z"]}])
+    result = invoke("fg", "insert", "txn", input=rows)
+    assert result.exit_code == 1
+    assert (
+        "Insert failed: the offline table was written, but the online write failed: "
+        "broker down"
+    ) in result.output
+
+
+@pytest.mark.parametrize("fast_avro", [True, False])
+def test_insert_without_fastavro_hands_kafka_python_numbers(fg, monkeypatch, fast_avro):
+    """Apache Avro refuses the NumPy scalars of a nullable column, which fastavro takes."""
+    from hopsworks_common.core import constants
+    from hsfs.core import kafka_engine
+    from hsfs.engine import python
+
+    monkeypatch.setattr(constants, "HAS_FAST_AVRO", fast_avro)
+    fg.stream = True
+    fg.columns = [Feature("count", "int"), Feature("score", "float")]
+    fg.insert.return_value = (None, None)
+    rows = json.dumps([{"count": 3, "score": 0.5}, {"count": None, "score": None}])
+    result = invoke("fg", "insert", "txn", input=rows)
+    assert result.exit_code == 0, result.output
+    frame = fg.insert.call_args.args[0]
+    assert _sdk_types(frame) == {"count": "int", "score": "float"}
+    assert isinstance(frame["count"].dtype, pd.ArrowDtype) is not fast_avro
+    if not fast_avro:
+        schema = {
+            "type": "record",
+            "name": "row",
+            "fields": [
+                {"name": "count", "type": ["null", "int"]},
+                {"name": "score", "type": ["null", "float"]},
+            ],
+        }
+        writer = _avro_writer("avro", schema, monkeypatch)
+        for row in python.Engine._iter_dataframe_rows(frame):
+            kafka_engine._encode_row({}, writer, row)
 
 
 def test_insert_refuses_a_null_in_a_vector_of_an_embedding(fg):
@@ -1631,6 +1825,8 @@ def test_archive_import_requires_one_json_file_before_any_write(
 
 @pytest.mark.parametrize("reverse", [False, True])
 def test_temporal_arrays_share_one_unit_across_rows(fg, reverse):
+    # An offline group's rows reach the SDK as the CLI reads them.
+    fg.online_enabled = False
     fg.columns = [Feature("ts", "array<array<timestamp>>")]
     rows = [[[86400000, None]], None, [[]], [[1704067200000]]]
     expected = [[[datetime(1970, 1, 2), None]], None, [[]], [[datetime(2024, 1, 1)]]]

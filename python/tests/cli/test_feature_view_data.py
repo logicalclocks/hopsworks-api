@@ -247,16 +247,17 @@ def test_failed_export_preserves_previous_file(tmp_path, monkeypatch, ext):
 @pytest.mark.parametrize("split", ["train", "validation", "test"])
 def test_split_read_renders_its_features_and_labels(mock_project, split):
     fv = mock_project.get_feature_store.return_value.get_feature_view.return_value
-    fv.get_training_data.return_value = (
+    fv._get_training_data_split.return_value = (
         pd.DataFrame({"feature": [11]}),
         pd.DataFrame({"target": [7]}),
     )
     rows = json.loads(
         run("td", "read", "view", "1", "--td-version", "1", "--split", split, "--json")
     )
-    fv.get_training_data.assert_called_once_with(
-        training_dataset_version=1, dataframe_type="pandas", split=split
+    fv._get_training_data_split.assert_called_once_with(
+        1, split, dataframe_type="pandas"
     )
+    fv.get_training_data.assert_not_called()
     assert rows == [{"feature": 11, "target": 7}]
 
 

@@ -111,6 +111,38 @@ def test_list_of_the_project_root_shows_its_datasets(dataset_api):
 
 
 @pytest.mark.parametrize(
+    ("os_name", "path", "sent"),
+    [
+        ("nt", "Resources\\sub\\", "Resources/sub/"),
+        ("nt", "Resources/sub", "Resources/sub"),
+        ("posix", "Resources/a\\b", "Resources/a\\b"),
+    ],
+    ids=["windows-backslashes", "windows-slashes", "posix-backslash-in-a-name"],
+)
+def test_list_takes_a_windows_path_with_backslashes(
+    dataset_api, monkeypatch, os_name, path, sent
+):
+    dataset_api._list_entries.return_value = []
+    monkeypatch.setattr(files.os, "name", os_name)
+    result = CliRunner().invoke(cli, ["files", "list", path])
+    assert result.exit_code == 0, result.output
+    dataset_api._list_entries.assert_called_once_with(sent, offset=0, limit=PAGE)
+
+
+@pytest.mark.parametrize(
+    ("path", "relative"),
+    [
+        ("/Projects/demo", ""),
+        ("/Projects/demo/Resources", "/Resources"),
+        ("/Projects/demo/Resources/Projects/demo/x", "/Resources/Projects/demo/x"),
+        ("/Projects/demo_archive/shared", "/Projects/demo_archive/shared"),
+    ],
+)
+def test_only_the_project_itself_is_made_relative(path, relative):
+    assert files._project_relative(path, "demo") == relative
+
+
+@pytest.mark.parametrize(
     ("created", "shown"), [("Resources/new", "Resources/new"), (None, "Resources/x")]
 )
 def test_mkdir_reports_the_created_path(dataset_api, created, shown):

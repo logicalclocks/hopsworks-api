@@ -75,11 +75,11 @@ def test_split_parquet_export_keeps_flight_map_units_and_pandas_label_dtype(
     client._connection.do_get.return_value = table.to_reader()
     labels = pd.DataFrame({"label": pd.Series([1, None], dtype="Int64")})
 
-    def read(**kwargs):
+    def read(*args, **kwargs):
         features = ArrowFlightClient._get_dataset(client, "test", timeout=1, headers=[])
         return features, labels
 
-    view.get_training_data.side_effect = read
+    view._get_training_data_split.side_effect = read
     view.get_training_dataset_schema.return_value = [
         SimpleNamespace(name="clocks", type="map<string,timestamp>")
     ]
@@ -229,7 +229,7 @@ def test_td_keyword_writes(view):
 
 
 def test_td_read_of_a_split_surfaces_an_unrelated_value_error(view):
-    view.get_training_data.side_effect = ValueError("corrupt split")
+    view._get_training_data_split.side_effect = ValueError("corrupt split")
     result = invoke("td", "read", "view", "1", "--td-version", "1", "--split", "test")
     assert result.exit_code == 1
     assert "Could not read training data: corrupt split" in result.output

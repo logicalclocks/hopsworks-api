@@ -2691,9 +2691,8 @@ def connector_preview(
             click.echo(str(data))
         return
     features = data.features if data else []
-    preview = data.preview if data else []
     # Each row holds its cells as {"value0": column, "value1": value}, in the order of the features.
-    rows = [row.get("values") or [] for row in preview]
+    rows = [row.get("values") or [] for row in _preview_rows(data)]
     clashes = "; ".join(
         " and ".join(repr(n) for n in names) for names in _same_json_keys(rows)
     )
@@ -2754,15 +2753,103 @@ def _same_json_keys(rows: list[list[dict]]) -> list[list[str]]:
 
 
 def _text_rows(features: list, rows: list[list[dict]]) -> list[list]:
-    """The rows' values under the features: by column name, since a document store's row lists only its own fields, in its own order, as the SDK matches them."""
+    """The rows' values under the features: by column name, since a document store's row lists only its own fields, in its own order."""
     from hopsworks_common import util
-    from hsfs.core.data_source_api import _row_values
 
     names = [util._autofix_feature_name(f.name) for f in features]
     return [
         ["" if value is None else value for value in _row_values(row, names)]
         for row in rows
     ]
+
+
+# The inference endpoint's DataSourceInferenceController.formatPreview reads fewer rows for wider schemas.
+# truncateValue folds ASCII whitespace, trims U+0000 through U+0020 and clips at 120 UTF-16 code units.
+_INFERENCE_VALUE_CHARS = 120
+_INFERENCE_WHITESPACE = re.compile(r"\s+", re.ASCII)
+_INFERENCE_TRIM = "".join(map(chr, range(33)))
+
+
+def _preview_rows(data: Any) -> list:
+    """The preview rows of `data`, which the backend nests in an object of their own, {"preview": [rows]}."""
+    preview = data.preview if data else None
+    if isinstance(preview, dict):
+        preview = preview.get("preview")
+    return preview if isinstance(preview, list) else []
+
+
+def _cells(row: Any) -> list[dict]:
+    """The column and value pairs of a preview row."""
+    cells = row.get("values") if isinstance(row, dict) else None
+    if not isinstance(cells, list):
+        return []
+    return [cell if isinstance(cell, dict) else {} for cell in cells]
+
+
+def _row_values(cells: list[dict], names: list[str]) -> list:
+    """The value of each feature named in `names` in one row, None where the row has none.
+
+    Feature names are autofixed, as the cells' column names are not, so columns such as `customer id` and `customer_id` have one feature name.
+    Features that share a name take the cells of that name in order when the row holds one for each.
+    In a row that holds fewer, which feature a cell is of is unknown, and none of them takes it.
+    """
+    from collections import Counter
+
+    from hopsworks_common import util
+
+    by_name: dict[str, list] = {}
+    for cell in cells:
+        name = util._autofix_feature_name(str(cell.get("value0")))
+        by_name.setdefault(name, []).append(cell.get("value1"))
+    wanted = Counter(names)
+    known = {
+        name: iter(values)
+        for name, values in by_name.items()
+        if len(values) == wanted[name]
+    }
+    return [next(known[name]) if name in known else None for name in names]
+
+
+def _inference_value(value: Any) -> Any:
+    """Keep enough of a long cell for the server to produce the same prompt."""
+    if not isinstance(value, str) or len(value) <= _INFERENCE_VALUE_CHARS:
+        return value
+    # Trimming the prefix also removes an incomplete whitespace run at its end.
+    # Once more than 120 characters remain, no suffix can change the first 120.
+    end = _INFERENCE_VALUE_CHARS * 2
+    while True:
+        normalized = _INFERENCE_WHITESPACE.sub(" ", value[:end]).strip(_INFERENCE_TRIM)
+        if len(normalized) > _INFERENCE_VALUE_CHARS:
+            # This many code points retain at least the 120 UTF-16 units the server uses.
+            return normalized[:_INFERENCE_VALUE_CHARS] + "…"
+        if end >= len(value):
+            return normalized
+        end *= 2
+
+
+def _inference_preview(data: Any) -> Any:
+    """The preview to infer metadata from: the rows the inference endpoint reads, each with a cell per feature, in the order of the features.
+
+    The SDK takes the i-th cell of a row as the i-th feature's sample.
+    A document store's row holds only its own document's fields, in its own order, so the cells are matched to the features by name.
+    """
+    from hsfs.core.data_source_data import DataSourceData
+
+    features = data.features or []
+    names = [feature.name for feature in features]
+    row_limit = max(3, int(100 * 1.1 ** -len(features)))
+    rows = [
+        {
+            "values": [
+                {"value0": feature.column_name, "value1": _inference_value(value)}
+                for feature, value in zip(
+                    features, _row_values(_cells(row), names), strict=True
+                )
+            ]
+        }
+        for row in _preview_rows(data)[:row_limit]
+    ]
+    return DataSourceData(features=features, preview=rows)
 
 
 @datasource_group.command("infer-metadata")
@@ -2800,7 +2887,11 @@ def connector_infer_metadata(
 
     match = _table(_data_source(ctx, name), name, table, database, schema)
     try:
-        inferred = match.infer_metadata()
+        data = match.get_data()
+        # With no data, the SDK fetches the preview again and says there is nothing to infer from.
+        inferred = match.infer_metadata(
+            preview_data=_inference_preview(data) if data is not None else None
+        )
     except PlatformIntelligenceException as exc:
         raise click.ClickException(str(exc)) from exc
     except Exception as exc:  # noqa: BLE001

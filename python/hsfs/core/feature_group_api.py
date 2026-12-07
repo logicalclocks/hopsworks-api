@@ -149,7 +149,7 @@ class FeatureGroupApi:
         Returns:
             feature group metadata object
         """
-        if version is not None:
+        if version:
             fgs_json = self._get_feature_group_by_version(
                 feature_store_id, name, version
             )

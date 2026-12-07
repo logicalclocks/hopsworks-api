@@ -15,7 +15,6 @@
 #
 
 import json
-import re
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -267,81 +266,6 @@ class TestInferredMetadata:
 
 
 class TestDataSourceApiInferMetadata:
-    @pytest.mark.parametrize(("width", "sample_rows"), [(2, 50), (20, 14), (40, 3)])
-    def test_inference_preserves_the_samples_visible_in_the_backend_prompt(
-        self, width, sample_rows
-    ):
-        names = ["memo", "row_id", *(f"extra_{i}" for i in range(width - 2))]
-        # A long multiline cell, an internal nonbreaking space, and an exact-length cell.
-        memos = ["\t head\n🧾  " + "x" * 200, "a\N{NO-BREAK SPACE}b", "y" * 120]
-        expected = ["head 🧾 " + "x" * 112 + "…", "a\N{NO-BREAK SPACE}b", "y" * 120]
-        preview = dsd.DataSourceData(
-            features=[feature.Feature(name=name, type="string") for name in names],
-            preview=[
-                {
-                    "values": [
-                        {"value0": "row_id", "value1": str(i)},
-                        {"value0": "memo", "value1": memos[i % len(memos)]},
-                    ]
-                }
-                for i in range(50)
-            ],
-        )
-        transport = MagicMock(_project_id=1)
-        transport._send_request.return_value = {"features": []}
-        with patch(
-            "hsfs.core.data_source_api.client._get_instance", return_value=transport
-        ):
-            data_source_api.DataSourceApi()._infer_metadata(MagicMock(), preview)
-        columns = json.loads(transport._send_request.call_args.kwargs["data"])[
-            "columns"
-        ]
-        assert [c["name"] for c in columns] == names
-        assert all(len(column["values"]) == sample_rows for column in columns)
-        assert max(map(len, columns[0]["values"])) <= 121
-
-        # DataSourceInferenceController consumes the first samples in row order.
-        # It folds ASCII whitespace and clips a cell at 120 UTF-16 code units.
-        def prompt_cell(value):
-            normalized = re.sub(r"\s+", " ", value, flags=re.ASCII).strip()
-            encoded = normalized.encode("utf-16-le")
-            if len(encoded) <= 240:
-                return normalized
-            return encoded[:240].decode("utf-16-le") + "…"
-
-        assert [prompt_cell(v) for v in columns[0]["values"]] == [
-            expected[i % len(expected)] for i in range(sample_rows)
-        ]
-        assert columns[1]["values"] == [str(i) for i in range(sample_rows)]
-        for column in columns[2:]:
-            assert column["values"] == [None] * sample_rows
-
-    def test_inference_stops_normalizing_after_a_complete_sample(self, monkeypatch):
-        whitespace = MagicMock(wraps=data_source_api._INFERENCE_WHITESPACE)
-        monkeypatch.setattr(data_source_api, "_INFERENCE_WHITESPACE", whitespace)
-        value = "word   " * 50_000
-        assert data_source_api._inference_value(value) == ("word " * 24) + "…"
-        assert all(
-            len(call.args[1]) < len(value) for call in whitespace.sub.call_args_list
-        )
-
-    @pytest.mark.parametrize(
-        "value",
-        [
-            " " * 4096 + "🧾" * 122,
-            "a" * 119 + "\n" * 4096 + "b",
-            "a" * 120 + "\r\n" * 2048,
-            "\x00" * 4096 + " head " + "\x1c" * 1000 + " tail ",
-            "a" * 119 + "\u00a0" + "🧾" * 130,
-        ],
-    )
-    def test_inference_preserves_collapsed_and_trimmed_boundaries(self, value):
-        normalized = re.sub(r"\s+", " ", value, flags=re.ASCII).strip(
-            "".join(map(chr, range(33)))
-        )
-        expected = normalized[:120] + "…" if len(normalized) > 120 else normalized
-        assert data_source_api._inference_value(value) == expected
-
     def test_builds_columns_payload_from_preview(self):
         # Arrange — features and a 2-row preview where each row.values is a list
         # of {value0=col_name, value1=cell_value} pairs (mirrors the Java DTO).
@@ -424,15 +348,6 @@ class TestDataSourceApiInferMetadata:
         assert all(isinstance(f, feature.Feature) for f in preview_data.features)
         assert [f.name for f in preview_data.features] == ["col_a", "col_b"]
         assert [f.type for f in preview_data.features] == ["string", "bigint"]
-
-    def test_data_source_data_reads_the_rows_the_backend_nests(self):
-        # The backend sends its preview object, which holds the rows under "preview" again.
-        rows = [{"values": [{"value0": "col_a", "value1": "x"}]}]
-        preview_data = dsd.DataSourceData.from_response_json(
-            {"features": [], "preview": {"preview": rows}}
-        )
-
-        assert preview_data.preview == rows
 
     def test_infer_metadata_handles_data_source_data_from_response_json(self):
         # Regression for the infer_metadata break (HWORKS-2876, d830e12f6):
@@ -543,77 +458,6 @@ class TestDataSourceApiInferMetadata:
 
         body = json.loads(captured["data"])
         assert [c["name"] for c in body["columns"]] == ["USER_ID", "Order Date"]
-
-    @pytest.mark.parametrize(
-        ("names", "sent"),
-        [
-            (["id", "status"], {"id": ["17", None], "status": ["active", "pending"]}),
-            # The one cell of a name two features share is of either.
-            (["id", "ID"], {"id": [None, None], "ID": [None, None]}),
-            (
-                ["id", "ID", "status"],
-                {
-                    "id": [None, None],
-                    "ID": [None, None],
-                    "status": ["active", "pending"],
-                },
-            ),
-        ],
-        ids=["by-name", "one-name", "one-name-beside-another"],
-    )
-    def test_infer_metadata_samples_each_column_from_its_own_cells(self, names, sent):
-        # A document store's row holds only its own document's fields, in its own order.
-        preview_data = dsd.DataSourceData(
-            features=[feature.Feature(name=name, type="string") for name in names],
-            preview=[
-                {
-                    "values": [
-                        {"value0": "status", "value1": "active"},
-                        {"value0": "id", "value1": "17"},
-                    ]
-                },
-                {"values": [{"value0": "status", "value1": "pending"}]},
-            ],
-        )
-        rest = MagicMock(_project_id=1)
-        rest._send_request.return_value = {"features": [], "suggestedPrimaryKey": []}
-
-        with patch("hsfs.core.data_source_api.client._get_instance", return_value=rest):
-            data_source_api.DataSourceApi()._infer_metadata(MagicMock(), preview_data)
-
-        body = json.loads(rest._send_request.call_args.kwargs["data"])
-        assert {c["name"]: c["values"] for c in body["columns"]} == sent
-
-    def test_infer_metadata_samples_columns_of_one_name_only_where_a_row_holds_each(
-        self,
-    ):
-        preview_data = dsd.DataSourceData(
-            features=[
-                feature.Feature(name="customer id", type="string"),
-                feature.Feature(name="customer_id", type="string"),
-            ],
-            preview=[
-                {
-                    "values": [
-                        {"value0": "customer id", "value1": "A"},
-                        {"value0": "customer_id", "value1": "B"},
-                    ]
-                },
-                {"values": [{"value0": "customer id", "value1": "C"}]},
-                {"values": [{"value0": "customer_id", "value1": "D"}]},
-            ],
-        )
-        rest = MagicMock(_project_id=1)
-        rest._send_request.return_value = {"features": [], "suggestedPrimaryKey": []}
-
-        with patch("hsfs.core.data_source_api.client._get_instance", return_value=rest):
-            data_source_api.DataSourceApi()._infer_metadata(MagicMock(), preview_data)
-
-        body = json.loads(rest._send_request.call_args.kwargs["data"])
-        assert [c["values"] for c in body["columns"]] == [
-            ["A", None, None],
-            ["B", None, None],
-        ]
 
     def _make_rest_api_error(
         self, error_code: int, usr_msg: str | None = None

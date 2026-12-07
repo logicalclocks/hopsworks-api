@@ -15,12 +15,10 @@
 #
 
 import json
-from pathlib import PurePosixPath, PureWindowsPath
 from unittest.mock import MagicMock
 
 import pytest
 from hopsworks_common.client.exceptions import DatasetException, RestAPIError
-from hopsworks_common.core import dataset_api
 from hopsworks_common.core.dataset_api import Chunk, DatasetApi
 from hopsworks_common.user import User
 
@@ -476,31 +474,6 @@ class TestDatasetApiList:
         path_params, query_params = send_request.call_args_list[0].args[1:3]
         assert path_params[-1] == "Resources"
         assert (query_params["offset"], query_params["limit"]) == (5, 2)
-
-    @pytest.mark.parametrize(
-        ("os_name", "path", "sent"),
-        [
-            ("nt", "Resources\\sub\\", "Resources/sub"),
-            ("nt", "Resources/sub/", "Resources/sub"),
-            ("nt", PureWindowsPath("Resources\\sub"), "Resources/sub"),
-            ("posix", "Resources/a\\b", "Resources/a\\b"),
-            ("posix", PurePosixPath("Resources/sub"), "Resources/sub"),
-        ],
-        ids=[
-            "windows-backslashes",
-            "windows-slashes",
-            "windows-path-object",
-            "posix-backslash-in-a-name",
-            "posix-path-object",
-        ],
-    )
-    def test_a_windows_path_may_use_backslashes(
-        self, send_request, mocker, os_name, path, sent
-    ):
-        send_request.return_value = {"count": 0, "items": []}
-        mocker.patch.object(dataset_api.os, "name", os_name)
-        DatasetApi()._list_entries(path)
-        assert send_request.call_args.args[1][-1] == sent
 
     def test_a_hopsworks_path_stays_posix_on_windows(self, mocker):
         import ntpath

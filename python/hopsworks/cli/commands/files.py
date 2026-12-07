@@ -11,6 +11,8 @@ for the rest.
 
 from __future__ import annotations
 
+import os
+
 import click
 from hopsworks.cli import output, session
 
@@ -37,15 +39,18 @@ def dataset_list(ctx: click.Context, path: str) -> None:
         ctx: Click context.
         path: HopsFS path relative to the project root.
     """
-    from hopsworks_common import util  # noqa: PLC0415
     from hopsworks_common.core.inode import Inode  # noqa: PLC0415
 
     project = session.get_project(ctx)
     api = project.get_dataset_api()
+    # A Hopsworks path is POSIX, which a Windows user may write with backslashes.
+    remote = path.replace("\\", "/") if os.name == "nt" else path
     try:
         entries = []
         while True:
-            page = api._list_entries(path or "/", offset=len(entries), limit=_PAGE_SIZE)
+            page = api._list_entries(
+                remote or "/", offset=len(entries), limit=_PAGE_SIZE
+            )
             entries.extend(page)
             if len(page) < _PAGE_SIZE:
                 break
@@ -54,13 +59,21 @@ def dataset_list(ctx: click.Context, path: str) -> None:
 
     rows = []
     for entry in entries:
-        name = util._convert_to_project_rel_path(entry.path, project.name)
+        name = _project_relative(entry.path, project.name)
         # The project root lists datasets, which are directories.
         if isinstance(entry, Inode) and not entry.dir:
             rows.append([name, "file", entry._size])
         else:
             rows.append([name, "dir", "-"])
     output.print_table(["NAME", "KIND", "SIZE"], rows)
+
+
+def _project_relative(path: str, project_name: str) -> str:
+    """`path` relative to the project, or whole when it is outside it, such as a dataset shared from another project."""
+    prefix = f"/Projects/{project_name}"
+    if path == prefix or path.startswith(prefix + "/"):
+        return path[len(prefix) :]
+    return path
 
 
 @files_group.command("mkdir")

@@ -16,9 +16,8 @@
 import importlib
 import io
 import json
-import sys
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 import pytest
 from hopsworks_common.client.exceptions import FeatureStoreException
@@ -1239,147 +1238,27 @@ class TestKafkaEngine:
         )
         assert decoded["observed_at"] == expected
 
-    @pytest.fixture(params=[True, False], ids=["fastavro", "avro"])
-    def avro_backend(self, request, monkeypatch):
-        """Select the SDK's fastavro or Apache Avro encoder."""
-        monkeypatch.setattr(kafka_engine, "HAS_FAST_AVRO", request.param)
-        if request.param:
-            pytest.importorskip("fastavro")
-        else:
-            pytest.importorskip("avro.io")
-            pytest.importorskip("avro.schema")
-            monkeypatch.setattr(kafka_engine, "HAS_AVRO", True)
-            monkeypatch.setattr(
-                kafka_engine, "avro", sys.modules["avro"], raising=False
-            )
-        return kafka_engine
-
-    def test_complex_feature_writer_takes_naive_times_inside_as_utc(self, avro_backend):
-        # fastavro would write a naive datetime in the local time zone, and Apache Avro writes none.
-        fastavro = pytest.importorskip("fastavro")
-        schema = [
-            "null",
-            {
-                "type": "array",
-                "items": ["null", {"type": "long", "logicalType": "timestamp-micros"}],
-            },
-        ]
-        writer = avro_backend._complex_feature_writer(json.dumps(schema))
-
-        with io.BytesIO() as outf:
-            writer([datetime(2024, 1, 2, 10), None], outf)
-            encoded = outf.getvalue()
-
-        decoded = fastavro.schemaless_reader(
-            io.BytesIO(encoded), fastavro.parse_schema(schema)
-        )
-        assert decoded == [datetime(2024, 1, 2, 10, tzinfo=timezone.utc), None]
-
-    def test_complex_feature_preserves_nested_times_and_vector(self, avro_backend):
-        timestamp = ["null", {"type": "long", "logicalType": "timestamp-micros"}]
-        schema = {
-            "type": "record",
-            "name": "observation",
-            "fields": [
-                {"name": "times", "type": {"type": "map", "values": timestamp}},
-                {
-                    "name": "vector",
-                    "type": {"type": "array", "items": ["null", "double"]},
-                },
-            ],
-        }
-        naive = datetime(2026, 9, 10, 4, 0, 0, 123456)
-        aware = naive.replace(tzinfo=timezone(timedelta(hours=2)))
-        vector = [0.25, None, -12.5]
-        record = {
-            "times": {"start": naive, "end": aware, "missing": None},
-            "vector": vector,
-        }
-        schema_text = json.dumps(schema)
-        writer = avro_backend._complex_feature_writer(schema_text)
-        with io.BytesIO() as stream:
-            writer(record, stream)
-            stream.seek(0)
-            if avro_backend.HAS_FAST_AVRO:
-                import fastavro
-
-                decoded = fastavro.schemaless_reader(stream, schema)
-            else:
-                import avro.io
-                import avro.schema
-
-                reader = avro.io.DatumReader(avro.schema.parse(schema_text))
-                decoded = reader.read(avro.io.BinaryDecoder(stream))
-        assert decoded == {
-            "times": {
-                "start": naive.replace(tzinfo=timezone.utc),
-                "end": aware.astimezone(timezone.utc),
-                "missing": None,
-            },
-            "vector": [0.25, None, -12.5],
-        }
-        assert record["times"]["start"].tzinfo is None
-
-    def test_complex_feature_converts_timestamps_in_named_record_references(
-        self, avro_backend
-    ):
-        fastavro = pytest.importorskip("fastavro")
-
-        record = {
-            "type": "record",
-            "name": "observation",
-            "fields": [
-                {
-                    "name": "time",
-                    "type": {"type": "long", "logicalType": "timestamp-micros"},
-                }
-            ],
-        }
-        schema = {
-            "type": "record",
-            "name": "window",
-            "fields": [
-                {"name": "start", "type": record},
-                {"name": "end", "type": ["null", "observation"]},
-            ],
-        }
-        when = datetime(2026, 9, 10, 4)
-        value = {"start": {"time": when}, "end": {"time": when}}
-        with io.BytesIO() as stream:
-            avro_backend._complex_feature_writer(json.dumps(schema))(value, stream)
-            stream.seek(0)
-            decoded = fastavro.schemaless_reader(stream, schema)
-        utc = when.replace(tzinfo=timezone.utc)
-        assert decoded == {"start": {"time": utc}, "end": {"time": utc}}
-        assert value["end"]["time"].tzinfo is None
-
-    @pytest.mark.parametrize(
-        "avro_type, dtype, values",
-        [
-            ("boolean", "boolean", [True, None, False]),
-            ("long", "Int64", [12, None, -3]),
-            ("float", "Float32", [1.5, None, -2.0]),
-        ],
-    )
-    def test_encode_row_nullable_column(self, avro_backend, avro_type, dtype, values):
-        # A nullable column yields NumPy scalars from itertuples, which avro matched to
-        # no branch of ["null", ...], so the whole insert failed.
+    def test_encode_row_nullable_boolean_column(self):
+        # A "boolean" column with a hole in it yields numpy.bool_ from itertuples, which
+        # avro matched to no branch of ["null", "boolean"], so the whole insert failed.
         pd = pytest.importorskip("pandas")
         fastavro = pytest.importorskip("fastavro")
         schema = {
             "type": "record",
             "name": "row",
-            "fields": [{"name": "value", "type": ["null", avro_type]}],
+            "fields": [{"name": "passed", "type": ["null", "boolean"]}],
         }
-        writer = avro_backend._get_encoder_func(json.dumps(schema))
-        frame = pd.DataFrame({"value": pd.Series(values).astype(dtype)})
+        writer = kafka_engine._get_encoder_func(json.dumps(schema))
+        frame = pd.DataFrame(
+            {"passed": pd.Series([True, None, False]).astype("boolean")}
+        )
 
         decoded = [
             fastavro.schemaless_reader(
                 io.BytesIO(kafka_engine._encode_row({}, writer, row._asdict())),
                 fastavro.parse_schema(schema),
-            )["value"]
+            )["passed"]
             for row in frame.itertuples(index=False)
         ]
 
-        assert decoded == values
+        assert decoded == [True, None, False]

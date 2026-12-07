@@ -16,7 +16,7 @@ import math
 import random
 import re
 import sys
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from functools import cache
 from itertools import islice
@@ -368,6 +368,9 @@ def fg_lineage(
 
 def _fg_in_store(fs: Any, name: str, version: int | None, exact: bool) -> Any:
     """Resolve a feature group within one store, keeping permission and lookup errors visible."""
+    if version is not None and version < 1:
+        # Versions start at 1, and the SDK takes a version of 0 as no version.
+        return None
     try:
         if version is not None:
             return fs._get_feature_group_in_store(name, version)
@@ -888,7 +891,7 @@ def fg_insert(
                 )
             options["storage"] = "online"
     try:
-        job, _ = fg.insert(df, **options)
+        job = _insert_rows(fg, df, **options)
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Insert failed: {exc}") from exc
 
@@ -897,6 +900,145 @@ def fg_insert(
         output.info("Materialization job: %s", getattr(job, "name", "?"))
     if output.JSON_MODE:
         output.print_json({"rows": len(df), "feature_group": getattr(fg, "name", name)})
+
+
+def _insert_rows(fg: Any, df: Any, **options: Any) -> Any:
+    """Insert `df` into `fg` in the form each of the SDK's writers takes, and return the materialization job.
+
+    The SDK's Kafka writers take a naive time inside an array or struct value in the local time zone (fastavro) or refuse it (Apache Avro), while PyIceberg takes only the naive times its table declares.
+    A feature group written both ways gets each store written from its own rows.
+    """
+    kafka, iceberg = _insert_paths(fg, options.get("storage"))
+    kafka_rows = _kafka_rows(df) if kafka else None
+    if kafka_rows is None:
+        return fg.insert(df, **options)[0]
+    if not iceberg:
+        return fg.insert(kafka_rows, **options)[0]
+    job, _ = fg.insert(df, **{**options, "storage": "offline"})
+    try:
+        # The offline write has validated these rows already.
+        online = {"storage": "online", "validation_options": {"run_validation": False}}
+        fg.insert(kafka_rows, **{**options, **online})
+    except Exception as exc:
+        raise RuntimeError(
+            f"the offline table was written, but the online write failed: {exc}"
+        ) from exc
+    return job
+
+
+def _insert_paths(fg: Any, storage: str | None) -> tuple[bool, bool]:
+    """Whether the SDK's Python engine writes an insert into `fg` through Kafka, and whether it writes the offline table directly with PyIceberg."""
+    online = bool(getattr(fg, "online_enabled", False)) and storage != "offline"
+    if _fg_type_label(fg) == "external":
+        return online, False
+    if getattr(fg, "stream", False):
+        # Both stores of a stream feature group are fed from its topic.
+        return True, False
+    iceberg = (
+        storage != "online"
+        and str(getattr(fg, "time_travel_format", "")).upper() == "ICEBERG"
+    )
+    return online, iceberg
+
+
+def _kafka_rows(df: Any) -> Any | None:
+    """`df` as the SDK's Kafka writers take it, or None when they take it as it is.
+
+    A naive time inside an array or struct value becomes an aware time in UTC, as the SDK takes a top-level one.
+    Without fastavro, a nullable integer or float column becomes an Arrow column, which yields Python numbers: Apache Avro refuses NumPy scalars.
+    """
+    import pandas as pd  # noqa: PLC0415 - pandas import cost is high
+    from hopsworks_common.core.constants import HAS_FAST_AVRO  # noqa: PLC0415
+
+    converted = {}
+    for name, series in df.items():
+        arrow_type = getattr(series.dtype, "pyarrow_dtype", None)
+        if series.dtype == object:
+            values = series.tolist()
+            if any(_holds_naive_time(value) for value in values):
+                converted[name] = pd.Series(
+                    [_utc_times(value) for value in values],
+                    index=series.index,
+                    dtype=object,
+                )
+        elif arrow_type is not None:
+            # E.g. a struct with a binary field, which reads into an Arrow column.
+            aware = _utc_arrow_type(arrow_type)
+            if aware != arrow_type:
+                converted[name] = series.astype(pd.ArrowDtype(aware))
+        elif not HAS_FAST_AVRO and isinstance(
+            series.array, (pd.arrays.IntegerArray, pd.arrays.FloatingArray)
+        ):
+            import pyarrow as pa  # noqa: PLC0415 - pyarrow import cost is high
+
+            arrow_type = pa.from_numpy_dtype(series.dtype.numpy_dtype)
+            converted[name] = series.astype(pd.ArrowDtype(arrow_type))
+    if not converted:
+        return None
+    rows = df.copy(deep=False)
+    for name, series in converted.items():
+        rows[name] = series
+    return rows
+
+
+def _holds_naive_time(value: Any, nested: bool = False) -> bool:
+    """Whether an array or struct value holds a naive time."""
+    import numpy as np  # noqa: PLC0415 - numpy import cost is high
+
+    if isinstance(value, datetime):
+        return nested and value.tzinfo is None
+    if isinstance(value, dict):
+        return any(_holds_naive_time(item, True) for item in value.values())
+    if isinstance(value, np.ndarray):
+        # The SDK writes an array as its list, where only an object array holds times.
+        return value.dtype == object and any(
+            _holds_naive_time(item, True) for item in value.tolist()
+        )
+    if isinstance(value, (list, tuple)):
+        return any(_holds_naive_time(item, True) for item in value)
+    return False
+
+
+def _utc_times(value: Any) -> Any:
+    """`value` with each naive time in it, at any depth, taken as UTC."""
+    import numpy as np  # noqa: PLC0415 - numpy import cost is high
+
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, dict):
+        return {key: _utc_times(item) for key, item in value.items()}
+    if isinstance(value, np.ndarray) and value.dtype == object:
+        return [_utc_times(item) for item in value.tolist()]
+    if isinstance(value, (list, tuple)):
+        return [_utc_times(item) for item in value]
+    return value
+
+
+def _utc_arrow_type(arrow_type: Any, nested: bool = False) -> Any:
+    """`arrow_type` with each naive timestamp inside an array, struct or map taken as UTC."""
+    import pyarrow as pa  # noqa: PLC0415 - pyarrow import cost is high
+
+    def utc(field: Any) -> Any:
+        return field.with_type(_utc_arrow_type(field.type, nested=True))
+
+    if pa.types.is_timestamp(arrow_type):
+        aware = nested and arrow_type.tz is None
+        return pa.timestamp(arrow_type.unit, tz="UTC") if aware else arrow_type
+    if pa.types.is_struct(arrow_type):
+        return pa.struct([utc(field) for field in arrow_type])
+    if pa.types.is_map(arrow_type):
+        return pa.map_(
+            utc(arrow_type.key_field),
+            utc(arrow_type.item_field),
+            keys_sorted=arrow_type.keys_sorted,
+        )
+    if pa.types.is_list(arrow_type):
+        return pa.list_(utc(arrow_type.value_field))
+    if pa.types.is_large_list(arrow_type):
+        return pa.large_list(utc(arrow_type.value_field))
+    if pa.types.is_fixed_size_list(arrow_type):
+        return pa.list_(utc(arrow_type.value_field), arrow_type.list_size)
+    return arrow_type
 
 
 def _read_csv(path: str, types: dict[str, str]) -> Any:
@@ -1770,7 +1912,7 @@ def fg_derive(
             online_enabled=online,
             parents=parents,
         )
-        fg.insert(query.read())
+        _insert_rows(fg, query.read())
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Could not derive feature group: {exc}") from exc
 

@@ -462,14 +462,14 @@ def test_single_in_memory_split_uses_the_same_computation_as_the_full_sdk_read(
     with pytest.raises(ValueError, match="get_train_validation_test_split"):
         view.get_train_test_split(1)
     full = view.get_train_validation_test_split(1, dataframe_type="pandas")
-    selected = view.get_training_data(1, dataframe_type="pandas", split="test")
+    selected = view._get_training_data_split(1, "test", dataframe_type="pandas")
     pd.testing.assert_frame_equal(selected[0], full[2])
     pd.testing.assert_frame_equal(selected[1], full[5])
     assert compute.call_count == stats.call_count == 2
     assert all(len(call.args[0].splits) == 3 for call in compute.call_args_list)
     assert all(len(call.args[2]) == 3 for call in stats.call_args_list)
     with pytest.raises(ValueError, match="no 'other' split"):
-        view.get_training_data(1, split="other")
+        view._get_training_data_split(1, "other")
     assert compute.call_count == 2
 
 

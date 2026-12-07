@@ -3864,7 +3864,6 @@ class FeatureView:
         transformation_context: dict[str, Any] | None = None,
         n_processes: int | None = None,
         spine_df: SpineDataFrameTypes | None = None,
-        split: str | None = None,
         **kwargs,
     ) -> tuple[
         TrainingDatasetDataFrameTypes,
@@ -3925,10 +3924,6 @@ class FeatureView:
                 without it the read is refused rather than answered from the feature view's own
                 rows. Leave it unset for a version built from the feature view's rows.
 
-            split: Return features and labels for one named split of a split dataset.
-                A materialized version reads only that partition. An in-memory version
-                computes its usual splits and transformations before selecting the result.
-
         Returns:
             (X, y): Tuple of dataframe of features and labels
         """
@@ -3944,6 +3939,29 @@ class FeatureView:
             transformation_context=transformation_context,
             n_processes=n_processes,
             spine_df=spine_df,
+        )
+        self.update_last_accessed_training_dataset(td.version)
+        util._check_missing_mandatory_tags(td.missing_mandatory_tags)
+        return df
+
+    def _get_training_data_split(
+        self,
+        training_dataset_version: int,
+        split: str,
+        dataframe_type: str | None = "default",
+    ) -> tuple[
+        TrainingDatasetDataFrameTypes,
+        TrainingDatasetDataFrameTypes | None,
+    ]:
+        """Get the features and labels of one named split of a split training dataset version.
+
+        A materialized version reads only that split.
+        An in-memory version computes its usual splits and transformations before selecting the result.
+        """
+        td, df = self._feature_view_engine._get_training_data(
+            self,
+            training_dataset_version=training_dataset_version,
+            dataframe_type=dataframe_type,
             selected_split=split,
         )
         self.update_last_accessed_training_dataset(td.version)

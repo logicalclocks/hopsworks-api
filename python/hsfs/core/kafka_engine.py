@@ -41,8 +41,6 @@ from tqdm import tqdm
 if HAS_NUMPY:
     import numpy as np
 
-    _NUMPY_NUMERIC_TYPES = (np.bool_, np.integer, np.floating)
-
 if HAS_PANDAS:
     import pandas as pd
 
@@ -161,7 +159,7 @@ def _get_writer_function(
     schema = json.loads(feature_group.avro_schema)
     field_types = {field["name"]: field["type"] for field in schema["fields"]}
     feature_writers = {
-        name: _complex_feature_writer(json.dumps(field_types[name]))
+        name: _get_encoder_func(json.dumps(field_types[name]))
         for name in complex_features
     }
     writer = _get_encoder_func(feature_group._get_encoded_avro_schema(schema))
@@ -469,91 +467,6 @@ def _get_encoder_func(writer_schema: str) -> callable:
     return lambda record, outf: writer.write(record, avro.io.BinaryEncoder(outf))
 
 
-def _complex_feature_writer(writer_schema: str) -> callable:
-    """A complex feature's writer, which takes a naive datetime inside the feature as UTC, as `_encode_row` takes a top-level one.
-
-    fastavro would write a naive datetime in the local time zone, and Apache Avro writes none.
-    """
-    write = _get_encoder_func(writer_schema)
-    if '"timestamp-' not in writer_schema:
-        return write
-    convert = _timestamp_converter(json.loads(writer_schema))
-    if convert is None:
-        return write
-    return lambda value, outf: write(convert(value), outf)
-
-
-def _timestamp_converter(schema: Any) -> Callable | None:
-    """Compile conversions only for branches that can hold timestamps."""
-    if isinstance(schema, list):
-        branches = [branch for branch in schema if branch != "null"]
-        # The feature store uses nullable unions. A general union needs value-based dispatch.
-        return _timestamp_converter(branches[0]) if len(branches) == 1 else _utc_aware
-    if isinstance(schema, str):
-        if schema in {
-            "null",
-            "boolean",
-            "int",
-            "long",
-            "float",
-            "double",
-            "bytes",
-            "string",
-        }:
-            return None
-        # A reference to a named type can also refer to an enclosing record.
-        return _utc_aware
-    if str(schema.get("logicalType", "")).startswith("timestamp-"):
-        return _utc_aware
-    kind = schema["type"]
-    if kind == "record":
-        converters = {
-            field["name"]: convert
-            for field in schema["fields"]
-            if (convert := _timestamp_converter(field["type"])) is not None
-        }
-        if converters:
-
-            def record(value):
-                if not isinstance(value, dict):
-                    return value
-                result = value.copy()
-                for name, convert in converters.items():
-                    if name in value:
-                        result[name] = convert(value[name])
-                return result
-
-            return record
-    elif kind == "array":
-        convert = _timestamp_converter(schema["items"])
-        if convert is not None:
-            return lambda value: (
-                [convert(item) for item in value] if isinstance(value, list) else value
-            )
-    elif kind == "map":
-        convert = _timestamp_converter(schema["values"])
-        if convert is not None:
-            return lambda value: (
-                {key: convert(item) for key, item in value.items()}
-                if isinstance(value, dict)
-                else value
-            )
-    elif kind not in ("enum", "fixed"):
-        return _timestamp_converter(kind)
-    return None
-
-
-def _utc_aware(value: Any) -> Any:
-    """`value` with each naive datetime in it, at any depth, taken as UTC."""
-    if isinstance(value, datetime):
-        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
-    if isinstance(value, list):
-        return [_utc_aware(item) for item in value]
-    if isinstance(value, dict):
-        return {key: _utc_aware(item) for key, item in value.items()}
-    return value
-
-
 def _encode_row(complex_feature_writers, writer, row):
     if isinstance(row, dict):
         for key, value in row.items():
@@ -568,9 +481,10 @@ def _encode_row(complex_feature_writers, writer, row):
                 value = value.to_pydatetime()
             if isinstance(value, datetime) and value.tzinfo is None:
                 value = value.replace(tzinfo=timezone.utc)
-            elif HAS_NUMPY and isinstance(value, _NUMPY_NUMERIC_TYPES):
-                # Apache Avro's nullable unions take native Python scalars.
-                value = value.item()
+            # A nullable boolean column (pandas' "boolean") yields numpy.bool_ from itertuples,
+            # which is not a bool, so avro matches it to no branch of ["null", "boolean"].
+            elif HAS_NUMPY and isinstance(value, np.bool_):
+                value = bool(value)
             row[key] = value
     # encode complex features
     row = _encode_complex_features(complex_feature_writers, row)

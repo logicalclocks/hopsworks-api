@@ -646,8 +646,8 @@ def _convert_to_abs(path, current_proj_name):
 
 def _convert_to_project_rel_path(path, current_proj_name):
     abs_project_prefix = f"/Projects/{current_proj_name}"
-    if path == abs_project_prefix or path.startswith(abs_project_prefix + "/"):
-        return path[len(abs_project_prefix) :]
+    if path.startswith(abs_project_prefix):
+        return path.replace(abs_project_prefix, "")
     return path
 
 

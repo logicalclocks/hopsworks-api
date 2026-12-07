@@ -58,7 +58,8 @@ def feature_group(
         The feature group.
     """
     if version is not None:
-        return fs.get_feature_group(name, version=version)
+        # Versions start at 1, and the SDK takes a version of 0 as no version.
+        return fs.get_feature_group(name, version=version) if version >= 1 else None
     return _latest(
         fs.get_feature_groups(name), "Feature group", name, exact, version_hint
     )

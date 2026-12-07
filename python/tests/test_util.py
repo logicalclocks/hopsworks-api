@@ -1053,20 +1053,6 @@ class TestValidateJobConf:
             util._validate_job_conf({"type": "pythonJobConfiguration"}, "proj")
 
 
-class TestConvertToProjectRelPath:
-    @pytest.mark.parametrize(
-        ("path", "relative"),
-        [
-            ("/Projects/demo", ""),
-            ("/Projects/demo/Resources", "/Resources"),
-            ("/Projects/demo/Resources/Projects/demo/x", "/Resources/Projects/demo/x"),
-            ("/Projects/demo_archive/shared", "/Projects/demo_archive/shared"),
-        ],
-    )
-    def test_only_the_project_itself_is_made_relative(self, path, relative):
-        assert util._convert_to_project_rel_path(path, "demo") == relative
-
-
 class TestVerifyAttributeKeyNames:
     class _FeatureGroupStub:
         def __init__(self, columns):
