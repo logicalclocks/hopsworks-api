@@ -18,6 +18,7 @@ import shlex
 import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote
@@ -368,11 +369,28 @@ class _Committed:
     """A system.yaml as a commit of a checkout holds it."""
 
     root: Path
-    ref: str
+    commit: str
     path: str
 
     def __str__(self) -> str:
-        return f"{self.ref}:{self.path}"
+        return f"{self.commit}:{self.path}"
+
+    @cached_property
+    def document(self) -> Any:
+        """Parse this immutable copy once for project selection and ownership checks."""
+        import yaml
+
+        data = subprocess.check_output(
+            ["git", "-C", str(self.root), "show", str(self)], stderr=subprocess.PIPE
+        )
+        return yaml.safe_load(data.decode("utf-8"))
+
+    def last_written(self) -> int:
+        """Commit time of the last change to this path on this branch."""
+        written = _git_lines(
+            self.root, "log", "-1", "--format=%ct", self.commit, "--", self.path
+        )
+        return int(written[0]) if written else 0
 
 
 def _manifest_of(
@@ -394,10 +412,14 @@ def _manifest_of(
     if in_checkout:
         committed = _committed_manifests(root, other_directory, project)
         if committed:
-            ranked = [(_build_rank(c, project), c) for c in committed]
-            ranked = [(rank, c) for rank, c in ranked if rank is not None]
-            # The newest copy of a build in this project, else the newest that may be one.
-            return min(ranked, key=lambda pair: pair[0])[1] if ranked else None
+            fallback = None
+            for manifest in committed:  # newest first
+                rank = _build_rank(manifest, project)
+                if rank == 0:
+                    return manifest
+                if rank == 1 and fallback is None:
+                    fallback = manifest
+            return fallback
     if other_directory is not None:
         return other_directory / "system.yaml"
     location = str(other.get("pathToCode") or "").rstrip("/")
@@ -424,21 +446,22 @@ def _committed_manifests(
         for branch in branches
         for below in ("", "/*")
     ]
-    dated = []
-    for ref in _git_lines(
+    tips = _git_lines(
         root,
         "for-each-ref",
-        "--format=%(refname)",
+        "--format=%(objectname)",
         *own,
         "refs/remotes/origin/HEAD",
         "refs/heads/main",
-    ):
-        if _git_lines(root, "cat-file", "-t", f"{ref}:{path}") != ["blob"]:
-            continue
-        written = _git_lines(root, "log", "-1", "--format=%ct", ref, "--", path)
-        dated.append((int(written[0]) if written else 0, ref))
-    dated.sort(key=lambda pair: pair[0], reverse=True)
-    return [_Committed(root, ref, path) for _, ref in dated]
+    )
+    manifests = [
+        _Committed(root, commit, path)
+        for commit in dict.fromkeys(tips)
+        if _git_lines(root, "cat-file", "-t", f"{commit}:{path}") == ["blob"]
+    ]
+    if len(manifests) > 1:
+        manifests.sort(key=_Committed.last_written, reverse=True)
+    return manifests
 
 
 def _build_rank(manifest: _Committed, project: str | None) -> int | None:
@@ -451,7 +474,7 @@ def _build_rank(manifest: _Committed, project: str | None) -> int | None:
     if project is None:
         return 0
     try:
-        doc = yaml.safe_load(_read_manifest(manifest) or "")
+        doc = manifest.document
     except (subprocess.CalledProcessError, UnicodeError, yaml.YAMLError):
         return 0
     block = (doc.get("system") or doc.get("layer")) if isinstance(doc, dict) else None
@@ -474,18 +497,11 @@ def _git_lines(root: Path, *args: str) -> list[str]:
     return result.stdout.splitlines() if result.returncode == 0 else []
 
 
-def _read_manifest(manifest: Path | _Committed | str) -> str | None:
-    """The text of `manifest`, committed in a checkout, a local file or a HopsFS one read through the REST API; None when there is none."""
+def _read_manifest(manifest: Path | str) -> str | None:
+    """Read a local or HopsFS manifest, returning None when it is absent."""
     from hopsworks.cli import teardown
     from hopsworks_common.core import dataset_api
 
-    if isinstance(manifest, _Committed):
-        result = subprocess.run(
-            ["git", "-C", str(manifest.root), "show", str(manifest)],
-            capture_output=True,
-            check=True,
-        )
-        return result.stdout.decode("utf-8")
     if isinstance(manifest, Path):
         try:
             return manifest.read_text("utf-8")
@@ -527,8 +543,13 @@ def _peer_doc(
     if manifest is None:
         return None
     try:
-        text = _read_manifest(manifest)
-        doc = None if text is None else yaml.safe_load(text)
+        if isinstance(manifest, _Committed):
+            doc = manifest.document
+        else:
+            text = _read_manifest(manifest)
+            if text is None:
+                return None
+            doc = yaml.safe_load(text)
     except (
         OSError,
         UnicodeError,
@@ -540,7 +561,7 @@ def _peer_doc(
             f"Cannot verify the assets of {slug} (id {other.get('id')}): "
             f"cannot read {manifest}: {exc}"
         ) from exc
-    if text is not None and not isinstance(doc, dict):
+    if not isinstance(doc, dict):
         raise click.ClickException(
             f"Cannot verify the assets of {slug} (id {other.get('id')}): "
             f"expected a mapping in {manifest}."

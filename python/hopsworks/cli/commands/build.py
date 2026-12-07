@@ -959,12 +959,8 @@ def _run(ctx: click.Context, launch: bool, open_system, ask: bool = True) -> Pat
     # Create and resume alike: where nobody can answer, the build asks in the chat.
     ask = ask and os.environ.get("HOPS_NO_INPUT") != "1"
     prefetch = _Prefetch(ctx)
-    # Without questions nothing reads the listing, and its login would race
-    # the registration's on the shared session.
-    if ask:
-        prefetch.start()
+    system = open_system(prefetch)
     try:
-        system = open_system(prefetch)
         _finish(ctx, prefetch, system, launch, ask)
     finally:
         # A login still importing the SDK at interpreter exit fails noisily.
@@ -992,7 +988,13 @@ def _finish(
             _repository(system)
         _launch(ctx, system, launch)
         return
+    prefetch.start()
     prefetch.ready()
+    # Login can select a default project when the local config leaves it blank.
+    target = system.doc.get("system", {}).get("target")
+    if isinstance(target, dict) and target.get("project") == "" and prefetch.project:
+        system.put("system.target.project", prefetch.project)
+        system.save()
     if prefetch.error:
         output.warn(
             f"Could not list the project ({prefetch.error}); lists will be empty."

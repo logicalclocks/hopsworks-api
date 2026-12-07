@@ -6,6 +6,7 @@ import contextlib
 import copy
 import json
 import shlex
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -2566,7 +2567,20 @@ def test_peer_directories_at_the_same_commit_keep_their_own_asset_claims(
         *_shop_entries(),
         {"id": 3, "name": "observer", "pathToCode": f"{SHOP}#hopsworks-path=/observer"},
     ]
+    for peer in ("reader", "observer"):
+        run_git(repo, "update-ref", f"refs/remotes/origin/hops/{peer}-p1", "main")
+    read_manifests = []
+    real_run = subprocess.run
+
+    def record_git_reads(args, **kwargs):
+        if args[:4] == ["git", "-C", str(repo), "show"]:
+            read_manifests.append(args[4])
+        return real_run(args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", record_git_reads)
     peers, (assets, kept) = _plan_of_sales(repo, entries, monkeypatch, "p1")
+    assert read_manifests
+    assert len(read_manifests) == len(set(read_manifests))
     assert set(peers) == {"reader", "observer"}
     assert peers["observer"] == {
         "system": {"slug": "observer", "target": {"project": "p1"}}

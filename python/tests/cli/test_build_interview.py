@@ -116,6 +116,16 @@ ONLY_DATA = {
 }
 
 
+def test_an_interactive_build_records_the_project_selected_at_login(
+    tmp_path, cluster, authed_config, monkeypatch
+):
+    authed_config.project = ""
+    monkeypatch.setattr(session, "get_config", lambda ctx: authed_config)
+    result = _interview(tmp_path, ["1"], slug="sales", example="churn-example")
+    assert result.exit_code == 0, result.output
+    assert _doc(tmp_path, "sales")["system"]["target"]["project"] == "demo"
+
+
 def test_a_batch_interview_records_every_kind_of_source(tmp_path, cluster):
     cluster.groups = [_group("orders", 1), _group("users", 2)]
     data = tmp_path / "returns-2024.csv"
@@ -432,7 +442,8 @@ def test_a_system_whose_requirements_are_met_goes_straight_to_the_build(
     doc["requirements"]["status"] = "met"
     del doc["system"]["repo"]
     spec.write_text(yaml.safe_dump(doc), encoding="utf-8")
-    cluster.error = ConnectionError("catalog offline")
+    catalog = mock.Mock(side_effect=ConnectionError("catalog offline"))
+    monkeypatch.setattr(session, "get_accessible_feature_stores", catalog)
     register = mock.Mock()
     monkeypatch.setattr(mlsystem, "register", register)
     again = CliRunner().invoke(
@@ -442,6 +453,7 @@ def test_a_system_whose_requirements_are_met_goes_straight_to_the_build(
     assert "Where should the code go?" not in again.output
     assert "claude '/hops-build churn-example'" in again.output
     assert _doc(tmp_path, "churn-example")["requirements"] == doc["requirements"]
+    catalog.assert_not_called()
     register.assert_called_once()
     assert register.call_args.args[1] == spec.parent
 
