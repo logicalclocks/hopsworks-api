@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from .evaluators import SKIPPED, Trace, _ungradable
@@ -440,6 +441,70 @@ class ToolResultUsedJudge:
         return _judged(self.name, self.type, self.model, raw)
 
 
+#: The image media types every provider the judge speaks to accepts.
+JUDGE_IMAGE_TYPES = ("image/png", "image/jpeg", "image/gif", "image/webp")
+#: How many images one judgement is shown, attachments first.
+MAX_JUDGE_IMAGES = 8
+
+
+def _images_for(task: Task, trial: Trial) -> tuple[list[Any], str, int]:
+    """The images a judge is shown, the prompt's list of them, and how many are the reply's.
+
+    The task's attached pictures first, then the ones the reply returned, in
+    the order they were sent. A type no provider reads (an SVG, a TIFF) is named
+    in the list as not shown, so the judge does not grade a chart it was told
+    about and never saw as missing.
+
+    The reply's pictures are what is being graded, so room is kept for them:
+    a task that attaches eight pictures does not crowd out the one returned.
+    Up to half the places go to the attachments when both want more than there
+    are, and whatever one side leaves the other may use.
+    """
+
+    def viewable(part: Any) -> str:
+        media = (part.media_type or "").split(";", 1)[0].strip().lower()
+        return media if media in JUDGE_IMAGE_TYPES and part.data else ""
+
+    attached = [p for p in task.attached if p.type == "image"]
+    returned = [p for p in trial.output_parts if p.type == "image"]
+    wanted_in = sum(1 for p in attached if viewable(p))
+    wanted_out = sum(1 for p in returned if viewable(p))
+    places_out = min(
+        wanted_out, MAX_JUDGE_IMAGES - min(wanted_in, MAX_JUDGE_IMAGES // 2)
+    )
+    places = {
+        "attached to the question": MAX_JUDGE_IMAGES - places_out,
+        "returned by the agent": places_out,
+    }
+    shown: list[Any] = []
+    lines: list[str] = []
+    shown_returned = 0
+    for origin, parts in (
+        ("attached to the question", attached),
+        ("returned by the agent", returned),
+    ):
+        for part in parts:
+            media = viewable(part)
+            if not media:
+                bare = (part.media_type or "").split(";", 1)[0].strip().lower()
+                lines.append(
+                    f"- (not shown: {bare or 'no type'}) {part.name}, {origin}"
+                )
+                continue
+            if places[origin] <= 0:
+                lines.append(
+                    f"- (not shown: over {MAX_JUDGE_IMAGES}) {part.name}, {origin}"
+                )
+                continue
+            places[origin] -= 1
+            # With the bare type: a parameter on it ("image/png; charset=...") is
+            # refused by the providers, which take exactly the four names.
+            shown.append(replace(part, media_type=media))
+            shown_returned += origin == "returned by the agent"
+            lines.append(f"- Image {len(shown)}: {part.name}, {origin}")
+    return shown, "\n".join(lines), shown_returned
+
+
 class LlmJudgeEvaluator:
     """Score a trial with a model, against one criterion or several.
 
@@ -490,7 +555,17 @@ class LlmJudgeEvaluator:
                 "no criteria, no rubric and no expected output: there is "
                 "nothing to grade against",
             )
-        if not trial.final_output:
+        reads_images = "images" in self.config.inputs
+        # Whether the reply said anything: a newline beside a picture is not
+        # an answer in words, and treated as one it let a judge grade a reply
+        # whose only content it was never shown.
+        said = bool((trial.final_output or "").strip())
+        if not said and not (
+            reads_images and any(p.type == "image" for p in trial.output_parts)
+        ):
+            # A reply of only a picture is an answer to a judge that is shown
+            # pictures. Left ungradable it would be passed over, and a wrong
+            # chart with no text beside it would pass on its presence alone.
             return _ungradable(self.name, self.type, "the agent produced no answer")
         if self.needs_trace and trace is None:
             return _ungradable(
@@ -499,6 +574,20 @@ class LlmJudgeEvaluator:
                 "no trace: this judge is configured to read the tool calls",
             )
         calls, results = _tool_calls_text(trace)
+        images, listing, shown_returned = (
+            _images_for(task, trial) if reads_images else ([], "", 0)
+        )
+        if not said and not shown_returned:
+            # The reply is only pictures and the judge can be shown none of
+            # them (an SVG, a type no provider reads). A score from a judge
+            # that never saw the answer is not a grade of it, so this is the
+            # harness unable to judge, not a verdict either way.
+            return _judge_unusable(
+                self.name,
+                self.type,
+                "the reply is only pictures and none is of a type a judge can be "
+                f"shown ({', '.join(JUDGE_IMAGE_TYPES)})",
+            )
         # One value, one slot. A task has a single expectation per check, and
         # passing it as both `expected` and `rubric` rendered it twice under
         # the default inputs -- once as <expected> and once as
@@ -521,10 +610,17 @@ class LlmJudgeEvaluator:
             tool_results=results,
             transcript=trial.transcript,
             subject=getattr(task, "subject", "") or "",
+            images=listing,
         )
 
         try:
-            raw = self._complete(prompt)
+            # Images only when there are some, so a completer written before
+            # judges could see them -- one taking just the prompt -- still works.
+            raw = (
+                self._complete(prompt, images=images)
+                if images
+                else self._complete(prompt)
+            )
         except Exception as err:  # noqa: BLE001 — a broken judge is not a broken agent
             log.warning("judge call failed: %s", err)
             return _judge_unusable(self.name, self.type, f"judge call failed: {err}")
