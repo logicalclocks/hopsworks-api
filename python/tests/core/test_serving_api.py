@@ -592,6 +592,28 @@ class TestServingApi:
         args, _ = hopsworks_client._send_request.call_args
         assert args[:2] == ("GET", ["project", 1, "llm", "models"])
 
+    @pytest.mark.parametrize(
+        ("pick", "body"),
+        [
+            (
+                {"source": "EXTERNAL", "id": "acme/big"},
+                {"defaultModel": {"source": "EXTERNAL", "id": "acme/big"}},
+            ),
+            (None, {"defaultModel": {"source": "NONE"}}),
+        ],
+    )
+    def test_llm_default_puts_the_pick_or_none(self, mocker, pick, body):
+        api = ServingApi()
+        hopsworks_client = _patch_client(
+            mocker, _switch_response(200, {"available": True, "items": []})
+        )
+
+        assert api._set_llm_default(pick) == {"available": True, "items": []}
+
+        args, kwargs = hopsworks_client._send_request.call_args
+        assert args[:2] == ("PUT", ["project", 1, "llm", "default"])
+        assert json.loads(kwargs["data"]) == body
+
     def test_llm_gateway_switch_addresses_the_project_serving_path(self, mocker):
         api = ServingApi()
         hopsworks_client = _patch_client(mocker, {"enabled": False, "available": True})

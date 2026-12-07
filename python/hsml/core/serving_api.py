@@ -284,6 +284,21 @@ class ServingApi:
         path_params = ["project", _client._project_id, "llm", "models"]
         return _client._send_request("GET", path_params)
 
+    def _set_llm_default(self, pick: dict[str, str] | None) -> dict[str, Any]:
+        """Set or clear the project's default model.
+
+        Parameters:
+            pick: The normalized `{"source", "id"}` pick, or `None` to clear the default.
+
+        Returns:
+            The backend's model list, as `_get_llm_models` returns it.
+        """
+        _client = client._get_instance()
+        path_params = ["project", _client._project_id, "llm", "default"]
+        # A missing defaultModel reads as unchanged, so clearing is sent as source NONE.
+        body = {"defaultModel": pick or {"source": "NONE"}}
+        return self._send_switch("PUT", path_params, body)
+
     def _set_llm_gateway(self, enabled: bool) -> dict[str, Any]:
         """Switch the LLM gateway on or off for the whole project.
 
