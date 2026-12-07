@@ -167,6 +167,10 @@ INPUTS = (
     "tool_calls",
     "tool_results",
     "rubric",
+    # The pictures the task attached and the ones the reply returned, sent to
+    # the model as images. Not a default: it needs a model that reads images,
+    # and costs tokens per picture on every trial.
+    "images",
 )
 
 DEFAULT_INPUTS = ("user_request", "expected_result", "agent_response", "rubric")
@@ -486,6 +490,7 @@ def _render_prompt(
     tool_results: str = "",
     transcript: str = "",
     subject: str = "",
+    images: str = "",
 ) -> str:
     """The prompt for one trial, showing only what `inputs` allows."""
     sections = []
@@ -525,6 +530,11 @@ def _render_prompt(
         sections.append(f"\n<tool_calls>\n{tool_calls}\n</tool_calls>\n")
     if "tool_results" in config.inputs and tool_results:
         sections.append(f"\n<tool_results>\n{tool_results}\n</tool_results>\n")
+    if "images" in config.inputs and images:
+        sections.append(
+            "\n<images>\nThe images sent with this message, in order:\n"
+            f"{images}\n</images>\n"
+        )
     context = "".join(sections)
 
     if config.prompt_template:
@@ -542,6 +552,7 @@ def _render_prompt(
             context=context,
             transcript=transcript,
             subject=subject,
+            images=images,
             criteria=_criteria_block(config),
             score_min=_number(config.score_min),
             score_max=_number(config.score_max),
@@ -652,15 +663,30 @@ def _completer_for(config: JudgeConfig, api_key: str) -> Callable[[str], str]:
             config.reasoning_effort,
         )
 
-        def complete_openai(prompt: str) -> str:
+        def complete_openai(prompt: str, images: list[Any] | None = None) -> str:
             import openai
 
             client = openai.OpenAI(**_client_options(api_key, base_url, headers))
+            content: Any = prompt
+            if images:
+                content = [
+                    {"type": "text", "text": prompt},
+                    *(
+                        {
+                            "type": "image_url",
+                            "image_url": {
+                                "url": f"data:{image.media_type};base64,"
+                                + _b64(image.data)
+                            },
+                        }
+                        for image in images
+                    ),
+                ]
 
             def call(**extra: Any) -> str:
                 response = client.chat.completions.create(
                     model=model or "gpt-6.1-terra",
-                    messages=[{"role": "user", "content": prompt}],
+                    messages=[{"role": "user", "content": content}],
                     **extra,
                 )
                 choice = response.choices[0]
@@ -689,7 +715,16 @@ def _completer_for(config: JudgeConfig, api_key: str) -> Callable[[str], str]:
         chosen = model or "claude-sonnet-5-5"
         effort = config.reasoning_effort
 
-        def complete_claude_code(prompt: str) -> str:
+        def complete_claude_code(prompt: str, images: list[Any] | None = None) -> str:
+            if images:
+                # A Claude Code session is handed text; there is no way to show
+                # it a picture without writing it somewhere it may read, which
+                # this judge deliberately has no access to.
+                raise JudgeConfigError(
+                    "the Claude Code login cannot show a judge images; set "
+                    f"{registry['env_var']} to judge with an API key, or drop "
+                    "`images` from this judge's inputs"
+                )
             return _claude_code._reply_sync(prompt, model=chosen, effort=effort)
 
         return complete_claude_code
@@ -698,15 +733,31 @@ def _completer_for(config: JudgeConfig, api_key: str) -> Callable[[str], str]:
         model, config.temperature, config.max_tokens, config.reasoning_effort
     )
 
-    def complete_anthropic(prompt: str) -> str:
+    def complete_anthropic(prompt: str, images: list[Any] | None = None) -> str:
         import anthropic
 
         client = anthropic.Anthropic(**_client_options(api_key, base_url, headers))
+        content: Any = prompt
+        if images:
+            content = [
+                *(
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": image.media_type,
+                            "data": _b64(image.data),
+                        },
+                    }
+                    for image in images
+                ),
+                {"type": "text", "text": prompt},
+            ]
 
         def call(**extra: Any) -> str:
             response = client.messages.create(
                 model=model or "claude-sonnet-5-5",
-                messages=[{"role": "user", "content": prompt}],
+                messages=[{"role": "user", "content": content}],
                 **extra,
             )
             if getattr(response, "stop_reason", None) == "max_tokens":
@@ -720,6 +771,12 @@ def _completer_for(config: JudgeConfig, api_key: str) -> Callable[[str], str]:
         return parameters._send(call)
 
     return complete_anthropic
+
+
+def _b64(data: bytes) -> str:
+    import base64
+
+    return base64.b64encode(data).decode()
 
 
 def _message_text(content: Any) -> str:

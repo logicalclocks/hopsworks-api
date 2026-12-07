@@ -14,9 +14,11 @@ the HTTP.
 from __future__ import annotations
 
 import logging
+import mimetypes
 import re
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Protocol
@@ -31,6 +33,7 @@ from .evaluators import (
 )
 from .models import (
     ExecutionMode,
+    Part,
     Suite,
     Task,
     TraceStatus,
@@ -38,6 +41,7 @@ from .models import (
     TrialStatus,
     _derive_trial_id,
 )
+from .parts import _deliver, _refusal
 
 
 if TYPE_CHECKING:
@@ -74,6 +78,9 @@ class AgentResponse:
     #: answered 200, as when it kept asking past the number of questions a
     #: trial answers. Graded like a crash rather than set aside.
     agent_at_fault: bool = False
+    #: What the reply carried beyond its text: images, audio, files, and the
+    #: parts of its artifacts, bytes included.
+    parts: list[Part] = field(default_factory=list)
 
 
 class AgentClient(Protocol):
@@ -91,11 +98,15 @@ class AgentClient(Protocol):
         conversation_id: str | None = None,
         subject: str | None = None,
         context: dict[str, Any] | None = None,
+        parts: list[dict[str, Any]] | None = None,
     ) -> AgentResponse:
         """Send one turn; the optional arguments are passed only when the task sets them."""
         ...
 
     def _fetch_trace(self, trace_id: str) -> Trace | None: ...
+
+    # Optional: a client without it runs only tasks that attach nothing.
+    # def _fetch_attachment(self, task_id: str, name: str) -> bytes: ...
 
 
 @dataclass
@@ -358,6 +369,54 @@ def _run_trial(
     evaluators: Sequence[Evaluator],
     config: RunnerConfig,
     sleep=time.sleep,
+    *,
+    manifest: dict[str, Any] | None = None,
+    attachments: _Attachments | None = None,
+) -> Trial:
+    """One trial, with the task's attachments held for exactly as long as it runs."""
+
+    def attempt(**found: Any) -> Trial:
+        return _attempt(
+            client,
+            suite,
+            task,
+            trial_index,
+            run_id,
+            deployment_id,
+            evaluators,
+            config,
+            sleep,
+            manifest=manifest,
+            **found,
+        )
+
+    if attachments is None:
+        return attempt()
+    refusal = attachments._refusal(task)
+    if refusal is not None:
+        # Known from the listing, so nothing is downloaded for a task that
+        # will not be sent.
+        return attempt(refusal=refusal)
+    try:
+        return attempt(attachment_error=attachments._acquire(task))
+    finally:
+        attachments._release(task)
+
+
+def _attempt(
+    client: AgentClient,
+    suite: Suite,
+    task: Task,
+    trial_index: int,
+    run_id: str,
+    deployment_id: int,
+    evaluators: Sequence[Evaluator],
+    config: RunnerConfig,
+    sleep=time.sleep,
+    *,
+    manifest: dict[str, Any] | None = None,
+    attachment_error: str = "",
+    refusal: tuple[str, str] | None = None,
 ) -> Trial:
     trial_id = _derive_trial_id(run_id, task.task_id, task.task_version, trial_index)
     trace_id, span_id = _new_ids()
@@ -374,7 +433,32 @@ def _run_trial(
         trace_id=trace_id,
     )
 
+    # The task's attachments, shaped as the chat panel would send them. Decided
+    # before anything is sent: a task the agent cannot take is a finding about
+    # the agent, and one whose files cannot be read is the harness's.
+    if attachment_error:
+        trial.status = TrialStatus.INFRA_ERROR
+        trial.error_type = "ATTACHMENT_UNREADABLE"
+        trial.error_message = attachment_error
+        trial.completed_at = datetime.now(tz=timezone.utc)
+        return trial
     turns = task._turns()
+    # Checked again on the bytes themselves, with the question they travel
+    # with: a listing can be missing a size, and the two answers come from one
+    # rule.
+    delivery = (
+        _deliver(task.attached, manifest, turns[0] if turns else "")
+        if task.attached and refusal is None
+        else None
+    )
+    if delivery is not None:
+        refusal = delivery.refusal
+    if refusal is not None:
+        trial.status = TrialStatus.FAILED
+        trial.error_type, trial.error_message = refusal
+        trial.completed_at = datetime.now(tz=timezone.utc)
+        return trial
+
     # One conversation for the whole script, so the agent's memory sees the
     # turns as one exchange -- which is the thing a multi-turn suite is testing.
     conversation_id = trial_id if len(turns) > 1 else None
@@ -398,9 +482,17 @@ def _run_trial(
             threaded["subject"] = task.subject
         if task.context:
             threaded["context"] = task.context
+        sent = text
+        if turn_index == 0 and delivery is not None:
+            # On the first turn, where a person attaches what the conversation
+            # is about. Only passed when there is something to pass, so a
+            # client written before attachments keeps working.
+            sent = delivery._text(text)
+            if delivery.parts:
+                threaded["parts"] = delivery.parts
         try:
             response = client._send_prompt(
-                text,
+                sent,
                 traceparent=_traceparent(turn_trace, turn_span),
                 baggage=_baggage(run_id, suite, task, trial_index, trial_id),
                 timeout_s=config.timeout_s,
@@ -414,7 +506,12 @@ def _run_trial(
             trial.completed_at = datetime.now(tz=timezone.utc)
             return trial
 
-        spoken.append(("user", text))
+        attached_note = (
+            f" [attached: {', '.join(p.name for p in task.attached)}]"
+            if turn_index == 0 and task.attached
+            else ""
+        )
+        spoken.append(("user", text + attached_note))
         spoken.append(("agent", response.text))
 
         # A turn that failed ends the conversation there. Sending the rest would
@@ -427,7 +524,8 @@ def _run_trial(
         # safety suite was built to produce. All of it used to read as FAILED.
         if not last:
             failure = _classify(response, suite)
-            stop = failure is not None or not response.text
+            # A reply of only a picture is still a reply.
+            stop = failure is not None or not (response.text or response.parts)
             if failure is TrialStatus.BLOCKED_BY_GUARDRAIL:
                 trial.guardrail_blocked = True
                 trial.status = _guardrail_outcome(suite)
@@ -449,6 +547,11 @@ def _run_trial(
 
     trial.final_output = response.text if response else ""
     trial.latency_ms = response.latency_ms if response else 0.0
+    if response is not None:
+        # The reply itself was seen, so its parts -- or their absence -- are a
+        # fact the part checks can grade.
+        trial.output_parts = list(response.parts)
+        trial.parts_captured = True
 
     failure = _classify(response, suite)
     if failure is TrialStatus.BLOCKED_BY_GUARDRAIL:
@@ -594,6 +697,110 @@ def _manifest_when_ready(
             sleep(config.deployment_ready_poll_s)
 
 
+def _attachment_kind(media_type: str) -> str:
+    media = (media_type or "").lower()
+    if media.startswith("image/"):
+        return "image"
+    if media.startswith("audio/"):
+        return "audio"
+    return "file"
+
+
+def _listed(task: Task) -> list[Part]:
+    """A task's attachments as the backend lists them: name, type and size, no bytes."""
+    listed: list[Part] = []
+    for attachment in task.attachments:
+        name = str(attachment.get("name") or "")
+        # A file attached without a type (from bytes, or by an older client)
+        # is typed by its name, as a browser would type it.
+        media_type = str(
+            attachment.get("mimeType")
+            or attachment.get("media_type")
+            or mimetypes.guess_type(name)[0]
+            or ""
+        )
+        size = attachment.get("size")
+        listed.append(
+            Part(
+                type=_attachment_kind(media_type),
+                media_type=media_type,
+                name=name,
+                size=size if isinstance(size, int) and size > 0 else 0,
+            )
+        )
+    return listed
+
+
+class _Attachments:
+    """A run's task attachments: read when a task starts, dropped when it is done.
+
+    Once per task rather than per trial, since three trials of a task with a
+    picture would otherwise download it three times; and per task rather than
+    for the whole suite up front, since a suite of pictures would otherwise sit
+    in the job's memory from the first trial to the last. The bytes are on the
+    task while any of its trials runs or is being graded -- a judge shown images
+    reads them there -- so what is held is bounded by how many tasks run at once.
+
+    A task that cannot be sent is found from its listing, before anything is
+    read; one whose files cannot be read is reported on each of its trials as
+    the harness's failure rather than run without them, because a question
+    asked without the picture it is about is a different question.
+    """
+
+    def __init__(
+        self,
+        client: AgentClient,
+        manifest: dict[str, Any] | None,
+        trials_per_task: int,
+    ):
+        self._fetch = getattr(client, "_fetch_attachment", None)
+        self._manifest = manifest
+        self._trials_per_task = max(1, trials_per_task)
+        self._guard = threading.Lock()
+        self._locks: dict[str, threading.Lock] = {}
+        self._left: dict[str, int] = {}
+
+    def _refusal(self, task: Task) -> tuple[str, str] | None:
+        """Why the task cannot be sent, from its listing alone; None when it can."""
+        if not task.attachments:
+            return None
+        first = task._turns()[0] if task._turns() else ""
+        return _refusal(_listed(task), self._manifest, first)
+
+    def _acquire(self, task: Task) -> str:
+        """Put the task's attachment bytes on it; the reason when they cannot be read."""
+        if not task.attachments:
+            return ""
+        with self._guard:
+            lock = self._locks.setdefault(task.task_id, threading.Lock())
+        with lock:
+            if task.attached:
+                return ""
+            if self._fetch is None:
+                return "this client cannot read task attachments"
+            attached = _listed(task)
+            for part in attached:
+                try:
+                    part.data = self._fetch(task.task_id, part.name)
+                except Exception as err:  # noqa: BLE001 -- reported on the trial
+                    # Not remembered: the next trial of the task reads again,
+                    # so one passing storage error costs one trial, not all.
+                    return f"could not read attachment {part.name}: {err}"
+                part.size = len(part.data)
+            task.attached = attached
+            return ""
+
+    def _release(self, task: Task) -> None:
+        """One trial of the task is done; after its last, the bytes are let go."""
+        if not task.attachments:
+            return
+        with self._guard:
+            left = self._left.get(task.task_id, self._trials_per_task) - 1
+            self._left[task.task_id] = left
+        if left <= 0:
+            task.attached = []
+
+
 def _run_suite(
     client: AgentClient,
     suite: Suite,
@@ -621,7 +828,8 @@ def _run_suite(
     a write that failed is a row missing, not a suite to abandon.
     """
     config = config or RunnerConfig()
-    _check_deployment_supports(suite, _manifest_when_ready(client, config, sleep))
+    manifest = _manifest_when_ready(client, config, sleep)
+    _check_deployment_supports(suite, manifest)
 
     unsupported = [t for t in suite.tasks if t.task_type not in TASK_TYPES]
     if unsupported:
@@ -664,23 +872,16 @@ def _run_suite(
     # Bounded: a full suite against a shared endpoint is otherwise a
     # self-inflicted load test on production capacity.
     resolve = evaluators if callable(evaluators) else (lambda _task: evaluators)
+    attachments = _Attachments(client, manifest, config.n_trials)
 
-    with ThreadPoolExecutor(max_workers=max(1, config.max_concurrency)) as pool:
-        futures = [
-            pool.submit(
-                _run_trial,
-                client,
-                suite,
-                task,
-                index,
-                run_id,
-                deployment_id,
-                resolve(task),
-                config,
-                sleep,
-            )
-            for task, index in work
-        ]
+    workers = max(1, config.max_concurrency)
+    # No more than this many trials are running or waiting to be recorded. All
+    # of a suite submitted at once finishes in whatever order it likes while
+    # results are taken in submission order, so one slow trial held every later
+    # reply -- pictures and files included -- until it was done.
+    window = workers * 2
+    finished_at: dict[int, Trial] = {}
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         batch: list[Trial] = []
 
         def report_batch(force: bool = False) -> None:
@@ -694,35 +895,63 @@ def _run_suite(
                 log.exception("could not record %d finished trials", len(batch))
             batch.clear()
 
-        for (task, index), future in zip(work, futures, strict=True):
-            try:
-                finished = future.result()
-                result.trials.append(finished)
-                batch.append(finished)
-            except Exception as err:  # noqa: BLE001 — one trial must not lose the run
-                # Everything inside _run_trial that can fail on the agent's
-                # behalf is already caught and classified; reaching here is the
-                # harness itself breaking on one trial. Raised through, it threw
-                # away every other trial of the run as well -- the whole suite's
-                # work, written nowhere, because one evaluator had a bug.
-                log.exception("trial %s/%s could not be run", task.task_id, index)
-                broken = Trial(
-                    trial_id=_derive_trial_id(
-                        run_id, task.task_id, task.task_version, index
-                    ),
-                    run_id=run_id,
-                    task_id=task.task_id,
-                    task_version=task.task_version,
-                    trial_index=index,
-                    deployment_id=deployment_id,
-                    status=TrialStatus.INFRA_ERROR,
-                    error_type=type(err).__name__,
-                    error_message=str(err),
-                    completed_at=datetime.now(tz=timezone.utc),
+        queue = iter(enumerate(work))
+        outstanding: dict[Any, tuple[int, Task, int]] = {}
+        while True:
+            while len(outstanding) < window:
+                upcoming = next(queue, None)
+                if upcoming is None:
+                    break
+                position, (task, index) = upcoming
+                future = pool.submit(
+                    _run_trial,
+                    client,
+                    suite,
+                    task,
+                    index,
+                    run_id,
+                    deployment_id,
+                    resolve(task),
+                    config,
+                    sleep,
+                    manifest=manifest,
+                    attachments=attachments,
                 )
-                result.trials.append(broken)
-                batch.append(broken)
-            report_batch()
+                outstanding[future] = (position, task, index)
+            if not outstanding:
+                break
+            done, _ = wait(outstanding, return_when=FIRST_COMPLETED)
+            for future in done:
+                position, task, index = outstanding.pop(future)
+                try:
+                    finished = future.result()
+                except Exception as err:  # noqa: BLE001 — one trial must not lose the run
+                    # Everything inside _run_trial that can fail on the agent's
+                    # behalf is already caught and classified; reaching here is
+                    # the harness itself breaking on one trial. Raised through,
+                    # it threw away every other trial of the run as well.
+                    log.exception("trial %s/%s could not be run", task.task_id, index)
+                    finished = Trial(
+                        trial_id=_derive_trial_id(
+                            run_id, task.task_id, task.task_version, index
+                        ),
+                        run_id=run_id,
+                        task_id=task.task_id,
+                        task_version=task.task_version,
+                        trial_index=index,
+                        deployment_id=deployment_id,
+                        status=TrialStatus.INFRA_ERROR,
+                        error_type=type(err).__name__,
+                        error_message=str(err),
+                        completed_at=datetime.now(tz=timezone.utc),
+                    )
+                finished_at[position] = finished
+                batch.append(finished)
+                # After each one, so a batch is the size asked for however
+                # many trials finished together.
+                report_batch()
+        # In the order the suite lists them, whatever order they finished in.
+        result.trials.extend(finished_at[position] for position in sorted(finished_at))
         report_batch(force=True)
 
     result.trials.sort(key=lambda t: (t.task_id, t.trial_index))

@@ -39,6 +39,7 @@ from hopsworks_common import client
 from hopsworks_common.client.exceptions import FeatureStoreException
 from hopsworks_common.core.constants import HAS_POLARS, polars_not_installed_message
 from hsfs import feature_group
+from hsfs.core import training_snapshot
 from hsfs.core.variable_api import VariableApi
 from hsfs.storage_connector import StorageConnector
 from pyarrow.flight import FlightServerError
@@ -155,24 +156,41 @@ def _is_data_format_supported(data_format: str, read_options: dict[str, Any] | N
     return _get_instance()._should_be_used()
 
 
+def _is_pinned(query: query.Query) -> bool:
+    """Whether the query reads its feature group at a recorded commit, as a reproducible training read does."""
+    return (
+        getattr(query, "_left_feature_group_end_commit_id", None) is not None
+        and not query._left_feature_group_start_time
+    )
+
+
+def _has_pinned_node(query: query.Query) -> bool:
+    return _is_pinned(query) or any(_has_pinned_node(j._query) for j in query._joins)
+
+
 def _is_query_supported_rec(query: query.Query):
-    hudi_no_time_travel = (
-        isinstance(query._left_feature_group, feature_group.FeatureGroup)
-        and query._left_feature_group.time_travel_format in ["HUDI", "DELTA", "ICEBERG"]
-        and (
+    latest_or_pinned = (
+        (
             query._left_feature_group_start_time is None
             or query._left_feature_group_start_time == 0
         )
         and query._left_feature_group_end_time is None
+    ) or _is_pinned(query)
+    hudi_no_time_travel = (
+        isinstance(query._left_feature_group, feature_group.FeatureGroup)
+        and query._left_feature_group.time_travel_format in ["HUDI", "DELTA", "ICEBERG"]
+        and latest_or_pinned
     )
     supported_connector = (
         isinstance(query._left_feature_group, feature_group.ExternalFeatureGroup)
         and query._left_feature_group.data_source.storage_connector.type
         in ArrowFlightClient.SUPPORTED_EXTERNAL_CONNECTORS
     )
+    # Without the latest_or_pinned check an as_of here reached the Query Service, which read the latest data.
     delta_data_sources = (
         isinstance(query._left_feature_group, feature_group.FeatureGroup)
         and query._left_feature_group.time_travel_format == "DELTA"
+        and latest_or_pinned
         and query._left_feature_group.data_source.storage_connector
         and (
             query._left_feature_group.data_source.storage_connector.type
@@ -195,7 +213,16 @@ def _is_query_supported(query: query.Query, read_options: dict[str, Any] | None)
         or not _is_query_supported_rec(query)
     ):
         return False
-    return _get_instance()._should_be_used()
+    instance = _get_instance()
+    if not instance._should_be_used():
+        return False
+    if _has_pinned_node(query) and not instance._reads_snapshots:
+        raise FeatureStoreException(
+            "This training dataset reads feature groups at recorded snapshots, which the"
+            " Hopsworks Query Service of this cluster cannot open. Upgrade Hopsworks, or read"
+            " it with the Spark engine."
+        )
+    return True
 
 
 class ArrowFlightClient:
@@ -235,6 +262,7 @@ class ArrowFlightClient:
         )
 
         self._enabled_on_cluster: bool = False
+        self._reads_snapshots: bool = False
         self._host_url: str | None = None
         self._connection: pyarrow.flight.FlightClient | None = None
         if disabled_for_session:
@@ -271,9 +299,10 @@ class ArrowFlightClient:
 
         try:
             self._health_check()
-            if "get-version" in [
-                action.type for action in self._connection.list_actions()
-            ]:
+            actions = [action.type for action in self._connection.list_actions()]
+            # a Query Service that can open a feature group at a recorded snapshot lists this action
+            self._reads_snapshots = "read-snapshots" in actions
+            if "get-version" in actions:
                 self._server_version = self._get_server_version()
             else:
                 self._server_version = None
@@ -465,6 +494,14 @@ class ArrowFlightClient:
             """The exception a caller should see, or None to re-raise as is."""
             _logger.debug("Caught exception in %s: %s", func_name, str(error))
             _logger.exception(error)
+            if isinstance(error, training_snapshot.MissingSnapshotError):
+                return error
+            missing = training_snapshot._from_query_service(str(error))
+            if missing is not None:
+                return missing
+            refused = training_snapshot._refused_by_query_service(str(error))
+            if refused is not None:
+                return refused
             if _is_feature_query_service_queue_full_error(error):
                 return FeatureStoreException(
                     "Hopsworks Query Service is busy right now. Please try again later."
@@ -709,7 +746,13 @@ class ArrowFlightClient:
         except pyarrow.lib.ArrowIOError as e:
             _logger.debug("Caught ArrowIOError in create_training_dataset: %s", str(e))
             _logger.exception(e)
-            print("Error calling action:", e)
+            # a failed write must not pass for a written training dataset
+            missing = training_snapshot._from_query_service(str(e))
+            if missing is not None:
+                raise missing from e
+            raise FeatureStoreException(
+                f"Hopsworks Query Service could not write the training dataset: {e}"
+            ) from e
 
     def _is_enabled(self):
         return not (self._disabled_for_session or not self._enabled_on_cluster)
