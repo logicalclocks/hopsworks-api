@@ -22,8 +22,18 @@ from hsfs.training_dataset_feature import TrainingDatasetFeature
 from tests.cli.helpers import invoke, use_python_engine
 
 
-@pytest.mark.parametrize("names", [("train", "test"), ("train", "validation", "test")])
-def test_td_selected_materialized_split_reads_one_partition(monkeypatch, names):
+@pytest.mark.parametrize(
+    ("names", "requested"),
+    [
+        (("train", "test"), "train"),
+        (("train", "test"), "test"),
+        (("train", "validation", "test"), "validation"),
+        (("train", "validation", "test"), "test"),
+    ],
+)
+def test_td_selected_materialized_split_reads_one_partition(
+    monkeypatch, names, requested
+):
     use_python_engine(monkeypatch)
     group = FeatureGroup(
         "events",
@@ -64,11 +74,11 @@ def test_td_selected_materialized_split_reads_one_partition(monkeypatch, names):
     monkeypatch.setattr(engine, "_read_dir_from_storage_connector", read)
     monkeypatch.setattr(td, "_get_fv", lambda *args: view)
     result = invoke(
-        "td", "read", "view", "1", "--td-version", "2", "--split", "test", "--json"
+        "td", "read", "view", "1", "--td-version", "2", "--split", requested, "--json"
     )
     assert result.exit_code == 0, result.output
-    assert json.loads(result.stdout) == [{"id": 17, "label": "test"}]
-    assert opened == ["/dataset/test"]
+    assert json.loads(result.stdout) == [{"id": 17, "label": requested}]
+    assert opened == [f"/dataset/{requested}"]
     metadata.assert_called_once_with(view, 2)
 
 
@@ -173,6 +183,6 @@ def test_strings_beside_exact_floats_do_not_write_one_field_records(
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     assert rows == [
         {"a": v, "b": v, "score": score}
-        for v, score in zip(values, [0.30000000000000004, None, -0.0, 0.5])
+        for v, score in zip(values, [0.30000000000000004, None, -0.0, 0.5], strict=True)
     ]
     assert wrapped == []
