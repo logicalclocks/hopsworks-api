@@ -1411,6 +1411,12 @@ _DESCRIBED_SITE = re.compile(
 )
 
 
+def _site_key(url: str) -> str:
+    """`url` as a site is told apart: scheme and host without case, the path with it, since a Data Center server can serve `/Docs` and `/docs` as two sites."""
+    parts = urllib.parse.urlsplit(url.strip())
+    return f"{parts.scheme.lower()}://{parts.netloc.lower()}{parts.path.rstrip('/')}"
+
+
 def _feature_group(fs, name: str, site: str, connector_id: int):
     """The pages feature group, created with its schema on the first run.
 
@@ -1443,7 +1449,7 @@ def _feature_group(fs, name: str, site: str, connector_id: int):
         )
     described = _DESCRIBED_SITE.match(description)
     recorded = described.group("site") if described else None
-    if recorded is None or recorded.rstrip("/").lower() != site.rstrip("/").lower():
+    if recorded is None or _site_key(recorded) != _site_key(site):
         raise _SyncError(
             f"The feature group {name} holds the pages of {recorded or 'another site'}, but the data source now reads {site}, "
             "so the sync does not write into it; sync into a new feature group, or delete that one"
@@ -1473,17 +1479,20 @@ class _SyncState:
     # Attachment files, relative to the path, that a row change made obsolete; deleted once no row lists them.
     cleanup: list[str] = field(default_factory=list)
     schema_version: int = STATE_SCHEMA_VERSION
+    # Set before a run starts writing under new options and cleared by a complete full fetch: until then every run
+    # fetches everything, since a failed run can leave rows written under options the next run no longer has.
+    refresh_required: bool = False
 
     def _same_source(self, other: _SyncState) -> bool:
         return (
             self.deployment,
-            self.base_url.rstrip("/").lower(),
+            _site_key(self.base_url),
             self.connector_id,
             self.feature_group,
             self.path,
         ) == (
             other.deployment,
-            other.base_url.rstrip("/").lower(),
+            _site_key(other.base_url),
             other.connector_id,
             other.feature_group,
             other.path,
@@ -1616,6 +1625,9 @@ class _SyncRun:
             state = self._start_state()
             self._index = self._writer._index()
             options = self._config._options()
+            if state.options != options and not state.refresh_required:
+                state.refresh_required = True
+                self._checkpoint(state)
             now_ms = int(self._clock() * 1000)
             full = (
                 self._config.sync_mode == "FULL_LOAD"
@@ -1623,6 +1635,7 @@ class _SyncRun:
                 or now_ms - state.last_full_ms
                 >= self._config.full_refresh_days * DAY_MS
                 or state.options != options
+                or state.refresh_required
             )
             self._result.full = full
             duplicates = self._list()
@@ -1660,6 +1673,7 @@ class _SyncRun:
                 self._collect_garbage()
                 state.last_full_ms = now_ms
                 state.options = options
+                state.refresh_required = False
             if self._result.upserted or self._result.removed:
                 state.runs_since_compaction += 1
             self._checkpoint(state)

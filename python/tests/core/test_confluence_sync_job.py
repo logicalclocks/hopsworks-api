@@ -2392,3 +2392,81 @@ def test_a_refused_host_fails_the_run_with_its_reason(tmp_path):
 
 
 # endregion
+
+# region Refresh after a failed run
+
+
+def test_a_retry_after_a_failed_options_change_fetches_again_and_keeps_the_files(
+    tmp_path,
+):
+    site, writer = _site(), FakeWriter()
+    _run(tmp_path, site, writer, spaces=["ENG", "OPS"])
+    site.denied.add("OPS")
+    with pytest.raises(source_sync._SyncError, match="removed nothing"):
+        _run(
+            tmp_path,
+            site,
+            writer,
+            now_ms=NOW_MS + 3600_000,
+            spaces=["ENG", "OPS"],
+            includeAttachments=False,
+        )
+    site.denied.clear()
+
+    result = _run(
+        tmp_path, site, writer, now_ms=NOW_MS + 7200_000, spaces=["ENG", "OPS"]
+    )
+
+    assert result.full
+    assert writer.rows["2"]["attachments"] == [f"{PREFIX}/2/att5/1/diagram.png"]
+    assert _file(tmp_path, "2", "att5", 1, "diagram.png").exists()
+
+
+def test_the_run_after_a_complete_refresh_is_incremental_again(tmp_path):
+    site, writer = _site(), FakeWriter()
+    _run(tmp_path, site, writer)
+    _run(tmp_path, site, writer, now_ms=NOW_MS + 3600_000, includeAttachments=False)
+
+    result = _run(
+        tmp_path, site, writer, now_ms=NOW_MS + 7200_000, includeAttachments=False
+    )
+
+    assert not result.full and result.upserted == 0
+
+
+# endregion
+
+# region Site identity
+
+
+@pytest.mark.parametrize(
+    ("recorded", "now", "same"),
+    [
+        ("https://wiki.corp.example/Docs", "https://wiki.corp.example/Docs/", True),
+        ("https://Wiki.Corp.Example/Docs", "https://wiki.corp.example/Docs", True),
+        ("https://wiki.corp.example/Docs", "https://wiki.corp.example/docs", False),
+        (
+            "https://wiki.corp.example:8443/docs",
+            "https://wiki.corp.example/docs",
+            False,
+        ),
+    ],
+)
+def test_a_site_keeps_the_case_of_its_path(recorded, now, same):
+    assert (c._site_key(recorded) == c._site_key(now)) is same
+    assert _identity(base_url=recorded)._same_source(_identity(base_url=now)) is same
+
+
+def test_a_feature_group_of_a_case_distinct_context_path_is_refused():
+    existing = FakeFeatureGroup(_description("https://wiki.corp.example/Docs"))
+
+    with pytest.raises(source_sync._SyncError, match="holds the pages of"):
+        c._feature_group(
+            FakeFeatureStore(existing),
+            "wiki_pages",
+            "https://wiki.corp.example/docs",
+            7,
+        )
+
+
+# endregion
