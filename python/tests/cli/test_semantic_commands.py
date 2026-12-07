@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from unittest import mock
 
 import pandas as pd
@@ -422,7 +423,8 @@ def test_connect_prints_lines_for_the_shell_it_runs_in_or_is_given(
 
 def test_test_polls_until_the_gateway_serves_the_new_build(sales, monkeypatch):
     sleep = mock.Mock()
-    monkeypatch.setattr(semantic.time, "sleep", sleep)
+    # Only the command's clock: patching time.sleep would also count the sleeps of other threads.
+    monkeypatch.setattr(semantic, "time", mock.Mock(wraps=time, sleep=sleep))
     stub(
         monkeypatch,
         sales,
