@@ -304,3 +304,12 @@ def test_a_split_fills_in_its_missing_side(view, split, expected):
     view.create_train_test_split.assert_called_once_with(
         test_size=pytest.approx(0.25), description="", data_format="parquet"
     )
+
+
+def test_td_preview_aligns_labels_when_their_index_order_differs(view):
+    features = pd.DataFrame({"x": [1, 2, 3]}, index=[4, 9, 8])
+    labels = pd.DataFrame({"y": [10, 20, 30]}, index=[8, 4, 9])
+    view.get_training_data.return_value = features, labels
+    result = invoke("td", "read", "v", "1", "--td-version", "2", "--n", "1", "--json")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == [{"x": 1, "y": 20}]

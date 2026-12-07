@@ -206,13 +206,19 @@ def td_read(
 
         scope = _preserve_parquet_maps()
     try:
-        with scope:
+        with scope as parquet_read:
             if split:
                 features, labels = _read_split(fv, td_version, split)
             else:
                 features, labels = fv.get_training_data(
                     training_dataset_version=td_version, dataframe_type="pandas"
                 )
+        if not output_file and (
+            labels is None or features.index[:n].equals(labels.index[:n])
+        ):
+            features = features.head(n)
+            if labels is not None:
+                labels = labels.head(n)
         df = features
         if labels is not None:
             import pandas as pd
@@ -225,13 +231,16 @@ def td_read(
         output.write_dataframe(
             df,
             output_file,
-            parquet_features=lambda: fv.get_training_dataset_schema(td_version),
+            parquet_features=lambda: (
+                parquet_read.training_schema
+                if parquet_read is not None and parquet_read.training_schema is not None
+                else fv.get_training_dataset_schema(td_version)
+            ),
         )
         output.success("✓ Wrote %d rows to %s", len(df), output_file)
         return
 
-    df = df.head(n)
-    output.print_frame(df)
+    output.print_frame(df.head(n))
 
 
 @td_group.command("delete")

@@ -1,17 +1,31 @@
-"""Preserve Arrow map types while the CLI reads data for a Parquet export."""
+"""Keep the Arrow types and training schema from the read that supplies a Parquet export."""
+
+from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 
-_enabled = ContextVar("preserve_parquet_maps", default=False)
+if TYPE_CHECKING:
+    from hsfs.training_dataset_feature import TrainingDatasetFeature
+
+
+@dataclass
+class _ParquetRead:
+    training_schema: list[TrainingDatasetFeature] | None = None
+
+
+_enabled = ContextVar("preserve_parquet_maps", default=None)
 
 
 @contextmanager
 def _preserve_parquet_maps():
-    token = _enabled.set(True)
+    read = _ParquetRead()
+    token = _enabled.set(read)
     try:
-        yield
+        yield read
     finally:
         _enabled.reset(token)
 

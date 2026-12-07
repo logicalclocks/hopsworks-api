@@ -551,7 +551,11 @@ def test_td_parquet_uses_the_one_hot_schema_for_the_requested_version(
     view.schema = [TrainingDatasetFeature("city", type="string", index=0)]
     cities = {1: ["Lund", "Oslo"], 2: ["Lund", "Oslo", "Umeå"]}
 
+    metadata_versions = []
+    statistics_versions = []
+
     def metadata(feature_view, version):
+        metadata_versions.append(version)
         return Mock(
             version=version,
             splits=[],
@@ -561,6 +565,7 @@ def test_td_parquet_uses_the_one_hot_schema_for_the_requested_version(
         )
 
     def statistics(feature_view, *, before_transformation, training_dataset_version):
+        statistics_versions.append(training_dataset_version)
         return Mock(
             feature_descriptive_statistics=[
                 FeatureDescriptiveStatistics(
@@ -603,6 +608,9 @@ def test_td_parquet_uses_the_one_hot_schema_for_the_requested_version(
         names = [f"one_hot_encoder_city_{i}" for i in range(len(cities[version]))]
         expected = pa.table({name: pa.array([None], type=pa.bool_()) for name in names})
         assert pq.read_table(path).equals(expected)
+
+    assert metadata_versions == [1, 2]
+    assert statistics_versions == [1, 2]
 
 
 @pytest.mark.parametrize("source", ["fv", "td"])

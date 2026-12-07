@@ -53,6 +53,7 @@ from hsfs.core.feature_logging import (
     _materialization_cron,
     _transport,
 )
+from hsfs.engine import _pandas_export
 from hsfs.training_dataset_split import TrainingDatasetSplit
 
 
@@ -290,9 +291,12 @@ class FeatureViewEngine:
         Returns:
             List of training dataset features objects.
         """
-        # This is used to verify that the training dataset version actually exists, otherwise it raises an exception
         if training_dataset_version:
             self._get_training_dataset_metadata(feature_view, training_dataset_version)
+        return self._training_schema_for_version(feature_view, training_dataset_version)
+
+    def _training_schema_for_version(self, feature_view, training_dataset_version):
+        """Compute the output schema after the caller has resolved the training dataset."""
         if not feature_view.transformation_functions:
             # Return the features in the feature view if the no transformation functions in the feature view.
             return feature_view.features
@@ -697,9 +701,12 @@ class FeatureViewEngine:
             )
 
         # Set training dataset schema after training dataset has been generated
-        td_updated.schema = self._get_training_dataset_schema(
-            feature_view=feature_view_obj, training_dataset_version=td_updated.version
+        td_updated.schema = self._training_schema_for_version(
+            feature_view_obj, td_updated.version
         )
+        parquet_read = _pandas_export._enabled.get()
+        if parquet_read is not None:
+            parquet_read.training_schema = td_updated.schema
 
         # Updating labels based if transformation functions are attached to the feature view.
         labels = (
