@@ -108,8 +108,10 @@ def argv(agent: str, request: str | None) -> list[str]:
 def trusted(directory: Path) -> bool:
     """Whether the platform created `directory`, a factory draft or a repository a build created, so an agent may trust it unasked.
 
-    A repository the user named keeps the agent's own trust check, which covers
-    the repository's agent hooks and MCP servers.
+    A directory inside such a repository counts too (an analytics layer is built
+    inside its pipeline's repository), as for the Claude wrapper. A repository the
+    user named keeps the agent's own trust check, which covers the repository's
+    agent hooks and MCP servers.
 
     Args:
         directory: The directory.
@@ -123,12 +125,17 @@ def trusted(directory: Path) -> bool:
     resolved = directory.resolve()
     if resolved.is_relative_to((home / "factory-drafts").resolve()):
         return True
-    listing = home / factory_spec.TRUSTED_DIRS
     try:
-        known = listing.read_text("utf-8").splitlines()
+        known = (home / factory_spec.TRUSTED_DIRS).read_text("utf-8").splitlines()
     except OSError:
         return False
-    return str(resolved) in known
+    for line in known:
+        if not line.startswith("/"):
+            continue
+        listed = Path(line).resolve()
+        if listed != Path("/") and resolved.is_relative_to(listed):
+            return True
+    return False
 
 
 def env(agent: str, directory: Path, token: str | None) -> dict[str, str]:
@@ -203,10 +210,21 @@ def start(
         )
     held = system_doc.acquire(directory) if lease else None
     added = env(agent, directory, held["token"] if held else None)
+    # Trust is this launch's decision, never one inherited from the caller's environment.
+    cleared = (
+        ["COPILOT_ALLOW_ALL"]
+        if agent == "copilot" and "COPILOT_ALLOW_ALL" not in added
+        else []
+    )
     try:
         if not here and os.environ.get("TMUX") and shutil.which("tmux"):
             # A tmux window starts from the server's environment, not this one's.
-            line = ["env", *(f"{k}={v}" for k, v in added.items()), *command]
+            line = [
+                "env",
+                *(f"-u{name}" for name in cleared),
+                *(f"{k}={v}" for k, v in added.items()),
+                *command,
+            ]
             subprocess.run(
                 [
                     "tmux",
@@ -225,7 +243,8 @@ def start(
             return
         # In the directory, so the agent reads its AGENTS.md.
         os.chdir(directory)
-        os.execvpe(command[0], command, {**os.environ, **added})
+        environment = {k: v for k, v in os.environ.items() if k not in cleared}
+        os.execvpe(command[0], command, {**environment, **added})
     except Exception:
         if held is not None and not os.environ.get(system_doc.TOKEN_ENV):
             system_doc.release(directory, held["token"])

@@ -21,6 +21,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -34,7 +35,7 @@ from hopsworks.cli.commands import analytics, build, mlsystem
 
 TEMPLATE = Path(__file__).resolve().parent.parent / "templates" / "hops-factory.md"
 # Subcommands that read only local files, so they run without a cluster.
-CLUSTER_FREE = {"validate", "launch", "github-token"}
+CLUSTER_FREE = {"validate", "launch", "github-token", "draft"}
 
 
 @click.group("factory")
@@ -438,6 +439,13 @@ def factory_run(
             raise click.UsageError(
                 f"{existing} is already recorded; pass --change with --answers to change it"
             )
+        # A Hopsworks page loaded before agents could be chosen records a change with
+        # --no-launch, outside the build lease, and then starts Claude Code on it.
+        if change_id and no_launch and agents.of(existing) != agents.DEFAULT:
+            raise click.ClickException(
+                f"{existing.name} is built with {agents.LABELS[agents.of(existing)]}: "
+                "request the change with --here, or reload the Hopsworks page"
+            )
         ctx.meta[agents.HERE] = here
         # The lease is taken before the change is written, so a change never lands
         # while another builder works on the system; the agent adopts it.
@@ -524,6 +532,100 @@ def factory_launch(
         lease=system,
         here=True,
     )
+
+
+@factory_group.command("draft", context_settings={"ignore_unknown_options": True})
+@click.option(
+    "--agent",
+    type=click.Choice(agents.AGENTS),
+    help="The draft's agent; a draft keeps the one it started with unless another is named, which starts a new session.",
+)
+@click.option(
+    "--instructions-file",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    required=True,
+    help="The draft chat's instructions.",
+)
+@click.option(
+    "--kickoff", default="", help="The first message of a new session given no MESSAGE."
+)
+@click.argument("message", nargs=-1, type=click.UNPROCESSED)
+def factory_draft(
+    agent: str | None,
+    instructions_file: Path,
+    kickoff: str,
+    message: tuple[str, ...],
+) -> None:
+    """Start or carry on the Factory's draft chat in this draft directory (factory-drafts/<factory>), in this terminal tab.
+
+    The draft records its agent (`.agent`, Claude Code for a draft that predates
+    it) and its session id (`.claude-session` or `.copilot-session`), so a reopened
+    page resumes the same conversation. The instructions are Claude Code's
+    appended system prompt, and GitHub Copilot's AGENTS.md in the draft directory.
+
+    Args:
+        agent: The draft's agent.
+        instructions_file: The draft chat's instructions.
+        kickoff: The first message of a new session given no MESSAGE.
+        message: The user's message.
+    """
+    import uuid
+
+    here = Path.cwd()
+    recorded = (
+        (here / ".agent").read_text(encoding="utf-8").strip()
+        if (here / ".agent").is_file()
+        else "claude"
+    )
+    chosen = agents.check(agent or recorded)
+    sessions = here / f".{chosen}-session"
+    session = (
+        sessions.read_text(encoding="utf-8").strip()
+        if chosen == recorded and sessions.is_file()
+        else ""
+    )
+    if session and not _draft_session_exists(chosen, session):
+        session = ""
+    text = " ".join(message).strip()
+    instructions = instructions_file.read_text(encoding="utf-8")
+    if not session:
+        session = str(uuid.uuid4())
+        sessions.write_text(session, encoding="utf-8")
+        text = text or kickoff
+    (here / ".agent").write_text(chosen + "\n", encoding="utf-8")
+    new = not _draft_session_exists(chosen, session)
+    if chosen == "copilot":
+        (here / "AGENTS.md").write_text(instructions, encoding="utf-8")
+        argv = [
+            "copilot",
+            "--allow-all",
+            "--session-id" if new else f"--resume={session}",
+            *([session] if new else []),
+            *(["-i", text] if text else []),
+        ]
+    else:
+        argv = [
+            "claude",
+            "--session-id" if new else "--resume",
+            session,
+            "--append-system-prompt",
+            instructions,
+            *([text] if text else []),
+        ]
+    if not shutil.which(argv[0]):
+        raise click.ClickException(
+            f"{agents.LABELS[chosen]} ({argv[0]}) is not installed here"
+        )
+    os.execvpe(argv[0], argv, {**os.environ, **agents.env(chosen, here, None)})
+
+
+def _draft_session_exists(agent: str, session: str) -> bool:
+    """Whether the agent kept the draft's session, so it can be resumed."""
+    if agent == "copilot":
+        home = Path(os.environ.get("COPILOT_HOME") or Path.home() / ".copilot")
+        return (home / "session-state" / session).is_dir()
+    claude = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    return any((claude / "projects").glob(f"*/{session}.jsonl"))
 
 
 @factory_group.command("github-token")

@@ -135,3 +135,35 @@ def test_another_builders_lease_refuses_before_starting(tmp_path, monkeypatch):
     monkeypatch.setattr(agents.shutil, "which", lambda name: f"/usr/bin/{name}")
     with pytest.raises(system_doc.LeaseHeld):
         agents.start(target, "claude", "/hops-build churn", lease=True, here=True)
+
+
+def test_trust_covers_a_layer_inside_a_built_repository(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    layer = home / "pipeline" / "customers-silver"
+    layer.mkdir(parents=True)
+    monkeypatch.setenv("HOPSFS_USER_HOME_DIR", str(home))
+    (home / ".hops").mkdir()
+    (home / factory_spec.TRUSTED_DIRS).write_text("/\nrelative\n", encoding="utf-8")
+    assert not agents.trusted(layer)
+    factory_spec.trust(home / "pipeline")
+    assert agents.trusted(layer)
+
+
+def test_an_inherited_allow_all_does_not_trust_a_users_repository(
+    tmp_path, monkeypatch
+):
+    home = tmp_path / "home"
+    cloned = home / "their-repo"
+    cloned.mkdir(parents=True)
+    monkeypatch.setenv("HOPSFS_USER_HOME_DIR", str(home))
+    monkeypatch.setenv("COPILOT_ALLOW_ALL", "true")
+    monkeypatch.delenv(system_doc.TOKEN_ENV, raising=False)
+    monkeypatch.setattr(agents.shutil, "which", lambda name: f"/usr/bin/{name}")
+    ran = []
+    monkeypatch.setattr(agents.os, "execvpe", lambda name, argv, env: ran.append(env))
+    cwd = os.getcwd()
+    try:
+        agents.start(cloned, "copilot", "hi", lease=False, here=True)
+    finally:
+        os.chdir(cwd)
+    assert "COPILOT_ALLOW_ALL" not in ran[0]

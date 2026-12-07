@@ -263,3 +263,127 @@ def test_github_token_prints_the_token_for_the_cluster_host(tmp_path, monkeypatc
     assert done.output.strip() == "tenant"
     monkeypatch.setenv("GH_HOST", "other.ghe.com")
     assert CliRunner().invoke(cli, ["factory", "github-token"]).exit_code == 1
+
+
+@pytest.mark.usefixtures("quiet")
+def test_a_copilot_system_refuses_a_change_outside_the_lease(tmp_path, monkeypatch):
+    assert _example(tmp_path, monkeypatch, ["1"], "churn-example").exit_code == 0
+    agents.record(tmp_path / "churn-example", "copilot")
+    before = (tmp_path / "churn-example" / "system.yaml").read_text(encoding="utf-8")
+    answers = tmp_path / "change.json"
+    answers.write_text("{}", encoding="utf-8")
+    done = CliRunner().invoke(
+        cli,
+        [
+            "factory",
+            "run",
+            "ml-test",
+            "churn-example",
+            "--change",
+            "retrain",
+            "--answers",
+            str(answers),
+            "--no-launch",
+        ],
+    )
+    assert done.exit_code != 0
+    assert "--here" in done.output
+    assert (tmp_path / "churn-example" / "system.yaml").read_text(
+        encoding="utf-8"
+    ) == before
+
+
+def _draft(tmp_path, monkeypatch, *args, claude_sessions=()):
+    """`hops factory draft ARGS` in a draft directory; returns (result, argv, env)."""
+    home = tmp_path / "home"
+    draft = home / "factory-drafts" / "ml-batch"
+    draft.mkdir(parents=True, exist_ok=True)
+    (draft / "instructions.md").write_text("Fill in the draft.", encoding="utf-8")
+    for session in claude_sessions:
+        transcripts = home / ".claude" / "projects" / "p"
+        transcripts.mkdir(parents=True, exist_ok=True)
+        (transcripts / f"{session}.jsonl").write_text("{}\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("HOPSFS_USER_HOME_DIR", str(home))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("COPILOT_HOME", raising=False)
+    monkeypatch.chdir(draft)
+    monkeypatch.setattr(agents.shutil, "which", lambda name: f"/usr/bin/{name}")
+    ran = []
+    monkeypatch.setattr(
+        "hopsworks.cli.commands.factory.shutil.which", lambda name: f"/usr/bin/{name}"
+    )
+    monkeypatch.setattr(
+        "hopsworks.cli.commands.factory.os.execvpe",
+        lambda name, argv, env: ran.append((argv, env)),
+    )
+    done = CliRunner().invoke(
+        cli,
+        ["factory", "draft", "--instructions-file", "instructions.md", *args],
+    )
+    return done, draft, ran
+
+
+def test_a_new_draft_starts_claude_with_the_kickoff(tmp_path, monkeypatch):
+    done, draft, ran = _draft(tmp_path, monkeypatch, "--kickoff", "Summarize.")
+    assert done.exit_code == 0, done.output
+    [(argv, _)] = ran
+    session = (draft / ".claude-session").read_text(encoding="utf-8")
+    assert argv == [
+        "claude",
+        "--session-id",
+        session,
+        "--append-system-prompt",
+        "Fill in the draft.",
+        "Summarize.",
+    ]
+    assert (draft / ".agent").read_text(encoding="utf-8").strip() == "claude"
+
+
+def test_a_legacy_draft_resumes_its_claude_session(tmp_path, monkeypatch):
+    session = "11111111-2222-3333-4444-555555555555"
+    home = tmp_path / "home" / "factory-drafts" / "ml-batch"
+    home.mkdir(parents=True)
+    (home / ".claude-session").write_text(session, encoding="utf-8")
+    done, _, ran = _draft(
+        tmp_path, monkeypatch, "--", "more", "data", claude_sessions=[session]
+    )
+    assert done.exit_code == 0, done.output
+    [(argv, _)] = ran
+    assert argv[:3] == ["claude", "--resume", session]
+    assert argv[-1] == "more data"
+
+
+def test_a_copilot_draft_gets_its_instructions_as_agents_md(tmp_path, monkeypatch):
+    done, draft, ran = _draft(
+        tmp_path, monkeypatch, "--agent", "copilot", "--kickoff", "Summarize."
+    )
+    assert done.exit_code == 0, done.output
+    [(argv, env)] = ran
+    session = (draft / ".copilot-session").read_text(encoding="utf-8")
+    assert argv == [
+        "copilot",
+        "--allow-all",
+        "--session-id",
+        session,
+        "-i",
+        "Summarize.",
+    ]
+    assert (draft / "AGENTS.md").read_text(encoding="utf-8") == "Fill in the draft."
+    assert env["COPILOT_ALLOW_ALL"] == "true"
+    state = tmp_path / "home" / ".copilot" / "session-state" / session
+    state.mkdir(parents=True)
+    again, _, ran = _draft(tmp_path, monkeypatch)
+    assert again.exit_code == 0, again.output
+    assert ran[0][0] == ["copilot", "--allow-all", f"--resume={session}"]
+
+
+def test_another_agent_starts_a_new_draft_session(tmp_path, monkeypatch):
+    done, draft, _ = _draft(tmp_path, monkeypatch, "--kickoff", "Hi.")
+    assert done.exit_code == 0, done.output
+    switched, _, ran = _draft(
+        tmp_path, monkeypatch, "--agent", "copilot", "--kickoff", "Hi."
+    )
+    assert switched.exit_code == 0, switched.output
+    assert ran[0][0][:3] == ["copilot", "--allow-all", "--session-id"]
+    assert (draft / ".agent").read_text(encoding="utf-8").strip() == "copilot"
