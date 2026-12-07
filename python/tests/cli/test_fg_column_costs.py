@@ -104,3 +104,65 @@ def test_text_preview_reads_only_displayed_vector_values():
     assert fg._truncate_cell(Vector(range(100))) == "[len=100] 0, 1, 2, …"
     assert len(seen) <= 3
     assert fg._truncate_cell(np.array(3)) == "3"
+
+
+def test_integer_only_csv_retains_native_columns_and_exact_fallbacks(
+    monkeypatch, tmp_path
+):
+    from types import SimpleNamespace
+
+    from click.testing import CliRunner
+
+    captured = []
+    fg_types = [SimpleNamespace(name=name, type="bigint") for name in ("id", "amount")]
+
+    def insert(frame, **kwargs):
+        captured.append(frame.copy())
+        return None, None
+
+    group = SimpleNamespace(
+        columns=fg_types, features=fg_types, insert=insert, name="numbers"
+    )
+    monkeypatch.setattr(fg, "_get_fg", lambda *args: group)
+    dtypes = []
+    conform = fg._conform_to_schema
+
+    def observe(frame, *args):
+        dtypes.append(tuple(frame.dtypes.astype(str)))
+        return conform(frame, *args)
+
+    monkeypatch.setattr(fg, "_conform_to_schema", observe)
+    path = tmp_path / "numbers.csv"
+
+    def run(csv):
+        path.write_text(csv, encoding="utf-8")
+        return CliRunner().invoke(
+            fg.fg_group, ["insert", "numbers", "--file", str(path)]
+        )
+
+    result = run("id,amount\n-9007199254740993,+0005\n2,-42\n")
+    assert result.exit_code == 0, result.output
+    assert captured[-1].to_dict("list") == {
+        "id": [-9007199254740993, 2],
+        "amount": [5, -42],
+    }
+    assert dtypes[-1] == ("int64", "int64")
+
+    result = run("id,amount\n1,9007199254740993.0\n2,\n3,-7e0\n")
+    assert result.exit_code == 0, result.output
+    assert captured[-1]["amount"].tolist() == [9007199254740993, pd.NA, -7]
+
+    # An extra CSV field before the header columns becomes a pandas index.
+    csv = 'id,amount\n"0003",2,4\n"0004",7,8\n'
+    result = run(csv)
+    assert result.exit_code == 0, result.output
+    assert captured[-1].index.equals(pd.read_csv(path, dtype=str).index)
+
+    # Unknown columns must retain the spelling handed to the SDK for validation.
+    result = run("id,amount,extra\n1,2,0003\n")
+    assert result.exit_code == 0, result.output
+    assert captured[-1]["extra"].tolist() == ["0003"]
+
+    for token in ("1_2", "0x12", "9223372036854775808", "1.00000000000000001"):
+        result = run("id,amount\n1," + token + "\n")
+        assert result.exit_code != 0
