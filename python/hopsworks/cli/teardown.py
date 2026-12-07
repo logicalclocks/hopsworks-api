@@ -31,9 +31,10 @@ The GitHub repository (or only the system's branch, when the repository holds
 other builds), the code directory and the registry entry go last, in that
 order, and only after every asset step succeeded: while the entry exists, the
 system stays listed and the delete can be retried, and a retry that finds the
-code already gone goes straight to the entry. A code directory that keeps a
-semantic project's root keeps its system.yaml too until the entry is gone, so
-a retry reads it again, and then loses it.
+code already gone goes straight to the entry. A directory step leaves the
+system.yaml of a code directory in it to the code directory step, and a code
+directory that keeps a semantic project's root keeps its system.yaml too until
+the entry is gone, so a retry reads it again, and then loses it.
 """
 
 from __future__ import annotations
@@ -596,12 +597,20 @@ def _missing(exc: Exception) -> bool:
 class Deleter:
     """Deletes assets of one project; each call returns "deleted", "gone" or why it kept the asset, or raises."""
 
-    def __init__(self, project: Any, others: dict[str, dict] | None = None) -> None:
+    def __init__(
+        self,
+        project: Any,
+        others: dict[str, dict] | None = None,
+        location: str | None = None,
+    ) -> None:
         self.project = project
         # Every other registered system's system.yaml, by slug; one whose code
         # this terminal cannot read is empty, so only its slug protects its assets.
         self.other_slugs = tuple(others or {})
         self.claimed = claims(others or {})
+        # Where the registry says the code is: a directory step leaves its
+        # system.yaml to the code directory step, which runs after the repository.
+        self.spec = _spec(location)
         self._fs = None
 
     @property
@@ -973,7 +982,7 @@ class Deleter:
         }
 
     def _directory(self, asset: Asset) -> str:
-        """Delete the directory, but with `keep_roots` the root of every semantic project still registered and the directories that lead to it, and nothing when the directory lies inside such a root."""
+        """Delete the directory, but the system.yaml of the code directory in it, with `keep_roots` the root of every semantic project still registered, and the directories that lead to them; nothing when the directory lies inside such a root."""
         datasets = self.project.get_dataset_api()
         if not datasets.exists(asset.name):
             return "gone"
@@ -988,6 +997,7 @@ class Deleter:
                 ontology_api._project_relative(p) for p in datasets.list(path)
             ],
             datasets.remove,
+            self.spec,
         )
 
 
@@ -1001,14 +1011,29 @@ def _held(path: str, roots: dict[str, str]) -> str | None:
     return None
 
 
+def _spec(location: str | None) -> str | None:
+    """The system.yaml of the code at `location`, relative to the project; None for code outside HopsFS."""
+    where = str(location or "")
+    if not where.startswith("/Projects/"):
+        return None
+    return f"{ontology_api._project_relative(where)}/system.yaml"
+
+
 def _delete_around(
     path: str,
     roots: dict[str, str],
     children: Callable[[str], list[str]],
     remove: Callable[[str], None],
+    spec: str | None = None,
 ) -> str:
-    """Remove `path` but the roots of `roots` below it and the directories that lead to them; `children` lists a directory's paths."""
-    below = {root: name for root, name in roots.items() if root.startswith(f"{path}/")}
+    """Remove `path` but the roots of `roots` below it, the system.yaml `spec` when it lies below it, and the directories that lead to them; `children` lists a directory's paths."""
+    below = {
+        root: f"semantic project {name}"
+        for root, name in roots.items()
+        if root.startswith(f"{path}/")
+    }
+    if spec and spec.startswith(f"{path}/"):
+        below[spec] = "deleted last, so a retry reads it"
     if not below:
         remove(path)
         return "deleted"
@@ -1017,14 +1042,14 @@ def _delete_around(
         for child in children(directory):
             if child in below:
                 continue
-            if any(root.startswith(f"{child}/") for root in below):
+            if any(kept.startswith(f"{child}/") for kept in below):
                 around(child)
             else:
                 remove(child)
 
     around(path)
     return "deleted all but " + ", ".join(
-        f"{root} (semantic project {name})" for root, name in sorted(below.items())
+        f"{kept} ({why})" for kept, why in sorted(below.items())
     )
 
 
@@ -1284,16 +1309,13 @@ def delete_code(
     def local(inner: str) -> Path:
         return directory / inner[len(path) + 1 :]
 
-    spec = f"{path}/system.yaml"
+    keeps = any(root.startswith(f"{path}/") for root in roots)
     return _delete_around(
         path,
         roots,
-        lambda inner: [
-            f"{inner}/{child.name}"
-            for child in local(inner).iterdir()
-            if f"{inner}/{child.name}" != spec
-        ],
+        lambda inner: [f"{inner}/{child.name}" for child in local(inner).iterdir()],
         lambda inner: _remove_local(local(inner)),
+        _spec(where) if keeps else None,
     )
 
 

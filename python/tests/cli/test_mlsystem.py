@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -1559,8 +1560,30 @@ def test_the_code_directory_keeps_the_root_of_a_registered_semantic_project(
     assert removed == [9]
 
 
+def _mounted(mount: Path):
+    """A dataset API over the files under `mount`, which the terminal's HopsFS mount shows too, listing a directory in pages as Hopsworks does."""
+
+    def listing(path: str, offset: int = 0, limit: int = 1000) -> list[str]:
+        names = sorted(child.name for child in (mount / path).iterdir())
+        return [f"/{path}/{name}" for name in names][offset : offset + limit]
+
+    def remove(path: str) -> None:
+        target = mount / path
+        if target.is_dir():
+            shutil.rmtree(target)
+        else:
+            target.unlink()
+
+    return SimpleNamespace(
+        exists=lambda path: (mount / path).exists(), list=listing, remove=remove
+    )
+
+
 def _code_directory(tmp_path, monkeypatch, root, remove, clone=False) -> Path:
-    """The code directory of the ontology system sales, which adopted wwi_orders at `root`, set up for `hops factory system delete sales --assets`."""
+    """The code directory of the ontology system sales, which adopted wwi_orders at `root`, set up for `hops factory system delete sales --assets`.
+
+    The directory steps run, through a dataset API over the same files as the mount; every other asset is gone.
+    """
     import yaml
     from hopsworks.cli import teardown
 
@@ -1586,12 +1609,22 @@ def _code_directory(tmp_path, monkeypatch, root, remove, clone=False) -> Path:
     monkeypatch.setattr(ml_system_api, "_list", lambda factory=None: [entry])
     monkeypatch.setattr(ml_system_api, "_remove", remove)
     projects = [SimpleNamespace(name="wwi_orders", id=3001, root_path=root)]
+    datasets = _mounted(tmp_path)
     project = SimpleNamespace(
-        name="demo", get_semantic_layer_api=lambda: _layer(projects, [])
+        name="demo",
+        get_semantic_layer_api=lambda: _layer(projects, []),
+        get_dataset_api=lambda: datasets,
     )
     monkeypatch.setattr(session, "get_project", lambda ctx: project)
     monkeypatch.setattr(teardown, "require_data_owner", lambda project: None)
-    monkeypatch.setattr(teardown.Deleter, "delete", lambda self, asset: "gone")
+    delete = teardown.Deleter.delete
+    monkeypatch.setattr(
+        teardown.Deleter,
+        "delete",
+        lambda self, asset: (
+            delete(self, asset) if asset.kind == "directory" else "gone"
+        ),
+    )
     return code
 
 
@@ -1629,6 +1662,43 @@ def test_a_delete_that_kept_an_adopted_root_in_the_code_directory_can_be_run_aga
     assert again.exit_code == 0, again.output
     assert removed == [9]
     assert _files(code) == {"dbt/dbt_project.yml", "dbt/models/wwi_orders.sql"}
+
+
+def test_a_rerun_after_a_failed_repository_step_deletes_the_repository(
+    tmp_path, monkeypatch
+):
+    import yaml
+    from hopsworks.cli import teardown
+
+    removed, repos = [], []
+    failures = [RuntimeError("GitHub answered HTTP 502 deleting wwi/hops-sales")]
+    # No root below the code directory, so the directory step takes all but the system.yaml.
+    code = _code_directory(
+        tmp_path, monkeypatch, "/Projects/demo/Resources/sales-eu/dbt", removed.append
+    )
+    doc = yaml.safe_load((code / "system.yaml").read_text())
+    doc["system"] = {
+        "repo": {"url": "https://github.com/wwi/hops-sales", "branch": "hops/sales"}
+    }
+    (code / "system.yaml").write_text(yaml.safe_dump(doc))
+
+    def delete_repo(doc, slug, project, directory):
+        repos.append(slug)
+        if failures:
+            raise failures.pop()
+        return "deleted"
+
+    monkeypatch.setattr(teardown, "delete_repo", delete_repo)
+    args = ["factory", "system", "delete", "sales", "--repo", "--yes"]
+
+    first = CliRunner().invoke(cli, args)
+    assert first.exit_code != 0 and "still registered" in first.output
+    assert _files(code) == {"system.yaml"}
+
+    again = CliRunner().invoke(cli, args)
+    assert again.exit_code == 0, again.output
+    assert repos == ["sales", "sales"] and removed == [9]
+    assert not code.exists()
 
 
 def test_a_system_yaml_left_after_the_registry_entry_is_deleted_by_hand(

@@ -383,7 +383,7 @@ def system_delete(
             ]
         else:
             others = _other_docs(entry)
-            deleter = teardown.Deleter(project, others)
+            deleter = teardown.Deleter(project, others, entry.get("pathToCode"))
             planned, kept = teardown.plan(doc, slug, others)
             notes = _authored(project, planned)
             steps = [(str(a), lambda a=a: deleter.delete(a)) for a in planned]
