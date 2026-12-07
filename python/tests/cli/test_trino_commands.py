@@ -191,6 +191,7 @@ def test_sql_json_preserves_array_types_and_nulls_across_pages(trino_api, monkey
             ("ids", "array(integer)"),
             ("scores", "array(array(double))"),
             ("chunks", "array(varbinary)"),
+            ("vector", "array(real)"),
         ]
     ]
     monkeypatch.setattr(trino, "_FETCH_BATCH", 1)
@@ -198,27 +199,29 @@ def test_sql_json_preserves_array_types_and_nulls_across_pages(trino_api, monkey
         trino_api,
         description,
         [
-            ([], None, []),
+            ([], None, [], [None, 1.5, 0.0]),
             (
                 [3, None, -7, 3],
                 [[float("inf"), 0.25], [], [float("nan")]],
                 [b"\x00\xff", None],
+                [float("-inf"), None, 2.0, float("nan")],
             ),
-            (None, [[float("-inf")]], [b""]),
+            (None, [[float("-inf")]], [b""], None),
         ],
     )
     result = CliRunner().invoke(
-        cli, ["--json", "sql", "select ids, scores, chunks from samples"]
+        cli, ["--json", "sql", "select ids, scores, chunks, vector from samples"]
     )
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout) == [
-        {"ids": [], "scores": None, "chunks": []},
+        {"ids": [], "scores": None, "chunks": [], "vector": [None, 1.5, 0.0]},
         {
             "ids": [3, None, -7, 3],
             "scores": [[None, 0.25], [], [None]],
             "chunks": ["00ff", None],
+            "vector": [None, None, 2.0, None],
         },
-        {"ids": None, "scores": [[None]], "chunks": [""]},
+        {"ids": None, "scores": [[None]], "chunks": [""], "vector": None},
     ]
 
 

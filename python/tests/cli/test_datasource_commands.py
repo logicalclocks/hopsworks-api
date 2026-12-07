@@ -494,7 +494,13 @@ def bigquery_orders(fs, monkeypatch):
         if method == "GET" and path[-1] == "tables":
             return {"items": [t for t in tables if t["database"] == params["database"]]}
         if method == "GET" and path[-1] == "data":
-            table = ".".join(params[k] for k in ("database", "group", "table"))
+            selection = {k: params[k] for k in ("database", "group", "table")}
+            table = ".".join(selection.values())
+            if selection not in tables:
+                return {
+                    "schemaFetchFailed": True,
+                    "schemaFetchLogs": f"Table {table} not found",
+                }
             return _one_row("source", table)
         assert (method, path[-1]) == ("POST", "infer-metadata")
         [column] = json.loads(kwargs["data"])["columns"]
@@ -557,6 +563,25 @@ def test_qualified_bigquery_patterns_keep_literal_table_semantics(bigquery_order
     assert result.exit_code == 1
     assert "Table 'order*' not found" in result.output
     assert [call.args[1][-1] for call in bigquery_orders.call_args_list] == ["tables"]
+
+
+@pytest.mark.parametrize("command", ["preview", "infer-metadata"])
+def test_missing_qualified_bigquery_table_reports_the_connector_error(
+    bigquery_orders, command
+):
+    result = invoke(
+        "datasource",
+        command,
+        "warehouse",
+        "absent",
+        "--database",
+        "billing",
+        "--schema",
+        "archive",
+    )
+    assert result.exit_code == 1
+    assert "Table billing.archive.absent not found" in result.output
+    assert [call.args[1][-1] for call in bigquery_orders.call_args_list] == ["data"]
 
 
 def _files(data_source, *paths):

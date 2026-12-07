@@ -24,7 +24,7 @@ from hopsworks.cli import output, session
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
 
 # Soft cap on rows pulled back into the terminal. ``--limit 0`` removes it.
@@ -87,14 +87,26 @@ class _VerifyingSession(requests.Session):
         return settings
 
 
-def _native_json_column(column: Any) -> bool:
-    """Whether the driver returns only JSON-native values, including inside arrays."""
+def _column_converter(column: Any) -> Callable[[Any], Any] | None:
+    """Choose the JSON conversion once using the type the driver reports for this column."""
     kind = getattr(column, "type_code", None)
     if not isinstance(kind, str):
-        return False
+        return _jsonable
+    if kind in {"array(real)", "array(double)"}:
+        return _float_array
     while kind.startswith("array(") and kind.endswith(")"):
         kind = kind[6:-1]
-    return kind in {"boolean", "tinyint", "smallint", "integer", "bigint", "varchar"}
+    if kind in {"boolean", "tinyint", "smallint", "integer", "bigint", "varchar"}:
+        return None
+    return _jsonable
+
+
+def _float_array(values: list[float | None] | None) -> list[float | None] | None:
+    """Reuse an ordinary vector and convert its nonfinite entries to JSON null when needed."""
+    # Null and signed zero are already valid JSON, so only nonzero floats need a finiteness check.
+    if values is None or all(map(math.isfinite, filter(None, values))):
+        return values
+    return _jsonable(values)
 
 
 def _iter_rows(cursor: Any, limit: int) -> Iterator[tuple[Any, ...]]:
@@ -120,14 +132,14 @@ def _render_rows(description: list, rows: list[tuple[Any, ...]]) -> None:
                 "Duplicate result column names. Give each column a unique SQL alias for JSON output."
             )
         columns = [
-            (name, _native_json_column(col))
+            (name, _column_converter(col))
             for name, col in zip(headers, description, strict=True)
         ]
         output.print_json(
             [
                 {
-                    name: value if native else _jsonable(value)
-                    for (name, native), value in zip(columns, row, strict=False)
+                    name: convert(value) if convert else value
+                    for (name, convert), value in zip(columns, row, strict=False)
                 }
                 for row in rows
             ]
@@ -148,8 +160,8 @@ def _jsonable(value: Any) -> Any:
     """
     if isinstance(value, (bytes, bytearray)):
         return value.hex()
-    if isinstance(value, float) and not math.isfinite(value):
-        return None
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
     if isinstance(value, dict):
         result = {}
         for key, item in value.items():
