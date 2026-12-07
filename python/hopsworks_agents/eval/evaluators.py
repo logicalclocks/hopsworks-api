@@ -1033,7 +1033,13 @@ class FilePartContainsEvaluator(_FilePartCheck):
 
 
 class FilePartRegexEvaluator(_FilePartCheck):
-    """A file the agent returned matches a pattern, or with `should_match` false, none does."""
+    """A file the agent returned matches a pattern, or with `should_match` false, none does.
+
+    `^` and `$` match at each line of the file, since a file is read by its
+    lines: `^region,revenue$` finds a CSV's header wherever the row is.
+    With `should_match` false a reply that carried no file passes, as no file
+    matched; with it true such a reply fails, as there was nothing to match.
+    """
 
     type = "file_part_regex"
 
@@ -1047,7 +1053,7 @@ class FilePartRegexEvaluator(_FilePartCheck):
         name_pattern: str = "",
     ):
         super().__init__(name, media_type, name_pattern)
-        self.pattern = re.compile(pattern)
+        self.pattern = re.compile(pattern, re.MULTILINE)
         self.should_match = should_match
 
     def _grade(self, task: Task, trial: Trial, trace: Trace | None) -> EvaluatorResult:
@@ -1055,7 +1061,17 @@ class FilePartRegexEvaluator(_FilePartCheck):
             return _ungradable(self.name, self.type, NO_PARTS_CAPTURED)
         texts = self._texts(trial)
         if not texts:
-            return self._no_file(trial)
+            if self.should_match:
+                return self._no_file(trial)
+            return EvaluatorResult(
+                self.name,
+                self.type,
+                1.0,
+                True,
+                f"the reply carried no text file among its {self.filter._describe()}, "
+                "so none matched",
+                {"files": [], "matched_in": []},
+            )
         matched = [part.name for part, text in texts if self.pattern.search(text)]
         passed = bool(matched) is self.should_match
         return EvaluatorResult(

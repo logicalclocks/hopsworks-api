@@ -3,9 +3,11 @@
 Attachments go to the agent exactly as the chat panel sends them, because a
 suite measures the agent people talk to: a picture or a recording as a part when
 the agent declares that modality, a text file inlined into the message, and any
-other file as a ``file`` part when the agent takes files. The rules and limits
-are the panel's (``ChatInput.classify`` in hopsworks-front); a change there is a
-change here.
+other file as a ``file`` part when the agent takes files. The rules are the
+panel's (``ChatInput.classify`` in hopsworks-front); a change there is a change
+here. The limits are the agent's own, read from its manifest
+(``attachment_limits``) as the panel reads them, with the SDK's defaults for an
+agent that declares none.
 
 The reply's non-text parts -- and the parts of any artifacts it returned -- are
 kept on the trial for the part checks to grade and for the run's page to show.
@@ -19,6 +21,8 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from hopsworks_agents.protocol.limits import DEFAULT_ATTACHMENT_LIMITS
+
 from .models import Part
 
 
@@ -28,10 +32,11 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-#: The chat panel's limits: a text file is inlined up to this many bytes...
-MAX_TEXT_BYTES = 256 * 1024
+#: The default limits, for an agent that declares none: a text file is inlined
+#: up to this many bytes...
+MAX_TEXT_BYTES = DEFAULT_ATTACHMENT_LIMITS["max_text_bytes"]
 #: ...and a picture, a recording or a file is sent up to this many.
-MAX_BINARY_BYTES = 5 * 1024 * 1024
+MAX_BINARY_BYTES = DEFAULT_ATTACHMENT_LIMITS["max_file_bytes"]
 #: The largest output part whose bytes are stored with the run.
 MAX_STORED_BYTES = 10 * 1024 * 1024
 
@@ -43,8 +48,11 @@ _TEXT_EXTENSIONS = re.compile(
 
 #: The trial's error type when the agent cannot take what the task attaches.
 MODALITY_NOT_ACCEPTED = "MODALITY_NOT_ACCEPTED"
-#: The trial's error type when an attachment is over the chat panel's limit.
+#: The trial's error type when an attachment, or all of them together, is over
+#: the agent's limit.
 ATTACHMENT_TOO_LARGE = "ATTACHMENT_TOO_LARGE"
+#: The trial's error type when the task attaches more files than a message may.
+TOO_MANY_ATTACHMENTS = "TOO_MANY_ATTACHMENTS"
 
 
 @dataclass
@@ -78,6 +86,26 @@ def _input_modalities(manifest: dict[str, Any] | None) -> list[str] | None:
     return None
 
 
+def _limits(manifest: dict[str, Any] | None) -> dict[str, int]:
+    """How much a message to this agent may carry: its declared limits over the defaults.
+
+    An agent on an SDK that declared none gets the defaults, which are what the
+    chat panel applies to it too.
+    A declared number that is not a positive integer is ignored for the same
+    reason: the panel would fall back, and a run must send what the panel sends.
+    """
+    custom = ((manifest or {}).get("capabilities") or {}).get("custom") or {}
+    hopsworks = custom.get("hopsworks") if isinstance(custom, dict) else None
+    declared = (hopsworks or {}).get("attachment_limits")
+    limits = dict(DEFAULT_ATTACHMENT_LIMITS)
+    if isinstance(declared, dict):
+        for key in limits:
+            value = declared.get(key)
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                limits[key] = value
+    return limits
+
+
 def _kind(part: Part) -> str:
     """How the panel would deliver this file: image, audio, text or file."""
     media = (part.media_type or "").lower()
@@ -102,6 +130,24 @@ def _deliver(attached: Sequence[Part], manifest: dict[str, Any] | None) -> _Deli
     """
     delivery = _Delivery()
     accepts = _input_modalities(manifest)
+    limits = _limits(manifest)
+    if len(attached) > limits["max_files"]:
+        delivery.refusal = (
+            TOO_MANY_ATTACHMENTS,
+            f"the task attaches {len(attached)} files and the agent takes "
+            f"{limits['max_files']} a message (attachment_limits.max_files in its "
+            "manifest)",
+        )
+        return delivery
+    total = sum(max(part.size, len(part.data)) for part in attached)
+    if total > limits["max_total_bytes"]:
+        delivery.refusal = (
+            ATTACHMENT_TOO_LARGE,
+            f"the task's attachments are {total} bytes together and the agent "
+            f"takes {limits['max_total_bytes']} a message "
+            "(attachment_limits.max_total_bytes in its manifest)",
+        )
+        return delivery
 
     def takes(modality: str) -> bool:
         return accepts is None or modality in accepts
@@ -110,13 +156,16 @@ def _deliver(attached: Sequence[Part], manifest: dict[str, Any] | None) -> _Deli
         kind = _kind(part)
         if kind in ("image", "audio") and not takes(kind):
             kind = "text" if _TEXT_EXTENSIONS.search(part.name or "") else "file"
+        # The listed size when the bytes were not read: an attachment over the
+        # limit is refused without being downloaded.
+        size = max(part.size, len(part.data))
         if kind == "text":
-            if len(part.data) > MAX_TEXT_BYTES:
+            if size > limits["max_text_bytes"]:
                 delivery.refusal = (
                     ATTACHMENT_TOO_LARGE,
-                    f"{part.name} is {len(part.data)} bytes; a text file is inlined "
-                    f"into the message up to {MAX_TEXT_BYTES} bytes, as the chat "
-                    "panel does",
+                    f"{part.name} is {size} bytes; a text file is inlined "
+                    f"into the message up to {limits['max_text_bytes']} bytes, as "
+                    "the chat panel does",
                 )
                 return delivery
             content = part.data.decode("utf-8", errors="replace")
@@ -132,11 +181,11 @@ def _deliver(attached: Sequence[Part], manifest: dict[str, Any] | None) -> _Deli
                 "modality on the agent (input_modalities) or attach something it reads",
             )
             return delivery
-        if len(part.data) > MAX_BINARY_BYTES:
+        if size > limits["max_file_bytes"]:
             delivery.refusal = (
                 ATTACHMENT_TOO_LARGE,
-                f"{part.name} is {len(part.data)} bytes; an attachment is sent up to "
-                f"{MAX_BINARY_BYTES} bytes, as the chat panel does",
+                f"{part.name} is {size} bytes; an attachment is sent up to "
+                f"{limits['max_file_bytes']} bytes, as the chat panel does",
             )
             return delivery
         encoded = base64.b64encode(part.data).decode()

@@ -30,7 +30,9 @@ from hopsworks_agents.eval.parts import (
     MAX_BINARY_BYTES,
     MAX_TEXT_BYTES,
     MODALITY_NOT_ACCEPTED,
+    TOO_MANY_ATTACHMENTS,
     _deliver,
+    _limits,
     _parts_of,
     _trial_dir,
 )
@@ -137,6 +139,48 @@ class TestDelivery:
             _deliver([big_image], manifest("text", "image")).refusal[0]
             == ATTACHMENT_TOO_LARGE
         )
+
+    def test_an_attachment_listed_over_the_limit_is_refused_by_its_size(self):
+        # its bytes were never read: the listed size is enough to refuse it
+        listed = Part(
+            type="image",
+            media_type="image/png",
+            name="huge.png",
+            size=MAX_BINARY_BYTES + 1,
+        )
+        refusal = _deliver([listed], manifest("text", "image")).refusal
+        assert refusal[0] == ATTACHMENT_TOO_LARGE and "huge.png" in refusal[1]
+
+    def test_more_files_than_a_message_may_carry_refuses_the_trial(self):
+        files = [part(f"p{i}.png", "image/png", PNG) for i in range(11)]
+        refusal = _deliver(files, manifest("text", "image")).refusal
+        assert refusal[0] == TOO_MANY_ATTACHMENTS and "11 files" in refusal[1]
+        # ten is what an agent that declares nothing takes
+        assert _deliver(files[:10], manifest("text", "image")).refusal is None
+
+    def test_the_agents_own_limits_are_the_ones_applied(self):
+        # an agent built for many pictures says so, and one that wants small
+        # files says that; a run sends what the chat panel would send it
+        roomy = manifest("text", "image", attachment_limits={"max_files": 20})
+        files = [part(f"p{i}.png", "image/png", PNG) for i in range(11)]
+        assert _deliver(files, roomy).refusal is None
+
+        strict = manifest("text", "image", attachment_limits={"max_file_bytes": 8})
+        refusal = _deliver([part("chart.png", "image/png", PNG)], strict).refusal
+        assert refusal[0] == ATTACHMENT_TOO_LARGE and "up to 8 bytes" in refusal[1]
+
+    def test_files_within_their_own_limit_can_be_too_much_together(self):
+        together = manifest(
+            "text", "image", attachment_limits={"max_total_bytes": len(PNG) + 1}
+        )
+        two = [part("a.png", "image/png", PNG), part("b.png", "image/png", PNG)]
+        refusal = _deliver(two, together).refusal
+        assert refusal[0] == ATTACHMENT_TOO_LARGE and "together" in refusal[1]
+
+    def test_a_declared_limit_that_is_not_a_number_falls_back_to_the_default(self):
+        odd = manifest("text", "image", attachment_limits={"max_files": "many"})
+        assert _limits(odd)["max_files"] == 10
+        assert _limits(manifest("text"))["max_files"] == 10
 
     def test_an_older_manifest_that_names_no_modalities_is_sent_everything(self):
         delivery = _deliver([part("chart.png", "image/png", PNG)], manifest())
@@ -391,6 +435,31 @@ class TestRunner:
         assert "--- Attached file: sales.csv ---" in client.calls[0]["prompt"]
         assert "parts" not in client.calls[0]
 
+    def test_an_attachment_with_no_type_is_typed_by_its_name(self):
+        # attached from bytes, or by an older client: a picture is still a picture
+        client = MultimodalClient()
+        the_task = task(attachments=[{"name": "chart.png", "size": len(PNG)}])
+        run(client, suite(the_task))
+        sent = client.calls[0]["parts"][0]
+        assert (sent["type"], sent["media_type"]) == ("image", "image/png")
+
+    def test_an_attachment_over_the_limit_is_not_downloaded(self):
+        client = MultimodalClient()
+        the_task = task(
+            attachments=[
+                {
+                    "name": "huge.png",
+                    "mimeType": "image/png",
+                    "size": MAX_BINARY_BYTES + 1,
+                }
+            ]
+        )
+        trial = run(client, suite(the_task)).trials[0]
+        assert client.fetched == []
+        assert trial.status is TrialStatus.FAILED
+        assert trial.error_type == ATTACHMENT_TOO_LARGE
+        assert client.calls == []
+
     def test_an_agent_that_cannot_take_the_attachment_fails_the_trial_unsent(self):
         client = MultimodalClient(modalities=("text",))
         result = run(client, suite(task()))
@@ -520,6 +589,16 @@ class TestPartChecks:
         assert not graded(
             FilePartRegexEvaluator(r"East", should_match=False), parts
         ).passed
+
+    def test_file_part_regex_anchors_at_each_line(self):
+        parts = [part("totals.csv", "text/csv", b"region,revenue\nEast,2775\n")]
+        assert graded(FilePartRegexEvaluator(r"^East,2775$"), parts).passed
+
+    def test_no_file_at_all_passes_a_pattern_that_must_not_match(self):
+        # nothing matched, which is what was asked; the same reply fails a
+        # pattern that must match, as there was nothing to match
+        assert graded(FilePartRegexEvaluator(r"secret", should_match=False), []).passed
+        assert not graded(FilePartRegexEvaluator(r"secret"), []).passed
 
     def test_the_spec_builds_and_refuses_them(self):
         built = _evaluators_from_spec(

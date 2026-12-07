@@ -269,6 +269,53 @@ class TestSuites:
         ]
         assert rows[1] == {"inputMessages": "[]"}
 
+    def test_an_imported_row_with_attachments_is_created_attached_then_joined(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "chart.png").write_bytes(b"\x89PNG\r\n")
+        evals, session = client(
+            Reply({"imported": 1, "skipped": 0}),
+            Reply({"taskId": "t9"}),
+            Reply({"name": "chart.png", "size": 6}),
+            Reply({"taskId": "t9"}),
+        )
+        result = evals.suites.import_tasks(
+            "s",
+            [
+                {"question": "plain"},
+                {
+                    "question": "what is in the chart?",
+                    "attachments": ["chart.png"],
+                    "expectations": {"names it": "revenue"},
+                },
+            ],
+            version=1,
+        )
+        assert result == {"imported": 2, "skipped": 0}
+        assert [(method, path) for method, path, _, _ in session.sent[:3]] == [
+            ("POST", "/agent-evals/suites/s/tasks/import"),
+            ("POST", "/agent-evals/tasks"),
+            ("POST", "/agent-evals/tasks/t9/attachments/chart.png"),
+        ]
+        # the local path is not part of the task
+        assert "attachments" not in session.sent[1][3]
+        assert session.sent[2][2] == {"mimeType": "image/png"}
+        assert session.sent[2][3] == b"\x89PNG\r\n"
+        assert "t9" in session.sent[3][1] or "t9" in json.dumps(session.sent[3][3])
+
+    def test_a_missing_attachment_stops_the_import_before_anything_is_created(self):
+        evals, session = client()
+        with pytest.raises(FileNotFoundError, match="nowhere.png"):
+            evals.suites.import_tasks(
+                "s",
+                [
+                    {"question": "plain"},
+                    {"question": "q", "attachments": "nowhere.png"},
+                ],
+            )
+        assert session.sent == []
+
     def test_delete_and_find(self):
         evals, session = client(
             Reply(None),
@@ -379,6 +426,17 @@ class TestTasks:
         # the bytes themselves, not base64 in a JSON field
         assert body == b"\x89PNG\r\n"
         assert session.headers["Content-Type"] == "application/octet-stream"
+
+    def test_an_attachment_is_typed_by_its_name_when_no_type_is_given(self, tmp_path):
+        # the type decides whether a run sends a picture as a picture or a file
+        clip = tmp_path / "clip.wav"
+        clip.write_bytes(b"RIFF")
+        evals, session = client(Reply({"name": "clip.wav", "size": 4}))
+
+        evals.tasks.attach("t", clip)
+
+        # audio/wav or audio/x-wav, depending on the Python's mimetypes table
+        assert session.sent[0][2]["mimeType"] in ("audio/wav", "audio/x-wav")
 
     def test_attaching_bytes_needs_a_name(self):
         evals, _ = client()

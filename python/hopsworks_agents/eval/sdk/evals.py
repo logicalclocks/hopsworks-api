@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import mimetypes
 import time
 from datetime import datetime
 from pathlib import Path
@@ -376,8 +377,12 @@ class Suites:
 
         A row may carry ``"attachments": ["chart.png", ...]``, files on the local disk that the task attaches: a run sends them on the first turn as the chat panel would.
         Such a row is added on its own rather than in the bulk import, so it is never skipped as a duplicate.
+        The paths are relative to the working directory, and every one is checked before anything is created.
 
         Returns ``{"imported": n, "skipped": m}``.
+
+        Raises:
+            FileNotFoundError: A row attaches a file that is not there.
         """
         suite_id, version = _suite_ref(suite, version)
         rows = []
@@ -393,6 +398,14 @@ class Suites:
                 attached = [attached]
             files.append([str(a) for a in attached])
             rows.append(row)
+        # Before anything is created: a missing file found halfway would leave
+        # the tasks before it imported and its own task created but unattached.
+        missing = [a for attached in files for a in attached if not Path(a).is_file()]
+        if missing:
+            raise FileNotFoundError(
+                f"attachments not found: {', '.join(missing)} (paths are relative to "
+                "the working directory)"
+            )
         if not any(files):
             return (
                 self._http.post(
@@ -544,6 +557,8 @@ class Tasks:
 
         The name is the file's own unless given, and must be a single file name:
         no directories, and nothing starting with a dot.
+        The media type is guessed from the name unless given; it is what decides
+        whether the run sends the file as a picture, a recording or a file.
         """
         if isinstance(file, bytes):
             if not name:
@@ -553,6 +568,7 @@ class Tasks:
             path = Path(file)
             payload = path.read_bytes()
             name = name or path.name
+        mime_type = mime_type or mimetypes.guess_type(name)[0]
         return self._http.request(
             "POST",
             f"{EVALS}/tasks/{_task_id(task)}/attachments/{name}",

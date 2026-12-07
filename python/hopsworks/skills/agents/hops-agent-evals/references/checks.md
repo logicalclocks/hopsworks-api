@@ -26,12 +26,13 @@ Reference for **hops-agent-evals**. A suite's checks are `check(type, name=None,
 | `tool_result_used` | provider keys | — | a model judges the answer used the tool's result |
 | `response_part` | `part_type` (`any`, `image`, `audio`, `file`), `media_type` (a prefix such as `image/` or `text/csv`), `name_pattern` (regex), `min_count` (1), `max_count` | — | the reply carried that many matching pictures, recordings or files (artifacts' parts included) |
 | `file_part_contains` | `expected` (else per task), `media_type`, `name_pattern` | expected text | a text file the reply carried (CSV, JSON, ...) contains it, case-insensitive |
-| `file_part_regex` | `pattern`, `should_match` (true), `media_type`, `name_pattern` | — | a text file the reply carried matches (or none must) |
+| `file_part_regex` | `pattern`, `should_match` (true), `media_type`, `name_pattern` | — | a text file the reply carried matches (or none must; a reply with no file then passes); `^` and `$` anchor at each line |
 
 ## Pictures, recordings and files
 
 A task's attachments (`task.attach("chart.png")`, or `"attachments": ["chart.png"]` on an `import_tasks` row) go to the agent on the first turn exactly as the chat panel sends them: a picture or a recording as an `image`/`audio` part when the agent declares that modality in `input_modalities`, a text file (`.csv`, `.json`, `.md`, `text/*`, ...) inlined into the message up to 256 KB, any other file as a `file` part when the agent takes `file`, up to 5 MB.
 A task attaching something the agent does not accept fails its trials unsent (`error_type` `MODALITY_NOT_ACCEPTED`).
+The sizes above are defaults: an agent declares its own in `AgentApp(attachment_limits=...)`, with how many files a message may attach (10) and how large they may be together (20 MB), and a task over them fails unsent too (`TOO_MANY_ATTACHMENTS`, `ATTACHMENT_TOO_LARGE`).
 
 What the reply carries beyond text -- its non-text parts and every part of the artifacts it returns -- is graded by the three part checks above and kept with the trial: `trial.output_parts` lists them, `agents.runs.output_part(trial, "chart.png")` reads one's bytes (kept up to 10 MB), and the run's page shows them.
 A judge whose `inputs` include `images` is shown the task's attached pictures and the reply's pictures (PNG, JPEG, GIF, WebP; up to 8) and needs a key: the Claude Code login cannot show a judge images.

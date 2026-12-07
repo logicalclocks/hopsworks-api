@@ -14,6 +14,7 @@ the HTTP.
 from __future__ import annotations
 
 import logging
+import mimetypes
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -39,7 +40,7 @@ from .models import (
     TrialStatus,
     _derive_trial_id,
 )
-from .parts import _deliver
+from .parts import _deliver, _limits
 
 
 if TYPE_CHECKING:
@@ -650,7 +651,11 @@ def _attachment_kind(media_type: str) -> str:
     return "file"
 
 
-def _fetch_attachments(client: AgentClient, tasks: Sequence[Task]) -> dict[str, str]:
+def _fetch_attachments(
+    client: AgentClient,
+    tasks: Sequence[Task],
+    manifest: dict[str, Any] | None = None,
+) -> dict[str, str]:
     """Read every task's attachments once, before any trial runs.
 
     Once per run rather than per trial: three trials of a task with a picture
@@ -662,6 +667,7 @@ def _fetch_attachments(client: AgentClient, tasks: Sequence[Task]) -> dict[str, 
     """
     unreadable: dict[str, str] = {}
     fetch = getattr(client, "_fetch_attachment", None)
+    largest = _limits(manifest)["max_file_bytes"]
     for task in tasks:
         if not task.attachments or task.attached:
             continue
@@ -671,9 +677,23 @@ def _fetch_attachments(client: AgentClient, tasks: Sequence[Task]) -> dict[str, 
         attached: list[Part] = []
         for attachment in task.attachments:
             name = str(attachment.get("name") or "")
+            # A file attached without a type (from bytes, or by an older client)
+            # is typed by its name, as a browser would type it.
             media_type = str(
-                attachment.get("mimeType") or attachment.get("media_type") or ""
+                attachment.get("mimeType")
+                or attachment.get("media_type")
+                or mimetypes.guess_type(name)[0]
+                or ""
             )
+            kind = _attachment_kind(media_type)
+            listed = attachment.get("size")
+            if isinstance(listed, int) and listed > largest:
+                # Over what any delivery sends, so the trials refuse it by its
+                # listed size: the job does not hold a file it will never send.
+                attached.append(
+                    Part(type=kind, media_type=media_type, name=name, size=listed)
+                )
+                continue
             try:
                 data = fetch(task.task_id, name)
             except Exception as err:  # noqa: BLE001 -- reported on the task's trials
@@ -681,7 +701,7 @@ def _fetch_attachments(client: AgentClient, tasks: Sequence[Task]) -> dict[str, 
                 break
             attached.append(
                 Part(
-                    type=_attachment_kind(media_type),
+                    type=kind,
                     media_type=media_type,
                     name=name,
                     data=data,
@@ -752,7 +772,7 @@ def _run_suite(
             f"{sorted(t.task_id for t in empty)}"
         )
 
-    unreadable = _fetch_attachments(client, suite.tasks)
+    unreadable = _fetch_attachments(client, suite.tasks, manifest)
 
     result = RunResult(
         run_id=run_id, suite_id=suite.suite_id, deployment_id=deployment_id

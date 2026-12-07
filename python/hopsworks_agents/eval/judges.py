@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from .evaluators import SKIPPED, Trace, _ungradable
@@ -471,7 +472,9 @@ def _images_for(task: Task, trial: Trial) -> tuple[list[Any], str]:
                 f"- (not shown: over {MAX_JUDGE_IMAGES}) {part.name}, {origin}"
             )
             continue
-        shown.append(part)
+        # With the bare type: a parameter on it ("image/png; charset=...") is
+        # refused by the providers, which take exactly the four names.
+        shown.append(replace(part, media_type=media))
         lines.append(f"- Image {len(shown)}: {part.name}, {origin}")
     return shown, "\n".join(lines)
 
