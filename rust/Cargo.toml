@@ -1,0 +1,44 @@
+[package]
+name = "hopsworks-native"
+# Not released on its own: rust/packaging/build.sh bundles it into the hopsworks wheels, which carry hopsworks' version.
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+repository = "https://github.com/logicalclocks/hopsworks-api"
+description = "Native encoding of feature group rows for the hopsworks Python client"
+publish = false
+
+[lib]
+name = "hopsworks_native"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# The Python extension; off for `cargo test`, which then needs no Python to link against.
+python = ["dep:pyo3", "arrow/pyarrow"]
+
+[dependencies]
+arrow = { version = "60.2", default-features = false, features = ["chrono-tz"] }
+chrono = "0.4"
+# The pyo3 minor of arrow's pyarrow feature: only one pyo3 links into the extension.
+pyo3 = { version = "0.29", features = ["abi3-py310"], optional = true }
+base64 = "0.23"
+serde = { version = "1", features = ["derive"] }
+# float_roundtrip parses a double to the value Python's json gives for the same text,
+# preserve_order keeps an object's keys in the order json keeps them, and arbitrary_precision keeps
+# an integer beyond 64 bits exact, as json does.
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "arbitrary_precision"] }
+ureq = { version = "3.5", default-features = false, features = ["rustls"] }
+# ureq's own, to tell a TLS failure it wraps in an io::Error from other transport errors.
+rustls = { version = "0.23", default-features = false }
+
+# The Kafka producer, with librdkafka, zlib and zstd built from source with cmake and linked into the
+# extension, and the OpenSSL that OPENSSL_DIR names: packaging/build.sh builds a pinned 3.5 LTS release
+# and links it statically, a development build takes the system's. Windows goes without it and keeps
+# confluent-kafka's producer.
+[target.'cfg(not(windows))'.dependencies]
+rdkafka = { version = "0.40", default-features = false, features = ["cmake-build", "ssl", "libz-static", "zstd"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
