@@ -38,9 +38,9 @@ phases:               # each {status: pending | running | done | failed, started
 outputs:
   tables: []          # the feature groups as built: {name, version, cadence, primary_key, event_time, rows}
   jobs: []            # {name, cadence, cron, environment, tables}; the backfill job has no cadence
-  semantic_project: {}  # {name, id, build, metrics}: the semantic project as compiled
+  semantic_project: {}  # {name, id, build, metrics, created}: the semantic project as compiled
   reconciled: []      # {metric, semantic, sql, match}: each reconciled total
-  app: {}             # {name, url}: the chat app as deployed
+  app: {}             # {name, id, url, created}: the chat app as deployed
   applied_spec: {}    # the spec the layer was last built from
 progress:
   now: ""             # what the build is doing, one line

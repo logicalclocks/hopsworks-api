@@ -3962,6 +3962,30 @@ class FeatureView:
         util._check_missing_mandatory_tags(td.missing_mandatory_tags)
         return df
 
+    def _get_training_data_split(
+        self,
+        training_dataset_version: int,
+        split: str,
+        dataframe_type: str | None = "default",
+    ) -> tuple[
+        TrainingDatasetDataFrameTypes,
+        TrainingDatasetDataFrameTypes | None,
+    ]:
+        """Get the features and labels of one named split of a split training dataset version.
+
+        A materialized version reads only that split.
+        An in-memory version computes its usual splits and transformations before selecting the result.
+        """
+        td, df = self._feature_view_engine._get_training_data(
+            self,
+            training_dataset_version=training_dataset_version,
+            dataframe_type=dataframe_type,
+            selected_split=split,
+        )
+        self.update_last_accessed_training_dataset(td.version)
+        util._check_missing_mandatory_tags(td.missing_mandatory_tags)
+        return df
+
     @public
     @usage._method_logger
     def get_train_test_split(

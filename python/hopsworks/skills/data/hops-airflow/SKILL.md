@@ -80,7 +80,7 @@ with DAG(
 Upload it into the `Airflow` dataset so the scheduler sees it:
 
 ```bash
-hops dataset upload feature_pipeline_daily.py Airflow
+hops files upload feature_pipeline_daily.py Airflow
 ```
 
 On Airflow 3 the operators come from the provider package

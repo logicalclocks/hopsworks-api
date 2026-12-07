@@ -116,6 +116,20 @@ def _teleport_root() -> str:
     return f"Users/{username}/teleport"
 
 
+def _read_transcript(path: Path) -> str:
+    """A Claude Code transcript as text.
+
+    Transcripts are UTF-8 on every platform.
+    A byte that is not valid UTF-8 is kept as a surrogate, so `_write_transcript` writes the same bytes back.
+    """
+    return path.read_bytes().decode("utf-8", errors="surrogateescape")
+
+
+def _write_transcript(path: Path, text: str) -> None:
+    """Write text that `_read_transcript` read, as the same bytes and line ends."""
+    path.write_bytes(text.encode("utf-8", errors="surrogateescape"))
+
+
 def _cwd_slug() -> str:
     """Return Claude Code's project-directory slug for the current working dir.
 
@@ -173,15 +187,22 @@ def _session_id_of(transcript: Path) -> str:
     return transcript.name.split(".", 1)[0]
 
 
-def _is_missing_path(exc: RestAPIError) -> bool:
-    """Whether a dataset-API failure means "that path does not exist".
+# DATASET_NOT_FOUND, PATH_NOT_FOUND and FILE_NOT_FOUND, which the backend sends with HTTP 400.
+_NOT_FOUND_ERROR_CODES = (110011, 110018, 150020)
 
-    A never-pushed slug has no teleport directory, which the backend reports as
-    a client error (400/404); callers treat that as an empty listing. Anything
-    else (auth, network, server error) is a real failure and must surface.
+
+def _is_missing_path(exc: RestAPIError, *, listing: bool = False) -> bool:
+    """Whether `exc` says the path does not exist.
+
+    A listing takes any HTTP 400 as missing, as legacy backends answer a missing directory so.
+    Otherwise an HTTP 400 counts only with a not-found error code, since an unrelated bad request cannot show a file is absent.
     """
     status = getattr(getattr(exc, "response", None), "status_code", None)
-    return status in (400, 404)
+    if status == 404:
+        return True
+    if status != 400:
+        return False
+    return listing or getattr(exc, "error_code", None) in _NOT_FOUND_ERROR_CODES
 
 
 def _remote_session_ids(dataset_api, slug: str) -> list[str]:
@@ -201,7 +222,7 @@ def _remote_session_ids(dataset_api, slug: str) -> list[str]:
     try:
         entries = dataset_api.list(remote_dir)
     except RestAPIError as exc:
-        if _is_missing_path(exc):
+        if _is_missing_path(exc, listing=True):
             return []
         raise
     return [Path(p).stem for p in entries if str(p).endswith(".jsonl")]
@@ -209,6 +230,11 @@ def _remote_session_ids(dataset_api, slug: str) -> list[str]:
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _push_stamp() -> str:
+    """The time of a push, to the microsecond: the pod's ack echoes it, so each push needs its own."""
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
 def _local_away(slug: str) -> dict[str, str]:
@@ -222,7 +248,7 @@ def _local_away(slug: str) -> dict[str, str]:
         for m in d.glob("*.away.json"):
             with contextlib.suppress(Exception):
                 sid = m.name[: -len(".away.json")]
-                out[sid] = json.loads(m.read_text()).get("project", "?")
+                out[sid] = json.loads(m.read_text(encoding="utf-8")).get("project", "?")
     return out
 
 
@@ -240,7 +266,8 @@ def _held_open(path: Path) -> bool | None:
         proc = subprocess.run(
             [lsof, "-t", "--", str(path)],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
             check=False,
         )
@@ -287,7 +314,7 @@ def _write_baton(
     }
     with tempfile.TemporaryDirectory() as tmp:
         p = Path(tmp) / f"{sid}.baton.json"
-        p.write_text(json.dumps(baton))
+        p.write_text(json.dumps(baton), encoding="utf-8")
         try:
             dataset_api.upload(local_path=str(p), upload_path=dest_dir, overwrite=True)
         except Exception:  # noqa: BLE001 - caller warns; local state is already valid
@@ -295,21 +322,60 @@ def _write_baton(
     return True
 
 
-def _read_remote_json(dataset_api, remote_path: str) -> dict | None:
+def _read_remote_json(
+    dataset_api, remote_path: str, *, strict: bool = False
+) -> dict | None:
     """Download a small JSON sidecar from HopsFS and parse it, or None.
 
-    None means the file is absent or unreadable; callers treat that as "no such
-    sidecar", not an error.
+    Ownership checks use strict mode to tell a missing sidecar from a failed read.
+    Informational reads can treat either as unavailable.
     """
     with tempfile.TemporaryDirectory() as tmp:
         local = Path(tmp) / "sidecar.json"
-        with contextlib.suppress(Exception):
+        try:
             dataset_api.download(remote_path, local_path=str(local), overwrite=True)
-            return json.loads(local.read_text())
+            record = json.loads(local.read_text(encoding="utf-8"))
+            if not isinstance(record, dict):
+                raise ValueError("Expected a JSON object")
+            return record
+        except Exception as exc:  # noqa: BLE001
+            if strict and not (isinstance(exc, RestAPIError) and _is_missing_path(exc)):
+                raise click.ClickException(
+                    f"Session sidecar {remote_path} is unreadable: {exc}"
+                ) from exc
     return None
 
 
-def _read_baton(dataset_api, dest_dir: str, sid: str) -> dict | None:
+def _recognized_holder(holder: object, allow_unknown: bool) -> bool:
+    if not isinstance(holder, str) or not holder:
+        return False
+    return allow_unknown or holder.startswith(("pod:", "laptop:"))
+
+
+def _refuse_landed_fork(dataset_api, dest_dir: str, session_id: str) -> None:
+    """Refuse to replace a fork of the session that has landed in a terminal.
+
+    A fork records no baton, and its terminal edits never reach the staged copy.
+    The terminal keeps a landed transcript in HopsFS after it stops, and the next landing overwrites it.
+    A fork that never landed is only staged, so a new push may replace it.
+    """
+    staged = _read_remote_json(
+        dataset_api, f"{dest_dir}/{session_id}.teleport.json", strict=True
+    )
+    if not staged or staged.get("mode") != "fork":
+        return
+    if _staged_push_landed(dataset_api, dest_dir, session_id, staged):
+        raise click.ClickException(
+            "A fork of this session has landed in a terminal, which keeps "
+            "its copy even after the terminal stops. Pushing again would "
+            "overwrite that copy and any edits made in it. Use `push "
+            "--force` to replace it."
+        )
+
+
+def _read_baton(
+    dataset_api, dest_dir: str, sid: str, *, allow_unknown_holder: bool = False
+) -> dict | None:
     """Return the baton for ``sid`` staged under ``dest_dir``, or None.
 
     None means the baton is genuinely absent (a ``--fork`` push, or a legacy
@@ -318,27 +384,14 @@ def _read_baton(dataset_api, dest_dir: str, sid: str) -> dict | None:
     would silently bypass the ownership gate that the baton exists to enforce.
     """
     remote = f"{dest_dir}/{sid}.baton.json"
-    with tempfile.TemporaryDirectory() as tmp:
-        local = Path(tmp) / "baton.json"
-        try:
-            dataset_api.download(remote, local_path=str(local), overwrite=True)
-        except RestAPIError as exc:
-            if _is_missing_path(exc):
-                return None
-            raise click.ClickException(
-                f"Could not read the session baton: {exc}"
-            ) from exc
-        except Exception as exc:  # noqa: BLE001
-            raise click.ClickException(
-                f"Could not read the session baton: {exc}"
-            ) from exc
-        try:
-            return json.loads(local.read_text())
-        except ValueError as exc:
-            raise click.ClickException(
-                f"The baton for {sid} is unreadable; refusing to guess ownership. "
-                f"Inspect or remove {remote} in the teleport store."
-            ) from exc
+    baton = _read_remote_json(dataset_api, remote, strict=True)
+    if baton is None:
+        return None
+    if _recognized_holder(baton.get("holder"), allow_unknown_holder):
+        return baton
+    raise click.ClickException(
+        f"The baton for {sid} has no recognized holder. Inspect {remote}."
+    )
 
 
 def _staged_lines_ahead(
@@ -367,7 +420,7 @@ def _staged_lines_ahead(
             raise click.ClickException(
                 f"Could not read the staged session: {exc}"
             ) from exc
-        remote_lines = local.read_text(errors="ignore").splitlines()
+        remote_lines = _read_transcript(local).splitlines()
     common = 0
     for a, b in zip(local_lines, remote_lines, strict=False):
         if a != b:
@@ -492,7 +545,7 @@ def _build_manifest(
         "slug": slug,
         "cwd": str(Path.cwd()),
         "host": socket.gethostname(),
-        "pushed_at": _now(),
+        "pushed_at": _push_stamp(),
         "mode": mode,
         "model": model,
         "prompt": prompt,
@@ -523,7 +576,7 @@ def _upload_manifest(
     """
     with tempfile.TemporaryDirectory() as tmp:
         mpath = Path(tmp) / f"{session_id}.teleport.json"
-        mpath.write_text(json.dumps(manifest))
+        mpath.write_text(json.dumps(manifest), encoding="utf-8")
         try:
             dataset_api.upload(
                 local_path=str(mpath), upload_path=dest_dir, overwrite=True
@@ -540,15 +593,26 @@ _LANDING_POLLS = 8
 _LANDING_POLL_SECONDS = 2.0
 
 
-def _landed(dataset_api, dest_dir: str, session_id: str, pushed_at: str) -> bool:
+def _landed(
+    dataset_api, dest_dir: str, session_id: str, pushed_at: str, *, strict: bool = False
+) -> bool:
     """Whether the pod has acked THIS push's landing.
 
     The ack must echo this manifest's ``pushed_at``: acks are never deleted, so
     a leftover from an earlier land of the same session id would otherwise read
     as an instant (false) landing on a re-push.
     """
-    ack = _read_remote_json(dataset_api, f"{dest_dir}/{session_id}.landed.json")
-    return bool(ack) and ack.get("pushed_at") == pushed_at
+    ack = _read_remote_json(
+        dataset_api, f"{dest_dir}/{session_id}.landed.json", strict=strict
+    )
+    if ack is None:
+        return False
+    stamp = ack.get("pushed_at")
+    if strict and (not isinstance(stamp, str) or not stamp):
+        raise click.ClickException(
+            f"Cannot verify the landing acknowledgement for {session_id}."
+        )
+    return stamp == pushed_at
 
 
 def _await_landing(dataset_api, dest_dir: str, session_id: str, pushed_at: str) -> bool:
@@ -581,9 +645,46 @@ def _pod_holds(
     if not holder.startswith("pod:") or not _pod_alive(project_id):
         return False
     manifest = _read_remote_json(dataset_api, f"{dest_dir}/{session_id}.teleport.json")
-    if not manifest:
+    return _staged_push_landed(dataset_api, dest_dir, session_id, manifest)
+
+
+def _refuse_to_replace_landed(
+    dataset_api, dest_dir: str, session_id: str, project_id: int
+) -> None:
+    """Refuse a push over a session a terminal has landed.
+
+    Mirroring pull: a live pod that has landed this session holds the canonical copy and may carry appends never pulled.
+    Re-pushing the laptop's copy would overwrite the transport and, when the pod lands it, `cp -f` the pod's live transcript too, silently destroying that work.
+    A fork writes to the same staging paths and needs the same check.
+    """
+    baton = _read_baton(dataset_api, dest_dir, session_id)
+    holder = (baton or {}).get("holder", "")
+    if _pod_holds(dataset_api, dest_dir, session_id, holder, project_id):
+        raise click.ClickException(
+            f"A live pod holds this session ({holder}); it may have work you "
+            f"have not pulled. `hops session stop && hops session pull` first "
+            f"to bring it back, or `push --force` to overwrite the pod's copy "
+            f"(its un-pulled work is lost)."
+        )
+    _refuse_landed_fork(dataset_api, dest_dir, session_id)
+
+
+def _staged_push_landed(
+    dataset_api, dest_dir: str, session_id: str, manifest: dict | None
+) -> bool:
+    """Whether a terminal acknowledged landing the staged manifest.
+
+    A manifest or acknowledgement that cannot be read counts as landed.
+    The terminal's copy then stays protected until an explicit --force.
+    """
+    stamp = (manifest or {}).get("pushed_at")
+    if not isinstance(stamp, str) or not stamp:
         return True
-    return _landed(dataset_api, dest_dir, session_id, manifest.get("pushed_at"))
+    try:
+        return _landed(dataset_api, dest_dir, session_id, stamp, strict=True)
+    except click.ClickException as exc:
+        output.warn("%s", exc.format_message())
+        return True
 
 
 # Hours a terminal started from the CLI asks for. The web terminal's default
@@ -642,7 +743,7 @@ def _scan_slugs(dataset_api) -> list[str]:
     except RestAPIError as exc:
         # No teleport root yet just means nothing was ever staged; any other
         # failure (auth, network) surfaces instead of reading as "no sessions".
-        if _is_missing_path(exc):
+        if _is_missing_path(exc, listing=True):
             return []
         raise
     return [Path(p.rstrip("/")).name for p in entries]
@@ -726,9 +827,10 @@ def push(
     it is the session you are currently in, which stays live locally). `--fork`
     keeps a live local copy instead.
 
-    Running it again re-stages the same session. It refuses only when the
-    staged copy holds lines this machine does not have, until `hops session
-    pull` brings them back or `--force` discards them.
+    Running it again re-stages the same session.
+    It refuses when a running terminal has landed the session, when a fork of it has landed in a terminal, or when the staged copy holds lines this machine does not have.
+    A landed fork stays protected after its terminal stops, because the terminal keeps its copy.
+    `hops session pull` brings staged lines back, and `--force` overwrites in every case.
 
     Args:
         ctx: Click context.
@@ -748,23 +850,8 @@ def push(
     dataset_api = project.get_dataset_api()
     dest_dir = f"{_teleport_root()}/{slug}"
 
-    # Ownership gate, mirroring pull: a live pod that has landed this session
-    # holds the canonical copy and may carry appends never pulled. Re-pushing
-    # the laptop's copy would overwrite the transport and, when the pod lands
-    # it, `cp -f` the pod's live transcript too -- silently destroying that
-    # work. A dead pod, a staged push the pod never landed, a laptop-held baton,
-    # or a --fork push is not gated.
-    if not fork and not force:
-        holder = (_read_baton(dataset_api, dest_dir, resolved_id) or {}).get(
-            "holder", ""
-        )
-        if _pod_holds(dataset_api, dest_dir, resolved_id, holder, project.id):
-            raise click.ClickException(
-                f"A live pod holds this session ({holder}); it may have work you "
-                f"have not pulled. `hops session stop && hops session pull` first "
-                f"to bring it back, or `push --force` to overwrite the pod's copy "
-                f"(its un-pulled work is lost)."
-            )
+    if not force:
+        _refuse_to_replace_landed(dataset_api, dest_dir, resolved_id, project.id)
 
     # Git sync runs first: it is the interactive part (consent, key prompt,
     # commit+push offer), so it must finish before any store mutation. A None
@@ -786,9 +873,11 @@ def push(
     with tempfile.TemporaryDirectory() as tmp:
         snapshot = Path(tmp) / f"{resolved_id}.jsonl"
         shutil.copyfile(jsonl, snapshot)
-        local_lines = snapshot.read_text(errors="ignore").splitlines()
+        local_lines = _read_transcript(snapshot).splitlines()
         lines = len(local_lines)
         if not force:
+            # A terminal may have landed the session while git sync waited for an answer.
+            _refuse_to_replace_landed(dataset_api, dest_dir, resolved_id, project.id)
             ahead = _staged_lines_ahead(dataset_api, dest_dir, resolved_id, local_lines)
             if ahead:
                 raise click.ClickException(
@@ -856,7 +945,8 @@ def push(
                 (jsonl.parent / f"{resolved_id}.away.json").write_text(
                     json.dumps(
                         {"project": project.name, "host": host, "pushed_at": _now()}
-                    )
+                    ),
+                    encoding="utf-8",
                 )
 
     pod_session_dir = f"~/.claude/projects/{slug}"
@@ -1090,7 +1180,7 @@ def pull(
     local_jsonl = local_dir / f"{session_id}.jsonl"
     away = local_dir / f"{session_id}.jsonl.away"
 
-    baton = _read_baton(dataset_api, dest_dir, session_id)
+    baton = _read_baton(dataset_api, dest_dir, session_id, allow_unknown_holder=force)
     host = socket.gethostname()
     me = f"laptop:{host}"
 
@@ -1126,7 +1216,7 @@ def pull(
             dataset_api.download(remote_jsonl, local_path=str(scratch), overwrite=True)
         except Exception as exc:  # noqa: BLE001
             raise click.ClickException(f"Failed to pull session: {exc}") from exc
-        remote_text = scratch.read_text(errors="ignore")
+        remote_text = _read_transcript(scratch)
     remote_lines = remote_text.splitlines()
 
     # The local candidate is the resumable copy if present, else the transcript
@@ -1134,7 +1224,7 @@ def pull(
     local_src = (
         local_jsonl if local_jsonl.is_file() else away if away.is_file() else None
     )
-    local_text = local_src.read_text(errors="ignore") if local_src else ""
+    local_text = _read_transcript(local_src) if local_src else ""
     local_lines = local_text.splitlines() if local_src else None
 
     # --- Decide which content wins (axis: divergence).
@@ -1194,9 +1284,9 @@ def pull(
     # The parked sidecar always holds the losing side: local when we take the
     # pod's copy, the pod's copy when we keep local.
     if parked is not None:
-        parked.write_text(local_text if take_remote else remote_text)
+        _write_transcript(parked, local_text if take_remote else remote_text)
     if take_remote:
-        local_jsonl.write_text(remote_text)
+        _write_transcript(local_jsonl, remote_text)
     elif local_src == away:
         away.rename(local_jsonl)
 
@@ -1207,7 +1297,7 @@ def pull(
 
     manifest: dict = {}
     if baton is not None:
-        with local_jsonl.open(errors="ignore") as f:
+        with local_jsonl.open(encoding="utf-8", errors="ignore") as f:
             final_lines = sum(1 for _ in f)
         if not _write_baton(
             dataset_api,
@@ -1247,7 +1337,7 @@ def pull(
         if pushed_at:
             with tempfile.TemporaryDirectory() as tmp:
                 marker = Path(tmp) / f"{session_id}.teleport.json.consumed"
-                marker.write_text(pushed_at)
+                marker.write_text(pushed_at, encoding="utf-8")
                 with contextlib.suppress(Exception):
                     dataset_api.upload(
                         local_path=str(marker), upload_path=dest_dir, overwrite=True

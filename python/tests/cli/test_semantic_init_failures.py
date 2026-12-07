@@ -1,0 +1,177 @@
+"""CliRunner tests for ``hops semantic init`` paths beyond test_semantic_init: failing gh calls and a compile with warnings."""
+
+from __future__ import annotations
+
+import subprocess
+from unittest import mock
+
+import pytest
+from click.testing import CliRunner
+from hopsworks.cli.commands import git as git_cmd
+from hopsworks.cli.commands import semantic
+from hopsworks.cli.main import cli
+from hopsworks_common.core.dataset_api import DatasetApi
+from hopsworks_common.core.git_api import GitApi
+from hopsworks_common.core.semantic_layer_api import SemanticLayerApi
+from hopsworks_common.git_repo import GitRepo
+from hopsworks_common.semantic_layer import (
+    SemanticBuild,
+    SemanticIssue,
+    SemanticProject,
+)
+
+
+@pytest.fixture
+def sl(mock_project):
+    api = mock.Mock(spec=SemanticLayerApi)
+    api.get_project.return_value = None
+    api._mandatory_tags.return_value = set()
+    api._absolute_path.side_effect = lambda path: f"/Projects/demo/{path}"
+    mock_project.get_semantic_layer_api.return_value = api
+    return api
+
+
+@pytest.fixture
+def datasets(mock_project):
+    api = mock.Mock(spec=DatasetApi)
+    api.exists.return_value = False
+    mock_project.get_dataset_api.return_value = api
+    return api
+
+
+@pytest.fixture
+def git_api(mock_project):
+    api = mock.Mock(spec=GitApi)
+    api._clone.return_value = mock.Mock(
+        spec=GitRepo, path="/Projects/demo/Resources/semantic/metrics", id=31
+    )
+    mock_project.get_git_api.return_value = api
+    return api
+
+
+def _shell(monkeypatch, answers):
+    """Answer each gh or git command by its first three words; anything else succeeds."""
+    calls = []
+
+    def run(args, cwd=None, timeout=120):
+        calls.append(list(args))
+        code, out, err = answers.get(tuple(args[:3]), (0, "", ""))
+        return subprocess.CompletedProcess(args, code, out, err)
+
+    monkeypatch.setattr(semantic, "_sh", run)
+    return calls
+
+
+def _init_new(*extra):
+    return CliRunner().invoke(
+        cli, ["semantic", "init", "sales", "--repo", "new", "--yes", *extra]
+    )
+
+
+@pytest.fixture
+def no_provider(monkeypatch):
+    monkeypatch.setattr(git_cmd, "find_provider", mock.Mock(return_value=None))
+    register = mock.Mock()
+    monkeypatch.setattr(git_cmd, "register_provider", register)
+    return register
+
+
+def test_a_failed_gh_command_names_it_with_its_error(sl, datasets, monkeypatch):
+    _shell(
+        monkeypatch,
+        {("gh", "api", "--hostname"): (1, "", "HTTP 401: Bad credentials\n")},
+    )
+    result = _init_new()
+    assert result.exit_code == 1
+    assert "`gh api --hostname` failed: HTTP 401: Bad credentials" in result.output
+    sl.create_project.assert_not_called()
+
+
+def test_a_failed_gh_command_without_stderr_shows_its_stdout(sl, datasets, monkeypatch):
+    monkeypatch.setattr(
+        git_cmd, "find_provider", mock.Mock(return_value={"provider": "GitHub"})
+    )
+    _shell(
+        monkeypatch,
+        {
+            ("gh", "api", "--hostname"): (0, "octo\n", ""),
+            ("gh", "repo", "view"): (1, "", ""),
+            ("gh", "repo", "create"): (1, "name already exists\n", ""),
+        },
+    )
+    result = _init_new()
+    assert result.exit_code == 1
+    assert "`gh repo create` failed: name already exists" in result.output
+
+
+def test_without_a_free_repository_name_nothing_is_created(
+    sl, datasets, no_provider, monkeypatch
+):
+    calls = _shell(monkeypatch, {("gh", "api", "--hostname"): (0, "octo\n", "")})
+    result = _init_new()
+    assert result.exit_code == 1
+    assert "No free repository name after hops-semantic-sales-99." in result.output
+    assert not [c for c in calls if c[:3] == ["gh", "repo", "create"]]
+    no_provider.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "answer", [(1, "", "no oauth token\n"), (0, "  \n", "")], ids=["fails", "empty"]
+)
+def test_a_missing_gh_token_registers_nothing(
+    sl, datasets, no_provider, monkeypatch, answer
+):
+    calls = _shell(
+        monkeypatch,
+        {
+            ("gh", "api", "--hostname"): (0, "octo\n", ""),
+            ("gh", "repo", "view"): (1, "", ""),
+            ("gh", "auth", "token"): answer,
+        },
+    )
+    result = _init_new()
+    assert result.exit_code == 1
+    assert "`gh auth token` failed:" in result.output
+    no_provider.assert_not_called()
+    assert not [c for c in calls if c[:3] == ["gh", "repo", "create"]]
+
+
+def test_a_valid_build_with_warnings_is_fetched_again_for_its_issues(
+    sl, datasets, git_api
+):
+    sp = mock.Mock(spec=SemanticProject)
+    sp.name, sp.root_path = "sales", "/Projects/demo/Resources/semantic/metrics"
+    sp.compile.return_value = SemanticBuild(id=3, status="VALID", warning_count=1)
+    sp.get_build.return_value = SemanticBuild(
+        id=3,
+        status="VALID",
+        warning_count=1,
+        issues=[SemanticIssue(level="WARNING", rule="DESCRIPTIONS", message="add one")],
+    )
+    sl.create_project.return_value = sp
+    result = CliRunner().invoke(
+        cli, ["semantic", "init", "sales", "--repo", "https://github.com/acme/m.git"]
+    )
+    assert result.exit_code == 0, result.output
+    sp.get_build.assert_called_once_with(3)
+    assert "DESCRIPTIONS" in result.output
+
+
+@pytest.mark.parametrize(
+    ("error", "found", "code", "message"),
+    [
+        (FileNotFoundError("gh"), None, 127, "gh: not found"),
+        # A PATH entry the user may not read fails a missing program's lookup this way.
+        (PermissionError("gh"), None, 127, "gh: not found"),
+        (PermissionError("gh"), "/usr/bin/gh", 126, "gh: permission denied"),
+    ],
+    ids=["missing", "missing-behind-unreadable-path", "not-runnable"],
+)
+def test_a_program_that_cannot_start_exits_as_in_a_shell(
+    monkeypatch, error, found, code, message
+):
+    monkeypatch.setattr(semantic.subprocess, "run", mock.Mock(side_effect=error))
+    monkeypatch.setattr(semantic.shutil, "which", lambda _program, mode: found)
+    result = semantic._sh(["gh", "auth", "status"])
+    assert result.returncode == code
+    assert result.stderr == message

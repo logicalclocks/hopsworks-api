@@ -32,7 +32,11 @@ class StorageConnectorApi:
         "hsfs.storage_connector.StorageConnector", fallback_return=None
     )
     def _get_response(
-        self, feature_store_id: int, name: str, with_mandatory_tags: bool = False
+        self,
+        feature_store_id: int,
+        name: str,
+        with_mandatory_tags: bool = False,
+        temporary_credentials: bool = True,
     ) -> dict[str, Any] | None:
         """Returning response dict, or None if the connector is not found.
 
@@ -40,6 +44,7 @@ class StorageConnectorApi:
             feature_store_id: The feature store the connector belongs to.
             name: The connector name.
             with_mandatory_tags: Whether the response carries the mandatory tags the connector lacks, which costs the backend extra queries.
+            temporary_credentials: Whether the backend vends credentials for the connector, assuming its IAM role, which fails for a user who may not assume it.
         """
         _client = client._get_instance()
         path_params = [
@@ -50,7 +55,7 @@ class StorageConnectorApi:
             "storageconnectors",
             name,
         ]
-        query_params = {"temporaryCredentials": True}
+        query_params = {"temporaryCredentials": True} if temporary_credentials else {}
         if with_mandatory_tags:
             query_params["expand"] = "mandatorytags"
 

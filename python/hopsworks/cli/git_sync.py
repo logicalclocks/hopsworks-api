@@ -31,7 +31,6 @@ keys, so the next push asks again and uploads afresh.
 from __future__ import annotations
 
 import contextlib
-import os
 import platform
 import shutil
 import subprocess
@@ -66,7 +65,8 @@ def _git(args: list[str], cwd: str | None = None) -> tuple[int, str]:
             ["git", *args],
             cwd=cwd,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
             check=False,
         )
@@ -154,7 +154,8 @@ def _generate_key(path: Path) -> bool:
                 str(path),
             ],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
             check=False,
         )
@@ -176,7 +177,8 @@ def _gh_add_key(pub: Path) -> bool | None:
         status = subprocess.run(
             [gh, "auth", "status"],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=20,
             check=False,
         )
@@ -185,7 +187,8 @@ def _gh_add_key(pub: Path) -> bool | None:
         proc = subprocess.run(
             [gh, "ssh-key", "add", str(pub), "--title", _NEW_KEY_COMMENT],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
             check=False,
         )
@@ -261,27 +264,22 @@ def _prefs() -> dict:
 
 def _save_prefs(**updates) -> None:
     """Merge ``updates`` into the ``[gitsync]`` table, preserving everything else."""
-    import tomli_w
-
     try:
         import tomllib
     except ImportError:  # pragma: no cover - 3.10 path
         import tomli as tomllib
     try:
-        with config.CONFIG_PATH.open("rb") as f:
-            existing = tomllib.load(f)
-    except (OSError, ValueError):
-        existing = {}
-    table = existing.get("gitsync", {})
-    table.update({k: v for k, v in updates.items() if v is not None})
-    existing["gitsync"] = table
-    try:
-        fd = os.open(
-            str(config.CONFIG_PATH), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600
-        )
-        with os.fdopen(fd, "wb") as f:
-            tomli_w.dump(existing, f)
-    except OSError as exc:
+        with config._locked():
+            try:
+                with config.CONFIG_PATH.open("rb") as f:
+                    existing = tomllib.load(f)
+            except (OSError, ValueError):
+                existing = {}
+            table = existing.get("gitsync", {})
+            table.update({k: v for k, v in updates.items() if v is not None})
+            existing["gitsync"] = table
+            config._write_toml(existing)
+    except (OSError, click.ClickException) as exc:
         # A dropped preference means the consent prompt comes back next push;
         # say why instead of looking like the answer was never given.
         output.warn("Could not persist the git-sync preference (%s).", exc)
@@ -296,22 +294,19 @@ def forget_prefs() -> bool:
     Returns:
         Whether anything was remembered.
     """
-    import tomli_w
-
     try:
         import tomllib
     except ImportError:  # pragma: no cover - 3.10 path
         import tomli as tomllib
-    try:
-        with config.CONFIG_PATH.open("rb") as f:
-            existing = tomllib.load(f)
-    except (OSError, ValueError):
-        return False
-    if not existing.pop("gitsync", None):
-        return False
-    fd = os.open(str(config.CONFIG_PATH), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as f:
-        tomli_w.dump(existing, f)
+    with config._locked():
+        try:
+            with config.CONFIG_PATH.open("rb") as f:
+                existing = tomllib.load(f)
+        except (OSError, ValueError):
+            return False
+        if not existing.pop("gitsync", None):
+            return False
+        config._write_toml(existing)
     return True
 
 
@@ -368,7 +363,8 @@ def _default_key(host: str) -> Path:
         proc = subprocess.run(
             ["ssh", "-G", host],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
             check=False,
         )
@@ -388,7 +384,8 @@ def _key_passphrase_free(key: Path) -> bool:
         proc = subprocess.run(
             ["ssh-keygen", "-y", "-P", "", "-f", str(key)],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
             check=False,
         )
@@ -403,7 +400,8 @@ def _public_key_line(key: Path) -> str | None:
         proc = subprocess.run(
             ["ssh-keygen", "-y", "-P", "", "-f", str(key)],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
             check=False,
         )
@@ -500,7 +498,7 @@ def _stage_key(dataset_api, teleport_user_root: str, key: Path) -> str | None:
                 dataset_api.download(
                     f"{ssh_dir}/{key_name}.pub", local_path=str(local), overwrite=True
                 )
-                staged_pub = local.read_text().strip()
+                staged_pub = local.read_text(encoding="utf-8").strip()
                 if pub_line and staged_pub.split()[:2] != pub_line.split()[:2]:
                     output.warn(
                         "A different key named %s is already staged; keeping it. "
@@ -515,7 +513,8 @@ def _stage_key(dataset_api, teleport_user_root: str, key: Path) -> str | None:
         if pub_line:
             with tempfile.TemporaryDirectory() as tmp:
                 pub = Path(tmp) / f"{key_name}.pub"
-                pub.write_text(pub_line + "\n")
+                # The pod reads it, so its line ends with \n on Windows too.
+                pub.write_text(pub_line + "\n", encoding="utf-8", newline="\n")
                 dataset_api.upload(
                     local_path=str(pub), upload_path=ssh_dir, overwrite=True
                 )
@@ -712,7 +711,7 @@ def maybe_collect(dataset_api, teleport_user_root: str) -> dict | None:
                 "https://github.com/settings/keys (or your provider's SSH keys page):"
             )
             with contextlib.suppress(OSError):
-                output.info("  %s", pub.read_text().strip())
+                output.info("  %s", pub.read_text(encoding="utf-8").strip())
     else:
         default_key = Path(prefs.get("key_file", "")).expanduser()
         if not default_key.is_file():

@@ -7,6 +7,7 @@ from unittest import mock
 
 from click.testing import CliRunner
 from hopsworks.cli.main import cli
+from hopsworks_common.app import App
 
 
 def _fake_app(**overrides):
@@ -27,8 +28,7 @@ def _fake_app(**overrides):
     a.git_branch = overrides.get("git_branch")
     a.latest_commit = overrides.get("latest_commit")
     a.entrypoint_script = overrides.get("entrypoint_script")
-    a.monitoring_config = overrides.get("monitoring_config")
-    a.monitoringConfig = overrides.get("monitoringConfig")
+    a._monitoring_config = overrides.get("monitoring_config")
     a.description = overrides.get("description")
     a.app_base_path = overrides.get("app_base_path")
     a.proxy_path_mode = overrides.get("proxy_path_mode")
@@ -184,25 +184,36 @@ def test_app_info_shows_the_routing_mode(mock_project):
     assert "root (the app serves at its base path)" in result.output
 
 
-def test_app_info_shows_monitoring_routes(mock_project):
-    apps = mock_project.get_app_api.return_value
-    apps.get_app.return_value = _fake_app(
-        name="dash",
-        state="RUNNING",
-        serving=True,
-        monitoringConfig={
-            "enabled": True,
-            "routes": [
-                {"path": "/api", "matchType": "prefix"},
-                {"path": "/predict", "matchType": "exact"},
-            ],
-        },
+def _served_app(monitoring_config: dict) -> App:
+    """An app as the SDK builds it from the backend's response."""
+    return App.from_response_json(
+        {
+            "jobId": 42,
+            "name": "dash",
+            "state": "RUNNING",
+            "serving": True,
+            "monitoringConfig": monitoring_config,
+        }
     )
-    result = CliRunner().invoke(cli, ["app", "info", "dash"])
+
+
+ROUTES = {
+    "enabled": True,
+    "routes": [
+        {"path": "/api", "matchType": "PREFIX"},
+        {"path": "/predict", "matchType": "EXACT"},
+    ],
+}
+
+
+def test_app_info_shows_monitoring_turned_off(mock_project):
+    apps = mock_project.get_app_api.return_value
+    apps.get_app.return_value = _served_app({"enabled": False, "routes": []})
+    result = CliRunner().invoke(cli, ["--json", "app", "info", "dash"])
     assert result.exit_code == 0, result.output
-    assert "Monitoring routes" in result.output
-    assert "/api (prefix)" in result.output
-    assert "/predict (exact)" in result.output
+    payload = json.loads(result.output)
+    assert payload["monitoring"] == "disabled"
+    assert payload["monitoring_config"] == {"enabled": False, "routes": []}
 
 
 def test_app_info_shows_git_metadata(mock_project):
@@ -284,26 +295,15 @@ def test_app_info_json_includes_git_metadata(mock_project):
 
 def test_app_info_json_includes_monitoring_config(mock_project):
     apps = mock_project.get_app_api.return_value
-    apps.get_app.return_value = _fake_app(
-        name="dash",
-        state="RUNNING",
-        serving=True,
-        monitoring_config={
-            "enabled": True,
-            "routes": [
-                {"path": "/api", "matchType": "prefix"},
-                {"path": "/predict", "matchType": "exact"},
-            ],
-        },
-    )
+    apps.get_app.return_value = _served_app(ROUTES)
     result = CliRunner().invoke(cli, ["--json", "app", "info", "dash"])
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output)
     assert payload["monitoring"] == "enabled"
     assert payload["monitoring_config"]["enabled"] is True
     assert payload["monitoring_config"]["routes"] == [
-        {"path": "/api", "matchType": "prefix"},
-        {"path": "/predict", "matchType": "exact"},
+        {"path": "/api", "matchType": "PREFIX"},
+        {"path": "/predict", "matchType": "EXACT"},
     ]
 
 
