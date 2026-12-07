@@ -457,20 +457,22 @@ def factory_run(
             else:
                 launch = False
         # The lease is taken before the change is written, so a change never lands
-        # while another builder works on the system; the agent adopts it.
+        # while another builder works on the system; the agent adopts it. A change
+        # takes it even when no agent starts, for the write alone.
+        held = launch or bool(change_id)
         adopted = os.environ.get(system_doc.TOKEN_ENV)
-        if launch:
+        if held:
             os.environ[system_doc.TOKEN_ENV] = system_doc.acquire(existing)["token"]
         try:
             if change_id:
                 _request_change(ctx, definition, existing, change_id, answers)
             _resume(ctx, definition, existing, launch)
         except BaseException:
-            if launch and not adopted:
+            if held and not adopted:
                 system_doc.release(existing)
             raise
         # A resume that started no agent here or in another window leaves no one to give it back.
-        if launch and not adopted and not ctx.meta.get(agents.HANDED):
+        if held and not adopted and not ctx.meta.get(agents.HANDED):
             system_doc.release(existing)
         return
     if slug:
@@ -486,7 +488,7 @@ def factory_run(
     )
     if chosen:
         data = {**data, **(chosen.get("fixed") or {})}
-    slug_answer = data.get("slug")
+    slug_answer = factory_spec.slug_of(spec, data)
     reused = (
         _recorded(slug_answer)
         if isinstance(slug_answer, str) and factory_spec.SLUG.match(slug_answer)

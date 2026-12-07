@@ -256,3 +256,26 @@ def test_a_copilot_with_no_login_is_not_started(tmp_path, monkeypatch):
     with pytest.raises(click.ClickException, match="not signed in"):
         agents.start(target, "copilot", "/hops-build churn", lease=True, here=True)
     assert system_doc.lease(target) is None
+
+
+def test_a_leased_start_needs_no_posix_only_signal(
+    tmp_path, monkeypatch, agents_started
+):
+    # Windows has no SIGQUIT or SIGHUP.
+    import signal
+
+    monkeypatch.delattr(signal, "SIGQUIT", raising=False)
+    monkeypatch.delattr(signal, "SIGHUP", raising=False)
+    target = _system(tmp_path)
+    monkeypatch.delenv(system_doc.TOKEN_ENV, raising=False)
+    monkeypatch.delenv("TMUX", raising=False)
+    monkeypatch.setattr(agents.shutil, "which", lambda name: f"/usr/bin/{name}")
+    cwd = os.getcwd()
+    try:
+        with pytest.raises(SystemExit) as exited:
+            agents.start(target, "claude", "/hops-build churn", lease=True, here=True)
+    finally:
+        os.chdir(cwd)
+    assert exited.value.code == 0
+    assert len(agents_started) == 1
+    assert system_doc.lease(target) is None

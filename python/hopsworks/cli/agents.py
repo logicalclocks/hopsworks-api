@@ -162,10 +162,11 @@ def trusted(directory: Path) -> bool:
     except OSError:
         return False
     for line in known:
-        if not line.startswith("/"):
+        if not line or not Path(line).is_absolute():
             continue
         listed = Path(line).resolve()
-        if listed != Path("/") and resolved.is_relative_to(listed):
+        # A filesystem root would trust every directory.
+        if listed != Path(listed.anchor) and resolved.is_relative_to(listed):
             return True
     return False
 
@@ -404,7 +405,9 @@ def _supervise(command: list[str], environment: dict[str, str]) -> int:
     what they mean; this process waits for it. The handler is a function, not
     SIG_IGN, which the agent would inherit. SIGTERM still stops this process.
     """
-    signals = (signal.SIGINT, signal.SIGQUIT, signal.SIGHUP)
+    # SIGQUIT and SIGHUP are POSIX only.
+    names = ("SIGINT", "SIGQUIT", "SIGHUP")
+    signals = [getattr(signal, n) for n in names if hasattr(signal, n)]
     previous = {s: signal.signal(s, lambda *_: None) for s in signals}
     try:
         return subprocess.run(command, env=environment, check=False).returncode

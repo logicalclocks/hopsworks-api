@@ -292,6 +292,7 @@ def test_a_new_github_registration_defaults_to_the_cluster_host(monkeypatch):
 
 def test_github_token_prints_the_token_for_the_cluster_host(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setenv("GH_HOST", "octo.ghe.com")
     (tmp_path / ".git-credentials").write_text(
         "https://me:public@github.com\nhttps://me:tenant@octo.ghe.com\n",
@@ -343,6 +344,7 @@ def _draft(tmp_path, monkeypatch, *args, claude_sessions=()):
         transcripts.mkdir(parents=True, exist_ok=True)
         (transcripts / f"{session}.jsonl").write_text("{}\n", encoding="utf-8")
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setenv("HOPSFS_USER_HOME_DIR", str(home))
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     monkeypatch.delenv("COPILOT_HOME", raising=False)
@@ -547,3 +549,63 @@ def test_a_resume_with_copilot_signed_out_takes_no_lease(tmp_path, monkeypatch, 
     assert done.exit_code != 0
     assert "not signed in" in done.output
     assert system_doc.lease(target) is None
+
+
+def test_a_change_with_no_agent_to_start_still_waits_for_the_lease(
+    tmp_path,
+    monkeypatch,
+    quiet,  # noqa: F811
+):
+    assert _example(tmp_path, monkeypatch, ["1"], "churn-example").exit_code == 0
+    target = tmp_path / "churn-example"
+    monkeypatch.delenv(system_doc.TOKEN_ENV, raising=False)
+    monkeypatch.setattr(agents.shutil, "which", lambda name: None)
+    system_doc.acquire(target)
+    before = (target / "system.yaml").read_text(encoding="utf-8")
+    answers = tmp_path / "change.json"
+    answers.write_text("{}", encoding="utf-8")
+    done = CliRunner().invoke(
+        cli,
+        [
+            "factory",
+            "run",
+            "ml-test",
+            "churn-example",
+            "--change",
+            "retrain",
+            "--answers",
+            str(answers),
+            "--here",
+        ],
+    )
+    assert done.exit_code == 4, done.output
+    assert "is being built by" in done.output
+    assert (target / "system.yaml").read_text(encoding="utf-8") == before
+
+
+def test_a_custom_factory_retry_keeps_a_legacy_systems_agent(tmp_path, monkeypatch):
+    from hopsworks.cli import session
+    from hopsworks_common.core import factory_api
+
+    from tests.cli.test_factory import _definition
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(factory_api, "_get", lambda name, version=None: _definition())
+    monkeypatch.setattr(session, "get_project", lambda ctx: None)
+    answers = tmp_path / "answers.json"
+    # The review factory's slug field is `name`.
+    answers.write_text(
+        json.dumps({"name": "q3-review", "question": "why"}), encoding="utf-8"
+    )
+    run = ["factory", "run", "churn-review", "--answers", str(answers), "--no-launch"]
+    first = CliRunner().invoke(cli, run)
+    assert first.exit_code == 0, first.output
+    target = tmp_path / "q3-review"
+    doc = _doc(target)
+    assert doc["system"]["agent"] == "claude"
+    del doc["system"]["agent"]
+    (target / "system.yaml").write_text(yaml.safe_dump(doc), encoding="utf-8")
+    retry = CliRunner().invoke(cli, [*run, "--agent", "copilot"])
+    assert retry.exit_code != 0
+    assert "built with Claude Code" in retry.output
+    assert "agent" not in _doc(target)["system"]
