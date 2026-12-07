@@ -31,7 +31,7 @@ jobs:
             ${{ runner.os }}-maven-
       - name: Test
         working-directory: ./java
-        # The spark-4.1 profile pins the Hops Spark fork (4.1.3.1.0). Its
+        # The spark-4.1 profile pins the Hops Spark fork (4.1.3.2.0). Its
         # artifacts are public (nexus.hops.works/repository/spark), but their
         # poms depend on io.hops:hadoop-client-* and io.hops.hive:* hosted in
         # the authenticated hops-artifacts repository, which CI (and fork PRs
@@ -69,7 +69,7 @@ jobs:
 
       - name: Test
         working-directory: ./java
-        # The spark-4.1 profile pins the Hops Spark fork (4.1.3.1.0). Its
+        # The spark-4.1 profile pins the Hops Spark fork (4.1.3.2.0). Its
         # artifacts are public (nexus.hops.works/repository/spark), but their
         # poms depend on io.hops:hadoop-client-* and io.hops.hive:* hosted in
         # the authenticated hops-artifacts repository, which CI (and fork PRs
@@ -108,7 +108,7 @@ jobs:
 
       - name: Test
         working-directory: ./java
-        # The spark-4.1 profile pins the Hops Spark fork (4.1.3.1.0). Its
+        # The spark-4.1 profile pins the Hops Spark fork (4.1.3.2.0). Its
         # artifacts are public (nexus.hops.works/repository/spark), but their
         # poms depend on io.hops:hadoop-client-* and io.hops.hive:* hosted in
         # the authenticated hops-artifacts repository, which CI (and fork PRs
