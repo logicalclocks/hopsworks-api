@@ -1135,7 +1135,11 @@ def _write_parquet(frame, path, options):
 
 
 def parquet_read_scope(path: str | None):
-    """Keep Arrow map types through a pandas read for Parquet export."""
+    """Keep Arrow map types through a pandas read for Parquet export.
+
+    Args:
+        path: The export destination, or None when displaying rows.
+    """
     if path and Path(path).suffix.lower() == ".parquet":
         from hsfs.engine._pandas_export import _preserve_parquet_maps
 
