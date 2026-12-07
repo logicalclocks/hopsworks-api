@@ -21,7 +21,6 @@ from hopsworks.cli import auth
 from hopsworks.cli.commands import fv
 from hopsworks.cli.commands.agent import _query_chat
 from hopsworks.cli.commands.fv import _read_bounded_batch
-from hopsworks.cli.commands.td import _read_split
 from hopsworks.cli.config import HopsConfig
 from hopsworks_agents.eval.sdk._transport import AgentServingError
 from hopsworks_agents.eval.sdk.agent import Agent
@@ -438,18 +437,17 @@ def test_prompt_query_sends_what_agent_chat_sends(manifest):
 # region Training data splits
 
 
-def test_split_read_follows_the_sdks_three_way_refusal(monkeypatch):
-    """The SDK's own check refuses a two-way read of a three-way dataset; the CLI then reads three ways.
-
-    A reworded SDK message reaches the CLI's re-raise and fails this test.
-    """
-    use_python_engine(monkeypatch)
+def test_single_in_memory_split_uses_the_same_computation_as_the_full_sdk_read(
+    monkeypatch,
+):
+    engine = use_python_engine(monkeypatch)
     group = FeatureGroup("events", 1, 1, id=7, features=[Feature("id", type="int")])
     view = FeatureView(
         "events_fv",
         Query(group, group.columns, "store", 1),
         featurestore_id=1,
         version=1,
+        labels=["label"],
     )
     dataset = TrainingDataset(
         "events_fv_1",
@@ -457,23 +455,34 @@ def test_split_read_follows_the_sdks_three_way_refusal(monkeypatch):
         "parquet",
         1,
         splits={"train": 0.6, "validation": 0.2, "test": 0.2},
+        training_dataset_type=TrainingDataset.IN_MEMORY,
     )
-    metadata = Mock(return_value=dataset)
+    fv_engine = view._feature_view_engine
     monkeypatch.setattr(
-        view._feature_view_engine._feature_view_api,
-        "_get_training_dataset_by_version",
-        metadata,
+        fv_engine, "_get_training_dataset_metadata", lambda *args: dataset
     )
-    frames = [pd.DataFrame({"part": [i]}) for i in range(6)]
-    x_train, x_validation, x_test, y_train, y_validation, y_test = frames
-    three_way = Mock(return_value=tuple(frames))
-    monkeypatch.setattr(view, "get_train_validation_test_split", three_way)
-
-    assert _read_split(view, 1, "train") == (x_train, y_train)
-    metadata.assert_called_once_with("events_fv", 1, 1)
-    three_way.assert_called_once_with(
-        training_dataset_version=1, dataframe_type="pandas"
-    )
+    monkeypatch.setattr(fv_engine, "_get_batch_query", Mock())
+    monkeypatch.setattr(fv_engine, "_check_feature_group_accessibility", Mock())
+    partitions = {
+        part.name: pd.DataFrame({"id": [i], "label": [part.name]})
+        for i, part in enumerate(dataset.splits)
+    }
+    compute = Mock(side_effect=lambda *a, **k: partitions.copy())
+    stats = Mock()
+    monkeypatch.setattr(engine, "_get_training_data", compute)
+    monkeypatch.setattr(fv_engine, "_compute_training_dataset_statistics", stats)
+    with pytest.raises(ValueError, match="get_train_validation_test_split"):
+        view.get_train_test_split(1)
+    full = view.get_train_validation_test_split(1, dataframe_type="pandas")
+    selected = view.get_training_data(1, dataframe_type="pandas", split="test")
+    pd.testing.assert_frame_equal(selected[0], full[2])
+    pd.testing.assert_frame_equal(selected[1], full[5])
+    assert compute.call_count == stats.call_count == 2
+    assert all(len(call.args[0].splits) == 3 for call in compute.call_args_list)
+    assert all(len(call.args[2]) == 3 for call in stats.call_args_list)
+    with pytest.raises(ValueError, match="no 'other' split"):
+        view.get_training_data(1, split="other")
+    assert compute.call_count == 2
 
 
 # endregion

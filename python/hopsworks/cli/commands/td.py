@@ -207,12 +207,11 @@ def td_read(
         scope = _preserve_parquet_maps()
     try:
         with scope as parquet_read:
-            if split:
-                features, labels = _read_split(fv, td_version, split)
-            else:
-                features, labels = fv.get_training_data(
-                    training_dataset_version=td_version, dataframe_type="pandas"
-                )
+            features, labels = fv.get_training_data(
+                training_dataset_version=td_version,
+                dataframe_type="pandas",
+                split=split,
+            )
         df = features
         if labels is not None:
             import pandas as pd
@@ -472,32 +471,6 @@ def _format_splits(td: Any) -> str:
         pct = getattr(s, "percentage", None)
         parts.append(f"{name}:{pct:g}" if pct is not None else str(name))
     return "/".join(parts)
-
-
-def _read_split(fv: Any, version: int, split: str) -> tuple[Any, Any]:
-    if split != "validation":
-        try:
-            train, test, y_train, y_test = fv.get_train_test_split(
-                training_dataset_version=version, dataframe_type="pandas"
-            )
-        except ValueError as exc:
-            # The SDK rejects a three-way dataset before reading any rows and identifies the appropriate reader in its diagnostic.
-            if "feature_view.get_train_validation_test_split" not in str(exc):
-                raise
-        else:
-            return (train, y_train) if split == "train" else (test, y_test)
-
-    train, validation, test, y_train, y_validation, y_test = (
-        fv.get_train_validation_test_split(
-            training_dataset_version=version, dataframe_type="pandas"
-        )
-    )
-    splits = {
-        "train": (train, y_train),
-        "validation": (validation, y_validation),
-        "test": (test, y_test),
-    }
-    return splits[split]
 
 
 def _valid_splits(ratios: dict[str, float]) -> bool:
