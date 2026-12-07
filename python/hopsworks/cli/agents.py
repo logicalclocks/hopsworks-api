@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 from pathlib import Path
 
@@ -20,6 +21,10 @@ LABELS = {"claude": "Claude Code", "copilot": "GitHub Copilot"}
 AGENT = "hops.agent"
 HERE = "hops.here"
 NEW_REPO = "hops.new_repo"
+# Set on a create whose slug names no recorded system: only such a system takes the agent the create names.
+NEW_SYSTEM = "hops.new_system"
+# Set once a launch handed the build lease to an agent in another tmux window.
+HANDED = "hops.handed"
 
 
 def with_repo_go_ahead(request: str, slug: str) -> str:
@@ -111,7 +116,9 @@ def argv(agent: str, request: str | None) -> list[str]:
 
     Copilot runs with every tool, path and URL allowed: a factory build has no
     one to answer a permission prompt (`--allow-all-tools` alone still asks for
-    paths outside the directory).
+    paths outside the directory). It runs the version the image pins, whatever
+    the user's autoUpdate setting says: the factory chat reads that version's
+    session log and question forms.
 
     Args:
         agent: The agent.
@@ -121,7 +128,12 @@ def argv(agent: str, request: str | None) -> list[str]:
         The command.
     """
     if agent == "copilot":
-        return ["copilot", "--allow-all", *(["-i", request] if request else [])]
+        return [
+            "copilot",
+            "--allow-all",
+            "--no-auto-update",
+            *(["-i", request] if request else []),
+        ]
     return ["claude", *([request] if request else [])]
 
 
@@ -270,15 +282,18 @@ def start(
     """Start `agent` in `directory` on `request`, in this process or in a new tmux window.
 
     With `lease`, the system's build lease is taken first and handed to the
-    agent; a lease another builder holds refuses before anything starts, and a
-    lease taken here is given up when the agent cannot be started.
+    agent; a lease another builder holds refuses before anything starts. The
+    lease is given back when the agent exits, or at once when it cannot be
+    started. In this process the agent runs as a child and this process exits
+    with its status; a new tmux window runs `hops factory launch`, which does the
+    same there.
 
     Args:
         directory: Where the agent starts, a system's directory for a build.
         agent: The agent.
         request: The first prompt.
         lease: Take the system's build lease.
-        here: Replace this process (the Terminal tab that ran the command), never a new window.
+        here: Run in this process (the Terminal tab that ran the command), never a new window.
         window: The new tmux window's name, the directory's name by default.
 
     Raises:
@@ -290,6 +305,21 @@ def start(
     command = argv(agent, request)
     ready(agent, command[0])
     held = system_doc.acquire(directory) if lease else None
+    try:
+        if not here and os.environ.get("TMUX") and shutil.which("tmux"):
+            _open_window(directory, agent, command, request, held, window)
+            return
+        _run_here(directory, agent, command, held)
+    except Exception:
+        if held is not None and not os.environ.get(system_doc.TOKEN_ENV):
+            system_doc.release(directory, held["token"])
+        raise
+
+
+def _environment(
+    agent: str, directory: Path, held: dict | None
+) -> tuple[dict[str, str], list[str]]:
+    """The variables `agent` gets in `directory` and the inherited ones it must not get."""
     added = env(agent, directory, held["token"] if held else None)
     # Trust is this launch's decision, never one inherited from the caller's environment.
     cleared = (
@@ -297,36 +327,87 @@ def start(
         if agent == "copilot" and "COPILOT_ALLOW_ALL" not in added
         else []
     )
+    return added, cleared
+
+
+def _open_window(
+    directory: Path,
+    agent: str,
+    command: list[str],
+    request: str | None,
+    held: dict | None,
+    window: str | None,
+) -> None:
+    from hopsworks.cli import system_doc
+
+    if held is None:
+        added, cleared = _environment(agent, directory, None)
+        # A tmux window starts from the server's environment, not this one's.
+        line = [
+            "env",
+            *(f"-u{name}" for name in cleared),
+            *(f"{k}={v}" for k, v in added.items()),
+            *command,
+        ]
+    else:
+        # The window adopts the lease and gives it back when its agent exits.
+        line = [
+            "env",
+            f"{system_doc.TOKEN_ENV}={held['token']}",
+            shutil.which("hops") or "hops",
+            "factory",
+            "launch",
+            "--dir",
+            str(directory),
+            *(["--", request] if request else []),
+        ]
+    subprocess.run(
+        [
+            "tmux",
+            "new-window",
+            "-n",
+            window or directory.name,
+            "-c",
+            str(directory),
+            shlex.join(line),
+        ],
+        check=True,
+    )
+    click.echo(
+        f"\nBuilding in the tmux window '{window or directory.name}'; the Hopsworks UI shows its progress."
+    )
+
+
+def _run_here(
+    directory: Path, agent: str, command: list[str], held: dict | None
+) -> None:
+    from hopsworks.cli import system_doc
+
+    added, cleared = _environment(agent, directory, held)
+    # In the directory, so the agent reads its AGENTS.md.
+    os.chdir(directory)
+    environment = {
+        **{k: v for k, v in os.environ.items() if k not in cleared},
+        **added,
+    }
+    if held is None:
+        os.execvpe(command[0], command, environment)
+    status = _supervise(command, environment)
+    system_doc.release(directory, held["token"])
+    raise SystemExit(128 - status if status < 0 else status)
+
+
+def _supervise(command: list[str], environment: dict[str, str]) -> int:
+    """Run the agent in this terminal until it exits and return its status, so the lease can be given back after it.
+
+    Ctrl+C, Ctrl+Backslash and a closed pane reach the agent too, which decides
+    what they mean; this process waits for it. The handler is a function, not
+    SIG_IGN, which the agent would inherit. SIGTERM still stops this process.
+    """
+    signals = (signal.SIGINT, signal.SIGQUIT, signal.SIGHUP)
+    previous = {s: signal.signal(s, lambda *_: None) for s in signals}
     try:
-        if not here and os.environ.get("TMUX") and shutil.which("tmux"):
-            # A tmux window starts from the server's environment, not this one's.
-            line = [
-                "env",
-                *(f"-u{name}" for name in cleared),
-                *(f"{k}={v}" for k, v in added.items()),
-                *command,
-            ]
-            subprocess.run(
-                [
-                    "tmux",
-                    "new-window",
-                    "-n",
-                    window or directory.name,
-                    "-c",
-                    str(directory),
-                    shlex.join(line),
-                ],
-                check=True,
-            )
-            click.echo(
-                f"\nBuilding in the tmux window '{window or directory.name}'; the Hopsworks UI shows its progress."
-            )
-            return
-        # In the directory, so the agent reads its AGENTS.md.
-        os.chdir(directory)
-        environment = {k: v for k, v in os.environ.items() if k not in cleared}
-        os.execvpe(command[0], command, {**environment, **added})
-    except Exception:
-        if held is not None and not os.environ.get(system_doc.TOKEN_ENV):
-            system_doc.release(directory, held["token"])
-        raise
+        return subprocess.run(command, env=environment, check=False).returncode
+    finally:
+        for s, handler in previous.items():
+            signal.signal(s, handler)

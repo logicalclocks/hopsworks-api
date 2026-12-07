@@ -568,8 +568,12 @@ def _launch(target: Path, launch: bool, request: str | None = None) -> None:
 
     ctx = click.get_current_context(silent=True)
     meta = ctx.meta if ctx is not None else {}
-    if meta.get(agents.AGENT):
-        agents.record(target, meta[agents.AGENT])
+    if agents.AGENT in meta:
+        # A create that resolved to a recorded system resumes it with its own agent.
+        if meta.get(agents.NEW_SYSTEM) and agents.recorded(target) is None:
+            agents.record(target, meta[agents.AGENT] or agents.DEFAULT)
+        else:
+            agents.refuse_other(target, meta[agents.AGENT])
     agent = agents.of(target)
     request = request or f"/hops-silver {target.name}"
     if meta.get(agents.NEW_REPO):
@@ -581,6 +585,7 @@ def _launch(target: Path, launch: bool, request: str | None = None) -> None:
         )
         return
     agents.start(target, agent, request, lease=True, here=bool(meta.get(agents.HERE)))
+    meta[agents.HANDED] = True
 
 
 def _register(ctx: click.Context, target: Path, name: str, layer: str) -> None:

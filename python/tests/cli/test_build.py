@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import shlex
 import subprocess
 import sys
 import threading
@@ -183,11 +184,20 @@ def test_the_build_starts_in_the_system_directory(tmp_path, monkeypatch, quiet):
     assert done.exit_code == 0, done.output
     [window] = windows
     assert window[window.index("-c") + 1] == str(tmp_path / "churn-example")
-    # The build holds the lease the run took, and gets its token.
+    # The window adopts the lease the run took, and opens the agent on it.
     lease = json.loads((tmp_path / "churn-example" / ".hops.lock").read_text())
-    assert (
-        window[-1]
-        == f"env HOPS_LEASE_TOKEN={lease['token']} claude '/hops-build churn-example'"
+    assert window[-1] == shlex.join(
+        [
+            "env",
+            f"HOPS_LEASE_TOKEN={lease['token']}",
+            "/usr/bin/hops",
+            "factory",
+            "launch",
+            "--dir",
+            str(tmp_path / "churn-example"),
+            "--",
+            "/hops-build churn-example",
+        ]
     )
     again = CliRunner(env={"HOPS_LEASE_TOKEN": ""}).invoke(
         cli, ["factory", "run", "ml-test", "churn-example"]

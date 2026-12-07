@@ -446,6 +446,9 @@ def factory_run(
                 "request the change with --here, or reload the Hopsworks page"
             )
         ctx.meta[agents.HERE] = here
+        if not no_launch:
+            agent_of = agents.of(existing)
+            agents.ready(agent_of, agents.argv(agent_of, None)[0])
         # The lease is taken before the change is written, so a change never lands
         # while another builder works on the system; the agent adopts it.
         adopted = os.environ.get(system_doc.TOKEN_ENV)
@@ -459,6 +462,9 @@ def factory_run(
             if not no_launch and not adopted:
                 system_doc.release(existing)
             raise
+        # A resume that started no agent here or in another window leaves no one to give it back.
+        if not no_launch and not adopted and not ctx.meta.get(agents.HANDED):
+            system_doc.release(existing)
         return
     if slug:
         raise click.ClickException(
@@ -473,7 +479,16 @@ def factory_run(
     )
     if chosen:
         data = {**data, **(chosen.get("fixed") or {})}
-    ctx.meta[agents.AGENT] = agent or agents.DEFAULT
+    slug_answer = data.get("slug")
+    reused = (
+        _recorded(slug_answer)
+        if isinstance(slug_answer, str) and factory_spec.SLUG.match(slug_answer)
+        else None
+    )
+    if reused is not None:
+        agents.refuse_other(reused, agent)
+    ctx.meta[agents.AGENT] = agent
+    ctx.meta[agents.NEW_SYSTEM] = reused is None
     ctx.meta[agents.HERE] = here
     ctx.meta[agents.NEW_REPO] = any(
         f.get("type") == "repository"
@@ -603,6 +618,7 @@ def factory_draft(
         argv = [
             "copilot",
             "--allow-all",
+            "--no-auto-update",
             "--session-id" if new else f"--resume={session}",
             *([session] if new else []),
             *(["-i", text] if text else []),

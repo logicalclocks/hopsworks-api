@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import subprocess
 
 import click
@@ -61,10 +62,15 @@ def test_argv():
     assert agents.argv("copilot", "/hops-build churn") == [
         "copilot",
         "--allow-all",
+        "--no-auto-update",
         "-i",
         "/hops-build churn",
     ]
-    assert agents.argv("copilot", None) == ["copilot", "--allow-all"]
+    assert agents.argv("copilot", None) == [
+        "copilot",
+        "--allow-all",
+        "--no-auto-update",
+    ]
 
 
 def test_copilot_trusts_only_directories_the_platform_made(tmp_path, monkeypatch):
@@ -101,10 +107,11 @@ def test_a_failed_start_gives_the_new_lease_back(tmp_path, monkeypatch):
     monkeypatch.setattr(agents.shutil, "which", lambda name: f"/usr/bin/{name}")
     cwd = os.getcwd()
 
-    def fail(*_):
+    def fail(*_, **__):
         raise OSError("exec failed")
 
-    monkeypatch.setattr(agents.os, "execvpe", fail)
+    # A leased start runs the agent as a child.
+    monkeypatch.setattr(agents.subprocess, "run", fail)
     try:
         with pytest.raises(OSError):
             agents.start(target, "claude", "/hops-build churn", lease=True, here=True)
@@ -113,7 +120,27 @@ def test_a_failed_start_gives_the_new_lease_back(tmp_path, monkeypatch):
     assert system_doc.lease(target) is None
 
 
-def test_start_runs_the_agent_with_the_lease(tmp_path, monkeypatch):
+def test_a_leased_start_here_gives_the_lease_back_when_the_agent_exits(
+    tmp_path, monkeypatch, agents_started
+):
+    target = _system(tmp_path)
+    monkeypatch.delenv(system_doc.TOKEN_ENV, raising=False)
+    monkeypatch.delenv("TMUX", raising=False)
+    monkeypatch.setattr(agents.shutil, "which", lambda name: f"/usr/bin/{name}")
+    cwd = os.getcwd()
+    try:
+        with pytest.raises(SystemExit) as exited:
+            agents.start(target, "claude", "/hops-build churn", lease=True, here=True)
+    finally:
+        os.chdir(cwd)
+    assert exited.value.code == 0
+    [(argv, env, held)] = agents_started
+    assert argv == ["claude", "/hops-build churn"]
+    assert env[system_doc.TOKEN_ENV] == held["token"]
+    assert system_doc.lease(target) is None
+
+
+def test_start_hands_the_lease_to_a_new_window(tmp_path, monkeypatch):
     target = _system(tmp_path, "copilot")
     monkeypatch.delenv(system_doc.TOKEN_ENV, raising=False)
     monkeypatch.setenv("TMUX", "/tmp/tmux-1/default,1,0")
@@ -124,9 +151,17 @@ def test_start_runs_the_agent_with_the_lease(tmp_path, monkeypatch):
     held = system_doc.lease(target)
     assert held is not None
     assert ran[0][:6] == ["tmux", "new-window", "-n", "churn", "-c", str(target)]
-    line = ran[0][6]
-    assert f"{system_doc.TOKEN_ENV}={held['token']}" in line
-    assert "copilot --allow-all -i '/hops-build churn'" in line
+    assert shlex.split(ran[0][6]) == [
+        "env",
+        f"{system_doc.TOKEN_ENV}={held['token']}",
+        "/usr/bin/hops",
+        "factory",
+        "launch",
+        "--dir",
+        str(target),
+        "--",
+        "/hops-build churn",
+    ]
 
 
 def test_another_builders_lease_refuses_before_starting(tmp_path, monkeypatch):
@@ -151,7 +186,7 @@ def test_trust_covers_a_layer_inside_a_built_repository(tmp_path, monkeypatch):
 
 
 def test_an_inherited_allow_all_does_not_trust_a_users_repository(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, agents_started
 ):
     home = tmp_path / "home"
     cloned = home / "their-repo"
@@ -160,14 +195,15 @@ def test_an_inherited_allow_all_does_not_trust_a_users_repository(
     monkeypatch.setenv("COPILOT_ALLOW_ALL", "true")
     monkeypatch.delenv(system_doc.TOKEN_ENV, raising=False)
     monkeypatch.setattr(agents.shutil, "which", lambda name: f"/usr/bin/{name}")
-    ran = []
-    monkeypatch.setattr(agents.os, "execvpe", lambda name, argv, env: ran.append(env))
     cwd = os.getcwd()
     try:
-        agents.start(cloned, "copilot", "hi", lease=False, here=True)
+        # With no lease the agent replaces this process.
+        with pytest.raises(SystemExit):
+            agents.start(cloned, "copilot", "hi", lease=False, here=True)
     finally:
         os.chdir(cwd)
-    assert "COPILOT_ALLOW_ALL" not in ran[0]
+    [(_, env, _)] = agents_started
+    assert "COPILOT_ALLOW_ALL" not in env
 
 
 # The real check, taken at import: the CLI conftest replaces it in every test.

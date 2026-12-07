@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 import subprocess
 
 import pytest
@@ -55,19 +56,48 @@ def _answers(tmp_path, name):
     return answers(tmp_path, slug=name, example=name)
 
 
-def test_a_system_is_resumed_with_its_own_agent(tmp_path, monkeypatch, quiet):  # noqa: F811
+def test_a_system_is_resumed_with_its_own_agent(
+    tmp_path,
+    monkeypatch,
+    quiet,  # noqa: F811
+    agents_started,
+):
     monkeypatch.setenv("HOPSFS_USER_HOME_DIR", str(tmp_path))
     assert _example(tmp_path, monkeypatch, ["1"], "churn-example").exit_code == 0
-    agents.record(tmp_path / "churn-example", "copilot")
+    target = tmp_path / "churn-example"
+    agents.record(target, "copilot")
     windows = _windows(monkeypatch)
     done = CliRunner().invoke(cli, ["factory", "run", "ml-test", "churn-example"])
     assert done.exit_code == 0, done.output
     [window] = windows
-    lease = system_doc.lease(tmp_path / "churn-example")
-    assert window[-1] == (
-        f"env {system_doc.TOKEN_ENV}={lease['token']} COPILOT_ALLOW_ALL=true "
-        "copilot --allow-all -i '/hops-build churn-example'"
-    )
+    lease = system_doc.lease(target)
+    line = shlex.split(window[-1])
+    assert line == [
+        "env",
+        f"{system_doc.TOKEN_ENV}={lease['token']}",
+        "/usr/bin/hops",
+        "factory",
+        "launch",
+        "--dir",
+        str(target),
+        "--",
+        "/hops-build churn-example",
+    ]
+    # The window's launch opens the system's own agent under the lease it was handed.
+    monkeypatch.setenv(system_doc.TOKEN_ENV, lease["token"])
+    launched = CliRunner().invoke(cli, line[3:])
+    monkeypatch.chdir(tmp_path)
+    assert launched.exit_code == 0, launched.output
+    [(argv, env, _)] = agents_started
+    assert argv == [
+        "copilot",
+        "--allow-all",
+        "--no-auto-update",
+        "-i",
+        "/hops-build churn-example",
+    ]
+    assert env["COPILOT_ALLOW_ALL"] == "true"
+    assert env[system_doc.TOKEN_ENV] == lease["token"]
 
 
 def test_a_legacy_system_refuses_another_agent(tmp_path, monkeypatch, quiet):  # noqa: F811
@@ -83,31 +113,32 @@ def test_a_legacy_system_refuses_another_agent(tmp_path, monkeypatch, quiet):  #
     assert "built with Claude Code" in done.output
 
 
-def test_here_runs_the_agent_in_this_process(tmp_path, monkeypatch, quiet):  # noqa: F811
+def test_here_runs_the_agent_in_this_process(
+    tmp_path,
+    monkeypatch,
+    quiet,  # noqa: F811
+    agents_started,
+):
     assert _example(tmp_path, monkeypatch, ["1"], "churn-example").exit_code == 0
     windows = _windows(monkeypatch)
-    ran = []
-    monkeypatch.setattr(
-        agents.os, "execvpe", lambda name, argv, env: ran.append((argv, env))
-    )
     done = CliRunner().invoke(
         cli, ["factory", "run", "ml-test", "churn-example", "--here"]
     )
     monkeypatch.chdir(tmp_path)
     assert done.exit_code == 0, done.output
     assert windows == []
-    [(argv, env)] = ran
+    [(argv, env, held)] = agents_started
     assert argv == ["claude", "/hops-build churn-example"]
-    assert (
-        env[system_doc.TOKEN_ENV]
-        == system_doc.lease(tmp_path / "churn-example")["token"]
-    )
+    assert env[system_doc.TOKEN_ENV] == held["token"]
+    # Given back when the agent exits.
+    assert system_doc.lease(tmp_path / "churn-example") is None
 
 
 def test_a_change_waits_for_the_lease_before_writing(tmp_path, monkeypatch, quiet):  # noqa: F811
     assert _example(tmp_path, monkeypatch, ["1"], "churn-example").exit_code == 0
     target = tmp_path / "churn-example"
     monkeypatch.delenv(system_doc.TOKEN_ENV, raising=False)
+    monkeypatch.setattr(agents.shutil, "which", lambda name: f"/usr/bin/{name}")
     system_doc.acquire(target)
     before = (target / "system.yaml").read_text(encoding="utf-8")
     answers = tmp_path / "change.json"
@@ -144,40 +175,47 @@ def _system(tmp_path, agent):
 
 
 def _launch(monkeypatch, *args):
-    ran = []
+    """`hops factory launch ARGS`; the agents it starts are in the `agents_started` fixture."""
     monkeypatch.delenv(system_doc.TOKEN_ENV, raising=False)
     monkeypatch.setattr(agents.shutil, "which", lambda name: f"/usr/bin/{name}")
-    monkeypatch.setattr(
-        agents.os, "execvpe", lambda name, argv, env: ran.append((argv, env))
-    )
-    done = CliRunner().invoke(cli, ["factory", "launch", *args])
-    return done, ran
+    return CliRunner().invoke(cli, ["factory", "launch", *args])
 
 
-def test_launch_opens_the_systems_agent_on_the_prompt(tmp_path, monkeypatch):
+def test_launch_opens_the_systems_agent_on_the_prompt(
+    tmp_path, monkeypatch, agents_started
+):
     target = _system(tmp_path, "copilot")
     prompt = tmp_path / "prompt.md"
     prompt.write_text("Why did the training job fail?\n", encoding="utf-8")
-    done, ran = _launch(monkeypatch, "--dir", str(target), "--prompt-file", str(prompt))
+    done = _launch(monkeypatch, "--dir", str(target), "--prompt-file", str(prompt))
     monkeypatch.chdir(tmp_path)
     assert done.exit_code == 0, done.output
-    [(argv, env)] = ran
-    assert argv == ["copilot", "--allow-all", "-i", "Why did the training job fail?"]
-    assert env[system_doc.TOKEN_ENV] == system_doc.lease(target)["token"]
-
-
-def test_launch_refuses_another_agent_for_a_system(tmp_path, monkeypatch):
-    target = _system(tmp_path, "copilot")
-    done, ran = _launch(
-        monkeypatch, "--dir", str(target), "--agent", "claude", "--", "/hops-build"
-    )
-    assert done.exit_code != 0
-    assert ran == []
+    [(argv, env, held)] = agents_started
+    assert argv == [
+        "copilot",
+        "--allow-all",
+        "--no-auto-update",
+        "-i",
+        "Why did the training job fail?",
+    ]
+    assert env[system_doc.TOKEN_ENV] == held["token"]
     assert system_doc.lease(target) is None
 
 
-def test_launch_outside_a_system_takes_no_lease(tmp_path, monkeypatch):
-    done, ran = _launch(
+def test_launch_refuses_another_agent_for_a_system(
+    tmp_path, monkeypatch, agents_started
+):
+    target = _system(tmp_path, "copilot")
+    done = _launch(
+        monkeypatch, "--dir", str(target), "--agent", "claude", "--", "/hops-build"
+    )
+    assert done.exit_code != 0
+    assert agents_started == []
+    assert system_doc.lease(target) is None
+
+
+def test_launch_outside_a_system_takes_no_lease(tmp_path, monkeypatch, agents_started):
+    done = _launch(
         monkeypatch,
         "--dir",
         str(tmp_path),
@@ -189,8 +227,8 @@ def test_launch_outside_a_system_takes_no_lease(tmp_path, monkeypatch):
     )
     monkeypatch.chdir(tmp_path)
     assert done.exit_code == 0, done.output
-    [(argv, env)] = ran
-    assert argv == ["copilot", "--allow-all", "-i", "look around"]
+    [(argv, env, _)] = agents_started
+    assert argv == ["copilot", "--allow-all", "--no-auto-update", "-i", "look around"]
     assert system_doc.TOKEN_ENV not in env
 
 
@@ -362,6 +400,7 @@ def test_a_copilot_draft_gets_its_instructions_as_agents_md(tmp_path, monkeypatc
     assert argv == [
         "copilot",
         "--allow-all",
+        "--no-auto-update",
         "--session-id",
         session,
         "-i",
@@ -373,7 +412,12 @@ def test_a_copilot_draft_gets_its_instructions_as_agents_md(tmp_path, monkeypatc
     state.mkdir(parents=True)
     again, _, ran = _draft(tmp_path, monkeypatch)
     assert again.exit_code == 0, again.output
-    assert ran[0][0] == ["copilot", "--allow-all", f"--resume={session}"]
+    assert ran[0][0] == [
+        "copilot",
+        "--allow-all",
+        "--no-auto-update",
+        f"--resume={session}",
+    ]
 
 
 def test_another_agent_starts_a_new_draft_session(tmp_path, monkeypatch):
@@ -383,7 +427,12 @@ def test_another_agent_starts_a_new_draft_session(tmp_path, monkeypatch):
         tmp_path, monkeypatch, "--agent", "copilot", "--kickoff", "Hi."
     )
     assert switched.exit_code == 0, switched.output
-    assert ran[0][0][:3] == ["copilot", "--allow-all", "--session-id"]
+    assert ran[0][0][:4] == [
+        "copilot",
+        "--allow-all",
+        "--no-auto-update",
+        "--session-id",
+    ]
     assert (draft / ".agent").read_text(encoding="utf-8").strip() == "copilot"
 
 
@@ -401,6 +450,7 @@ def test_a_new_repository_answer_is_the_go_ahead_to_create_it(
     quiet,  # noqa: F811
     repo,
     confirmed,
+    agents_started,
 ):
     from hopsworks.cli import session
     from hopsworks_common.core import factory_api
@@ -426,10 +476,6 @@ def test_a_new_repository_answer_is_the_go_ahead_to_create_it(
     )
     monkeypatch.setattr(session, "get_project", lambda ctx: None)
     _windows(monkeypatch)
-    ran = []
-    monkeypatch.setattr(
-        agents.os, "execvpe", lambda name, argv, env: ran.append((argv, env))
-    )
     answers = tmp_path.parent / f"{tmp_path.name}-answers.json"
     answers.write_text(
         json.dumps({"slug": "churn-example", "example": "churn-example", "repo": repo}),
@@ -441,6 +487,47 @@ def test_a_new_repository_answer_is_the_go_ahead_to_create_it(
     )
     monkeypatch.chdir(tmp_path)
     assert done.exit_code == 0, done.output
-    [(argv, _)] = ran
+    [(argv, _, _)] = agents_started
     go_ahead = agents.with_repo_go_ahead("/hops-build churn-example", "churn-example")
     assert argv == ["claude", go_ahead if confirmed else "/hops-build churn-example"]
+
+
+def test_a_create_that_finds_the_system_keeps_its_agent(tmp_path, monkeypatch, quiet):  # noqa: F811
+    path = _answers(tmp_path, "recs-example")
+    first = _run(tmp_path, monkeypatch, ["1"], "--agent", "copilot", "--answers", path)
+    assert first.exit_code == 0, first.output
+    target = tmp_path / "recs-example"
+    # A retry with no --agent resumes it with its own.
+    again = _run(tmp_path, monkeypatch, ["1"], "--answers", path)
+    assert again.exit_code == 0, again.output
+    assert _doc(target)["system"]["agent"] == "copilot"
+    other = _run(tmp_path, monkeypatch, ["1"], "--agent", "claude", "--answers", path)
+    assert other.exit_code != 0
+    assert "built with GitHub Copilot" in other.output
+    assert _doc(target)["system"]["agent"] == "copilot"
+    # A system recorded before agents could be chosen is Claude Code's.
+    doc = _doc(target)
+    del doc["system"]["agent"]
+    (target / "system.yaml").write_text(yaml.safe_dump(doc), encoding="utf-8")
+    legacy = _run(tmp_path, monkeypatch, ["1"], "--agent", "copilot", "--answers", path)
+    assert legacy.exit_code != 0
+    assert "built with Claude Code" in legacy.output
+    assert "agent" not in _doc(target)["system"]
+
+
+def test_a_resume_with_no_agent_to_start_takes_no_lease(tmp_path, monkeypatch, quiet):  # noqa: F811
+    assert _example(tmp_path, monkeypatch, ["1"], "churn-example").exit_code == 0
+    target = tmp_path / "churn-example"
+    agents.record(target, "copilot")
+    monkeypatch.delenv(system_doc.TOKEN_ENV, raising=False)
+    monkeypatch.setattr(
+        agents.shutil,
+        "which",
+        lambda name: None if name == "copilot" else f"/usr/bin/{name}",
+    )
+    done = CliRunner().invoke(
+        cli, ["factory", "run", "ml-test", "churn-example", "--here"]
+    )
+    assert done.exit_code != 0
+    assert "not installed" in done.output
+    assert system_doc.lease(target) is None
