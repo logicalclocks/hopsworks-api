@@ -440,6 +440,42 @@ class ToolResultUsedJudge:
         return _judged(self.name, self.type, self.model, raw)
 
 
+#: The image media types every provider the judge speaks to accepts.
+JUDGE_IMAGE_TYPES = ("image/png", "image/jpeg", "image/gif", "image/webp")
+#: How many images one judgement is shown, attachments first.
+MAX_JUDGE_IMAGES = 8
+
+
+def _images_for(task: Task, trial: Trial) -> tuple[list[Any], str]:
+    """The images a judge is shown, and the prompt's list saying what each is.
+
+    The task's attached pictures first, then the ones the reply returned, in
+    the order they were sent. A type no provider reads (an SVG, a TIFF) is named
+    in the list as not shown, so the judge does not grade a chart it was told
+    about and never saw as missing.
+    """
+    candidates = [("attached to the question", p) for p in task.attached] + [
+        ("returned by the agent", p) for p in trial.output_parts
+    ]
+    shown: list[Any] = []
+    lines: list[str] = []
+    for origin, part in candidates:
+        if part.type != "image":
+            continue
+        media = (part.media_type or "").split(";", 1)[0].strip().lower()
+        if media not in JUDGE_IMAGE_TYPES or not part.data:
+            lines.append(f"- (not shown: {media or 'no type'}) {part.name}, {origin}")
+            continue
+        if len(shown) >= MAX_JUDGE_IMAGES:
+            lines.append(
+                f"- (not shown: over {MAX_JUDGE_IMAGES}) {part.name}, {origin}"
+            )
+            continue
+        shown.append(part)
+        lines.append(f"- Image {len(shown)}: {part.name}, {origin}")
+    return shown, "\n".join(lines)
+
+
 class LlmJudgeEvaluator:
     """Score a trial with a model, against one criterion or several.
 
@@ -499,6 +535,9 @@ class LlmJudgeEvaluator:
                 "no trace: this judge is configured to read the tool calls",
             )
         calls, results = _tool_calls_text(trace)
+        images, listing = (
+            _images_for(task, trial) if "images" in self.config.inputs else ([], "")
+        )
         # One value, one slot. A task has a single expectation per check, and
         # passing it as both `expected` and `rubric` rendered it twice under
         # the default inputs -- once as <expected> and once as
@@ -521,10 +560,17 @@ class LlmJudgeEvaluator:
             tool_results=results,
             transcript=trial.transcript,
             subject=getattr(task, "subject", "") or "",
+            images=listing,
         )
 
         try:
-            raw = self._complete(prompt)
+            # Images only when there are some, so a completer written before
+            # judges could see them -- one taking just the prompt -- still works.
+            raw = (
+                self._complete(prompt, images=images)
+                if images
+                else self._complete(prompt)
+            )
         except Exception as err:  # noqa: BLE001 — a broken judge is not a broken agent
             log.warning("judge call failed: %s", err)
             return _judge_unusable(self.name, self.type, f"judge call failed: {err}")

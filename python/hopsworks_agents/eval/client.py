@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 from hopsworks_agents.protocol import conventions
 
+from .parts import _parts_of
 from .runner import _AGENT_REPORTED_FAILURE, AgentResponse
 
 
@@ -140,14 +141,20 @@ class HopsworksAgentClient:
         conversation_id: str | None = None,
         subject: str | None = None,
         context: dict | None = None,
+        parts: list[dict] | None = None,
     ) -> AgentResponse:
         import time
 
         # The payload is the hopsworks-agent protocol's, taken from the manifest
         # rather than configured per deployment: the SDK exists precisely so
         # every agent speaks one wire format regardless of its framework.
+        # `parts` are the task's attachments, already shaped as content parts
+        # (eval.parts._deliver), after the text as the chat panel sends them.
         payload: dict = {
-            "message": {"role": "user", "content": [{"type": "text", "text": prompt}]}
+            "message": {
+                "role": "user",
+                "content": [{"type": "text", "text": prompt}, *(parts or [])],
+            }
         }
         # Threaded so the agent's own memory sees the turns as one conversation.
         # Without it every turn is a first turn, and a suite testing whether the
@@ -247,6 +254,7 @@ class HopsworksAgentClient:
             )
         return AgentResponse(
             text=text,
+            parts=_parts_of(body),
             # The SDK reports the trace id it actually used. The runner already
             # knows it from the traceparent it sent; reading it back is what
             # catches an agent that ignored the header rather than adopting it.
@@ -289,6 +297,18 @@ class HopsworksAgentClient:
             headers={"traceparent": traceparent, "baggage": baggage},
             timeout=timeout_s,
         )
+
+    def _fetch_attachment(self, task_id: str, name: str) -> bytes:
+        """One of a task's attachments, as the backend stores it."""
+        from urllib.parse import quote
+
+        response = self._session.get(
+            f"{self._api}/agent-evals/tasks/{quote(task_id, safe='')}"
+            f"/attachments/{quote(name, safe='')}",
+            timeout=120,
+        )
+        response.raise_for_status()
+        return response.content
 
     # ── the trace ───────────────────────────────────────────────────────────
 

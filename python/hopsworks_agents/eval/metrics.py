@@ -43,6 +43,10 @@ EVALUATOR_FAMILIES: dict[str, str] = {
     "llm_judge": "final_answer",
     "pairwise": "final_answer",
     "human_review": "final_answer",
+    # What the reply carried beyond its text is part of the answer.
+    "response_part": "final_answer",
+    "file_part_contains": "final_answer",
+    "file_part_regex": "final_answer",
     "tool_call": "tool_use",
     "no_tool_error": "tool_use",
     "tool_arguments": "tool_use",

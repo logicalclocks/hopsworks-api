@@ -173,6 +173,22 @@ class ToolCall:
 
 
 @dataclass(frozen=True)
+class PartInfo:
+    """A picture, recording or file: one the task attached, or one the reply carried.
+
+    ``text`` is the bytes decoded when they are text -- a CSV, JSON, a log --
+    and ``None`` for a picture or anything else that is not.
+    """
+
+    type: str = ""
+    media_type: str = ""
+    name: str = ""
+    data: bytes = field(default=b"", repr=False)
+    text: str | None = None
+    artifact: str = ""
+
+
+@dataclass(frozen=True)
 class TrialInfo:
     """What the runner knows about the trial being graded."""
 
@@ -217,6 +233,10 @@ class CheckContext:
         trace: The raw trace as the runner assembled it, or ``None``.
         trial: What the runner knows about the trial.
         task: What it knows about the task.
+        attachments: What the task attached and the first turn carried: pictures, recordings, files.
+        output_parts: What the reply carried beyond its text, the parts of returned artifacts included.
+            Empty on live traffic, whose traces carry no parts; ``parts_captured`` says which.
+        parts_captured: Whether the reply itself was seen, so an empty ``output_parts`` means it returned none.
         params: The parameters the check was configured with, merged over its defaults.
         check_name: The name results are reported under.
     """
@@ -233,6 +253,9 @@ class CheckContext:
     task: TaskInfo = field(default_factory=TaskInfo)
     params: Mapping[str, Any] = field(default_factory=dict)
     check_name: str = ""
+    attachments: tuple[PartInfo, ...] = ()
+    output_parts: tuple[PartInfo, ...] = ()
+    parts_captured: bool = False
 
     @property
     def tool_names(self) -> list[str]:
@@ -1951,6 +1974,22 @@ def _context_for(
         ),
         params=dict(params),
         check_name=name,
+        attachments=tuple(_part_info(p) for p in getattr(task, "attached", ()) or ()),
+        output_parts=tuple(
+            _part_info(p) for p in getattr(trial, "output_parts", ()) or ()
+        ),
+        parts_captured=bool(getattr(trial, "parts_captured", False)),
+    )
+
+
+def _part_info(part: Any) -> PartInfo:
+    return PartInfo(
+        type=part.type,
+        media_type=part.media_type,
+        name=part.name,
+        data=part.data,
+        text=part._text(),
+        artifact=part.artifact,
     )
 
 

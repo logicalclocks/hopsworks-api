@@ -374,21 +374,57 @@ class Suites:
     ) -> dict[str, int]:
         """Load many tasks at once; each is ``{"inputMessages"|"question", "expectations", ...}``.
 
+        A row may carry ``"attachments": ["chart.png", ...]``, files on the local disk that the task attaches: a run sends them on the first turn as the chat panel would.
+        Such a row is added on its own rather than in the bulk import, so it is never skipped as a duplicate.
+
         Returns ``{"imported": n, "skipped": m}``.
         """
         suite_id, version = _suite_ref(suite, version)
         rows = []
+        files: list[list[str]] = []
         for task in tasks:
             row = dict(task)
             if "question" in row and "inputMessages" not in row:
                 row["inputMessages"], row["taskType"] = _messages(row.pop("question"))
+            # Local files to attach once the task exists; the import itself takes
+            # JSON only.
+            attached = row.pop("attachments", None) or []
+            if isinstance(attached, (str, Path)):
+                attached = [attached]
+            files.append([str(a) for a in attached])
             rows.append(row)
-        return (
-            self._http.post(
-                f"{EVALS}/suites/{suite_id}/tasks/import", rows, version=version
+        if not any(files):
+            return (
+                self._http.post(
+                    f"{EVALS}/suites/{suite_id}/tasks/import", rows, version=version
+                )
+                or {}
             )
-            or {}
-        )
+        # A task that attaches files is added on its own, so the file goes to the
+        # task it belongs to: the bulk import answers with counts, not ids, and
+        # skips duplicates, so its tasks cannot be matched back to their rows.
+        imported = skipped = 0
+        for row, attached in zip(rows, files, strict=True):
+            if not attached:
+                outcome = (
+                    self._http.post(
+                        f"{EVALS}/suites/{suite_id}/tasks/import",
+                        [row],
+                        version=version,
+                    )
+                    or {}
+                )
+                imported += int(outcome.get("imported") or 0)
+                skipped += int(outcome.get("skipped") or 0)
+                continue
+            created = Task.from_api(self._http.post(f"{EVALS}/tasks", row))
+            for file in attached:
+                self._client.tasks.attach(created, file)
+            self._client.tasks.add_to_suite(
+                created, suite_id, version, expectations=row.get("expectations")
+            )
+            imported += 1
+        return {"imported": imported, "skipped": skipped}
 
 
 class Tasks:
@@ -1124,6 +1160,45 @@ class Runs:
     def trials(self, run: Run | str) -> list[Trial]:
         run_id = run.run_id if isinstance(run, Run) else run
         return Trial.list_from_api(self._http.get(f"{EVALS}/runs/{run_id}/trials"))
+
+    @public
+    def output_part(self, trial: Trial, part: int | str | dict[str, Any] = 0) -> bytes:
+        """The bytes of a picture, recording or file the agent returned in a trial.
+
+            trial = next(t for t in run.trials() if t.output_parts)
+            png = agents.runs.output_part(trial, "chart.png")
+
+        `part` is an index into `trial.output_parts`, a part's name, or the part itself.
+        The run keeps a part's bytes up to 10 MB; one it did not keep has no `path` and raises.
+
+        Raises:
+            ValueError: The trial has no such part, or the run did not keep its bytes.
+        """
+        parts = trial.output_parts or []
+        if isinstance(part, dict):
+            chosen = part
+        elif isinstance(part, int):
+            if not 0 <= part < len(parts):
+                raise ValueError(
+                    f"trial {trial.trial_id} has {len(parts)} output parts"
+                )
+            chosen = parts[part]
+        else:
+            chosen = next((p for p in parts if p.get("name") == part), None)
+            if chosen is None:
+                raise ValueError(
+                    f"trial {trial.trial_id} returned no part named {part!r}; it returned "
+                    f"{[p.get('name') for p in parts]}"
+                )
+        path = chosen.get("path")
+        if not path:
+            raise ValueError(
+                f"the run did not keep the bytes of {chosen.get('name')!r} (too large, or "
+                "the write failed); its type and size are all there is"
+            )
+        return self._http.request(
+            "GET", f"{EVALS}/runs/{trial.run_id}/outputs/{path}", raw=True
+        )
 
     @public
     def results(

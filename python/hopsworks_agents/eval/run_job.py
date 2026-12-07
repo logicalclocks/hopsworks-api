@@ -161,6 +161,11 @@ def _to_suite(run: dict[str, Any], tasks: list[dict[str, Any]]) -> Suite:
                 category=t.get("category") or "",
                 subject=t.get("subject") or "",
                 context=_context(t.get("context")),
+                attachments=[
+                    a
+                    for a in (t.get("attachments") or [])
+                    if isinstance(a, dict) and a.get("name")
+                ],
             )
             for t in tasks
         ],
@@ -246,6 +251,13 @@ def _trial_rows(trials: Sequence[Any], now: datetime) -> list[dict[str, Any]]:
             "output_tokens": t.output_tokens or 0,
             "estimated_cost": t.estimated_cost,
             "final_output": t.final_output,
+            # Without the bytes: those are files under the run's folder, and
+            # each part's `path` says where.
+            "output_parts": (
+                json.dumps([part._row() for part in t.output_parts])
+                if t.output_parts
+                else ""
+            ),
             "error_type": t.error_type,
             "error_message": t.error_message,
             "created_at": now,
@@ -355,7 +367,89 @@ def _insert_online(feature_store: Any, name: str, rows: Sequence[Any]) -> None:
             "Hopsworks provisions it when a run is started -- check the server log for why "
             "that failed"
         )
-    _write_online(feature_store, group, _match_schema(group, pd.DataFrame(rows)))
+    frame = _without_undeclared(group, pd.DataFrame(rows))
+    _write_online(feature_store, group, _match_schema(group, frame))
+
+
+#: Columns added after the feature groups were first created. A project whose
+#: group predates one does not get it -- a group that holds data is never
+#: dropped to add a column -- so the rows are written without it there rather
+#: than refused.
+_LATER_COLUMNS = frozenset({"output_parts"})
+
+
+def _without_undeclared(group: Any, frame: Any) -> Any:
+    declared = {
+        getattr(f, "name", None) for f in getattr(group, "features", None) or []
+    }
+    if not declared:
+        return frame
+    missing = [c for c in _LATER_COLUMNS if c in frame.columns and c not in declared]
+    if missing:
+        log.info(
+            "%s has no %s column (created before it existed); written without it",
+            getattr(group, "name", "the feature group"),
+            ", ".join(missing),
+        )
+        frame = frame.drop(columns=missing)
+    return frame
+
+
+def _store_output_parts(
+    dataset_api: Any, project_name: str, run_id: str, trials: Sequence[Any]
+) -> None:
+    """Write the bytes of what each trial's reply returned, for the run's page to show.
+
+    Under ``Resources/agent_evals/runs/<run>/outputs/<trial>/``, one file per
+    part, and the part's ``path`` set to where it went. Best effort: a part
+    that cannot be written -- too large, a filesystem refusal -- keeps no path,
+    and its trial is graded and recorded all the same, because the picture is
+    evidence for a person and the verdict was reached without it.
+    """
+    import tempfile
+    from pathlib import Path
+
+    from .parts import MAX_STORED_BYTES, _segment, _trial_dir
+
+    pending = [t for t in trials if any(p.data and not p.path for p in t.output_parts)]
+    if not pending or dataset_api is None:
+        return
+    root = (
+        f"/Projects/{project_name}/Resources/agent_evals/runs/"
+        f"{_segment(run_id, 'run')}/outputs"
+    )
+    for trial in pending:
+        folder = _trial_dir(trial.task_id, trial.task_version, trial.trial_index)
+        try:
+            dataset_api.mkdir(f"{root}/{folder}")
+        except Exception as err:  # noqa: BLE001 -- it may exist; the upload says if not
+            log.debug("mkdir %s/%s: %s", root, folder, err)
+        for index, part in enumerate(trial.output_parts):
+            if not part.data or part.path:
+                continue
+            if len(part.data) > MAX_STORED_BYTES:
+                log.info(
+                    "not storing %s of trial %s: %d bytes is over %d",
+                    part.name,
+                    trial.trial_id,
+                    len(part.data),
+                    MAX_STORED_BYTES,
+                )
+                continue
+            file_name = f"{index + 1}-{_segment(part.name)}"
+            try:
+                with tempfile.TemporaryDirectory() as scratch:
+                    local = Path(scratch) / file_name
+                    local.write_bytes(part.data)
+                    dataset_api.upload(str(local), f"{root}/{folder}", overwrite=True)
+                part.path = f"{folder}/{file_name}"
+            except Exception:  # noqa: BLE001 -- see the docstring
+                log.warning(
+                    "could not store %s of trial %s",
+                    part.name,
+                    trial.trial_id,
+                    exc_info=True,
+                )
 
 
 # What pandas infers, against what a feature group declares. Two dtypes per
@@ -506,8 +600,16 @@ def _execute(run_id: str, session, base: str, project, host: str, args) -> bool:
         # The ids are remembered so the final write does not append them twice.
         written: set[str] = set()
         store = project.get_feature_store()
+        try:
+            outputs_api = project.get_dataset_api()
+        except Exception:  # noqa: BLE001 -- then output parts are not stored
+            outputs_api = None
+
+        def keep_parts(trials: list) -> None:
+            _store_output_parts(outputs_api, project.name, run_id, trials)
 
         def record(finished: list) -> None:
+            keep_parts(finished)
             _write_trials(store, finished)
             written.update(t.trial_id for t in finished)
 
@@ -572,6 +674,7 @@ def _execute(run_id: str, session, base: str, project, host: str, args) -> bool:
             ),
             on_progress=record,
         )
+        keep_parts([t for t in result.trials if t.trial_id not in written])
         _write_results(store, result, run, tasks, already_written=written)
         report(result.status)
         log.info("run %s finished: %s", run_id, result.status)

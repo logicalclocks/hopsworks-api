@@ -94,6 +94,13 @@ class Task:
     subject: str = ""
     #: The request ``context`` the client sent, replayed as sent.
     context: dict[str, Any] = field(default_factory=dict)
+    #: What the task attaches -- a picture, a recording, a file -- as the backend
+    #: lists it: ``name``, ``mimeType`` and ``size``. The runner fetches the bytes
+    #: once per run into :attr:`attached` and sends them on the first user turn.
+    attachments: list[dict[str, Any]] = field(default_factory=list)
+    #: The attachments' bytes, once fetched: what the first turn carries and what
+    #: a judge shown images sees. Empty until the runner has read them.
+    attached: list[Part] = field(default_factory=list)
 
     def _expects_text(self, name: str) -> str:
         """What this task expects of the named check, as written."""
@@ -205,6 +212,83 @@ class Task:
         return turns[0] if turns else ""
 
 
+@dataclass
+class Part:
+    """A non-text part of a message: something attached to a task, or returned by the agent.
+
+    The bytes are kept in memory for grading only. What is stored with a trial is
+    the rest -- type, media type, name, size and where the bytes were written --
+    because a run's rows are read back over SQL and an image does not belong in
+    a feature group.
+    """
+
+    type: str
+    media_type: str = ""
+    name: str = ""
+    data: bytes = field(default=b"", repr=False)
+    size: int = 0
+    #: Where the bytes were stored, relative to the run's outputs folder; empty
+    #: when they were not stored (too large, or the write failed).
+    path: str = ""
+    #: The artifact this part came from, when the agent returned it as one.
+    artifact: str = ""
+    #: The address of a part the agent gave by reference rather than inline.
+    url: str = ""
+
+    def _text(self) -> str | None:
+        """The bytes as text, or None when they are not text.
+
+        A file part is text when its media type says so or its bytes decode as
+        UTF-8 without a NUL: an agent that returns a CSV as
+        ``application/octet-stream`` still returned a CSV.
+        """
+        if not self.data:
+            return "" if self.type == "file" and _textual(self.media_type) else None
+        if _textual(self.media_type):
+            return self.data.decode("utf-8", errors="replace")
+        try:
+            text = self.data.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+        return None if "\x00" in text else text
+
+    def _row(self) -> dict[str, Any]:
+        """What is stored of this part: everything but the bytes."""
+        row: dict[str, Any] = {
+            "type": self.type,
+            "media_type": self.media_type,
+            "name": self.name,
+            "size": self.size or len(self.data),
+        }
+        for key in ("path", "artifact", "url"):
+            value = getattr(self, key)
+            if value:
+                row[key] = value
+        return row
+
+
+_TEXT_MEDIA_TYPES = (
+    "application/json",
+    "application/x-ndjson",
+    "application/jsonl",
+    "application/xml",
+    "application/yaml",
+    "application/x-yaml",
+    "application/sql",
+    "application/csv",
+)
+
+
+def _textual(media_type: str) -> bool:
+    """Whether a media type names text."""
+    essence = (media_type or "").split(";", 1)[0].strip().lower()
+    return (
+        essence.startswith("text/")
+        or essence in _TEXT_MEDIA_TYPES
+        or (essence.endswith(("+json", "+xml")))
+    )
+
+
 class PassPolicy(str, Enum):
     """How a trial's evaluators combine into one verdict.
 
@@ -313,6 +397,14 @@ class Trial:
     input_tokens: int | None = None
     output_tokens: int | None = None
     estimated_cost: float | None = None
+    #: What the agent's last reply carried beyond its text: images, audio, files,
+    #: and the parts of any artifacts it returned. Graded by the part checks and
+    #: stored, without the bytes, in the trial's ``output_parts`` column.
+    output_parts: list[Part] = field(default_factory=list)
+    #: Whether this trial saw the reply itself, parts and all. False for a trial
+    #: read back from a trace -- a monitor's -- since traces carry no parts: a
+    #: part check there has nothing to look at and is ungradable, not failed.
+    parts_captured: bool = False
     started_at: datetime = field(default_factory=lambda: datetime.now(tz=timezone.utc))
     completed_at: datetime | None = None
 

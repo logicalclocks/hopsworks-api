@@ -205,6 +205,10 @@ class Task(ApiModel):
     #: The request ``context`` replayed with it, as the JSON text the API keeps;
     #: :attr:`request_context` is the same as a dict.
     context: str | None = None
+    #: What the task attaches, as ``{"name", "mimeType", "size"}``; a run sends
+    #: them on the first turn as the chat panel would. ``task.attachment(name)``
+    #: reads one back.
+    attachments: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def messages(self) -> list[dict[str, Any]]:
@@ -276,6 +280,11 @@ class Trial(ApiModel):
     input_tokens: int | None = None
     output_tokens: int | None = None
     estimated_cost: float | None = None
+    #: What the reply carried beyond its text -- pictures, recordings, files,
+    #: artifacts -- as ``{"type", "mediaType", "name", "size", "path"}``.
+    #: ``agents.runs.output_part(trial, part)`` reads one's bytes, when ``path``
+    #: says the run kept them.
+    output_parts: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def passed(self) -> bool:

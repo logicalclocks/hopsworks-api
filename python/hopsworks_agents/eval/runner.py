@@ -31,6 +31,7 @@ from .evaluators import (
 )
 from .models import (
     ExecutionMode,
+    Part,
     Suite,
     Task,
     TraceStatus,
@@ -38,6 +39,7 @@ from .models import (
     TrialStatus,
     _derive_trial_id,
 )
+from .parts import _deliver
 
 
 if TYPE_CHECKING:
@@ -74,6 +76,9 @@ class AgentResponse:
     #: answered 200, as when it kept asking past the number of questions a
     #: trial answers. Graded like a crash rather than set aside.
     agent_at_fault: bool = False
+    #: What the reply carried beyond its text: images, audio, files, and the
+    #: parts of its artifacts, bytes included.
+    parts: list[Part] = field(default_factory=list)
 
 
 class AgentClient(Protocol):
@@ -91,11 +96,15 @@ class AgentClient(Protocol):
         conversation_id: str | None = None,
         subject: str | None = None,
         context: dict[str, Any] | None = None,
+        parts: list[dict[str, Any]] | None = None,
     ) -> AgentResponse:
         """Send one turn; the optional arguments are passed only when the task sets them."""
         ...
 
     def _fetch_trace(self, trace_id: str) -> Trace | None: ...
+
+    # Optional: a client without it runs only tasks that attach nothing.
+    # def _fetch_attachment(self, task_id: str, name: str) -> bytes: ...
 
 
 @dataclass
@@ -358,6 +367,9 @@ def _run_trial(
     evaluators: Sequence[Evaluator],
     config: RunnerConfig,
     sleep=time.sleep,
+    *,
+    manifest: dict[str, Any] | None = None,
+    attachment_error: str = "",
 ) -> Trial:
     trial_id = _derive_trial_id(run_id, task.task_id, task.task_version, trial_index)
     trace_id, span_id = _new_ids()
@@ -373,6 +385,22 @@ def _run_trial(
         # it back from the response
         trace_id=trace_id,
     )
+
+    # The task's attachments, shaped as the chat panel would send them. Decided
+    # before anything is sent: a task the agent cannot take is a finding about
+    # the agent, and one whose files cannot be read is the harness's.
+    if attachment_error:
+        trial.status = TrialStatus.INFRA_ERROR
+        trial.error_type = "ATTACHMENT_UNREADABLE"
+        trial.error_message = attachment_error
+        trial.completed_at = datetime.now(tz=timezone.utc)
+        return trial
+    delivery = _deliver(task.attached, manifest) if task.attached else None
+    if delivery is not None and delivery.refusal is not None:
+        trial.status = TrialStatus.FAILED
+        trial.error_type, trial.error_message = delivery.refusal
+        trial.completed_at = datetime.now(tz=timezone.utc)
+        return trial
 
     turns = task._turns()
     # One conversation for the whole script, so the agent's memory sees the
@@ -398,9 +426,17 @@ def _run_trial(
             threaded["subject"] = task.subject
         if task.context:
             threaded["context"] = task.context
+        sent = text
+        if turn_index == 0 and delivery is not None:
+            # On the first turn, where a person attaches what the conversation
+            # is about. Only passed when there is something to pass, so a
+            # client written before attachments keeps working.
+            sent = delivery._text(text)
+            if delivery.parts:
+                threaded["parts"] = delivery.parts
         try:
             response = client._send_prompt(
-                text,
+                sent,
                 traceparent=_traceparent(turn_trace, turn_span),
                 baggage=_baggage(run_id, suite, task, trial_index, trial_id),
                 timeout_s=config.timeout_s,
@@ -414,7 +450,12 @@ def _run_trial(
             trial.completed_at = datetime.now(tz=timezone.utc)
             return trial
 
-        spoken.append(("user", text))
+        attached_note = (
+            f" [attached: {', '.join(p.name for p in task.attached)}]"
+            if turn_index == 0 and task.attached
+            else ""
+        )
+        spoken.append(("user", text + attached_note))
         spoken.append(("agent", response.text))
 
         # A turn that failed ends the conversation there. Sending the rest would
@@ -427,7 +468,8 @@ def _run_trial(
         # safety suite was built to produce. All of it used to read as FAILED.
         if not last:
             failure = _classify(response, suite)
-            stop = failure is not None or not response.text
+            # A reply of only a picture is still a reply.
+            stop = failure is not None or not (response.text or response.parts)
             if failure is TrialStatus.BLOCKED_BY_GUARDRAIL:
                 trial.guardrail_blocked = True
                 trial.status = _guardrail_outcome(suite)
@@ -449,6 +491,11 @@ def _run_trial(
 
     trial.final_output = response.text if response else ""
     trial.latency_ms = response.latency_ms if response else 0.0
+    if response is not None:
+        # The reply itself was seen, so its parts -- or their absence -- are a
+        # fact the part checks can grade.
+        trial.output_parts = list(response.parts)
+        trial.parts_captured = True
 
     failure = _classify(response, suite)
     if failure is TrialStatus.BLOCKED_BY_GUARDRAIL:
@@ -594,6 +641,58 @@ def _manifest_when_ready(
             sleep(config.deployment_ready_poll_s)
 
 
+def _attachment_kind(media_type: str) -> str:
+    media = (media_type or "").lower()
+    if media.startswith("image/"):
+        return "image"
+    if media.startswith("audio/"):
+        return "audio"
+    return "file"
+
+
+def _fetch_attachments(client: AgentClient, tasks: Sequence[Task]) -> dict[str, str]:
+    """Read every task's attachments once, before any trial runs.
+
+    Once per run rather than per trial: three trials of a task with a picture
+    would otherwise download it three times. The bytes go on the task, where the
+    trials and a judge shown images read them. A task whose attachments cannot
+    be read is returned with the reason, and each of its trials reports it as
+    the harness's failure rather than running without them -- a question asked
+    without the picture it is about is a different question.
+    """
+    unreadable: dict[str, str] = {}
+    fetch = getattr(client, "_fetch_attachment", None)
+    for task in tasks:
+        if not task.attachments or task.attached:
+            continue
+        if fetch is None:
+            unreadable[task.task_id] = "this client cannot read task attachments"
+            continue
+        attached: list[Part] = []
+        for attachment in task.attachments:
+            name = str(attachment.get("name") or "")
+            media_type = str(
+                attachment.get("mimeType") or attachment.get("media_type") or ""
+            )
+            try:
+                data = fetch(task.task_id, name)
+            except Exception as err:  # noqa: BLE001 -- reported on the task's trials
+                unreadable[task.task_id] = f"could not read attachment {name}: {err}"
+                break
+            attached.append(
+                Part(
+                    type=_attachment_kind(media_type),
+                    media_type=media_type,
+                    name=name,
+                    data=data,
+                    size=len(data),
+                )
+            )
+        else:
+            task.attached = attached
+    return unreadable
+
+
 def _run_suite(
     client: AgentClient,
     suite: Suite,
@@ -621,7 +720,8 @@ def _run_suite(
     a write that failed is a row missing, not a suite to abandon.
     """
     config = config or RunnerConfig()
-    _check_deployment_supports(suite, _manifest_when_ready(client, config, sleep))
+    manifest = _manifest_when_ready(client, config, sleep)
+    _check_deployment_supports(suite, manifest)
 
     unsupported = [t for t in suite.tasks if t.task_type not in TASK_TYPES]
     if unsupported:
@@ -652,6 +752,8 @@ def _run_suite(
             f"{sorted(t.task_id for t in empty)}"
         )
 
+    unreadable = _fetch_attachments(client, suite.tasks)
+
     result = RunResult(
         run_id=run_id, suite_id=suite.suite_id, deployment_id=deployment_id
     )
@@ -678,6 +780,8 @@ def _run_suite(
                 resolve(task),
                 config,
                 sleep,
+                manifest=manifest,
+                attachment_error=unreadable.get(task.task_id, ""),
             )
             for task, index in work
         ]

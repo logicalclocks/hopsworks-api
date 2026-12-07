@@ -1,0 +1,733 @@
+"""Multimodal evaluation: attachments reach the agent, and what it returns beyond text is graded.
+
+The delivery rules are the chat panel's, so these tests pin them: a suite that
+sends a picture differently from the panel measures an agent nobody talks to.
+"""
+
+import base64
+import json
+
+import pytest
+from hopsworks_agents.eval.client import HopsworksAgentClient
+from hopsworks_agents.eval.evaluator_spec import SpecError, _evaluators_from_spec
+from hopsworks_agents.eval.evaluators import (
+    FilePartContainsEvaluator,
+    FilePartRegexEvaluator,
+    ResponsePartEvaluator,
+)
+from hopsworks_agents.eval.judge_config import JudgeConfig
+from hopsworks_agents.eval.judges import LlmJudgeEvaluator, _images_for
+from hopsworks_agents.eval.models import (
+    ExecutionMode,
+    Part,
+    Suite,
+    Task,
+    Trial,
+    TrialStatus,
+)
+from hopsworks_agents.eval.parts import (
+    ATTACHMENT_TOO_LARGE,
+    MAX_BINARY_BYTES,
+    MAX_TEXT_BYTES,
+    MODALITY_NOT_ACCEPTED,
+    _deliver,
+    _parts_of,
+    _trial_dir,
+)
+from hopsworks_agents.eval.run_job import (
+    _store_output_parts,
+    _to_suite,
+    _trial_rows,
+    _without_undeclared,
+)
+from hopsworks_agents.eval.runner import AgentResponse, _run_suite
+
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+WAV = b"RIFF" + b"\x00" * 40
+CSV = b"region,revenue\nEast,2775\nWest,1200\n"
+
+
+def manifest(*modalities, **extra):
+    hopsworks = {"trace_correlation": True, "eval_mode": True, **extra}
+    if modalities:
+        hopsworks["input_modalities"] = list(modalities)
+    return {"capabilities": {"custom": {"hopsworks": hopsworks}}}
+
+
+def part(name, media_type, data, kind=None):
+    kind = kind or (
+        "image"
+        if media_type.startswith("image/")
+        else "audio"
+        if media_type.startswith("audio/")
+        else "file"
+    )
+    return Part(type=kind, media_type=media_type, name=name, data=data, size=len(data))
+
+
+# region delivery
+
+
+class TestDelivery:
+    def test_a_picture_goes_as_an_image_part_when_the_agent_takes_images(self):
+        delivery = _deliver(
+            [part("chart.png", "image/png", PNG)], manifest("text", "image")
+        )
+        assert delivery.refusal is None
+        assert delivery.parts == [
+            {
+                "type": "image",
+                "media_type": "image/png",
+                "data": base64.b64encode(PNG).decode(),
+            }
+        ]
+        assert delivery._text("What is this?") == "What is this?"
+
+    def test_a_recording_goes_as_an_audio_part(self):
+        delivery = _deliver(
+            [part("clip.wav", "audio/wav", WAV)], manifest("text", "audio")
+        )
+        assert delivery.parts[0]["type"] == "audio"
+
+    def test_a_text_file_is_inlined_as_the_panel_inlines_it(self):
+        delivery = _deliver([part("sales.csv", "text/csv", CSV)], manifest("text"))
+        assert delivery.parts == []
+        assert delivery._text("Total revenue by region") == (
+            "Total revenue by region\n\n--- Attached file: sales.csv ---\n"
+            f"{CSV.decode()}\n--- End of sales.csv ---"
+        )
+
+    def test_a_text_file_is_inlined_even_when_the_agent_takes_files(self):
+        # The panel decides text before it decides file.
+        delivery = _deliver(
+            [part("notes.md", "application/octet-stream", b"# hi")],
+            manifest("text", "file"),
+        )
+        assert delivery.parts == []
+        assert "--- Attached file: notes.md ---" in delivery._text("")
+
+    def test_a_binary_file_goes_as_a_file_part_with_its_name(self):
+        delivery = _deliver(
+            [part("report.pdf", "application/pdf", b"%PDF-1.7")],
+            manifest("text", "file"),
+        )
+        assert delivery.parts[0]["type"] == "file"
+        assert delivery.parts[0]["name"] == "report.pdf"
+
+    def test_a_picture_to_an_agent_taking_files_but_not_images_goes_as_a_file(self):
+        delivery = _deliver(
+            [part("chart.png", "image/png", PNG)], manifest("text", "file")
+        )
+        assert delivery.parts[0]["type"] == "file"
+
+    def test_what_the_agent_cannot_take_refuses_the_trial_by_name(self):
+        delivery = _deliver([part("chart.png", "image/png", PNG)], manifest("text"))
+        assert delivery.refusal is not None
+        kind, message = delivery.refusal
+        assert kind == MODALITY_NOT_ACCEPTED
+        assert "chart.png" in message
+        assert "text" in message
+
+    def test_over_the_panels_limits_refuses(self):
+        big_text = part("big.csv", "text/csv", b"x" * (MAX_TEXT_BYTES + 1))
+        big_image = part("big.png", "image/png", b"x" * (MAX_BINARY_BYTES + 1))
+        assert _deliver([big_text], manifest("text")).refusal[0] == ATTACHMENT_TOO_LARGE
+        assert (
+            _deliver([big_image], manifest("text", "image")).refusal[0]
+            == ATTACHMENT_TOO_LARGE
+        )
+
+    def test_an_older_manifest_that_names_no_modalities_is_sent_everything(self):
+        delivery = _deliver([part("chart.png", "image/png", PNG)], manifest())
+        assert delivery.refusal is None
+        assert delivery.parts[0]["type"] == "image"
+
+
+# endregion
+
+# region reply parts
+
+
+class TestReplyParts:
+    def test_keeps_message_parts_and_artifact_parts_with_their_bytes(self):
+        body = {
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "Highest: East"},
+                    {
+                        "type": "image",
+                        "media_type": "image/png",
+                        "data": base64.b64encode(PNG).decode(),
+                    },
+                ],
+            },
+            "artifacts": [
+                {
+                    "name": "totals.csv",
+                    "parts": [
+                        {
+                            "type": "file",
+                            "name": "totals.csv",
+                            "media_type": "text/csv",
+                            "data": base64.b64encode(CSV).decode(),
+                        }
+                    ],
+                },
+                {"name": "summary", "parts": [{"type": "text", "text": "East wins"}]},
+            ],
+        }
+        parts = _parts_of(body)
+        assert [(p.type, p.name) for p in parts] == [
+            ("image", "image-1.png"),
+            ("file", "totals.csv"),
+            ("file", "summary"),
+        ]
+        assert parts[0].data == PNG
+        assert parts[1].artifact == "totals.csv"
+        assert parts[1]._text() == CSV.decode()
+        assert parts[2]._text() == "East wins"
+
+    def test_a_url_part_is_kept_without_bytes(self):
+        parts = _parts_of(
+            {
+                "message": {
+                    "content": [{"type": "url", "url": "https://x/y.png", "name": "y"}]
+                }
+            }
+        )
+        assert parts[0].type == "url"
+        assert parts[0].url == "https://x/y.png"
+        assert parts[0].data == b""
+
+    def test_a_binary_file_is_not_text(self):
+        assert part("blob.bin", "application/octet-stream", PNG)._text() is None
+        assert (
+            part("data.bin", "application/octet-stream", b"a,b\n1,2")._text()
+            == "a,b\n1,2"
+        )
+
+    def test_the_client_sends_parts_after_the_text_and_reads_them_back(self):
+        class Session:
+            def __init__(self):
+                self.posted = []
+
+            def post(self, url, **kwargs):
+                self.posted.append(kwargs)
+
+                class Response:
+                    status_code = 200
+                    text = ""
+
+                    @staticmethod
+                    def json():
+                        return {
+                            "message": {
+                                "content": [
+                                    {"type": "text", "text": "ok"},
+                                    {
+                                        "type": "image",
+                                        "media_type": "image/png",
+                                        "data": base64.b64encode(PNG).decode(),
+                                    },
+                                ]
+                            },
+                            "status": "completed",
+                        }
+
+                return Response()
+
+        session = Session()
+        client = HopsworksAgentClient(
+            session=session,
+            api_base="https://cluster",
+            project_id=1,
+            project_name="p",
+            deployment_id=7,
+            agent_url="https://agent",
+        )
+        sent = {"type": "image", "media_type": "image/png", "data": "AAAA"}
+        response = client._send_prompt(
+            "q", traceparent="t", baggage="b", timeout_s=5, parts=[sent]
+        )
+        content = session.posted[0]["json"]["message"]["content"]
+        assert content == [{"type": "text", "text": "q"}, sent]
+        assert response.text == "ok"
+        assert [p.type for p in response.parts] == ["image"]
+        assert response.parts[0].data == PNG
+
+    def test_the_client_reads_an_attachment_through_the_evals_api(self):
+        class Session:
+            url = ""
+
+            def get(self, url, **kwargs):
+                Session.url = url
+
+                class Response:
+                    content = PNG
+
+                    @staticmethod
+                    def raise_for_status():
+                        return None
+
+                return Response()
+
+        client = HopsworksAgentClient(
+            session=Session(),
+            api_base="https://cluster",
+            project_id=1,
+            project_name="p",
+            deployment_id=7,
+            agent_url="https://agent",
+        )
+        assert client._fetch_attachment("t 1", "chart.png") == PNG
+        assert Session.url.endswith(
+            "/project/1/agent-evals/tasks/t%201/attachments/chart.png"
+        )
+
+
+# endregion
+
+# region the runner
+
+
+class MultimodalClient:
+    def __init__(self, *, modalities=("text", "image"), reply_parts=(), files=None):
+        self._manifest = manifest(*modalities)
+        self._reply_parts = list(reply_parts)
+        self._files = files if files is not None else {"chart.png": PNG}
+        self.calls: list[dict] = []
+        self.fetched: list[tuple[str, str]] = []
+
+    def _fetch_manifest(self):
+        return self._manifest
+
+    def _fetch_attachment(self, task_id, name):
+        self.fetched.append((task_id, name))
+        if name not in self._files:
+            raise FileNotFoundError(name)
+        return self._files[name]
+
+    def _send_prompt(self, prompt, *, traceparent, baggage, timeout_s, **kwargs):
+        self.calls.append({"prompt": prompt, **kwargs})
+        return AgentResponse(
+            text="a chart of revenue",
+            trace_id=traceparent.split("-")[1],
+            latency_ms=5.0,
+            parts=list(self._reply_parts),
+        )
+
+    def _fetch_trace(self, trace_id):
+        return {"trace_id": trace_id, "root_span_id": "r", "tool_calls": []}
+
+
+def suite(*tasks, checks=()):
+    return Suite(
+        suite_id="s",
+        execution_mode=ExecutionMode.READ_ONLY,
+        tasks=list(tasks),
+        evaluators=json.dumps(list(checks)),
+    )
+
+
+def task(task_id="t1", question="What is in this chart?", attachments=None, **kw):
+    return Task(
+        task_id=task_id,
+        input_messages=json.dumps(
+            [{"role": "user", "content": q} for q in question]
+            if isinstance(question, list)
+            else [{"role": "user", "content": question}]
+        ),
+        task_type="multi_turn" if isinstance(question, list) else "single_turn",
+        attachments=attachments
+        if attachments is not None
+        else [{"name": "chart.png", "mimeType": "image/png", "size": len(PNG)}],
+        **kw,
+    )
+
+
+def run(client, the_suite, n_trials=1):
+    from hopsworks_agents.eval.evaluator_spec import _evaluators_for_suite
+    from hopsworks_agents.eval.runner import RunnerConfig
+
+    return _run_suite(
+        client,
+        the_suite,
+        run_id="r",
+        deployment_id=7,
+        evaluators=_evaluators_for_suite(the_suite),
+        config=RunnerConfig(n_trials=n_trials, readiness_poll_s=0),
+        sleep=lambda _s: None,
+    )
+
+
+class TestRunner:
+    def test_attachments_are_fetched_once_and_sent_on_the_first_turn_only(self):
+        client = MultimodalClient()
+        the_task = task(question=["What is in this chart?", "And the trend?"])
+        result = run(client, suite(the_task), n_trials=2)
+        assert client.fetched == [("t1", "chart.png")]
+        first_turns = [
+            c for c in client.calls if c["prompt"] == "What is in this chart?"
+        ]
+        second_turns = [c for c in client.calls if c["prompt"] == "And the trend?"]
+        assert len(first_turns) == 2
+        assert all(c["parts"][0]["type"] == "image" for c in first_turns)
+        assert all("parts" not in c for c in second_turns)
+        assert all(
+            t.status is TrialStatus.TRACE_MISSING or t.parts_captured
+            for t in result.trials
+        )
+        assert "[attached: chart.png]" in result.trials[0].transcript
+
+    def test_a_text_attachment_is_inlined_into_the_question(self):
+        client = MultimodalClient(modalities=("text",), files={"sales.csv": CSV})
+        the_task = task(
+            question="Total revenue by region",
+            attachments=[{"name": "sales.csv", "mimeType": "text/csv"}],
+        )
+        run(client, suite(the_task))
+        assert "--- Attached file: sales.csv ---" in client.calls[0]["prompt"]
+        assert "parts" not in client.calls[0]
+
+    def test_an_agent_that_cannot_take_the_attachment_fails_the_trial_unsent(self):
+        client = MultimodalClient(modalities=("text",))
+        result = run(client, suite(task()))
+        trial = result.trials[0]
+        assert trial.status is TrialStatus.FAILED
+        assert trial.error_type == MODALITY_NOT_ACCEPTED
+        assert client.calls == []
+
+    def test_an_unreadable_attachment_is_the_harness_failing(self):
+        client = MultimodalClient(files={})
+        trial = run(client, suite(task())).trials[0]
+        assert trial.status is TrialStatus.INFRA_ERROR
+        assert trial.error_type == "ATTACHMENT_UNREADABLE"
+        assert client.calls == []
+
+    def test_the_replys_parts_are_graded(self):
+        reply = [part("chart.png", "image/png", PNG)]
+        client = MultimodalClient(reply_parts=reply)
+        result = run(
+            client,
+            suite(
+                task(),
+                checks=[
+                    {"type": "response_part", "name": "chart", "part_type": "image"},
+                    {
+                        "type": "response_part",
+                        "name": "no files",
+                        "part_type": "file",
+                        "min_count": 0,
+                        "max_count": 0,
+                    },
+                ],
+            ),
+        )
+        trial = result.trials[0]
+        assert trial.parts_captured
+        assert [p.name for p in trial.output_parts] == ["chart.png"]
+        assert trial.status is TrialStatus.PASSED
+        assert all(r.passed for r in trial.evaluator_results)
+
+    def test_a_task_without_attachments_runs_as_before(self):
+        client = MultimodalClient()
+        run(client, suite(task(attachments=[])))
+        assert client.fetched == []
+        assert "parts" not in client.calls[0]
+
+
+# endregion
+
+# region the part checks
+
+
+def graded(evaluator, parts, *, captured=True, the_task=None):
+    trial = Trial(
+        trial_id="x",
+        run_id="r",
+        task_id="t",
+        task_version=1,
+        trial_index=0,
+        deployment_id=7,
+        output_parts=list(parts),
+        parts_captured=captured,
+    )
+    return evaluator._grade(the_task or Task("t", "[]"), trial, None)
+
+
+class TestPartChecks:
+    def test_response_part_counts_by_type_and_media_type(self):
+        parts = [
+            part("a.png", "image/png", PNG),
+            part("b.jpg", "image/jpeg", PNG),
+            part("t.csv", "text/csv", CSV),
+        ]
+        assert graded(
+            ResponsePartEvaluator(part_type="image", min_count=2), parts
+        ).passed
+        assert graded(ResponsePartEvaluator(media_type="text/csv"), parts).passed
+        result = graded(ResponsePartEvaluator(part_type="audio"), parts)
+        assert result.passed is False
+        assert "expected at least 1" in result.reason
+        assert not graded(
+            ResponsePartEvaluator(part_type="image", min_count=0, max_count=1), parts
+        ).passed
+
+    def test_response_part_filters_by_name(self):
+        parts = [part("revenue.png", "image/png", PNG), part("x.png", "image/png", PNG)]
+        evaluator = ResponsePartEvaluator(
+            name_pattern=r"^revenue", min_count=1, max_count=1
+        )
+        assert graded(evaluator, parts).passed
+
+    def test_part_checks_are_ungradable_on_a_trace(self):
+        for evaluator in (
+            ResponsePartEvaluator(),
+            FilePartContainsEvaluator(expected="East"),
+            FilePartRegexEvaluator(r"East"),
+        ):
+            result = graded(evaluator, [], captured=False)
+            assert result.ungradable
+            assert "trace" in result.reason
+
+    def test_file_part_contains_reads_the_files_text(self):
+        parts = [part("totals.csv", "text/csv", CSV)]
+        assert graded(FilePartContainsEvaluator(expected="east,2775"), parts).passed
+        assert not graded(FilePartContainsEvaluator(expected="North"), parts).passed
+
+    def test_file_part_contains_reads_the_tasks_expectation(self):
+        the_task = Task("t", "[]", expectations={"file_part_contains": "West,1200"})
+        parts = [part("totals.csv", "text/csv", CSV)]
+        assert graded(FilePartContainsEvaluator(), parts, the_task=the_task).passed
+        assert graded(FilePartContainsEvaluator(), parts).ungradable
+
+    def test_no_text_file_is_a_failure_not_ungradable(self):
+        result = graded(
+            FilePartContainsEvaluator(expected="East"),
+            [part("chart.png", "image/png", PNG)],
+        )
+        assert result.passed is False
+        assert not result.ungradable
+
+    def test_file_part_regex_both_ways(self):
+        parts = [part("totals.csv", "text/csv", CSV)]
+        assert graded(FilePartRegexEvaluator(r"East,\d+"), parts).passed
+        assert graded(
+            FilePartRegexEvaluator(r"North", should_match=False), parts
+        ).passed
+        assert not graded(
+            FilePartRegexEvaluator(r"East", should_match=False), parts
+        ).passed
+
+    def test_the_spec_builds_and_refuses_them(self):
+        built = _evaluators_from_spec(
+            [
+                {"type": "response_part", "part_type": "image", "min_count": "2"},
+                {"type": "file_part_contains", "media_type": "text/csv"},
+                {"type": "file_part_regex", "pattern": "a+"},
+            ]
+        )
+        assert [e.type for e in built] == [
+            "response_part",
+            "file_part_contains",
+            "file_part_regex",
+        ]
+        assert built[0].min_count == 2
+        for bad in (
+            {"type": "response_part", "part_type": "video"},
+            {"type": "response_part", "min_count": -1},
+            {"type": "response_part", "min_count": 1.5},
+            {"type": "response_part", "min_count": 2, "max_count": 1},
+            {"type": "file_part_regex"},
+            {"type": "file_part_regex", "pattern": "("},
+            {"type": "response_part", "name_pattern": "["},
+        ):
+            with pytest.raises(SpecError):
+                _evaluators_from_spec([bad])
+
+
+# endregion
+
+# region the judge
+
+
+class TestJudgeImages:
+    def test_images_from_the_task_and_the_reply_reach_the_completer(self):
+        seen = {}
+
+        def complete(prompt, images=None):
+            seen["prompt"], seen["images"] = prompt, images
+            return json.dumps({"scores": {"overall": 5}})
+
+        judge = LlmJudgeEvaluator(
+            complete,
+            JudgeConfig(inputs=("user_request", "agent_response", "rubric", "images")),
+        )
+        the_task = Task(
+            "t", "Describe it", expectations={"llm_judge": "names the trend"}
+        )
+        the_task.attached = [part("in.png", "image/png", PNG)]
+        trial = Trial(
+            trial_id="x",
+            run_id="r",
+            task_id="t",
+            task_version=1,
+            trial_index=0,
+            deployment_id=7,
+            final_output="up",
+            output_parts=[part("out.png", "image/png", PNG)],
+            parts_captured=True,
+        )
+        result = judge._grade(the_task, trial, None)
+        assert result.passed
+        assert [i.name for i in seen["images"]] == ["in.png", "out.png"]
+        assert "Image 1: in.png, attached to the question" in seen["prompt"]
+        assert "Image 2: out.png, returned by the agent" in seen["prompt"]
+
+    def test_without_the_input_a_prompt_only_completer_still_works(self):
+        def complete(prompt):
+            return json.dumps({"scores": {"overall": 5}})
+
+        judge = LlmJudgeEvaluator(complete, JudgeConfig())
+        the_task = Task("t", "q", expectations={"llm_judge": "r"})
+        the_task.attached = [part("in.png", "image/png", PNG)]
+        trial = Trial("x", "r", "t", 1, 0, 7, final_output="a", parts_captured=True)
+        assert judge._grade(the_task, trial, None).passed
+
+    def test_types_no_provider_reads_are_listed_but_not_sent(self):
+        the_task = Task("t", "q")
+        the_task.attached = [part("in.svg", "image/svg+xml", b"<svg/>")]
+        trial = Trial("x", "r", "t", 1, 0, 7)
+        images, listing = _images_for(the_task, trial)
+        assert images == []
+        assert "not shown: image/svg+xml" in listing
+
+
+# endregion
+
+# region the job
+
+
+class FakeFeature:
+    def __init__(self, name):
+        self.name = name
+        self.type = "string"
+
+
+class FakeGroup:
+    name = "agent_eval_trials"
+
+    def __init__(self, *names):
+        self.features = [FakeFeature(n) for n in names]
+
+
+class TestJob:
+    def test_tasks_carry_their_attachments_from_the_api(self):
+        the_suite = _to_suite(
+            {"suiteId": "s"},
+            [
+                {
+                    "taskId": "t",
+                    "inputMessages": "[]",
+                    "attachments": [
+                        {"name": "chart.png", "mimeType": "image/png", "size": 3},
+                        {"mimeType": "nameless"},
+                    ],
+                }
+            ],
+        )
+        assert the_suite.tasks[0].attachments == [
+            {"name": "chart.png", "mimeType": "image/png", "size": 3}
+        ]
+
+    def test_the_trial_row_stores_the_parts_without_their_bytes(self):
+        trial = Trial(
+            "r/t/1/0",
+            "r",
+            "t",
+            1,
+            0,
+            7,
+            output_parts=[
+                Part(
+                    "image", "image/png", "c.png", PNG, len(PNG), path="t-v1-t0/1-c.png"
+                )
+            ],
+        )
+        from datetime import datetime, timezone
+
+        row = _trial_rows([trial], datetime.now(tz=timezone.utc))[0]
+        assert json.loads(row["output_parts"]) == [
+            {
+                "type": "image",
+                "media_type": "image/png",
+                "name": "c.png",
+                "size": len(PNG),
+                "path": "t-v1-t0/1-c.png",
+            }
+        ]
+        bare = Trial("r/t/1/1", "r", "t", 1, 1, 7)
+        assert (
+            _trial_rows([bare], datetime.now(tz=timezone.utc))[0]["output_parts"] == ""
+        )
+
+    def test_a_group_created_before_the_column_is_written_without_it(self):
+        import pandas as pd
+
+        frame = pd.DataFrame([{"trial_id": "x", "output_parts": "[]"}])
+        assert list(_without_undeclared(FakeGroup("trial_id"), frame).columns) == [
+            "trial_id"
+        ]
+        assert list(
+            _without_undeclared(FakeGroup("trial_id", "output_parts"), frame).columns
+        ) == ["trial_id", "output_parts"]
+
+    def test_output_bytes_are_stored_under_the_run_and_the_path_recorded(self):
+        class DatasetApi:
+            def __init__(self):
+                self.made, self.uploaded = [], []
+
+            def mkdir(self, path):
+                self.made.append(path)
+
+            def upload(self, local, target, overwrite=False):
+                from pathlib import Path
+
+                self.uploaded.append(
+                    (Path(local).name, target, Path(local).read_bytes())
+                )
+
+        api = DatasetApi()
+        trial = Trial(
+            "r/t/1/0",
+            "r",
+            "task/1",
+            1,
+            0,
+            7,
+            output_parts=[
+                part("my chart.png", "image/png", PNG),
+                Part("url", url="https://x"),
+                part(
+                    "huge.bin",
+                    "application/octet-stream",
+                    b"x" * (10 * 1024 * 1024 + 1),
+                ),
+            ],
+        )
+        _store_output_parts(api, "proj", "run-1", [trial])
+        folder = _trial_dir("task/1", 1, 0)
+        root = "/Projects/proj/Resources/agent_evals/runs/run-1/outputs"
+        assert api.made == [f"{root}/{folder}"]
+        assert api.uploaded == [("1-my_chart.png", f"{root}/{folder}", PNG)]
+        assert trial.output_parts[0].path == f"{folder}/1-my_chart.png"
+        assert trial.output_parts[1].path == ""
+        assert trial.output_parts[2].path == ""
+        # stored once: a second call has nothing left to do
+        _store_output_parts(api, "proj", "run-1", [trial])
+        assert len(api.uploaded) == 1
+
+
+# endregion
