@@ -528,6 +528,22 @@ def test_a_resume_with_no_agent_to_start_takes_no_lease(tmp_path, monkeypatch, q
     done = CliRunner().invoke(
         cli, ["factory", "run", "ml-test", "churn-example", "--here"]
     )
+    # Resumed as --no-launch: it says how to start the agent and holds no lease.
+    assert done.exit_code == 0, done.output
+    assert "hops factory launch" in done.output
+    assert system_doc.lease(target) is None
+
+
+def test_a_resume_with_copilot_signed_out_takes_no_lease(tmp_path, monkeypatch, quiet):  # noqa: F811
+    assert _example(tmp_path, monkeypatch, ["1"], "churn-example").exit_code == 0
+    target = tmp_path / "churn-example"
+    agents.record(target, "copilot")
+    monkeypatch.delenv(system_doc.TOKEN_ENV, raising=False)
+    monkeypatch.setattr(agents.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(agents, "copilot_signed_in", lambda: False)
+    done = CliRunner().invoke(
+        cli, ["factory", "run", "ml-test", "churn-example", "--here"]
+    )
     assert done.exit_code != 0
-    assert "not installed" in done.output
+    assert "not signed in" in done.output
     assert system_doc.lease(target) is None

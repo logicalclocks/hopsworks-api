@@ -21,6 +21,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -446,24 +447,30 @@ def factory_run(
                 "request the change with --here, or reload the Hopsworks page"
             )
         ctx.meta[agents.HERE] = here
-        if not no_launch:
+        launch = not no_launch
+        if launch:
             agent_of = agents.of(existing)
-            agents.ready(agent_of, agents.argv(agent_of, None)[0])
+            command = agents.argv(agent_of, None)[0]
+            # Outside a Terminal the resume prints how to start the agent, as --no-launch does.
+            if shutil.which(command):
+                agents.ready(agent_of, command)
+            else:
+                launch = False
         # The lease is taken before the change is written, so a change never lands
         # while another builder works on the system; the agent adopts it.
         adopted = os.environ.get(system_doc.TOKEN_ENV)
-        if not no_launch:
+        if launch:
             os.environ[system_doc.TOKEN_ENV] = system_doc.acquire(existing)["token"]
         try:
             if change_id:
                 _request_change(ctx, definition, existing, change_id, answers)
-            _resume(ctx, definition, existing, not no_launch)
+            _resume(ctx, definition, existing, launch)
         except BaseException:
-            if not no_launch and not adopted:
+            if launch and not adopted:
                 system_doc.release(existing)
             raise
         # A resume that started no agent here or in another window leaves no one to give it back.
-        if not no_launch and not adopted and not ctx.meta.get(agents.HANDED):
+        if launch and not adopted and not ctx.meta.get(agents.HANDED):
             system_doc.release(existing)
         return
     if slug:
