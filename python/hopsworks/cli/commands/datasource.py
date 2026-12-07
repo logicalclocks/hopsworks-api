@@ -445,7 +445,9 @@ def connector_create_s3(
 @click.option("--user", required=True, help="User name.")
 @_secret_option("snowflake", "--password", "Password (alternative to --private-key).")
 @_secret_option(
-    "snowflake", "--private-key", "PEM private key for key-pair authentication."
+    "snowflake",
+    "--private-key",
+    "PEM private key for key-pair authentication. Use --private-key - < key.p8 to keep the key out of the process list.",
 )
 @_secret_option("snowflake", "--passphrase", "Passphrase for an encrypted private key.")
 @click.option("--database", required=True, help="Database name.")
