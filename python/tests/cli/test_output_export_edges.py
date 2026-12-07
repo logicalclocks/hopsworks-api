@@ -147,7 +147,9 @@ def test_spilled_parquet_preserves_bytes_and_links_on_short_filesystem_copies(
     assert path.samefile(alias)
 
 
-def test_large_overwrite_stages_only_bytes_beyond_the_memory_limit(tmp_path, monkeypatch):
+def test_large_overwrite_stages_only_bytes_beyond_the_memory_limit(
+    tmp_path, monkeypatch
+):
     destination = tmp_path / "existing.parquet"
     destination.write_bytes(b"old")
     disk_writes = []

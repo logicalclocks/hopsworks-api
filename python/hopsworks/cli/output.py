@@ -740,30 +740,78 @@ def _copy_spilled_binary(source, target, size: int) -> None:
         shutil.copyfileobj(source, target, length=1024**2)
 
 
+class _LocalExportBuffer(io.BufferedIOBase):
+    """A seekable output with its first bytes in memory and its overflow in a sparse file.
+
+    The temporary file uses the encoder's file offsets. Seeking past the memory
+    prefix allocates no disk blocks for it, even when the export is very large.
+    """
+
+    def __init__(self, overflow):
+        self._prefix = io.BytesIO()
+        self._overflow = overflow
+
+    def close(self):
+        self._prefix.close()
+        super().close()
+
+    def writable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def tell(self):
+        return self._overflow.tell()
+
+    def seek(self, offset, whence=os.SEEK_SET):
+        if whence == os.SEEK_END:
+            end = self._overflow.seek(0, os.SEEK_END)
+            offset += max(end, self._prefix.getbuffer().nbytes)
+            whence = os.SEEK_SET
+        return self._overflow.seek(offset, whence)
+
+    def write(self, data):
+        view = memoryview(data).cast("B")
+        position = self.tell()
+        keep = min(len(view), max(0, _LOCAL_EXPORT_BUFFER_BYTES - position))
+        if keep:
+            self._prefix.seek(position)
+            self._prefix.write(view[:keep])
+            self._overflow.seek(position + keep)
+        if keep < len(view):
+            self._overflow.write(view[keep:])
+        return len(view)
+
+    def copy_to(self, target):
+        target.write(self._prefix.getbuffer())
+        size = self._overflow.seek(0, os.SEEK_END)
+        if size > _LOCAL_EXPORT_BUFFER_BYTES:
+            self._overflow.seek(_LOCAL_EXPORT_BUFFER_BYTES)
+            target.seek(_LOCAL_EXPORT_BUFFER_BYTES)
+            _copy_spilled_binary(
+                self._overflow, target, size - _LOCAL_EXPORT_BUFFER_BYTES
+            )
+
+
 @contextlib.contextmanager
 def _buffered_overwrite(destination: Path, suffix: str):
-    """Finish encoding before opening the existing inode, spilling large exports to disk."""
-    binary = suffix == ".parquet"
-    mode = "wb" if binary else "w"
-    # CSV supplies its own platform line endings. JSON uses the text writer's.
-    options = (
-        {}
-        if binary
-        else {"encoding": "utf-8", "newline": "" if suffix == ".csv" else None}
-    )
-    # Keep a spilled file on the same filesystem when the directory permits it.
+    """Finish encoding before opening the existing inode, retaining its owner, ACL and links."""
     directory = destination.parent if os.access(destination.parent, os.W_OK) else None
-    with tempfile.SpooledTemporaryFile(
-        max_size=_LOCAL_EXPORT_BUFFER_BYTES, mode=mode + "+", dir=directory, **options
-    ) as staged:
-        yield staged
-        size = staged.seek(0, os.SEEK_END)
-        staged.seek(0)
-        with destination.open(mode, **options) as target:
-            if binary and size > _LOCAL_EXPORT_BUFFER_BYTES:
-                _copy_spilled_binary(staged, target, size)
-            else:
-                shutil.copyfileobj(staged, target, length=1024**2)
+    with contextlib.ExitStack() as stack:
+        overflow = stack.enter_context(tempfile.TemporaryFile(dir=directory))
+        buffer = stack.enter_context(_LocalExportBuffer(overflow))
+        stream = buffer
+        if suffix != ".parquet":
+            # CSV supplies its own platform line endings. JSON uses the text writer's.
+            newline = "" if suffix == ".csv" else None
+            stream = stack.enter_context(
+                io.TextIOWrapper(buffer, encoding="utf-8", newline=newline)
+            )
+        yield stream
+        stream.flush()
+        with destination.open("wb") as target:
+            buffer.copy_to(target)
 
 
 @contextlib.contextmanager
