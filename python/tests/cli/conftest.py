@@ -10,7 +10,7 @@ from __future__ import annotations
 from unittest import mock
 
 import pytest
-from hopsworks.cli import config, session
+from hopsworks.cli import agents, config, session
 from hopsworks.cli.commands import factory
 
 
@@ -18,6 +18,13 @@ from hopsworks.cli.commands import factory
 def factory_enabled():
     """Run `hops factory` commands as on a cluster with the Factory enabled; test_factory_enabled checks the check."""
     with mock.patch.object(factory, "_require_enabled"):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def copilot_signed_in():
+    """Start GitHub Copilot as a signed-in Terminal does, whatever `gh` on this machine says; test_agents checks the check."""
+    with mock.patch.object(agents, "copilot_signed_in", return_value=True):
         yield
 
 

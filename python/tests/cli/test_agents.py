@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 
 import click
 import pytest
@@ -167,3 +168,55 @@ def test_an_inherited_allow_all_does_not_trust_a_users_repository(
     finally:
         os.chdir(cwd)
     assert "COPILOT_ALLOW_ALL" not in ran[0]
+
+
+# The real check, taken at import: the CLI conftest replaces it in every test.
+SIGNED_IN = agents.copilot_signed_in
+
+
+def _no_login(tmp_path, monkeypatch, gh_status):
+    for name in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "COPILOT_GH_HOST"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("GH_HOST", "acme.ghe.com")
+    monkeypatch.setenv("COPILOT_HOME", str(tmp_path / ".copilot"))
+    monkeypatch.setattr(agents.shutil, "which", lambda name: f"/usr/bin/{name}")
+    asked = []
+
+    def gh(args, **_):
+        asked.append(args)
+        return subprocess.CompletedProcess(args, gh_status)
+
+    monkeypatch.setattr(agents.subprocess, "run", gh)
+    return asked
+
+
+def test_copilot_is_signed_in_by_gh_on_the_cluster_host(tmp_path, monkeypatch):
+    asked = _no_login(tmp_path, monkeypatch, 0)
+    assert SIGNED_IN()
+    assert asked == [["gh", "auth", "token", "--hostname", "acme.ghe.com"]]
+    _no_login(tmp_path, monkeypatch, 1)
+    assert not SIGNED_IN()
+
+
+def test_copilot_is_signed_in_by_a_token_or_its_own_login(tmp_path, monkeypatch):
+    asked = _no_login(tmp_path, monkeypatch, 1)
+    monkeypatch.setenv("GH_TOKEN", "t")
+    assert SIGNED_IN()
+    monkeypatch.delenv("GH_TOKEN")
+    (tmp_path / ".copilot").mkdir()
+    (tmp_path / ".copilot" / "config.json").write_text(
+        '// managed\n{"loggedInUsers": [{"host": "https://acme.ghe.com", "login": "u"}]}',
+        encoding="utf-8",
+    )
+    assert SIGNED_IN()
+    assert asked == []
+
+
+def test_a_copilot_with_no_login_is_not_started(tmp_path, monkeypatch):
+    target = _system(tmp_path, "copilot")
+    monkeypatch.delenv(system_doc.TOKEN_ENV, raising=False)
+    monkeypatch.setattr(agents, "copilot_signed_in", lambda: False)
+    monkeypatch.setattr(agents.shutil, "which", lambda name: f"/usr/bin/{name}")
+    with pytest.raises(click.ClickException, match="not signed in"):
+        agents.start(target, "copilot", "/hops-build churn", lease=True, here=True)
+    assert system_doc.lease(target) is None

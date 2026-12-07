@@ -312,9 +312,6 @@ def _draft(tmp_path, monkeypatch, *args, claude_sessions=()):
     monkeypatch.setattr(agents.shutil, "which", lambda name: f"/usr/bin/{name}")
     ran = []
     monkeypatch.setattr(
-        "hopsworks.cli.commands.factory.shutil.which", lambda name: f"/usr/bin/{name}"
-    )
-    monkeypatch.setattr(
         "hopsworks.cli.commands.factory.os.execvpe",
         lambda name, argv, env: ran.append((argv, env)),
     )

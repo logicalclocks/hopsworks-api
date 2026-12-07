@@ -179,6 +179,70 @@ def env(agent: str, directory: Path, token: str | None) -> dict[str, str]:
     return added
 
 
+def copilot_signed_in() -> bool:
+    """Whether GitHub Copilot finds a login to start with; False only when it surely has none.
+
+    Copilot CLI 1.0.121 started without a login drops the request it was
+    started on, and a `gh` login made afterwards reaches it only when it starts
+    again. Its sources, in its order: a token variable, its own login recorded
+    for the host, then `gh` on the host.
+
+    Returns:
+        Whether it is signed in, True when that cannot be told.
+    """
+    from hopsworks.cli import github_host
+
+    if any(
+        os.environ.get(name)
+        for name in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")
+    ):
+        return True
+    host = os.environ.get("COPILOT_GH_HOST") or github_host.host()
+    host = host.removeprefix("https://").rstrip("/")
+    config = Path(os.environ.get("COPILOT_HOME") or Path.home() / ".copilot")
+    try:
+        # JSONC holding its /login per host; any mention of the host counts.
+        if host in (config / "config.json").read_text("utf-8"):
+            return True
+    except OSError:
+        pass
+    if not shutil.which("gh"):
+        return True
+    try:
+        found = subprocess.run(
+            ["gh", "auth", "token", "--hostname", host],
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    return found.returncode == 0
+
+
+def ready(agent: str, executable: str) -> None:
+    """Refuse to start `agent` when it cannot take a request: not installed, or GitHub Copilot with no login.
+
+    Args:
+        agent: The agent.
+        executable: Its command.
+
+    Raises:
+        click.ClickException: it cannot be started.
+    """
+    if not shutil.which(executable):
+        raise click.ClickException(
+            f"{LABELS[agent]} ({executable}) is not installed here; start it in a Hopsworks Terminal"
+        )
+    if agent == "copilot" and not copilot_signed_in():
+        from hopsworks.cli import github_host
+
+        raise click.ClickException(
+            f"GitHub Copilot is not signed in on {github_host.host()}: log in to GitHub "
+            "(Log in to GitHub on the system's page, or `github-login` here), then start it again"
+        )
+
+
 def record(target: Path, agent: str) -> None:
     """Write `agent` to the new system's `system.yaml` before its first build.
 
@@ -218,16 +282,13 @@ def start(
         window: The new tmux window's name, the directory's name by default.
 
     Raises:
-        click.ClickException: the agent is not installed.
+        click.ClickException: the agent cannot be started (see `ready`).
         system_doc.LeaseHeld: another builder holds the lease.
     """
     from hopsworks.cli import system_doc
 
     command = argv(agent, request)
-    if not shutil.which(command[0]):
-        raise click.ClickException(
-            f"{LABELS[agent]} ({command[0]}) is not installed here; start it in a Hopsworks Terminal"
-        )
+    ready(agent, command[0])
     held = system_doc.acquire(directory) if lease else None
     added = env(agent, directory, held["token"] if held else None)
     # Trust is this launch's decision, never one inherited from the caller's environment.

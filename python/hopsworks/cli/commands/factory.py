@@ -21,7 +21,6 @@ import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -617,10 +616,7 @@ def factory_draft(
             instructions,
             *([text] if text else []),
         ]
-    if not shutil.which(argv[0]):
-        raise click.ClickException(
-            f"{agents.LABELS[chosen]} ({argv[0]}) is not installed here"
-        )
+    agents.ready(chosen, argv[0])
     os.execvpe(argv[0], argv, {**os.environ, **agents.env(chosen, here, None)})
 
 
