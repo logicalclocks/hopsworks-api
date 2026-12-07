@@ -40,6 +40,7 @@ import shutil
 import subprocess
 import time
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
@@ -49,7 +50,6 @@ from hopsworks_common.core import ontology_api
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
-    from pathlib import Path
 
 
 # Parent keys under which a `feature_group` is one the system created.
@@ -1346,8 +1346,52 @@ def may_be_same_repository(
     return left is not None and right is not None and _folded(left) == _folded(right)
 
 
+def _gh_hosts_file() -> Path:
+    """Return the host configuration path used by the GitHub CLI."""
+    if directory := os.environ.get("GH_CONFIG_DIR"):
+        return Path(directory) / "hosts.yml"
+    if directory := os.environ.get("XDG_CONFIG_HOME"):
+        return Path(directory) / "gh" / "hosts.yml"
+    if os.name == "nt" and (directory := os.environ.get("APPDATA")):
+        return Path(directory) / "GitHub CLI" / "hosts.yml"
+    return Path.home() / ".config" / "gh" / "hosts.yml"
+
+
+def _github_host(host: str, *, check_account: bool = False) -> bool:
+    """Verify a remote's exact HTTPS authority before using GitHub authentication."""
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]*(?::[0-9]+)?", host):
+        return False
+    if host == "github.com" or host == os.environ.get("GH_HOST", "").lower():
+        return True
+
+    import yaml
+
+    path = _gh_hosts_file()
+    if path.is_absolute():
+        try:
+            hosts = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, yaml.YAMLError):
+            hosts = None
+        if isinstance(hosts, dict) and any(
+            isinstance(name, str) and name.lower() == host for name in hosts
+        ):
+            return True
+
+    if check_account:
+        from hopsworks.cli.commands.git import find_provider
+
+        return bool(find_provider("GitHub", host))
+    return False
+
+
 def _github(host: str, method: str, route: str) -> tuple[int, Any]:
     """Call the GitHub API through `gh` when it is logged in, else with a stored token."""
+    host = host.lower()
+    if not _github_host(host, check_account=True):
+        raise RuntimeError(
+            f"{host} is not a configured GitHub host. For GitHub Enterprise, "
+            "set GH_HOST or register the GitHub host in Account Settings."
+        )
     if shutil.which("gh"):
         done = subprocess.run(
             ["gh", "api", "--hostname", host, "-X", method, "-i", route],
@@ -1408,7 +1452,7 @@ def _git(
     """
     helper = (
         ["-c", f"credential.https://{host}.helper=!gh auth git-credential"]
-        if host and shutil.which("gh")
+        if host and shutil.which("gh") and _github_host(host)
         else []
     )
     return subprocess.run(

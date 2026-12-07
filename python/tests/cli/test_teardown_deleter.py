@@ -10,6 +10,7 @@ import hopsworks  # noqa: F401 - loads hsml in the order its modules need
 import pytest
 import requests
 from hopsworks.cli import teardown
+from hopsworks.cli.commands import git as git_cmd
 from hopsworks_common.client.exceptions import RestAPIError
 from hopsworks_common.core import rest
 from hsfs import feature_store
@@ -423,10 +424,13 @@ def test_an_ssh_configuration_that_cannot_be_read_stops_the_delete(monkeypatch):
 
 
 @pytest.fixture
-def github(monkeypatch):
+def github(monkeypatch, tmp_path):
     """No gh, no token in the environment and no git credential, unless a test adds one."""
     monkeypatch.delenv("GH_TOKEN", raising=False)
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GH_HOST", raising=False)
+    monkeypatch.setenv("GH_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(git_cmd, "find_provider", lambda provider, host: None)
     monkeypatch.setattr(teardown.shutil, "which", lambda name: None)
     run = mock.Mock(return_value=completed())
     monkeypatch.setattr(teardown.subprocess, "run", run)
@@ -463,14 +467,64 @@ def test_github_with_a_token_when_gh_is_not_logged_in(github, monkeypatch):
     assert send.call_args.kwargs["headers"]["Authorization"] == "Bearer fixture-token"
 
 
-def test_github_enterprise_with_the_git_credential(github):
+@pytest.mark.parametrize("configured_by", ["GH_HOST", "gh login", "Account Settings"])
+def test_github_enterprise_with_the_git_credential(
+    github, monkeypatch, tmp_path, configured_by
+):
     run, send = github
-    run.return_value = completed(stdout="protocol=https\nhost=ghe\npassword=cred\n")
+    host = "ghe.example:8443"
+    if configured_by == "GH_HOST":
+        monkeypatch.setenv("GH_HOST", host.upper())
+    elif configured_by == "gh login":
+        (tmp_path / "hosts.yml").write_text(f"{host}:\n  user: fixture\n")
+    else:
+        monkeypatch.setattr(
+            git_cmd,
+            "find_provider",
+            lambda provider, h: provider == "GitHub" and h == host,
+        )
+    run.return_value = completed(stdout=f"protocol=https\nhost={host}\npassword=cred\n")
     send.return_value.status_code, send.return_value.content = 200, b"{}"
     send.return_value.json.return_value = {"ok": True}
-    assert teardown._github("ghe.example", "GET", "repos/o/r") == (200, {"ok": True})
-    assert send.call_args.args[1] == "https://ghe.example/api/v3/repos/o/r"
+    assert teardown._github(host, "GET", "repos/o/r") == (200, {"ok": True})
+    assert send.call_args.args[1] == f"https://{host}/api/v3/repos/o/r"
     assert run.call_args.args[0] == ["git", "credential", "fill"]
+    assert run.call_args.kwargs["input"] == f"protocol=https\nhost={host}\n\n"
+
+
+@pytest.mark.parametrize(
+    ("host", "credential"),
+    [
+        ("other.example", "gh"),
+        ("github.com.example", "GH_TOKEN"),
+        ("ghe.example:8443", "GITHUB_TOKEN"),
+        ("other.example", "git credential"),
+    ],
+)
+def test_unconfigured_hosts_are_refused_before_any_github_credentials_are_used(
+    github, monkeypatch, host, credential
+):
+    run, send = github
+    monkeypatch.setenv("GH_HOST", "ghe.example")
+    if credential == "gh":
+        monkeypatch.setattr(teardown.shutil, "which", lambda name: "/bin/gh")
+    elif credential == "git credential":
+        run.return_value = completed(stdout="password=fixture-token\n")
+    else:
+        monkeypatch.setenv(credential, "fixture-token")
+    with pytest.raises(RuntimeError, match="configured GitHub host"):
+        teardown._github(host, "GET", "repos/o/r")
+    run.assert_not_called()
+    send.assert_not_called()
+
+
+def test_git_installs_the_gh_helper_only_for_configured_hosts(github, monkeypatch):
+    run, _ = github
+    monkeypatch.setenv("GH_HOST", "ghe.example")
+    monkeypatch.setattr(teardown.shutil, "which", lambda name: "/bin/gh")
+    for host in ("other.example", "ghe.example", "github.com"):
+        teardown._git(None, "ls-remote", f"https://{host}/o/r", host=host)
+        assert ("-c" in run.call_args.args[0]) == (host != "other.example")
 
 
 def test_github_without_any_access_says_how_to_get_it(github):
