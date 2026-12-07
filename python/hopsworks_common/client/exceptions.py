@@ -94,6 +94,19 @@ class FeatureStoreException(Exception):
     """Generic feature store exception."""
 
 
+@public("hopsworks.client.exceptions.MissingSnapshotError")
+class MissingSnapshotError(FeatureStoreException):
+    """A feature group snapshot a training dataset version was created from no longer exists.
+
+    Reading or recreating that version raises it after vacuum, log cleanup or snapshot expiry removed the snapshot.
+    The message names the training dataset version, the feature group and the snapshot.
+    A new training dataset version reads the current data.
+    """
+
+    # The Query Service starts the text of this error with the marker, so the client can tell it apart.
+    MARKER = "HOPSWORKS_MISSING_SNAPSHOT: "
+
+
 @public("hopsworks.client.exceptions.TransformationFunctionException")
 @also_available_as("hsml.client.exceptions.TransformationFunctionException")
 class TransformationFunctionException(Exception):

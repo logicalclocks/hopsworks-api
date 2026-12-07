@@ -35,11 +35,14 @@ from hsfs.core import (
     feature_group_api,
     glue_catalog,
     partition_transforms,
+    training_snapshot,
     variable_api,
 )
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import pandas as pd
     import polars as pl
     import pyarrow as pa
@@ -895,9 +898,39 @@ class IcebergEngine:
         iceberg_options = self._setup_iceberg_read_opts(
             iceberg_fg_alias, location, read_options=read_options
         )
-        self._spark_session.read.format(self.ICEBERG_SPARK_FORMAT).options(
-            **iceberg_options
-        ).load(location).createOrReplaceTempView(iceberg_fg_alias.alias)
+        self._register_view(
+            iceberg_fg_alias, iceberg_options, lambda reader: reader.load(location)
+        )
+
+    def _register_view(
+        self,
+        iceberg_fg_alias: hudi_feature_group_alias.HudiFeatureGroupAlias,
+        iceberg_options: dict[str, str],
+        load: Callable[[Any], Any],
+    ) -> None:
+        """Register the alias's view on the dataframe `load` opens from an Iceberg reader set up with `iceberg_options`.
+
+        A pinned snapshot that snapshot expiry removed raises the missing-snapshot error.
+        """
+        pinned_snapshot = getattr(
+            iceberg_fg_alias, "left_feature_group_end_version", None
+        )
+        try:
+            df = load(
+                self._spark_session.read.format(self.ICEBERG_SPARK_FORMAT).options(
+                    **iceberg_options
+                )
+            )
+        except Exception as e:
+            # an expired snapshot is gone from the table metadata, its files with it
+            if pinned_snapshot is not None and "Cannot find snapshot" in str(e):
+                raise training_snapshot._missing(
+                    self._feature_group,
+                    pinned_snapshot,
+                    iceberg_fg_alias.left_feature_group_end_timestamp,
+                ) from e
+            raise
+        df.createOrReplaceTempView(iceberg_fg_alias.alias)
 
     def _register_temporary_table_via_catalog(
         self,
@@ -924,9 +957,9 @@ class IcebergEngine:
         iceberg_options = self._setup_iceberg_read_opts(
             iceberg_fg_alias, qualified, read_options=read_options
         )
-        self._spark_session.read.format(self.ICEBERG_SPARK_FORMAT).options(
-            **iceberg_options
-        ).table(qualified).createOrReplaceTempView(iceberg_fg_alias.alias)
+        self._register_view(
+            iceberg_fg_alias, iceberg_options, lambda reader: reader.table(qualified)
+        )
 
     def _add_columns_via_catalog(self, glue: glue_catalog.GlueCatalog) -> None:
         """Add the feature group's missing columns to its Glue Data Catalog table.
@@ -974,7 +1007,23 @@ class IcebergEngine:
         read_options: dict[str, Any] | None = None,
     ) -> dict[str, str]:
         iceberg_options = {}
-        if iceberg_fg_alias.left_feature_group_end_timestamp is None and (
+        pinned_snapshot = getattr(
+            iceberg_fg_alias, "left_feature_group_end_version", None
+        )
+        if (
+            pinned_snapshot is not None
+            and not iceberg_fg_alias.left_feature_group_start_timestamp
+        ):
+            training_snapshot._reject_time_travel_options(
+                self._feature_group,
+                read_options,
+                self.PINNED_CONFLICTING_OPTIONS,
+                prefix=self.ICEBERG_DOT_PREFIX,
+            )
+            iceberg_options = {
+                self.ICEBERG_QUERY_TIME_TRAVEL_AS_OF_VERSION: str(pinned_snapshot)
+            }
+        elif iceberg_fg_alias.left_feature_group_end_timestamp is None and (
             iceberg_fg_alias.left_feature_group_start_timestamp is None
             or iceberg_fg_alias.left_feature_group_start_timestamp == 0
         ):
@@ -1036,6 +1085,16 @@ class IcebergEngine:
         )
 
         return iceberg_options
+
+    # Read options that would open a pinned read at another snapshot.
+    PINNED_CONFLICTING_OPTIONS = {
+        "versionAsOf",
+        "timestampAsOf",
+        "snapshot-id",
+        "as-of-timestamp",
+        "start-snapshot-id",
+        "end-snapshot-id",
+    }
 
     def _snapshot_read_opts_at(self, location: str, end_ts: int) -> dict[str, str]:
         """Read options pinning the table state at *end_ts* by snapshot id.
@@ -1631,6 +1690,7 @@ class IcebergEngine:
             rows_updated=rows_updated,
             rows_deleted=rows_deleted,
             last_active_commit_time=oldest_commit_timestamp,
+            table_version=last_snapshot.get("snapshot_id"),
         )
 
     # region PyIceberg (non-Spark) operations
