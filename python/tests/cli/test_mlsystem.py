@@ -1158,6 +1158,11 @@ def _layer(projects: list, deleted: list):
     )
 
 
+def _paged(tree: dict[str, list[str]]):
+    """`DatasetApi.list` over the listings of `tree`, by directory, one page at a time."""
+    return lambda path, offset=0, limit=1000: tree[path][offset : offset + limit]
+
+
 @pytest.mark.parametrize(
     ("found", "outcome"),
     [
@@ -1321,7 +1326,7 @@ def test_the_copy_keeps_the_root_of_a_semantic_project_the_teardown_kept(
     }
     gone = []
     datasets = SimpleNamespace(
-        exists=lambda path: True, list=tree.__getitem__, remove=gone.append
+        exists=lambda path: True, list=_paged(tree), remove=gone.append
     )
     deleter = teardown.Deleter(
         SimpleNamespace(
@@ -1364,7 +1369,7 @@ def test_an_adopted_semantic_project_rooted_in_the_systems_directory_keeps_its_f
     }
     gone = []
     datasets = SimpleNamespace(
-        exists=lambda path: True, list=tree.__getitem__, remove=gone.append
+        exists=lambda path: True, list=_paged(tree), remove=gone.append
     )
     deleter = teardown.Deleter(
         SimpleNamespace(
@@ -1436,7 +1441,7 @@ def test_a_system_of_another_factory_keeps_the_adopted_root_in_its_directory(doc
     }
     gone = []
     datasets = SimpleNamespace(
-        exists=lambda path: True, list=tree.__getitem__, remove=gone.append
+        exists=lambda path: True, list=_paged(tree), remove=gone.append
     )
     deleter = teardown.Deleter(
         SimpleNamespace(
@@ -1722,6 +1727,43 @@ def test_a_system_yaml_left_after_the_registry_entry_is_deleted_by_hand(
 
     assert done.exit_code != 0 and "no longer registered" in done.output
     assert removed == [9]
+
+
+def test_every_page_of_a_directory_is_read_before_the_siblings_of_a_kept_root_go(
+    tmp_path,
+):
+    from hopsworks.cli import teardown
+
+    copied = tmp_path / "Resources" / "ontology" / "sales"
+    (copied / "dbt").mkdir(parents=True)
+    (copied / "dbt" / "dbt_project.yml").write_text("name: wwi_orders\n")
+    # Beside the root, one more sibling than a page of the dataset API holds.
+    for i in range(1001):
+        (copied / f"graph_{i:04}.json").write_text("{}\n")
+    projects = [
+        SimpleNamespace(
+            name="wwi_orders",
+            id=3001,
+            root_path="/Projects/demo/Resources/ontology/sales/dbt",
+        )
+    ]
+    datasets = _mounted(tmp_path)
+    deleter = teardown.Deleter(
+        SimpleNamespace(
+            get_dataset_api=lambda: datasets,
+            get_semantic_layer_api=lambda: _layer(projects, []),
+        )
+    )
+    [directory] = [
+        a
+        for a in teardown.plan(_recorded("sales"), "sales", {})[0]
+        if a.name == "Resources/ontology/sales"
+    ]
+
+    assert deleter.delete(directory) == (
+        "deleted all but Resources/ontology/sales/dbt (semantic project wwi_orders)"
+    )
+    assert _files(copied) == {"dbt/dbt_project.yml"}
 
 
 def test_a_system_that_is_not_an_ontology_system_deletes_its_directory_whole():

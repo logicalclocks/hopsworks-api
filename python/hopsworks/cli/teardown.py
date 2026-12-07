@@ -990,15 +990,16 @@ class Deleter:
         held = _held(asset.name, roots)
         if held:
             return f"kept {asset}: {held}"
-        return _delete_around(
-            asset.name,
-            roots,
-            lambda path: [
-                ontology_api._project_relative(p) for p in datasets.list(path)
-            ],
-            datasets.remove,
-            self.spec,
-        )
+
+        def listing(path: str) -> list[str]:
+            # A listing is one page, 1,000 children by default: every page is read
+            # before anything in the directory goes, which would shift the offsets.
+            found: list[str] = []
+            while page := datasets.list(path, offset=len(found)):
+                found += page
+            return [ontology_api._project_relative(p) for p in found]
+
+        return _delete_around(asset.name, roots, listing, datasets.remove, self.spec)
 
 
 def _held(path: str, roots: dict[str, str]) -> str | None:
@@ -1026,7 +1027,7 @@ def _delete_around(
     remove: Callable[[str], None],
     spec: str | None = None,
 ) -> str:
-    """Remove `path` but the roots of `roots` below it, the system.yaml `spec` when it lies below it, and the directories that lead to them; `children` lists a directory's paths."""
+    """Remove `path` but the roots of `roots` below it, the system.yaml `spec` when it lies below it, and the directories that lead to them; `children` lists every path in a directory, in full before any is removed."""
     below = {
         root: f"semantic project {name}"
         for root, name in roots.items()
