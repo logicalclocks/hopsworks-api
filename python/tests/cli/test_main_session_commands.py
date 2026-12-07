@@ -7,7 +7,6 @@ import json
 import sys
 from unittest import mock
 
-import hsfs.feature_group
 import hsml.deployment
 import pytest
 from click.testing import CliRunner
@@ -15,7 +14,8 @@ from hopsworks.cli import auth, config, main
 from hopsworks.cli.commands import context as context_cmd
 from hopsworks.cli.commands import project as project_cmd
 from hopsworks.cli.main import _explain_rest_error, cli
-from hopsworks_common import job
+from hopsworks_common import client, job
+from hsfs.core.feature_group_api import FeatureGroupApi
 from hsfs.feature import Feature
 
 from tests.cli.helpers import rest_error
@@ -264,10 +264,16 @@ def test_project_info_lists_the_active_project(mock_project, monkeypatch):
 
 
 def _feature_group(name, description, features):
-    fg = mock.Mock(spec=hsfs.feature_group.FeatureGroup)
-    fg.name, fg.version, fg.online_enabled = name, 1, True
-    fg.description, fg.features = description, features
-    return fg
+    return {
+        "type": "streamFeatureGroupDTO",
+        "id": 5,
+        "name": name,
+        "version": 1,
+        "onlineEnabled": True,
+        "featurestoreId": 67,
+        "description": description,
+        "features": features,
+    }
 
 
 def _deployment():
@@ -283,11 +289,14 @@ def _deployment():
 @pytest.fixture
 def context_project(mock_project, monkeypatch):
     fs = mock_project.get_feature_store.return_value
-    fs._feature_group_api._get_all.return_value = [
+    fs._feature_group_api._get_all_metadata.return_value = [
         _feature_group(
             "txn",
             "Card transactions",
-            [Feature("cc_num", "bigint", primary=True), Feature("amount", "double")],
+            [
+                {"name": "cc_num", "type": "bigint", "primary": True},
+                {"name": "amount", "type": "double"},
+            ],
         ),
         _feature_group("bare", "", []),
     ]
@@ -324,7 +333,9 @@ def test_context_markdown_describes_every_resource(context_project, monkeypatch)
     assert result.exit_code == 0, result.output
     fs = context_project.get_feature_store.return_value
     # The plain listing carries no features, so the summary asks for them.
-    fs._feature_group_api._get_all.assert_called_once_with(fs.id, with_features=True)
+    fs._feature_group_api._get_all_metadata.assert_called_once_with(
+        fs.id, with_features=True
+    )
     for line in (
         "### txn v1 [online]",
         "Card transactions",
@@ -341,6 +352,53 @@ def test_context_markdown_describes_every_resource(context_project, monkeypatch)
         assert line in result.output
     assert "### bare v1 [online]\n\n" in result.output
     assert "### plain v1\n\n" in result.output
+
+
+@pytest.mark.parametrize("singleton", [False, True])
+def test_context_summarizes_the_expanded_response_without_hydrating_features(
+    context_project, monkeypatch, singleton
+):
+    fs = context_project.get_feature_store.return_value
+    fs._feature_group_api = FeatureGroupApi()
+    dto = _feature_group(
+        "ledger",
+        "Ledger entries",
+        [
+            {"name": "Source ID", "type": "bigint", "primary": True},
+            {"name": "amount", "type": "double"},
+        ],
+    )
+    dto["onlineEnabled"] = False
+    dto["embeddingIndex"] = {"indexName": "vectors", "features": []}
+    transport = mock.Mock(_project_id=119)
+    transport._send_request.return_value = (
+        dto
+        if singleton
+        else {"items": [dto, {"name": "future_kind", "type": "newFeatureGroupDTO"}]}
+    )
+    monkeypatch.setattr(client, "_get_instance", lambda: transport)
+    hydrate = mock.Mock(wraps=Feature.from_response_json)
+    monkeypatch.setattr(Feature, "from_response_json", hydrate)
+    result = CliRunner().invoke(cli, ["--json", "context"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["feature_groups"] == [
+        {
+            "name": "ledger",
+            "version": 1,
+            "online_enabled": True,
+            "description": "Ledger entries",
+            "features": [
+                {"name": "source_id", "type": "bigint", "primary": True},
+                {"name": "amount", "type": "double", "primary": False},
+            ],
+        }
+    ]
+    transport._send_request.assert_called_once_with(
+        "GET",
+        ["project", 119, "featurestores", fs.id, "featuregroups"],
+        {"expand": ["features"]},
+    )
+    hydrate.assert_not_called()
 
 
 def test_context_skips_sections_it_could_not_read(context_project, monkeypatch):

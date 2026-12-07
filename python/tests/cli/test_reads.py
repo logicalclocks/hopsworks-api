@@ -577,8 +577,13 @@ def test_job_info_not_found(mock_project):
 
 def test_context_markdown(mock_project):
     fs = mock_project.get_feature_store.return_value
-    fs._feature_group_api._get_all.return_value = [
-        _feature_group("txn", features=[_feature("id", "bigint", primary=True)])
+    fs._feature_group_api._get_all_metadata.return_value = [
+        {
+            "type": "cachedFeaturegroupDTO",
+            "name": "txn",
+            "version": 1,
+            "features": [{"name": "id", "type": "bigint", "primary": True}],
+        }
     ]
     with (
         mock.patch.object(context_cmd.fv_cmd, "_list_feature_views", return_value=[]),
@@ -594,7 +599,9 @@ def test_context_markdown(mock_project):
 
 def test_context_json(mock_project):
     fs = mock_project.get_feature_store.return_value
-    fs._feature_group_api._get_all.return_value = [_feature_group("txn")]
+    fs._feature_group_api._get_all_metadata.return_value = [
+        {"type": "cachedFeaturegroupDTO", "name": "txn", "version": 1}
+    ]
     with (
         mock.patch.object(context_cmd.fv_cmd, "_list_feature_views", return_value=[]),
         mock.patch.object(context_cmd.model_cmd, "_list_models", return_value=[]),

@@ -316,6 +316,32 @@ class TestDataSourceApiInferMetadata:
         for column in columns[2:]:
             assert column["values"] == [None] * sample_rows
 
+    def test_inference_stops_normalizing_after_a_complete_sample(self, monkeypatch):
+        whitespace = MagicMock(wraps=data_source_api._INFERENCE_WHITESPACE)
+        monkeypatch.setattr(data_source_api, "_INFERENCE_WHITESPACE", whitespace)
+        value = "word   " * 50_000
+        assert data_source_api._inference_value(value) == ("word " * 24) + "…"
+        assert all(
+            len(call.args[1]) < len(value) for call in whitespace.sub.call_args_list
+        )
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            " " * 4096 + "🧾" * 122,
+            "a" * 119 + "\n" * 4096 + "b",
+            "a" * 120 + "\r\n" * 2048,
+            "\x00" * 4096 + " head " + "\x1c" * 1000 + " tail ",
+            "a" * 119 + "\u00a0" + "🧾" * 130,
+        ],
+    )
+    def test_inference_preserves_collapsed_and_trimmed_boundaries(self, value):
+        normalized = re.sub(r"\s+", " ", value, flags=re.ASCII).strip(
+            "".join(map(chr, range(33)))
+        )
+        expected = normalized[:120] + "…" if len(normalized) > 120 else normalized
+        assert data_source_api._inference_value(value) == expected
+
     def test_builds_columns_payload_from_preview(self):
         # Arrange — features and a 2-row preview where each row.values is a list
         # of {value0=col_name, value1=cell_value} pairs (mirrors the Java DTO).
