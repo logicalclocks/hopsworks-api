@@ -114,10 +114,31 @@ class TestEmbeddingIndexOptions:
             None,
         )
 
+    def test_data_type_is_sent_and_read_back(self):
+        index = EmbeddingIndex()
+        index.add_embedding(
+            "code", 256, SimilarityFunctionType.HAMMING, data_type="binary"
+        )
+
+        feature = index.to_dict()["features"][0]
+        assert (feature["dataType"], feature["similarityFunctionType"]) == (
+            "binary",
+            "hamming",
+        )
+        assert index._requested_options() == ["data_type"]
+        read_back = EmbeddingIndex.from_response_json(
+            {"indexName": "i", "colPrefix": "", "features": [feature]}
+        ).get_embedding("code")
+        assert (read_back.data_type, read_back.similarity_function_type) == (
+            "binary",
+            "hamming",
+        )
+
     @pytest.mark.parametrize(
         "kwargs, option",
         [
             ({"engine": "nmslib"}, "engine"),
+            ({"data_type": "int8"}, "data_type"),
             ({"mode": "on-disk"}, "mode"),
             ({"compression_level": "64x"}, "compression_level"),
         ],

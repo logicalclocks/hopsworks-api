@@ -161,6 +161,12 @@ class VectorDbClient:
                     f"feature: {feature.name} is not an embedding feature."
                 )
         self._check_filter(filter, embedding_feature.feature_group)
+        # An exact search bounds the scores itself, so it takes a bound on binary vectors too.
+        embedding = self._check_query_vector(
+            embedding_feature,
+            embedding,
+            not exact and (max_distance is not None or min_score is not None),
+        )
         col_name = embedding_feature.embedding_index.col_prefix + embedding_feature.name
         filter_clauses = [
             {"exists": {"field": col_name}},
@@ -292,7 +298,44 @@ class VectorDbClient:
     _script_space_types = {
         "l2_norm": "l2",
         "dot_product": "innerproduct",
+        "hamming": "hamming",
     }
+
+    @staticmethod
+    def _check_query_vector(embedding_feature, embedding, radial: bool):
+        """Refuse a query vector the embedding feature's data type cannot hold, and send a byte or binary one as integers.
+
+        OpenSearch refuses a fractional component with a parse error that does not say which, and a binary feature takes `dimension / 8` components.
+        """
+        data_type = getattr(embedding_feature, "data_type", None)
+        if data_type not in ("byte", "binary"):
+            return embedding
+        if data_type == "binary" and radial:
+            raise ValueError(
+                "OpenSearch does not run a radial search on binary vectors: pass k instead of max_distance or min_score."
+            )
+        components = list(embedding)
+        expected = (
+            embedding_feature.dimension // 8
+            if data_type == "binary"
+            else embedding_feature.dimension
+        )
+        if expected and len(components) != expected:
+            what = (
+                f"bits packed 8 to a component, so {expected} components"
+                if data_type == "binary"
+                else f"{expected} components"
+            )
+            raise ValueError(
+                f"Embedding feature `{embedding_feature.name}` holds {data_type} vectors of {what}, got {len(components)}."
+            )
+        if any(
+            not float(c).is_integer() or not -128 <= float(c) <= 127 for c in components
+        ):
+            raise ValueError(
+                f"Embedding feature `{embedding_feature.name}` holds {data_type} vectors, whose components are integers from -128 to 127."
+            )
+        return [int(c) for c in components]
 
     @staticmethod
     def _check_search_options(

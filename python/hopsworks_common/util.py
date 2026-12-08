@@ -140,6 +140,15 @@ def _validate_embedding_feature_type(embedding_index, schema):
                 f"Provide feature `{embedding.name}` has type `{feature_type}`, "
                 f"but requires one of the following: {', '.join(VALID_EMBEDDING_TYPE)}"
             )
+        data_type = getattr(embedding, "data_type", None)
+        if data_type in ("byte", "binary") and feature_type not in (
+            "array<int>",
+            "array<bigint>",
+        ):
+            raise FeatureStoreException(
+                f"Embedding feature `{embedding.name}` has data_type `{data_type}`, so it must be an array of integers "
+                f"from -128 to 127 of type array<int> or array<bigint>, but has type `{feature_type}`."
+            )
 
 
 @also_available_as("hopsworks.util._autofix_feature_name")

@@ -4327,7 +4327,9 @@ class FeatureGroup(FeatureGroupBase):
         Try using a large value of k and extract the top k items from the results if needed.
 
         Parameters:
-            embedding: The target embedding for which neighbors are to be found.
+            embedding:
+                The target embedding for which neighbors are to be found.
+                For a `byte` embedding feature, integers from -128 to 127; for a `binary` one, its bits packed 8 to each such integer.
             col:
                 The column name used to compute similarity score.
                 Required only if there are multiple embeddings.
@@ -4341,8 +4343,9 @@ class FeatureGroup(FeatureGroupBase):
                 It replaces, for this search, the `ef_search` the embedding feature was created with, or OpenSearch's default of 100.
             max_distance:
                 Return every neighbor within this distance instead of the `k` nearest, still at most `k` of them.
-                The distance is OpenSearch's: the squared L2 distance for `L2`, one minus the cosine similarity for `COSINE`, and the negated dot product for `DOT_PRODUCT`.
-                For `L2` it is the score this method returns.
+                The distance is OpenSearch's: the squared L2 distance for `L2`, one minus the cosine similarity for `COSINE`, the negated dot product for `DOT_PRODUCT`, and the number of differing bits for `HAMMING`.
+                For `L2` and `HAMMING` it is the score this method returns.
+                OpenSearch takes no bound on a binary embedding feature unless `exact` is set.
             min_score:
                 Return every neighbor whose OpenSearch k-NN score is at least this value instead of the `k` nearest, still at most `k` of them.
                 Pass either `max_distance` or `min_score`.
@@ -7021,7 +7024,9 @@ class ExternalFeatureGroup(FeatureGroupBase):
         Try using a large value of k and extract the top k items from the results if needed.
 
         Parameters:
-            embedding: The target embedding for which neighbors are to be found.
+            embedding:
+                The target embedding for which neighbors are to be found.
+                For a `byte` embedding feature, integers from -128 to 127; for a `binary` one, its bits packed 8 to each such integer.
             col:
                 The column name used to compute similarity score.
                 Required only if there are multiple embeddings.
@@ -7035,8 +7040,9 @@ class ExternalFeatureGroup(FeatureGroupBase):
                 It replaces, for this search, the `ef_search` the embedding feature was created with, or OpenSearch's default of 100.
             max_distance:
                 Return every neighbor within this distance instead of the `k` nearest, still at most `k` of them.
-                The distance is OpenSearch's: the squared L2 distance for `L2`, one minus the cosine similarity for `COSINE`, and the negated dot product for `DOT_PRODUCT`.
-                For `L2` it is the score this method returns.
+                The distance is OpenSearch's: the squared L2 distance for `L2`, one minus the cosine similarity for `COSINE`, the negated dot product for `DOT_PRODUCT`, and the number of differing bits for `HAMMING`.
+                For `L2` and `HAMMING` it is the score this method returns.
+                OpenSearch takes no bound on a binary embedding feature unless `exact` is set.
             min_score:
                 Return every neighbor whose OpenSearch k-NN score is at least this value instead of the `k` nearest, still at most `k` of them.
                 Pass either `max_distance` or `min_score`.

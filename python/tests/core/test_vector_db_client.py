@@ -1291,6 +1291,72 @@ class TestVectorDbClient:
 
         assert [distance for distance, _ in results] == [0.0, math.inf]
 
+    def _typed(self, mocker, data_type, dimension, similarity="l2_norm"):
+        feature = self.embedding_index.get_embedding("f2")
+        mocker.patch.object(feature, "_data_type", data_type)
+        mocker.patch.object(feature, "_dimension", dimension)
+        mocker.patch.object(feature, "_similarity_function_type", similarity)
+
+    def test_find_neighbors_sends_a_byte_query_as_integers(self, mocker):
+        self._typed(mocker, "byte", 3)
+
+        self.target._find_neighbors([1.0, -128, 127], feature=self.f2, k=5)
+
+        vector = self._last_knn()["vector"]
+        assert vector == [1, -128, 127]
+        assert all(type(component) is int for component in vector)
+
+    @pytest.mark.parametrize(
+        "data_type, dimension, vector, message",
+        [
+            ("byte", 3, [1.5, 2, 3], "integers from -128 to 127"),
+            ("byte", 3, [200, 0, 0], "integers from -128 to 127"),
+            ("byte", 3, [1, 2], "3 components, got 2"),
+            # 16 bits are 2 components of 8
+            ("binary", 16, [1, 2, 3], "so 2 components, got 3"),
+            ("binary", 16, [255, 0], "integers from -128 to 127"),
+        ],
+    )
+    def test_find_neighbors_refuses_a_query_the_data_type_cannot_hold(
+        self, mocker, data_type, dimension, vector, message
+    ):
+        self._typed(
+            mocker,
+            data_type,
+            dimension,
+            "hamming" if data_type == "binary" else "l2_norm",
+        )
+
+        with pytest.raises(ValueError, match=message):
+            self.target._find_neighbors(vector, feature=self.f2, k=5)
+
+        self.mock_os_wrapper._search.assert_not_called()
+
+    def test_find_neighbors_refuses_a_radial_search_of_binary_vectors(self, mocker):
+        # OpenSearch: "Binary data type does not support radial search"
+        self._typed(mocker, "binary", 16, "hamming")
+
+        with pytest.raises(ValueError, match="radial search on binary"):
+            self.target._find_neighbors([0, 0], feature=self.f2, k=5, max_distance=2)
+
+        self.mock_os_wrapper._search.assert_not_called()
+
+    def test_find_neighbors_exact_hamming_bounds_the_bit_distance(self, mocker):
+        # An exact search bounds its own scores, so it takes a bound on binary vectors; hamming scores 1 / (1 + bits).
+        self._typed(mocker, "binary", 16, "hamming")
+
+        self.target._find_neighbors(
+            [1, 0], feature=self.f2, k=5, exact=True, max_distance=3
+        )
+
+        body = self.mock_os_wrapper._search.call_args.kwargs["body"]
+        assert body["min_score"] == pytest.approx(0.25)
+        assert body["query"]["script_score"]["script"]["params"] == {
+            "field": "f2",
+            "query_value": [1.0, 0.0],
+            "space_type": "hamming",
+        }
+
     def test_find_neighbors_explains_a_search_option_opensearch_refuses(self, mocker):
         client = MagicMock()
         client.indices.get_field_mapping.return_value = self._field_mapping(

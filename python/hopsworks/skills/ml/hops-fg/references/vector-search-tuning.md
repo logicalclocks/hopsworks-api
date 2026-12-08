@@ -29,6 +29,8 @@ embedding_index.add_embedding(
 | `engine="lucene"` | Small index, or searches whose filter leaves few rows | Fewer compression levels |
 | `compression_level="2x"` | Halve the graph's memory (fp16 on faiss) | None measurable |
 | `mode="on_disk"` | Index does not fit in memory | Recall about 1 point lower at the default `ef_search`; raise it per search |
+| `data_type="byte"` | Embeddings already quantized to int8 | Integer arrays (-128..127); no `mode`/`compression_level`; cosine needs `engine="lucene"` |
+| `data_type="binary"` | Binary codes compared by Hamming distance | `similarity_function_type=HAMMING`; `dimension` in bits, a multiple of 8; arrays of `dimension / 8` integers |
 | `num_shards`, `num_replicas` | Index of its own (needs `index_name`) holding tens of millions of vectors | More OpenSearch resources |
 
 Measured on OpenSearch 3.8 with 250k 768-d and 150k 1536-d cosine embeddings, 2g heap, recall@10 against exact search:
@@ -48,6 +50,9 @@ Compression levels by engine on OpenSearch 3.8: faiss takes `1x`, `2x`, `8x`, `1
 OpenSearch refuses other combinations when the feature group is created, and the feature group is not created.
 Shards and replicas cannot be set on the project's shared default index, which is used when `index_name` is not given.
 The index options need Hopsworks 5.3; against an older backend, creating the feature group raises rather than building an index with the defaults.
+
+Binary vectors pack 8 bits into each integer from -128 to 127: a 256-bit code is an `array<int>` of 32 values, and `find_neighbors` returns the number of differing bits as the score.
+OpenSearch runs no `max_distance`/`min_score` search on binary vectors except with `exact=True`, and OpenSearch 2.19 fails a radial search of byte vectors (fixed in 3.x).
 
 ## Per search
 

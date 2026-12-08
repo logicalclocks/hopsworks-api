@@ -42,6 +42,8 @@ class SimilarityFunctionType:
     """Represents cosine similarity function."""
     DOT_PRODUCT: str = "dot_product"
     """Represents dot product similarity function."""
+    HAMMING: str = "hamming"
+    """The number of differing bits, for embedding features with `data_type="binary"` only."""
 
     def __init__(self) -> None:
         # Fix for the doc
@@ -119,7 +121,7 @@ class EmbeddingFeature:
         dimension: The dimensionality of the embedding feature.
         similarity_function_type:
             The type of similarity function used for the embedding feature.
-            Available functions are `L2`, `COSINE`, and `DOT_PRODUCT`.
+            Available functions are `L2`, `COSINE`, `DOT_PRODUCT` and, for binary vectors, `HAMMING`.
         model: A Model in hsml.
         feature_group: The feature group object that contains the embedding feature.
         embedding_index: The index for managing embedding features.
@@ -129,8 +131,10 @@ class EmbeddingFeature:
         ef_search: How many candidates a search keeps, unless the search passes its own.
         mode: Whether OpenSearch searches the vectors in memory or keeps full-precision vectors on disk.
         compression_level: How much smaller than 32-bit floats the vectors are kept in memory.
+        data_type: The type of each component of the vectors: `float` by default, `byte` or `binary`.
     """
 
+    _DATA_TYPES = ("float", "byte", "binary")
     _ENGINES = ("faiss", "lucene")
     _MODES = ("in_memory", "on_disk")
     _COMPRESSION_LEVELS = ("1x", "2x", "4x", "8x", "16x", "32x")
@@ -149,6 +153,7 @@ class EmbeddingFeature:
         ef_search: int | None = None,
         mode: Literal["in_memory", "on_disk"] | None = None,
         compression_level: Literal["1x", "2x", "4x", "8x", "16x", "32x"] | None = None,
+        data_type: Literal["float", "byte", "binary"] | None = None,
     ):
         self._name = name
         self._dimension = dimension
@@ -164,6 +169,7 @@ class EmbeddingFeature:
         self._compression_level = self._check_choice(
             "compression_level", compression_level, self._COMPRESSION_LEVELS
         )
+        self._data_type = self._check_choice("data_type", data_type, self._DATA_TYPES)
 
     @staticmethod
     def _check_choice(option: str, value: str | None, choices: tuple[str, ...]):
@@ -195,6 +201,7 @@ class EmbeddingFeature:
             ef_search=json_decamelized.get("ef_search"),
             mode=json_decamelized.get("mode"),
             compression_level=json_decamelized.get("compression_level"),
+            data_type=json_decamelized.get("data_type"),
         )
 
     @public
@@ -259,6 +266,12 @@ class EmbeddingFeature:
 
     @public
     @property
+    def data_type(self) -> str | None:
+        """The type of each component of the vectors: `float`, `byte` or `binary`; `None` is `float`."""
+        return self._data_type
+
+    @public
+    @property
     def feature_group(self) -> FeatureGroup | None:
         """The feature group object that contains the embedding feature."""
         return self._feature_group
@@ -312,6 +325,7 @@ class EmbeddingFeature:
             ("efSearch", self._ef_search),
             ("mode", self._mode),
             ("compressionLevel", self._compression_level),
+            ("dataType", self._data_type),
         ):
             if value is not None:
                 d[key] = value
@@ -391,6 +405,7 @@ class EmbeddingIndex:
         ef_search: int | None = None,
         mode: Literal["in_memory", "on_disk"] | None = None,
         compression_level: Literal["1x", "2x", "4x", "8x", "16x", "32x"] | None = None,
+        data_type: Literal["float", "byte", "binary"] | None = None,
     ):
         """Adds a new embedding feature to the index.
 
@@ -411,6 +426,17 @@ class EmbeddingIndex:
 
             # Half the memory: vectors kept as 16-bit floats
             embedding_index.add_embedding(name="item_vector", dimension=768, compression_level="2x")
+
+            # Quantized embeddings: integers from -128 to 127
+            embedding_index.add_embedding(name="int8_vector", dimension=768, data_type="byte")
+
+            # 256-bit binary codes, stored as 32 integers of 8 bits each and compared by Hamming distance
+            embedding_index.add_embedding(
+                name="code",
+                dimension=256,
+                similarity_function_type=SimilarityFunctionType.HAMMING,
+                data_type="binary",
+            )
             ```
 
         Parameters:
@@ -439,6 +465,12 @@ class EmbeddingIndex:
             compression_level:
                 How much smaller than 32-bit floats the vectors are kept in memory: `1x`, `2x`, `4x`, `8x`, `16x` or `32x`.
                 Which levels an engine takes depends on the OpenSearch version: on OpenSearch 3.8, `faiss` takes all but `4x` and `lucene` takes `1x`, `4x` and `32x`.
+            data_type:
+                The type of each component of the vectors, for embeddings a model already quantized.
+                `float`, the default, takes any number.
+                `byte` takes integers from -128 to 127 and uses a quarter of the memory of `float`; under `COSINE` it needs the `lucene` engine.
+                `binary` takes bits packed 8 to an integer from -128 to 127, so a vector has `dimension / 8` components, and needs the `HAMMING` similarity function and a `dimension` that is a multiple of 8.
+                The feature of a `byte` or `binary` embedding is an array of integers, and the embedding takes no `mode` or `compression_level`.
         """
         self._features[name] = EmbeddingFeature(
             name,
@@ -451,6 +483,7 @@ class EmbeddingIndex:
             ef_search=ef_search,
             mode=mode,
             compression_level=compression_level,
+            data_type=data_type,
         )
 
     @public
@@ -594,6 +627,7 @@ class EmbeddingIndex:
                 "ef_search",
                 "mode",
                 "compression_level",
+                "data_type",
             )
             if any(
                 getattr(feature, name) is not None
