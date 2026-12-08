@@ -563,34 +563,25 @@ class Job:
     @public
     @usage._method_logger
     def resume_schedule(self):
-        """Resumes the schedule of a Job execution."""
-        if self._job_schedule is None:
-            raise JobException("No schedule found for job")
-
-        job_schedule = JobSchedule(
-            id=self._job_schedule.id,
-            start_date_time=self._job_schedule.start_date_time,
-            cron_expression=self._job_schedule.cron_expression,
-            end_date_time=self._job_schedule.end_date_time,
-            enabled=True,
-        )
-        return self._update_schedule(job_schedule)
+        """Resumes the schedule of a Job execution, keeping every other schedule setting."""
+        return self._set_schedule_enabled(True)
 
     @public
     @usage._method_logger
     def pause_schedule(self):
-        """Pauses the schedule of a Job execution."""
+        """Pauses the schedule of a Job execution, keeping every other schedule setting."""
+        return self._set_schedule_enabled(False)
+
+    def _set_schedule_enabled(self, enabled: bool):
         if self._job_schedule is None:
             raise JobException("No schedule found for job")
-
-        job_schedule = JobSchedule(
-            id=self._job_schedule.id,
-            start_date_time=self._job_schedule.start_date_time,
-            cron_expression=self._job_schedule.cron_expression,
-            end_date_time=self._job_schedule.end_date_time,
-            enabled=False,
+        # The PUT replaces the whole schedule: a field left out would go back to its default.
+        config = self._job_schedule.to_dict()
+        config["enabled"] = enabled
+        self._job_schedule = self._job_api.create_or_update_schedule_job(
+            self._name, config
         )
-        return self._update_schedule(job_schedule)
+        return self._job_schedule
 
     @public
     @usage._method_logger

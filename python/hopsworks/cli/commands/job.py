@@ -887,6 +887,54 @@ def job_schedule_info(ctx: click.Context, name: str) -> None:
     output.print_table(["FIELD", "VALUE"], rows)
 
 
+def _set_schedule_enabled(ctx: click.Context, name: str, enabled: bool) -> None:
+    job = _get_job(ctx, name)
+    if getattr(job, "job_schedule", None) is None:
+        raise click.ClickException(f"No schedule attached to {name}.")
+    verb = "resume" if enabled else "pause"
+    try:
+        schedule = job.resume_schedule() if enabled else job.pause_schedule()
+    except Exception as exc:  # noqa: BLE001
+        raise click.ClickException(
+            f"Could not {verb} the schedule of job '{name}': {exc}"
+        ) from exc
+    output.success(
+        "✓ %s schedule of %s (%s, enabled: %s)",
+        "Resumed" if enabled else "Paused",
+        name,
+        schedule.cron_expression,
+        schedule.enabled,
+    )
+    if output.JSON_MODE:
+        output.print_json(_schedule_to_dict(schedule))
+
+
+@job_group.command("schedule-pause")
+@click.argument("name")
+@click.pass_context
+def job_schedule_pause(ctx: click.Context, name: str) -> None:
+    """Stop a schedule firing; its cron and settings are kept.
+
+    Args:
+        ctx: Click context.
+        name: Job name.
+    """
+    _set_schedule_enabled(ctx, name, False)
+
+
+@job_group.command("schedule-resume")
+@click.argument("name")
+@click.pass_context
+def job_schedule_resume(ctx: click.Context, name: str) -> None:
+    """Let a paused schedule fire again, cron and settings unchanged.
+
+    Args:
+        ctx: Click context.
+        name: Job name.
+    """
+    _set_schedule_enabled(ctx, name, True)
+
+
 @job_group.command("unschedule")
 @click.argument("name")
 @click.pass_context

@@ -158,6 +158,8 @@ snapshot in the 8 days before the window's end", recorded in `system.yaml`:
 ```bash
 hops job schedule telco-churn-inference "0 0 4 1 * ?"         # server default window
 hops job schedule-info telco-churn-inference                  # verify cron, enabled, next fire
+hops job schedule-pause telco-churn-inference                 # stop firing; cron and settings kept
+hops job schedule-resume telco-churn-inference
 ```
 
 The **same program** serves history: `hops job backfill` runs it once over a past
