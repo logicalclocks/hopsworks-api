@@ -4096,13 +4096,13 @@ class FeatureGroup(FeatureGroupBase):
             ```
 
         Example: Incremental feature pipeline — let the scheduler supply the window.
-            When the Hopsworks scheduler fires a job, it injects `HOPS_START_TIME`
+            When the Hopsworks scheduler fires a job whose [`Job.time_window_env_vars`][hopsworks.job.Job.time_window_env_vars] is `True`, it injects `HOPS_START_TIME`
             and `HOPS_END_TIME` env vars describing the data interval the run
             should process. If `start_time` / `end_time` are not passed to `read`,
             these env vars are used as defaults, so the same feature-pipeline
             code works whether launched by the scheduler, by a backfill
             (`Job.run(start_time=..., end_time=...)`), or manually.
-            A job whose [`Job.time_window_env_vars`][hopsworks.job.Job.time_window_env_vars] is `False` gets no window from the scheduler, so its `read()` returns the whole feature group:
+            A job with the setting off, the default, gets no window from the scheduler, so its `read()` returns the whole feature group:
 
             ```python
             # No explicit time args — falls back to HOPS_START_TIME / HOPS_END_TIME
