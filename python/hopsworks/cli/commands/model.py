@@ -87,7 +87,12 @@ def model_info(ctx: click.Context, name: str, version: int | None) -> None:
 def _list_models(project: Any) -> list[dict[str, Any]]:
     from hopsworks_common.core import rest
 
-    mr = project.get_model_registry()
+    try:
+        mr = project.get_model_registry()
+    except Exception as exc:  # noqa: BLE001
+        if session.no_models_dataset(exc):
+            return []
+        raise
     mr_id = getattr(mr, "model_registry_id", None) or getattr(mr, "id", None)
     if mr_id is None:
         return []
