@@ -1216,7 +1216,10 @@ class ModelServing:
             config["llm"] = {"source": chat[0]["source"], "id": chat[0]["id"]}
             ```
         """
-        return self._llm_models_from_response(self._serving_api._get_llm_models())
+        # The handle's project, as set_llm_default_model writes it: a later login may have moved the session elsewhere.
+        return self._llm_models_from_response(
+            self._serving_api._get_llm_models(self._project_id)
+        )
 
     @staticmethod
     def _llm_models_from_response(llms: dict[str, Any]) -> dict[str, Any]:

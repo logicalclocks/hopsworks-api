@@ -1228,6 +1228,19 @@ class TestLlmGateway:
             },
         ]
 
+    def test_get_llm_models_reads_the_handles_project(self, mocker, istio):
+        # The session may have moved to another project since the handle was taken.
+        ms = model_serving.ModelServing("proj", 1, project_namespace="ns")
+        get = mocker.patch.object(
+            ms._serving_api,
+            "_get_llm_models",
+            return_value={"available": True, "defaultModel": None, "items": []},
+        )
+
+        ms.get_llm_models()
+
+        get.assert_called_once_with(1)
+
     def test_get_llm_models_without_models_or_default(self, mocker, istio):
         ms = model_serving.ModelServing("proj", 1, project_namespace="ns")
         mocker.patch.object(
