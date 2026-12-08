@@ -152,8 +152,8 @@ class Job:
 
         A scheduled run, and a run started by hand on a job with an enabled schedule or a saved backfill window, gets them.
         With `False`, those runs get none of them, so [`FeatureGroup.read`][hsfs.feature_group.FeatureGroup.read] without a time range reads the whole feature group.
-        A window passed with the run, as by [`Job.run`][hopsworks_common.job.Job.run] with `start_time` and `end_time`, still sets `HOPS_START_TIME` and `HOPS_END_TIME`.
-        It applies to Python and Spark jobs; call [`Job.save`][hopsworks_common.job.Job.save] to apply a change.
+        A window passed with the run, as by [`Job.run`][hopsworks.job.Job.run] with `start_time` and `end_time`, still sets `HOPS_START_TIME` and `HOPS_END_TIME`.
+        It applies to Python and Spark jobs; call [`Job.save`][hopsworks.job.Job.save] to apply a change.
         """
         if isinstance(self._config, dict):
             return self._config.get("timeWindowEnvVars") is not False
