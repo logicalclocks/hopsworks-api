@@ -4101,7 +4101,8 @@ class FeatureGroup(FeatureGroupBase):
             should process. If `start_time` / `end_time` are not passed to `read`,
             these env vars are used as defaults, so the same feature-pipeline
             code works whether launched by the scheduler, by a backfill
-            (`Job.run(start_time=..., end_time=...)`), or manually:
+            (`Job.run(start_time=..., end_time=...)`), or manually.
+            A job whose [`Job.time_window_env_vars`][hopsworks_common.job.Job.time_window_env_vars] is `False` gets no window from the scheduler, so its `read()` returns the whole feature group:
 
             ```python
             # No explicit time args — falls back to HOPS_START_TIME / HOPS_END_TIME

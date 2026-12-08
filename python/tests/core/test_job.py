@@ -648,6 +648,25 @@ class TestJobDescription:
         assert j._description == "new description"
         assert j._config["description"] == "new description"
 
+    def test_time_window_env_vars_on_for_a_job_saved_before_the_field(self, mocker):
+        j = self._job(mocker)
+
+        assert j.time_window_env_vars is True
+
+    def test_time_window_env_vars_reads_the_config(self, mocker):
+        j = self._job(mocker)
+        j._config["timeWindowEnvVars"] = False
+
+        assert j.time_window_env_vars is False
+
+    def test_time_window_env_vars_setter_writes_the_config(self, mocker):
+        # save() persists the config, so the setter must write it there.
+        j = self._job(mocker)
+
+        j.time_window_env_vars = False
+
+        assert j._config["timeWindowEnvVars"] is False
+
     def test_config_setter_survives(self, mocker):
         # A duplicate `config` property definition used to shadow this setter.
         j = self._job(mocker)
