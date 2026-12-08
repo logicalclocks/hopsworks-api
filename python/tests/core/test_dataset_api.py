@@ -407,6 +407,52 @@ class TestDatasetApiMkdir:
         assert call.args[1] == ["project", 119, "dataset", "my_dataset"]
         assert call.kwargs["query_params"]["action"] == "create"
 
+    def _created(self, path):
+        return {
+            "name": path.rsplit("/", 1)[-1],
+            "attributes": {"path": f"/Projects/my_project/{path}"},
+        }
+
+    def test_mkdir_creates_missing_parents(self, mocker):
+        # The backend creates one level per request and answers 120001 when the parent is missing.
+        api = DatasetApi()
+        existing = {"Resources"}
+        mocker.patch.object(api, "exists", side_effect=lambda p: p in existing)
+        client_instance = self._patch_client(mocker, None)
+
+        def create(method, path_params, **kwargs):
+            path = path_params[3]
+            if path.rpartition("/")[0] not in existing:
+                raise _make_rest_api_error(120001, 422)
+            existing.add(path)
+            return self._created(path)
+
+        client_instance._send_request.side_effect = create
+
+        assert api.mkdir("Resources/a/b/c") == "/Projects/my_project/Resources/a/b/c"
+        assert {"Resources/a", "Resources/a/b", "Resources/a/b/c"} <= existing
+
+    def test_mkdir_takes_a_parent_another_writer_created(self, mocker):
+        api = DatasetApi()
+        mocker.patch.object(api, "exists", return_value=False)
+        client_instance = self._patch_client(mocker, None)
+        client_instance._send_request.side_effect = [
+            _make_rest_api_error(120001, 422),
+            _make_rest_api_error(110047, 409),
+            self._created("Resources/a/b"),
+        ]
+
+        assert api.mkdir("Resources/a/b") == "/Projects/my_project/Resources/a/b"
+
+    def test_mkdir_raises_other_errors(self, mocker):
+        api = DatasetApi()
+        client_instance = self._patch_client(mocker, None)
+        client_instance._send_request.side_effect = _make_rest_api_error(110047, 409)
+
+        with pytest.raises(RestAPIError):
+            api.mkdir("Resources/a")
+        assert client_instance._send_request.call_count == 1
+
 
 class TestDatasetApiList:
     @pytest.fixture
