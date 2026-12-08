@@ -161,7 +161,8 @@ class Job:
 
     @time_window_env_vars.setter
     def time_window_env_vars(self, enabled: bool):
-        self._config["timeWindowEnvVars"] = enabled
+        if isinstance(self._config, dict):
+            self._config["timeWindowEnvVars"] = enabled
 
     @public
     @property

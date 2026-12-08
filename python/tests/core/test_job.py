@@ -667,6 +667,15 @@ class TestJobDescription:
 
         assert j._config["timeWindowEnvVars"] is False
 
+    def test_time_window_env_vars_setter_leaves_a_non_dict_config_alone(self, mocker):
+        j = self._job(mocker)
+        j._config = None
+
+        j.time_window_env_vars = False
+
+        assert j._config is None
+        assert j.time_window_env_vars is True
+
     def test_config_setter_survives(self, mocker):
         # A duplicate `config` property definition used to shadow this setter.
         j = self._job(mocker)
