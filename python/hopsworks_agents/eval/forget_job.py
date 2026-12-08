@@ -6,11 +6,14 @@ a job can rewrite, so the deleted deployments are filed and this job is started
 for them once a day:
 
     python -m hopsworks_agents.eval.forget_job --deployment-ids 3,4 \
-        --feature-groups otel_spans,agent_memory_messages
+        --feature-groups otel_spans:812,agent_memory_messages:815
 
-Hopsworks names the feature groups to clean, and names only those it created.
+Hopsworks names the feature groups to clean, each with its id, and names only
+those it created.
 The names are not reserved: a project can have a feature group called
 ``otel_spans`` of its own, and this job must not delete from that one.
+So a feature group is cleaned only while the one of that name still has the id
+Hopsworks gave.
 
 Most projects have nothing offline: the agent tables are written online, and a
 Delta copy exists only for a deployment that traces with
@@ -65,6 +68,27 @@ def _delta_table(feature_group: Any) -> Any:
     return engine._delta_rs_table() if engine is not None else None
 
 
+def _owned(feature_store: Any, name: str, allowed: dict[str, int]) -> Any:
+    """The feature group of this name, if it is the one Hopsworks named.
+
+    None when Hopsworks did not name it, or when the project has none.
+
+    Raises:
+        RuntimeError: If the feature group of that name is not the one Hopsworks named: it was replaced since, and is not to be deleted from.
+    """
+    if name not in allowed:
+        return None
+    feature_group = feature_store.get_feature_group(name, 1)
+    if feature_group is None:
+        return None
+    if feature_group.id != allowed[name]:
+        raise RuntimeError(
+            f"feature group {name} has id {feature_group.id}, not the {allowed[name]} "
+            "Hopsworks created; leaving it alone"
+        )
+    return feature_group
+
+
 def _key_columns(feature_group: Any) -> list[str]:
     """The columns an offline delete matches on."""
     columns = list(feature_group.primary_key)
@@ -81,9 +105,11 @@ def _remove(feature_group: Any, rows: Any) -> int:
     return rows.num_rows
 
 
-def _forget_partitions(feature_store: Any, name: str, deployment_id: int) -> int:
+def _forget_partitions(
+    feature_store: Any, name: str, deployment_id: int, allowed: dict[str, int]
+) -> int:
     """Delete a deployment's partition of one feature group. Returns the rows deleted."""
-    feature_group = feature_store.get_feature_group(name, 1)
+    feature_group = _owned(feature_store, name, allowed)
     table = _delta_table(feature_group) if feature_group is not None else None
     if table is None:
         return 0
@@ -96,7 +122,9 @@ def _forget_partitions(feature_store: Any, name: str, deployment_id: int) -> int
     return _remove(feature_group, rows)
 
 
-def _forget_runs(feature_store: Any, deployment_id: int, allowed: set[str]) -> int:
+def _forget_runs(
+    feature_store: Any, deployment_id: int, allowed: dict[str, int]
+) -> int:
     """Delete the results of the deployment's evaluation runs. Returns the rows deleted.
 
     A result is found through its run, and the runs through the trials and the
@@ -106,9 +134,7 @@ def _forget_runs(feature_store: Any, deployment_id: int, allowed: set[str]) -> i
     found = []
     run_ids: set[str] = set()
     for name in RUN_FGS_WITH_DEPLOYMENT:
-        if name not in allowed:
-            continue
-        feature_group = feature_store.get_feature_group(name, 1)
+        feature_group = _owned(feature_store, name, allowed)
         table = _delta_table(feature_group) if feature_group is not None else None
         if table is None:
             continue
@@ -120,11 +146,7 @@ def _forget_runs(feature_store: Any, deployment_id: int, allowed: set[str]) -> i
         found.append((feature_group, rows))
 
     deleted = 0
-    results = (
-        feature_store.get_feature_group(RUN_RESULTS_FG, 1)
-        if run_ids and RUN_RESULTS_FG in allowed
-        else None
-    )
+    results = _owned(feature_store, RUN_RESULTS_FG, allowed) if run_ids else None
     table = _delta_table(results) if results is not None else None
     if table is not None:
         deleted += _remove(
@@ -140,7 +162,7 @@ def _forget_runs(feature_store: Any, deployment_id: int, allowed: set[str]) -> i
 
 
 def _forget_deployment(
-    feature_store: Any, deployment_id: int, allowed: set[str]
+    feature_store: Any, deployment_id: int, allowed: dict[str, int]
 ) -> list[str]:
     """Delete one deployment's offline rows. Returns what could not be cleaned."""
     failed = []
@@ -150,7 +172,9 @@ def _forget_deployment(
     ):
         try:
             if what in DEPLOYMENT_FGS:
-                deleted = _forget_partitions(feature_store, what, deployment_id)
+                deleted = _forget_partitions(
+                    feature_store, what, deployment_id, allowed
+                )
             else:
                 deleted = _forget_runs(feature_store, deployment_id, allowed)
         except Exception:  # noqa: BLE001 — one table must not keep the rest
@@ -168,17 +192,27 @@ def _forget_deployment(
 
 
 def _forget(
-    feature_store: Any, deployment_ids: list[int], feature_groups: list[str]
+    feature_store: Any, deployment_ids: list[int], feature_groups: dict[str, int]
 ) -> list[str]:
     """Delete the deployments' offline rows from the named feature groups.
 
     Returns what could not be cleaned.
     """
-    allowed = set(feature_groups)
+    allowed = feature_groups
     failed = []
     for deployment_id in deployment_ids:
         failed.extend(_forget_deployment(feature_store, deployment_id, allowed))
     return failed
+
+
+def _feature_groups(value: str) -> dict[str, int]:
+    try:
+        pairs = [part.rsplit(":", 1) for part in value.split(",") if part.strip()]
+        return {name.strip(): int(fg_id) for name, fg_id in pairs}
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"expected name:id pairs separated by commas, got {value!r}"
+        ) from None
 
 
 def _deployment_ids(value: str) -> list[int]:
@@ -211,10 +245,10 @@ def main() -> None:
     )
     parser.add_argument(
         "--feature-groups",
-        type=lambda value: [name for name in value.split(",") if name.strip()],
+        type=_feature_groups,
         required=True,
-        help="names of the agent feature groups Hopsworks created in the project, "
-        "separated by commas; no other is touched",
+        help="the agent feature groups Hopsworks created in the project, as name:id "
+        "pairs separated by commas; no other is touched",
     )
     args = parser.parse_args()
 

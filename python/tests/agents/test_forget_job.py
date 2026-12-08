@@ -10,6 +10,7 @@ class FakeFeatureGroup:
     """A feature group over a Delta table in a local folder."""
 
     def __init__(self, path, rows, primary_key, partition_key, fail=False):
+        self.id = 800 + len(str(path))
         self.path = str(path)
         self.primary_key = primary_key
         self.partition_key = partition_key
@@ -57,7 +58,8 @@ def forget(feature_store, deployment_ids, named=None):
     """Run the job; Hopsworks names every feature group there is unless told otherwise."""
     if named is None:
         named = list(feature_store.feature_groups)
-    return fj._forget(feature_store, deployment_ids, named)
+    ids = {name: feature_store.feature_groups[name].id for name in named}
+    return fj._forget(feature_store, deployment_ids, ids)
 
 
 @pytest.fixture(autouse=True)
@@ -102,6 +104,18 @@ def test_a_feature_group_hopsworks_did_not_name_is_not_touched(tmp_path):
     assert len(results.rows()) == 2
     assert len(metrics.rows()) == 2
     assert [r["run_id"] for r in trials.rows()] == ["r2"]
+
+
+def test_a_feature_group_created_again_under_the_name_is_not_touched(tmp_path):
+    # Hopsworks named the one it created; someone has since replaced it with their own
+    replacement = spans(tmp_path)
+
+    failed = fj._forget(
+        FakeFeatureStore({"otel_spans": replacement}), [3], {"otel_spans": 1}
+    )
+
+    assert failed == ["otel_spans of deployment 3"]
+    assert len(replacement.rows()) == 3
 
 
 def test_memory_is_deleted_by_its_string_deployment_id(tmp_path):
@@ -218,6 +232,15 @@ def test_one_failing_table_is_reported_and_the_rest_still_cleaned(tmp_path):
 
     assert failed == ["otel_spans of deployment 3"]
     assert events.rows() == []
+
+
+def test_feature_groups_are_read_as_name_and_id_pairs():
+    assert fj._feature_groups("otel_spans:812, agent_memory_facts:7") == {
+        "otel_spans": 812,
+        "agent_memory_facts": 7,
+    }
+    with pytest.raises(fj.argparse.ArgumentTypeError):
+        fj._feature_groups("otel_spans")
 
 
 def test_deployment_ids_are_read_from_a_comma_separated_argument():
