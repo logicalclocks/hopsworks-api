@@ -27,7 +27,7 @@ embedding_index.add_embedding(
 | `ef_construction` | Recall is low even with a high `ef_search` | Slower ingestion |
 | `ef_search` | Most searches need more recall than the default | Slower searches; `lucene` takes it only per search |
 | `engine="lucene"` | Small index, or searches whose filter leaves few rows | Fewer compression levels |
-| `compression_level="2x"` | Halve the graph's memory (fp16 on faiss) | None measurable |
+| `compression_level="2x"` | The vectors take most of the index's memory (fp16 on faiss) | Halves the vectors, not the graph's links; no recall loss measured |
 | `mode="on_disk"` | Index does not fit in memory | Recall about 1 point lower at the default `ef_search`; raise it per search |
 | `data_type="byte"` | Embeddings already quantized to int8 | Integer arrays (-128..127); no `mode`/`compression_level`; cosine needs `engine="lucene"` |
 | `data_type="binary"` | Binary codes compared by Hamming distance | `similarity_function_type=HAMMING`; `dimension` in bits, a multiple of 8; arrays of `dimension / 8` integers |
@@ -39,7 +39,7 @@ Measured on OpenSearch 3.8 with 250k 768-d and 150k 1536-d cosine embeddings, 2g
 | --- | --- | --- | --- |
 | Defaults | 0.995 to 0.999 | 4.5 to 7 ms | 4.1 to 4.4 GB peak |
 | `m=32, ef_construction=256` | 0.999 to 1.000 | 30 to 50% slower | Same; up to 40% slower ingestion |
-| `compression_level="2x"` | Same as defaults | Same | Graph memory halved; peak 0.5 GB lower |
+| `compression_level="2x"` | Same as defaults | Same | k-NN memory 769 → 402 MB at 768-d (links unchanged, so less saving at low dimension or high `m`); peak 0.5 GB lower |
 | `mode="on_disk"` | 0.979 to 0.992; 0.989 to 0.997 with `ef_search=200` | Fastest, 2.7 to 3.3 ms | Peak about 1.3 GB lower |
 | `engine="lucene"` | 0.983 to 0.996 | 3 to 4 ms | Peak 1.0 to 1.5 GB lower |
 
