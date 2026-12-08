@@ -28,6 +28,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import humps
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -117,7 +118,7 @@ class Deployment:
     def __init__(self, deployment_id: int, name: str, env: dict[str, str]):
         self.id = deployment_id
         self.name = name
-        self.versions = [{"version": 1, "env": dict(env)}]
+        self.versions = [{"version": 1, "env": dict(env), "config": {}}]
         self.active = 1
         self.status = "Running"
         self.revision = 1
@@ -130,6 +131,12 @@ class Deployment:
     def env(self) -> dict[str, str]:
         return next(v["env"] for v in self.versions if v["version"] == self.active)
 
+    def config(self) -> dict:
+        """What the active version stores beyond its variables, in the save's own keys."""
+        return next(
+            v.get("config", {}) for v in self.versions if v["version"] == self.active
+        )
+
     def json(self) -> dict:
         body = copy.deepcopy(
             json.loads((_FIXTURES / "predictor_fixtures.json").read_text())[
@@ -137,11 +144,12 @@ class Deployment:
             ]["response"]
         )
         running = self.status == "Running"
+        body.update(humps.decamelize(self.config()))
         body.update(
             id=self.id,
             name=self.name,
             version=self.active,
-            predictor="predictor.py",
+            predictor=self.config().get("predictor", "predictor.py"),
             project_namespace="ns",
             predictor_env_vars=[f"{k}={v}" for k, v in self.env().items()],
             status=self.status,
@@ -182,6 +190,9 @@ class ServingBackend(_Server):
         self.reject_writes: tuple[int, int, str] | None = None
         self.rollout_status = "Running"
         self.requests: list[tuple[str, str]] = []
+        self.saves: list[dict] = []
+        self.models: dict[tuple[str, int], dict] = {}
+        self.files: set[str] = set()
         super().__init__(_BackendHandler, context)
 
     def add(self, project_id: int, project: str, deployment: Deployment) -> None:
@@ -194,6 +205,16 @@ class ServingBackend(_Server):
     def writes(self) -> list[tuple[str, str]]:
         return [(m, p) for m, p in self.requests if m != "GET"]
 
+
+# The fields of a save that belong to the new version (hsml.deployment.Deployment.save).
+_VERSIONED = (
+    "predictor",
+    "modelVersion",
+    "modelPath",
+    "predictorEnvironment",
+    "predictorResources",
+    "predictorScalingConfig",
+)
 
 _NOT_FOUND = (404, {"errorCode": 240000, "usrMsg": "Deployment not found"})
 
@@ -241,6 +262,19 @@ class _BackendHandler(_Handler):
             return 404, {"errorCode": 150004, "usrMsg": "Project not found"}
         deployments = project["deployments"]
         rest = parts[2:]
+        if rest[:1] == ["dataset"] and method == "GET":
+            path = urllib.parse.unquote(rest[1]) if len(rest) > 1 else ""
+            if path in backend.files:
+                return 200, {
+                    "attributes": {"path": path, "name": path.rsplit("/", 1)[-1]}
+                }
+            return 404, {"errorCode": 110018, "usrMsg": "Path not found"}
+        if rest[:3] == ["modelregistries", parts[1], "models"] and method == "GET":
+            name, _, version = rest[3].rpartition("_")
+            model = backend.models.get((name, int(version)))
+            if model is None:
+                return 404, {"errorCode": 360000, "usrMsg": "Model not found"}
+            return 200, model
         if rest[:2] == ["inference", "models"]:
             return 200, {"predictions": json.loads(body or b"{}").get("instances")}
         if rest != ["serving"] and rest[:1] == ["serving"] and len(rest) >= 2:
@@ -274,7 +308,12 @@ class _BackendHandler(_Handler):
             d = next(x for x in deployments.values() if x.id == sent["id"])
             env = dict(e.split("=", 1) for e in sent.get("predictorEnvVars") or [])
             number = max(v["version"] for v in d.versions) + 1
-            d.versions.append({"version": number, "env": env})
+            config = {k: sent[k] for k in _VERSIONED if sent.get(k) is not None}
+            if "predictor" in config:
+                # Hopsworks keeps a version's script with the version and reports its file name.
+                config["predictor"] = config["predictor"].rsplit("/", 1)[-1]
+            backend.saves.append(sent)
+            d.versions.append({"version": number, "env": env, "config": config})
             d.roll(number)
             d.status = backend.rollout_status if d.status != "Stopped" else d.status
             return 200, d.json()

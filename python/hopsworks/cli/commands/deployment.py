@@ -1446,4 +1446,311 @@ def deployment_rollback(
     _finish(ctx, result, text)
 
 
+def _config(d: Any) -> dict[str, Any]:
+    """The parts of a deployment `update` changes, as read."""
+    resources = getattr(d, "resources", None)
+    limits = getattr(resources, "limits", None)
+    scaling = getattr(d, "scaling_configuration", None)
+    script = getattr(d, "script_file", None)
+    return {
+        "script": script.rsplit("/", 1)[-1] if script else None,
+        "default_predictor": bool(getattr(d.predictor, "default_predictor", False)),
+        "model_version": getattr(d, "model_version", None),
+        "environment": getattr(d, "environment", None),
+        "cores": getattr(limits, "cores", None),
+        "memory": getattr(limits, "memory", None),
+        "gpus": getattr(limits, "gpus", None),
+        "min_instances": getattr(scaling, "min_instances", None),
+        "max_instances": getattr(scaling, "max_instances", None),
+    }
+
+
+@deployment_group.command("update")
+@click.argument("name")
+@click.option(
+    "--script",
+    "script_file",
+    help="New predictor script: a local file (uploaded to HopsFS) or an existing "
+    "HopsFS path. A deployment on the default predictor moves to this script.",
+)
+@click.option(
+    "--model-version",
+    type=click.IntRange(min=1),
+    help="Serve this version of the same model.",
+)
+@click.option("--env", "environment", help="Inference environment name.")
+@click.option(
+    "--cores",
+    type=click.FloatRange(min=0, min_open=True),
+    help="CPU cores each instance may use; half of them are requested.",
+)
+@click.option(
+    "--memory",
+    type=click.IntRange(min=1),
+    help="Memory in MB each instance may use, all of it requested.",
+)
+@click.option(
+    "--gpus",
+    type=click.IntRange(min=0),
+    help="GPUs each instance requests and may use.",
+)
+@click.option(
+    "--min-instances", type=click.IntRange(min=0), help="Fewest instances to run."
+)
+@click.option(
+    "--max-instances", type=click.IntRange(min=1), help="Most instances to run."
+)
+@click.option(
+    "--timeout",
+    type=click.IntRange(min=1),
+    default=600,
+    show_default=True,
+    help=_TIMEOUT_HELP,
+)
+@click.pass_context
+def deployment_update(
+    ctx: click.Context,
+    name: str,
+    script_file: str | None,
+    model_version: int | None,
+    environment: str | None,
+    cores: float | None,
+    memory: int | None,
+    gpus: int | None,
+    min_instances: int | None,
+    max_instances: int | None,
+    timeout: int,
+) -> None:
+    """Change a deployment, saved as a new version.
+
+    `--script`, `--model-version`, `--env`, `--cores`, `--memory`, `--gpus`,
+    `--min-instances` and `--max-instances` change what they name.
+
+    The change is saved as a new version of the same deployment: its id, URL
+    and history stay, and `hops deployment rollback NAME <version>` undoes
+    it. Options left out keep their current values; a change that matches
+    what is there writes nothing ("unchanged"). A running deployment rolls
+    to the new version without stopping: the old instances serve until it
+    is Running. A stopped one is saved and stays stopped; start it with
+    `hops deployment start NAME`. Hopsworks refuses a version that does not
+    fit in the project's quota; the refusal is passed on.
+
+    With --json: {name, result, accepted, write, phase, changes, before,
+    after, http_status, error}. changes maps each changed field to
+    [before, after]. result is unchanged, applied, refused, not_ready or
+    unknown, as for set-env.
+
+    \f
+    Args:
+        ctx: Click context.
+        name: Deployment name.
+        script_file: New predictor script, local or HopsFS.
+        model_version: Model version to serve.
+        environment: Inference environment name.
+        cores: CPU cores per instance.
+        memory: Memory per instance in MB.
+        gpus: GPUs per instance.
+        min_instances: Fewest instances.
+        max_instances: Most instances.
+        timeout: Seconds the command may take.
+    """  # noqa: D301
+    given = (
+        script_file,
+        model_version,
+        environment,
+        cores,
+        memory,
+        gpus,
+        min_instances,
+        max_instances,
+    )
+    if all(v is None for v in given):
+        raise click.UsageError(
+            "Give at least one of --script, --model-version, --env, --cores, "
+            "--memory, --gpus, --min-instances, --max-instances."
+        )
+    if (
+        min_instances is not None
+        and max_instances is not None
+        and min_instances > max_instances
+    ):
+        raise click.UsageError("--min-instances is above --max-instances.")
+    if script_file and Path(script_file).is_file():
+        # The save runs from an empty directory (see write below).
+        script_file = str(Path(script_file).resolve())
+
+    budget = _budget(timeout)
+    result: dict[str, Any] = {
+        "name": name,
+        "result": None,
+        "accepted": False,
+        "write": "not_sent",
+        "phase": "login",
+        "changes": {},
+        "before": None,
+        "after": None,
+        "http_status": None,
+        "error": None,
+    }
+    ms, before = _read_before(ctx, name, budget[0], result)
+    deployment = before["deployment"]
+    current = _config(deployment)
+    result["before"]["config"] = current
+
+    target = dict(current)
+    if script_file:
+        target["script"] = script_file.rsplit("/", 1)[-1]
+        target["default_predictor"] = False
+    if environment is not None:
+        target["environment"] = environment
+    for key, value in (
+        ("cores", cores),
+        ("memory", memory),
+        ("gpus", gpus),
+        ("min_instances", min_instances),
+        ("max_instances", max_instances),
+    ):
+        if value is not None:
+            target[key] = value
+    if (
+        target["min_instances"] is not None
+        and target["max_instances"] is not None
+        and target["min_instances"] > target["max_instances"]
+    ):
+        raise click.UsageError(
+            f"--min-instances {target['min_instances']} is above the max instances "
+            f"{target['max_instances']}: pass --max-instances too."
+        )
+
+    model = None
+    if model_version is not None and model_version != current["model_version"]:
+        from hopsworks_common.client.base import request_deadline  # noqa: PLC0415
+
+        with request_deadline(budget[0]):
+            try:
+                model = deployment._model_api._get(
+                    deployment.model_name, model_version, deployment.model_registry_id
+                )
+            except Exception as exc:  # noqa: BLE001
+                if versions.not_found(exc):
+                    model = None
+                else:
+                    raise click.ClickException(
+                        f"Could not read model '{deployment.model_name}' "
+                        f"v{model_version}: {exc}"
+                    ) from exc
+        if model is None:
+            raise click.ClickException(
+                f"Model '{deployment.model_name}' has no version {model_version}: "
+                f"`hops model list` lists its versions."
+            )
+        framework = getattr(deployment.predictor, "model_framework", None)
+        if framework and getattr(model, "framework", None) != framework:
+            raise click.ClickException(
+                f"Model '{deployment.model_name}' v{model_version} is "
+                f"{model.framework}, the deployment serves {framework}: its model "
+                "server cannot change. Create a new deployment for it."
+            )
+        target["model_version"] = model_version
+
+    changes = {
+        k: [current[k], target[k]]
+        for k in target
+        if target[k] != current[k] or (k == "script" and script_file)
+    }
+    result["changes"] = changes
+    if not changes:
+        result.update(result="unchanged", phase="done")
+        _finish(ctx, result, f"Unchanged: {name} already has these settings.")
+        return
+
+    if before["status"] in _BUSY:
+        result.update(result="refused", error=f"deployment is {before['status']}")
+        _finish(
+            ctx,
+            result,
+            f"Refused, nothing saved: {name} is {before['status']}; "
+            "try again once it is Running or Stopped.",
+        )
+        return
+
+    def write() -> None:
+        if script_file:
+            deployment.script_file = script_file
+        if model is not None:
+            deployment.model_version = model.version
+            deployment.model_path = model.model_path
+        if environment is not None:
+            deployment.environment = environment
+        if any(v is not None for v in (cores, memory, gpus)):
+            from hsml.resources import Resources  # noqa: PLC0415
+
+            res = deployment.resources
+            limits = res.limits or Resources(cores=None, memory=None, gpus=None)
+            requests = res.requests or Resources(cores=None, memory=None, gpus=None)
+            if cores is not None:
+                limits.cores, requests.cores = cores, cores / 2
+            if memory is not None:
+                limits.memory = requests.memory = memory
+            if gpus is not None:
+                limits.gpus = requests.gpus = gpus
+            res.limits, res.requests = limits, requests
+        if min_instances is not None:
+            deployment.scaling_configuration.min_instances = min_instances
+        if max_instances is not None:
+            deployment.scaling_configuration.max_instances = max_instances
+        # On a save the SDK uploads a file in the working directory named like
+        # the stored script (a bare basename) in place of that script, so it
+        # runs from an empty directory; a new script is an absolute path here.
+        cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as empty:
+            os.chdir(empty)
+            try:
+                deployment.save(await_update=0, new_version=True)
+            finally:
+                os.chdir(cwd)
+
+    def is_target(live: dict[str, Any]) -> bool:
+        live["config"] = _config(live["deployment"])
+        return (
+            live["version"] is not None
+            and live["version"] > before["latest"]
+            and all(live["config"][k] == v[1] for k, v in changes.items())
+        )
+
+    _apply_write(
+        ms,
+        name,
+        before,
+        write,
+        lambda method, path: method == "PUT" and path[-1:] == ["serving"],
+        is_target,
+        budget,
+        result,
+    )
+    after = result["after"]
+    fields = ", ".join(sorted(changes))
+    if result["result"] == "applied":
+        text = (
+            f"Saved {name} as version {after['version']} ({fields}); "
+            f"{_state_words(after)}."
+        )
+        if after["status"] not in _READY:
+            text += f" Start it with `hops deployment start {name}`."
+    elif result["result"] == "refused":
+        text = (
+            f"Refused, nothing saved: {result['error'] or 'the save was not applied'}."
+        )
+    elif result["result"] == "not_ready":
+        text = (
+            f"Saved {name} as version {after['version']} ({fields}), not ready after "
+            f"{timeout} s: {_state_words(after)}. Read `hops deployment logs {name}`; "
+            f"the previous version {before['version']} is "
+            f"`hops deployment rollback {name} {before['version']}`."
+        )
+    else:
+        text = _unknown_words(name, result)
+    _finish(ctx, result, text)
+
+
 # endregion
