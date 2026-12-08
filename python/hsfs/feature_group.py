@@ -4349,8 +4349,10 @@ class FeatureGroup(FeatureGroupBase):
             rescore:
                 Whether to rescore the candidates of a compressed embedding feature with its full-precision vectors.
                 OpenSearch rescores `on_disk` features by default; `False` skips it for speed.
+                It applies to the `k` nearest and cannot be combined with `max_distance` or `min_score`.
             oversample_factor:
                 Rescore this many times `k` candidates of a compressed embedding feature, to find more of the true nearest neighbors.
+                It cannot be combined with `max_distance` or `min_score`.
             exact:
                 Score every row that passes `filter` instead of searching the HNSW graph.
                 It returns the true nearest neighbors, which makes it the reference for the recall of the approximate search, and it is faster when `filter` leaves few rows.
@@ -4359,6 +4361,8 @@ class FeatureGroup(FeatureGroupBase):
         Returns:
             A list of tuples representing the nearest neighbors.
             Each tuple contains: `(The similarity score, A list of feature values)`
+            The score is `1 / OpenSearch score - 1`, so smaller is nearer, and is the squared distance for `L2`.
+            A neighbor with an OpenSearch score of 0, such as a vector opposite to the query under `COSINE`, gets `math.inf`.
 
         Example:
             ```
@@ -7039,8 +7043,10 @@ class ExternalFeatureGroup(FeatureGroupBase):
             rescore:
                 Whether to rescore the candidates of a compressed embedding feature with its full-precision vectors.
                 OpenSearch rescores `on_disk` features by default; `False` skips it for speed.
+                It applies to the `k` nearest and cannot be combined with `max_distance` or `min_score`.
             oversample_factor:
                 Rescore this many times `k` candidates of a compressed embedding feature, to find more of the true nearest neighbors.
+                It cannot be combined with `max_distance` or `min_score`.
             exact:
                 Score every row that passes `filter` instead of searching the HNSW graph.
                 It returns the true nearest neighbors, which makes it the reference for the recall of the approximate search, and it is faster when `filter` leaves few rows.
@@ -7049,6 +7055,8 @@ class ExternalFeatureGroup(FeatureGroupBase):
         Returns:
             A list of tuples representing the nearest neighbors.
             Each tuple contains: `(The similarity score, A list of feature values)`.
+            The score is `1 / OpenSearch score - 1`, so smaller is nearer, and is the squared distance for `L2`.
+            A neighbor with an OpenSearch score of 0, such as a vector opposite to the query under `COSINE`, gets `math.inf`.
 
         Example:
             ```

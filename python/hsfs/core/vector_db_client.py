@@ -19,6 +19,7 @@ import base64
 import contextlib
 import json
 import logging
+import math
 import time
 import weakref
 from datetime import datetime, timezone
@@ -275,7 +276,7 @@ class VectorDbClient:
         # https://opensearch.org/docs/latest/search-plugins/knn/approximate-knn/#spaces
         return [
             (
-                1 / item["_score"] - 1,
+                self._score_to_distance(item["_score"]),
                 self._convert_to_pandas_type(
                     embedding_feature.feature_group.columns,
                     self._rewrite_result_key(
@@ -287,10 +288,9 @@ class VectorDbClient:
             for item in results["hits"]["hits"]
         ]
 
-    # OpenSearch's names of the similarity functions, for the exact k-NN script.
+    # OpenSearch's names of the similarity functions, for the exact k-NN script; cosine uses a Painless script instead.
     _script_space_types = {
         "l2_norm": "l2",
-        "cosine": "cosinesimil",
         "dot_product": "innerproduct",
     }
 
@@ -313,6 +313,13 @@ class VectorDbClient:
             )
         if ef_search is not None and ef_search < 1:
             raise ValueError(f"ef_search must be at least 1, got {ef_search}.")
+        if (max_distance is not None or min_score is not None) and (
+            rescore is not None or oversample_factor is not None
+        ):
+            # OpenSearch refuses a rescore clause in a radial search, even rescore=False.
+            raise ValueError(
+                "rescore and oversample_factor apply to the k nearest and cannot be combined with max_distance or min_score."
+            )
         if oversample_factor is not None:
             if rescore is False:
                 raise ValueError(
@@ -365,10 +372,18 @@ class VectorDbClient:
         return knn
 
     @staticmethod
-    def _distance_to_score(similarity_function_type: str, distance: float) -> float:
-        """The k-NN score of a document at `distance` in OpenSearch's distance space, which bounds an exact search as `max_distance` bounds a radial one.
+    def _score_to_distance(score: float) -> float:
+        """The score `find_neighbors` returns for a hit: `1 / score - 1`, smaller is nearer, which is the squared L2 distance for `l2_norm`.
 
-        Verified against OpenSearch 3.8, whose exact and approximate searches give a document the same score.
+        A hit with an OpenSearch score of 0, such as a vector opposite to the query under cosine, is infinitely far.
+        """
+        return math.inf if score <= 0 else 1 / score - 1
+
+    @staticmethod
+    def _distance_to_score(similarity_function_type: str, distance: float) -> float:
+        """The score of a document at `distance` in OpenSearch's distance space, which bounds an exact search as `max_distance` bounds a radial one.
+
+        It is the score the exact search gives, and the score the approximate search gives on OpenSearch 2.19 and later.
         """
         if similarity_function_type == "cosine":
             # distance is 1 - cosine similarity, from 0 to 2
@@ -393,22 +408,34 @@ class VectorDbClient:
 
         It returns the true nearest neighbors, so it is the reference to measure the recall of an approximate search against, and is the faster search when the filters leave few documents.
         """
+        # OpenSearch 1.3 refuses integers in the query vector of the scoring script.
+        query_value = [float(component) for component in embedding]
+        if similarity_function_type == "cosine":
+            # The knn_score script scores cosine as 1 + cosine on an index created before OpenSearch 2.19 and as (1 + cosine) / 2 on a newer one, which a client cannot tell apart.
+            # Painless gives the newer score on every index and OpenSearch version, so a bound converts to the same min_score everywhere.
+            script = {
+                "source": "Math.max(0, (1.0 + cosineSimilarity(params.query_value, doc[params.field])) / 2.0)",
+                "lang": "painless",
+                "params": {"field": col_name, "query_value": query_value},
+            }
+        else:
+            script = {
+                "source": "knn_score",
+                "lang": "knn",
+                "params": {
+                    "field": col_name,
+                    "query_value": query_value,
+                    "space_type": self._script_space_types.get(
+                        similarity_function_type, "l2"
+                    ),
+                },
+            }
         exact_body = {
             **body,
             "query": {
                 "script_score": {
                     "query": {"bool": {"filter": filter_clauses}},
-                    "script": {
-                        "source": "knn_score",
-                        "lang": "knn",
-                        "params": {
-                            "field": col_name,
-                            "query_value": embedding,
-                            "space_type": self._script_space_types.get(
-                                similarity_function_type, "l2"
-                            ),
-                        },
-                    },
+                    "script": script,
                 }
             },
         }

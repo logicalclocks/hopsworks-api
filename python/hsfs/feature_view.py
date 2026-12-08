@@ -1585,8 +1585,10 @@ class FeatureView:
             rescore:
                 Whether to rescore the candidates of a compressed embedding feature with its full-precision vectors.
                 OpenSearch rescores `on_disk` features by default; `False` skips it for speed.
+                It applies to the `k` nearest and cannot be combined with `max_distance` or `min_score`.
             oversample_factor:
                 Rescore this many times `k` candidates of a compressed embedding feature, to find more of the true nearest neighbors.
+                It cannot be combined with `max_distance` or `min_score`.
             exact:
                 Score every row that passes `filter` instead of searching the HNSW graph.
                 It returns the true nearest neighbors, which makes it the reference for the recall of the approximate search, and it is faster when `filter` leaves few rows.

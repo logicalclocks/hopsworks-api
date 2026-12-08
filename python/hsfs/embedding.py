@@ -575,5 +575,32 @@ class EmbeddingIndex:
             d["numReplicas"] = self._num_replicas
         return d
 
+    def _requested_options(self) -> list[str]:
+        """The names of the index options set on the index or any of its embedding features."""
+        index_options = [
+            name
+            for name, value in (
+                ("num_shards", self._num_shards),
+                ("num_replicas", self._num_replicas),
+            )
+            if value is not None
+        ]
+        feature_options = [
+            name
+            for name in (
+                "engine",
+                "m",
+                "ef_construction",
+                "ef_search",
+                "mode",
+                "compression_level",
+            )
+            if any(
+                getattr(feature, name) is not None
+                for feature in self._features.values()
+            )
+        ]
+        return index_options + feature_options
+
     def __repr__(self):
         return self.json()

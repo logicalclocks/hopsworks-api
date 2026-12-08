@@ -15,6 +15,7 @@
 #
 import copy
 import gc
+import math
 import time
 import weakref
 from datetime import datetime
@@ -1143,6 +1144,13 @@ class TestVectorDbClient:
             ({"oversample_factor": 2.0, "rescore": False}, "rescore=False"),
             ({"exact": True, "ef_search": 100}, "ef_search"),
             ({"exact": True, "oversample_factor": 2.0}, "oversample_factor"),
+            # OpenSearch refuses a rescore clause in a radial search, even rescore=False
+            ({"max_distance": 10, "rescore": False}, "max_distance or min_score"),
+            ({"min_score": 0.5, "rescore": True}, "max_distance or min_score"),
+            (
+                {"max_distance": 10, "oversample_factor": 2.0},
+                "max_distance or min_score",
+            ),
         ],
     )
     def test_find_neighbors_refuses_search_options_opensearch_cannot_run(
@@ -1184,9 +1192,8 @@ class TestVectorDbClient:
     @pytest.mark.parametrize(
         "similarity, space_type, max_distance, min_score",
         [
-            # scores as OpenSearch 3.8 gives them: l2 1/(1+d), cosine 1-d/2, inner product 1-d below 0 and 1/(1+d) above
+            # scores as OpenSearch 3.8 gives them: l2 1/(1+d), inner product 1-d below 0 and 1/(1+d) above
             ("l2_norm", "l2", 0.89, 1 / 1.89),
-            ("cosine", "cosinesimil", 1.0, 0.5),
             ("dot_product", "innerproduct", -2.0, 3.0),
             ("dot_product", "innerproduct", 3.0, 0.25),
         ],
@@ -1214,6 +1221,75 @@ class TestVectorDbClient:
             body["query"]["script_score"]["script"]["params"]["space_type"]
             == space_type
         )
+
+    @pytest.mark.parametrize(
+        "max_distance, min_score", [(None, None), (1.0, 0.5), (0.0, 1.0), (2.0, 0.0)]
+    )
+    def test_find_neighbors_exact_cosine_scores_the_same_on_every_index(
+        self, mocker, max_distance, min_score
+    ):
+        # knn_score scores cosine by the version that created the index: 1 + cos before OpenSearch 2.19, (1 + cos) / 2 since.
+        # The Painless script gives (1 + cos) / 2 everywhere, so the distance d = 1 - cos bounds it at 1 - d / 2.
+        mocker.patch.object(
+            self.embedding_index.get_embedding("f2"),
+            "_similarity_function_type",
+            "cosine",
+        )
+
+        self.target._find_neighbors(
+            [1.0, 2.0, 3.0],
+            feature=self.f2,
+            k=5,
+            max_distance=max_distance,
+            exact=True,
+        )
+
+        body = self.mock_os_wrapper._search.call_args.kwargs["body"]
+        assert body.get("min_score") == (
+            None if min_score is None else pytest.approx(min_score)
+        )
+        script = body["query"]["script_score"]["script"]
+        assert script["lang"] == "painless"
+        assert (
+            "cosineSimilarity(params.query_value, doc[params.field])"
+            in script["source"]
+        )
+        assert script["params"] == {"field": "f2", "query_value": [1.0, 2.0, 3.0]}
+
+    @pytest.mark.parametrize("similarity", ["l2_norm", "cosine", "dot_product"])
+    def test_find_neighbors_exact_sends_a_float_query_vector(self, mocker, similarity):
+        # OpenSearch 1.3 cannot cast an integer component of the script's query vector to a double.
+        mocker.patch.object(
+            self.embedding_index.get_embedding("f2"),
+            "_similarity_function_type",
+            similarity,
+        )
+
+        self.target._find_neighbors([1, 2, 3], feature=self.f2, k=5, exact=True)
+
+        query_value = self.mock_os_wrapper._search.call_args.kwargs["body"]["query"][
+            "script_score"
+        ]["script"]["params"]["query_value"]
+        assert query_value == [1.0, 2.0, 3.0]
+        assert all(type(component) is float for component in query_value)
+
+    @pytest.mark.parametrize("exact", [True, False])
+    def test_find_neighbors_returns_a_zero_score_as_infinitely_far(self, exact):
+        # A vector opposite to the query scores 0 under cosine; it must not lose the other neighbors to a ZeroDivisionError.
+        self.mock_os_wrapper._search.return_value = {
+            "hits": {
+                "hits": [
+                    {"_score": 1.0, "_source": {"f1": 1}},
+                    {"_score": 0.0, "_source": {"f1": 2}},
+                ]
+            }
+        }
+
+        results = self.target._find_neighbors(
+            [1.0, 2.0, 3.0], feature=self.f2, k=2, exact=exact
+        )
+
+        assert [distance for distance, _ in results] == [0.0, math.inf]
 
     def test_find_neighbors_explains_a_search_option_opensearch_refuses(self, mocker):
         client = MagicMock()
