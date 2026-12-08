@@ -198,10 +198,12 @@ class FeatureView:
         extra_log_columns: list[Feature] | dict[str, str] | None = None,
         missing_mandatory_tags: list[dict[str, Any]] | None = None,
         tags: list[tag.Tag] | None = None,
+        created: str | None = None,
         **kwargs,
     ) -> None:
         self._name = name
         self._id = id
+        self._created = created
         self._tags: list[tag.Tag] | None = tags
         self._query = query
         # Check if query has any ambiguous columns and print warning in these cases:
@@ -5415,6 +5417,7 @@ class FeatureView:
             ),
             missing_mandatory_tags=json_decamelized.get("missing_mandatory_tags", None),
             tags=tags,
+            created=json_decamelized.get("created", None),
         )
         features = json_decamelized.get("features", [])
         if features:
@@ -5508,8 +5511,9 @@ class FeatureView:
             "logging_enabled",
         ]:
             self._update_attribute_if_present(self, other, key)
-        # Read-only, so it cannot go through the setter loop above.
+        # Read-only, so they cannot go through the setter loop above.
         self._max_feature_age = other._max_feature_age
+        self._created = other._created or self._created
         self._init_feature_monitoring_engine()
         return self
 
@@ -6563,6 +6567,12 @@ class FeatureView:
     def description(self) -> str | None:
         """Description of the feature view."""
         return self._description
+
+    @public
+    @property
+    def created(self) -> str | None:
+        """When the feature view was created, as Hopsworks returns it (ISO-8601, UTC); None before it is saved."""
+        return self._created
 
     @description.setter
     def description(self, description: str | None) -> None:

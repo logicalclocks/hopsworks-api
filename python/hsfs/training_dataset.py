@@ -117,6 +117,7 @@ class TrainingDatasetBase:
         self._not_reproducible_reasons = not_reproducible_reasons or []
         self._version = version
         self._description = description
+        self._created = created
         self._spine_anchored = bool(spine_anchored)
         self._data_format = data_format
         self._validation_size = validation_size
@@ -316,6 +317,11 @@ class TrainingDatasetBase:
     @description.setter
     def description(self, description: str | None) -> None:
         self._description = description
+
+    @property
+    def created(self) -> str | None:
+        """When the training dataset was created, as Hopsworks returns it (ISO-8601, UTC); None before it is saved."""
+        return self._created
 
     @property
     def missing_mandatory_tags(self) -> list[dict[str, Any]]:

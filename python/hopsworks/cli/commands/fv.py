@@ -14,6 +14,7 @@ from typing import Any
 
 import click
 from hopsworks.cli import joinspec, lineage, output, session, versions
+from hopsworks.cli.commands.job import _ts_label, _ts_or_none
 
 
 # How many rows `fv read` prints without `--n`.
@@ -48,10 +49,13 @@ def fv_list(ctx: click.Context) -> None:
                     if f.get("label")
                 )
                 or "-",
+                _ts_label(item.get("created")),
                 output.first_line(item.get("description"), empty=""),
             ]
         )
-    output.print_table(["ID", "NAME", "VERSION", "LABELS", "DESCRIPTION"], rows)
+    output.print_table(
+        ["ID", "NAME", "VERSION", "LABELS", "CREATED", "DESCRIPTION"], rows
+    )
 
 
 def _get_fv(
@@ -93,6 +97,7 @@ def fv_info(ctx: click.Context, name: str, version: int | None) -> None:
         ["Name", getattr(fv, "name", "?")],
         ["Version", getattr(fv, "version", "?")],
         ["Labels", ", ".join(getattr(fv, "labels", []) or []) or "-"],
+        ["Created", _ts_label(getattr(fv, "created", None))],
         ["Description", output.first_line(getattr(fv, "description", ""))],
         ["Tags", output.format_mapping(output.read_tags(fv))],
     ]
@@ -205,6 +210,7 @@ def _fv_to_dict(fv: Any) -> dict[str, Any]:
         "name": getattr(fv, "name", None),
         "version": getattr(fv, "version", None),
         "labels": list(getattr(fv, "labels", []) or []),
+        "created": _ts_or_none(getattr(fv, "created", None)),
         "description": getattr(fv, "description", None),
         "tags": output.read_tags(fv),
         "features": [
