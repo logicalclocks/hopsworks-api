@@ -52,7 +52,23 @@ class FeatureGroupApi:
 
         Returns:
             updated metadata object of the feature group
+
+        Raises:
+            hopsworks.client.exceptions.FeatureStoreException: If the embedding index sets index options and the backend predates Hopsworks 5.3.
         """
+        embedding_index = getattr(feature_group_instance, "embedding_index", None)
+        requested_options = (
+            embedding_index._requested_options() if embedding_index else []
+        )
+        if requested_options:
+            # An older backend ignores the options and creates the index with OpenSearch's defaults, which cannot be changed afterwards.
+            backend_version = client._backend_before_5_3()
+            if backend_version:
+                raise FeatureStoreException(
+                    f"Hopsworks {backend_version} cannot set the embedding index options {', '.join(requested_options)}; "
+                    "they need Hopsworks 5.3 or later. "
+                    "Leave them out to create the index with OpenSearch's defaults."
+                )
         _client = client._get_instance()
         path_params = [
             "project",

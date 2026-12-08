@@ -1543,6 +1543,13 @@ class FeatureView:
         filter: Filter | Logic | None = None,
         external: bool | None = None,
         return_type: Literal["list", "polars", "pandas"] = "list",
+        *,
+        ef_search: int | None = None,
+        max_distance: float | None = None,
+        min_score: float | None = None,
+        rescore: bool | None = None,
+        oversample_factor: float | None = None,
+        exact: bool = False,
     ) -> list[list[Any]]:
         """Finds the nearest neighbors for a given embedding in the vector database.
 
@@ -1554,7 +1561,9 @@ class FeatureView:
             To avoid this, set `return_type` to `"list"` or `"pandas"`.
 
         Parameters:
-            embedding: The target embedding for which neighbors are to be found.
+            embedding:
+                The target embedding for which neighbors are to be found.
+                For a `byte` embedding feature, integers from -128 to 127; for a `binary` one, its bits packed 8 to each such integer.
             feature:
                 The feature used to compute similarity score.
                 Required only if there are multiple embeddings.
@@ -1565,6 +1574,30 @@ class FeatureView:
                 If set to `False`, the online feature store storage connector is used which relies on the private IP.
                 Defaults to `True` if connection to Hopsworks is established from external environment (e.g AWS Sagemaker or Google Colab), otherwise to `False`.
             return_type: The format in which to return the neighbors.
+            ef_search:
+                How many candidates the approximate search keeps while walking the HNSW graph; higher finds more of the true nearest neighbors and is slower.
+                It replaces, for this search, the `ef_search` the embedding feature was created with, or OpenSearch's default of 100.
+            max_distance:
+                Return the neighbors within this distance instead of the `k` nearest, still at most `k` of them.
+                With `exact=True` they are every row within it; the approximate search can miss rows its graph walk does not reach, and OpenSearch runs it only on vectors compressed at most `2x` (not `on_disk`).
+                The distance is OpenSearch's: the squared L2 distance for `L2`, one minus the cosine similarity for `COSINE`, the negated dot product for `DOT_PRODUCT`, and the number of differing bits for `HAMMING`.
+                For `L2` and `HAMMING` it is the score this method returns.
+                OpenSearch takes no bound on a binary embedding feature unless `exact` is set.
+            min_score:
+                Return the neighbors whose OpenSearch k-NN score is at least this value instead of the `k` nearest, still at most `k` of them, with the same limits as `max_distance`.
+                Pass either `max_distance` or `min_score`.
+            rescore:
+                Whether to rescore the candidates of a compressed embedding feature with its full-precision vectors.
+                OpenSearch rescores `on_disk` features by default; `False` skips it for speed.
+                It applies to the `k` nearest and cannot be combined with `max_distance` or `min_score`.
+            oversample_factor:
+                Rescore this many times `k` candidates of a compressed embedding feature, to find more of the true nearest neighbors.
+                It cannot be combined with `max_distance` or `min_score`.
+            exact:
+                Score every row that passes `filter` instead of searching the HNSW graph.
+                It returns the true nearest neighbors, which makes it the reference for the recall of the approximate search, and it is faster when `filter` leaves few rows.
+                It cannot be combined with `ef_search`, `rescore` or `oversample_factor`.
+                It needs every shard of the index, and raises when one is unavailable rather than answering from the rest.
 
         Returns:
             The nearest neighbor feature vectors.
@@ -1603,6 +1636,12 @@ class FeatureView:
             feature=(feature if feature else None),
             k=k,
             filter=filter,
+            ef_search=ef_search,
+            max_distance=max_distance,
+            min_score=min_score,
+            rescore=rescore,
+            oversample_factor=oversample_factor,
+            exact=exact,
         )
         if len(results) == 0:
             return []

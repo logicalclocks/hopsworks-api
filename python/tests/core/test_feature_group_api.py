@@ -22,6 +22,7 @@ import pytest
 from hopsworks_common.client.exceptions import FeatureStoreException
 from hsfs import feature_group as fg_mod
 from hsfs.core import feature_group_api
+from hsfs.embedding import EmbeddingIndex
 
 
 class TestFeatureGroupApi:
@@ -240,3 +241,55 @@ class TestFeatureGroupApi:
         send_request = self._delete(mocker, backend_version="5.2.4")
 
         send_request.assert_called_once()
+
+    # region Embedding index options
+
+    def _save(self, mocker, backend_version, embedding_index):
+        client_mock = Mock()
+        client_mock._project_id = 119
+        mocker.patch("hopsworks_common.client._get_instance", return_value=client_mock)
+        mocker.patch(
+            "hopsworks_common.client._get_connection",
+            return_value=mocker.Mock(backend_version=backend_version),
+        )
+        fg = Mock(feature_store_id=67, embedding_index=embedding_index)
+        feature_group_api.FeatureGroupApi()._save(fg)
+        return client_mock._send_request
+
+    @pytest.mark.parametrize(
+        "index_kwargs, embedding_kwargs, options",
+        [
+            ({"index_name": "products", "num_replicas": 1}, {}, "num_replicas"),
+            ({}, {"m": 32, "mode": "on_disk"}, "m, mode"),
+        ],
+    )
+    def test_save_with_index_options_refuses_a_backend_older_than_5_3(
+        self, mocker, index_kwargs, embedding_kwargs, options
+    ):
+        # An older backend ignores the options and builds an index with OpenSearch's defaults that cannot be changed afterwards.
+        embedding_index = EmbeddingIndex(**index_kwargs)
+        embedding_index.add_embedding("vector", 8, **embedding_kwargs)
+
+        with pytest.raises(FeatureStoreException, match=f"options {options};"):
+            self._save(mocker, "5.2.4", embedding_index)
+
+    @pytest.mark.parametrize("backend_version", ["5.2.4", None])
+    def test_save_without_index_options_runs_against_any_backend(
+        self, mocker, backend_version
+    ):
+        embedding_index = EmbeddingIndex()
+        embedding_index.add_embedding("vector", 8)
+
+        send_request = self._save(mocker, backend_version, embedding_index)
+
+        send_request.assert_called_once()
+
+    def test_save_with_index_options_runs_against_5_3(self, mocker):
+        embedding_index = EmbeddingIndex()
+        embedding_index.add_embedding("vector", 8, engine="lucene")
+
+        send_request = self._save(mocker, "5.3.0-SNAPSHOT", embedding_index)
+
+        send_request.assert_called_once()
+
+    # endregion
