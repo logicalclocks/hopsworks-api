@@ -28,6 +28,7 @@ class HudiFeatureGroupAlias:
         alias: str,
         left_feature_group_end_timestamp: int | None = None,
         left_feature_group_start_timestamp: int | None = None,
+        left_feature_group_end_version: int | None = None,
         **kwargs,
     ) -> None:
         self._feature_group = feature_group_module.FeatureGroup.from_response_json(
@@ -36,6 +37,7 @@ class HudiFeatureGroupAlias:
         self._alias = alias
         self._left_feature_group_start_timestamp = left_feature_group_start_timestamp
         self._left_feature_group_end_timestamp = left_feature_group_end_timestamp
+        self._left_feature_group_end_version = left_feature_group_end_version
 
     @classmethod
     def from_response_json(cls, json_dict: dict[str, Any]) -> HudiFeatureGroupAlias:
@@ -57,3 +59,8 @@ class HudiFeatureGroupAlias:
     @property
     def left_feature_group_end_timestamp(self) -> int | None:
         return self._left_feature_group_end_timestamp
+
+    @property
+    def left_feature_group_end_version(self) -> int | None:
+        """The table version to open exactly: set when the read is pinned to a recorded commit."""
+        return self._left_feature_group_end_version

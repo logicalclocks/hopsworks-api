@@ -21,7 +21,7 @@ it and generate a controlled, native maintenance program.
 
 ## Phase 0: ask before scanning
 
-Use AskUserQuestion to settle four things up front:
+Use AskUserQuestion (`ask_user` in GitHub Copilot) to settle four things up front:
 
 1. **Which tables** — a named feature group, the largest N by size (list them
    with `ls -s` on the mounted db dir), or every offline feature group.
@@ -59,10 +59,12 @@ clustering or partition key; without access patterns you will produce
 plausible but harmful recommendations (partitioning by a high-cardinality id
 is the classic one). Gather it from:
 - The project's feature views: their join keys and filters are declared
-  workload. `hops fv list` and `hops fv get <name>` show them.
+  workload. Find the view with `hops fv list`, then use
+  `query = fs.get_feature_view(name, version=version).query` to inspect
+  `query.joins` and `query.filters`.
 - The feature group's `event_time` column: time filters dominate training
   data reads, so it is the default sort/cluster candidate.
-- The user: AskUserQuestion for the columns their queries filter and join on,
+- The user: AskUserQuestion (`ask_user` in GitHub Copilot) for the columns their queries filter and join on,
   and roughly how often.
 
 Pass what you learn to the planner as `--filter-columns`; it refuses to

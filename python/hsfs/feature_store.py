@@ -185,12 +185,8 @@ class FeatureStore:
                 stacklevel=1,
             )
             version = self.DEFAULT_VERSION
-        feature_group_object = self._feature_group_api._get(self.id, name, version)
-        if feature_group_object:
-            feature_group_object.feature_store = self
-            util._check_missing_mandatory_tags(
-                feature_group_object.missing_mandatory_tags
-            )
+        feature_group_object = self._get_feature_group_in_store(name, version)
+        if feature_group_object is not None:
             return feature_group_object
 
         # Not in this store. The same feature group may live in a store shared
@@ -207,6 +203,25 @@ class FeatureStore:
                 f"`project.get_feature_store(name='{shared_store}')"
                 f".get_feature_group('{name}', version={version})`."
             )
+        return None
+
+    def _get_feature_group_in_store(
+        self, name: str, version: int
+    ) -> (
+        feature_group.FeatureGroup
+        | feature_group.ExternalFeatureGroup
+        | feature_group.SpineGroup
+        | None
+    ):
+        """Get this store's version without searching stores shared with the project."""
+        feature_group_object = self._feature_group_api._get(self.id, name, version)
+        if feature_group_object:
+            feature_group_object.feature_store = self
+            util._check_missing_mandatory_tags(
+                feature_group_object.missing_mandatory_tags
+            )
+            return feature_group_object
+
         return None
 
     def _find_in_shared_stores(self, name: str, version: int) -> str | None:

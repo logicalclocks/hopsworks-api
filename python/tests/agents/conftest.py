@@ -21,6 +21,7 @@ NEEDS_FASTAPI = [
     "test_a2a_durable.py",
     "test_a2a_push.py",
     "test_app.py",
+    "test_attachment_limits.py",
     "test_evaluation.py",
     "test_harness_sessions_app.py",
     "test_identity.py",

@@ -74,6 +74,7 @@ def _make_alias(start_timestamp=None, end_timestamp=None, alias="fg_1"):
     fg_alias.alias = alias
     fg_alias.left_feature_group_start_timestamp = start_timestamp
     fg_alias.left_feature_group_end_timestamp = end_timestamp
+    fg_alias.left_feature_group_end_version = None
     return fg_alias
 
 

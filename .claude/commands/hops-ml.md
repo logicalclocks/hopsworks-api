@@ -122,7 +122,8 @@ data** (when there is no data yet). Record one `requirements.data_sources+=` ent
   ```bash
   ( read -rsp 'Snowflake password: ' HOPSWORKS_DS_SNOWFLAKE_PASSWORD; echo
     export HOPSWORKS_DS_SNOWFLAKE_PASSWORD
-    hops datasource create snowflake <name> --url <url> --user <user> ... )
+    hops datasource create snowflake acme_snowflake --url "https://ACCOUNT.snowflakecomputing.com" --user USER \
+      --database DATABASE --schema SCHEMA --warehouse WAREHOUSE )
   ```
 
   Never print `--password -` for a terminal: it echoes what is typed. Ask the user to say when it

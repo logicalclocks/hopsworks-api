@@ -9,8 +9,8 @@ Already known, no need to look again before the first question:
 - ML systems here (`system.yaml` alone: this directory is the system): !`ls -d system.yaml */system.yaml 2>/dev/null | head -5 || true`
 - Repository: !`git remote get-url origin 2>/dev/null || echo "not a git repository with an origin"`
 - GitHub CLI: !`gh auth status 2>&1 | grep -m1 -E "Logged in|not logged" || echo "gh is not installed"`
-- GitHub token from Hopsworks Account Settings: !`grep -q "@github.com" ~/.git-credentials 2>/dev/null && echo "present in ~/.git-credentials" || echo "none"`
-- GitHub SSH key: !`timeout 10 ssh -o BatchMode=yes -T git@github.com 2>&1 | grep -oE "Hi [A-Za-z0-9-]+" || echo "none GitHub accepts"`
+- GitHub token from Hopsworks Account Settings: !`hops factory github-token >/dev/null 2>&1 && echo "present for ${GH_HOST:-github.com} in ~/.git-credentials" || echo "none"`
+- GitHub SSH key: !`timeout 10 ssh -o BatchMode=yes -T "git@${GH_HOST:-github.com}" 2>&1 | grep -oE "Hi [A-Za-z0-9-]+" || echo "none GitHub accepts"`
 - UTC now: !`date -u +%FT%H:%MZ`
 - Feature groups: !`hops fg list 2>&1 | head -40`
 - Data sources: !`hops datasource list 2>&1 | head -20`
@@ -44,7 +44,7 @@ a question you are about to ask depends on.
 
 ## Rules
 
-- **Change requests.** The Factory and `hops factory run <factory> <slug> --change <id>` record a change to the system as a `changes` entry with `status: pending`, holding its `label`, `answers` and `instructions`. Before anything else, carry out each pending one, oldest first: follow its `instructions` with its `answers`, then set its `status: done` and `finished` (UTC), or `status: failed` with a `reason` you also report, and commit `[<slug>] <label>`. Delete a job or a feature group only with `hops factory system delete-assets <slug> --job <name> --table <name>:<version>`, before removing it from `system.yaml`: it refuses what the system reads, what another system names, and anything neither in this `system.yaml` nor carrying the slug.
+- **Change requests.** The Factory and `hops factory run <factory> <slug> --change <id>` record a change to the system as a `changes` entry with `status: pending`, holding its `label`, `answers` and `instructions`. Before anything else, carry out each pending one, oldest first: follow its `instructions` with its `answers`, then set its `status: done` and `finished` (UTC), or `status: failed` with a `reason` you also report, and commit `[<slug>] <label>`. Delete a job or a feature group only with `hops factory system delete-assets <slug> --job <name> --table <name>:<version>`, before removing it from `system.yaml`: it refuses what the system reads, what another system names, a version of a table this `system.yaml` records that it does not list, and anything neither in this `system.yaml` nor carrying the slug.
 - **A cloned factory's additions.** `system.yaml`'s `factory` block names the factory that created the system. When it has `instructions`, a project factory cloned from a built-in one added them: follow them as well as this command, and treat `requirements.extra` as further requirements the user gave.
 - **Ask, never guess, never stall.** When something the work depends on is unclear, ask with
   `AskUserQuestion`: one call, up to four questions, two to four concrete options each with the

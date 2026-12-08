@@ -3334,7 +3334,8 @@ class TestPython:
 
         python_engine = python.Engine()
 
-        d = {"col1": [1, 2], "col2": [3, 4]}
+        # distinct rows: a reproducible split places equal rows in the same split
+        d = {"col1": list(range(100)), "col2": list(range(100, 200))}
         df = pd.DataFrame(data=d)
 
         td = training_dataset.TrainingDataset(
@@ -3363,7 +3364,7 @@ class TestPython:
 
         python_engine = python.Engine()
 
-        d = {"col1": [1, 2] * 10, "col2": [3, 4] * 10}
+        d = {"col1": list(range(200)), "col2": list(range(200, 400))}
         df = pd.DataFrame(data=d)
 
         td = training_dataset.TrainingDataset(
@@ -3391,7 +3392,7 @@ class TestPython:
 
         python_engine = python.Engine()
 
-        d = {"col1": [1, 2] * 10, "col2": [3, 4] * 10}
+        d = {"col1": list(range(200)), "col2": list(range(200, 400))}
         df = pd.DataFrame(data=d)
 
         td = training_dataset.TrainingDataset(

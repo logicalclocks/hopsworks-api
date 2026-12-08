@@ -9,6 +9,7 @@ each hand-off without touching the real SDK.
 
 from __future__ import annotations
 
+import os
 import sys
 from unittest import mock
 
@@ -101,7 +102,7 @@ def test_verify_after_subcommand(tmp_home):
 def test_subcommand_without_flag_uses_saved_value(tmp_home):
     config.save(
         config.HopsConfig(
-            host="https://h", api_key="k", project="p", hostname_verification=True
+            host="https://h", api_key="k", project="p", saved_hostname_verification=True
         )
     )
     seen: dict = {}
@@ -209,11 +210,34 @@ def test_auth_login_internal_forwards_to_sdk(monkeypatch):
     assert fake_hopsworks.login.call_args.kwargs["hostname_verification"] is True
 
 
+@pytest.mark.parametrize("internal", [False, True], ids=["external", "in-pod"])
+def test_auth_login_verification_wins_over_the_environment(monkeypatch, internal):
+    """The SDK lets HOPSWORKS_HOSTNAME_VERIFICATION override its argument, also inside a pod."""
+    seen = []
+    fake_hopsworks = mock.MagicMock()
+    fake_hopsworks.login.side_effect = lambda **kwargs: seen.append(
+        os.environ.get("HOPSWORKS_HOSTNAME_VERIFICATION")
+    )
+    monkeypatch.setitem(sys.modules, "hopsworks", fake_hopsworks)
+    monkeypatch.setenv("HOPSWORKS_HOSTNAME_VERIFICATION", "false")
+
+    auth.login(host="https://h", internal=internal, hostname_verification=True)
+
+    assert seen == ["True"]
+    assert os.environ["HOPSWORKS_HOSTNAME_VERIFICATION"] == "false"
+
+
 def test_auth_verify_forwards_to_sdk(monkeypatch):
     fake_hopsworks = mock.MagicMock()
+    fake_hopsworks.login.return_value.name = "example"
     monkeypatch.setitem(sys.modules, "hopsworks", fake_hopsworks)
 
-    auth.verify(host="https://h", api_key_value="k", hostname_verification=False)
+    auth.verify(
+        host="https://h",
+        api_key_value="k",
+        project="example",
+        hostname_verification=False,
+    )
     assert fake_hopsworks.login.call_args.kwargs["hostname_verification"] is False
 
 

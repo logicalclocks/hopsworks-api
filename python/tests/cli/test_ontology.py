@@ -788,6 +788,67 @@ def test_documents_kinds_sets_the_kinds_and_reset_gives_back_the_entrys(
     assert unknown.exit_code == 2
 
 
+def test_documents_kinds_reads_a_document_as_other_alone(mock_project, monkeypatch):
+    sent = []
+    monkeypatch.setattr(ontology_api, "_documents", lambda app: DOCUMENTS)
+    monkeypatch.setattr(
+        ontology_api,
+        "_set_kinds",
+        lambda app, document_id, kinds: (
+            sent.append(kinds) or {**DOCUMENTS[0], "kinds": kinds}
+        ),
+    )
+    runner = CliRunner()
+    args = ["ontology", "documents", "kinds", "sales-ontology", "a" * 32]
+
+    other = runner.invoke(cli, [*args, "other"])
+    mixed = runner.invoke(cli, [*args, "other", "guide"])
+
+    assert other.exit_code == 0, other.output
+    assert "is read as other" in other.output
+    assert mixed.exit_code == 2 and "other stands alone" in mixed.output
+    assert sent == [["other"]]
+
+
+@pytest.mark.parametrize(
+    ("action", "said"), [("certify", "Certified"), ("remove", "Removed")]
+)
+def test_terms_certify_and_remove_change_many_terms_in_one_call(
+    mock_project, monkeypatch, action, said
+):
+    asked = []
+    reason = "It stands for a table; compile makes it again."
+    monkeypatch.setattr(
+        ontology_api,
+        "_bulk_terms",
+        lambda app, how, ids: (
+            asked.append((app, how, ids))
+            or {"done": ids[:2], "skipped": [{"id": ids[2], "reason": reason}]}
+        ),
+    )
+
+    done = CliRunner().invoke(
+        cli, ["ontology", "terms", action, "sales-ontology", "t1", "t2", "t3"]
+    )
+
+    assert done.exit_code == 0, done.output
+    assert asked == [("sales-ontology", action, ["t1", "t2", "t3"])]
+    assert f"{said} 2 of 3 Terms of sales-ontology" in done.output
+    assert f"Skipped t3: {reason}" in done.output
+
+
+def test_terms_refuses_more_than_the_app_takes_at_once(mock_project, monkeypatch):
+    monkeypatch.setattr(ontology_api, "_bulk_terms", mock.Mock())
+    ids = [f"t{i}" for i in range(ontology_api.TERMS_BULK_LIMIT + 1)]
+
+    done = CliRunner().invoke(cli, ["ontology", "terms", "certify", "sales", *ids])
+    none = CliRunner().invoke(cli, ["ontology", "terms", "remove", "sales"])
+
+    assert done.exit_code == 2 and "at most 200 Terms at a time" in done.output
+    assert none.exit_code == 2
+    ontology_api._bulk_terms.assert_not_called()
+
+
 @pytest.mark.parametrize("decision", ["certify", "reject"])
 def test_documents_certify_and_reject_decide_the_statement_by_its_kind_and_id(
     mock_project, monkeypatch, decision
@@ -1193,7 +1254,7 @@ def test_the_launchers_are_the_contracts_guarded_calls():
         guard,
         "    app()",
     ]
-    jobs = ["ingest", "compile", "embed", "reset", "resolve", "documents"]
+    jobs = ["ingest", "compile", "embed", "reset", "resolve", "documents", "translate"]
     assert sorted(path.stem for path in (REF / "jobs").glob("*.py")) == sorted(jobs)
     for job in jobs:
         assert code(REF / "jobs" / f"{job}.py") == [
@@ -1713,6 +1774,35 @@ def test_app_commit_prints_the_installed_apps_version_and_commit(monkeypatch, ca
     assert module.installed() == {"version": None, "commit": None}
 
 
+def test_app_commit_prints_the_images_relate_version(monkeypatch, capsys):
+    import runpy
+    import subprocess
+    from importlib import metadata
+
+    def missing(name):
+        raise metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(metadata, "distribution", missing)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **k: SimpleNamespace(stdout="Relate v1.5.0\nLicense: Apache-2.0\n"),
+    )
+    runpy.run_path(str(REF / "app_commit.py"), run_name="__main__")
+    assert json.loads(capsys.readouterr().out) == {
+        "version": None,
+        "commit": None,
+        "relate": "1.5.0",
+    }
+
+    def no_relate(*a, **k):
+        raise FileNotFoundError("relate")
+
+    monkeypatch.setattr(subprocess, "run", no_relate)
+    runpy.run_path(str(REF / "app_commit.py"), run_name="__main__")
+    assert json.loads(capsys.readouterr().out)["relate"] is None
+
+
 def test_the_templates_fast_llm_block_has_the_llm_blocks_shape():
     # The build uncomments it only when the fast LLM's mode differs from the LLM's.
     lines = (REF / "ontology.yaml.template").read_text().splitlines()
@@ -1725,6 +1815,28 @@ def test_the_templates_fast_llm_block_has_the_llm_blocks_shape():
     # Only the strong role names a vision model.
     assert list(llm_fast) == ["mode", "deployment", "model"]
     assert list(llm) == ["mode", "deployment", "model", "vision_model"]
+
+
+def test_the_templates_ui_language_has_the_shape_the_app_reads():
+    # The build uncomments both lines for a UI language other than en.
+    text = (REF / "ontology.yaml.template").read_text()
+    ui = next(line for line in text.splitlines() if line.startswith("# ui:"))
+    job = next(line for line in text.splitlines() if line.startswith("  # translate:"))
+    text = text.replace(ui, ui[2:]).replace(job, job.replace("  # ", "  ", 1))
+    answers = {"requirements.ui_language": "fr", "slug": "sales"}
+    rendered = yaml.safe_load(
+        re.sub(r"<([^>]+)>", lambda m: answers.get(m.group(1), "x"), text)
+    )
+
+    assert rendered["ui"] == {"language": "fr"}
+    assert rendered["jobs"] == {
+        "ingest": "sales-ingest",
+        "compile": "sales-compile",
+        "embed": "sales-embed",
+        "reset": "sales-reset",
+        "resolve": "sales-resolve",
+        "translate": "sales-translate",
+    }
 
 
 def _render_template(answers):
@@ -1769,8 +1881,9 @@ APP_DOCUMENTS_KEYS = {
     "language",
     "scan",
     "role_addresses",
+    "recursive",
 }
-APP_DOCUMENT_KINDS = {"glossary", "guide"}
+APP_DOCUMENT_KINDS = {"glossary", "guide", "other", "auto"}
 
 
 def _app_refuses(rendered):
@@ -1790,10 +1903,12 @@ def _app_refuses(rendered):
             not isinstance(kinds, list)
             or not kinds
             or not set(kinds) <= APP_DOCUMENT_KINDS
+            or any(k in kinds and len(set(kinds)) > 1 for k in ("other", "auto"))
         ):
             found.append(f"kinds {kinds!r}")
-        if not isinstance(entry.get("scan", False), bool):
-            found.append("scan must be true or false")
+        for key in ("scan", "recursive"):
+            if not isinstance(entry.get(key, False), bool):
+                found.append(f"{key} must be true or false")
         for key in ("include", "exclude", "role_addresses"):
             value = entry.get(key) or []
             if not isinstance(value, list) or not all(
@@ -1838,6 +1953,45 @@ def test_the_template_renders_documents_entries_the_app_reads():
     assert _app_refuses(rendered) == []
     rendered["documents"][1]["kinds"] = ["glossary", "manual"]
     assert _app_refuses(rendered) == ["kinds ['glossary', 'manual']"]
+    # The files field's items: a directory not read below it, and a file only indexed.
+    rendered["documents"] = [
+        {"path": "Resources/wwi_documents/notices", "kinds": ["other"]},
+        {
+            "path": "Resources/wwi_documents",
+            "kinds": ["glossary", "guide"],
+            "recursive": False,
+            "include": ["*.pdf"],
+            "scan": True,
+            "language": "en",
+        },
+    ]
+    assert _app_refuses(rendered) == []
+    rendered["documents"][0]["kinds"] = ["other", "guide"]
+    rendered["documents"][1]["dir"] = True
+    assert _app_refuses(rendered) == ["kinds ['other', 'guide']", "unknown key dir"]
+    # An item the member left without a kind, which the app classifies on its first run.
+    rendered["documents"] = [
+        {"path": "Resources/wwi_documents/wwi_handbook.md", "kinds": ["auto"]}
+    ]
+    assert _app_refuses(rendered) == []
+    rendered["documents"][0]["kinds"] = ["auto", "guide"]
+    assert _app_refuses(rendered) == ["kinds ['auto', 'guide']"]
+
+
+def test_the_templates_adopted_semantic_project_has_the_shape_the_app_reads():
+    # The app takes root and adopted: true together, with the project's name (config._semantic_project).
+    lines = (REF / "ontology.yaml.template").read_text().splitlines()
+    start = lines.index("semantic_project:")
+    block = [lines[start]]
+    for line in lines[start + 1 :]:
+        if not line.startswith(("  ", "  # ")):
+            break
+        block.append(line.replace("  # ", "  ", 1))
+    adopted = yaml.safe_load(
+        re.sub(r"<([^>]+)>", "x", "\n".join(block).replace("  mode:", "  # mode:"))
+    )["semantic_project"]
+
+    assert adopted == {"name": "x", "root": "x", "adopted": True}
 
 
 def test_the_readme_builds_the_documents_after_ingest_and_before_compile():
@@ -1866,6 +2020,277 @@ def _readme_python(after: str) -> str:
     return textwrap.dedent(rest[start : rest.index("```\n", start)].rstrip(" "))
 
 
+def test_the_env_phase_runs_in_python_agent_pipeline_and_clones_it():
+    readme = (REF / "README.md").read_text()
+    section = readme[readme.index("## env\n") : readme.index("## models\n")]
+    blocks = re.findall(r"```python\n(.*?)```", section, re.S)
+
+    assert 'config["environmentName"] = "python-agent-pipeline"' in blocks[0]
+    assert 'base_environment_name="python-agent-pipeline"' in blocks[1]
+    assert not any("python-feature-pipeline" in block for block in blocks)
+    assert "`ENV=python-agent-pipeline`" in section
+    assert "never `python-agent-pipeline` or `python-feature-pipeline`" in section
+
+
+def test_the_env_phase_decides_from_app_commit_not_the_library_list():
+    # The environment's library list can lag a pushed image, so it decides nothing.
+    readme = (REF / "README.md").read_text()
+    section = readme[readme.index("## env\n") : readme.index("## models\n")]
+    step = section[
+        section.index("1. **What the image ships.**") : section.index("2. **")
+    ]
+
+    assert step.startswith(
+        "1. **What the image ships.** Run `$REF/app_commit.py` as a Python job in `python-agent-pipeline`, every time:"
+    )
+    assert [
+        line.strip() for line in section.splitlines() if "env libraries" in line
+    ] == [
+        "Decide from this job, not from `hops env libraries python-agent-pipeline`: that list is what the platform recorded for the environment, and it can lag an image pushed after it."
+    ]
+    assert "(step 1's `relate`, the image's `relate --version`)" in section
+
+
+def test_moving_a_system_moves_its_app_and_its_own_jobs_only(monkeypatch):
+    import hopsworks
+
+    saved = {}
+    jobs = {}
+    for name in [
+        "sales",
+        "sales-ingest",
+        "sales-compile",
+        "sales-eu",
+        "sales-eu-ingest",
+    ]:
+        job = mock.Mock(config={"environmentName": "python-feature-pipeline"})
+        job.name = name
+        job.save.side_effect = lambda job=job: saved.setdefault(
+            job.name, job.config["environmentName"]
+        )
+        jobs[name] = job
+    project = mock.Mock()
+    project.get_job_api.return_value.get_jobs.return_value = list(jobs.values())
+    project.get_job_api.return_value.get_job.side_effect = jobs.get
+    app = project.get_app_api.return_value.get_app.return_value
+    monkeypatch.setattr(hopsworks, "login", lambda *a, **k: project)
+    code = _readme_python("### Moving a built system").replace(
+        '"<slug>", "<ENV>"', '"sales", "python-agent-pipeline"'
+    )
+
+    exec(compile(code, "README.md", "exec"), {})
+
+    assert saved == {
+        "sales": "python-agent-pipeline",
+        "sales-ingest": "python-agent-pipeline",
+        "sales-compile": "python-agent-pipeline",
+    }
+    app.stop.assert_called_once_with()
+    app.run.assert_called_once_with(await_serving=True)
+
+
+def test_moving_a_system_translates_the_new_apps_text_before_it_starts(
+    monkeypatch, tmp_path, capsys
+):
+    import hopsworks
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "err").write_text(
+        "Traceback ...\nTimeoutError: the LLM did not answer\n"
+    )
+    order = []
+    jobs = {}
+    for name in ["sales", "sales-ingest", "sales-translate"]:
+        job = mock.Mock(config={"environmentName": "ontology-1111aaaa"})
+        job.name = name
+        job.save.side_effect = lambda job=job: order.append(
+            ("save", job.name, job.config["environmentName"])
+        )
+        jobs[name] = job
+    outcome = {"status": "SUCCEEDED"}
+    jobs["sales-translate"].run.side_effect = lambda **kwargs: (
+        order.append("translate")
+        or SimpleNamespace(
+            final_status=outcome["status"],
+            download_logs=lambda: (None, str(tmp_path / "err")),
+        )
+    )
+    project = mock.Mock()
+    project.get_job_api.return_value.get_job.side_effect = jobs.get
+    app = project.get_app_api.return_value.get_app.return_value
+    app.run.side_effect = lambda **kwargs: order.append("start")
+    monkeypatch.setattr(hopsworks, "login", lambda *a, **k: project)
+    code = _readme_python("### Moving a built system").replace(
+        '"<slug>", "<ENV>"', '"sales", "ontology-2222bbbb"'
+    )
+
+    (tmp_path / "ontology.yaml").write_text("name: sales\nui: {language: it}\n")
+    exec(compile(code, "README.md", "exec"), {})
+
+    assert order == [
+        ("save", "sales", "ontology-2222bbbb"),
+        ("save", "sales-ingest", "ontology-2222bbbb"),
+        ("save", "sales-translate", "ontology-2222bbbb"),
+        "translate",
+        "start",
+    ]
+    jobs["sales-translate"].run.assert_called_once_with(await_termination=True)
+
+    # A failed translation is printed with its log, and the app starts anyway.
+    order.clear()
+    capsys.readouterr()
+    outcome["status"] = "FAILED"
+    exec(compile(code, "README.md", "exec"), {})
+
+    assert order[-2:] == ["translate", "start"]
+    assert "TimeoutError: the LLM did not answer" in capsys.readouterr().out
+
+    # In English the job is moved but not run.
+    order.clear()
+    (tmp_path / "ontology.yaml").write_text("name: sales\n")
+    exec(compile(code, "README.md", "exec"), {})
+
+    assert "translate" not in order
+    assert order[-1] == "start"
+
+
+def test_the_app_phase_creates_the_app_and_starts_it_after_its_translation(
+    monkeypatch,
+):
+    import hopsworks
+
+    readme = (REF / "README.md").read_text()
+    section = readme[readme.index("## app\n") : readme.index("## sources\n")]
+    steps = [
+        section.index("1. **Create it.**"),
+        section.index("2. **Its language.**"),
+        section.index("3. **Start it.**"),
+    ]
+    assert steps == sorted(steps)
+    assert "[The UI language](#the-ui-language)" in section[steps[1] : steps[2]]
+    project = mock.Mock()
+    apps = project.get_app_api.return_value
+    apps.get_app.return_value = None
+    monkeypatch.setattr(hopsworks, "login", lambda *a, **k: project)
+
+    exec(compile(_readme_python("1. **Create it.**"), "README.md", "exec"), {})
+
+    # Created only: the translation runs before the app's first start.
+    apps.create_app.assert_called_once()
+    apps.create_app.return_value.run.assert_not_called()
+
+    apps.get_app.return_value = mock.Mock()
+    start = _readme_python("3. **Start it.**").replace('"<slug>"', '"sales"')
+    exec(compile(start, "README.md", "exec"), {})
+
+    apps.get_app.assert_called_with("sales")
+    apps.get_app.return_value.run.assert_called_once_with(await_serving=True)
+
+
+@pytest.fixture
+def translate_block(monkeypatch, tmp_path, capsys):
+    """Runs the block of the README's UI language section over `ontology.yaml`; the job's runs end as `status` says."""
+    import hopsworks
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "err").write_text("Traceback ...\nValueError: a placeholder was lost\n")
+    project = mock.Mock()
+    project.name = "demo"
+    api = project.get_job_api.return_value
+    made = {}
+    api.get_job.side_effect = made.get
+    api.get_configuration.side_effect = lambda kind: {
+        "type": "pythonJobConfiguration",
+        "resourceConfig": {"cores": 1.0, "memory": 2048, "gpus": 0},
+    }
+    outcome = {"status": "SUCCEEDED"}
+
+    def create_job(name, config):
+        job = mock.Mock(config=config)
+        job.name = name
+        job.run.side_effect = lambda **kwargs: SimpleNamespace(
+            final_status=outcome["status"],
+            download_logs=lambda: (None, str(tmp_path / "err")),
+        )
+        made[name] = job
+        return job
+
+    api.create_job.side_effect = create_job
+    monkeypatch.setattr(hopsworks, "login", lambda *a, **k: project)
+    code = _readme_python("### The UI language").replace(
+        '"<slug>", "<SYSTEM_DIR>", "<ENV>"',
+        '"sales", "Users/meb10000/sales", "ontology-2222bbbb"',
+    )
+
+    def run(ontology, status="SUCCEEDED"):
+        (tmp_path / "ontology.yaml").write_text(ontology)
+        outcome["status"] = status
+        exec(compile(code, "README.md", "exec"), {})
+        return api, made, capsys.readouterr().out
+
+    return run
+
+
+def test_the_ui_language_block_creates_the_translate_job_once_and_runs_it(
+    translate_block,
+):
+    api, made, printed = translate_block("name: sales\nui: {language: de}\n")
+
+    api.create_job.assert_called_once()
+    name, config = api.create_job.call_args.args
+    assert name == "sales-translate"
+    assert config == {
+        "type": "pythonJobConfiguration",
+        "appPath": "/Projects/demo/Users/meb10000/sales/jobs/translate.py",
+        "environmentName": "ontology-2222bbbb",
+        "defaultArgs": "--config Users/meb10000/sales/ontology.yaml",
+        "resourceConfig": {"cores": 2.0, "memory": 4096, "gpus": 0},
+    }
+    made["sales-translate"].run.assert_called_once_with(await_termination=True)
+    assert printed.splitlines() == ["sales-translate de SUCCEEDED"]
+
+    # Run again, as after a change of language, it reuses the job.
+    api, made, printed = translate_block("name: sales\nui: {language: fr}\n")
+
+    api.create_job.assert_called_once()
+    assert made["sales-translate"].run.call_count == 2
+    assert printed.splitlines() == ["sales-translate fr SUCCEEDED"]
+
+
+def test_the_ui_language_block_prints_the_log_of_a_failed_run(translate_block):
+    _, _, printed = translate_block("name: sales\nui: {language: es}\n", "FAILED")
+
+    assert printed.splitlines()[:3] == [
+        "sales-translate es FAILED",
+        "Traceback ...",
+        "ValueError: a placeholder was lost",
+    ]
+
+
+def test_changing_the_language_later_copies_the_launcher_a_system_built_before_lacks():
+    readme = (REF / "README.md").read_text()
+    later = readme[readme.index("**Changing the language later.**") :]
+    later = later[: later.index("\n## ")]
+    copy = "mkdir -p jobs && cp $REF/jobs/translate.py jobs/"
+
+    assert copy in later
+    assert later.index(copy) < later.index("Run the block above")
+    assert (REF / "jobs" / "translate.py").is_file()
+
+
+@pytest.mark.parametrize(
+    "ontology", ["name: sales\n", "name: sales\nui: {language: en}\n"]
+)
+def test_the_ui_language_block_makes_no_job_for_english(translate_block, ontology):
+    api, made, printed = translate_block(ontology)
+
+    api.create_job.assert_not_called()
+    assert made == {}
+    assert printed.splitlines() == [
+        "ontology.yaml has no ui.language: the app shows English"
+    ]
+
+
 def test_the_documents_estimate_counts_what_the_job_reads(
     monkeypatch, tmp_path, capsys
 ):
@@ -1886,6 +2311,7 @@ def test_the_documents_estimate_counts_what_the_job_reads(
         xlsx.writestr("xl/worksheets/sheet1.xml", "<c><v>0</v></c>")
         xlsx.writestr("xl/worksheets/sheet2.xml", "<c><v>0</v></c>")
     (handbooks / "scan.pdf").write_bytes(b"%PDF" + b"0" * 30_000)
+    (handbooks / "training.pptx").write_bytes(b"PK" + b"0" * 300_000)
     (handbooks / "photo.png").write_bytes(b"png")
     (handbooks / "drafts" / "old.md").write_text("x" * 700)
     datasets = mock.Mock()
@@ -1898,10 +2324,10 @@ def test_the_documents_estimate_counts_what_the_job_reads(
         .replace('Path("/hopsfs")', f"Path({str(tmp_path)!r})")
         .replace('"<requirements.embedding_mode>"', '"cpu"')
         .replace(
-            '{"path": "<path>", "include": [], "exclude": []},',
-            '{"path": "Resources/handbooks", "include": [], "exclude": ["drafts/*"]},'
-            '{"path": "Resources/handbooks/guide.md", "include": [], "exclude": []},'
-            '{"path": "Resources/missing", "include": [], "exclude": []},',
+            '{"path": "<path>", "recursive": True, "include": [], "exclude": []},',
+            '{"path": "Resources/handbooks", "recursive": True, "include": [], "exclude": ["drafts/*"]},'
+            '{"path": "Resources/handbooks/guide.md", "recursive": True, "include": [], "exclude": []},'
+            '{"path": "Resources/missing", "recursive": True, "include": [], "exclude": []},',
         )
     )
 
@@ -1909,12 +2335,30 @@ def test_the_documents_estimate_counts_what_the_job_reads(
 
     printed = capsys.readouterr().out.splitlines()
     # guide.md 4, codes.xlsx 1 (not a zip, the job's error), order.docx 3 (its text,
-    # not its styles), rates.xlsx 2 (a sheet each), scan.pdf 2 (30,004 bytes).
+    # not its styles), rates.xlsx 2 (a sheet each), scan.pdf 2 (30,004 bytes),
+    # training.pptx 3 (300,002 bytes).
     assert printed == [
         "Resources/missing MISSING",
-        "files: {'.xlsx': 2, '.md': 1, '.docx': 1, '.pdf': 1} passages: 12",
+        "files: {'.xlsx': 2, '.md': 1, '.docx': 1, '.pdf': 1, '.pptx': 1} passages: 15",
         "embedding mode cpu: 1.5 passages a second, about 1 minutes",
     ]
+
+    # Not recursive: the files directly in the directory, none of drafts/.
+    exec(
+        compile(
+            code.replace('"exclude": ["drafts/*"]', '"exclude": []').replace(
+                '"Resources/handbooks", "recursive": True',
+                '"Resources/handbooks", "recursive": False',
+            ),
+            "README.md",
+            "exec",
+        ),
+        {},
+    )
+
+    assert capsys.readouterr().out.splitlines()[1] == (
+        "files: {'.xlsx': 2, '.md': 1, '.docx': 1, '.pdf': 1, '.pptx': 1} passages: 15"
+    )
 
 
 @pytest.fixture
@@ -2009,7 +2453,7 @@ def _cpu_models_block():
     code = code[: code.index("```\n")]
     return code.replace(
         '"<slug>", "<SYSTEM_DIR>", "<ENV>"',
-        '"sales", "Users/me/sales", "python-feature-pipeline"',
+        '"sales", "Users/me/sales", "python-agent-pipeline"',
     ).replace(
         '"/opt/hopsworks-api/python/hopsworks/skills/data/hops-ontology/references/auto_ontology"',
         repr(str(REF)),
@@ -2076,7 +2520,7 @@ def test_the_cpu_models_phase_loads_the_registry_model_in_a_job_and_deploys_noth
     name, config = project.get_job_api.return_value.create_job.call_args.args
     assert name == "sales-embedding-dimension"
     assert config["appPath"] == "/Projects/p/Users/me/sales/embedding_dimension.py"
-    assert config["environmentName"] == "python-feature-pipeline"
+    assert config["environmentName"] == "python-agent-pipeline"
     assert job.run.call_args.kwargs["args"] == "multilingual_e5_base 3"
     job.delete.assert_called_once()
     assert scripts == [(REF / "embedding_dimension.py").read_bytes()]

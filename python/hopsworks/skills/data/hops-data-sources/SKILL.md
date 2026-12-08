@@ -7,7 +7,7 @@ Prefer the `hops` CLI for mounting or ingesting external tables from a datasourc
 
 A secret option of `hops datasource create` (`--password`, `--api-key`, ...) takes the value itself, `-` to read it from stdin, or `account:NAME` to read your account variable `NAME`. Use `account:NAME` for a credential the user saved in their account (the Factory's forms do): the value goes to the data source without a shell, a file or a printout, and never through `$(...)` around a command that also prints, such as `hopsworks.login()`.
 
-Never ask the user for a password, token or key in the conversation, in a message or with AskUserQuestion: whatever is typed there reaches the model. In the Factory's chat, end your reply with a `hops-secret` block instead. It is a form: the secret as a hidden field, the plain settings that go with it (`fields`, never a secret) and, for a data source, a `test` command the form's Test button runs:
+Never ask the user for a password, token or key in the conversation, in a message or with AskUserQuestion (`ask_user` in GitHub Copilot): whatever is typed there reaches the model. In the Factory's chat, end your reply with a `hops-secret` block instead. It is a form: the secret as a hidden field, the plain settings that go with it (`fields`, never a secret) and, for a data source, a `test` command the form's Test button runs:
 
 ```hops-secret
 {"name": "CRM_PASSWORD", "label": "CRM password", "description": "Password of the hopsworks_reader user",
@@ -645,7 +645,7 @@ Its credentials are write-only; code that calls Gmail itself asks for a short-li
 It is not browsed or mounted: a sync job upserts its emails into a Delta feature group named after the mailbox (`jane.doe@gmail.com` → `jane_doe_gmails`), partitioned by the `day` of the UTC receive time (an hourly job adds a file per run, and the first run after midnight compacts the finished day), and writes attachments as files whose paths the `attachments` column lists.
 
 ```bash
-hops datasource create gmail support_inbox --mailbox support@example.com --auth-type OAUTH --client-id CID --client-secret - --refresh-token - < secrets.txt
+hops datasource create gmail support_inbox --mailbox support@example.com --auth-type OAUTH --client-id CID --client-secret - < client_secret.txt   # HOPSWORKS_DS_GMAIL_REFRESH_TOKEN for the refresh token
 hops datasource labels support_inbox    # label ids and names: INBOX, SENT, Label_12 (receipts), ...
 hops datasource sync support_inbox --label INBOX --label SENT --start-date 2026-01-01 --schedule hourly
 hops datasource sync-jobs support_inbox

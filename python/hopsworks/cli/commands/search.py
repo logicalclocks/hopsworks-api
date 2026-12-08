@@ -56,15 +56,15 @@ _BUCKETS = [
     "search",
     epilog="""\b
 Examples:
-  hops search "credit card"            free text over names, descriptions and features
-  hops search "credit card" --global   the same across every project you belong to
-  hops search --type model minilm      only models; also job, app, deployment, agent, feature, ...
-  hops search --type metric revenue    semantic layer metrics, with their semantic project
-  hops search --type semantic_project sales   semantic projects, with their root path
-  hops search --type saved_query revenue      saved queries, with their semantic project
-  hops search --keyword pii            entities carrying the keyword
-  hops search --tag quality:owner=risk entities whose tag "quality" has key owner = risk
-  hops search --tag gdpr:pii=true --keyword finance   filters combine
+  hops search "credit card"            # free text over names, descriptions and features
+  hops search "credit card" --global   # the same across every project you belong to
+  hops search --type model minilm      # only models; also job, app, deployment, agent, feature, ...
+  hops search --type metric revenue    # semantic layer metrics, with their semantic project
+  hops search --type semantic_project sales   # semantic projects, with their root path
+  hops search --type saved_query revenue      # saved queries, with their semantic project
+  hops search --keyword pii            # entities carrying the keyword
+  hops search --tag quality:owner=risk # entities whose tag "quality" has key owner = risk
+  hops search --tag gdpr:pii=true --keyword finance   # filters combine
 """,
 )
 @click.argument("term", required=False)
@@ -145,7 +145,7 @@ def search_cmd(
         for item in getattr(result, attr, None) or []
     ]
 
-    if not rows:
+    if not rows and not output.JSON_MODE:
         if global_search:
             output.info("No results in any project you belong to.")
         else:

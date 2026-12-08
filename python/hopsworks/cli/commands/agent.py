@@ -14,11 +14,12 @@ from __future__ import annotations
 
 import json
 import os
+import uuid
 from pathlib import Path
 from typing import Any
 
 import click
-from hopsworks.cli import output, session
+from hopsworks.cli import agent_chat, output, session
 
 
 @click.group("agent")
@@ -280,14 +281,169 @@ def agent_query(
 
     agent = _get_agent(ctx, name)
     try:
-        response = agent.predict(data=payload)
+        config = _predictor_attr(agent, "chat_config", None) or {}
+        if not isinstance(payload, dict):
+            raise ValueError("An agent chat request must be a JSON object.")
+        if _is_predict_request(payload, config):
+            response = agent.predict(data=payload)
+        else:
+            response = _query_chat(session.get_project(ctx), agent, payload, config)
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Query failed: {exc}") from exc
 
     if output.JSON_MODE:
         output.print_json(response)
         return
+    if isinstance(response, str):
+        # A text or event-stream answer reads as it came.
+        click.echo(response)
+        return
     click.echo(json.dumps(response, indent=2, default=str))
+
+
+def _is_predict_request(payload: dict, config: dict) -> bool:
+    """Whether `payload` asks for a prediction, rather than holding a chat message in a field named "inputs" or "instances".
+
+    A prediction's inputs are never a string, so without a stored mapping a string goes to chat discovery.
+    """
+    if "instances" not in payload and "inputs" not in payload:
+        return False
+    if not config.get("protocol"):
+        return not any(
+            isinstance(payload.get(key), str) for key in ("instances", "inputs")
+        )
+    mapped = config.get("protocol") in {"simple", "generic"}
+    message = payload.get(config.get("message_field_name"))
+    return not (mapped and isinstance(message, str))
+
+
+def _discover_chat(agent: Any) -> dict[str, Any]:
+    """The chat contract the agent announces in its manifest or OpenAPI document, else the Hopsworks chat."""
+    from hopsworks_agents.eval.sdk._transport import AgentServingError
+    from requests.exceptions import JSONDecodeError
+
+    def read(path: str) -> dict:
+        try:
+            value = agent._agent_get(path)
+        except AgentServingError as exc:
+            if exc.status not in (404, 405):
+                raise
+            return {}
+        except JSONDecodeError:
+            return {}
+        return value if isinstance(value, dict) else {}
+
+    manifest = read(".well-known/hopsworks-agent.json")
+    routes = manifest.get("endpoints") or {}
+    if routes.get("chat") or manifest.get("protocol_version"):
+        return {"protocol": "hopsworks", "path": routes.get("chat") or "/v1/chat"}
+    contract = agent_chat.from_openapi(read("openapi.json"))
+    return contract or {"protocol": "hopsworks", "path": "/v1/chat"}
+
+
+def _session_value(value: Any, session_id: str) -> Any:
+    """A configured default, where `$SESSION` stands for the id of this request's new session."""
+    return session_id if value == "$SESSION" else value
+
+
+def _mapped_chat_request(config: dict, body: dict) -> tuple[str, dict | None, dict]:
+    """Place the message and configured defaults in the endpoint's body or query string."""
+    path = config.get("path")
+    field = config.get("message_field_name")
+    location = config.get("message_field_in")
+    if not path or not field or location not in {"body", "query"}:
+        raise ValueError(
+            "The agent chat mapping requires a path, message field name and location."
+        )
+    if field not in body and "prompt" in body:
+        body[field] = body.pop("prompt")
+    extra_body = config.get("extra_body") or {}
+    extra_query = config.get("extra_query") or {}
+    session_id = str(uuid.uuid4())
+    params = {}
+    for key, value in extra_query.items():
+        default = _session_value(value, session_id)
+        is_body_message = key == field and location == "body"
+        params[key] = default if is_body_message else body.pop(key, default)
+    if location == "query" and field in body:
+        params[field] = body.pop(field)
+    for key, value in extra_body.items():
+        body.setdefault(key, _session_value(value, session_id))
+    if location == "query" and not body:
+        return path, None, params
+    return path, body, params
+
+
+def _hopsworks_chat_request(agent: Any, config: dict, body: dict) -> str:
+    """Put a bare prompt in the Hopsworks chat message, and return the chat path."""
+    from hopsworks_agents.eval.sdk.agent import DEFAULT_CHAT_PATH
+
+    if "message" not in body and "prompt" in body:
+        body["message"] = {
+            "role": "user",
+            "content": [{"type": "text", "text": body.pop("prompt")}],
+        }
+    return config.get("path") or agent._endpoint("chat", DEFAULT_CHAT_PATH)
+
+
+def _openai_chat_request(agent: Any, config: dict, body: dict) -> str:
+    """Put a bare prompt in the OpenAI messages, name the agent as the model, and return the chat path."""
+    if "messages" not in body and "prompt" in body:
+        body["messages"] = [{"role": "user", "content": body.pop("prompt")}]
+    body.setdefault("model", agent.name)
+    return config.get("path") or "/v1/chat/completions"
+
+
+def _chat_request(
+    agent: Any, config: dict, body: dict
+) -> tuple[str, dict | None, dict | None]:
+    """The path, body and query string of a chat request in the agent's protocol."""
+    protocol = config["protocol"]
+    if protocol == "hopsworks":
+        return _hopsworks_chat_request(agent, config, body), body, None
+    if protocol == "openai":
+        return _openai_chat_request(agent, config, body), body, None
+    if protocol in {"simple", "generic"}:
+        return _mapped_chat_request(config, body)
+    raise ValueError(f"Unsupported agent chat protocol '{protocol}'.")
+
+
+def _may_answer_text(protocol: str, body: dict | None) -> bool:
+    """Whether the endpoint may answer with text or an event stream rather than JSON."""
+    if protocol in {"simple", "generic"}:
+        return True
+    return protocol == "openai" and body.get("stream") is True
+
+
+def _query_chat(project: Any, deployment: Any, payload: dict, config: dict) -> Any:
+    from hopsworks_agents.eval.sdk.agent import Agent
+    from requests.exceptions import JSONDecodeError as ResponseJSONDecodeError
+
+    client = project.get_agent_serving()
+    agent = Agent(
+        client,
+        deployment.id,
+        serving={
+            "name": deployment.name,
+            "projectNamespace": deployment.project_namespace,
+        },
+    )
+    if not config.get("protocol"):
+        config = _discover_chat(agent)
+    path, body, params = _chat_request(agent, config, dict(payload))
+    try:
+        segments = agent._segments(path)
+        if path.endswith("/"):
+            segments.append("")
+        return client.http.agent_request(
+            "POST", segments, json=body, params=params, timeout=120
+        )
+    except ResponseJSONDecodeError as exc:
+        # The SDK tries to decode text and event streams as JSON.
+        # Requests keeps the original response in the decoding error.
+        if _may_answer_text(config["protocol"], body):
+            return exc.doc
+        raise
 
 
 @agent_group.command("logs")
@@ -491,6 +647,8 @@ def _is_agent(d: Any) -> bool:
     accounts for the full deployment model attachment state.
     Fall back to the legacy ``model_name`` heuristic for non-SDK objects.
     """
+    if getattr(d, "has_feature_view", False) is True:
+        return False
     has_model = getattr(d, "has_model", None)
     if has_model is not None:
         return not bool(has_model)

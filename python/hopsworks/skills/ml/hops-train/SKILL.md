@@ -70,7 +70,7 @@ X_train, X_test, y_train, y_test = fv.train_test_split(test_size=0.2)
 
 Hints:
 - `get_train_test_split` only works on a dataset created BY a split call. A plain
-  dataset from `hops td compute <fv>` is read with
+  dataset from `hops td compute <fv> <fv_version>` is read with
   `fv.get_training_data(training_dataset_version=N)` — calling `get_train_test_split`
   on it raises `Use feature_view.get_training_data instead`.
 - `hops td compute <fv> <fv_version>` takes the FEATURE-VIEW version as a required
@@ -201,7 +201,7 @@ hops model info <name> --version <v>  # metrics + description
 `hops job deploy` takes NAME then SCRIPT as positionals (no `--name`); `--overwrite`
 replaces the uploaded script so a re-run does not error on the existing file.
 
-Non-interactive cleanup needs flags: `hops model delete <name> --yes`,
+Non-interactive cleanup needs flags: `hops model delete <name> --version <v> --yes`,
 `hops fv delete <name> --version <v> --yes --force` (a FV with training data
 needs `--force`).
 
@@ -218,7 +218,7 @@ Three parts: train, validation (selection) and test (acceptance), the last two
 - `problem.generalises_to: new_periods` gives a **time-ordered** split with test
   last and validation before it; `new_entities` gives a split **grouped by the
   entity**, so no entity appears in two parts. Ask the user with
-  `AskUserQuestion` when it is unclear which applies.
+  `AskUserQuestion` (`ask_user` in GitHub Copilot) when it is unclear which applies.
 - Rows younger than `problem.label_maturity` have no final label and fall in no
   part; record the label cutoff.
 - Transformation statistics are fitted on the train part only, which is how

@@ -83,6 +83,7 @@ from hsfs.core import (
     job,
     job_api,
     kafka_engine,
+    seeded_split,
     statistics_api,
     storage_connector_api,
     training_dataset_api,
@@ -580,9 +581,16 @@ class Engine:
             return pd.read_csv(obj)
         if data_format.lower() == "tsv":
             return pd.read_csv(obj, sep="\t")
-        if data_format.lower() == "parquet" and isinstance(obj, StreamingBody):
-            return pd.read_parquet(BytesIO(obj.read()))
         if data_format.lower() == "parquet":
+            from hsfs.engine import _pandas_export
+
+            if isinstance(obj, StreamingBody):
+                obj = BytesIO(obj.read())
+            if _pandas_export._enabled.get():
+                import pyarrow.parquet as pq
+
+                table = pq.read_table(obj, use_pandas_metadata=True)
+                return table.to_pandas(types_mapper=_pandas_export._map_dtype)
             return pd.read_parquet(obj)
         raise TypeError(
             f"{data_format} training dataset format is not supported to read as pandas dataframe."
@@ -1609,15 +1617,27 @@ class Engine:
                 n_processes=n_processes,
             )
         df = query_obj.read(read_options=read_options, dataframe_type=dataframe_type)
-        # Statistics are always refit (training_dataset_version not passed): an
-        # in-memory training dataset retrieved by version is not consistent.
         return transformation_function_engine.TransformationFunctionEngine._fit_and_transform(
             training_dataset_obj,
             feature_view_obj,
             df,
             transformation_context=transformation_context,
             n_processes=n_processes,
+            training_dataset_version=self._statistics_version(
+                training_dataset_obj, training_dataset_version
+            ),
         )
+
+    @staticmethod
+    def _statistics_version(
+        training_dataset_obj: TrainingDataset, training_dataset_version: int | None
+    ) -> int | None:
+        """The version whose stored transformation statistics a read applies, or None to fit them on the rows read.
+
+        A reproducible version reads the rows it was created from, so the statistics stored with it still apply.
+        Any other version reads the current data and refits them.
+        """
+        return training_dataset_version if training_dataset_obj.reproducible else None
 
     def _split_labels(
         self,
@@ -1744,26 +1764,32 @@ class Engine:
             result_dfs = self._random_split(
                 query_obj.read(read_options=read_option, dataframe_type=dataframe_type),
                 training_dataset_obj,
+                identity=seeded_split._identity(feature_view_obj),
             )
 
-        # Statistics are always refit (training_dataset_version not passed): an
-        # in-memory training dataset retrieved by version is not consistent.
         return transformation_function_engine.TransformationFunctionEngine._fit_and_transform(
             training_dataset_obj,
             feature_view_obj,
             result_dfs,
             transformation_context=transformation_context,
             n_processes=n_processes,
+            training_dataset_version=self._statistics_version(
+                training_dataset_obj, training_dataset_version
+            ),
         )
 
     def _random_split(
         self,
         df: pd.DataFrame | pl.DataFrame,
         training_dataset_obj: TrainingDataset,
+        identity: list[tuple[str, str]] | None = None,
     ) -> dict[str, pd.DataFrame | pl.DataFrame]:
         split_column = f"_SPLIT_INDEX_{uuid.uuid1()}"
         result_dfs = {}
         splits = training_dataset_obj.splits
+        if training_dataset_obj.reproducibility_protocol:
+            # The backend lists splits in no fixed order, and each split's interval follows from the order.
+            splits = sorted(splits, key=lambda split: split.name)
         if (
             not math.isclose(
                 sum([split.percentage for split in splits]), 1
@@ -1775,16 +1801,23 @@ class Engine:
                 "Sum of split ratios should be 1 and each values should be in range (0, 1)"
             )
 
-        df_size = len(df)
-        groups = []
-        for i, split in enumerate(splits):
-            groups += [i] * int(df_size * split.percentage)
-        groups += [len(splits) - 1] * (df_size - len(groups))
-        # Honor the user-provided seed so random splits are reproducible across
-        # runs, mirroring the Spark engine (randomSplit(..., seed)). A private
-        # generator avoids touching the process-global random module; seed=None
-        # falls back to entropy seeding, preserving the previous behaviour.
-        random.Random(training_dataset_obj.seed).shuffle(groups)
+        if training_dataset_obj.reproducibility_protocol:
+            # A re-read puts the same rows in the same split whatever order the Query Service returns them in.
+            groups = seeded_split._assign(
+                df,
+                identity,
+                training_dataset_obj.seed,
+                [split.percentage for split in splits],
+            ).tolist()
+        else:
+            # A training dataset created before reproducible splits keeps its old split: the
+            # seed shuffles the split labels over the rows in read order.
+            df_size = len(df)
+            groups = []
+            for i, split in enumerate(splits):
+                groups += [i] * int(df_size * split.percentage)
+            groups += [len(splits) - 1] * (df_size - len(groups))
+            random.Random(training_dataset_obj.seed).shuffle(groups)
         if HAS_POLARS and (
             isinstance(df, (pl.DataFrame, pl.dataframe.frame.DataFrame))
         ):
@@ -1799,7 +1832,9 @@ class Engine:
             else:
                 split_df = df[df[split_column] == i].drop(split_column, axis=1)
             result_dfs[split.name] = split_df
-        return result_dfs
+        return {
+            split.name: result_dfs[split.name] for split in training_dataset_obj.splits
+        }
 
     def _time_series_split(
         self,

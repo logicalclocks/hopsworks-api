@@ -62,14 +62,33 @@ FIELD_TYPES = (
     "directories",
     "entry",
     "repository",
+    "files",
+    "semantic_project",
 )
 NAME = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
 ID = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
 SLUG = re.compile(r"^[a-z][a-z0-9-]*$")
 PATH = re.compile(r"^[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)*$")
 ENV = re.compile(r"^[A-Z][A-Z0-9_]{0,62}$")
+# A semantic project's name, as the semantic layer takes it.
+SEMANTIC_NAME = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
+# The longest include or exclude pattern of a files item, in characters (code points),
+# and the control characters (Unicode category Cc) none may hold, as hopsworks-ee's Glob refuses them.
+MAX_PATTERN = 200
+CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+# What the ontology app's guard (auto_ontology/documents/guard.py) and hopsworks-ee's ProjectFiles refuse in a files
+# item's path: `:` starts a scheme or a shared dataset's alias, `%` an encoded character.
+REFUSED_IN_PATH = re.compile(r"[:%\\\x00-\x1f\x7f-\x9f]")
+# The extensions of the formats the ontology's documents job reads, hopsworks-ee's ProjectFiles.READ.
+READ_EXTENSIONS = ("pdf", "docx", "xlsx", "pptx", "md", "markdown", "txt")
 # Blocks of system.yaml a phase cannot be named after.
 RESERVED_PHASES = ("system", "factory", "schema_version")
+# What a definition's `requires` can name: its systems start only where the cluster has it.
+PLATFORM_INTELLIGENCE = "platform_intelligence"
+REQUIREMENTS = (PLATFORM_INTELLIGENCE,)
+# The only `default_from` of a choice field: the Hopsworks form preselects the first of the browser's
+# languages that is one of its options; `hops factory run` has no browser and takes the field's default.
+BROWSER_LANGUAGE = "browser_language"
 
 
 class _UniqueKeyLoader(yaml.SafeLoader):
@@ -157,6 +176,15 @@ def problems(doc: dict) -> list[str]:
     if "chat" in doc and not isinstance(doc["chat"], str):
         found.append(
             "chat must be text: what the requirements chat asks about, in prose."
+        )
+    requires = doc.get("requires")
+    if requires is not None and (
+        not isinstance(requires, list) or any(r not in REQUIREMENTS for r in requires)
+    ):
+        found.append(
+            "requires must be a list of what the factory needs of the cluster: "
+            + ", ".join(REQUIREMENTS)
+            + "."
         )
     ids = _check_form(doc.get("form"), "form", False, found)
     _check_phases(doc.get("phases"), found)
@@ -298,7 +326,7 @@ def _check_field(
         if fid in keys:
             found.append(f"{where}.id {fid} is used as another field's key.")
         keys.add(fid)
-    if kind in ("choice", "multichoice"):
+    if kind in ("choice", "multichoice", "files"):
         options = field.get("options")
         if (
             not isinstance(options, list)
@@ -308,6 +336,11 @@ def _check_field(
             found.append(
                 f"{where}.options must be a non-empty list of text or of {{value, label}}."
             )
+    if "default_from" in field:
+        if kind != "choice":
+            found.append(f"{where}.default_from is only for a choice field.")
+        elif field["default_from"] != BROWSER_LANGUAGE:
+            found.append(f"{where}.default_from must be {BROWSER_LANGUAGE}.")
     for bound in ("min", "max", "min_items", "max_items"):
         if bound in field and (
             isinstance(field[bound], bool) or not isinstance(field[bound], (int, float))
@@ -320,8 +353,8 @@ def _check_field(
             found.append(f"{where} cannot be an account_env inside a list.")
         if "secret" in field and not isinstance(field["secret"], bool):
             found.append(f"{where}.secret must be true or false.")
-    if kind == "secrets" and not top:
-        found.append(f"{where} cannot be a secrets inside a list.")
+    if kind in ("secrets", "files", "semantic_project") and not top:
+        found.append(f"{where} cannot be a {kind} inside a list.")
     if kind == "entry":
         if not change or not top:
             found.append(
@@ -506,8 +539,27 @@ REPO_URL = re.compile(r"^(https://[^\s/]+/\S+|ssh://\S+|git@[^\s:]+:\S+)$")
 REPO_PROVIDERS = ("github", "gitlab", "bitbucket")
 
 
+def repo_host(url: str) -> str:
+    """The host of a repository URL, lower case.
+
+    Args:
+        url: The repository URL.
+
+    Returns:
+        The host.
+    """
+    return (
+        re.sub(r"^(https?://|ssh://)?([^@/]*@)?", "", url)
+        .split("/")[0]
+        .split(":")[0]
+        .lower()
+    )
+
+
 def repo_provider(url: str) -> str:
     """The git host a repository URL is on: github, gitlab, bitbucket, or git for any other.
+
+    GitHub is github.com, the cluster's GitHub host, a `<tenant>.ghe.com` tenant, or a host named after GitHub.
 
     Args:
         url: The repository URL.
@@ -515,23 +567,37 @@ def repo_provider(url: str) -> str:
     Returns:
         The provider.
     """
-    host = (
-        re.sub(r"^(https://|ssh://)?([^@/]*@)?", "", url)
-        .split("/")[0]
-        .split(":")[0]
-        .lower()
-    )
+    from hopsworks.cli import github_host
+
+    host = repo_host(url)
+    if github_host.is_github(host):
+        return "github"
     return next((name for name in REPO_PROVIDERS if name in host), "git")
 
 
-# A password, a token-shaped user, or any user on GitHub, whose HTTPS URLs never carry one;
-# a bare username, as Bitbucket's clone URLs give, is not a credential.
+# A password or a token-shaped user; a bare username, as Bitbucket's clone URLs give,
+# is not a credential, except on GitHub (has_credential).
 CREDENTIAL_URL = re.compile(
     r"^https?://(?:[^/@\s]*:[^/@\s]*@"
-    r"|(?:gh[pousr]_|github_pat_|glpat-|x-access-token|x-token-auth|oauth2)[^/@\s]*@"
-    r"|[^/@\s]+@github\.com[/:])",
+    r"|(?:gh[pousr]_|github_pat_|glpat-|x-access-token|x-token-auth|oauth2)[^/@\s]*@)",
     re.IGNORECASE,
 )
+
+
+def has_credential(url: str) -> bool:
+    """Whether an HTTPS repository URL carries a credential: a password, a token-shaped user, or any user on GitHub, whose HTTPS URLs never carry one.
+
+    Args:
+        url: The repository URL.
+
+    Returns:
+        Whether it does.
+    """
+    if CREDENTIAL_URL.match(url):
+        return True
+    return bool(
+        re.match(r"^https?://[^/@\s]+@", url) and repo_provider(url) == "github"
+    )
 
 
 def repository_problems(value: Any, label: str) -> list[str]:
@@ -553,7 +619,7 @@ def repository_problems(value: Any, label: str) -> list[str]:
         return [
             f"{label} is unchecked: give the URL of the repository to store the code in, or keep the code in Hopsworks only."
         ]
-    if CREDENTIAL_URL.match(url):
+    if has_credential(url):
         return [
             f"{label}: the URL must not carry a password or token; the build pushes with the terminal's git login."
         ]
@@ -605,6 +671,179 @@ def secrets_problems(value: Any, label: str) -> list[str]:
         for name in value
         if not ENV.match(name)
     ]
+
+
+def file_kind(item: dict) -> str | None:
+    """The kind of an item of a files answer: its `kind`, or, in the shape before files fields, its `kinds` list, where glossary and guide together are `both`.
+
+    Args:
+        item: The item.
+
+    Returns:
+        The kind, None when the item names none or names several that are not glossary and guide.
+    """
+    if isinstance(item.get("kind"), str):
+        return item["kind"]
+    kinds = item.get("kinds")
+    if not isinstance(kinds, list) or not all(isinstance(k, str) for k in kinds):
+        return None
+    if set(kinds) == {"glossary", "guide"}:
+        return "both"
+    return kinds[0] if len(set(kinds)) == 1 else None
+
+
+def file_is_directory(item: dict) -> bool:
+    """Whether an item of a files answer is a directory: its `dir`, else, as the form reads an item without one, unless its name ends in the extension of a format the documents job reads.
+
+    So an older directory with a dot in its name, such as `orders.v2`, is a directory.
+
+    Args:
+        item: The item.
+
+    Returns:
+        Whether it is a directory.
+    """
+    if isinstance(item.get("dir"), bool):
+        return item["dir"]
+    name = str(item.get("path") or "").rstrip("/").rsplit("/", 1)[-1]
+    _, dot, extension = name.rpartition(".")
+    return not (dot and extension.lower() in READ_EXTENSIONS)
+
+
+def file_patterns(value: Any) -> list[str] | None:
+    """The shell patterns of a files item's `include` or `exclude`: a list, or, in the shape before files fields, comma-separated text.
+
+    A list is taken as written, so an empty pattern in it, or a space or control character at either end, is checked as it is; only the comma-separated text is split and trimmed.
+
+    Args:
+        value: The answer.
+
+    Returns:
+        The patterns, empty when there are none; None when `value` is neither.
+    """
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [p.strip() for p in value.split(",") if p.strip()]
+    if isinstance(value, list) and all(isinstance(p, str) for p in value):
+        return list(value)
+    return None
+
+
+def _pattern_problem(pattern: str) -> str | None:
+    # hopsworks-ee's Glob.problem, rule for rule: the form, this CLI, the backend and the app refuse the same patterns.
+    # A space is what str.isspace counts, a no-break space too.
+    if not pattern.strip():
+        return "a pattern is empty."
+    if pattern[0].isspace() or pattern[-1].isspace():
+        return "a pattern starts or ends with a space."
+    if len(pattern) > MAX_PATTERN:
+        return f"a pattern is longer than {MAX_PATTERN} characters."
+    if CONTROL.search(pattern):
+        return f"{CONTROL.sub('?', pattern)} holds a control character."
+    if pattern.startswith("/"):
+        return f"{pattern} is absolute; patterns match the path below the directory."
+    if ".." in pattern.split("/"):
+        return f"{pattern} leaves the directory with .."
+    return None
+
+
+def _entry_problem(path: str) -> str | None:
+    # The ontology app's entry rules that need no system or member: its documents job fails its run on an entry it refuses.
+    parts = path.split("/")
+    if (
+        any(part in ("", ".") for part in parts)
+        or parts[0] == "Projects"
+        or REFUSED_IN_PATH.search(path)
+    ):
+        return (
+            f"{CONTROL.sub('?', path)} is not a path in the project as its datasets name it, such as Resources/handbooks,"
+            " without :, %, a backslash, a control character or a . or .. part."
+        )
+    if path == "Users":
+        return "Users holds every member's home: choose a directory in your own."
+    return None
+
+
+def files_problems(value: Any, kinds: list[str], label: str) -> list[str]:
+    """What is wrong with a files answer: each item a path in the project with one of `kinds` or none, and a directory's patterns below it.
+
+    A file is `{path, kind}`, with `dir: false` or no `dir`, a directory `{path, dir: true, kind, recursive, include, exclude}`; the shape before files fields, `{path, kinds, include: "a, b"}`, is read too.
+    An item that names no kind is left for the system to classify from its text.
+    A path the ontology app refuses to read is a problem too: `Users` itself, or one with a first part `Projects`, an empty or `.` part, a `:`, `%`, backslash or control character.
+
+    Args:
+        value: The answer.
+        kinds: The field's options.
+        label: The question, for the messages.
+
+    Returns:
+        The problems.
+    """
+    if not isinstance(value, list):
+        return [f"{label} must be a list of files and directories in the project."]
+    found: list[str] = []
+    seen: set[str] = set()
+    for item in value:
+        path = item.get("path") if isinstance(item, dict) else None
+        if not project_directory(path):
+            found.append(f"{label}: {path or 'an item'} is not a path in the project.")
+            continue
+        path = path.strip("/")
+        refused = _entry_problem(path)
+        if refused:
+            found.append(f"{label}: {refused}")
+            continue
+        if path in seen:
+            found.append(f"{label}: {path} is chosen twice.")
+        seen.add(path)
+        named = item.get("kind") is not None or item.get("kinds") is not None
+        if named and file_kind(item) not in kinds:
+            found.append(f"{label}: choose what {path} is, {', '.join(kinds)}.")
+        for flag in ("dir", "recursive"):
+            if flag in item and not isinstance(item[flag], bool):
+                found.append(f"{label}: {path}'s {flag} must be true or false.")
+        for name in ("include", "exclude"):
+            patterns = file_patterns(item.get(name))
+            if patterns is None:
+                found.append(f"{label}: {path}'s {name} must be a list of patterns.")
+                continue
+            found += [
+                f"{label}: {path}: {problem}"
+                for problem in map(_pattern_problem, patterns)
+                if problem
+            ]
+    return found
+
+
+def semantic_project_problems(value: Any, label: str) -> list[str]:
+    """What is wrong with a semantic project answer: `{create: true}`, optionally with the new project's `name`, or `{create: false, name, id}`, one of the project's own.
+
+    A name alone, the shape before semantic_project fields, is a new project of that name.
+
+    Args:
+        value: The answer.
+        label: The question, for the messages.
+
+    Returns:
+        The problems.
+    """
+    if isinstance(value, str):
+        value = {"create": True, "name": value.strip()}
+    if not isinstance(value, dict) or not isinstance(value.get("create", True), bool):
+        return [f"{label} must say whether to create a new semantic project."]
+    name, ident = value.get("name"), value.get("id")
+    if value.get("create", True) is False and (
+        not name or isinstance(ident, bool) or not isinstance(ident, int)
+    ):
+        return [
+            f"{label}: name one of the project's semantic projects with its id, or create a new one."
+        ]
+    if name and not (isinstance(name, str) and SEMANTIC_NAME.match(name)):
+        return [
+            f"{label}: {name} must be lowercase letters, digits and underscores, starting with a letter."
+        ]
+    return []
 
 
 def _empty(value: Any) -> bool:
@@ -695,6 +934,10 @@ def _field_problems(field: dict, value: Any, label: str) -> list[str]:
         return repository_problems(value, label)
     if kind == "secrets":
         return secrets_problems(value, label)
+    if kind == "files":
+        return files_problems(value, options, label)
+    if kind == "semantic_project":
+        return semantic_project_problems(value, label)
     if kind == "list":
         if not isinstance(value, list):
             return [f"{label} must be a list."]

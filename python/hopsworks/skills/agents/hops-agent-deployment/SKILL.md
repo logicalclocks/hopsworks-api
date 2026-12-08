@@ -134,6 +134,7 @@ What matters in the handler:
 - **Tracing is automatic** when enabled on the deployment. Every LLM call, tool call and retrieval becomes a span; these traces are what evaluation, feedback and failure analysis read. An agent without tracing cannot be debugged or improved, so enable it.
 - **Memory** comes from the deployment's policy, injected as `AGENT_MEMORY_CONFIG` and applied by `AgentApp` when the code passes no `memory=` (see **Every agent has memory**); `capabilities.custom.hopsworks.memory.source` says `deployment` or `code`. Read and write your own facts with `ctx.recall(key)` / `ctx.remember(key, value, scope="user"|"session")` / `ctx.forget(key)`, which key each scope the way `ctx.state(scope)` reads it (`app` scope is agent-wide and not a turn's to write). A store built in code, `ManagedMemoryService(summarize=..., long_term=True, ...)`, is for options the policy lacks; its summarizers are `openai_summarizer(model, base_url=...)`, `anthropic_summarizer()` (through Claude Code on a deployment that holds the Claude login and no key), `hopsworks_summarizer("<deployment name>")`, or any `(previous_summary, turns) -> str` callable.
 - **Embedding models never download in a pod.** Register once where there is internet with `register_sentence_transformer("all-MiniLM-L6-v2")` (a notebook or the feature pipeline that embeds the data) and load with `load_sentence_transformer("all-MiniLM-L6-v2")` in the agent; `sentence_transformer_embedder()` does the same for memory search. An unregistered model falls back to the hub with a warning; `fallback=False` forbids it.
+- **Documents.** `python-agent-pipeline` ships pypdf, pypdfium2, python-docx, openpyxl and python-pptx for PDF, Word, Excel and PowerPoint files, and poppler-utils: from bash, `pdftotext -l 2 <file>.pdf - | head -c 4000` reads a PDF's first pages, for example to classify a document before adding it.
 - **Evaluation-safe writes:** an agent that writes (refunds, tickets) checks `hopsworks_agents.protocol.evaluation.in_evaluation()` in its tools and skips the real write, so a sandboxed suite can run against the production deployment (`eval_per_request=True` on the app). A deployment that exists only to be evaluated sets `EVAL_MODE=true` instead.
 
 ## Ask a person before acting
@@ -192,7 +193,10 @@ hops agent stop my_agent
 hops agent delete my_agent --yes
 ```
 
-`create` re-run uploads the latest code and rewrites the predictor; a running agent is left untouched (`start`, or `restart` from Python, rolls it onto the new code). `hops agent query` posts a predictor-style body and is for the legacy `Predict` class contract; a protocol agent is spoken to with `agent.chat()` below or the UI chat panel.
+`create` re-run uploads the latest code and rewrites the predictor; a running agent is left untouched (`start`, or `restart` from Python, rolls it onto the new code).
+`hops agent query my_agent --data '{"prompt": "hello"}'` sends one chat turn through the agent's chat contract: the one set with `--chat-contract`, or else the one its manifest or OpenAPI document publishes.
+A body with `instances` or `inputs` goes to KServe `predict` instead, which is what the legacy `Predict` class contract expects.
+From Python, a protocol agent is spoken to with `agent.chat()`; the UI chat panel works too.
 
 A model loaded inside the agent (torch, an embedder) needs more than the default 1 GB of memory: pass `--memory` to `hops agent create`, or the pod is OOM-killed while it loads.
 

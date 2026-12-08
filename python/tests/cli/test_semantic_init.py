@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -997,12 +998,14 @@ class FakeShell:
     def __call__(self, args, cwd=None, timeout=120):
         self.calls.append(list(args))
         if args[:3] == ["gh", "auth", "status"]:
+            assert args[3:] == ["--hostname", "github.com"]
             return self._done(args, 0 if self.logged_in else 1, err="not logged in")
-        if args[:3] == ["gh", "api", "user"]:
+        if args[:5] == ["gh", "api", "--hostname", "github.com", "user"]:
             return self._done(args, 0, out="octo\n")
         if args[:3] == ["gh", "repo", "view"]:
             return self._done(args, 0 if args[3] in self.taken else 1)
         if args[:3] == ["gh", "auth", "token"]:
+            assert args[3:] == ["--hostname", "github.com"]
             return self._done(args, 0, out="gho_secret\n")
         if args[:3] == ["git", "config", "user.email"]:
             return self._done(args, 0 if self.email else 1)
@@ -1199,7 +1202,7 @@ class TestInitInANewRepository:
 
         assert result.exit_code == 1
         assert "gh auth login" in result.output
-        assert shell.calls == [["gh", "auth", "status"]]
+        assert shell.calls == [["gh", "auth", "status", "--hostname", "github.com"]]
         providers.register.assert_not_called()
         sl.create_project.assert_not_called()
 
@@ -1225,6 +1228,17 @@ class TestShell:
 
         assert result.returncode == 127
         assert "not found" in result.stderr
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+    def test_a_program_that_is_not_executable_exits_126(self, tmp_path, monkeypatch):
+        (tmp_path / "gh").write_text("#!/bin/sh\n")
+        (tmp_path / "gh").chmod(0o644)
+        monkeypatch.setenv("PATH", str(tmp_path))
+
+        result = semantic._sh(["gh", "auth", "status"])
+
+        assert result.returncode == 126
+        assert result.stderr == "gh: permission denied"
 
     def test_a_timeout_exits_124(self, mocker):
         mocker.patch("subprocess.run", side_effect=subprocess.TimeoutExpired(["gh"], 1))

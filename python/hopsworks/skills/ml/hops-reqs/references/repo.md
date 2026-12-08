@@ -7,7 +7,7 @@ checked), or `{url, provider}` for an existing repository the user gave, where
 `provider` is `github`, `gitlab`, `bitbucket` or `git` (any other host), or
 `{url: local, provider: local}` for code kept in Hopsworks only (the Factory's
 **Keep the code in Hopsworks only**).
-A GitHub Enterprise host works through `gh`'s `GH_HOST`, recorded as `system.repo.host`.
+The cluster's GitHub host is `${GH_HOST:-github.com}`: a Hopsworks terminal sets `GH_HOST` when the cluster uses a GitHub Enterprise Cloud tenant (`<tenant>.ghe.com`), and `gh` follows it. It is recorded as `system.repo.host`, and every `github.com` below means that host.
 A repository on GitLab, Bitbucket or another host follows **Other git hosts**
 below instead of the GitHub steps, and code kept in Hopsworks follows
 **Kept in Hopsworks only**.
@@ -22,14 +22,15 @@ Any one of three is enough. Check them in this order and use the first that work
 # 1. The GitHub CLI's own login.
 gh auth status
 
-# 2. A GitHub token registered in Hopsworks (Account Settings, Git providers). A Hopsworks
-#    terminal writes it to ~/.git-credentials for git over HTTPS; gh takes the same token
-#    from GH_TOKEN. Export it in each shell that runs gh, and never print it.
-export GH_TOKEN="$(sed -nE 's#^https://[^:@]*:([^@]+)@github\.com.*#\1#p' ~/.git-credentials 2>/dev/null | head -1)"
+# 2. A GitHub token registered in Hopsworks (Account Settings, Git providers) for the
+#    cluster's GitHub host. A Hopsworks terminal writes it to ~/.git-credentials for git over
+#    HTTPS; gh takes the same token from GH_TOKEN. Export it in each shell that runs gh, and
+#    never print it.
+export GH_TOKEN="$(hops factory github-token 2>/dev/null)"
 [ -n "$GH_TOKEN" ] && gh api user --jq .login || unset GH_TOKEN
 
 # 3. An SSH key GitHub accepts: <project home>/.ssh/id_rsa, which is ~/.ssh in a terminal.
-ssh -o BatchMode=yes -T git@github.com 2>&1 | grep -oE "Hi [A-Za-z0-9-]+"   # "Hi <login>" when it works
+ssh -o BatchMode=yes -T "git@${GH_HOST:-github.com}" 2>&1 | grep -oE "Hi [A-Za-z0-9-]+"   # "Hi <login>" when it works
 ```
 
 With the CLI login or a token, `gh` works: it creates the repository, opens the pull
@@ -37,12 +38,12 @@ request and requests the Copilot review.
 
 **Push-only over SSH.** An SSH key alone reaches git, not the GitHub API: no repository
 can be created, no pull request opened, no reviewer requested. Say so and ask with
-`AskUserQuestion`: add a `gh` login or an Account Settings token (the full path), or push
-to an existing repository the user names (one they create empty on github.com counts). On
+`AskUserQuestion` (`ask_user` in GitHub Copilot): add a `gh` login or an Account Settings token (the full path), or push
+to an existing repository the user names (one they create empty on the GitHub host counts). On
 the second answer, record `system.repo.push: ssh`, use the
-`git@github.com:<owner>/<repo>.git` remote, push the branch at every phase as usual, and
+`git@<host>:<owner>/<repo>.git` remote, push the branch at every phase as usual, and
 replace the pull request step with its compare link,
-`https://github.com/<owner>/<repo>/compare/<default>...<branch>`, reported for the user to
+`https://<host>/<owner>/<repo>/compare/<default>...<branch>`, reported for the user to
 open. Never ask the user to paste a token into the session.
 
 None of the three: stop and tell the user any one fixes it: `gh auth login`, a GitHub
@@ -59,7 +60,7 @@ gh api user --jq .login              # the owner for a new repository (CLI login
 
 - **Existing or new repository is the user's call.** A `system.repo.url` the
   Factory recorded is that answer: `new`, or the URL to use. Without one, ask with
-  `AskUserQuestion`.
+  `AskUserQuestion` (`ask_user` in GitHub Copilot).
   Inside a work tree whose `origin` is on GitHub (outside a Hopsworks home), propose
   that repository with the system under `<repo>/<slug>/`. Otherwise, or when the user
   declines, a new repository whose root is the system directory, below. Never create
@@ -68,7 +69,7 @@ gh api user --jq .login              # the owner for a new repository (CLI login
   owner's Hopsworks-built systems sort together and read as such on GitHub.
 - **A name the owner already uses is never reused.** When `system.repo.url` is `new`
   (the interview's answer, and every example's), check `gh repo view <owner>/hops-<slug>`
-  (push-only: `git ls-remote git@github.com:<owner>/hops-<slug>.git`) first; if it exists,
+  (push-only: `git ls-remote git@<host>:<owner>/hops-<slug>.git`) first; if it exists,
   the same system was built before in another project, so name the new one
   `hops-<slug>-<project>`, then `hops-<slug>-<project>-2` and so on. Never push to, or take
   over, a repository this build did not create, unless the user names it.
@@ -205,8 +206,8 @@ without a human. Real rows go into the body only when `data_policy.export_ok`.
 
 ### Request Copilot
 
-`gh pr edit --add-reviewer` does not reach a bot. Use the GraphQL mutation with
-Copilot's bot id, then confirm the request landed:
+`gh pr edit --add-reviewer` does not reach a bot. On github.com, use the GraphQL mutation
+with Copilot's bot id, then confirm the request landed:
 
 ```bash
 PR_NODE=$(gh api graphql -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){id}}}' \
@@ -214,6 +215,12 @@ PR_NODE=$(gh api graphql -f query='query($o:String!,$r:String!,$n:Int!){reposito
 gh api graphql -f query='mutation($p:ID!){requestReviews(input:{pullRequestId:$p,botIds:["BOT_kgDOCnlnWA"]}){pullRequest{id}}}' -f p="$PR_NODE"
 gh api repos/<owner>/<repo>/issues/<pr>/events --jq '.[] | select(.event=="review_requested") | .requested_reviewer.login'
 ```
+
+That bot id is github.com's. On a GitHub Enterprise Cloud tenant (`<tenant>.ghe.com`), try
+`gh pr edit <pr> --add-reviewer @copilot` and confirm with the same events query. When the
+tenant has no Copilot reviewer (the command refuses the name, or no `review_requested` event
+names Copilot), skip Copilot and say so in the report; an authentication, permission or API
+error is reported as that error, not as a missing reviewer.
 
 Also request the reviewers the user named during `reqs`
 (`gh pr edit <pr> --add-reviewer <login>`). When Copilot cannot be requested on
@@ -263,7 +270,7 @@ release. A version not yet in `system.releases` is the release still to come:
 
 Choose the kind from what changed since the last release's tag
 (`git diff v<last>..HEAD -- system.yaml` and the commits between them). When the
-kind is unclear, and always before a `major` release, ask with `AskUserQuestion`:
+kind is unclear, and always before a `major` release, ask with `AskUserQuestion` (`ask_user` in GitHub Copilot):
 the three versions as options, the proposed one first, and one line on what
 changed.
 

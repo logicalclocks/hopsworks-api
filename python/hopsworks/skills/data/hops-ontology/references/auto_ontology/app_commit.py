@@ -13,13 +13,16 @@
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
 #
-"""Print, as one JSON line, the ontology app the environment running it ships.
+"""Print, as one JSON line, the ontology app and the relate the environment running it ships.
 
-`{"version": ..., "commit": ...}`: the installed `auto-ontology-server`'s version and the git commit pip recorded for it in `direct_url.json`, `null` for a package installed from a wheel; `{"version": null, "commit": null}` when it is not installed.
-The ontology factory's env phase runs it as a Python job in `python-feature-pipeline`.
+`{"version": ..., "commit": ..., "relate": ...}`: the installed `auto-ontology-server`'s version and the git commit pip recorded for it in `direct_url.json`, `null` for a package installed from a wheel; `"version": null, "commit": null` when it is not installed.
+`relate` is the version `relate --version` reports, `null` without a `relate` on the PATH.
+The ontology factory's env phase runs it as a Python job in `python-agent-pipeline`, since the environment's library list can lag an image pushed after it.
 """
 
 import json
+import re
+import subprocess
 from importlib import metadata
 
 
@@ -35,5 +38,21 @@ def installed() -> dict:
     }
 
 
+def relate_cli() -> str | None:
+    try:
+        done = subprocess.run(
+            ["relate", "--version"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    # `Relate v1.5.0` and a license line
+    found = re.match(r"Relate v(\S+)", done.stdout)
+    return found.group(1) if found else None
+
+
 if __name__ == "__main__":
-    print(json.dumps(installed()))
+    print(json.dumps({**installed(), "relate": relate_cli()}))

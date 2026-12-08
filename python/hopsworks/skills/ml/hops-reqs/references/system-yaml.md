@@ -91,6 +91,7 @@ system:
   #     kind: initial (0.1.0) | patch (bug fixes) | minor (new or changed specification) | major (breaking, stable: 1.0.0)
   #     a version not in releases is the release still to come: 0.2.0 here, released when PR 14 merges
   created: 2026-09-22
+  agent: claude                       # claude | copilot: the agent that builds it, chosen at creation and kept; absent means claude
   edits: [{id: e1a2b3c, paths: ["features.pipelines[0]"], box: telco_churn_features, phase: features,
            at: 2026-09-23T10:02Z, by: meb10000}]   # UI edits not yet applied; /hops-build removes an entry once applied
   versions: {hopsworks: 4.6.0, cli: 4.6.0, skills: 2026-09-22, protocol: hops-train/references/autoresearch.md@1133d9c}
@@ -110,7 +111,7 @@ requirements:                         # owner: reqs
     generalises_to: new_periods | new_entities   # new_periods: time-ordered split; new_entities: split grouped by entity
   system_type: batch | realtime | agent
   data_sources:                       # one of the three routes per source; the data phase turns every status into present
-    - {name: telco_customers, kind: feature_group, version: 1, grain: one row per customer, status: present}
+    - {name: telco_customers, kind: feature_group, version: 1, grain: one row per customer, status: present}   # feature_store: <store> when shared with the project
     - {name: billing, kind: datasource, type: snowflake, connector: acme_snowflake, table: BILLING.INVOICES,
        grain: one row per invoice, event_time: invoice_date, status: needs_connection,
        needs: [account url, user, database, schema, warehouse; password by stdin or HOPSWORKS_DS_SNOWFLAKE_PASSWORD]}
@@ -302,7 +303,7 @@ verify:                               # owner: verify; the only thing it writes
   stale: []                           # phases marked stale by this run, e.g. [inference]
   expired: []                         # evidence past its expiry, e.g. [inference.measured[2]]
   failures: []                        # e.g. [{claim: inference.measured meets sla.realtime.p99_ms, owner: inference, declared: 50, observed: 74}]
-  tests: {unit: "36 passed", integration: not run}   # integration and benchmark only with /hops verify integration|benchmark
+  tests: {unit: "36 passed", integration: not run}   # integration and benchmark only with /hops-build verify integration|benchmark
   status: pass | fail
 
 decisions:                            # append-only, one line each, who made it and why
@@ -336,7 +337,7 @@ redo the edit) and 2 when the new file is not valid YAML. The Hopsworks UI saves
 an edited `system.yaml` the same way.
 
 The lock is the build lease `<slug>/.hops.lock`, JSON written by
-`hops factory run` before it starts Claude Code, which gets its token as
+`hops factory run` before it starts the system's agent (Claude Code or GitHub Copilot), which gets its token as
 `$HOPS_LEASE_TOKEN`:
 
 ```json

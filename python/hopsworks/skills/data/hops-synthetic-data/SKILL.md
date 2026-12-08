@@ -133,7 +133,7 @@ hops job history telco-churn-events   # RUNNING means live
 hops job stop telco-churn-events      # the user's call
 hops job run telco-churn-events       # restart; continues from now
 ```
-Hopsworks jobs have no restart policy: `/hops verify` and `/hops status` report
+Hopsworks jobs have no restart policy: `/hops-build verify` and `/hops status` report
 a writer that died, and `hops job run` starts it again.
 
 ## Tests

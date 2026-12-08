@@ -788,7 +788,8 @@ class Query:
         ```
 
         Warning:
-            This function only works for queries on feature groups with time_travel_format='HUDI'.
+            This function only works for queries on feature groups with time_travel_format
+            'HUDI', 'DELTA' or 'ICEBERG', and only with the Spark engine.
 
         Warning:
             Excluding commits via exclude_until is only possible within the range of the Hudi active timeline.
@@ -953,6 +954,11 @@ class Query:
             "limit": self._limit,
             "hiveEngine": self._python_engine,
         }
+        # Only a backend that sent the commit id reads it, so an older one never sees the field.
+        if getattr(self, "_left_feature_group_end_commit_id", None) is not None:
+            payload["leftFeatureGroupEndCommitId"] = (
+                self._left_feature_group_end_commit_id
+            )
         if self._lookback is not None:
             payload["lookback"] = self._lookback.to_dict()
         if self._inference_spine is not None:
@@ -996,6 +1002,9 @@ class Query:
             ],
             filter=json_decamelized.get("filter", None),
             limit=json_decamelized.get("limit", None),
+        )
+        q._left_feature_group_end_commit_id = json_decamelized.get(
+            "left_feature_group_end_commit_id", None
         )
         # Restore Lookback from the wire payload so cross-process consumers
         # that reconstruct a Query from JSON keep the lookback. Local-process
@@ -1135,6 +1144,8 @@ class Query:
         self, left_feature_group_end_time: str | int | date | datetime | None
     ) -> None:
         self._left_feature_group_end_time = left_feature_group_end_time
+        # a time set here names no commit, so the backend resolves it by time again
+        self._left_feature_group_end_commit_id = None
 
     @public
     @property
