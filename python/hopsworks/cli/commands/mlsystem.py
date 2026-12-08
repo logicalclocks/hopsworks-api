@@ -818,6 +818,7 @@ def system_delete(
     An analytics layer's assets are the jobs and tables it created, its deployed semantic project and app, and its directory.
     Any other system's assets are read from its system.yaml and deleted downstream first, skipping any already gone; the run stops at the first failure.
     Then the repository (with --repo; only the system's branch when the repository holds other builds), the code directory and the registry entry are deleted, so after a failure the system is still listed and the same command can be run again.
+    A code directory that keeps a semantic project's root keeps its system.yaml until the entry is gone.
     While the system.yaml of another registered system cannot be read, its feature groups, feature views and data sources are kept, and so are the repository, the code and the registry entry that record them.
     Without --assets only the registry entry goes and the code is kept.
 
@@ -842,6 +843,8 @@ def system_delete(
     if assets:
         teardown.require_data_owner(project)
     steps: list = []
+    # Steps after the registry entry, deleting what a retry reads.
+    after: list = []
     kept: list[str] = []
     notes: list[str] = []
     doc: dict = {}
@@ -932,13 +935,28 @@ def system_delete(
                         ),
                     )
                 )
+
+            def roots() -> dict[str, str] | None:
+                return deleter.semantic_roots() if teardown.keeps_roots(doc) else None
+
             if not waiting_on:
                 steps.append(
                     (
                         f"code directory {directory}",
-                        lambda: teardown.delete_code(directory),
+                        lambda: teardown.delete_code(
+                            directory, entry.get("pathToCode"), roots()
+                        ),
                     )
                 )
+                if teardown.keeps_roots(doc):
+                    after.append(
+                        (
+                            f"system.yaml of {directory}",
+                            lambda: teardown.delete_spec(
+                                directory, entry.get("pathToCode"), roots()
+                            ),
+                        )
+                    )
     if not waiting_on:
         steps.append(
             (
@@ -946,6 +964,7 @@ def system_delete(
                 lambda: ml_system_api._remove(entry["id"]) or "deleted",
             )
         )
+    steps += after
 
     if not output.JSON_MODE:
         click.echo(f"Deleting {entry.get('name')} ({entry.get('pathToCode')}):")
@@ -983,6 +1002,10 @@ def system_delete(
                 "notes": notes,
                 "failed": failed,
             }
+        )
+    if failed in {label for label, _ in after}:
+        raise click.ClickException(
+            f"stopped at {failed}; {entry.get('name')} is no longer registered, so delete it by hand"
         )
     if failed:
         if assets and path is not None and not path.exists():
