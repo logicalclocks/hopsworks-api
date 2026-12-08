@@ -133,6 +133,16 @@ _MINIMAL: dict[str, list[str]] = {
         "--folder-id",
         "1abc",
     ],
+    "confluence": [
+        "--deployment",
+        "CLOUD",
+        "--url",
+        "https://example.atlassian.net",
+        "--username",
+        "sync@example.com",
+        "--token",
+        "t",
+    ],
 }
 
 # The Jackson subtype name and the FeaturestoreConnectorType each command sends.
@@ -162,6 +172,7 @@ _DTOS: dict[str, tuple[str, str]] = {
     "outlook": ("featurestoreOutlookConnectorDTO", "OUTLOOK"),
     "sftp": ("featurestoreSftpConnectorDTO", "SFTP"),
     "google-drive": ("featurestoreGoogleDriveConnectorDTO", "GOOGLE_DRIVE"),
+    "confluence": ("featurestoreConfluenceConnectorDTO", "CONFLUENCE"),
 }
 
 
@@ -1248,6 +1259,157 @@ def test_sync_passes_outlook_labels_as_folders_and_refuses_a_query():
     assert result.exit_code == 0, result.output
     assert data_source.sync.call_args.kwargs["folders"] == ["f1"]
     assert "query" not in data_source.sync.call_args.kwargs
+
+
+def test_confluence_data_center_takes_a_token_from_the_environment():
+    body = _create(
+        [
+            "confluence",
+            "n",
+            "--deployment",
+            "data_center",
+            "--url",
+            "https://wiki.example.com/confluence",
+        ],
+        env={"HOPSWORKS_DS_CONFLUENCE_TOKEN": "pat"},
+    )
+    assert (body["deployment"], body["baseUrl"], body["token"]) == (
+        "DATA_CENTER",
+        "https://wiki.example.com/confluence",
+        "pat",
+    )
+    assert "username" not in body
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (
+            ["--deployment", "CLOUD", "--url", "https://example.atlassian.net"],
+            "--deployment CLOUD needs --username",
+        ),
+        (
+            [
+                "--deployment",
+                "DATA_CENTER",
+                "--url",
+                "https://wiki.example.com",
+                "--username",
+                "u",
+            ],
+            "--deployment DATA_CENTER does not take --username",
+        ),
+        (
+            ["--deployment", "CLOUD", "--url", "http://example.atlassian.net"],
+            "--url takes the https:// URL",
+        ),
+    ],
+)
+def test_confluence_options_follow_the_deployment(argv, message):
+    assert message in _refused(["confluence", "n", *argv, "--token", "t"])
+
+
+def test_spaces_lists_the_confluence_spaces():
+    from hsfs.storage_connector import ConfluenceConnector
+
+    fs = mock.MagicMock()
+    sc = mock.MagicMock(spec=ConfluenceConnector)
+    sc.get_spaces.return_value = [
+        {"id": "1", "key": "ENG", "name": "Engineering", "type": "global"}
+    ]
+    fs.get_data_source.return_value.storage_connector = sc
+    with mock.patch.object(ds.session, "get_feature_store", return_value=fs):
+        result = CliRunner().invoke(
+            cli, ["datasource", "spaces", "wiki", "--key", "ENG"]
+        )
+
+    assert result.exit_code == 0, result.output
+    assert "Engineering" in result.output
+    sc.get_spaces.assert_called_once_with(key="ENG")
+
+
+def test_spaces_refuses_another_data_source_type():
+    from hsfs.storage_connector import OutlookConnector
+
+    fs = mock.MagicMock()
+    fs.get_data_source.return_value.storage_connector = mock.MagicMock(
+        spec=OutlookConnector
+    )
+    with mock.patch.object(ds.session, "get_feature_store", return_value=fs):
+        result = CliRunner().invoke(cli, ["datasource", "spaces", "outlook"])
+
+    assert result.exit_code != 0 and "not a Confluence data source" in result.output
+
+
+def _sync(connector_class, argv):
+    fs = mock.MagicMock()
+    data_source = fs.get_data_source.return_value
+    data_source.storage_connector = mock.MagicMock(spec=connector_class)
+    data_source.sync.return_value.name = "job"
+    with mock.patch.object(ds.session, "get_feature_store", return_value=fs):
+        result = CliRunner().invoke(cli, ["datasource", "sync", "src", *argv])
+    return result, data_source.sync
+
+
+def test_sync_passes_confluence_spaces_and_options():
+    from hsfs.storage_connector import ConfluenceConnector
+
+    result, sync = _sync(
+        ConfluenceConnector,
+        [
+            "--space",
+            "ENG",
+            "--space",
+            "OPS",
+            "--no-blog-posts",
+            "--full-load",
+            "--full-refresh-days",
+            "3",
+            "--no-start",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    kwargs = sync.call_args.kwargs
+    assert kwargs["spaces"] == ["ENG", "OPS"]
+    assert (
+        kwargs["include_blog_posts"],
+        kwargs["include_attachments"],
+        kwargs["sync_mode"],
+        kwargs["full_refresh_days"],
+    ) == (False, True, "FULL_LOAD", 3)
+    assert "loading_strategy" not in kwargs and "query" not in kwargs
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--space", "ENG", "--query", "x"],
+        ["--space", "ENG", "--label", "INBOX"],
+        ["--space", "ENG", "--start-date", "2026-01-01"],
+        ["--space", "ENG", "--strategy", "FULL_LOAD"],
+        [],
+    ],
+)
+def test_sync_refuses_mail_options_for_confluence(argv):
+    from hsfs.storage_connector import ConfluenceConnector
+
+    result, sync = _sync(ConfluenceConnector, argv)
+
+    assert result.exit_code != 0
+    sync.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "argv", [["--space", "ENG"], ["--full-load"], ["--full-refresh-days", "3"]]
+)
+def test_sync_refuses_confluence_options_for_mail(argv):
+    from hsfs.storage_connector import GmailConnector
+
+    result, sync = _sync(GmailConnector, argv)
+
+    assert result.exit_code != 0 and "only applies to Confluence" in result.output
+    sync.assert_not_called()
 
 
 def test_sharepoint_sends_the_site_and_the_secret():

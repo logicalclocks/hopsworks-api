@@ -886,12 +886,15 @@ def test_labels_json_prints_the_mapping(data_source):
     assert json.loads(result.stdout) == {"INBOX": "Inbox"}
 
 
-@pytest.mark.parametrize("command", ["labels", "sync-jobs"])
-def test_mail_commands_refuse_another_type_of_data_source(data_source, command):
+@pytest.mark.parametrize(
+    ("command", "kinds"),
+    [("labels", "Gmail or Outlook"), ("sync-jobs", "Gmail, Outlook or Confluence")],
+)
+def test_mail_commands_refuse_another_type_of_data_source(data_source, command, kinds):
     _connector(data_source, sc_mod.S3Connector)
     result = invoke("datasource", command, "s3_src")
     assert result.exit_code == 1
-    assert "s3_src is not a Gmail or Outlook data source" in result.output
+    assert f"s3_src is not a {kinds} data source" in result.output
 
 
 @pytest.mark.parametrize(
@@ -1123,6 +1126,7 @@ def test_test_connection_outcomes(fs, send, response, exit_code, message):
 
 # The types whose connection the backend tests; it refuses the others as not yet supported.
 TESTABLE = {
+    "confluence",
     "elasticsearch",
     "gmail",
     "google-drive",
