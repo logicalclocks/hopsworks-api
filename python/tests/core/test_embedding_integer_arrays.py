@@ -1,0 +1,142 @@
+#
+#   Copyright 2026 Hopsworks AB
+#
+#   Licensed under the Apache License, Version 2.0 (the "License");
+#   you may not use this file except in compliance with the License.
+#   You may obtain a copy of the License at
+#
+#       http://www.apache.org/licenses/LICENSE-2.0
+#
+#   Unless required by applicable law or agreed to in writing, software
+#   distributed under the License is distributed on an "AS IS" BASIS,
+#   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#   See the License for the specific language governing permissions and
+#   limitations under the License.
+#
+"""Byte and binary embeddings given as native 8-bit integer arrays are widened before their schema is inferred."""
+
+from unittest.mock import Mock
+
+import numpy as np
+import pandas as pd
+import polars as pl
+import pytest
+from hopsworks_common import util
+from hsfs.core.feature_group_engine import FeatureGroupEngine
+from hsfs.embedding import EmbeddingIndex, SimilarityFunctionType
+from hsfs.engine import python, spark
+
+
+def _index(data_type):
+    index = EmbeddingIndex()
+    similarity = (
+        SimilarityFunctionType.HAMMING
+        if data_type == "binary"
+        else SimilarityFunctionType.L2
+    )
+    index.add_embedding("vector", 16, similarity, data_type=data_type)
+    return index
+
+
+@pytest.mark.parametrize("data_type", ["byte", "binary"])
+def test_spark_byte_arrays_are_widened(mocker, data_type):
+    from pyspark.sql.types import (
+        ArrayType,
+        ByteType,
+        IntegerType,
+        LongType,
+        StructField,
+        StructType,
+    )
+
+    engine = spark.Engine()
+    mocker.patch("hsfs.engine._get_instance", return_value=engine)
+    rows = [(1, [-128, 0, 127]), (2, [-1, 5, -7])]
+    df = engine._spark_session.createDataFrame(
+        rows,
+        StructType(
+            [
+                StructField("id", LongType()),
+                StructField("vector", ArrayType(ByteType())),
+            ]
+        ),
+    )
+    index = _index(data_type)
+
+    widened = FeatureGroupEngine._widen_embedding_integer_arrays(
+        Mock(embedding_index=index), df
+    )
+
+    assert widened.schema["vector"].dataType == ArrayType(IntegerType())
+    assert [tuple(r) for r in widened.orderBy("id").collect()] == rows
+    for time_travel_format in ("HUDI", "DELTA"):
+        features = engine._parse_schema_feature_group(widened, time_travel_format)
+        assert {f.name: f.type for f in features}["vector"] == "array<int>"
+        util._validate_embedding_feature_type(index, features)
+
+
+def test_pandas_int8_arrays_are_widened(mocker):
+    engine = python.Engine()
+    mocker.patch("hsfs.engine._get_instance", return_value=engine)
+    df = pd.DataFrame(
+        {
+            "id": [1, 2],
+            "vector": [
+                np.array([-128, 0, 127], dtype=np.int8),
+                np.array([-1, 5, -7], dtype=np.int8),
+            ],
+        }
+    )
+    index = _index("byte")
+
+    widened = FeatureGroupEngine._widen_embedding_integer_arrays(
+        Mock(embedding_index=index), df
+    )
+
+    features = engine._parse_schema_feature_group(widened)
+    assert {f.name: f.type for f in features}["vector"] == "array<bigint>"
+    util._validate_embedding_feature_type(index, features)
+    assert widened["vector"].tolist() == [[-128, 0, 127], [-1, 5, -7]]
+    # the caller's dataframe is left as it was
+    assert df["vector"][0].dtype == np.int8
+
+
+def test_polars_int8_lists_are_widened(mocker):
+    engine = python.Engine()
+    mocker.patch("hsfs.engine._get_instance", return_value=engine)
+    df = pl.DataFrame(
+        {"id": [1, 2], "vector": [[-128, 0, 127], [-1, 5, -7]]},
+        schema={"id": pl.Int64, "vector": pl.List(pl.Int8)},
+    )
+
+    widened = FeatureGroupEngine._widen_embedding_integer_arrays(
+        Mock(embedding_index=_index("binary")), df
+    )
+
+    assert widened.schema["vector"] == pl.List(pl.Int32)
+    assert widened["vector"].to_list() == [[-128, 0, 127], [-1, 5, -7]]
+
+
+def test_float_embeddings_and_other_columns_are_left_alone(mocker):
+    engine = python.Engine()
+    mocker.patch("hsfs.engine._get_instance", return_value=engine)
+    df = pd.DataFrame(
+        {
+            "vector": [np.array([1, 2], dtype=np.int8)],
+            "other": [np.array([1, 2], dtype=np.int8)],
+        }
+    )
+    index = EmbeddingIndex()
+    index.add_embedding("vector", 2)
+
+    assert (
+        FeatureGroupEngine._widen_embedding_integer_arrays(
+            Mock(embedding_index=index), df
+        )
+        is df
+    )
+    byte_index = _index("byte")
+    widened = FeatureGroupEngine._widen_embedding_integer_arrays(
+        Mock(embedding_index=byte_index), df
+    )
+    assert widened["other"][0].dtype == np.int8

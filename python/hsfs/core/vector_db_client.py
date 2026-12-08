@@ -302,18 +302,40 @@ class VectorDbClient:
     }
 
     @staticmethod
+    def _check_radial(embedding_feature) -> None:
+        """Refuse an approximate radial search of a feature OpenSearch runs none on: binary or quantized vectors.
+
+        OpenSearch 3.8 refuses it for every compression above 2x, including `on_disk`, which compresses 32x unless told otherwise.
+        """
+        data_type = getattr(embedding_feature, "data_type", None)
+        compression = getattr(embedding_feature, "compression_level", None)
+        if (
+            compression is None
+            and getattr(embedding_feature, "mode", None) == "on_disk"
+        ):
+            compression = "32x"
+        if data_type == "binary":
+            what = "binary vectors"
+        elif compression not in (None, "1x", "2x"):
+            what = f"vectors compressed {compression}"
+        else:
+            return
+        raise ValueError(
+            f"OpenSearch runs no approximate max_distance or min_score search on {what}: "
+            "pass exact=True to score every row against the bound, or k instead of the bound."
+        )
+
+    @staticmethod
     def _check_query_vector(embedding_feature, embedding, radial: bool):
         """Refuse a query vector the embedding feature's data type cannot hold, and send a byte or binary one as integers.
 
         OpenSearch refuses a fractional component with a parse error that does not say which, and a binary feature takes `dimension / 8` components.
         """
         data_type = getattr(embedding_feature, "data_type", None)
+        if radial:
+            VectorDbClient._check_radial(embedding_feature)
         if data_type not in ("byte", "binary"):
             return embedding
-        if data_type == "binary" and radial:
-            raise ValueError(
-                "OpenSearch does not run a radial search on binary vectors: pass k instead of max_distance or min_score."
-            )
         components = list(embedding)
         expected = (
             embedding_feature.dimension // 8
@@ -486,16 +508,52 @@ class VectorDbClient:
             min_score = self._distance_to_score(similarity_function_type, max_distance)
         if min_score is not None:
             exact_body["min_score"] = min_score
-        return opensearch_client._search(
-            body=exact_body, index=index_name, options=options
-        )
+        # By default OpenSearch answers from the shards it reaches and reports the rest only in _shards: a missing primary
+        # would make another row the exact nearest, with no error.
+        try:
+            response = opensearch_client._search(
+                body=exact_body,
+                index=index_name,
+                options=options,
+                params={"allow_partial_search_results": "false"},
+            )
+        except TransportError as e:
+            if e.status_code != 503:
+                raise
+            raise FeatureStoreException(
+                f"The exact search of {index_name} could not reach every shard, so it cannot tell the true nearest neighbors: "
+                f"{self._opensearch_reason(e).rstrip('.')}."
+            ) from e
+        self._check_complete(response, index_name)
+        return response
 
     @staticmethod
-    def _opensearch_reason(error: RequestError) -> str:
+    def _check_complete(response: dict[str, Any], index_name: str) -> None:
+        """Raise when a search response covers only some of the index, which OpenSearch reports without an error."""
+        shards = response.get("_shards") or {}
+        total = shards.get("total", 0)
+        # Skipped shards are counted as successful.
+        if response.get("timed_out") or shards.get("successful", total) < total:
+            raise FeatureStoreException(
+                f"The exact search of {index_name} "
+                + (
+                    "timed out"
+                    if response.get("timed_out")
+                    else f"reached {shards.get('successful')} of {total} shards"
+                )
+                + ", so it cannot tell the true nearest neighbors. "
+                "Retry when the index is healthy, or with a longer timeout in options."
+            )
+
+    @staticmethod
+    def _opensearch_reason(error: TransportError) -> str:
         info = error.info.get("error") if isinstance(error.info, dict) else None
         if isinstance(info, dict):
-            root_causes = info.get("root_cause") or [info]
-            return str(root_causes[0].get("reason", error.error))
+            cause = (info.get("root_cause") or [info])[0]
+            # A search failure can carry its reason only in caused_by, as a 503 for unavailable shards does.
+            while not cause.get("reason") and isinstance(cause.get("caused_by"), dict):
+                cause = cause["caused_by"]
+            return str(cause.get("reason") or error.error)
         return str(error.error)
 
     def _knn_search(

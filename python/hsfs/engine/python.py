@@ -1301,6 +1301,38 @@ class Engine:
             f"The provided dataframe has type: {type(dataframe)}"
         )
 
+    @staticmethod
+    def _widen_integer_arrays(dataframe, names: set[str]):
+        """Turn the columns in `names` that are arrays of 8- or 16-bit integers into arrays of wider integers."""
+        narrow = (pa.int8(), pa.int16(), pa.uint8(), pa.uint16())
+        if isinstance(dataframe, pd.DataFrame):
+            schema = pa.Schema.from_pandas(dataframe, preserve_index=False)
+            widened = {
+                column: dataframe[column].map(
+                    lambda vector: (
+                        None
+                        if vector is None
+                        else [int(component) for component in vector]
+                    )
+                )
+                for column in dataframe.columns
+                if util._autofix_feature_name(column) in names
+                and pa.types.is_list(schema.field(column).type)
+                and schema.field(column).type.value_type in narrow
+            }
+            return dataframe.assign(**widened) if widened else dataframe
+        if HAS_POLARS and isinstance(dataframe, pl.DataFrame):
+            return dataframe.with_columns(
+                [
+                    pl.col(column).cast(pl.List(pl.Int32))
+                    for column, dtype in dataframe.schema.items()
+                    if util._autofix_feature_name(column) in names
+                    and isinstance(dtype, pl.List)
+                    and dtype.inner in (pl.Int8, pl.Int16, pl.UInt8, pl.UInt16)
+                ]
+            )
+        return dataframe
+
     def _parse_schema_feature_group(
         self,
         dataframe: pd.DataFrame | pl.DataFrame,

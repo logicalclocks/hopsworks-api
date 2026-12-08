@@ -39,6 +39,7 @@ from opensearchpy.exceptions import (
     ConnectionError,
     NotFoundError,
     RequestError,
+    TransportError,
 )
 
 
@@ -1336,10 +1337,45 @@ class TestVectorDbClient:
         # OpenSearch: "Binary data type does not support radial search"
         self._typed(mocker, "binary", 16, "hamming")
 
-        with pytest.raises(ValueError, match="radial search on binary"):
+        with pytest.raises(ValueError, match="search on binary vectors"):
             self.target._find_neighbors([0, 0], feature=self.f2, k=5, max_distance=2)
 
         self.mock_os_wrapper._search.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "mode, compression, refused",
+        [
+            # measured on OpenSearch 3.8: radial search only on full-precision or 16-bit vectors
+            (None, None, False),
+            (None, "2x", False),
+            ("on_disk", "2x", False),
+            (None, "8x", True),
+            (None, "32x", True),
+            ("on_disk", None, True),  # on_disk compresses 32x by default
+        ],
+    )
+    def test_find_neighbors_radial_on_quantized_vectors(
+        self, mocker, mode, compression, refused
+    ):
+        feature = self.embedding_index.get_embedding("f2")
+        mocker.patch.object(feature, "_mode", mode)
+        mocker.patch.object(feature, "_compression_level", compression)
+
+        if refused:
+            with pytest.raises(ValueError, match="exact=True"):
+                self.target._find_neighbors(
+                    [1.0, 2.0, 3.0], feature=self.f2, k=5, max_distance=2
+                )
+            self.mock_os_wrapper._search.assert_not_called()
+            # the exact search bounds its own scores, so it runs
+            self.target._find_neighbors(
+                [1.0, 2.0, 3.0], feature=self.f2, k=5, max_distance=2, exact=True
+            )
+        else:
+            self.target._find_neighbors(
+                [1.0, 2.0, 3.0], feature=self.f2, k=5, max_distance=2
+            )
+        self.mock_os_wrapper._search.assert_called_once()
 
     def test_find_neighbors_exact_hamming_bounds_the_bit_distance(self, mocker):
         # An exact search bounds its own scores, so it takes a bound on binary vectors; hamming scores 1 / (1 + bits).
@@ -1356,6 +1392,89 @@ class TestVectorDbClient:
             "query_value": [1.0, 0.0],
             "space_type": "hamming",
         }
+
+    def test_find_neighbors_exact_asks_for_every_shard(self):
+        self.target._find_neighbors([1.0, 2.0, 3.0], feature=self.f2, k=1, exact=True)
+
+        assert self.mock_os_wrapper._search.call_args.kwargs["params"] == {
+            "allow_partial_search_results": "false"
+        }
+
+    @pytest.mark.parametrize(
+        "response, message",
+        [
+            # what OpenSearch 3.8 answered with the primary of one of two shards unassigned: no failure, no error
+            (
+                {
+                    "_shards": {"total": 2, "successful": 1, "skipped": 0, "failed": 0},
+                    "timed_out": False,
+                },
+                "reached 1 of 2 shards",
+            ),
+            (
+                {
+                    "_shards": {"total": 2, "successful": 2, "skipped": 0, "failed": 0},
+                    "timed_out": True,
+                },
+                "timed out",
+            ),
+        ],
+    )
+    def test_find_neighbors_exact_refuses_an_incomplete_response(
+        self, response, message
+    ):
+        self.mock_os_wrapper._search.return_value = {
+            **response,
+            "hits": {"hits": [{"_score": 0.5, "_source": {"f1": 4004}}]},
+        }
+
+        with pytest.raises(FeatureStoreException, match=message):
+            self.target._find_neighbors(
+                [-1.0, 0.0, 0.0], feature=self.f2, k=1, exact=True
+            )
+
+    def test_find_neighbors_exact_explains_unavailable_shards(self, mocker):
+        # With allow_partial_search_results=false, OpenSearch refuses the search with a 503 instead.
+        client = MagicMock()
+        client.search.side_effect = TransportError(
+            503,
+            "search_phase_execution_exception",
+            {
+                "error": {
+                    "root_cause": [],
+                    "type": "search_phase_execution_exception",
+                    "reason": "Partial shards failure (1 shards unavailable)",
+                }
+            },
+        )
+        mocker.patch(
+            "hsfs.core.vector_db_client.OpenSearchClientSingleton",
+            return_value=ProjectOpenSearchClient(
+                client, feature_store_id=99, is_cluster_client=False
+            ),
+        )
+
+        with pytest.raises(FeatureStoreException, match="1 shards unavailable"):
+            self.target._find_neighbors(
+                [-1.0, 0.0, 0.0], feature=self.f2, k=1, exact=True
+            )
+
+        assert (
+            client.search.call_args.kwargs["params"]["allow_partial_search_results"]
+            == "false"
+        )
+
+    def test_find_neighbors_approximate_keeps_partial_results(self):
+        # Only the exact search is the reference that must be complete; the approximate one is unchanged.
+        self.mock_os_wrapper._search.return_value = {
+            "_shards": {"total": 2, "successful": 1, "skipped": 0, "failed": 0},
+            "hits": {"hits": [{"_score": 0.5, "_source": {"f1": 4}}]},
+        }
+
+        assert (
+            len(self.target._find_neighbors([1.0, 2.0, 3.0], feature=self.f2, k=1)) == 1
+        )
+        assert "params" not in self.mock_os_wrapper._search.call_args.kwargs
 
     def test_find_neighbors_explains_a_search_option_opensearch_refuses(self, mocker):
         client = MagicMock()

@@ -2016,6 +2016,20 @@ class Engine:
             options.update(provided_options)
         return options
 
+    @staticmethod
+    def _widen_integer_arrays(dataframe, names: set[str]):
+        """Cast the columns in `names` that are arrays of 8- or 16-bit integers to arrays of 32-bit integers."""
+        for field in dataframe.schema:
+            if (
+                util._autofix_feature_name(field.name) in names
+                and isinstance(field.dataType, ArrayType)
+                and isinstance(field.dataType.elementType, (ByteType, ShortType))
+            ):
+                dataframe = dataframe.withColumn(
+                    field.name, col(field.name).cast(ArrayType(IntegerType()))
+                )
+        return dataframe
+
     def _parse_schema_feature_group(
         self,
         dataframe,

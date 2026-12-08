@@ -58,10 +58,16 @@ OpenSearch runs no `max_distance`/`min_score` search on binary vectors except wi
 
 ```python
 fg.find_neighbors(vector, k=10, ef_search=400)              # more recall for this search
-fg.find_neighbors(vector, k=100, max_distance=0.3)          # all within a distance, at most 100
-fg.find_neighbors(vector, k=100, min_score=0.8)             # all above a score, at most 100
-fg.find_neighbors(vector, k=10, oversample_factor=3.0)      # compressed index: rescore 3x k candidates
+fg.find_neighbors(vector, k=10, oversample_factor=3.0)      # on_disk index above: rescore 3x k candidates
 fg.find_neighbors(vector, k=10, exact=True, filter=fg.category == "shoes")  # true nearest of the filtered rows
+
+# Every row within a distance or above a score, at most k of them:
+# exact on any index, which is the only one guaranteed to find every such row.
+fg.find_neighbors(vector, k=100, exact=True, max_distance=0.3)
+fg.find_neighbors(vector, k=100, exact=True, min_score=0.8)
+# Approximate on an index that is not quantized beyond 2x (no on_disk, compression 1x or 2x):
+# faster, and it can miss rows within the bound that the graph walk does not reach.
+plain_fg.find_neighbors(vector, k=100, max_distance=0.3)
 ```
 
 - `max_distance` is in OpenSearch's distance: squared L2 for `L2`, `1 - cosine` for `COSINE`, the negated dot product for `DOT_PRODUCT`.
@@ -71,23 +77,31 @@ fg.find_neighbors(vector, k=10, exact=True, filter=fg.category == "shoes")  # tr
   It cannot be combined with `ef_search`, `rescore` or `oversample_factor`.
 - `rescore=False` skips rescoring an `on_disk` index; recall fell to about 0.7, so keep rescoring on.
 - `rescore` and `oversample_factor` apply to the `k` nearest and cannot be combined with `max_distance` or `min_score`.
+- OpenSearch runs no approximate `max_distance`/`min_score` search on a quantized index (`on_disk`, which compresses 32x by default, or `compression_level` above `2x`) or on binary vectors; the SDK refuses it and points to `exact=True`.
+- `exact=True` needs every shard of the index: when one is unavailable, it raises instead of answering from the rest.
 - The returned score is `1 / OpenSearch score - 1`, smaller is nearer; a row opposite to the query under `COSINE` gets `math.inf`.
 
 ## Measuring recall
 
-Compare the approximate result with the exact one on a sample of query vectors:
+Compare the approximate result with the exact one on a sample of query vectors, over the same rows:
 
 ```python
-def recall(fg, vectors, k=10, **search):
-    hits = 0
+def recall(fg, vectors, primary_key, k=10, filter=None, **search):
+    """Mean share of the true nearest neighbors the approximate search finds; None when no query has any."""
+    key = [f.name for f in fg.features].index(primary_key)
+    shares = []
     for v in vectors:
-        truth = {repr(r[1]) for r in fg.find_neighbors(v, k=k, exact=True)}
-        found = {repr(r[1]) for r in fg.find_neighbors(v, k=k, **search)}
-        hits += len(truth & found)
-    return hits / (k * len(vectors))
+        truth = {r[1][key] for r in fg.find_neighbors(v, k=k, filter=filter, exact=True)}
+        if not truth:
+            continue  # no row passes the filter: nothing to find, so the query says nothing about recall
+        found = {r[1][key] for r in fg.find_neighbors(v, k=k, filter=filter, **search)}
+        shares.append(len(truth & found) / len(truth))
+    return sum(shares) / len(shares) if shares else None
 
-recall(fg, sample, ef_search=100), recall(fg, sample, ef_search=400)
+recall(fg, sample, "product_id", ef_search=100), recall(fg, sample, "product_id", ef_search=400)
 ```
+
+Pass the same `filter` to both searches, and compare by primary key: a feature group with fewer than `k` matching rows gives fewer than `k` true neighbors, and finding all of them is a recall of 1.
 
 Raise `ef_search` first; if recall stays low, recreate the feature group with a higher `m` or `ef_construction`.
 
