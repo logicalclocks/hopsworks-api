@@ -22,18 +22,32 @@ embedding_index.add_embedding(
 ```
 
 | Option | Use it when | Cost |
-|---|---|---|
-| `m` (at least 2) | Recall is low, especially for embeddings above ~512 dimensions | Memory grows with `m`; slower build |
+| --- | --- | --- |
+| `m` (at least 2) | Recall is low, especially for embeddings above ~512 dimensions | Memory grows with `m`; slower build and searches |
 | `ef_construction` | Recall is low even with a high `ef_search` | Slower ingestion |
 | `ef_search` | Most searches need more recall than the default | Slower searches; `lucene` takes it only per search |
 | `engine="lucene"` | Small index, or searches whose filter leaves few rows | Fewer compression levels |
-| `compression_level="2x"` | Halve memory with almost no recall loss (fp16 on faiss) | Small recall loss |
-| `mode="on_disk"` | Index does not fit in memory | Slower searches; rescoring reads disk |
+| `compression_level="2x"` | Halve the graph's memory (fp16 on faiss) | None measurable |
+| `mode="on_disk"` | Index does not fit in memory | Recall about 1 point lower at the default `ef_search`; raise it per search |
 | `num_shards`, `num_replicas` | Index of its own (needs `index_name`) holding tens of millions of vectors | More OpenSearch resources |
+
+Measured on OpenSearch 3.8 with 250k 768-d and 150k 1536-d cosine embeddings, 2g heap, recall@10 against exact search:
+
+| Index | Recall@10 | p50 latency | Memory |
+| --- | --- | --- | --- |
+| Defaults | 0.995 to 0.999 | 4.5 to 7 ms | 4.1 to 4.4 GB peak |
+| `m=32, ef_construction=256` | 0.999 to 1.000 | 30 to 50% slower | Same; up to 40% slower ingestion |
+| `compression_level="2x"` | Same as defaults | Same | Graph memory halved; peak 0.5 GB lower |
+| `mode="on_disk"` | 0.979 to 0.992; 0.989 to 0.997 with `ef_search=200` | Fastest, 2.7 to 3.3 ms | Peak about 1.3 GB lower |
+| `engine="lucene"` | 0.983 to 0.996 | 3 to 4 ms | Peak 1.0 to 1.5 GB lower |
+
+At a 4000Mi memory limit, OpenSearch was OOM-killed in one of three runs with the defaults and in every run with `m=32`; `on_disk`, `lucene` and `2x` fit.
+`ef_search=64` per search cut latency by a quarter for under 1 point of recall.
 
 Compression levels by engine on OpenSearch 3.8: faiss takes `1x`, `2x`, `8x`, `16x`, `32x`; lucene takes `1x`, `4x`, `32x`, and not `1x` with `on_disk`.
 OpenSearch refuses other combinations when the feature group is created, and the feature group is not created.
 Shards and replicas cannot be set on the project's shared default index, which is used when `index_name` is not given.
+The index options need Hopsworks 5.3; against an older backend, creating the feature group raises rather than building an index with the defaults.
 
 ## Per search
 
@@ -50,7 +64,9 @@ fg.find_neighbors(vector, k=10, exact=True, filter=fg.category == "shoes")  # tr
 - `exact=True` scores every row that passes the filter, so it gives the true nearest neighbors.
   Use it to measure the recall of the approximate search, or when the filter leaves only a few thousand rows.
   It cannot be combined with `ef_search`, `rescore` or `oversample_factor`.
-- `rescore=False` skips rescoring an `on_disk` index, trading recall for latency.
+- `rescore=False` skips rescoring an `on_disk` index; recall fell to about 0.7, so keep rescoring on.
+- `rescore` and `oversample_factor` apply to the `k` nearest and cannot be combined with `max_distance` or `min_score`.
+- The returned score is `1 / OpenSearch score - 1`, smaller is nearer; a row opposite to the query under `COSINE` gets `math.inf`.
 
 ## Measuring recall
 
