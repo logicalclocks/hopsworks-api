@@ -6,7 +6,8 @@ a job can rewrite, so the deleted deployments are filed and this job is started
 for them once a day:
 
     python -m hopsworks_agents.eval.forget_job --deployment-ids 3,4 \
-        --feature-groups otel_spans:812,agent_memory_messages:815
+        --feature-groups otel_spans:812,agent_memory_messages:815 \
+        --run-ids-file /Projects/demo/Resources/agent_platform_jobs/agent_offline_cleanup_runs.txt
 
 Hopsworks names the feature groups to clean, each with its id, and names only
 those it created.
@@ -21,6 +22,14 @@ Delta copy exists only for a deployment that traces with
 ``OTEL_TRACING_STORAGE=both`` or whose memory was exported. A feature group
 with no Delta table is skipped.
 
+An evaluator result names its run and nothing else, so the deployment it was for
+is known only through the run.
+Hopsworks files a deleted deployment's runs before it deletes their online rows,
+and hands them over in the file `--run-ids-file` names, one run a line.
+The runs the offline trials and run metrics name for the deployment are added to
+those, but they are not relied on: the results can be all that was ever written
+offline.
+
 The job can be run again for the same deployments. It exits with an error when
 any feature group could not be cleaned, which is what makes Hopsworks start it
 again the next day.
@@ -30,6 +39,8 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
+import tempfile
 from typing import Any
 
 from hopsworks_apigen import public
@@ -124,16 +135,19 @@ def _forget_partitions(
 
 
 def _forget_runs(
-    feature_store: Any, deployment_id: int, allowed: dict[str, int]
+    feature_store: Any,
+    deployment_id: int,
+    allowed: dict[str, int],
+    filed_runs: frozenset[str] = frozenset(),
 ) -> int:
     """Delete the results of the deployment's evaluation runs. Returns the rows deleted.
 
-    A result is found through its run, and the runs through the trials and the
-    run metrics. So the results go first: were the job to stop after the trials
-    were deleted, the next run could no longer tell which results to delete.
+    A result is found through its run.
+    The runs are those Hopsworks filed, `filed_runs`, and those the trials and the run metrics name for the deployment.
+    The results go first: were the job to stop after the trials were deleted, the next run could no longer tell which of the results they named to delete.
     """
     found = []
-    run_ids: set[str] = set()
+    run_ids: set[str] = set(filed_runs)
     for name in RUN_FGS_WITH_DEPLOYMENT:
         feature_group = _owned(feature_store, name, allowed)
         table = _delta_table(feature_group) if feature_group is not None else None
@@ -163,7 +177,10 @@ def _forget_runs(
 
 
 def _forget_deployment(
-    feature_store: Any, deployment_id: int, allowed: dict[str, int]
+    feature_store: Any,
+    deployment_id: int,
+    allowed: dict[str, int],
+    filed_runs: frozenset[str] = frozenset(),
 ) -> list[str]:
     """Delete one deployment's offline rows. Returns what could not be cleaned."""
     failed = []
@@ -177,7 +194,9 @@ def _forget_deployment(
                     feature_store, what, deployment_id, allowed
                 )
             else:
-                deleted = _forget_runs(feature_store, deployment_id, allowed)
+                deleted = _forget_runs(
+                    feature_store, deployment_id, allowed, filed_runs
+                )
         except Exception:  # noqa: BLE001 — one table must not keep the rest
             log.exception("Could not delete deployment %s from %s", deployment_id, what)
             failed.append(f"{what} of deployment {deployment_id}")
@@ -193,17 +212,41 @@ def _forget_deployment(
 
 
 def _forget(
-    feature_store: Any, deployment_ids: list[int], feature_groups: dict[str, int]
+    feature_store: Any,
+    deployment_ids: list[int],
+    feature_groups: dict[str, int],
+    filed_runs: frozenset[str] = frozenset(),
 ) -> list[str]:
     """Delete the deployments' offline rows from the named feature groups.
+
+    `filed_runs` are the evaluation runs Hopsworks filed for these deployments.
 
     Returns what could not be cleaned.
     """
     allowed = feature_groups
     failed = []
     for deployment_id in deployment_ids:
-        failed.extend(_forget_deployment(feature_store, deployment_id, allowed))
+        failed.extend(
+            _forget_deployment(feature_store, deployment_id, allowed, filed_runs)
+        )
     return failed
+
+
+def _read_run_ids(text: str) -> frozenset[str]:
+    """The run ids in a file of one run a line."""
+    return frozenset(line.strip() for line in text.splitlines() if line.strip())
+
+
+def _filed_runs(project: Any, path: str | None) -> frozenset[str]:
+    """The evaluation runs Hopsworks filed, read from the file at `path` in the project."""
+    if not path:
+        return frozenset()
+    with tempfile.TemporaryDirectory() as directory:
+        local = project.get_dataset_api().download(
+            path, local_path=os.path.join(directory, "runs.txt"), overwrite=True
+        )
+        with open(local, encoding="utf-8") as runs:
+            return _read_run_ids(runs.read())
 
 
 def _feature_groups(value: str) -> dict[str, int]:
@@ -251,6 +294,11 @@ def main() -> None:
         help="the agent feature groups Hopsworks created in the project, as name:id "
         "pairs separated by commas; no other is touched",
     )
+    parser.add_argument(
+        "--run-ids-file",
+        help="path in the project of a file listing the evaluation runs of the "
+        "deployments, one a line; their results are deleted",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO)
@@ -258,7 +306,10 @@ def main() -> None:
 
     project = hopsworks.login()
     failed = _forget(
-        project.get_feature_store(), args.deployment_ids, args.feature_groups
+        project.get_feature_store(),
+        args.deployment_ids,
+        args.feature_groups,
+        _filed_runs(project, args.run_ids_file),
     )
     if failed:
         raise SystemExit("Could not delete the offline rows of: " + ", ".join(failed))

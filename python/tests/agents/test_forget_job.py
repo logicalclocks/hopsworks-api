@@ -206,6 +206,36 @@ def test_evaluation_results_are_deleted_through_the_deployments_runs(tmp_path):
     assert [r["run_id"] for r in results.rows()] == ["r2"]
 
 
+def test_results_are_deleted_for_the_runs_hopsworks_filed(tmp_path):
+    # Only the results were ever written offline: the trials and the run metrics
+    # that would name the deployment's runs are not there to ask.
+    _, _, results = eval_tables(tmp_path)
+    feature_store = FakeFeatureStore({"agent_eval_evaluator_results": results})
+
+    failed = fj._forget(
+        feature_store,
+        [3],
+        {"agent_eval_evaluator_results": results.id},
+        frozenset({"r1"}),
+    )
+
+    assert failed == []
+    assert [r["run_id"] for r in results.rows()] == ["r2"]
+
+
+def test_without_filed_runs_results_alone_name_no_deployment(tmp_path):
+    _, _, results = eval_tables(tmp_path)
+    feature_store = FakeFeatureStore({"agent_eval_evaluator_results": results})
+
+    assert forget(feature_store, [3]) == []
+    assert len(results.rows()) == 2
+
+
+def test_run_ids_are_read_one_a_line():
+    assert fj._read_run_ids("r1\n\n r2 \n") == frozenset({"r1", "r2"})
+    assert fj._read_run_ids("") == frozenset()
+
+
 def test_the_runs_stay_findable_when_their_results_could_not_be_deleted(tmp_path):
     trials, metrics, results = eval_tables(tmp_path)
     results.fail = True
