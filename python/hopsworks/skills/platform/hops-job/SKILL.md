@@ -172,6 +172,10 @@ instead of skipping them; `--max-active-runs 1` (the default) keeps a slow run
 from overlapping the next. Write the program so a replayed or retried window is
 an upsert on the sink's primary key and event time, never a duplicate.
 
+In a scheduled or backfill run, `fg.read()` without `start_time` and `end_time` reads only the window from a feature group that has an event time, whether one variable is set or both.
+A program that needs the whole feature group, such as a lookup table or the full entity population, calls `fg.read(all_rows=True)` and never clears the variables.
+`all_rows=True` together with `start_time` or `end_time` raises.
+
 ## Continuous jobs
 
 A 24x7 program consuming a stream is a PySpark Structured Streaming job in
