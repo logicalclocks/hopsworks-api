@@ -1303,7 +1303,7 @@ class Engine:
 
     @staticmethod
     def _widen_integer_arrays(dataframe, names: set[str]):
-        """Turn the columns in `names` that are arrays of 8- or 16-bit integers into arrays of wider integers."""
+        """Turn the columns in `names` that are arrays of 8- or 16-bit integers into arrays of wider integers, and fixed-width Polars arrays into lists."""
         narrow = (pa.int8(), pa.int16(), pa.uint8(), pa.uint16())
         if isinstance(dataframe, pd.DataFrame):
             schema = pa.Schema.from_pandas(dataframe, preserve_index=False)
@@ -1322,15 +1322,23 @@ class Engine:
             }
             return dataframe.assign(**widened) if widened else dataframe
         if HAS_POLARS and isinstance(dataframe, pl.DataFrame):
-            return dataframe.with_columns(
-                [
-                    pl.col(column).cast(pl.List(pl.Int32))
-                    for column, dtype in dataframe.schema.items()
-                    if util._autofix_feature_name(column) in names
-                    and isinstance(dtype, pl.List)
-                    and dtype.inner in (pl.Int8, pl.Int16, pl.UInt8, pl.UInt16)
-                ]
-            )
+            narrow_polars = (pl.Int8, pl.Int16, pl.UInt8, pl.UInt16)
+            columns = []
+            for column, dtype in dataframe.schema.items():
+                if util._autofix_feature_name(column) not in names or not isinstance(
+                    dtype, (pl.List, pl.Array)
+                ):
+                    continue
+                inner = pl.Int32 if dtype.inner in narrow_polars else dtype.inner
+                # A fixed-width pl.Array becomes an Arrow fixed-size list, which the schema conversion does not take.
+                expression = (
+                    pl.col(column).arr.to_list()
+                    if isinstance(dtype, pl.Array)
+                    else pl.col(column)
+                )
+                if isinstance(dtype, pl.Array) or inner != dtype.inner:
+                    columns.append(expression.cast(pl.List(inner)).alias(column))
+            return dataframe.with_columns(columns) if columns else dataframe
         return dataframe
 
     def _parse_schema_feature_group(

@@ -117,6 +117,40 @@ def test_polars_int8_lists_are_widened(mocker):
     assert widened["vector"].to_list() == [[-128, 0, 127], [-1, 5, -7]]
 
 
+@pytest.mark.parametrize(
+    "dtype, widened",
+    [
+        (pl.Array(pl.Int8, 3), pl.List(pl.Int32)),
+        (pl.Array(pl.Int16, 3), pl.List(pl.Int32)),
+        (pl.Array(pl.Int64, 3), pl.List(pl.Int64)),
+    ],
+)
+def test_polars_fixed_width_arrays_become_lists_through_schema_inference(
+    mocker, dtype, widened
+):
+    # A pl.Array is an Arrow fixed-size list, which schema inference refuses.
+    engine = python.Engine()
+    mocker.patch("hsfs.engine._get_instance", return_value=engine)
+    df = pl.DataFrame(
+        {"id": [1, 2], "vector": [[-128, 0, 127], [-1, 5, -7]]},
+        schema={"id": pl.Int64, "vector": dtype},
+    )
+    index = _index("byte")
+
+    widened_df = FeatureGroupEngine._widen_embedding_integer_arrays(
+        Mock(embedding_index=index), df
+    )
+
+    assert widened_df.schema["vector"] == widened
+    assert widened_df["vector"].to_list() == [[-128, 0, 127], [-1, 5, -7]]
+    features = engine._parse_schema_feature_group(widened_df)
+    assert {f.name: f.type for f in features}["vector"] in (
+        "array<int>",
+        "array<bigint>",
+    )
+    util._validate_embedding_feature_type(index, features)
+
+
 def test_float_embeddings_and_other_columns_are_left_alone(mocker):
     engine = python.Engine()
     mocker.patch("hsfs.engine._get_instance", return_value=engine)
