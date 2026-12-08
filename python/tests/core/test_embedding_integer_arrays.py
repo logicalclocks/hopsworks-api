@@ -15,17 +15,26 @@
 #
 """Byte and binary embeddings given as native 8-bit integer arrays are widened before their schema is inferred."""
 
+import importlib.util
 from unittest.mock import Mock
 
 import numpy as np
 import pandas as pd
-import polars as pl
 import pyarrow as pa
 import pytest
 from hopsworks_common import util
+from hopsworks_common.core.constants import HAS_POLARS
 from hsfs.core.feature_group_engine import FeatureGroupEngine
 from hsfs.embedding import EmbeddingIndex, SimilarityFunctionType
-from hsfs.engine import python, spark
+from hsfs.engine import python
+
+
+if HAS_POLARS:
+    import polars as pl
+
+HAS_PYSPARK = importlib.util.find_spec("pyspark") is not None
+# pandas 1.x has no ArrowDtype, so its columns cannot hold Arrow lists
+HAS_ARROW_DTYPE = hasattr(pd, "ArrowDtype")
 
 
 def _index(data_type):
@@ -39,8 +48,10 @@ def _index(data_type):
     return index
 
 
+@pytest.mark.skipif(not HAS_PYSPARK, reason="PySpark is not installed")
 @pytest.mark.parametrize("data_type", ["byte", "binary"])
 def test_spark_byte_arrays_are_widened(mocker, data_type):
+    from hsfs.engine import spark
     from pyspark.sql.types import (
         ArrayType,
         ByteType,
@@ -102,6 +113,7 @@ def test_pandas_int8_arrays_are_widened(mocker):
     assert df["vector"][0].dtype == np.int8
 
 
+@pytest.mark.skipif(not HAS_POLARS, reason="Polars is not installed")
 def test_polars_int8_lists_are_widened(mocker):
     engine = python.Engine()
     mocker.patch("hsfs.engine._get_instance", return_value=engine)
@@ -118,18 +130,18 @@ def test_polars_int8_lists_are_widened(mocker):
     assert widened["vector"].to_list() == [[-128, 0, 127], [-1, 5, -7]]
 
 
+@pytest.mark.skipif(not HAS_POLARS, reason="Polars is not installed")
 @pytest.mark.parametrize(
-    "dtype, widened",
-    [
-        (pl.Array(pl.Int8, 3), pl.List(pl.Int32)),
-        (pl.Array(pl.Int16, 3), pl.List(pl.Int32)),
-        (pl.Array(pl.Int64, 3), pl.List(pl.Int64)),
-    ],
+    "inner, widened_inner",
+    [("Int8", "Int32"), ("Int16", "Int32"), ("Int64", "Int64")],
 )
 def test_polars_fixed_width_arrays_become_lists_through_schema_inference(
-    mocker, dtype, widened
+    mocker, inner, widened_inner
 ):
     # A pl.Array is an Arrow fixed-size list, which schema inference refuses.
+    # The Polars types are built here, so the module collects without Polars.
+    dtype = pl.Array(getattr(pl, inner), 3)
+    widened = pl.List(getattr(pl, widened_inner))
     engine = python.Engine()
     mocker.patch("hsfs.engine._get_instance", return_value=engine)
     df = pl.DataFrame(
@@ -152,6 +164,7 @@ def test_polars_fixed_width_arrays_become_lists_through_schema_inference(
     util._validate_embedding_feature_type(index, features)
 
 
+@pytest.mark.skipif(not HAS_ARROW_DTYPE, reason="pandas 1.x has no ArrowDtype")
 @pytest.mark.parametrize(
     "value_type, widened",
     [
