@@ -4313,6 +4313,13 @@ class FeatureGroup(FeatureGroupBase):
         k: int | None = 10,
         filter: Filter | Logic | None = None,
         options: dict | None = None,
+        *,
+        ef_search: int | None = None,
+        max_distance: float | None = None,
+        min_score: float | None = None,
+        rescore: bool | None = None,
+        oversample_factor: float | None = None,
+        exact: bool = False,
     ) -> list[tuple[float, list[Any]]]:
         """Finds the nearest neighbors for a given embedding in the vector database.
 
@@ -4320,7 +4327,9 @@ class FeatureGroup(FeatureGroupBase):
         Try using a large value of k and extract the top k items from the results if needed.
 
         Parameters:
-            embedding: The target embedding for which neighbors are to be found.
+            embedding:
+                The target embedding for which neighbors are to be found.
+                For a `byte` embedding feature, integers from -128 to 127; for a `binary` one, its bits packed 8 to each such integer.
             col:
                 The column name used to compute similarity score.
                 Required only if there are multiple embeddings.
@@ -4329,10 +4338,36 @@ class FeatureGroup(FeatureGroupBase):
             options:
                 The options used for the request to the vector database.
                 The keys are attribute values of the `hsfs.core.opensearch.OpensearchRequestOption` class.
+            ef_search:
+                How many candidates the approximate search keeps while walking the HNSW graph; higher finds more of the true nearest neighbors and is slower.
+                It replaces, for this search, the `ef_search` the embedding feature was created with, or OpenSearch's default of 100.
+            max_distance:
+                Return the neighbors within this distance instead of the `k` nearest, still at most `k` of them.
+                With `exact=True` they are every row within it; the approximate search can miss rows its graph walk does not reach, and OpenSearch runs it only on vectors compressed at most `2x` (not `on_disk`).
+                The distance is OpenSearch's: the squared L2 distance for `L2`, one minus the cosine similarity for `COSINE`, the negated dot product for `DOT_PRODUCT`, and the number of differing bits for `HAMMING`.
+                For `L2` and `HAMMING` it is the score this method returns.
+                OpenSearch takes no bound on a binary embedding feature unless `exact` is set.
+            min_score:
+                Return the neighbors whose OpenSearch k-NN score is at least this value instead of the `k` nearest, still at most `k` of them, with the same limits as `max_distance`.
+                Pass either `max_distance` or `min_score`.
+            rescore:
+                Whether to rescore the candidates of a compressed embedding feature with its full-precision vectors.
+                OpenSearch rescores `on_disk` features by default; `False` skips it for speed.
+                It applies to the `k` nearest and cannot be combined with `max_distance` or `min_score`.
+            oversample_factor:
+                Rescore this many times `k` candidates of a compressed embedding feature, to find more of the true nearest neighbors.
+                It cannot be combined with `max_distance` or `min_score`.
+            exact:
+                Score every row that passes `filter` instead of searching the HNSW graph.
+                It returns the true nearest neighbors, which makes it the reference for the recall of the approximate search, and it is faster when `filter` leaves few rows.
+                It cannot be combined with `ef_search`, `rescore` or `oversample_factor`.
+                It needs every shard of the index, and raises when one is unavailable rather than answering from the rest.
 
         Returns:
             A list of tuples representing the nearest neighbors.
             Each tuple contains: `(The similarity score, A list of feature values)`
+            The score is `1 / OpenSearch score - 1`, so smaller is nearer, and is the squared distance for `L2`.
+            A neighbor with an OpenSearch score of 0, such as a vector opposite to the query under `COSINE`, gets `math.inf`.
 
         Example:
             ```
@@ -4357,6 +4392,9 @@ class FeatureGroup(FeatureGroupBase):
                 k=5,
                 filter=(fg.id1 > 10) & (fg.id1 < 30)
             )
+            # trade speed for recall, or bound the distance instead of taking the k nearest
+            fg.find_neighbors([0.1, 0.2, 0.3], k=5, ef_search=200)
+            fg.find_neighbors([0.1, 0.2, 0.3], k=100, max_distance=0.5)
             ```
         """
         if self._vector_db_client is None and self._embedding_index:
@@ -4367,6 +4405,12 @@ class FeatureGroup(FeatureGroupBase):
             k=k,
             filter=filter,
             options=options,
+            ef_search=ef_search,
+            max_distance=max_distance,
+            min_score=min_score,
+            rescore=rescore,
+            oversample_factor=oversample_factor,
+            exact=exact,
         )
         return [
             (result[0], [result[1][f.name] for f in self.columns]) for result in results
@@ -6968,6 +7012,13 @@ class ExternalFeatureGroup(FeatureGroupBase):
         k: int | None = 10,
         filter: Filter | Logic | None = None,
         options: dict | None = None,
+        *,
+        ef_search: int | None = None,
+        max_distance: float | None = None,
+        min_score: float | None = None,
+        rescore: bool | None = None,
+        oversample_factor: float | None = None,
+        exact: bool = False,
     ) -> list[tuple[float, list[Any]]]:
         """Finds the nearest neighbors for a given embedding in the vector database.
 
@@ -6975,7 +7026,9 @@ class ExternalFeatureGroup(FeatureGroupBase):
         Try using a large value of k and extract the top k items from the results if needed.
 
         Parameters:
-            embedding: The target embedding for which neighbors are to be found.
+            embedding:
+                The target embedding for which neighbors are to be found.
+                For a `byte` embedding feature, integers from -128 to 127; for a `binary` one, its bits packed 8 to each such integer.
             col:
                 The column name used to compute similarity score.
                 Required only if there are multiple embeddings.
@@ -6984,10 +7037,36 @@ class ExternalFeatureGroup(FeatureGroupBase):
             options:
                 The options used for the request to the vector database.
                 The keys are attribute values of the `hsfs.core.opensearch.OpensearchRequestOption` class.
+            ef_search:
+                How many candidates the approximate search keeps while walking the HNSW graph; higher finds more of the true nearest neighbors and is slower.
+                It replaces, for this search, the `ef_search` the embedding feature was created with, or OpenSearch's default of 100.
+            max_distance:
+                Return the neighbors within this distance instead of the `k` nearest, still at most `k` of them.
+                With `exact=True` they are every row within it; the approximate search can miss rows its graph walk does not reach, and OpenSearch runs it only on vectors compressed at most `2x` (not `on_disk`).
+                The distance is OpenSearch's: the squared L2 distance for `L2`, one minus the cosine similarity for `COSINE`, the negated dot product for `DOT_PRODUCT`, and the number of differing bits for `HAMMING`.
+                For `L2` and `HAMMING` it is the score this method returns.
+                OpenSearch takes no bound on a binary embedding feature unless `exact` is set.
+            min_score:
+                Return the neighbors whose OpenSearch k-NN score is at least this value instead of the `k` nearest, still at most `k` of them, with the same limits as `max_distance`.
+                Pass either `max_distance` or `min_score`.
+            rescore:
+                Whether to rescore the candidates of a compressed embedding feature with its full-precision vectors.
+                OpenSearch rescores `on_disk` features by default; `False` skips it for speed.
+                It applies to the `k` nearest and cannot be combined with `max_distance` or `min_score`.
+            oversample_factor:
+                Rescore this many times `k` candidates of a compressed embedding feature, to find more of the true nearest neighbors.
+                It cannot be combined with `max_distance` or `min_score`.
+            exact:
+                Score every row that passes `filter` instead of searching the HNSW graph.
+                It returns the true nearest neighbors, which makes it the reference for the recall of the approximate search, and it is faster when `filter` leaves few rows.
+                It cannot be combined with `ef_search`, `rescore` or `oversample_factor`.
+                It needs every shard of the index, and raises when one is unavailable rather than answering from the rest.
 
         Returns:
             A list of tuples representing the nearest neighbors.
             Each tuple contains: `(The similarity score, A list of feature values)`.
+            The score is `1 / OpenSearch score - 1`, so smaller is nearer, and is the squared distance for `L2`.
+            A neighbor with an OpenSearch score of 0, such as a vector opposite to the query under `COSINE`, gets `math.inf`.
 
         Example:
             ```
@@ -7012,6 +7091,9 @@ class ExternalFeatureGroup(FeatureGroupBase):
                 k=5,
                 filter=(fg.id1 > 10) & (fg.id1 < 30)
             )
+            # trade speed for recall, or bound the distance instead of taking the k nearest
+            fg.find_neighbors([0.1, 0.2, 0.3], k=5, ef_search=200)
+            fg.find_neighbors([0.1, 0.2, 0.3], k=100, max_distance=0.5)
             ```
         """
         if self._vector_db_client is None and self._embedding_index:
@@ -7022,6 +7104,12 @@ class ExternalFeatureGroup(FeatureGroupBase):
             k=k,
             filter=filter,
             options=options,
+            ef_search=ef_search,
+            max_distance=max_distance,
+            min_score=min_score,
+            rescore=rescore,
+            oversample_factor=oversample_factor,
+            exact=exact,
         )
         return [
             (result[0], [result[1][f.name] for f in self.columns]) for result in results

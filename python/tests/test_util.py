@@ -969,6 +969,34 @@ class TestUtil:
                 embedding_index, schema
             )
 
+    @pytest.mark.parametrize("data_type", ["byte", "binary"])
+    @pytest.mark.parametrize(
+        "feature_type, valid",
+        [
+            ("array<int>", True),
+            ("array<bigint>", True),
+            ("array<float>", False),
+            ("array<double>", False),
+        ],
+    )
+    def test_byte_and_binary_embeddings_need_integer_arrays(
+        self, data_type, feature_type, valid
+    ):
+        embedding_index = EmbeddingIndex(
+            features=[EmbeddingFeature("feature1", 8, data_type=data_type)]
+        )
+        schema = [Feature(name="feature1", type=feature_type)]
+
+        if valid:
+            hopsworks_common.util._validate_embedding_feature_type(
+                embedding_index, schema
+            )
+        else:
+            with pytest.raises(FeatureStoreException, match=data_type):
+                hopsworks_common.util._validate_embedding_feature_type(
+                    embedding_index, schema
+                )
+
     def test_missing_embedding_index(self):
         # Define a schema without an embedding index
         schema = [
