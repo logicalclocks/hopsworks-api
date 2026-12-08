@@ -92,7 +92,7 @@ def test_get_folders_maps_ids_to_paths(mocker):
 
 def test_sync_sends_folders_as_labels_and_no_query(mocker):
     put = mocker.patch(
-        "hsfs.core.storage_connector_api.StorageConnectorApi._put_mail_sync_job"
+        "hsfs.core.storage_connector_api.StorageConnectorApi._put_sync_job"
     )
     job = mocker.MagicMock()
     mocker.patch("hopsworks_common.core.job_api.JobApi.get", return_value=job)
@@ -110,7 +110,7 @@ def test_sync_sends_folders_as_labels_and_no_query(mocker):
 
 def test_list_sync_jobs(mocker):
     get = mocker.patch(
-        "hsfs.core.storage_connector_api.StorageConnectorApi._get_mail_sync_jobs",
+        "hsfs.core.storage_connector_api.StorageConnectorApi._get_sync_jobs",
         return_value=[{"jobName": "j", "featureGroupName": "fg", "path": "p"}],
     )
     assert [j.job_name for j in _connector().list_sync_jobs()] == ["j"]

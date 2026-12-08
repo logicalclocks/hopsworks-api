@@ -31,6 +31,7 @@ _CONNECTION_STRINGS = {"connection_string"}
 _SECRETS = {
     "AdlsConnector": ["service_credential"],
     "CRMAndAnalyticsConnector": ["api_key", "password", "dev_token", "refresh_token"],
+    "ConfluenceConnector": ["token"],
     "ElasticsearchConnector": ["password", "api_key", "trust_store_password"],
     "GcsConnector": ["encryption_key"],
     "GmailConnector": ["client_secret", "refresh_token"],
