@@ -1303,23 +1303,33 @@ class Engine:
 
     @staticmethod
     def _widen_integer_arrays(dataframe, names: set[str]):
-        """Turn the columns in `names` that are arrays of 8- or 16-bit integers into arrays of wider integers, and fixed-width Polars arrays into lists."""
+        """Turn the columns in `names` that are arrays of 8- or 16-bit integers into arrays of wider integers, and fixed-width arrays into lists."""
         narrow = (pa.int8(), pa.int16(), pa.uint8(), pa.uint16())
         if isinstance(dataframe, pd.DataFrame):
             schema = pa.Schema.from_pandas(dataframe, preserve_index=False)
-            widened = {
-                column: dataframe[column].map(
-                    lambda vector: (
-                        None
-                        if vector is None
-                        else [int(component) for component in vector]
+            widened = {}
+            for column in dataframe.columns:
+                field_type = schema.field(column).type
+                if util._autofix_feature_name(column) not in names:
+                    continue
+                if pa.types.is_fixed_size_list(field_type):
+                    # A fixed-width Arrow list, which schema inference does not take, becomes a list.
+                    value_type = (
+                        pa.int32()
+                        if field_type.value_type in narrow
+                        else field_type.value_type
                     )
-                )
-                for column in dataframe.columns
-                if util._autofix_feature_name(column) in names
-                and pa.types.is_list(schema.field(column).type)
-                and schema.field(column).type.value_type in narrow
-            }
+                    widened[column] = dataframe[column].astype(
+                        pd.ArrowDtype(pa.list_(value_type))
+                    )
+                elif pa.types.is_list(field_type) and field_type.value_type in narrow:
+                    widened[column] = dataframe[column].map(
+                        lambda vector: (
+                            None
+                            if vector is None
+                            else [int(component) for component in vector]
+                        )
+                    )
             return dataframe.assign(**widened) if widened else dataframe
         if HAS_POLARS and isinstance(dataframe, pl.DataFrame):
             narrow_polars = (pl.Int8, pl.Int16, pl.UInt8, pl.UInt16)

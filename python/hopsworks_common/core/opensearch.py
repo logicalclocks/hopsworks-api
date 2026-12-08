@@ -229,7 +229,9 @@ class ProjectOpenSearchClient:
         retry_on_exception=_is_timeout,
     )
     @_handle_opensearch_exception
-    def _search(self, opensearch_client, index=None, body=None, options=None, params=None):
+    def _search(
+        self, opensearch_client, index=None, body=None, options=None, params=None
+    ):
         """Search `index`; `params` adds URL parameters the request options do not cover."""
         return opensearch_client.search(
             body=body,

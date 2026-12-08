@@ -20,6 +20,7 @@ from unittest.mock import Mock
 import numpy as np
 import pandas as pd
 import polars as pl
+import pyarrow as pa
 import pytest
 from hopsworks_common import util
 from hsfs.core.feature_group_engine import FeatureGroupEngine
@@ -143,6 +144,45 @@ def test_polars_fixed_width_arrays_become_lists_through_schema_inference(
 
     assert widened_df.schema["vector"] == widened
     assert widened_df["vector"].to_list() == [[-128, 0, 127], [-1, 5, -7]]
+    features = engine._parse_schema_feature_group(widened_df)
+    assert {f.name: f.type for f in features}["vector"] in (
+        "array<int>",
+        "array<bigint>",
+    )
+    util._validate_embedding_feature_type(index, features)
+
+
+@pytest.mark.parametrize(
+    "value_type, widened",
+    [
+        (pa.int8(), pa.int32()),
+        (pa.int16(), pa.int32()),
+        (pa.int64(), pa.int64()),
+    ],
+)
+def test_pandas_fixed_width_arrow_lists_become_lists_through_schema_inference(
+    mocker, value_type, widened
+):
+    # pd.ArrowDtype(pa.list_(type, n)) is an Arrow fixed-size list, which schema inference refuses.
+    engine = python.Engine()
+    mocker.patch("hsfs.engine._get_instance", return_value=engine)
+    df = pd.DataFrame(
+        {
+            "id": [1, 2],
+            "vector": pd.Series(
+                [[-128, 0, 127], [-1, 5, -7]],
+                dtype=pd.ArrowDtype(pa.list_(value_type, 3)),
+            ),
+        }
+    )
+    index = _index("binary")
+
+    widened_df = FeatureGroupEngine._widen_embedding_integer_arrays(
+        Mock(embedding_index=index), df
+    )
+
+    assert widened_df["vector"].dtype == pd.ArrowDtype(pa.list_(widened))
+    assert [list(v) for v in widened_df["vector"]] == [[-128, 0, 127], [-1, 5, -7]]
     features = engine._parse_schema_feature_group(widened_df)
     assert {f.name: f.type for f in features}["vector"] in (
         "array<int>",
