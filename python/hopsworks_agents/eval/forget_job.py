@@ -1,0 +1,233 @@
+"""The job that deletes what deleted agent deployments left in the offline store.
+
+Hopsworks deletes a deployment's rows from the online tables itself when the
+deployment is deleted. The offline (Delta) copies are files on HopsFS that only
+a job can rewrite, so the deleted deployments are filed and this job is started
+for them once a day:
+
+    python -m hopsworks_agents.eval.forget_job --deployment-ids 3,4 \
+        --feature-groups otel_spans,agent_memory_messages
+
+Hopsworks names the feature groups to clean, and names only those it created.
+The names are not reserved: a project can have a feature group called
+``otel_spans`` of its own, and this job must not delete from that one.
+
+Most projects have nothing offline: the agent tables are written online, and a
+Delta copy exists only for a deployment that traces with
+``OTEL_TRACING_STORAGE=both`` or whose memory was exported. A feature group
+with no Delta table is skipped.
+
+The job can be run again for the same deployments. It exits with an error when
+any feature group could not be cleaned, which is what makes Hopsworks start it
+again the next day.
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+from typing import Any
+
+from hopsworks_apigen import public
+
+
+log = logging.getLogger(__name__)
+
+# Partitioned by the deployment: its rows are whole partitions.
+DEPLOYMENT_FGS = (
+    "otel_spans",
+    "otel_span_attributes",
+    "otel_events",
+    "otel_event_attributes",
+    "otel_trace_metrics",
+    "otel_llm_metrics",
+    "otel_tool_metrics",
+    "agent_trace_features",
+    "agent_trace_feedback",
+    "agent_feedback_triage",
+    "agent_feedback_clusters",
+    "agent_conversation_subjects",
+    "agent_memory_messages",
+    "agent_memory_conversations",
+    "agent_memory_facts",
+)
+# Partitioned by the evaluation run. The first two name the deployment in a
+# column; a result names only its run.
+RUN_FGS_WITH_DEPLOYMENT = ("agent_eval_run_metrics", "agent_eval_trials")
+RUN_RESULTS_FG = "agent_eval_evaluator_results"
+
+
+def _delta_table(feature_group: Any) -> Any:
+    """The feature group's Delta table, or None when it has none."""
+    from hsfs.core.feature_group_engine import FeatureGroupEngine
+
+    engine = FeatureGroupEngine._delta_engine_for(feature_group)
+    return engine._delta_rs_table() if engine is not None else None
+
+
+def _key_columns(feature_group: Any) -> list[str]:
+    """The columns an offline delete matches on."""
+    columns = list(feature_group.primary_key)
+    if feature_group.event_time:
+        columns.append(feature_group.event_time)
+    columns.extend(feature_group.partition_key or [])
+    return list(dict.fromkeys(columns))
+
+
+def _remove(feature_group: Any, rows: Any) -> int:
+    """Delete `rows`, the keys of rows read from the Delta table, from it."""
+    if rows.num_rows:
+        feature_group.remove_rows(rows, storage="offline")
+    return rows.num_rows
+
+
+def _forget_partitions(feature_store: Any, name: str, deployment_id: int) -> int:
+    """Delete a deployment's partition of one feature group. Returns the rows deleted."""
+    feature_group = feature_store.get_feature_group(name, 1)
+    table = _delta_table(feature_group) if feature_group is not None else None
+    if table is None:
+        return 0
+    # A partition value is compared as text, for the bigint and the string
+    # deployment_id columns alike.
+    rows = table.to_pyarrow_table(
+        partitions=[("deployment_id", "=", str(deployment_id))],
+        columns=_key_columns(feature_group),
+    )
+    return _remove(feature_group, rows)
+
+
+def _forget_runs(feature_store: Any, deployment_id: int, allowed: set[str]) -> int:
+    """Delete the results of the deployment's evaluation runs. Returns the rows deleted.
+
+    A result is found through its run, and the runs through the trials and the
+    run metrics. So the results go first: were the job to stop after the trials
+    were deleted, the next run could no longer tell which results to delete.
+    """
+    found = []
+    run_ids: set[str] = set()
+    for name in RUN_FGS_WITH_DEPLOYMENT:
+        if name not in allowed:
+            continue
+        feature_group = feature_store.get_feature_group(name, 1)
+        table = _delta_table(feature_group) if feature_group is not None else None
+        if table is None:
+            continue
+        rows = table.to_pyarrow_table(
+            columns=_key_columns(feature_group),
+            filters=[("deployment_id", "=", deployment_id)],
+        )
+        run_ids.update(rows.column("run_id").to_pylist())
+        found.append((feature_group, rows))
+
+    deleted = 0
+    results = (
+        feature_store.get_feature_group(RUN_RESULTS_FG, 1)
+        if run_ids and RUN_RESULTS_FG in allowed
+        else None
+    )
+    table = _delta_table(results) if results is not None else None
+    if table is not None:
+        deleted += _remove(
+            results,
+            table.to_pyarrow_table(
+                partitions=[("run_id", "in", sorted(run_ids))],
+                columns=_key_columns(results),
+            ),
+        )
+    for feature_group, rows in found:
+        deleted += _remove(feature_group, rows)
+    return deleted
+
+
+def _forget_deployment(
+    feature_store: Any, deployment_id: int, allowed: set[str]
+) -> list[str]:
+    """Delete one deployment's offline rows. Returns what could not be cleaned."""
+    failed = []
+    for what in (
+        *(n for n in DEPLOYMENT_FGS if n in allowed),
+        "the evaluation results",
+    ):
+        try:
+            if what in DEPLOYMENT_FGS:
+                deleted = _forget_partitions(feature_store, what, deployment_id)
+            else:
+                deleted = _forget_runs(feature_store, deployment_id, allowed)
+        except Exception:  # noqa: BLE001 — one table must not keep the rest
+            log.exception("Could not delete deployment %s from %s", deployment_id, what)
+            failed.append(f"{what} of deployment {deployment_id}")
+            continue
+        if deleted:
+            log.info(
+                "Deleted %d offline rows of deployment %s from %s",
+                deleted,
+                deployment_id,
+                what,
+            )
+    return failed
+
+
+def _forget(
+    feature_store: Any, deployment_ids: list[int], feature_groups: list[str]
+) -> list[str]:
+    """Delete the deployments' offline rows from the named feature groups.
+
+    Returns what could not be cleaned.
+    """
+    allowed = set(feature_groups)
+    failed = []
+    for deployment_id in deployment_ids:
+        failed.extend(_forget_deployment(feature_store, deployment_id, allowed))
+    return failed
+
+
+def _deployment_ids(value: str) -> list[int]:
+    try:
+        ids = [int(part) for part in value.split(",") if part.strip()]
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"expected deployment ids separated by commas, got {value!r}"
+        ) from None
+    if not ids:
+        raise argparse.ArgumentTypeError("expected at least one deployment id")
+    return ids
+
+
+@public
+def main() -> None:
+    """Delete the offline rows of the deleted deployments named by `--deployment-ids`.
+
+    Only the feature groups named by `--feature-groups` are cleaned.
+
+    Raises:
+        SystemExit: If a feature group could not be cleaned, so that the job fails.
+    """
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--deployment-ids",
+        type=_deployment_ids,
+        required=True,
+        help="ids of deleted agent deployments, separated by commas",
+    )
+    parser.add_argument(
+        "--feature-groups",
+        type=lambda value: [name for name in value.split(",") if name.strip()],
+        required=True,
+        help="names of the agent feature groups Hopsworks created in the project, "
+        "separated by commas; no other is touched",
+    )
+    args = parser.parse_args()
+
+    logging.basicConfig(level=logging.INFO)
+    import hopsworks
+
+    project = hopsworks.login()
+    failed = _forget(
+        project.get_feature_store(), args.deployment_ids, args.feature_groups
+    )
+    if failed:
+        raise SystemExit("Could not delete the offline rows of: " + ", ".join(failed))
+
+
+if __name__ == "__main__":
+    main()
