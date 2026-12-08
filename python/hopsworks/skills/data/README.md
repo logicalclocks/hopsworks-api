@@ -7,6 +7,7 @@ list is `hops skills list --bucket data`.
 - [hops-airflow](hops-airflow/SKILL.md) — Orchestrate Hopsworks jobs with Airflow: where DAG files must live and which operators exist.
 - [hops-data-discovery](hops-data-discovery/SKILL.md) — Find available data: feature groups, data sources, free-text search, files.
 - [hops-data-sources](hops-data-sources/SKILL.md) — Mount a table as an external feature group, ingest into a new FG via DLTHub, or copy SharePoint folders and S3, GCS or ADLS files into a dataset.
+- [hops-confluence-search](hops-confluence-search/SKILL.md) — Search Confluence pages that a Confluence data source mirrored into a feature group, with DuckDB in a terminal.
 - [hops-email-search](hops-email-search/SKILL.md) — Search emails that a Gmail or Outlook data source copied into a feature group, with DuckDB in a terminal.
 - [hops-files-search](hops-files-search/SKILL.md) — Search the files a SharePoint sync or an S3/GCS/ADLS files ingestion copied in, through the index feature group, with the DuckDB CLI.
 - [hops-ontology](hops-ontology/SKILL.md) — Build or use an ontology system: an auto-generated business glossary and a chat over the project's feature groups, SQL data sources and documents, answered through a generated semantic project, from the `ontology` factory.
