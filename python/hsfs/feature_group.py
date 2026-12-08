@@ -4044,6 +4044,8 @@ class FeatureGroup(FeatureGroupBase):
         start_time: str | int | datetime | date | None = None,
         end_time: str | int | datetime | date | None = None,
         limit: int | None = None,
+        *,
+        all_rows: bool | None = None,
     ) -> (
         pd.DataFrame
         | np.ndarray
@@ -4107,6 +4109,14 @@ class FeatureGroup(FeatureGroupBase):
             fg.read()
             ```
 
+        Example: Read the whole feature group in a scheduled or backfill job
+            A job that needs every row, such as a lookup table or the full entity population, ignores the scheduler's window with `all_rows=True`:
+
+            ```python
+            # Reads every row, even when HOPS_START_TIME or HOPS_END_TIME is set.
+            fg.read(all_rows=True)
+            ```
+
         Parameters:
             wallclock_time:
                 If specified, retrieves feature group as of specific point in time.
@@ -4137,6 +4147,7 @@ class FeatureGroup(FeatureGroupBase):
                 skipped — wallclock_time takes precedence. An explicit `start_time` always
                 wins over both. If neither `start_time` nor `HOPS_START_TIME` is set, no
                 lower bound is applied (the whole feature group is read).
+                The env-var fallback is also skipped when `all_rows` is `True`.
                 Can be a `datetime`, `date`, Unix timestamp (int), pandas `Timestamp`, or a string formatted as
                 `%Y-%m-%d`, `%Y-%m-%d %H`, `%Y-%m-%d %H:%M`, `%Y-%m-%d %H:%M:%S`, `%Y-%m-%d %H:%M:%S.%f`,
                 or ISO-8601 UTC `%Y-%m-%dT%H:%M:%S.%fZ` (e.g. `2026-01-01T00:00:00.000000Z`).
@@ -4151,6 +4162,7 @@ class FeatureGroup(FeatureGroupBase):
                 skipped — wallclock_time takes precedence. An explicit `end_time` always
                 wins over both. If neither `end_time` nor `HOPS_END_TIME` is set, no upper
                 bound is applied (the whole feature group is read).
+                The env-var fallback is also skipped when `all_rows` is `True`.
                 Can be a `datetime`, `date`, Unix timestamp (int), pandas `Timestamp`, or a string formatted as
                 `%Y-%m-%d`, `%Y-%m-%d %H`, `%Y-%m-%d %H:%M`, `%Y-%m-%d %H:%M:%S`, `%Y-%m-%d %H:%M:%S.%f`,
                 or ISO-8601 UTC `%Y-%m-%dT%H:%M:%S.%fZ` (e.g. `2026-01-01T00:00:00.000000Z`).
@@ -4159,6 +4171,13 @@ class FeatureGroup(FeatureGroupBase):
             limit:
                 The most rows to read; `None` reads them all.
                 The Hopsworks Query Service stops after this many rows, so reading the first rows of a large feature group stays fast.
+            all_rows:
+                Whether to skip the scheduler's event-time window.
+                `True` ignores both `HOPS_START_TIME` and `HOPS_END_TIME`, whether one or both are set; it cannot be combined with `start_time` or `end_time`.
+                `False` fills each bound not passed as `start_time` or `end_time` from its environment variable.
+                Left unset, it acts as `True` when neither environment variable is set and as `False` when either is, and an explicit `start_time` or `end_time` still applies.
+                `wallclock_time` and `limit` still apply when `all_rows` is `True`.
+                An online read of a feature group with an embedding index is a single vector database search, so without `limit` it returns at most the index's maximum result size.
 
         Returns:
             A dataframe in the requested format containing the feature group data.
@@ -4168,14 +4187,21 @@ class FeatureGroup(FeatureGroupBase):
             hopsworks.client.exceptions.RestAPIError: No data is available for feature group with this commit date, if time travel enabled.
             hopsworks.client.exceptions.FeatureStoreException: If start_time or end_time is specified but no event_time column is defined for the feature group.
             hopsworks.client.exceptions.FeatureStoreException: If wallclock_time is used together with start_time or end_time.
+            hopsworks.client.exceptions.FeatureStoreException: If all_rows is True and start_time or end_time is specified.
         """
+        if all_rows and (start_time is not None or end_time is not None):
+            raise FeatureStoreException(
+                "Cannot use all_rows=True together with start_time/end_time. "
+                "all_rows=True reads the feature group without an event_time window, "
+                "while start_time/end_time set one."
+            )
         # Scheduler env-var defaults apply only on the start_time/end_time path. If the caller
         # asked for time-travel via wallclock_time, leaving scheduler injection in place would
         # populate start/end behind their back and then raise the mutually-exclusive guard
         # below — even though they never set those args themselves. Likewise, if the FG has
         # no event_time column there is nothing to filter on, so the env vars must stay a
         # no-op rather than be promoted into args that then trip the no-event_time guard.
-        if wallclock_time is None and self.event_time is not None:
+        if not all_rows and wallclock_time is None and self.event_time is not None:
             start_time, end_time = util._apply_scheduler_time_defaults(
                 start_time, end_time
             )
@@ -6720,6 +6746,7 @@ class ExternalFeatureGroup(FeatureGroupBase):
         limit: int | None = None,
         *,
         force_vended: bool = False,
+        all_rows: bool | None = None,
     ) -> (
         TypeVar("pyspark.sql.DataFrame")
         | TypeVar("pyspark.RDD")
@@ -6765,6 +6792,12 @@ class ExternalFeatureGroup(FeatureGroupBase):
             fg.read()
             ```
 
+        Example: Read the whole feature group in a scheduled or backfill job
+            ```python
+            # Reads every row, even when HOPS_START_TIME or HOPS_END_TIME is set.
+            fg.read(all_rows=True)
+            ```
+
         Warning: Engine Support
             **Spark only**
 
@@ -6778,8 +6811,8 @@ class ExternalFeatureGroup(FeatureGroupBase):
             read_options: Additional options as key/value pairs to pass to the spark engine.
             start_time:
                 Inclusive lower bound on the `event_time` column (`event_time >= start_time`).
-                If not provided, defaults to the `HOPS_START_TIME` environment variable when set
-                (scheduler-supplied data-interval start). An explicit value always takes precedence.
+                If not provided, defaults to the `HOPS_START_TIME` environment variable when set (scheduler-supplied data-interval start), unless `all_rows` is `True`.
+                An explicit value always takes precedence.
                 Can be a `datetime`, `date`, Unix timestamp (int), pandas `Timestamp`, or a string formatted as
                 `%Y-%m-%d`, `%Y-%m-%d %H`, `%Y-%m-%d %H:%M`, `%Y-%m-%d %H:%M:%S`, `%Y-%m-%d %H:%M:%S.%f`,
                 or ISO-8601 UTC `%Y-%m-%dT%H:%M:%S.%fZ` (e.g. `2026-01-01T00:00:00.000000Z`).
@@ -6788,8 +6821,8 @@ class ExternalFeatureGroup(FeatureGroupBase):
                 Exclusive upper bound on the `event_time` column (`event_time < end_time`). Combined
                 with the inclusive `start_time`, back-to-back scheduled windows partition the
                 timeline — events at the boundary are read exactly once and never dropped.
-                If not provided, defaults to the `HOPS_END_TIME` environment variable when set
-                (scheduler-supplied data-interval end). An explicit value always takes precedence.
+                If not provided, defaults to the `HOPS_END_TIME` environment variable when set (scheduler-supplied data-interval end), unless `all_rows` is `True`.
+                An explicit value always takes precedence.
                 Can be a `datetime`, `date`, Unix timestamp (int), pandas `Timestamp`, or a string formatted as
                 `%Y-%m-%d`, `%Y-%m-%d %H`, `%Y-%m-%d %H:%M`, `%Y-%m-%d %H:%M:%S`, `%Y-%m-%d %H:%M:%S.%f`,
                 or ISO-8601 UTC `%Y-%m-%dT%H:%M:%S.%fZ` (e.g. `2026-01-01T00:00:00.000000Z`).
@@ -6803,6 +6836,13 @@ class ExternalFeatureGroup(FeatureGroupBase):
                 Use when the Databricks cluster's identity lacks UC grants the connector's
                 service principal has, or to force the Hopsworks read path in tests.
                 Ignored for non-UC feature groups and for non-Spark dataframe types.
+            all_rows:
+                Whether to skip the scheduler's event-time window.
+                `True` ignores both `HOPS_START_TIME` and `HOPS_END_TIME`, whether one or both are set; it cannot be combined with `start_time` or `end_time`.
+                `False` fills each bound not passed as `start_time` or `end_time` from its environment variable.
+                Left unset, it acts as `True` when neither environment variable is set and as `False` when either is, and an explicit `start_time` or `end_time` still applies.
+                `limit` still applies when `all_rows` is `True`.
+                An online read of a feature group with an embedding index is a single vector database search, so without `limit` it returns at most the index's maximum result size.
 
         Returns:
             A dataframe in the requested format containing the feature group data.
@@ -6812,13 +6852,20 @@ class ExternalFeatureGroup(FeatureGroupBase):
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
             hopsworks.client.exceptions.FeatureStoreException: If trying to read an external feature group directly in.
             hopsworks.client.exceptions.FeatureStoreException: If start_time or end_time is specified but no event_time column is defined for the feature group.
+            hopsworks.client.exceptions.FeatureStoreException: If all_rows is True and start_time or end_time is specified.
         """
+        if all_rows and (start_time is not None or end_time is not None):
+            raise FeatureStoreException(
+                "Cannot use all_rows=True together with start_time/end_time. "
+                "all_rows=True reads the feature group without an event_time window, "
+                "while start_time/end_time set one."
+            )
         # Fall back to scheduler-injected HOPS_START_TIME / HOPS_END_TIME env vars when
         # the caller didn't supply explicit values. Explicit args always win. If the FG
         # has no event_time column there is nothing to filter on, so the env vars must
         # stay a no-op rather than be promoted into args that then trip the no-event_time
         # guard below.
-        if self.event_time is not None:
+        if not all_rows and self.event_time is not None:
             start_time, end_time = util._apply_scheduler_time_defaults(
                 start_time, end_time
             )
