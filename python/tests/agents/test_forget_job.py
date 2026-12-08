@@ -231,9 +231,17 @@ def test_without_filed_runs_results_alone_name_no_deployment(tmp_path):
     assert len(results.rows()) == 2
 
 
-def test_run_ids_are_read_one_a_line():
-    assert fj._read_run_ids("r1\n\n r2 \n") == frozenset({"r1", "r2"})
-    assert fj._read_run_ids("") == frozenset()
+def test_the_manifest_names_the_deployments_and_their_runs():
+    assert fj._read_manifest('{"deployment_ids": [3, 4], "run_ids": ["r1"]}') == (
+        [3, 4],
+        frozenset({"r1"}),
+    )
+    assert fj._read_manifest('{"deployment_ids": [3]}') == ([3], frozenset())
+
+
+def test_a_manifest_that_names_no_deployment_is_refused():
+    with pytest.raises(ValueError, match="names no deployment"):
+        fj._read_manifest('{"deployment_ids": [], "run_ids": ["r1"]}')
 
 
 def test_the_runs_stay_findable_when_their_results_could_not_be_deleted(tmp_path):
@@ -271,14 +279,6 @@ def test_feature_groups_are_read_as_name_and_id_pairs():
     }
     with pytest.raises(fj.argparse.ArgumentTypeError):
         fj._feature_groups("otel_spans")
-
-
-def test_deployment_ids_are_read_from_a_comma_separated_argument():
-    assert fj._deployment_ids("3, 4") == [3, 4]
-    with pytest.raises(fj.argparse.ArgumentTypeError):
-        fj._deployment_ids("3,x")
-    with pytest.raises(fj.argparse.ArgumentTypeError):
-        fj._deployment_ids(",")
 
 
 def test_the_delete_matches_on_key_event_time_and_partition_columns():

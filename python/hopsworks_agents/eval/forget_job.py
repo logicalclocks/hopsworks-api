@@ -5,9 +5,15 @@ deployment is deleted. The offline (Delta) copies are files on HopsFS that only
 a job can rewrite, so the deleted deployments are filed and this job is started
 for them once a day:
 
-    python -m hopsworks_agents.eval.forget_job --deployment-ids 3,4 \
-        --feature-groups otel_spans:812,agent_memory_messages:815 \
-        --run-ids-file /Projects/demo/Resources/agent_platform_jobs/agent_offline_cleanup_runs.txt
+    python -m hopsworks_agents.eval.forget_job \
+        --manifest /Projects/demo/Resources/agent_platform_jobs/agent_offline_cleanup.json \
+        --feature-groups otel_spans:812,agent_memory_messages:815
+
+The manifest is a file Hopsworks writes in the project for each start, and names what the job is started for:
+
+    {"deployment_ids": [3, 4], "run_ids": ["8c1f...", "d02a..."]}
+
+A file and not arguments, because a project can have more deployments and runs filed than a job's arguments hold.
 
 Hopsworks names the feature groups to clean, each with its id, and names only
 those it created.
@@ -25,7 +31,7 @@ with no Delta table is skipped.
 An evaluator result names its run and nothing else, so the deployment it was for
 is known only through the run.
 Hopsworks files a deleted deployment's runs before it deletes their online rows,
-and hands them over in the file `--run-ids-file` names, one run a line.
+and hands them over as the manifest's `run_ids`.
 The runs the offline trials and run metrics name for the deployment are added to
 those, but they are not relied on: the results can be all that was ever written
 offline.
@@ -38,6 +44,7 @@ again the next day.
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import tempfile
@@ -232,21 +239,29 @@ def _forget(
     return failed
 
 
-def _read_run_ids(text: str) -> frozenset[str]:
-    """The run ids in a file of one run a line."""
-    return frozenset(line.strip() for line in text.splitlines() if line.strip())
+def _read_manifest(text: str) -> tuple[list[int], frozenset[str]]:
+    """The deployment ids and the evaluation run ids a manifest names.
+
+    Raises:
+        ValueError: If the manifest names no deployment, or is not a manifest.
+    """
+    manifest = json.loads(text)
+    deployment_ids = [int(value) for value in manifest["deployment_ids"]]
+    if not deployment_ids:
+        raise ValueError("the manifest names no deployment")
+    return deployment_ids, frozenset(
+        str(value) for value in manifest.get("run_ids", [])
+    )
 
 
-def _filed_runs(project: Any, path: str | None) -> frozenset[str]:
-    """The evaluation runs Hopsworks filed, read from the file at `path` in the project."""
-    if not path:
-        return frozenset()
+def _manifest(project: Any, path: str) -> tuple[list[int], frozenset[str]]:
+    """The manifest Hopsworks wrote at `path` in the project."""
     with tempfile.TemporaryDirectory() as directory:
         local = project.get_dataset_api().download(
-            path, local_path=os.path.join(directory, "runs.txt"), overwrite=True
+            path, local_path=os.path.join(directory, "manifest.json"), overwrite=True
         )
-        with open(local, encoding="utf-8") as runs:
-            return _read_run_ids(runs.read())
+        with open(local, encoding="utf-8") as manifest:
+            return _read_manifest(manifest.read())
 
 
 def _feature_groups(value: str) -> dict[str, int]:
@@ -259,21 +274,9 @@ def _feature_groups(value: str) -> dict[str, int]:
         ) from None
 
 
-def _deployment_ids(value: str) -> list[int]:
-    try:
-        ids = [int(part) for part in value.split(",") if part.strip()]
-    except ValueError:
-        raise argparse.ArgumentTypeError(
-            f"expected deployment ids separated by commas, got {value!r}"
-        ) from None
-    if not ids:
-        raise argparse.ArgumentTypeError("expected at least one deployment id")
-    return ids
-
-
 @public
 def main() -> None:
-    """Delete the offline rows of the deleted deployments named by `--deployment-ids`.
+    """Delete the offline rows of the deleted deployments the manifest at `--manifest` names.
 
     Only the feature groups named by `--feature-groups` are cleaned.
 
@@ -282,10 +285,10 @@ def main() -> None:
     """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--deployment-ids",
-        type=_deployment_ids,
+        "--manifest",
         required=True,
-        help="ids of deleted agent deployments, separated by commas",
+        help="path in the project of the file Hopsworks wrote for this start, naming "
+        "the deleted agent deployments and their evaluation runs",
     )
     parser.add_argument(
         "--feature-groups",
@@ -294,22 +297,15 @@ def main() -> None:
         help="the agent feature groups Hopsworks created in the project, as name:id "
         "pairs separated by commas; no other is touched",
     )
-    parser.add_argument(
-        "--run-ids-file",
-        help="path in the project of a file listing the evaluation runs of the "
-        "deployments, one a line; their results are deleted",
-    )
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO)
     import hopsworks
 
     project = hopsworks.login()
+    deployment_ids, filed_runs = _manifest(project, args.manifest)
     failed = _forget(
-        project.get_feature_store(),
-        args.deployment_ids,
-        args.feature_groups,
-        _filed_runs(project, args.run_ids_file),
+        project.get_feature_store(), deployment_ids, args.feature_groups, filed_runs
     )
     if failed:
         raise SystemExit("Could not delete the offline rows of: " + ", ".join(failed))
