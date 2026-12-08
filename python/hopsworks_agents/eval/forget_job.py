@@ -10,8 +10,9 @@ for them once a day:
 
 Hopsworks names the feature groups to clean, each with its id, and names only
 those it created.
-The names are not reserved: a project can have a feature group called
-``otel_spans`` of its own, and this job must not delete from that one.
+A feature group with one of these names is not always one Hopsworks created:
+a project can have made its own ``otel_spans`` before the names were reserved,
+and this job must not delete from that one.
 So a feature group is cleaned only while the one of that name still has the id
 Hopsworks gave.
 
