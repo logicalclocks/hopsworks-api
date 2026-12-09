@@ -264,6 +264,13 @@ class TestWhenTheJudgeMisbehaves:
             '{"scores": {"overall": "high"}}',
             '{"scores": {"overall": true}}',
             '{"scores": {"other": 5}}',
+            # float() takes these words, and infinity clamped to full marks
+            '{"scores": {"overall": "Infinity"}}',
+            '{"scores": {"overall": "-inf"}}',
+            '{"scores": {"overall": "nan"}}',
+            '{"scores": {"overall": Infinity}}',
+            # an integer too large for a float raises OverflowError, not ValueError
+            '{"scores": {"overall": 1' + "0" * 400 + "}}",
         ],
     )
     def test_a_scorecard_never_completed_is_the_judges_error(self, reply):

@@ -566,12 +566,15 @@ class LlmJudgeEvaluator:
                 # 5 average 3.0 and fail. The stored score was clamped
                 # afterwards, so it disagreed with the verdict beside it.
                 score = float(value)
-                if math.isnan(score):
-                    raise ValueError("NaN is not a score")
+                # NaN compares false to everything and infinity clamps to the
+                # top of the scale: `"Infinity"` was a full-marks answer.
+                if not math.isfinite(score):
+                    raise ValueError("not a finite score")
                 graded[criterion.name] = min(
                     self.config.score_max, max(self.config.score_min, score)
                 )
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
+                # OverflowError: an integer too large for a float.
                 missing.append(criterion.name)
         return graded, missing
 

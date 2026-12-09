@@ -279,6 +279,34 @@ class TestGradingOneTrace:
         assert passing.status is TrialStatus.PASSED
         assert failing.status is TrialStatus.FAILED
 
+    def test_a_judge_that_never_scores_is_not_passed_by_the_other_checks(self):
+        # three empty scorecards beside a passing no_tool_error used to be PASSED
+        spec = json.dumps(
+            [
+                {
+                    "type": "llm_judge",
+                    "name": "faithfulness",
+                    "criteria": {"supported": {"weight": 1}},
+                },
+                {"type": "no_tool_error", "name": "no_tool_errored"},
+            ]
+        )
+        asked = []
+
+        def empty(prompt):
+            asked.append(prompt)
+            return '{"scores": {}}'
+
+        evaluators = _evaluators_for({"sampleEvaluators": spec}, judge_completer=empty)
+        trace = {"trace_id": "t", "tool_calls": [], "tool_error_count": 0}
+
+        trial = _grade_trace(evaluators, "r", 1, "t", detail(), trace)
+
+        assert len(asked) == 3
+        assert trial.status is TrialStatus.EVALUATOR_ERROR
+        assert trial.error_type == "EVALUATOR_SKIPPED"
+        assert "scored none of the criteria" in trial.error_message
+
     def test_a_judge_that_answers_with_one_bare_number_is_ungradable(self):
         # scoring it anyway would blame the agent for the judge -- and a stub
         # returning that shape is how this file could have passed while the real

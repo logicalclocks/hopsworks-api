@@ -78,16 +78,32 @@ def _out_of_space(err: BaseException) -> bool:
     return False
 
 
+def _rows_of(counts: dict[str, int]) -> str:
+    return ", ".join(
+        f"{count} rows of {name}" for name, count in counts.items() if count
+    )
+
+
 def _storage_failure(
     unwritten: dict[str, list[dict[str, Any]]],
     cause: BaseException,
     kept: str | None = None,
+    lost: dict[str, int] | None = None,
 ) -> str:
-    """What to tell the person who started the run; short enough to survive the report."""
-    tables = ", ".join(
-        f"{len(rows)} rows of {name}" for name, rows in unwritten.items()
-    )
-    where = f" The rows were kept in {kept}." if kept else ""
+    """What to tell the person who started the run; short enough to survive the report.
+
+    ``kept`` is the folder the refused rows were written to as files, and
+    ``lost`` how many rows of each table are in no file. A folder with some of
+    the rows is said as that, never as the rows having been kept.
+    """
+    tables = _rows_of({name: len(rows) for name, rows in unwritten.items()})
+    missing = _rows_of(lost or {})
+    if kept and not missing:
+        where = f" The rows were kept in {kept}."
+    elif kept:
+        where = f" Only part was kept in {kept}: {missing} could not be kept as files."
+    else:
+        where = " The rows could not be kept as files either."
     # The driver's own error, not SQLAlchemy's wrapping of it, which carries the
     # statement and every parameter and would push the rest out of the message.
     said = str(getattr(cause, "orig", None) or cause)
@@ -143,6 +159,9 @@ class _Unwritten:
     its final write would otherwise leave those verdicts nowhere but in memory.
     The final write tries every such trial again, so what was kept is cleared
     when it succeeds, and when it fails only the rows not already kept are added.
+
+    What is in a file is counted per file that was uploaded, so a folder that
+    holds one batch and not the rest is never reported as holding them all.
     """
 
     def __init__(self, dataset_api: Any, project_name: str, run_id: str):
@@ -152,19 +171,22 @@ class _Unwritten:
         self._batches = 0
         #: Per table, the trials whose rows a batch file already holds.
         self._kept: dict[str, set[str]] = {}
+        #: Per table, how many rows the final write could put in no file.
+        self.lost: dict[str, int] = {}
         self.folder: str | None = None
 
-    def _keep(self, unwritten: dict[str, list[dict[str, Any]]], label: str) -> None:
-        folder = _keep_unwritten(
+    def _keep(self, unwritten: dict[str, list[dict[str, Any]]], label: str) -> set[str]:
+        """Write each table's rows to a file of its own; the tables whose file was uploaded."""
+        folder, uploaded = _keep_unwritten(
             self._api, self._project, self._run_id, unwritten, label
         )
-        if folder is None:
-            return
-        self.folder = folder
-        for name, rows in unwritten.items():
+        if uploaded:
+            self.folder = folder
+        for name in uploaded:
             self._kept.setdefault(name, set()).update(
-                str(row["trial_id"]) for row in rows if row.get("trial_id")
+                str(row["trial_id"]) for row in unwritten[name] if row.get("trial_id")
             )
+        return uploaded
 
     def _batch(self, unwritten: dict[str, list[dict[str, Any]]]) -> None:
         """Keep a batch refused while the run is still going."""
@@ -172,7 +194,11 @@ class _Unwritten:
         self._keep(unwritten, f"batch-{self._batches:04d}")
 
     def _final(self, unwritten: dict[str, list[dict[str, Any]]]) -> str | None:
-        """Keep what the final write could not store and no batch file holds; the folder, or none."""
+        """Keep what the final write could not store and no batch file holds.
+
+        Returns the folder when it holds any of this run's rows, and leaves in
+        ``lost`` how many rows of each table are in no file.
+        """
         left = {
             name: [
                 row
@@ -181,7 +207,12 @@ class _Unwritten:
             ]
             for name, rows in unwritten.items()
         }
-        self._keep(left, "final")
+        uploaded = self._keep(left, "final")
+        self.lost = {
+            name: len(rows)
+            for name, rows in left.items()
+            if rows and name not in uploaded
+        }
         return self.folder
 
     def _clear(self) -> None:
@@ -215,30 +246,36 @@ def _keep_unwritten(
     run_id: str,
     unwritten: dict[str, list[dict[str, Any]]],
     label: str = "final",
-) -> str | None:
-    """Keep the rows the online store refused as JSON lines in the project; where, or none.
+) -> tuple[str, set[str]]:
+    """Keep the rows the online store refused as JSON lines in the project.
 
     Under ``Resources/agent_evals/runs/<run>/unwritten/``, one file per table
     and ``label``: ``<table>-<label>.jsonl``. The label keeps the files of one
-    refused batch from replacing those of the batch before it. Best effort: when the store is full the filesystem may be refusing too, and
-    then the run's own error is all there is.
+    refused batch from replacing those of the batch before it.
+
+    Returns the folder and the tables whose file was uploaded. Each file is on
+    its own: one that cannot be written does not stop the next, and is not among
+    the tables returned. Best effort throughout: when the store is full the
+    filesystem may be refusing too, and then the run's own error is all there is.
     """
     import tempfile
     from pathlib import Path
 
-    unwritten = {name: rows for name, rows in unwritten.items() if rows}
-    if dataset_api is None or not unwritten:
-        return None
     folder = _unwritten_dir(project_name, run_id)
+    unwritten = {name: rows for name, rows in unwritten.items() if rows}
+    uploaded: set[str] = set()
+    if dataset_api is None or not unwritten:
+        return folder, uploaded
     try:
-        try:
-            _within(PART_STORE_TIMEOUT_S, dataset_api.mkdir, folder)
-        except _StorageStalled:
-            raise
-        except Exception as err:  # noqa: BLE001 -- it may exist; the upload says if not
-            log.debug("mkdir %s: %s", folder, err)
-        with tempfile.TemporaryDirectory() as scratch:
-            for name, rows in unwritten.items():
+        _within(PART_STORE_TIMEOUT_S, dataset_api.mkdir, folder)
+    except _StorageStalled:
+        log.error("the dataset service did not answer; the unwritten rows are not kept")
+        return folder, uploaded
+    except Exception as err:  # noqa: BLE001 -- it may exist; the upload says if not
+        log.debug("mkdir %s: %s", folder, err)
+    with tempfile.TemporaryDirectory() as scratch:
+        for name, rows in unwritten.items():
+            try:
                 local = Path(scratch) / f"{name}-{label}.jsonl"
                 with local.open("w", encoding="utf-8") as out:
                     for row in rows:
@@ -250,12 +287,16 @@ def _keep_unwritten(
                     folder,
                     overwrite=True,
                 )
-    except Exception:  # noqa: BLE001 -- the run's error is reported all the same
-        log.exception(
-            "could not keep the unwritten rows of run %s in %s", run_id, folder
-        )
-        return None
-    return folder
+                uploaded.add(name)
+            except Exception:  # noqa: BLE001 -- the run's error is reported all the same
+                log.exception(
+                    "could not keep %d unwritten rows of %s of run %s in %s",
+                    len(rows),
+                    name,
+                    run_id,
+                    folder,
+                )
+    return folder, uploaded
 
 
 def _api(host: str, project_id: int) -> str:
@@ -1006,12 +1047,13 @@ def _execute(run_id: str, session, base: str, project, host: str, args) -> bool:
         # The work was done and the store had no room for it. Said as that, and
         # the rows kept as files, rather than a bare FAILED with a driver error.
         log.error("run %s: %s", run_id, err)
-        kept = (
-            unwritten._final(err.unwritten)
+        kept = unwritten._final(err.unwritten) if unwritten is not None else None
+        lost = (
+            unwritten.lost
             if unwritten is not None
-            else _keep_unwritten(outputs_api, project.name, run_id, err.unwritten)
+            else {name: len(rows) for name, rows in err.unwritten.items()}
         )
-        report("FAILED", _storage_failure(err.unwritten, err.cause, kept))
+        report("FAILED", _storage_failure(err.unwritten, err.cause, kept, lost))
         return False
     except SuiteRefused as err:
         # A refusal is a result, not a crash: the run would have produced
