@@ -2030,6 +2030,11 @@ class Engine:
                 )
         return dataframe
 
+    @staticmethod
+    def _cast_decimals_to_declared(dataframe, features):
+        """Return `dataframe` unchanged, since a Spark decimal column has the precision and scale it was created or cast with rather than one derived from its values."""
+        return dataframe
+
     def _parse_schema_feature_group(
         self,
         dataframe,
