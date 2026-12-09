@@ -508,7 +508,7 @@ class TestDefinitionFiles:
         assert sales.list_files() == []
 
     @pytest.mark.parametrize("etag", ['"bb"', 'W/"bb"'])
-    def test_read_file_returns_the_text_and_the_unquoted_etag(self, http, sales, etag):
+    def test_read_file_returns_the_text_and_the_opaque_etag(self, http, sales, etag):
         text = "metrics:\n  - name: omsättning\n"
         http._send_request.return_value = _response(
             content=text.encode(),
