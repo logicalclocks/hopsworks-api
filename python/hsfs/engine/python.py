@@ -1365,13 +1365,15 @@ class Engine:
             if not offline_type.startswith("decimal("):
                 continue
             decimal_type = _convert_offline_type_to_pyarrow_type(offline_type)
-            # A type the conversion reads otherwise, such as decimal(10), is left to the schema check.
+            # Only a type that names both precision and scale; the schema check keeps handling one such as decimal(10).
             if _convert_pandas_dtype_to_offline_type(decimal_type) == offline_type:
                 declared[util._autofix_feature_name(feat.name)] = decimal_type
         if not declared:
             return dataframe
 
-        def fit(array: pa.Array, decimal_type: pa.Decimal128Type) -> pa.Array | None:
+        def cast_if_fits(
+            array: pa.Array, decimal_type: pa.Decimal128Type
+        ) -> pa.Array | None:
             if not pa.types.is_decimal(array.type) or array.type == decimal_type:
                 return None
             try:
@@ -1385,8 +1387,6 @@ class Engine:
                 return dataframe
             cast = {}
             for column in dataframe.columns:
-                if not isinstance(column, str):
-                    continue
                 decimal_type = declared.get(util._autofix_feature_name(column))
                 if decimal_type is None:
                     continue
@@ -1395,7 +1395,7 @@ class Engine:
                 except (pa.ArrowException, TypeError, ValueError):
                     # The schema check reports a column pyarrow cannot convert.
                     continue
-                fitted = fit(array, decimal_type)
+                fitted = cast_if_fits(array, decimal_type)
                 if fitted is not None:
                     cast[column] = pd.Series(
                         pd.arrays.ArrowExtensionArray(fitted),
@@ -1409,7 +1409,7 @@ class Engine:
                 decimal_type = declared.get(util._autofix_feature_name(column))
                 if decimal_type is None or not isinstance(dtype, pl.Decimal):
                     continue
-                fitted = fit(dataframe[column].to_arrow(), decimal_type)
+                fitted = cast_if_fits(dataframe[column].to_arrow(), decimal_type)
                 if fitted is not None:
                     columns.append(pl.Series(column, fitted))
             return dataframe.with_columns(columns) if columns else dataframe
