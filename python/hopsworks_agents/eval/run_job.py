@@ -927,6 +927,9 @@ def _execute(run_id: str, session, base: str, project, host: str, args) -> bool:
             project_id=project.id,
             project_name=project.name,
             deployment_id=run["deploymentId"],
+            # set when the deployment scales to zero: the route that wakes it
+            agent_url=run.get("agentUrl"),
+            agent_host=run.get("agentHost"),
         )
         sources = _check_sources(session, base, host, project, run)
 

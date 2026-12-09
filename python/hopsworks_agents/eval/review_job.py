@@ -571,6 +571,9 @@ def _execute(run_id: str, session: Any, base: str, project: Any, host: str) -> b
             project_id=project.id,
             project_name=project.name,
             deployment_id=deployment_id,
+            # set when the deployment scales to zero: the route that wakes it
+            agent_url=run.get("agentUrl"),
+            agent_host=run.get("agentHost"),
         )
         otel_base = _otel(host, project.id, deployment_id)
         clusters = _existing_clusters(session, otel_base)

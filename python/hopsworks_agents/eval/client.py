@@ -50,12 +50,14 @@ class HopsworksAgentClient:
         deployment_id: int,
         agent_url: str | None = None,
         timeout_s: float = 120.0,
+        agent_host: str | None = None,
     ):
         self._session = session
         self._api = f"{api_base.rstrip('/')}/hopsworks-api/api/project/{project_id}"
         self._deployment_id = deployment_id
         self._project_name = project_name
         self._agent_url = agent_url
+        self._agent_host = agent_host
         self._timeout_s = timeout_s
         self._manifest: dict[str, Any] | None = None
         self._chat_path = "/v1/chat"
@@ -79,7 +81,11 @@ class HopsworksAgentClient:
         there is no project-and-name path prefix, and assuming one produced a 404
         that read as a missing agent.
 
-        `agent_url` overrides all of it, for reaching a deployment from outside.
+        `agent_url` overrides all of it: for reaching a deployment from outside, and
+        for one that scales to zero when idle. That one has no pods behind its Service
+        while it is idle and a request sent there wakes nothing, so the run row names
+        the KEDA interceptor instead, which holds the request and starts the agent, with
+        the `agent_host` it picks the deployment by.
         """
         if self._agent_url:
             return [self._agent_url.rstrip("/")]
@@ -104,6 +110,13 @@ class HopsworksAgentClient:
         """The address that answered, or the likeliest one before anything has."""
         return (self._agent_url or self._candidate_urls()[0]).rstrip("/")
 
+    def _agent_headers(self, headers: dict[str, str] | None = None) -> dict[str, str]:
+        """The headers of a request to the agent: the caller's, and the Host that routes it."""
+        headers = dict(headers or {})
+        if self._agent_host:
+            headers["Host"] = self._agent_host
+        return headers
+
     def _fetch_manifest(self) -> dict[str, Any]:
         """The agent's self-description, which is what the runner refuses on.
 
@@ -116,7 +129,9 @@ class HopsworksAgentClient:
             for url in self._candidate_urls():
                 try:
                     response = self._session.get(
-                        f"{url}/.well-known/hopsworks-agent.json", timeout=60
+                        f"{url}/.well-known/hopsworks-agent.json",
+                        headers=self._agent_headers(),
+                        timeout=60,
                     )
                     response.raise_for_status()
                 except Exception as err:  # noqa: BLE001 — try the other name first
@@ -173,7 +188,9 @@ class HopsworksAgentClient:
             response = self._session.post(
                 f"{self._base_url()}{self._chat_path}",
                 json=payload,
-                headers={"traceparent": traceparent, "baggage": baggage},
+                headers=self._agent_headers(
+                    {"traceparent": traceparent, "baggage": baggage}
+                ),
                 timeout=timeout_s,
             )
         except Exception as err:  # noqa: BLE001 — classified by the runner
@@ -302,7 +319,9 @@ class HopsworksAgentClient:
             f"{self._base_url()}{self._chat_path}",
             json={"conversation_id": conversation_id, "resume": resume},
             # the same trace: the pause and the answer are one trial
-            headers={"traceparent": traceparent, "baggage": baggage},
+            headers=self._agent_headers(
+                {"traceparent": traceparent, "baggage": baggage}
+            ),
             timeout=timeout_s,
         )
 

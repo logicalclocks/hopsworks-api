@@ -348,6 +348,61 @@ class TestWhereTheAgentIs:
         )
         assert client._base_url() == "https://elsewhere/agent"
 
+    def test_an_agent_that_scales_to_zero_is_asked_through_the_interceptor(self):
+        """Its Service has no pods while it is idle; the interceptor wakes it, by Host."""
+        import types
+
+        from hopsworks_agents.eval.client import HopsworksAgentClient
+
+        calls = []
+
+        class Session:
+            def get(self, url, **kwargs):
+                calls.append({"url": url, **kwargs})
+                return types.SimpleNamespace(
+                    json=lambda: {"endpoints": {"chat": "/v1/chat"}},
+                    status_code=200,
+                    raise_for_status=lambda: None,
+                )
+
+            def post(self, url, **kwargs):
+                calls.append({"url": url, **kwargs})
+                return FakeResponse(REPLY)
+
+        client = HopsworksAgentClient(
+            session=Session(),
+            api_base="https://h",
+            project_id=1,
+            project_name="g1",
+            deployment_id=7,
+            agent_url="http://interceptor.hopsworks.svc.cluster.local:8080",
+            agent_host="a.g1.hopsworks.ai",
+        )
+        client._fetch_manifest()
+        client._send_prompt("hi", traceparent="tp", baggage="b", timeout_s=10)
+        client._resume(
+            [{"id": "q"}],
+            {},
+            conversation_id="c",
+            traceparent="tp",
+            baggage="b",
+            timeout_s=10,
+        )
+
+        assert [call["url"] for call in calls] == [
+            "http://interceptor.hopsworks.svc.cluster.local:8080/.well-known/hopsworks-agent.json",
+            "http://interceptor.hopsworks.svc.cluster.local:8080/v1/chat",
+            "http://interceptor.hopsworks.svc.cluster.local:8080/v1/chat",
+        ]
+        assert all(call["headers"]["Host"] == "a.g1.hopsworks.ai" for call in calls)
+        # the trial's own headers still go with it
+        assert calls[1]["headers"]["traceparent"] == "tp"
+
+    def test_no_host_is_named_for_a_deployment_reached_at_its_service(self):
+        c = client(FakeSession(post=FakeResponse(REPLY)))
+        c._send_prompt("hi", traceparent="tp", baggage="b", timeout_s=10)
+        assert "Host" not in c._session.posted[0]["headers"]
+
 
 class SequenceSession(FakeSession):
     """Answers each post with the next reply, the last one forever."""
