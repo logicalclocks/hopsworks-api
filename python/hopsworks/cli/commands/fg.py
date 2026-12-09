@@ -12,18 +12,40 @@ no subprocess hop.
 from __future__ import annotations
 
 import json
+import math
 import random
+import re
 import sys
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from functools import cache
+from itertools import islice
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import click
 from hopsworks.cli import joinspec, lineage, output, session, versions
 
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+
+# The units `pandas.read_json` tries for epoch numbers, in its order, in nanoseconds.
+_EPOCH_UNITS = {"s": 10**9, "ms": 10**6, "us": 10**3, "ns": 1}
+
+
 @click.group("fg")
-def fg_group() -> None:
-    """Feature group commands."""
+@click.option("--featurestore", help="Look up existing feature groups in this store.")
+@click.pass_context
+def fg_group(ctx: click.Context, featurestore: str | None) -> None:
+    """Feature group commands.
+
+    Args:
+        ctx: The active CLI context.
+        featurestore: Store used to resolve existing feature groups.
+    """
+    ctx.meta["fg_featurestore"] = featurestore
 
 
 @fg_group.command("list")
@@ -36,7 +58,7 @@ def fg_group() -> None:
 )
 @click.pass_context
 def fg_list(ctx: click.Context, fg_types: tuple[str, ...]) -> None:
-    """List feature groups across every feature store the project can access.
+    """List feature groups across every feature store the project can access, or the one `hops fg --featurestore` names.
 
     Includes feature groups in shared feature stores (as the UI does). The
     STORE column shows which feature store each one lives in. ACCESS is your
@@ -49,6 +71,13 @@ def fg_list(ctx: click.Context, fg_types: tuple[str, ...]) -> None:
         fg_types: Types to keep; all when empty.
     """
     stores = session.get_accessible_feature_stores(ctx)
+    chosen = ctx.meta.get("fg_featurestore")
+    if chosen:
+        stores = [fs for fs in stores if getattr(fs, "name", None) == chosen]
+        if not stores:
+            raise click.ClickException(
+                f"No feature store {chosen!r} is accessible from this project."
+            )
     rows = []
     for fs in stores:
         for fg in fs.get_feature_groups():
@@ -104,6 +133,13 @@ def fg_info(
         ["Description", output.first_line(getattr(fg, "description", ""))],
         ["Tags", output.format_mapping(output.read_tags(fg))],
     ]
+    embeddings = _embeddings(fg)
+    if embeddings:
+        described = [
+            f"{e['name']} ({e['dimension']}, {e['similarity_function_type']})"
+            for e in embeddings
+        ]
+        rows.append(["Embeddings", ", ".join(described)])
     source = _source_to_dict(fg)
     if source is not None:
         rows += [[_SOURCE_LABELS[k], v or "-"] for k, v in source.items()]
@@ -160,7 +196,13 @@ def fg_test_access(
 @fg_group.command("preview")
 @click.argument("name")
 @click.option("--version", type=int, help="Feature group version; defaults to latest.")
-@click.option("--n", type=int, default=10, show_default=True, help="Number of rows.")
+@click.option(
+    "--n",
+    type=click.IntRange(min=0),
+    default=10,
+    show_default=True,
+    help="Number of rows.",
+)
 @click.option(
     "--online", is_flag=True, help="Read from the online store (default: offline)."
 )
@@ -205,6 +247,11 @@ def fg_preview(
     wanted = None
     if columns:
         wanted = [c.strip() for c in columns.split(",") if c.strip()]
+        if len(set(wanted)) != len(wanted):
+            raise click.BadParameter(
+                "Preview column names must be unique.",
+                param_hint="--columns",
+            )
         known = {f.name for f in fg.features}
         missing = [c for c in wanted if c not in known]
         if missing:
@@ -212,32 +259,26 @@ def fg_preview(
                 f"Unknown column(s): {', '.join(missing)}", param_hint="--columns"
             )
         query = fg.select(wanted)
+    if n == 0:
+        output.print_table(wanted or [f.name for f in fg.features], [])
+        return
     try:
         # show() pushes the limit into the query, so a ten-row preview of a
         # large table reads ten rows rather than the whole group.
         shown = query.show(n, online=online)
-        # The Python engine returns a DataFrame; the online vector-index path
-        # returns plain rows, which take the selected features' names.
-        df = (
-            shown
-            if isinstance(shown, pd.DataFrame)
-            else pd.DataFrame(
-                shown, columns=[f.name for f in query._left_features] or None
-            )
-        )
+        if isinstance(shown, pd.DataFrame):
+            df = shown
+        else:
+            # The online vector-index path returns plain rows, named as the selected features.
+            names = [f.name for f in query._left_features] or None
+            df = pd.DataFrame(shown, columns=names)
     except Exception as exc:  # noqa: BLE001 - SDK raises a bag of types
         raise click.ClickException(f"Could not read feature group: {exc}") from exc
     # The online vector-index read ignores the query's selection.
     if wanted:
         df = df[wanted]
 
-    if output.JSON_MODE:
-        output.print_json(df.to_dict(orient="records"))
-        return
-
-    cols = list(df.columns)
-    rows = [[_truncate_cell(row[c]) for c in cols] for _, row in df.iterrows()]
-    output.print_table(cols, rows)
+    output.print_frame(df, format_cell=_truncate_cell)
 
 
 @fg_group.command("features")
@@ -325,6 +366,23 @@ def fg_lineage(
     lineage.render(label, sections)
 
 
+def _fg_in_store(fs: Any, name: str, version: int | None, exact: bool) -> Any:
+    """Resolve a feature group within one store, keeping permission and lookup errors visible."""
+    if version is not None and version < 1:
+        # Versions start at 1, and the SDK takes a version of 0 as no version.
+        return None
+    try:
+        if version is not None:
+            return fs._get_feature_group_in_store(name, version)
+        return versions.feature_group(fs, name, None, exact=exact)
+    except versions.AmbiguousVersionError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise click.ClickException(
+            f"Could not look up feature group '{name}' in store '{fs.name}': {exc}"
+        ) from exc
+
+
 def _get_fg(
     ctx: click.Context,
     name: str,
@@ -339,29 +397,53 @@ def _get_fg(
     lookup to a single store by name when the same name exists in several.
     ``exact`` refuses a missing version when several exist.
     """
-    stores = session.get_accessible_feature_stores(ctx)
-    if featurestore is not None:
-        stores = [s for s in stores if getattr(s, "name", None) == featurestore]
-        if not stores:
-            raise click.ClickException(
-                f"Feature store '{featurestore}' is not accessible from this project."
-            )
-    last_exc: Exception | None = None
-    for fs in stores:
-        try:
-            fg = versions.feature_group(fs, name, version, exact=exact)
-        except versions.AmbiguousVersionError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - not in this store, try the next
-            last_exc = exc
-            continue
-        # The SDK returns None (rather than raising) when a store lacks the
-        # feature group; keep searching the remaining accessible stores.
+    if featurestore is None:
+        featurestore = ctx.meta.get("fg_featurestore")
+    own = session.get_feature_store(ctx)
+    if featurestore is None or featurestore == own.name:
+        fg = _fg_in_store(own, name, version, exact)
         if fg is not None:
             return fg
-    suffix = f": {last_exc}" if last_exc else ""
+
+    shared_matches = {}
+    if featurestore != own.name:
+        shared = [
+            fs for fs in session.get_accessible_feature_stores(ctx) if fs.id != own.id
+        ]
+        if featurestore is not None:
+            shared = [fs for fs in shared if fs.name == featurestore]
+            if not shared:
+                raise click.ClickException(
+                    f"Feature store '{featurestore}' is not accessible from this project."
+                )
+        for fs in shared:
+            fg = _fg_in_store(fs, name, version, exact)
+            if fg is not None:
+                shared_matches[fs.name] = fg
+    if len(shared_matches) == 1:
+        return next(iter(shared_matches.values()))
+    if shared_matches:
+        names = ", ".join(sorted(shared_matches))
+        raise click.ClickException(
+            f"Feature group '{name}' exists in multiple shared stores: {names}. "
+            "Choose one with `hops fg --featurestore STORE`."
+        )
+    label = f"'{name}'" if version is None else f"'{name}' version {version}"
     raise click.ClickException(
-        f"Feature group '{name}' not found in any accessible feature store{suffix}"
+        f"Feature group {label} not found in any accessible feature store."
+    )
+
+
+def _source_store(ctx: click.Context) -> Any:
+    """The feature store `hops fg --featurestore` names, or the project's own."""
+    name = ctx.meta.get("fg_featurestore")
+    if name is None:
+        return session.get_feature_store(ctx)
+    for fs in session.get_accessible_feature_stores(ctx):
+        if getattr(fs, "name", None) == name:
+            return fs
+    raise click.ClickException(
+        f"Feature store '{name}' is not accessible from this project."
     )
 
 
@@ -430,6 +512,7 @@ def _fg_to_dict(fg: Any) -> dict[str, Any]:
         "event_time": getattr(fg, "event_time", None),
         "description": getattr(fg, "description", None),
         "tags": output.read_tags(fg),
+        "embeddings": _embeddings(fg),
         "features": [
             {
                 "name": getattr(f, "name", None),
@@ -441,6 +524,21 @@ def _fg_to_dict(fg: Any) -> dict[str, Any]:
             for f in getattr(fg, "features", []) or []
         ],
     }
+
+
+def _embeddings(fg: Any) -> list[dict[str, Any]]:
+    """The embedding features of the vector index of `fg`, with their dimension and similarity function."""
+    index = getattr(fg, "embedding_index", None)
+    if index is None:
+        return []
+    return [
+        {
+            "name": embedding.name,
+            "dimension": embedding.dimension,
+            "similarity_function_type": embedding.similarity_function_type,
+        }
+        for embedding in index.get_embeddings()
+    ]
 
 
 # region Write commands
@@ -719,6 +817,16 @@ def fg_create_external(
 @click.option(
     "--online", is_flag=True, help="Write to online store only (skip offline backfill)."
 )
+@click.option(
+    "--epoch-unit",
+    type=click.Choice(list(_EPOCH_UNITS)),
+    help="The unit of epoch numbers in timestamp and date columns, such as ms for a file "
+    "the CLI exported; by default each column's is the first unit that holds every one, "
+    "and a date column of milliseconds after 2262 or before 1677 needs it, "
+    "while a timestamp holds only the years 1677 to 2262. "
+    "With it, a number in such a column is an epoch number also when written as text, "
+    "as in a CSV file, where 2000 is otherwise the year 2000.",
+)
 @click.pass_context
 def fg_insert(
     ctx: click.Context,
@@ -727,8 +835,11 @@ def fg_insert(
     file_path: str | None,
     generate: int | None,
     online: bool,
+    epoch_unit: str | None,
 ) -> None:
     """Insert rows into a feature group from a file, stdin, or synthetic data.
+
+    In nested CSV cells, each binary value is a JSON array of octets (0 through 255).
 
     Args:
         ctx: Click context.
@@ -736,7 +847,8 @@ def fg_insert(
         version: Feature group version.
         file_path: CSV or JSON file path. When omitted, read JSON from stdin.
         generate: Generate N synthetic rows instead.
-        online: When True, pass ``start_offline_materialization=False``.
+        online: Write to the online store only.
+        epoch_unit: The unit of epoch numbers in time columns; inferred per column when None.
     """
     fg = _get_fg(ctx, name, version)
     if _fg_type_label(fg) == "spine":
@@ -752,21 +864,34 @@ def fg_insert(
 
     if generate is not None and generate > 0:
         df = _generate_dataframe(fg, generate)
-    elif file_path:
-        path = Path(file_path)
-        df = pd.read_csv(path) if path.suffix.lower() == ".csv" else pd.read_json(path)
     else:
-        data = sys.stdin.read()
-        if not data.strip():
-            raise click.ClickException(
-                "No data provided. Pass --file, --generate N, or pipe JSON on stdin."
-            )
-        df = pd.DataFrame(json.loads(data))
+        # Preserve numeric tokens until schema conversion unless the CSV parser retains exact integers.
+        types = _feature_types(fg)
+        if file_path and Path(file_path).suffix.lower() == ".csv":
+            df = _read_csv(file_path, types)
+        else:
+            data = _json_input(file_path)
+            if not data or data.isspace():
+                raise click.ClickException(
+                    "No data provided. Pass --file, --generate N, or pipe JSON on stdin."
+                )
+            records = _json_records(data, types)
+            del data
+            df = pd.DataFrame(records, dtype=object)
+            del records
+        df = _conform_to_schema(df, fg, types, epoch_unit).infer_objects()
 
-    write_options = {"start_offline_materialization": False} if online else None
-
+    options: dict[str, Any] = {"write_options": None}
+    if online:
+        options["write_options"] = {"start_offline_materialization": False}
+        if _fg_type_label(fg) != "external":
+            if not fg.online_enabled:
+                raise click.ClickException(
+                    f"Insert failed: Feature group '{name}' is not online-enabled."
+                )
+            options["storage"] = "online"
     try:
-        job, _ = fg.insert(df, write_options=write_options)
+        job = _insert_rows(fg, df, **options)
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Insert failed: {exc}") from exc
 
@@ -775,6 +900,1026 @@ def fg_insert(
         output.info("Materialization job: %s", getattr(job, "name", "?"))
     if output.JSON_MODE:
         output.print_json({"rows": len(df), "feature_group": getattr(fg, "name", name)})
+
+
+def _insert_rows(fg: Any, df: Any, **options: Any) -> Any:
+    """Insert `df` into `fg` in the form each of the SDK's writers takes, and return the materialization job.
+
+    The SDK's Kafka writers take a naive time inside an array or struct value in the local time zone (fastavro) or refuse it (Apache Avro), while PyIceberg takes only the naive times its table declares.
+    A feature group written both ways gets each store written from its own rows.
+    """
+    kafka, iceberg = _insert_paths(fg, options.get("storage"))
+    kafka_rows = _kafka_rows(df) if kafka else None
+    if kafka_rows is None:
+        return fg.insert(df, **options)[0]
+    if not iceberg:
+        return fg.insert(kafka_rows, **options)[0]
+    job, _ = fg.insert(df, **{**options, "storage": "offline"})
+    try:
+        # The offline write has validated these rows already.
+        online = {"storage": "online", "validation_options": {"run_validation": False}}
+        fg.insert(kafka_rows, **{**options, **online})
+    except Exception as exc:
+        raise RuntimeError(
+            f"the offline table was written, but the online write failed: {exc}"
+        ) from exc
+    return job
+
+
+def _insert_paths(fg: Any, storage: str | None) -> tuple[bool, bool]:
+    """Whether the SDK's Python engine writes an insert into `fg` through Kafka, and whether it writes the offline table directly with PyIceberg."""
+    online = bool(getattr(fg, "online_enabled", False)) and storage != "offline"
+    if _fg_type_label(fg) == "external":
+        return online, False
+    if getattr(fg, "stream", False):
+        # Both stores of a stream feature group are fed from its topic.
+        return True, False
+    iceberg = (
+        storage != "online"
+        and str(getattr(fg, "time_travel_format", "")).upper() == "ICEBERG"
+    )
+    return online, iceberg
+
+
+def _kafka_rows(df: Any) -> Any | None:
+    """`df` as the SDK's Kafka writers take it, or None when they take it as it is.
+
+    A naive time inside an array or struct value becomes an aware time in UTC, as the SDK takes a top-level one.
+    Without fastavro, a nullable integer or float column becomes an Arrow column, which yields Python numbers: Apache Avro refuses NumPy scalars.
+    """
+    import pandas as pd  # noqa: PLC0415 - pandas import cost is high
+    from hopsworks_common.core.constants import HAS_FAST_AVRO  # noqa: PLC0415
+
+    converted = {}
+    for name, series in df.items():
+        arrow_type = getattr(series.dtype, "pyarrow_dtype", None)
+        if series.dtype == object:
+            values = series.tolist()
+            if any(_holds_naive_time(value) for value in values):
+                converted[name] = pd.Series(
+                    [_utc_times(value) for value in values],
+                    index=series.index,
+                    dtype=object,
+                )
+        elif arrow_type is not None:
+            # E.g. a struct with a binary field, which reads into an Arrow column.
+            aware = _utc_arrow_type(arrow_type)
+            if aware != arrow_type:
+                converted[name] = series.astype(pd.ArrowDtype(aware))
+        elif not HAS_FAST_AVRO and isinstance(
+            series.array, (pd.arrays.IntegerArray, pd.arrays.FloatingArray)
+        ):
+            import pyarrow as pa  # noqa: PLC0415 - pyarrow import cost is high
+
+            arrow_type = pa.from_numpy_dtype(series.dtype.numpy_dtype)
+            converted[name] = series.astype(pd.ArrowDtype(arrow_type))
+    if not converted:
+        return None
+    rows = df.copy(deep=False)
+    for name, series in converted.items():
+        rows[name] = series
+    return rows
+
+
+def _holds_naive_time(value: Any, nested: bool = False) -> bool:
+    """Whether an array or struct value holds a naive time."""
+    import numpy as np  # noqa: PLC0415 - numpy import cost is high
+
+    if isinstance(value, datetime):
+        return nested and value.tzinfo is None
+    if isinstance(value, dict):
+        return any(_holds_naive_time(item, True) for item in value.values())
+    if isinstance(value, np.ndarray):
+        # The SDK writes an array as its list: a NumPy time array, as an array<timestamp> reads, yields naive datetimes.
+        kind = value.dtype.kind
+        if kind == "M":
+            return _is_numpy_times(value)
+        return kind == "O" and any(
+            _holds_naive_time(item, True) for item in value.tolist()
+        )
+    if isinstance(value, (list, tuple)):
+        return any(_holds_naive_time(item, True) for item in value)
+    return False
+
+
+# The NumPy time units of a day or longer, whose arrays list dates rather than datetimes.
+_NUMPY_DAY_UNITS = ("Y", "M", "W", "D")
+
+
+def _is_numpy_times(value: Any) -> bool:
+    """Whether `value` is a NumPy array of times, which its list holds as naive datetimes."""
+    import numpy as np  # noqa: PLC0415 - numpy import cost is high
+
+    unit = np.datetime_data(value.dtype)[0] if value.dtype.kind == "M" else None
+    return unit is not None and unit not in _NUMPY_DAY_UNITS
+
+
+def _utc_times(value: Any) -> Any:
+    """`value` with each naive time in it, at any depth, taken as UTC."""
+    import numpy as np  # noqa: PLC0415 - numpy import cost is high
+
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, dict):
+        return {key: _utc_times(item) for key, item in value.items()}
+    if isinstance(value, np.ndarray) and _is_numpy_times(value):
+        # A timestamp feature holds microseconds; a nanosecond array's list would hold integers.
+        return [
+            None if time is None else time.replace(tzinfo=timezone.utc)
+            for time in value.astype("datetime64[us]").tolist()
+        ]
+    if isinstance(value, np.ndarray) and value.dtype == object:
+        return [_utc_times(item) for item in value.tolist()]
+    if isinstance(value, (list, tuple)):
+        return [_utc_times(item) for item in value]
+    return value
+
+
+def _utc_arrow_type(arrow_type: Any, nested: bool = False) -> Any:
+    """`arrow_type` with each naive timestamp inside an array, struct or map taken as UTC."""
+    import pyarrow as pa  # noqa: PLC0415 - pyarrow import cost is high
+
+    def utc(field: Any) -> Any:
+        return field.with_type(_utc_arrow_type(field.type, nested=True))
+
+    if pa.types.is_timestamp(arrow_type):
+        aware = nested and arrow_type.tz is None
+        return pa.timestamp(arrow_type.unit, tz="UTC") if aware else arrow_type
+    if pa.types.is_struct(arrow_type):
+        return pa.struct([utc(field) for field in arrow_type])
+    if pa.types.is_map(arrow_type):
+        return pa.map_(
+            utc(arrow_type.key_field),
+            utc(arrow_type.item_field),
+            keys_sorted=arrow_type.keys_sorted,
+        )
+    if pa.types.is_list(arrow_type):
+        return pa.list_(utc(arrow_type.value_field))
+    if pa.types.is_large_list(arrow_type):
+        return pa.large_list(utc(arrow_type.value_field))
+    if pa.types.is_fixed_size_list(arrow_type):
+        return pa.list_(utc(arrow_type.value_field), arrow_type.list_size)
+    return arrow_type
+
+
+def _read_csv(path: str, types: dict[str, str]) -> Any:
+    """Let pandas parse integer-only tables natively when it infers exact signed integers."""
+    import pandas as pd
+    from hopsworks_common import util
+
+    with open(path, "rb") as source:
+        if (
+            types
+            and all(kind in _INTEGER_DTYPES for kind in types.values())
+            and source.seekable()
+        ):
+            # A decimal or missing cell can promote even a BIGINT beyond 2**53
+            # to float. Recover its original spelling (and any implicit index)
+            # from the same file before schema conversion.
+            inferred = pd.read_csv(source, low_memory=False)
+            if (
+                isinstance(inferred.index, pd.RangeIndex)
+                and all(dtype.kind == "i" for dtype in inferred.dtypes)
+                and all(
+                    util._autofix_feature_name(name) in types
+                    for name in inferred.columns
+                )
+            ):
+                return inferred
+            del inferred
+            source.seek(0)
+        return pd.read_csv(source, dtype=str)
+
+
+class _NeedsNumberText(Exception):
+    """Retry a vector import with the original spelling of its numbers."""
+
+
+def _json_records(data: str, types: dict[str, str]) -> Any:
+    """Decode finite float vectors directly when their other fields retain exact values."""
+    vector_types = ("array<float>", "array<double>")
+    if not any(t in vector_types for t in types.values()) or not re.match(
+        r"\s*\[", data
+    ):
+        return json.loads(data, parse_float=_json_float)
+    import numpy as np
+    from hopsworks_common import util
+
+    # Keep the original token for overflows of either declared floating point type.
+    limit = float(np.finfo("float32").max)
+
+    def number(token: str) -> float:
+        value = float(token)
+        if not -limit <= value <= limit:
+            raise _NeedsNumberText
+        return value
+
+    def check_fields(row: dict) -> dict:
+        for name, value in row.items():
+            if value is None or type(value) in (str, int, bool):
+                continue
+            dtype = types.get(util._autofix_feature_name(name))
+            if isinstance(value, float) and dtype in ("float", "double"):
+                continue
+            if isinstance(value, list) and dtype in vector_types:
+                continue
+            raise _NeedsNumberText
+        return row
+
+    try:
+        records = json.loads(data, parse_float=number, object_hook=check_fields)
+    except _NeedsNumberText:
+        pass
+    else:
+        if isinstance(records, list) and all(isinstance(row, dict) for row in records):
+            return records
+        del records
+    return json.loads(data, parse_float=_json_float)
+
+
+def _json_input(file_path: str | None) -> str:
+    """The JSON text of `file_path`, or of standard input when there is no file.
+
+    JSON is UTF-8 on every platform, so Windows does not read it in its ANSI code page.
+    A file may start with a byte order mark. Its suffix selects the compression format.
+    An archive must contain one file.
+
+    Args:
+        file_path: The JSON file, or None for standard input.
+
+    Returns:
+        The text.
+
+    Raises:
+        click.ClickException: If the file cannot be read or decompressed, or the input is not UTF-8.
+    """
+    source = file_path or "Standard input"
+    try:
+        if not file_path:
+            return sys.stdin.read()
+        name = file_path.lower()
+        if name.endswith(".zip"):
+            import zipfile
+
+            with zipfile.ZipFile(file_path) as archive:
+                files = [member for member in archive.infolist() if not member.is_dir()]
+                return archive.read(_single_member(files)).decode("utf-8-sig")
+        if name.endswith((".tar", ".tar.gz", ".tar.bz2", ".tar.xz")):
+            import tarfile
+
+            with tarfile.open(file_path, encoding="utf-8") as archive:
+                files = [member for member in archive if not member.isdir()]
+                member = _single_member(files)
+                if not member.isfile():
+                    raise ValueError("The archived JSON must be a regular file.")
+                with archive.extractfile(member) as stream:
+                    return stream.read().decode("utf-8-sig")
+        if name.endswith(".gz"):
+            from gzip import open as open_text
+        elif name.endswith(".bz2"):
+            from bz2 import open as open_text
+        elif name.endswith(".xz"):
+            from lzma import open as open_text
+        elif name.endswith(".zst"):
+            try:
+                from zstandard import open as open_text
+            except ImportError as exc:
+                raise ValueError("Install zstandard to read .zst files.") from exc
+        else:
+            open_text = open
+
+        with open_text(file_path, "rt", encoding="utf-8-sig", newline="") as stream:
+            return stream.read()
+    except UnicodeDecodeError as exc:
+        raise click.ClickException(f"{source} is not UTF-8 text: {exc}") from exc
+    except Exception as exc:  # noqa: BLE001 - each decompressor raises its own error
+        raise click.ClickException(f"Cannot read {source}: {exc}") from exc
+
+
+def _single_member(files: list) -> Any:
+    if len(files) != 1:
+        raise ValueError(f"Expected one file in the JSON archive, found {len(files)}.")
+    return files[0]
+
+
+def _feature_types(fg: Any) -> dict[str, str]:
+    from hopsworks_common import util
+
+    # A column fills the feature the SDK would match it to: names in lower case, with spaces as underscores.
+    return {
+        util._autofix_feature_name(f.name): str(f.type).lower()
+        for f in fg.columns or []
+    }
+
+
+def _conform_to_schema(
+    df: Any, fg: Any, types: dict[str, str], epoch_unit: str | None = None
+) -> Any:
+    """Type the columns of a CSV or JSON load as the feature group's schema declares them.
+
+    Neither format carries the types a feature group needs: CSV cells are text, and JSON has no timestamps and turns nullable integers and booleans into floats.
+    Columns the schema does not name are left as they are, so the SDK reports them.
+
+    Args:
+        df: The loaded rows.
+        fg: The feature group the rows go into.
+        types: Declared types keyed by the SDK's normalized feature names.
+        epoch_unit: The unit of epoch numbers in time columns; inferred per column when None.
+
+    Returns:
+        The rows, with each schema column converted to its feature type.
+
+    Raises:
+        click.ClickException: If a value cannot be read as its feature's type, or a vector is not of its embedding's dimension.
+    """
+    from hopsworks_common import util
+
+    dimensions = {
+        util._autofix_feature_name(e["name"]): e["dimension"] for e in _embeddings(fg)
+    }
+    for column in df.columns:
+        name = util._autofix_feature_name(str(column))
+        feature_type = types.get(name)
+        if feature_type is None:
+            continue
+        try:
+            df[column] = _as_feature_type(df[column], feature_type, epoch_unit)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise click.ClickException(
+                f"Column '{column}' does not hold {feature_type} values: {exc}"
+            ) from exc
+        _check_dimension(column, df[column], dimensions.get(name))
+    return df
+
+
+def _check_dimension(column: str, vectors: Any, dimension: int | None) -> None:
+    """Refuse a vector whose length is not its embedding's dimension, or that holds a null, since the vector index drops its row."""
+    if dimension is None:
+        return
+    for vector in vectors:
+        if _is_missing(vector):
+            continue
+        if len(vector) != dimension:
+            raise click.ClickException(
+                f"Column '{column}' holds a vector of {len(vector)} values; its embedding takes {dimension}."
+            )
+        # A NumPy vector holds no null; one with a null is a list.
+        if isinstance(vector, list) and any(element is None for element in vector):
+            raise click.ClickException(
+                f"Column '{column}' holds a vector with a null; its embedding takes {dimension} numbers."
+            )
+
+
+_INTEGER_DTYPES = {
+    "bigint": "Int64",
+    "int": "Int32",
+    "smallint": "Int16",
+    "tinyint": "Int8",
+}
+# The range of bigint, the widest integer feature.
+_BIGINT_MIN, _BIGINT_MAX = -(2**63), 2**63 - 1
+_TRUE = {"true", "1", "1.0", "yes"}
+_FALSE = {"false", "0", "0.0", "no"}
+
+
+def _as_feature_type(
+    values: Any, feature_type: str, epoch_unit: str | None = None
+) -> Any:
+    """One column converted to a Hopsworks feature type; types the conversion does not know pass through."""
+    import pandas as pd  # noqa: PLC0415 - pandas import cost is high
+
+    def each(convert: Callable[[Any], Any]) -> list[Any]:
+        return [None if _is_missing(value) else convert(value) for value in values]
+
+    if "binary" in feature_type and re.search(r"[<:,]\s*binary\s*[,>]", feature_type):
+        from hopsworks_common.core.type_systems import (
+            _convert_offline_type_to_pyarrow_type,
+        )
+
+        dtype = _convert_offline_type_to_pyarrow_type(feature_type)
+        times = _NestedTimes()
+        cells = each(
+            lambda value: _decode_binary_fields(
+                json.loads(value, parse_float=_json_float)
+                if isinstance(value, str)
+                else value,
+                dtype,
+                times,
+            )
+        )
+        if times:
+            cells = times.fill(cells, epoch_unit)
+        return pd.Series(cells, dtype=pd.ArrowDtype(dtype), index=values.index)
+    if feature_type in _INTEGER_DTYPES:
+        # Keep integers beyond 2**53 exact; a float intermediate would round them.
+        dtype = _INTEGER_DTYPES[feature_type]
+        if values.dtype == "int64":
+            # A native array is safely range-checked by pandas, including when narrowing.
+            return pd.array(values, dtype=dtype)
+        if pd.api.types.infer_dtype(values, skipna=True) == "string":
+            integers = _string_integers(values, dtype)
+            if integers is not None:
+                return integers
+        return pd.array(each(_exact_int), dtype=dtype)
+    if feature_type in ("double", "float"):
+        dtype = "float64" if feature_type == "double" else "float32"
+        return _float_column(values, dtype)
+    if feature_type == "boolean":
+        return pd.array(each(_boolean), dtype="boolean")
+    if feature_type == "string":
+        return pd.Series(each(_text), index=values.index, dtype=object)
+    if feature_type in ("timestamp", "date"):
+        kind = pd.api.types.infer_dtype(values, skipna=True)
+        if feature_type == "timestamp" and kind == "integer":
+            return _integer_timestamps(values, epoch_unit)
+        if epoch_unit is None and kind == "string":
+            texts = values.astype(object).where(values.notna(), None)
+            return _as_times(texts, feature_type)
+        texts = _timestamp_texts(each(lambda value: value), epoch_unit, feature_type)
+        return _as_times(pd.Series(texts, index=values.index), feature_type)
+    if feature_type.startswith("array<") and feature_type.endswith(">"):
+        element_type = feature_type[len("array<") : -1]
+        rows = each(_array_values)
+        if element_type in _INTEGER_DTYPES:
+            return _integer_arrays(rows, element_type, values.index)
+        native_type = {"string": str, "boolean": bool}.get(element_type)
+        if native_type and all(
+            item is None or type(item) is native_type
+            for row in rows
+            if row is not None
+            for item in row
+        ):
+            return pd.Series(rows, index=values.index, dtype=object)
+        arrays = rows.copy()
+        pending = []
+        for index, row in enumerate(rows):
+            if row is None:
+                continue
+            if element_type in ("float", "double"):
+                vector = _float_vector(row, element_type)
+                if vector is not None:
+                    arrays[index] = vector
+                    continue
+            pending.append(index)
+        if not pending:
+            return _array_column(arrays, element_type, values.index)
+        # One conversion per level also lets temporal inference see every row.
+        flat = [item for index in pending for item in rows[index]]
+        converted = _as_feature_type(
+            pd.Series(flat, dtype=object), element_type, epoch_unit
+        )
+        elements = iter(_python_value(item) for item in converted.tolist())
+        for index in pending:
+            arrays[index] = list(islice(elements, len(rows[index])))
+        return _array_column(arrays, element_type, values.index)
+    return values
+
+
+def _is_missing(value: Any) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, (str, int, list)):
+        return False
+    if isinstance(value, float):
+        return math.isnan(value)
+    import pandas as pd  # noqa: PLC0415 - pandas import cost is high
+
+    return pd.api.types.is_scalar(value) and pd.isna(value)
+
+
+# Element types a list of Python numbers does not carry, as the SDK reads a list of floats as array<double>; with the NumPy type of each.
+_NUMPY_ELEMENTS = {
+    "float": "float32",
+    "int": "int32",
+    "smallint": "int16",
+    "tinyint": "int8",
+}
+
+
+def _decode_binary_fields(
+    value: Any, dtype: Any, times: _NestedTimes, path: tuple = ()
+) -> Any:
+    """Restore binary fields from the octets in a nested CSV cell or JSON record.
+
+    Each time and date is left to `times`, which reads those of one field of the column together.
+    """
+    import pyarrow as pa
+
+    if value is None:
+        return None
+    if pa.types.is_binary(dtype):
+        if isinstance(value, str):  # Older exports wrote valid UTF-8 as text.
+            return value.encode("utf-8")
+        if isinstance(value, bytes):
+            return value
+        if not isinstance(value, list) or not all(type(byte) is int for byte in value):
+            raise ValueError("A binary field must contain a list of octets.")
+        return bytes(value)
+    if pa.types.is_list(dtype):
+        if not isinstance(value, list):
+            raise ValueError("An array field must be a JSON list.")
+        return [
+            _decode_binary_fields(item, dtype.value_type, times, (*path, "[]"))
+            for item in value
+        ]
+    if pa.types.is_struct(dtype):
+        if not isinstance(value, dict):
+            raise ValueError("A struct field must be a JSON object.")
+        if unknown := value.keys() - set(dtype.names):
+            raise ValueError(f"Unknown struct fields: {', '.join(sorted(unknown))}")
+        return {
+            key: _decode_binary_fields(item, dtype.field(key).type, times, (*path, key))
+            for key, item in value.items()
+        }
+    if pa.types.is_map(dtype):
+        pairs = value.items() if isinstance(value, dict) else value
+        return [
+            (
+                _decode_binary_fields(key, dtype.key_type, times, (*path, "{key}")),
+                _decode_binary_fields(item, dtype.item_type, times, (*path, "{value}")),
+            )
+            for key, item in pairs
+        ]
+    if pa.types.is_timestamp(dtype):
+        return times.add(path, "timestamp", value)
+    if pa.types.is_date(dtype):
+        return times.add(path, "date", value)
+    if pa.types.is_decimal(dtype):
+        return Decimal(_written(value))
+    return value
+
+
+class _NestedTimes:
+    """The times and dates inside the nested values of one column, read as a top-level column of their type is.
+
+    The epoch unit is guessed from all the numbers of one field, and text must be ISO 8601.
+    """
+
+    def __init__(self) -> None:
+        self._values: dict[tuple, list[Any]] = {}
+        self._kinds: dict[tuple, str] = {}
+
+    def __bool__(self) -> bool:
+        return bool(self._values)
+
+    def add(self, path: tuple, kind: str, value: Any) -> _TimeSlot:
+        """Hold `value`, a time or date of the field at `path`, and return its place."""
+        values = self._values.setdefault(path, [])
+        self._kinds[path] = kind
+        values.append(value)
+        return _TimeSlot(path, len(values) - 1)
+
+    def fill(self, cells: list[Any], epoch_unit: str | None) -> list[Any]:
+        """`cells` with each held value converted in its place."""
+        import pandas as pd  # noqa: PLC0415 - pandas import cost is high
+
+        converted = {}
+        for path, values in self._values.items():
+            column = _as_feature_type(
+                pd.Series(values, dtype=object), self._kinds[path], epoch_unit
+            )
+            if column.dtype.kind == "M":
+                # As `_python_value` gives each: naive UTC in microseconds, None for NaT.
+                micros = column.dt.floor("us").to_numpy(dtype="datetime64[us]")
+                converted[path] = micros.tolist()
+            else:
+                converted[path] = [_python_value(item) for item in column.tolist()]
+
+        def put(value: Any) -> Any:
+            if isinstance(value, _TimeSlot):
+                return converted[value.path][value.index]
+            if isinstance(value, dict):
+                return {key: put(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [put(item) for item in value]
+            if isinstance(value, tuple):
+                return tuple(put(item) for item in value)
+            return value
+
+        return [put(cell) for cell in cells]
+
+
+class _TimeSlot:
+    """The place of a nested time or date in the values `_NestedTimes` holds."""
+
+    __slots__ = ("index", "path")
+
+    def __init__(self, path: tuple, index: int) -> None:
+        self.path = path
+        self.index = index
+
+
+def _array_values(value: Any) -> list:
+    """Read an array from a JSON row or a CSV cell."""
+    if isinstance(value, list):
+        return value
+    import numpy as np
+
+    if isinstance(value, str):
+        value = json.loads(value, parse_float=_json_float)
+    if isinstance(value, np.ndarray):
+        value = value.tolist()
+    if not isinstance(value, list):
+        raise ValueError(f"{_written(value)} is not an array")
+    return value
+
+
+def _integer_arrays(rows: list[Any], element_type: str, index: Any) -> Any:
+    """Keep integer conversion local to each row, including when a token needs parsing."""
+    import numpy as np
+
+    dtype = _NUMPY_ELEMENTS.get(element_type)
+    high = int(_integer_max(element_type))
+    low = -high - 1
+    for i, row in enumerate(rows):
+        if row is None:
+            continue
+        if not all(
+            item is None or (type(item) is int and low <= item <= high) for item in row
+        ):
+            row = [None if _is_missing(item) else _exact_int(item) for item in row]
+            for item in row:
+                if item is not None and not low <= item <= high:
+                    raise ValueError(f"{item} is out of range for {element_type}")
+        # A nullable row stays a list until the Arrow column is built. Dense rows
+        # can release their parsed Python integers as soon as the NumPy array owns them.
+        rows[i] = np.asarray(row, dtype=dtype) if dtype and None not in row else row
+    return _array_column(rows, element_type, index)
+
+
+def _python_value(element: Any) -> Any:
+    """An array element as the SDK's Avro writers take it: None when missing, and a Python value for a NumPy one, such as the bool of a boolean column.
+
+    A time is a naive datetime in UTC, as the SDK writes a timestamp to an offline table, which holds no time zone.
+    """
+    if element is None or type(element) in (str, int, bool):
+        return element
+    import numpy as np  # noqa: PLC0415 - numpy import cost is high
+    import pandas as pd  # noqa: PLC0415 - pandas import cost is high
+
+    if _is_missing(element):
+        return None
+    if isinstance(element, pd.Timestamp):
+        utc = element.tz_convert("UTC").tz_localize(None) if element.tzinfo else element
+        # A timestamp feature holds microseconds.
+        return utc.floor("us").to_pydatetime()
+    return element.item() if isinstance(element, np.generic) else element
+
+
+def _array_column(arrays: list[Any], element_type: str, index: Any) -> Any:
+    """A column of array values, which the SDK reads as an array of `element_type`.
+
+    Arrays of a type in `_NUMPY_ELEMENTS` are NumPy arrays, as the SDK takes an embedding.
+    A NumPy array holds no null, and the SDK's Avro writers convert none inside a list.
+    So a column where such an array holds a null, or lies inside another array, is an Arrow column of the declared type.
+    """
+    import pandas as pd  # noqa: PLC0415 - pandas import cost is high
+
+    depth, innermost = 0, element_type
+    while innermost.startswith("array<") and innermost.endswith(">"):
+        depth, innermost = depth + 1, innermost[len("array<") : -1]
+    dtype = _NUMPY_ELEMENTS.get(innermost)
+    if dtype is None:
+        return pd.Series(arrays, index=index, dtype=object)
+    if depth == 0 and all(
+        not isinstance(row, list) or None not in row for row in arrays
+    ):
+        import numpy as np
+
+        native = [
+            None if row is None else np.asarray(row, dtype=dtype) for row in arrays
+        ]
+        return pd.Series(native, index=index, dtype=object)
+    import pyarrow as pa  # noqa: PLC0415 - pyarrow import cost is high
+
+    arrow_type = pa.from_numpy_dtype(dtype)
+    for _ in range(depth + 1):
+        arrow_type = pa.list_(arrow_type)
+    column = pa.array(arrays, type=arrow_type)
+    return pd.Series(pd.arrays.ArrowExtensionArray(column), index=index)
+
+
+def _float_vector(value: list[Any], element_type: str) -> Any:
+    """`value` as an array<float> or array<double> value in one NumPy conversion, when it holds only numbers its type holds.
+
+    An embedding of hundreds of elements a row would otherwise take seconds a thousand rows.
+    Other values use the column converter, which also handles missing and invalid elements.
+    """
+    import numpy as np  # noqa: PLC0415 - numpy import cost is high
+
+    if element_type == "double" and all(
+        type(item) is float and math.isfinite(item) for item in value
+    ):
+        return value
+    dtype = {"float": "float32", "double": "float64"}.get(element_type)
+    if dtype is None:
+        return None
+    # Exact types, as a bool is an int, and `_float_in` refuses it.
+    if not all(type(element) in (int, float, _JsonFloat) for element in value):
+        return None
+    try:
+        with np.errstate(over="ignore"):
+            vector = np.asarray(value, dtype=dtype)
+    except OverflowError:
+        return None
+    if not np.isfinite(vector).all():
+        return None
+    return vector if element_type == "float" else vector.tolist()
+
+
+def _as_times(texts: Any, feature_type: str) -> Any:
+    """ISO 8601 texts as timestamps, or as the calendar days they name.
+
+    A timestamp without an offset is in UTC, as the SDK takes one, and one with an offset keeps its instant, whatever the other rows hold.
+    A date is the day each value names, in its own offset.
+    """
+    import pandas as pd  # noqa: PLC0415 - pandas import cost is high
+
+    # Other formats are refused: pandas would read 01/02/2024 by guessing which is the day.
+    for text in texts:
+        if text is not None and not _ISO8601.fullmatch(text):
+            raise ValueError(f"{text!r} is not an ISO 8601 timestamp")
+    if feature_type == "date":
+        days = [None if t is None else pd.Timestamp(t).date() for t in texts]
+        return pd.Series(days, index=texts.index, dtype=object)
+    # Each value on its own: pandas 2 reads one format from the first row, and its "ISO8601" format gives a naive value the first row's offset.
+    mixed = {"format": "mixed"} if int(pd.__version__.split(".")[0]) >= 2 else {}
+    return pd.to_datetime(texts, utc=True, **mixed).dt.tz_localize(None)
+
+
+class _JsonFloat(float):
+    """A JSON number with a fraction or an exponent, which also keeps the digits it was written with.
+
+    A float holds 53 bits, so `9007199254740993.0` would otherwise reach an integer feature as 9007199254740992.
+    """
+
+    __slots__ = ("text",)
+    text: str
+
+
+def _json_float(text: str) -> float:
+    number = float(text)
+    # Canonical tokens already round-trip through _written without other storage.
+    if str(number) == text:
+        return number
+    exact = _JsonFloat(number)
+    exact.text = text
+    return exact
+
+
+def _written(value: Any) -> str:
+    """A value as it was written: a JSON number with its own digits."""
+    return getattr(value, "text", None) or str(value)
+
+
+def _string_integers(values: Any, dtype: str) -> Any:
+    """Parse a column of signed integer tokens in bulk without a float intermediate."""
+    import numpy as np
+    import pandas as pd
+
+    missing = values.isna().to_numpy()
+    tokens = values.to_numpy()
+    present = tokens[~missing] if missing.any() else tokens
+    try:
+        numbers = pd.to_numeric(present)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    # Decimal/exponent tokens and out-of-range numbers require their original digits.
+    if numbers.dtype.kind not in "iu":
+        return None
+    bounds = np.iinfo(dtype.lower())
+    if numbers.size and (
+        int(numbers.min()) < bounds.min or int(numbers.max()) > bounds.max
+    ):
+        return None
+    if missing.any():
+        data = np.zeros(len(tokens), dtype=bounds.dtype)
+        data[~missing] = numbers
+    else:
+        data = numbers.astype(bounds.dtype, copy=False)
+    return pd.arrays.IntegerArray(data, missing)
+
+
+def _exact_int(value: Any) -> int:
+    """An integer feature's value: an integer, or a whole number written as a JSON number or as text."""
+    if isinstance(value, bool):
+        raise ValueError(f"{value} is not a number")
+    if isinstance(value, int):
+        return value
+    text = _written(value).strip()
+    digits = text[1:] if text.startswith(("-", "+")) else text
+    if len(digits) <= 18 and digits.isdecimal():
+        return int(text)
+    if not _NUMBER.fullmatch(text):
+        raise ValueError(f"{text!r} is not a number")
+    exact = Decimal(text)
+    if exact != exact.to_integral_value():
+        raise ValueError(f"{text} is not a whole number")
+    # Before `int`, which would spend minutes on an exponent such as 1e999999999.
+    if not _BIGINT_MIN <= exact <= _BIGINT_MAX:
+        raise ValueError(f"{text} is out of range for an integer feature")
+    return int(exact)
+
+
+_INFINITIES = {"inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"}
+
+
+def _float_column(values: Any, dtype: str) -> Any:
+    """Cast a numeric column in bulk, checking overflow against the original tokens."""
+    import numpy as np
+    import pandas as pd
+
+    kind = pd.api.types.infer_dtype(values, skipna=True)
+    if kind in ("integer", "floating", "mixed-integer-float", "string", "empty"):
+        try:
+            with np.errstate(over="ignore"):
+                numbers = values.to_numpy(dtype=dtype, na_value=np.nan)
+        except (ValueError, TypeError, OverflowError):
+            pass  # The scalar check identifies the invalid value below.
+        else:
+            infinite = np.isinf(numbers)
+            if infinite.any():
+                for value in values.to_numpy()[infinite]:
+                    # An explicit infinity is valid. Only overflow of a finite token is an error.
+                    text = _written(value)
+                    if text.strip().lower() in _INFINITIES:
+                        continue
+                    if Decimal(text).is_finite():
+                        raise ValueError(f"{text} is out of range for {dtype}")
+            return pd.Series(numbers, index=values.index)
+    convert = _float_in(dtype)
+    numbers = [None if _is_missing(value) else convert(value) for value in values]
+    return pd.Series(numbers, index=values.index, dtype=dtype)
+
+
+def _float_in(dtype: str) -> Callable[[Any], float]:
+    """`float`, refusing a finite value that `dtype` cannot hold rather than storing it as infinity."""
+    import numpy as np  # noqa: PLC0415 - numpy import cost is high
+
+    def convert(value: Any) -> float:
+        if isinstance(value, bool):
+            raise ValueError(f"{value} is not a number")
+        number = float(value)
+        with np.errstate(over="ignore"):
+            held = np.dtype(dtype).type(number)
+        if np.isinf(held) and Decimal(_written(value)).is_finite():
+            raise ValueError(f"{_written(value)} is out of range for {dtype}")
+        return number
+
+    return convert
+
+
+def _text(value: Any) -> str:
+    """A string feature's value: text, or a number as it was written."""
+    if isinstance(value, (bool, dict, list)):
+        raise ValueError(f"{json.dumps(value)} is not text")
+    return _written(value)
+
+
+def _boolean(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        # By the digits written, which a float may have rounded to 0 or 1.
+        number = Decimal(_written(value))
+        if number in (0, 1):
+            return number == 1
+        raise ValueError(f"{_written(value)} is not a boolean")
+    text = str(value).strip().lower()
+    if text in _TRUE:
+        return True
+    if text in _FALSE:
+        return False
+    raise ValueError(f"{value!r} is not a boolean")
+
+
+# ISO 8601 as pandas reads it: a year, a month or a day (2024, 2024-01, 2024-01-02, 20240102), or a day and a time from the hour on (2024-01-02T12, 2024-01-02 12:34:56.789, 20240102T123456) with an optional offset.
+_ISO8601 = re.compile(
+    r"\d{4}(-\d{2}(-\d{2})?)?|\d{8}"
+    r"|(\d{4}-\d{2}-\d{2}[T ]\d{2}(:\d{2}(:\d{2}(\.\d+)?)?)?"
+    r"|\d{8}T\d{2}(\d{2}(\d{2}(\.\d+)?)?)?)"
+    r"(Z|[+-]\d{2}(:?\d{2})?)?"
+)
+# A decimal number as text: an integer, a fraction or an exponent.
+_NUMBER = re.compile(r"[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?")
+
+
+_EPOCH = datetime(1970, 1, 1)
+
+
+def _nanoseconds_since_epoch(moment: datetime) -> int:
+    return (moment - _EPOCH) // timedelta(microseconds=1) * 1000
+
+
+# The times a datetime holds, the years 1 to 9999, in nanoseconds since the epoch; pandas holds only 1677 to 2262.
+_DATETIME_RANGE = (
+    _nanoseconds_since_epoch(datetime.min),
+    _nanoseconds_since_epoch(datetime.max),
+)
+
+
+def _all_within(numbers: Any, scale: int, bounds: tuple[int, int]) -> bool:
+    """Whether each epoch number, in the unit of `scale` nanoseconds, is a time within `bounds`."""
+    lowest, highest = bounds
+    return all(lowest <= number * scale <= highest for number in numbers)
+
+
+def _guessed_scale(numbers: list[Decimal] | tuple[int, int]) -> int:
+    """The unit of a column's epoch numbers, in nanoseconds, as `pandas.read_json` guesses it: the first unit in which pandas can hold every one.
+
+    So epoch seconds read as seconds, and the epoch milliseconds a JSON export writes read back exactly, being too large to be seconds, except for times within about 106 days of 1970, which only `--epoch-unit` tells apart.
+
+    Raises:
+        ValueError: No unit fits, or the numbers also fit as milliseconds after 2262 or before 1677, as a JSON export writes 9999-12-31, which pandas would read as a finer unit near 1970.
+    """
+    import pandas as pd  # noqa: PLC0415 - pandas import cost is high
+
+    pandas_range = (pd.Timestamp.min.value, pd.Timestamp.max.value)
+    scale = next(
+        (s for s in _EPOCH_UNITS.values() if _all_within(numbers, s, pandas_range)),
+        None,
+    )
+    if scale is None:
+        raise ValueError("its epoch numbers are out of range for a timestamp")
+    milliseconds = _EPOCH_UNITS["ms"]
+    if scale < milliseconds and _all_within(numbers, milliseconds, _DATETIME_RANGE):
+        raise ValueError(
+            "its epoch numbers are milliseconds after 2262 or before 1677, "
+            "or a finer unit near 1970; give the unit with --epoch-unit"
+        )
+    return scale
+
+
+def _integer_timestamps(values: Any, unit: str | None) -> Any:
+    """Convert integral epoch ticks without an intermediate float or ISO string."""
+    import numpy as np
+    import pandas as pd
+
+    present = values.dropna()
+    bounds = (int(present.min()), int(present.max()))
+    scale = _EPOCH_UNITS[unit] if unit else _guessed_scale(bounds)
+    if not _all_within(bounds, scale, (pd.Timestamp.min.value, pd.Timestamp.max.value)):
+        raise ValueError(
+            "its epoch numbers are out of range for a timestamp, which holds the years 1677 to 2262"
+        )
+    # Multiply only the present values so the NaT sentinel and exact ticks survive.
+    ticks = np.full(len(values), pd.NaT.value, dtype="int64")
+    ticks[values.notna()] = present.to_numpy(dtype="int64") * scale
+    return pd.Series(ticks.view("datetime64[ns]"), index=values.index)
+
+
+def _epoch_text(nanoseconds: int) -> str:
+    """The ISO 8601 text of the time `nanoseconds` after the epoch, with every digit of its fraction."""
+    seconds, fraction = divmod(nanoseconds, 10**9)
+    text = (_EPOCH + timedelta(seconds=seconds)).isoformat()
+    return f"{text}.{fraction:09d}" if fraction else text
+
+
+def _epoch_number(value: Any, unit: str | None) -> Decimal | None:
+    """A time cell's epoch number, with its written digits, or None for a cell that is not one.
+
+    A JSON number is one; text, such as a CSV cell, is one only when `unit` is given, since `2000` is also the year 2000.
+    """
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return Decimal(_written(value))
+    if unit and isinstance(value, str) and _NUMBER.fullmatch(value.strip()):
+        return Decimal(value.strip())
+    return None
+
+
+def _timestamp_texts(
+    values: list[Any], unit: str | None = None, feature_type: str = "timestamp"
+) -> list[str | None]:
+    """The timestamps of a column as ISO 8601 text, None where one is missing.
+
+    The epoch numbers of a column are read in `unit`, or without one in the unit `_guessed_scale` finds.
+    Numbers are converted with their written digits, so a fraction of a millisecond is not rounded.
+    A date column holds the days of the years 1 to 9999, and a timestamp column only the times pandas holds.
+    """
+    import pandas as pd  # noqa: PLC0415 - pandas import cost is high
+
+    numbers = {
+        index: number
+        for index, value in enumerate(values)
+        if (number := _epoch_number(value, unit)) is not None
+    }
+    scale = _EPOCH_UNITS[unit] if unit else _guessed_scale(list(numbers.values()))
+    if feature_type == "date":
+        bounds, years = _DATETIME_RANGE, "1 to 9999"
+    else:
+        bounds, years = (pd.Timestamp.min.value, pd.Timestamp.max.value), "1677 to 2262"
+    if not _all_within(numbers.values(), scale, bounds):
+        raise ValueError(
+            f"its epoch numbers are out of range for a {feature_type}, which holds the years {years}"
+        )
+    texts: list[str | None] = []
+    for index, value in enumerate(values):
+        if index in numbers:
+            nanoseconds = int((numbers[index] * scale).to_integral_value())
+            texts.append(_epoch_text(nanoseconds))
+        else:
+            texts.append(None if value is None else str(value))
+    return texts
 
 
 @fg_group.command("derive")
@@ -817,9 +1962,11 @@ def fg_derive(
         online: Whether to enable online storage.
         description: Free-form description.
     """
+    # The parents come from the store `hops fg --featurestore` names; the derived group goes in the project's own.
     fs = session.get_feature_store(ctx)
+    source = _source_store(ctx)
     try:
-        base = versions.feature_group(fs, base_fg, None)
+        base = versions.feature_group(source, base_fg, None)
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Base FG '{base_fg}' not found: {exc}") from exc
     if base is None:
@@ -830,7 +1977,7 @@ def fg_derive(
     for raw in joins:
         spec = _parse_join(raw)
         try:
-            other = versions.feature_group(fs, spec.fg_name, spec.version)
+            other = versions.feature_group(source, spec.fg_name, spec.version)
         except Exception as exc:  # noqa: BLE001
             raise click.ClickException(
                 f"Joined FG '{spec.fg_name}' not found: {exc}"
@@ -856,7 +2003,7 @@ def fg_derive(
             online_enabled=online,
             parents=parents,
         )
-        fg.insert(query.read())
+        _insert_rows(fg, query.read())
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Could not derive feature group: {exc}") from exc
 
@@ -920,6 +2067,12 @@ def fg_append_features(
     help="Also delete the feature views that depend on this feature group, along with "
     "their training data.",
 )
+@click.option(
+    "--keep-data",
+    is_flag=True,
+    help="Keep the offline data the feature group stores on its S3, GCS or Glue data "
+    "source. Needs Hopsworks 5.3 or later.",
+)
 @click.pass_context
 def fg_delete(
     ctx: click.Context,
@@ -928,6 +2081,7 @@ def fg_delete(
     yes: bool,
     force: bool,
     delete_feature_views: bool,
+    keep_data: bool,
 ) -> None:
     """Delete a feature group and all its data.
 
@@ -938,6 +2092,7 @@ def fg_delete(
         yes: Skip confirmation when True.
         force: Delete even if feature views depend on it, leaving them in place.
         delete_feature_views: Also delete the dependent feature views and their training data.
+        keep_data: Keep the offline data on the feature group's S3, GCS or Glue data source.
     """
     fg = _get_fg(ctx, name, version, exact=True)
     if not yes and not output.JSON_MODE:
@@ -955,6 +2110,11 @@ def fg_delete(
                 "This removes its metadata and any online rows; the external "
                 "table is left untouched."
             )
+        elif keep_data:
+            wipes = (
+                "This removes its metadata and online data; its offline data on "
+                "the data source is kept."
+            )
         else:
             wipes = "This wipes all offline and online data."
         click.confirm(
@@ -963,7 +2123,11 @@ def fg_delete(
             abort=True,
         )
     try:
-        fg.delete(force=force, delete_feature_views=delete_feature_views)
+        fg.delete(
+            force=force,
+            delete_feature_views=delete_feature_views,
+            delete_data=not keep_data,
+        )
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Delete failed: {exc}") from exc
     output.success("✓ Deleted feature group %s", name)
@@ -1278,13 +2442,13 @@ def _truncate_cell(value: Any, width: int = 60) -> str:
     )
     if is_seq:
         try:
-            seq = list(value)
+            size = len(value)
+            head = ", ".join(str(x)[:12] for x in islice(value, 3))
         except TypeError:
-            seq = None
-        if seq is not None:
-            head = ", ".join(str(x)[:12] for x in seq[:3])
-            tail = ", …" if len(seq) > 3 else ""
-            return f"[len={len(seq)}] {head}{tail}"
+            pass  # A zero-dimensional array displays as a scalar.
+        else:
+            tail = ", …" if size > 3 else ""
+            return f"[len={size}] {head}{tail}"
     text = str(value)
     return text if len(text) <= width else text[: width - 1] + "…"
 
@@ -1309,39 +2473,73 @@ def _build_features(spec: str | None) -> list[Any]:
     """Parse ``--features`` into a list of SDK ``Feature`` objects.
 
     Args:
-        spec: ``name:type`` pairs separated by commas, or None.
+        spec: ``name:type[:description]`` items separated by commas, or None.
+            A comma or colon inside a type's brackets, as in ``map<string,string>``, ``decimal(10,2)`` or ``struct<a:int>``, belongs to the type.
+            A description runs to the next comma, so it may hold colons but no comma.
 
     Returns:
         A list of ``hsfs.feature.Feature`` instances.
+
+    Raises:
+        click.BadParameter: An item has no type, or its type's brackets are not closed.
     """
     if not spec:
         return []
     from hsfs.feature import Feature  # noqa: PLC0415
 
     out = []
-    for item in spec.split(","):
-        item = item.strip()
-        if not item:
-            continue
-        if ":" not in item:
+    rest = spec.lstrip(", ")
+    while rest:
+        name, colon, rest = rest.partition(":")
+        dtype = ""
+        if colon and "," not in name:
+            dtype, rest = _leading_type(rest)
+        if not dtype.strip():
             raise click.BadParameter(
-                f"Feature '{item}' must be 'name:type[:description]'.",
+                f"Feature '{name.split(',')[0].strip()}' must be 'name:type[:description]'.",
                 param_hint="--features",
             )
-        # name:type[:description]; the description (optional) is everything
-        # after the second colon, so it may contain colons but not a comma,
-        # which separates items. CLI-expressible types carry no inner colon.
-        col, dtype, *desc = item.split(":", 2)
-        description = desc[0].strip() if desc else None
-        out.append(Feature(col.strip(), dtype.strip(), description=description or None))
+        description = None
+        if rest.startswith(":"):
+            description, _, rest = rest[1:].partition(",")
+        out.append(
+            Feature(
+                name.strip(),
+                dtype.strip(),
+                description=(description or "").strip() or None,
+            )
+        )
+        rest = rest.lstrip(", ")
     return out
+
+
+def _leading_type(text: str) -> tuple[str, str]:
+    """The type that starts `text`, up to a comma or colon outside its brackets, and the text after it."""
+    depth, end = 0, len(text)
+    for index, char in enumerate(text):
+        if char in "<(":
+            depth += 1
+        elif char in ">)":
+            depth -= 1
+        elif char in ",:" and depth == 0:
+            end = index
+            break
+        if depth < 0:
+            end = index + 1
+            break
+    if depth:
+        raise click.BadParameter(
+            f"Type '{text[:end].strip()}' does not match its brackets.",
+            param_hint="--features",
+        )
+    return text[:end], text[end:]
 
 
 def _build_embedding(spec: str) -> tuple[Any, Any]:
     """Parse ``--embedding`` into an ``(EmbeddingIndex, Feature)`` pair.
 
     Args:
-        spec: ``col:dim[:metric]`` where metric defaults to ``cosine``.
+        spec: ``col:dim[:metric]``, where metric is ``l2_norm``, ``cosine`` (the default) or ``dot_product``.
 
     Returns:
         Tuple of the EmbeddingIndex to attach to the FG and the array feature.
@@ -1358,13 +2556,21 @@ def _build_embedding(spec: str) -> tuple[Any, Any]:
     except ValueError as exc:
         raise click.BadParameter(f"Embedding dim must be int: {exc}") from exc
     metric = parts[2].strip() if len(parts) >= 3 else "cosine"
-    from hsfs.embedding import EmbeddingFeature, EmbeddingIndex  # noqa: PLC0415
+    from hsfs.embedding import EmbeddingIndex, SimilarityFunctionType  # noqa: PLC0415
     from hsfs.feature import Feature  # noqa: PLC0415
 
-    index = EmbeddingIndex()
-    index.add_embedding(
-        EmbeddingFeature(name=col, dimension=dim, similarity_function_type=metric)
+    metrics = (
+        SimilarityFunctionType.L2,
+        SimilarityFunctionType.COSINE,
+        SimilarityFunctionType.DOT_PRODUCT,
     )
+    if metric not in metrics:
+        raise click.BadParameter(
+            f"Embedding metric must be one of {', '.join(metrics)}, got '{metric}'.",
+            param_hint="--embedding",
+        )
+    index = EmbeddingIndex()
+    index.add_embedding(col, dim, similarity_function_type=metric)
     feature = Feature(col, "array<float>")
     return index, feature
 
@@ -1373,7 +2579,8 @@ def _generate_dataframe(fg: Any, n: int) -> Any:
     """Build a synthetic DataFrame matching the feature group schema.
 
     Values are drawn from simple distributions keyed by the declared SDK type
-    so that an ``insert`` smoke-test does not require real data.
+    so that an ``insert`` smoke-test does not require real data, and each column
+    is converted to its declared type as the rows of a file are.
 
     Args:
         fg: Feature group with a populated ``features`` list.
@@ -1384,19 +2591,39 @@ def _generate_dataframe(fg: Any, n: int) -> Any:
     """
     import pandas as pd  # noqa: PLC0415
 
-    data: dict[str, list[Any]] = {}
+    dimensions = {e["name"]: e["dimension"] for e in _embeddings(fg)}
+    data: dict[str, Any] = {}
     for feat in getattr(fg, "features", []) or []:
         name = getattr(feat, "name", None)
         if not name:
             continue
         dtype = str(getattr(feat, "type", "") or "").lower()
-        data[name] = [_synth_value(dtype, i) for i in range(n)]
+        if dtype in _INTEGER_DTYPES:
+            import numpy as np
+
+            numbers = np.arange(n, dtype="int64") % _integer_max(dtype) + 1
+            data[name] = pd.array(numbers, dtype=_INTEGER_DTYPES[dtype])
+            continue
+        size = dimensions.get(name, 3)
+        values = [_synth_value(dtype, i, size) for i in range(n)]
+        data[name] = _as_feature_type(pd.Series(values, dtype=object), dtype)
     return pd.DataFrame(data)
 
 
-def _synth_value(dtype: str, i: int) -> Any:
-    if "bigint" in dtype or dtype.startswith("int"):
-        return i + 1
+@cache
+def _integer_max(dtype: str) -> int:
+    import numpy as np
+
+    return np.iinfo(_INTEGER_DTYPES[dtype].lower()).max
+
+
+def _synth_value(dtype: str, i: int, size: int = 3) -> Any:
+    """A synthetic value of `dtype`; an array holds `size` elements."""
+    if dtype.startswith("array<"):
+        element_type = dtype[len("array<") : -1]
+        return [_synth_value(element_type, i) for _ in range(size)]
+    if dtype in _INTEGER_DTYPES:
+        return i % _integer_max(dtype) + 1
     if "double" in dtype or "float" in dtype:
         return round(random.random() * 100, 2)  # noqa: S311 - synthetic data only
     if "bool" in dtype:

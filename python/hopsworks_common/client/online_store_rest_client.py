@@ -16,11 +16,13 @@
 
 from __future__ import annotations
 
+import contextlib
+import http.client
 import logging
 import math
 import threading
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from warnings import warn
 
 import requests
@@ -30,7 +32,11 @@ from furl import furl
 from hopsworks_apigen import also_available_as
 from hopsworks_common import client
 from hopsworks_common.client.exceptions import FeatureStoreException
-from hopsworks_common.core import variable_api
+from hopsworks_common.core import native, variable_api
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
 
 
 _logger = logging.getLogger(__name__)
@@ -204,6 +210,8 @@ class OnlineStoreRestClientSingleton:
             raise ValueError(
                 "optional_config must be a dictionary. See documentation for allowed keys and values."
             )
+        # None while the configuration changes and a new token once it is complete, so that a native client built from a configuration half-way is not used (`_native_client`).
+        self._native_configuration = None
         if _logger.isEnabledFor(logging.DEBUG):
             _logger.debug("Optional Config: %s", optional_config)
         if not use_current_config:
@@ -259,6 +267,9 @@ class OnlineStoreRestClientSingleton:
         self._setup_pool()
         # The auth object rewrites a request's headers; urllib3 is handed the result instead, worked out once rather than per call.
         self._auth_header_cache = self._auth_headers()
+        # Built from this configuration on first use, and again after it changes.
+        self._native = None
+        self._native_configuration = object()
 
         assert self._pool is not None, "Online Store REST Client failed to initialise."
         assert self._auth is not None, (
@@ -375,6 +386,7 @@ class OnlineStoreRestClientSingleton:
             "block": False,
         }
         proxy = self._environment_proxy()
+        self._proxied = bool(proxy)
         if proxy:
             # The URL itself is not logged: a proxy URL commonly carries user:password@host, and this would be the one place that puts it in a log file.
             _logger.debug("Sending online store requests through a proxy")
@@ -387,6 +399,53 @@ class OnlineStoreRestClientSingleton:
             # Closes the idle keep-alive sockets now rather than when the pool is collected.
             # A read still using one of them finishes on it.
             previous.clear()
+
+    def _native_client(self) -> Any | None:
+        """The hopsworks-native client for this configuration, or `None` to send requests through urllib3.
+
+        `None` when hopsworks-native is not installed or is turned off, when requests go through a proxy, which the native client does not support, when certificates are verified against the platform's trust store rather than a configured CA file, as the native client would trust its own bundled roots instead, and when the native client cannot take the CA file.
+        """
+        hopsworks_native = native._module("read")
+        if hopsworks_native is None or self._proxied:
+            return None
+        # Plain HTTP verifies nothing, so a CA file left in the configuration is never read.
+        verify = bool(self._current_config[self.USE_SSL]) and bool(
+            self._current_config[self.VERIFY_CERTS]
+        )
+        ca_certs = self._current_config.get(self.CA_CERTS) if verify else None
+        if verify and not ca_certs:
+            return None
+        if self._native is not None:
+            return self._native or None
+        # All of one configuration, read before the CA file, which a reset may replace meanwhile.
+        configuration = self._native_configuration
+        if configuration is None:
+            # A reset is under way: urllib3 sends this request.
+            return None
+        arguments = (
+            self._base_url.url,
+            list(self._auth_header_cache.items()),
+            verify,
+        )
+        timeout, max_connections = self._timeout_seconds, self._max_connections
+        ca_pem = None
+        if ca_certs:
+            with open(ca_certs, "rb") as f:
+                ca_pem = f.read()
+        try:
+            with native._bug_report("read"):
+                client = hopsworks_native.RestClient(
+                    *arguments, ca_pem, timeout, max_connections
+                )
+        except ValueError as e:
+            # A CA file urllib3 reads and the native client does not, such as OpenSSL's TRUSTED CERTIFICATE blocks.
+            _logger.debug("Reading through urllib3: %s", e)
+            client = False
+        if configuration is not self._native_configuration:
+            # The configuration changed while the client was built from it, perhaps half-way: urllib3 sends this request.
+            return None
+        self._native = client
+        return client or None
 
     @staticmethod
     def _proxy_auth_headers(proxy: str) -> dict[str, str] | None:
@@ -453,11 +512,33 @@ class OnlineStoreRestClientSingleton:
         data: str | None = None,
         timeout: float | None = None,
     ) -> requests.Response:
-        # The clock starts before anything this call does, because all of it is time the caller is waiting: admission, preparing the request, the round trip, and reading the body off the socket.
-        started = time.monotonic()
+        with self._admission(timeout) as (remaining, deadline, whole_call):
+            url = self._endpoint_url(path_params)
+            if _logger.isEnabledFor(logging.DEBUG):
+                _logger.debug(f"Sending {method} request to {url}.")
+                _logger.debug(f"Provided Data: {data}")
+                _logger.debug(f"Provided Headers: {headers}")
+            return self._send_through_pool(
+                method, url, headers, data, remaining, deadline, whole_call
+            )
+
+    @contextlib.contextmanager
+    def _admission(
+        self, timeout: float | None, started: float | None = None
+    ) -> Iterator[tuple[Callable[[], float], float, bool]]:
+        """Hold one of the `max_connections` connection slots for a call, the urllib3 one or hopsworks-native's.
+
+        Yields a function giving the seconds left of the call's deadline, the deadline, and whether the deadline bounds the whole call.
+        A caller's timeout bounds the whole call; the configured default keeps the meaning it had under Requests, a bound on each connection attempt and each socket read, so a large batch whose reads each arrive in time still succeeds however long it takes in total.
+
+        Raises:
+            _OnlineStoreTimeout: No slot became free within the deadline.
+        """
+        # The clock starts before anything the call does, because all of it is time the caller is waiting: admission, preparing the request, the round trip, and reading the body off the socket.
+        # A caller that prepared the request before asking for a slot passes the time it started.
+        if started is None:
+            started = time.monotonic()
         deadline = self._resolve_timeout(timeout)
-        # A caller's timeout bounds the whole call.
-        # The configured default keeps the meaning it had under Requests, a bound on each connection attempt and each socket read, so a large batch whose reads each arrive in time still succeeds however long it takes in total.
         whole_call = timeout is not None
 
         def remaining() -> float:
@@ -476,14 +557,7 @@ class OnlineStoreRestClientSingleton:
                 "configuration, or lower the number of concurrent reads."
             )
         try:
-            url = self._endpoint_url(path_params)
-            if _logger.isEnabledFor(logging.DEBUG):
-                _logger.debug(f"Sending {method} request to {url}.")
-                _logger.debug(f"Provided Data: {data}")
-                _logger.debug(f"Provided Headers: {headers}")
-            return self._send_through_pool(
-                method, url, headers, data, remaining, deadline, whole_call
-            )
+            yield remaining, deadline, whole_call
         finally:
             slots.release()
 
@@ -522,6 +596,30 @@ class OnlineStoreRestClientSingleton:
         response.reason = getattr(raw, "reason", None)
         response.headers.update(raw.headers)
         response.url = url
+        response.encoding = "utf-8"
+        response._content = content
+        response._content_consumed = True
+        return response
+
+    def _native_response(
+        self,
+        path_params: list[str],
+        status: int,
+        content: bytes,
+        headers: list[tuple[str, str]] = (),
+        reason: str | None = None,
+    ) -> requests.Response:
+        """The `requests.Response` `_send_request` returns for a response hopsworks-native got, so that callers raise the same error for it.
+
+        `reason` is the phrase of the server's status line; without it, the standard phrase of `status`.
+        """
+        response = requests.Response()
+        response.status_code = status
+        response.reason = (
+            reason if reason is not None else http.client.responses.get(status)
+        )
+        response.headers.update(headers)
+        response.url = self._endpoint_url(path_params)
         response.encoding = "utf-8"
         response._content = content
         response._content_consumed = True

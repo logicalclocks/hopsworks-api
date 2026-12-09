@@ -15,6 +15,9 @@ key, event time) and let the user pick.
 - {name: telco_customers, kind: feature_group, version: 1, grain: one row per customer, event_time: snapshot_date, status: present}
 ```
 
+A feature group in a feature store shared with the project also records that store, as `feature_store: <store>`.
+Read it with `hops fg --featurestore <store>` and, in pipeline code, through `project.get_feature_store("<store>")`.
+
 The data phase checks it exists, has rows (`hops fg preview <name> --n 5`, a
 bounded read) and that its key and event time match the declared grain.
 
@@ -40,11 +43,12 @@ into, so the data phase offers two ways, in this order:
   ```bash
   ( read -rsp 'Snowflake password: ' HOPSWORKS_DS_SNOWFLAKE_PASSWORD; echo
     export HOPSWORKS_DS_SNOWFLAKE_PASSWORD
-    hops datasource create snowflake acme_snowflake --url ... --user ... --database ... )
+    hops datasource create snowflake acme_snowflake --url "https://ACCOUNT.snowflakecomputing.com" --user USER \
+      --database DATABASE --schema SCHEMA --warehouse WAREHOUSE )
   ```
 
   One `read -rsp` per secret the chosen mode needs. Tell the user not to run it
-  with Claude Code's `!` prefix, which puts the command and its output into the
+  with the agent's `!` prefix (Claude Code and GitHub Copilot both have one), which puts the command and its output into the
   conversation, and not to use `--password -` at a terminal, which echoes what
   is typed.
 - The user writes the secret to a file outside the repository (`chmod 600`),
@@ -70,12 +74,14 @@ index must be loaded, or the source is an API with no table to mount.
 | --- | --- | --- | --- |
 | adls | Azure Data Lake Storage | `--account-name`, `--generation`, `--directory-id`, `--application-id` | `--service-credential` (`HOPSWORKS_DS_ADLS_SERVICE_CREDENTIAL`) |
 | bigquery | Google BigQuery | `--parent-project`, `--key-path` | none; the key file is uploaded to HopsFS first |
+| confluence | Confluence Cloud or Data Center spaces, mirrored into a Delta feature group by `hops datasource sync --space`; Cloud also needs `--username` | `--deployment`, `--url` | `--token` (`HOPSWORKS_DS_CONFLUENCE_TOKEN`) |
 | crm | CRM and analytics APIs | `--crm-type` | `--api-key`, `--password`, `--dev-token`, `--refresh-token`, `--private-app-password`, `--client-secret` (`HOPSWORKS_DS_CRM_<OPTION>`) |
 | elasticsearch | Elasticsearch | `--host` | `--password`, `--api-key`, `--truststore-password` (`HOPSWORKS_DS_ELASTICSEARCH_<OPTION>`) |
 | gcs | Google Cloud Storage | `--bucket`, `--key-path` | `--encryption-key` (`HOPSWORKS_DS_GCS_ENCRYPTION_KEY`) |
 | glue | AWS Glue Data Catalog | `--database`, `--region` | `--secret-key`, `--session-token` (`HOPSWORKS_DS_GLUE_<OPTION>`) |
 | gmail | A Gmail mailbox, upserted into a Delta feature group by `hops datasource sync` | `--mailbox`, `--auth-type` | `--client-secret`, `--refresh-token` (`HOPSWORKS_DS_GMAIL_<OPTION>`) |
 | outlook | An Outlook mailbox read through Microsoft Graph, upserted into a Delta feature group by `hops datasource sync` | `--mailbox`, `--auth-type`, `--client-id` | `--client-secret`, `--refresh-token` (`HOPSWORKS_DS_OUTLOOK_<OPTION>`) |
+| google-drive | A Google Drive folder, copied into a dataset by `hops datasource ingest-files` rather than mounted; `--key-file` (uploaded for you) or `--key-path` too | `--folder-id` | none; the service-account key is a file |
 | google-sheets | Google Sheets | `--key-path` | none; the key file is uploaded to HopsFS first |
 | hopsfs | A dataset in this project | `--dataset` | none |
 | hopsworks | Feature groups of a project on another Hopsworks cluster | `--host`, `--project` | `--api-key` (`HOPSWORKS_DS_HOPSWORKS_API_KEY`) |
@@ -85,8 +91,9 @@ index must be loaded, or the source is an API with no table to mount.
 | opensearch | OpenSearch | `--host`, `--port` | `--password`, `--truststore-password` (`HOPSWORKS_DS_OPENSEARCH_<OPTION>`) |
 | redshift | Amazon Redshift | `--cluster-identifier`, `--endpoint`, `--database`, `--port` | `--password` (`HOPSWORKS_DS_REDSHIFT_PASSWORD`) |
 | rest | A REST API | `--base-url`, `--auth-type` | `--api-key`, `--bearer-token`, `--password`, `--client-secret`, `--access-token` (`HOPSWORKS_DS_REST_<OPTION>`) |
-| s3 | Amazon S3 | `--bucket` | `--secret-key` (`HOPSWORKS_DS_S3_SECRET_KEY`) |
+| s3 | Amazon S3, or an S3-compatible store with `--endpoint`, which also needs `--access-key` (`--region` defaults to `us-east-1`) | `--bucket` | `--secret-key` (`HOPSWORKS_DS_S3_SECRET_KEY`) |
 | sap-hana | SAP HANA | `--host`, `--user` | `--password` (`HOPSWORKS_DS_SAP_HANA_PASSWORD`) |
+| sftp | An SFTP server, copied into a dataset by `hops datasource ingest-files` rather than mounted; `--password` or `--private-key-file` too | `--host`, `--username` | `--password`, `--passphrase` (`HOPSWORKS_DS_SFTP_<OPTION>`) |
 | sharepoint | SharePoint Online document libraries, copied into a dataset rather than mounted | `--tenant-id`, `--client-id`, `--site-url` | `--client-secret` (`HOPSWORKS_DS_SHAREPOINT_CLIENT_SECRET`) |
 | snowflake | Snowflake | `--url`, `--user`, `--database`, `--schema`, `--warehouse` | `--password` (`HOPSWORKS_DS_SNOWFLAKE_PASSWORD`) |
 | sql | MySQL, PostgreSQL, Oracle, SQL Server, ClickHouse, Teradata and other SQL databases; `--user` too unless `--credentials-mode PROVIDED` (Oracle only), where each member saves their own | `--database-type`, `--port`, `--database` | `--password`, `--wallet-password` (`HOPSWORKS_DS_SQL_<OPTION>`) |
@@ -109,7 +116,7 @@ enters the feature store:
 hops datasource info acme_snowflake
 hops datasource databases acme_snowflake
 hops datasource tables acme_snowflake --database BILLING
-hops datasource preview acme_snowflake                                   # a small sample through the connector
+hops datasource preview acme_snowflake INVOICES --database BILLING        # a small sample through the connector
 hops datasource infer-metadata acme_snowflake INVOICES --database BILLING  # primary key, event time, descriptions, when the cluster has it
 ```
 

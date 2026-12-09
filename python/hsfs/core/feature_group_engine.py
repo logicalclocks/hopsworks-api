@@ -103,6 +103,25 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
         ]
         return updated_schema + transformed_features
 
+    @staticmethod
+    def _widen_embedding_integer_arrays(feature_group, dataframe):
+        """Widen the 8- and 16-bit integer arrays of byte and binary embedding features to 32-bit integers.
+
+        A model emitting int8 vectors gives Spark an array<tinyint>, which Avro and the offline table formats do not keep as such.
+        The values are unchanged, so OpenSearch indexes the same vectors.
+        """
+        embedding_index = getattr(feature_group, "embedding_index", None)
+        if not embedding_index:
+            return dataframe
+        names = {
+            embedding.name
+            for embedding in embedding_index.get_embeddings()
+            if embedding.data_type in ("byte", "binary")
+        }
+        if not names:
+            return dataframe
+        return engine._get_instance()._widen_integer_arrays(dataframe, names)
+
     def _save(
         self,
         feature_group: fg.FeatureGroup | fg.ExternalFeatureGroup,
@@ -112,6 +131,9 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
         validation_options: dict = None,
         n_processes: int | None = None,
     ):
+        feature_dataframe = self._widen_embedding_integer_arrays(
+            feature_group, feature_dataframe
+        )
         dataframe_features = engine._get_instance()._parse_schema_feature_group(
             feature_dataframe, feature_group.time_travel_format
         )
@@ -243,6 +265,9 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
         transform: bool = True,
         n_processes: int | None = None,
     ):
+        feature_dataframe = self._widen_embedding_integer_arrays(
+            feature_group, feature_dataframe
+        )
         dataframe_features = engine._get_instance()._parse_schema_feature_group(
             feature_dataframe,
             feature_group.time_travel_format,
@@ -753,6 +778,18 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
         return engine_instance._checkpoint()
 
     @staticmethod
+    def _delta_has_data(feature_group):
+        engine_instance = FeatureGroupEngine._delta_engine_for(feature_group)
+        return engine_instance is not None and engine_instance._has_data()
+
+    @staticmethod
+    def _delta_transaction_commit(feature_group, app_id, version, search):
+        engine_instance = FeatureGroupEngine._delta_engine_for(feature_group)
+        if engine_instance is None:
+            return None
+        return engine_instance._transaction_commit(app_id, version, search)
+
+    @staticmethod
     def _delta_cleanup_metadata(feature_group):
         engine_instance = FeatureGroupEngine._delta_engine_for(feature_group)
         if engine_instance is None:
@@ -908,6 +945,7 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
                 "It is currently only possible to stream to the online storage."
             )
 
+        dataframe = self._widen_embedding_integer_arrays(feature_group, dataframe)
         dataframe_features = engine._get_instance()._parse_schema_feature_group(
             dataframe, feature_group.time_travel_format
         )

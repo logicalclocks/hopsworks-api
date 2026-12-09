@@ -28,6 +28,7 @@ import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
+import org.apache.spark.storage.StorageLevel;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -74,6 +75,36 @@ public class ColumnProfilerSmokeTest {
     SparkSession.clearActiveSession();
     SparkSession.clearDefaultSession();
     SparkEngine.setInstance(null);
+  }
+
+  /** A frame the caller persisted stays persisted: the profiler releases only a cache it created. */
+  @Test
+  void profilingKeepsTheCallersCache() throws Exception {
+    Dataset<Row> df = buildDataset().persist(StorageLevel.MEMORY_AND_DISK());
+    df.count();
+
+    // histograms: more than one pass, so the profiler would cache a frame of its own
+    new ColumnProfiler().profile(df, null, false, true, 20, false, false);
+
+    Assertions.assertEquals(StorageLevel.MEMORY_AND_DISK(), df.storageLevel());
+    df.unpersist();
+  }
+
+  /** A column the profiler skips makes its selection a plan of its own, which must not be cached again. */
+  @Test
+  void profilingKeepsTheCacheOfAFrameWithASkippedColumn() throws Exception {
+    Dataset<Row> df = buildDataset()
+        .withColumn("skipped_ts", org.apache.spark.sql.functions.current_timestamp())
+        .persist(StorageLevel.MEMORY_AND_DISK());
+    df.count();
+    int cachedBefore = df.sparkSession().sparkContext().getPersistentRDDs().size();
+
+    String json = new ColumnProfiler().profile(df, null, false, true, 20, false, false);
+
+    Assertions.assertNull(findColumn(new ObjectMapper().readTree(json).get("columns"), "skipped_ts"));
+    Assertions.assertEquals(StorageLevel.MEMORY_AND_DISK(), df.storageLevel());
+    Assertions.assertEquals(cachedBefore, df.sparkSession().sparkContext().getPersistentRDDs().size());
+    df.unpersist();
   }
 
   @Test
@@ -263,6 +294,76 @@ public class ColumnProfilerSmokeTest {
         "a non-empty sketch must still yield the full percentile vector");
     Assertions.assertEquals(1.0, someNan.get("approxPercentiles").get(0).asDouble(), 1e-9,
         "percentiles must be estimated from the finite values only");
+  }
+
+  @Test
+  void sketchesOnlyTheFiniteValues() throws Exception {
+    // Spark's kll_sketch_agg_double skips NULL and NaN but keeps infinities.
+    // A sketch whose maximum is infinite has no usable bucket grid, so the kll sidecar would be
+    // dropped.
+    StructType schema = new StructType(new StructField[]{
+      DataTypes.createStructField("v", DataTypes.DoubleType, true),
+    });
+    List<Row> rows = new ArrayList<>();
+    for (int i = 1; i <= 10; i++) {
+      rows.add(RowFactory.create((double) i));
+    }
+    rows.add(RowFactory.create(Double.POSITIVE_INFINITY));
+    rows.add(RowFactory.create(Double.NEGATIVE_INFINITY));
+    Dataset<Row> df = SparkEngine.getInstance().getSparkSession().createDataFrame(rows, schema);
+
+    JsonNode col = findColumn(new ObjectMapper().readTree(
+        new ColumnProfiler().profile(df, null, false, false, 20, false, true)).get("columns"), "v");
+
+    Assertions.assertTrue(col.has("kll"), "a sketch of the finite values must be emitted as kll");
+    KllDoublesSketch sketch = KllAggregator.heapify(
+        Base64.getDecoder().decode(col.get("kll").get("bytes").asText()));
+    Assertions.assertEquals(10, sketch.getN());
+    Assertions.assertEquals(1.0, sketch.getMinItem());
+    Assertions.assertEquals(10.0, sketch.getMaxItem());
+  }
+
+  @Test
+  void zeroHistogramBinsYieldEmptyNumericHistograms() throws Exception {
+    StructType schema = new StructType(new StructField[]{
+      DataTypes.createStructField("ranged", DataTypes.DoubleType, true),
+      DataTypes.createStructField("constant", DataTypes.DoubleType, true),
+    });
+    List<Row> rows = new ArrayList<>();
+    for (int i = 0; i < 10; i++) {
+      rows.add(RowFactory.create((double) i, 3.0));
+    }
+    Dataset<Row> df = SparkEngine.getInstance().getSparkSession().createDataFrame(rows, schema);
+
+    JsonNode columns = new ObjectMapper().readTree(
+        new ColumnProfiler().profile(df, null, false, true, 0, false, false)).get("columns");
+
+    for (String name : new String[] {"ranged", "constant"}) {
+      JsonNode histogram = findColumn(columns, name).get("histogram");
+      Assertions.assertNotNull(histogram, name + " must keep the histogram key");
+      Assertions.assertEquals(0, histogram.size(), name + " must have no bins");
+    }
+  }
+
+  @Test
+  @SuppressWarnings("deprecation")
+  void computeSketchKeepsItsContract() {
+    StructType schema = new StructType(new StructField[]{
+      DataTypes.createStructField("v", DataTypes.DoubleType, true),
+      DataTypes.createStructField("none_finite", DataTypes.DoubleType, true),
+    });
+    List<Row> rows = new ArrayList<>();
+    for (int i = 1; i <= 10; i++) {
+      rows.add(RowFactory.create((double) i, Double.NaN));
+    }
+    rows.add(RowFactory.create(Double.POSITIVE_INFINITY, null));
+    Dataset<Row> df = SparkEngine.getInstance().getSparkSession().createDataFrame(rows, schema);
+
+    KllDoublesSketch sketch = KllAggregator.heapify(new KllAggregator().computeSketch(df, "v"));
+    Assertions.assertEquals(10, sketch.getN());
+    Assertions.assertEquals(10.0, sketch.getMaxItem());
+    Assertions.assertTrue(
+        KllAggregator.heapify(new KllAggregator().computeSketch(df, "none_finite")).isEmpty());
   }
 
   @Test
@@ -522,6 +623,42 @@ public class ColumnProfilerSmokeTest {
       Assertions.assertEquals(String.format("v%02d", i), hist.get(i).get("value").asText(),
           "bins are ordered by frequency, most frequent first: " + hist);
       Assertions.assertEquals(25 - i, hist.get(i).get("count").asLong());
+    }
+  }
+
+  @Test
+  void bucketsAColumnHoldingOneLargeValue() throws Exception {
+    // A column holding a single value got KLL buckets of width 1.0 above it.
+    // From 2^53 on, doubles are 2 or more apart, so those edges repeated, and getCDF
+    // rejected them and failed the statistics job for every column.
+    long large = 1L << 53;
+    StructType schema = new StructType(new StructField[]{
+      DataTypes.createStructField("positive", DataTypes.LongType, true),
+      DataTypes.createStructField("negative", DataTypes.LongType, true),
+    });
+    List<Row> rows = new ArrayList<>();
+    for (int i = 0; i < 3; i++) {
+      rows.add(RowFactory.create(large, -large));
+    }
+    Dataset<Row> df = SparkEngine.getInstance().getSparkSession().createDataFrame(rows, schema);
+
+    String json = new ColumnProfiler().profile(df, null, false, true, 20, false, true);
+    JsonNode columns = new ObjectMapper().readTree(json).get("columns");
+
+    for (String name : new String[] {"positive", "negative"}) {
+      double value = name.equals("positive") ? large : -large;
+      JsonNode buckets = findColumn(columns, name).get("kll").get("buckets");
+      Assertions.assertEquals(20, buckets.size(), name + " must have 20 buckets");
+      // Like the numeric histogram: every edge on the one value, all rows in the first bucket.
+      for (JsonNode bucket : buckets) {
+        Assertions.assertEquals(value, bucket.get("low_value").asDouble(), name + ": " + bucket);
+        Assertions.assertEquals(value, bucket.get("high_value").asDouble(), name + ": " + bucket);
+      }
+      Assertions.assertEquals(3, buckets.get(0).get("count").asLong(), name + ": " + buckets);
+      Assertions.assertEquals(1.0, buckets.get(0).get("ratio").asDouble(), name + ": " + buckets);
+      for (int i = 1; i < buckets.size(); i++) {
+        Assertions.assertEquals(0, buckets.get(i).get("count").asLong(), name + ": " + buckets);
+      }
     }
   }
 

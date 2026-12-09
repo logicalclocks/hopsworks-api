@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import logging
 import re
 import threading
@@ -29,7 +30,12 @@ from hopsworks_common.client.exceptions import (
     FeatureStoreException,
     VectorDatabaseException,
 )
-from hopsworks_common.core.opensearch_api import OPENSEARCH_CONFIG, OpenSearchApi
+from hopsworks_common.core.opensearch_api import (
+    OPENSEARCH_CONFIG,
+    OpenSearchApi,
+    _pool_maxsize,
+    _with_pool_maxsize,
+)
 from opensearchpy import OpenSearch
 from opensearchpy.exceptions import (
     AuthenticationException,
@@ -38,6 +44,7 @@ from opensearchpy.exceptions import (
     ConnectionTimeout,
     NotFoundError,
     RequestError,
+    TransportError,
 )
 from retrying import retry
 
@@ -71,21 +78,38 @@ def _request_error_exception(
     )
 
 
+def _closed_client_exception(feature_store_id) -> FeatureStoreException:
+    owner = "" if feature_store_id is None else f" of feature store {feature_store_id}"
+    return FeatureStoreException(
+        f"The OpenSearch client{owner} was closed by a logout or after a failed request; "
+        "send the request again."
+    )
+
+
 def _handle_opensearch_exception(func):
+    """Decorate a `ProjectOpenSearchClient` request method, which takes the OpenSearch client to send the request with after `self`.
+
+    A refresh after a failed connection or authentication then replaces exactly the client that failed, even when another thread replaced the current client meanwhile.
+    """
+
     @wraps(func)
-    def error_handler_wrapper(*args, **kw):
-        # args[0] is 'self' - the ProjectOpenSearchClient instance
-        client_wrapper = args[0] if args else None
+    def error_handler_wrapper(client_wrapper, *args, **kw):
+        opensearch_client = None
         try:
-            return func(*args, **kw)
+            opensearch_client = client_wrapper._get_opensearch_client()
+            return func(client_wrapper, opensearch_client, *args, **kw)
+        except ConnectionTimeout:
+            # A ConnectionError subclass, but the connection works: the retry backs off on the same client and its pool.
+            raise
         except (ConnectionError, AuthenticationException):
             # OpenSearchConnectionError occurs when connection is closed.
             # OpenSearchAuthenticationException occurs when jwt is expired
-            if client_wrapper and isinstance(client_wrapper, ProjectOpenSearchClient):
-                client_wrapper._refresh_opensearch_connection()
+            client_wrapper._refresh_opensearch_connection(opensearch_client)
             # A RequestError raised in this handler skips the sibling clause below, so the retried request converts its own.
             try:
-                return func(*args, **kw)
+                return func(
+                    client_wrapper, client_wrapper._get_opensearch_client(), *args, **kw
+                )
             except RequestError as e:
                 raise _request_error_exception(e, client_wrapper) from e
         except RequestError as e:
@@ -95,15 +119,17 @@ def _handle_opensearch_exception(func):
                 raise FeatureStoreException(
                     ProjectOpenSearchClient.TIMEOUT_ERROR_MSG
                 ) from e
-            # Invalidate the cache for federated connector clients if the error is not a timeout,
-            # so that it wont't stuck at a error state.
-            if (
-                client_wrapper
-                and isinstance(client_wrapper, ProjectOpenSearchClient)
-                and not client_wrapper.is_cluster_client
-            ):
+            # The server answered with an HTTP error, so the connection and its configuration work.
+            # ConnectionError carries "N/A" rather than an int.
+            if isinstance(e, TransportError) and isinstance(e.status_code, int):
+                raise e
+            # Any other error may come from a broken client, so a federated one is dropped rather than reused.
+            if not client_wrapper.is_cluster_client:
                 OpenSearchClientSingleton._invalidate_cache(
-                    client_wrapper.feature_store_id, close_opensearch_client=True
+                    client_wrapper.feature_store_id,
+                    close_opensearch_client=True,
+                    wrapper=client_wrapper,
+                    failed_client=opensearch_client,
                 )
             raise e
 
@@ -192,7 +218,10 @@ class ProjectOpenSearchClient:
         self._opensearch_client = opensearch_client
         self._feature_store_id = feature_store_id
         self._is_cluster_client = is_cluster_client
+        # Taken before OpenSearchClientSingleton._cache_lock whenever both are held.
         self._client_lock = threading.RLock()
+        # Set under _client_lock when logout starts or the wrapper leaves the cache, after which it hands out no new client.
+        self._evicted = False
 
     @retry(
         wait_exponential_multiplier=1000,
@@ -200,26 +229,67 @@ class ProjectOpenSearchClient:
         retry_on_exception=_is_timeout,
     )
     @_handle_opensearch_exception
-    def _search(self, index=None, body=None, options=None):
-        return self._get_opensearch_client().search(
-            body=body, index=index, params=OpensearchRequestOption.get_options(options)
+    def _search(
+        self, opensearch_client, index=None, body=None, options=None, params=None
+    ):
+        """Search `index`; `params` adds URL parameters the request options do not cover."""
+        return opensearch_client.search(
+            body=body,
+            index=index,
+            params={**OpensearchRequestOption.get_options(options), **(params or {})},
         )
 
+    def _search_once(self, index=None, body=None, request_timeout=None):
+        """Search in one request, so that it takes no longer than `request_timeout`.
+
+        Unlike `_search`, neither this wrapper nor the OpenSearch transport retries it or backs off, and it raises what the OpenSearch client raises.
+        A failed connection or authentication is refreshed for the next request; a timeout is not, as the caller set it.
+
+        Parameters:
+            index: The indices to search.
+            body: The search request.
+            request_timeout: Seconds the request may take, or `None` for the client's default.
+
+        Returns:
+            The search response.
+        """
+        # The transport retries a failed connection or a 502, 503 or 504 itself, up to max_retries times.
+        # A copy of the client over a copy of its transport, sharing its connections, retries none and leaves the
+        # shared client's retries to everything else.
+        used_client = self._get_opensearch_client()
+        opensearch_client = copy.copy(used_client)
+        opensearch_client.transport = copy.copy(opensearch_client.transport)
+        opensearch_client.transport.max_retries = 0
+        try:
+            return opensearch_client.search(
+                body=body,
+                index=index,
+                # The HTTP timeout in every opensearch-py version, whereas the timeout OpensearchRequestOption sets
+                # is the server's search timeout before 2.3.
+                params={}
+                if request_timeout is None
+                else {"request_timeout": request_timeout},
+            )
+        except ConnectionTimeout:
+            raise
+        except (ConnectionError, AuthenticationException):
+            self._refresh_opensearch_connection(used_client)
+            raise
+
     @retry(
         wait_exponential_multiplier=1000,
         stop_max_attempt_number=5,
         retry_on_exception=_is_timeout,
     )
     @_handle_opensearch_exception
-    def _get_field_mapping(self, index: str, field: str) -> dict | None:
-        """The mapping of `field` in `index`, or None when this client may not read it or the index does not exist.
-
-        Both are returned rather than raised, because the error handler closes and replaces a federated client on an exception.
-        """
+    def _get_field_mapping(
+        self, opensearch_client: OpenSearch, index: str, field: str
+    ) -> dict | None:
+        """The mapping of `field` in `index`, or None when this client may not read it or the index does not exist."""
         # Not GET <index>/_mapping, which the read role of a shared feature group does not allow.
         # No request options: opensearch-py before 2.3 sends the timeout as a query parameter, which this endpoint rejects.
         try:
-            return self._get_opensearch_client().indices.get_field_mapping(
+            return opensearch_client.indices.get_field_mapping(
                 fields=field, index=index
             )
         except (AuthorizationException, NotFoundError):
@@ -231,9 +301,11 @@ class ProjectOpenSearchClient:
         retry_on_exception=_is_timeout,
     )
     @_handle_opensearch_exception
-    def _multi_search_request(self, index=None, body=None, options=None):
+    def _multi_search_request(
+        self, opensearch_client, index=None, body=None, options=None
+    ):
         """Send the batch. Transport failures are the decorated concern; entries are not."""
-        return self._get_opensearch_client().msearch(
+        return opensearch_client.msearch(
             body=body, index=index, params=OpensearchRequestOption.get_options(options)
         )
 
@@ -284,33 +356,56 @@ class ProjectOpenSearchClient:
         retry_on_exception=_is_timeout,
     )
     @_handle_opensearch_exception
-    def _count(self, index, body=None, options=None):
-        result = self._get_opensearch_client().count(
+    def _count(self, opensearch_client, index, body=None, options=None):
+        result = opensearch_client.count(
             index=index, body=body, params=OpensearchRequestOption.get_options(options)
         )
         return result["count"]
 
-    def _refresh_opensearch_connection(self):
-        """Refresh the OpenSearch connection for the client."""
+    def _refresh_opensearch_connection(self, failed_client: OpenSearch = None):
+        """Replace the OpenSearch client after a failed connection or authentication.
+
+        Thread-safe: concurrent requests that fail on the same client close it once, and none closes the client that replaced it.
+
+        Parameters:
+            failed_client: The client the failed request used, or `None` to replace whichever client is current.
+
+        Raises:
+            hopsworks.client.exceptions.FeatureStoreException: If the wrapper left the cache, on logout or after a failed client.
+        """
+        instance = OpenSearchClientSingleton._get_instance()
+        if self._evicted or instance is None:
+            raise _closed_client_exception(self._feature_store_id)
         if self.is_cluster_client:
-            OpenSearchClientSingleton._get_instance()._close_cluster_client()
+            instance._close_cluster_client(failed_client)
         else:
-            self._get_opensearch_client().close()
-        self._opensearch_client = None
-        # Recreate the client
+            instance._close_client(self._detach_client(failed_client))
         self._get_opensearch_client()
 
-    def _close(self):
-        """Close the underlying OpenSearch client."""
-        # Close the client if it is a federated connector client otherwise the cluster client is closed when python client is closed
-        OpenSearchClientSingleton._invalidate_cache(
-            self._feature_store_id, close_opensearch_client=self.is_cluster_client
-        )
+    def _detach_client(self, failed_client: OpenSearch = None) -> OpenSearch | None:
+        """Remove the client from a non-cluster wrapper, so that the caller closes it and the next request creates a new one.
 
-        # For default client, close the cluster client
-        if not self._feature_store_id:
-            OpenSearchClientSingleton._get_instance()._close_cluster_client()
-        self._opensearch_client = None
+        Parameters:
+            failed_client: Detach the client only if it is still this one, or `None` to detach whichever is current.
+
+        Returns:
+            The detached client, or `None` if there was none to detach.
+        """
+        with self._client_lock:
+            current = self._opensearch_client
+            if failed_client is not None and current is not failed_client:
+                return None
+            self._opensearch_client = None
+            return current
+
+    def _close(self):
+        """Close the OpenSearch client of a federated connector and drop this wrapper from the cache.
+
+        The shared cluster client stays open; `OpenSearchClientSingleton._close_all` closes it.
+        """
+        OpenSearchClientSingleton._invalidate_cache(
+            self._feature_store_id, close_opensearch_client=not self.is_cluster_client
+        )
 
     def _create_vector_database_exception(self, message):
         """Create appropriate VectorDatabaseException based on error message."""
@@ -368,20 +463,27 @@ class ProjectOpenSearchClient:
         return VectorDatabaseException(reason, message, info)
 
     def _get_opensearch_client(self):
-        """Get the underlying OpenSearch client."""
+        """Get the underlying OpenSearch client, creating it after a refresh.
+
+        Raises:
+            hopsworks.client.exceptions.FeatureStoreException: If the wrapper left the cache, on logout or after a failed client, before it got a client.
+        """
+        instance = OpenSearchClientSingleton._get_instance()
         if self.is_cluster_client:
-            return OpenSearchClientSingleton._get_instance()._get_or_create_cluster_client()
-        if (
-            self._opensearch_client is None
-        ):  # when refreshing the connection, opensearch_client is None
-            with self._client_lock:
-                if self._opensearch_client is None:
-                    _, self._opensearch_client = (
-                        OpenSearchClientSingleton._get_instance()._get_or_create_opensearch_client(
-                            self._feature_store_id
-                        )
-                    )
-        return self._opensearch_client
+            if self._evicted or instance is None:
+                raise _closed_client_exception(self._feature_store_id)
+            return instance._get_or_create_cluster_client()
+        opensearch_client = self._opensearch_client
+        if opensearch_client is not None:
+            return opensearch_client
+        with self._client_lock:
+            if self._opensearch_client is None:
+                if self._evicted or instance is None:
+                    raise _closed_client_exception(self._feature_store_id)
+                _, self._opensearch_client = instance._get_or_create_opensearch_client(
+                    self._feature_store_id
+                )
+            return self._opensearch_client
 
     @property
     def feature_store_id(self):
@@ -413,6 +515,8 @@ class OpenSearchClientSingleton:
 
     _instance = None
     _default_opensearch_client = None
+    # Set under _cache_lock when logout starts; the instance then creates no wrapper or cluster client.
+    _closing = False
     _wrapper_cache = {}  # Cache ProjectOpenSearchClient wrappers by feature_store_id
     _cache_lock = threading.RLock()  # Reentrant lock for thread-safe cache access
     _federated_connector_cache = {}  # Cache federated connector check results
@@ -442,9 +546,12 @@ class OpenSearchClientSingleton:
             if feature_store_id is not None
             else self.DEFAULT_CLUSTER_CACHE_KEY
         )
-        if cache_key in self._wrapper_cache:
-            return self._wrapper_cache[cache_key]
+        wrapper = self._wrapper_cache.get(cache_key)
+        if wrapper is not None:
+            return wrapper
         with self._cache_lock:
+            if self._closing:
+                raise _closed_client_exception(feature_store_id)
             if cache_key not in self._wrapper_cache:
                 is_cluster_client, opensearch_client = (
                     self._get_or_create_opensearch_client(feature_store_id)
@@ -488,6 +595,11 @@ class OpenSearchClientSingleton:
             return None
 
         config = connector.connector_options()
+        # Validated before caching, so that the next lookup after a failure reads a corrected connector.
+        if config.get(OPENSEARCH_CONFIG.POOL_MAXSIZE) is not None:
+            config[OPENSEARCH_CONFIG.POOL_MAXSIZE] = _pool_maxsize(
+                config[OPENSEARCH_CONFIG.POOL_MAXSIZE]
+            )
 
         # Cache the config
         if cache_key:
@@ -519,6 +631,8 @@ class OpenSearchClientSingleton:
         if opensearch_config is None:
             return True, self._get_or_create_cluster_client()
 
+        # A copy, so that the cached connector options keep no default pool size or token.
+        opensearch_config = _with_pool_maxsize(opensearch_config)
         opensearch_config[OPENSEARCH_CONFIG.HEADERS] = {
             "Authorization": self._opensearch_api._get_authorization_token(
                 feature_store_id
@@ -529,37 +643,68 @@ class OpenSearchClientSingleton:
         return False, OpenSearch(**opensearch_config)
 
     def _get_or_create_cluster_client(self):
-        """Get or create a cluster client."""
-        if self._default_opensearch_client is not None:
+        """Get or create a cluster client.
+
+        Thread-safe: concurrent first calls create one client.
+        """
+        client = self._default_opensearch_client
+        if client is not None:
+            return client
+        with self._cache_lock:
+            if self._closing:
+                raise _closed_client_exception(None)
+            if self._default_opensearch_client is None:
+                self._default_opensearch_client = OpenSearch(
+                    **OpenSearchApi().get_default_py_config()
+                )
             return self._default_opensearch_client
 
-        self._default_opensearch_client = OpenSearch(
-            **OpenSearchApi().get_default_py_config()
-        )
-        return self._default_opensearch_client
+    def _close_cluster_client(self, failed_client: OpenSearch = None):
+        """Close the cluster client, so that the next request creates a new one.
 
-    def _close_cluster_client(self):
-        """Close the cluster client."""
+        Parameters:
+            failed_client: Close the cluster client only if it is still this one, or `None` to close whichever is current.
+        """
         with self._cache_lock:
-            if self._default_opensearch_client is not None:
-                self._default_opensearch_client.close()
-                self._default_opensearch_client = None
+            client = self._default_opensearch_client
+            if client is None or (
+                failed_client is not None and client is not failed_client
+            ):
+                return
+            self._default_opensearch_client = None
+        with contextlib.suppress(Exception):
+            client.close()
+
+    def _close_client(self, client: OpenSearch | None):
+        """Close a non-cluster wrapper's client, which is the cluster client when `opensearch_connector` is not an OpenSearch connector."""
+        if client is None:
+            return
+        if client is self._default_opensearch_client:
+            self._close_cluster_client(client)
+            return
+        with contextlib.suppress(Exception):
+            client.close()
 
     @classmethod
     def _close_all(cls):
         """Close all cached OpenSearch clients. Thread-safe."""
-        if cls._instance and hasattr(cls._instance, "_wrapper_cache"):
-            with cls._instance._cache_lock:
-                for client in list(cls._instance._wrapper_cache.values()):
-                    with contextlib.suppress(Exception):
-                        client._close()
-                cls._instance._wrapper_cache.clear()
-                # Also clear federated connector cache
-                if hasattr(cls._instance, "_federated_connector_cache"):
-                    cls._instance._federated_connector_cache.clear()
-        with contextlib.suppress(Exception):
-            cls._instance._default_opensearch_client.close()
-            cls._instance._default_opensearch_client = None
+        instance = cls._instance
+        if instance is None:
+            return
+        # From here on the instance creates no wrapper or cluster client, so the snapshot holds every one there will be.
+        with instance._cache_lock:
+            instance._closing = True
+            wrappers = list(instance._wrapper_cache.values())
+        # Closed outside _cache_lock, since invalidating a wrapper takes its _client_lock, which comes first.
+        for wrapper in wrappers:
+            with wrapper._client_lock:
+                wrapper._evicted = True
+            with contextlib.suppress(Exception):
+                wrapper._close()
+        with instance._cache_lock:
+            instance._wrapper_cache.clear()
+            instance._federated_connector_cache.clear()
+        instance._close_cluster_client()
         cls._instance = None
 
     @classmethod
@@ -573,42 +718,50 @@ class OpenSearchClientSingleton:
 
     @classmethod
     def _invalidate_cache(
-        cls, feature_store_id: int = None, close_opensearch_client: bool = False
+        cls,
+        feature_store_id: int = None,
+        close_opensearch_client: bool = False,
+        wrapper: ProjectOpenSearchClient = None,
+        failed_client: OpenSearch = None,
     ):
         """Invalidate cached ProjectOpenSearchClient and connector config.
+
+        Thread-safe: a request still holding the dropped wrapper gets no new client from it, rather than one that nothing closes.
 
         Parameters:
             feature_store_id: The feature store ID to invalidate cache for.
             close_opensearch_client: Whether to close the cached OpenSearch client when invalidating.
+            wrapper: Invalidate only if this wrapper is still cached and still holds `failed_client`, so that a late failure on a replaced client leaves the replacement alone.
+            failed_client: The client the failed request used; read only with `wrapper`.
         """
-        if cls._instance is None:
+        instance = cls._instance
+        if instance is None or feature_store_id is None:
             return
 
-        if feature_store_id is not None:
-            # Invalidate specific feature store cache
-            fs_cache_key = f"fs_{feature_store_id}"
-            closed_client = None
-            with cls._instance._cache_lock:
-                # remove the client from the cache
-                if fs_cache_key in cls._instance._wrapper_cache:
-                    if close_opensearch_client:
-                        with contextlib.suppress(Exception):
-                            closed_client = cls._instance._wrapper_cache[
-                                fs_cache_key
-                            ]._get_opensearch_client()
-                            closed_client.close()
-                    del cls._instance._wrapper_cache[fs_cache_key]
-
-                # Remove connector config cache
-                if fs_cache_key in cls._instance._federated_connector_cache:
-                    del cls._instance._federated_connector_cache[fs_cache_key]
-
-                logging.debug(
-                    f"Invalidated OpenSearch cache for feature store {feature_store_id}"
-                )
-
-                # If the closed client is the shared default client, clear it so a new one is created next time.
-                if close_opensearch_client and closed_client is not None:
-                    with contextlib.suppress(Exception):
-                        if cls._instance._default_opensearch_client is closed_client:
-                            cls._instance._default_opensearch_client = None
+        fs_cache_key = f"fs_{feature_store_id}"
+        check_failed_client = wrapper is not None
+        if not check_failed_client:
+            with instance._cache_lock:
+                wrapper = instance._wrapper_cache.get(fs_cache_key)
+                if wrapper is None:
+                    instance._federated_connector_cache.pop(fs_cache_key, None)
+                    return
+        closed_client = None
+        with wrapper._client_lock, instance._cache_lock:
+            if instance._wrapper_cache.get(fs_cache_key) is not wrapper:
+                return
+            if check_failed_client and wrapper._opensearch_client is not failed_client:
+                return
+            del instance._wrapper_cache[fs_cache_key]
+            instance._federated_connector_cache.pop(fs_cache_key, None)
+            wrapper._evicted = True
+            if close_opensearch_client and not wrapper.is_cluster_client:
+                closed_client = wrapper._detach_client()
+        logging.debug(
+            f"Invalidated OpenSearch cache for feature store {feature_store_id}"
+        )
+        if close_opensearch_client:
+            if wrapper.is_cluster_client:
+                instance._close_cluster_client()
+            else:
+                instance._close_client(closed_client)

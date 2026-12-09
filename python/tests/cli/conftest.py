@@ -7,17 +7,75 @@ customise the returned ``Project`` mock to shape the command's output.
 
 from __future__ import annotations
 
+import os
+import subprocess
+from pathlib import Path
 from unittest import mock
 
 import pytest
-from hopsworks.cli import config, session
+from hopsworks.cli import agents, config, output, session, system_doc
 from hopsworks.cli.commands import factory
+
+
+def _is_agent(args) -> bool:
+    return (
+        isinstance(args, (list, tuple))
+        and bool(args)
+        and Path(str(args[0])).name in agents.AGENTS
+    )
+
+
+@pytest.fixture(autouse=True)
+def agents_started(monkeypatch):
+    """The agents a test starts, recorded instead of run: no test ever starts a real Claude Code or GitHub Copilot.
+
+    Each is `(argv, env, lease)`, the lease being the one on the directory it
+    started in, taken while it ran. One run as a child (a leased start) exits 0
+    at once; one exec'd (an unleased start, a draft) ends the command as an exec
+    would, with SystemExit(0). A test that patches `subprocess.run` or
+    `os.execvpe` itself replaces this, and a capture of `subprocess.run` it makes
+    first (to pass other commands through) still records agents.
+    """
+    started = []
+    run = subprocess.run
+    # A launch changes into the system's directory before it starts the agent.
+    # monkeypatch restores the directory of its first chdir, so that is this one.
+    monkeypatch.chdir(os.getcwd())
+
+    def child(args, *rest, **kwargs):
+        if not _is_agent(args):
+            return run(args, *rest, **kwargs)
+        started.append((list(args), kwargs.get("env"), system_doc.lease(Path.cwd())))
+        return subprocess.CompletedProcess(args, 0)
+
+    def execvpe(file, args, env):
+        if not _is_agent(args):
+            raise AssertionError(f"a test exec'd {args}, which would replace pytest")
+        started.append((list(args), env, system_doc.lease(Path.cwd())))
+        raise SystemExit(0)
+
+    monkeypatch.setattr(subprocess, "run", child)
+    monkeypatch.setattr(os, "execvpe", execvpe)
+    return started
+
+
+@pytest.fixture(autouse=True)
+def reset_output_mode(monkeypatch):
+    """CliRunner shares one process across commands and tests."""
+    monkeypatch.setattr(output, "JSON_MODE", False)
 
 
 @pytest.fixture(autouse=True)
 def factory_enabled():
     """Run `hops factory` commands as on a cluster with the Factory enabled; test_factory_enabled checks the check."""
     with mock.patch.object(factory, "_require_enabled"):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def copilot_signed_in():
+    """Start GitHub Copilot as a signed-in Terminal does, whatever `gh` on this machine says; test_agents checks the check."""
+    with mock.patch.object(agents, "copilot_signed_in", return_value=True):
         yield
 
 
@@ -33,6 +91,7 @@ def tmp_home(tmp_path, monkeypatch):
         "HOPSWORKS_PROJECT",
         "HOPSWORKS_PROJECT_ID",
         "HOPSWORKS_HOSTNAME_VERIFICATION",
+        "HOPSWORKS_PORT",
         "REST_ENDPOINT",
         "PROJECT_NAME",
         "SECRETS_DIR",
@@ -82,6 +141,9 @@ def mock_project(authed_config):
 
         return listed
 
+    fs._get_feature_group_in_store.side_effect = lambda name, version: (
+        fs.get_feature_group(name, version=version)
+    )
     fs.get_feature_groups.side_effect = versions_of(fs.get_feature_group)
     fs.get_feature_views.side_effect = versions_of(fs.get_feature_view)
 
@@ -91,5 +153,15 @@ def mock_project(authed_config):
         # A logged-in session has a client; these tests have none, and run as
         # if inside the cluster unless a test says otherwise.
         mock.patch("hopsworks_common.client._is_external", return_value=False),
+        # No feature store is shared with the project.
+        mock.patch(
+            "hsfs.core.feature_store_api.FeatureStoreApi._get_all", return_value=[]
+        ),
     ):
         yield project
+
+
+@pytest.fixture
+def fs(mock_project):
+    """The feature store of `mock_project`."""
+    return mock_project.get_feature_store.return_value

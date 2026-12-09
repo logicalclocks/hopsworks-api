@@ -377,6 +377,9 @@ fg = fs.get_or_create_feature_group(
 )
 ```
 
+Index options are fixed at creation and default to OpenSearch's, which suit most indexes up to a few million vectors.
+For recall, memory or scale (`m`, `ef_construction`, `ef_search`, `engine`, `mode`, `compression_level`, and `num_shards`/`num_replicas` on a named index), see [references/vector-search-tuning.md](references/vector-search-tuning.md).
+
 ---
 
 ## Reading Feature Groups
@@ -457,6 +460,9 @@ results = fg.find_neighbors(
 )
 ```
 
+Per search: `ef_search` trades latency for recall, `max_distance` or `min_score` return every neighbor within a bound (at most `k`), and `exact=True` scores every filtered row for the true nearest neighbors.
+The same arguments work on `fv.find_neighbors`; details in [references/vector-search-tuning.md](references/vector-search-tuning.md).
+
 ---
 
 ## Deleting Rows from a Feature Group
@@ -490,6 +496,7 @@ fg.remove_rows(rows_to_delete)
 
 **Confirm before deleting.** `fg.delete()` (CLI `hops fg delete <name> --version N --yes`) drops the feature group and all its data irreversibly; confirm the exact name and version with the user first.
 Never tear down a feature group you created as a side effect — temp or test ones included — unless the user asked; default to keeping resources.
+On an S3, GCS or Glue data source, `fg.delete(delete_data=False)` (CLI `--keep-data`, Hopsworks 5.3+) keeps the objects under its path and its Glue table; a feature group created later at the same location (the same name and version only with the default path) reads and writes that kept table, with its Hopsworks commit history, statistics and online data starting empty, and `insert(overwrite=True)` deletes it.
 
 ---
 

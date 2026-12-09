@@ -135,6 +135,58 @@ class TestPredictor:
             "user_tag": "x",
         }
 
+    @pytest.mark.parametrize("value", [True, False])
+    def test_a2a_public_card_round_trip(self, mocker, backend_fixtures, value):
+        # Arrange
+        self._mock_serving_variables(mocker, SERVING_NUM_INSTANCES_NO_LIMIT)
+        json = copy.deepcopy(
+            backend_fixtures["predictor"]["get_deployments_singleton"]["response"]
+        )
+        # camelCase as the backend sends it; humps decamelizes it to a_2a_public_card
+        json["items"][0]["a2aPublicCard"] = value
+
+        # Act
+        pred = predictor.Predictor.from_response_json(json)[0]
+        d = pred.to_dict()
+
+        # Assert
+        assert pred.a2a_public_card is value
+        assert d["a2aPublicCard"] is value
+
+    def test_a2a_public_card_unset_is_not_sent(self, mocker, backend_fixtures):
+        # Arrange
+        self._mock_serving_variables(mocker, SERVING_NUM_INSTANCES_NO_LIMIT)
+        json = copy.deepcopy(
+            backend_fixtures["predictor"]["get_deployments_singleton"]["response"]
+        )
+        # a model deployment: the backend sends null
+        json["items"][0]["a2aPublicCard"] = None
+
+        # Act
+        pred = predictor.Predictor.from_response_json(json)[0]
+
+        # Assert
+        assert pred.a2a_public_card is None
+        assert "a2aPublicCard" not in pred.to_dict()
+
+    def test_a2a_public_card_survives_update_from_response(
+        self, mocker, backend_fixtures
+    ):
+        # Arrange
+        self._mock_serving_variables(mocker, SERVING_NUM_INSTANCES_NO_LIMIT)
+        json = copy.deepcopy(
+            backend_fixtures["predictor"]["get_deployments_singleton"]["response"]
+        )
+        item = json["items"][0]
+        pred = predictor.Predictor.from_response_json(copy.deepcopy(item))
+        item["a2aPublicCard"] = True
+
+        # Act
+        pred.update_from_response_json(item)
+
+        # Assert
+        assert pred.a2a_public_card is True
+
     def test_agent_fields_come_after_the_existing_arguments(self):
         # Callers that pass the constructor's arguments by position must keep their bindings.
         import inspect
@@ -142,6 +194,7 @@ class TestPredictor:
         params = list(inspect.signature(predictor.Predictor.__init__).parameters)
         assert params.index("agent_framework") > params.index("llm_gateway")
         assert params.index("chat_config") > params.index("llm_gateway")
+        assert params.index("a2a_public_card") > params.index("loading_strategy")
 
     def test_to_dict_omits_unset_agent_fields(self, mocker):
         # Arrange
@@ -1754,6 +1807,345 @@ class TestPredictor:
         assert p.vllm_variant == "VLLM_OMNI"
         assert p.vllm_image_tag == "v0.14.0"
 
+    # Loading strategy
+
+    def test_loading_strategy_round_trip_vllm(self, mocker, backend_fixtures):
+        # Arrange
+        self._mock_serving_variables(mocker, SERVING_NUM_INSTANCES_NO_LIMIT)
+        p_json = backend_fixtures["predictor"][
+            "get_deployment_vllm_kserve_vllm_variant"
+        ]["response"]
+
+        # Act
+        p = predictor.Predictor.from_response_json(copy.deepcopy(p_json))
+        serialized = p.to_dict()
+        p2 = predictor.Predictor.from_response_json(serialized)
+
+        # Assert
+        assert p.loading_strategy == PREDICTOR.LOADING_STRATEGY_RUNAI_STREAMER
+        assert (
+            serialized["loadingStrategy"] == PREDICTOR.LOADING_STRATEGY_RUNAI_STREAMER
+        )
+        assert p2.loading_strategy == p.loading_strategy
+
+    def test_loading_strategy_round_trip_triton(self, mocker, backend_fixtures):
+        # Arrange
+        self._mock_serving_variables(mocker, SERVING_NUM_INSTANCES_NO_LIMIT)
+        p_json = backend_fixtures["predictor"]["get_deployment_triton_kserve"][
+            "response"
+        ]
+
+        # Act
+        p = predictor.Predictor.from_response_json(copy.deepcopy(p_json))
+        serialized = p.to_dict()
+        p2 = predictor.Predictor.from_response_json(serialized)
+
+        # Assert
+        assert p.loading_strategy == PREDICTOR.LOADING_STRATEGY_MOUNT
+        assert serialized["loadingStrategy"] == PREDICTOR.LOADING_STRATEGY_MOUNT
+        assert p2.loading_strategy == p.loading_strategy
+
+    def test_loading_strategy_absent_from_response_is_none(
+        self, mocker, backend_fixtures
+    ):
+        # Arrange
+        self._mock_serving_variables(mocker, SERVING_NUM_INSTANCES_NO_LIMIT)
+        p_json = backend_fixtures["predictor"][
+            "get_deployment_vllm_kserve_omni_variant"
+        ]["response"]
+
+        # Act
+        p = predictor.Predictor.from_response_json(copy.deepcopy(p_json))
+
+        # Assert
+        assert p.loading_strategy is None
+
+    def test_loading_strategy_this_client_does_not_know_is_read_as_it_is(
+        self, mocker, backend_fixtures
+    ):
+        # Arrange: a newer backend's strategy
+        self._mock_serving_variables(mocker, SERVING_NUM_INSTANCES_NO_LIMIT)
+        p_json = copy.deepcopy(
+            backend_fixtures["predictor"]["get_deployment_vllm_kserve_vllm_variant"][
+                "response"
+            ]
+        )
+        p_json["loadingStrategy"] = "STREAM_V2"
+
+        # Act
+        p = predictor.Predictor.from_response_json(copy.deepcopy(p_json))
+        p.update_from_response_json(copy.deepcopy(p_json))
+
+        # Assert
+        assert p.loading_strategy == "STREAM_V2"
+
+    def test_llm_this_client_does_not_know_is_read_as_it_is(
+        self, mocker, backend_fixtures
+    ):
+        self._mock_serving_variables(mocker, SERVING_NUM_INSTANCES_NO_LIMIT)
+        p_json = copy.deepcopy(
+            backend_fixtures["predictor"]["get_deployment_vllm_kserve_vllm_variant"][
+                "response"
+            ]
+        )
+        p_json["llm"] = {"source": "FUTURE", "id": "m"}
+
+        p = predictor.Predictor.from_response_json(copy.deepcopy(p_json))
+        assert p.llm == {"source": "FUTURE", "id": "m"}
+        p.update_from_response_json(copy.deepcopy(p_json))
+        assert p.llm == {"source": "FUTURE", "id": "m"}
+
+    def test_stored_llm_is_sent_only_after_the_caller_sets_one(
+        self, mocker, backend_fixtures
+    ):
+        self._mock_serving_variables(mocker, SERVING_NUM_INSTANCES_NO_LIMIT)
+        p_json = copy.deepcopy(
+            backend_fixtures["predictor"]["get_deployment_vllm_kserve_vllm_variant"][
+                "response"
+            ]
+        )
+        p_json["llm"] = {"source": "SHARED", "id": "other/qwen"}
+
+        # A stored pick is read, and an unrelated save keeps it by not sending it.
+        p = predictor.Predictor.from_response_json(copy.deepcopy(p_json))
+        assert p.llm == {"source": "SHARED", "id": "other/qwen"}
+        assert "llm" not in p.to_dict()
+
+        p.llm = {"source": "PROJECT", "id": "mine"}
+        assert p.to_dict()["llm"] == {"source": "PROJECT", "id": "mine"}
+
+        # The backend's answer is the stored pick again, not sent on the next save.
+        p.update_from_response_json(copy.deepcopy(p_json))
+        assert "llm" not in p.to_dict()
+
+        p.llm = {"source": "default"}
+        assert p.to_dict()["llm"] == {"source": "DEFAULT"}
+
+    def test_llm_given_on_creation_is_sent(self, mocker):
+        self._mock_serving_variables(mocker, SERVING_NUM_INSTANCES_NO_LIMIT)
+
+        p = predictor.Predictor(
+            name="my_model",
+            model_server=PREDICTOR.MODEL_SERVER_PYTHON,
+            model_name="my_model",
+            model_version=1,
+            model_framework=MODEL.FRAMEWORK_SKLEARN,
+            llm={"source": "EXTERNAL", "id": "acme/big"},
+        )
+
+        assert p.to_dict()["llm"] == {"source": "EXTERNAL", "id": "acme/big"}
+
+    def test_loading_strategy_this_client_does_not_know_is_refused_when_set(
+        self, mocker
+    ):
+        # Arrange
+        self._mock_serving_variables(mocker, SERVING_NUM_INSTANCES_NO_LIMIT)
+
+        # Act and assert
+        with pytest.raises(
+            ValueError, match="Loading strategy 'STREAM_V2' is not valid"
+        ):
+            predictor.Predictor(
+                name="my_llm",
+                model_server=PREDICTOR.MODEL_SERVER_VLLM,
+                model_name="my_llm",
+                model_version=1,
+                model_framework=MODEL.FRAMEWORK_LLM,
+                loading_strategy="STREAM_V2",
+            )
+
+    def test_loading_strategy_defaults_to_none_and_is_always_sent(self, mocker):
+        # Arrange
+        self._mock_serving_variables(mocker, SERVING_NUM_INSTANCES_NO_LIMIT)
+        from hsml.llm.predictor import Predictor as LLMPredictor
+
+        p = predictor.Predictor(
+            name="my_model",
+            model_server=PREDICTOR.MODEL_SERVER_PYTHON,
+            model_name="my_model",
+            model_version=1,
+            model_framework=MODEL.FRAMEWORK_SKLEARN,
+        )
+        llm = LLMPredictor(name="my_llm")
+
+        # Act + Assert
+        # None asks the backend to choose on create and to keep the stored value on update.
+        for pred in (p, llm):
+            assert pred.loading_strategy is None
+            serialized = pred.to_dict()
+            assert "loadingStrategy" in serialized
+            assert serialized["loadingStrategy"] is None
+
+    @pytest.mark.parametrize(
+        "model_server, loading_strategy",
+        [
+            (PREDICTOR.MODEL_SERVER_PYTHON, PREDICTOR.LOADING_STRATEGY_MOUNT),
+            (PREDICTOR.MODEL_SERVER_PYTHON, PREDICTOR.LOADING_STRATEGY_DOWNLOAD),
+            (
+                PREDICTOR.MODEL_SERVER_TF_SERVING,
+                PREDICTOR.LOADING_STRATEGY_MOUNT,
+            ),
+            (PREDICTOR.MODEL_SERVER_TRITON, PREDICTOR.LOADING_STRATEGY_MOUNT),
+            (PREDICTOR.MODEL_SERVER_TRITON, PREDICTOR.LOADING_STRATEGY_DOWNLOAD),
+            (PREDICTOR.MODEL_SERVER_VLLM, PREDICTOR.LOADING_STRATEGY_RUNAI_STREAMER),
+            (PREDICTOR.MODEL_SERVER_VLLM, PREDICTOR.LOADING_STRATEGY_MOUNT),
+            (PREDICTOR.MODEL_SERVER_VLLM, PREDICTOR.LOADING_STRATEGY_DOWNLOAD),
+        ],
+    )
+    def test_loading_strategy_accepted(self, mocker, model_server, loading_strategy):
+        # Arrange
+        self._mock_serving_variables(mocker, SERVING_NUM_INSTANCES_NO_LIMIT)
+
+        # Act
+        p = predictor.Predictor(
+            name="my_model",
+            model_server=model_server,
+            loading_strategy=loading_strategy,
+        )
+
+        # Assert
+        assert p.loading_strategy == loading_strategy
+        assert p.to_dict()["loadingStrategy"] == loading_strategy
+
+    def test_loading_strategy_invalid_value_raises(self, mocker):
+        # Arrange
+        self._mock_serving_variables(mocker, SERVING_NUM_INSTANCES_NO_LIMIT)
+
+        # Act + Assert
+        with pytest.raises(ValueError) as e_info:
+            predictor.Predictor(
+                name="my_model",
+                model_server=PREDICTOR.MODEL_SERVER_PYTHON,
+                loading_strategy="STREAM",
+            )
+
+        assert "Loading strategy 'STREAM' is not valid" in str(e_info.value)
+        assert "DOWNLOAD, MOUNT, RUNAI_STREAMER" in str(e_info.value)
+
+    @pytest.mark.parametrize(
+        "model_server",
+        [
+            PREDICTOR.MODEL_SERVER_PYTHON,
+            PREDICTOR.MODEL_SERVER_TF_SERVING,
+            PREDICTOR.MODEL_SERVER_TRITON,
+        ],
+    )
+    def test_loading_strategy_runai_streamer_on_non_vllm_raises(
+        self, mocker, model_server
+    ):
+        # Arrange
+        self._mock_serving_variables(mocker, SERVING_NUM_INSTANCES_NO_LIMIT)
+
+        # Act + Assert
+        with pytest.raises(ValueError) as e_info:
+            predictor.Predictor(
+                name="my_model",
+                model_server=model_server,
+                loading_strategy=PREDICTOR.LOADING_STRATEGY_RUNAI_STREAMER,
+            )
+
+        assert "is not supported by the" in str(e_info.value)
+        assert "'DOWNLOAD, MOUNT'" in str(e_info.value)
+
+    def test_loading_strategy_without_model_server_checks_only_the_value(self, mocker):
+        # Arrange
+        self._mock_serving_variables(mocker, SERVING_NUM_INSTANCES_NO_LIMIT)
+
+        # Act
+        p = predictor.Predictor(
+            name="my_model",
+            model_server=None,
+            loading_strategy=PREDICTOR.LOADING_STRATEGY_RUNAI_STREAMER,
+        )
+
+        # Assert
+        assert p.loading_strategy == PREDICTOR.LOADING_STRATEGY_RUNAI_STREAMER
+
+    def test_loading_strategy_setter_validates(self, mocker):
+        # Arrange
+        self._mock_serving_variables(mocker, SERVING_NUM_INSTANCES_NO_LIMIT)
+        from hsml.llm.predictor import Predictor as LLMPredictor
+
+        p = LLMPredictor(name="my_llm")
+
+        # Act
+        p.loading_strategy = PREDICTOR.LOADING_STRATEGY_RUNAI_STREAMER
+
+        # Assert
+        assert p.loading_strategy == PREDICTOR.LOADING_STRATEGY_RUNAI_STREAMER
+        p.loading_strategy = PREDICTOR.LOADING_STRATEGY_MOUNT
+        assert p.loading_strategy == PREDICTOR.LOADING_STRATEGY_MOUNT
+        with pytest.raises(ValueError, match="not valid"):
+            p.loading_strategy = "INVALID"
+        assert p.loading_strategy == PREDICTOR.LOADING_STRATEGY_MOUNT
+        p.loading_strategy = None
+        assert p.loading_strategy is None
+
+    @pytest.mark.parametrize(
+        "model_class, script_file, loading_strategy",
+        [
+            ("hsml.llm.model", None, PREDICTOR.LOADING_STRATEGY_RUNAI_STREAMER),
+            ("hsml.triton.model", None, PREDICTOR.LOADING_STRATEGY_MOUNT),
+            ("hsml.sklearn.model", "predictor.py", PREDICTOR.LOADING_STRATEGY_DOWNLOAD),
+        ],
+    )
+    def test_for_model_propagates_loading_strategy(
+        self, mocker, model_class, script_file, loading_strategy
+    ):
+        # Arrange
+        self._mock_serving_variables(mocker, SERVING_NUM_INSTANCES_NO_LIMIT)
+        import importlib
+
+        model_module = importlib.import_module(model_class)
+        model = model_module.Model(id=1, name="my_model", version=1)
+
+        # Act
+        p = predictor.Predictor.for_model(
+            model,
+            name="my_model",
+            script_file=script_file,
+            loading_strategy=loading_strategy,
+        )
+
+        # Assert
+        assert p.loading_strategy == loading_strategy
+        assert p.to_dict()["loadingStrategy"] == loading_strategy
+
+    def test_for_model_rejects_loading_strategy_unsupported_by_the_model_server(
+        self, mocker
+    ):
+        # Arrange
+        self._mock_serving_variables(mocker, SERVING_NUM_INSTANCES_NO_LIMIT)
+        from hsml.triton.model import Model as TritonModel
+
+        model = TritonModel(id=1, name="my_triton", version=1)
+
+        # Act + Assert
+        with pytest.raises(ValueError, match="not supported"):
+            predictor.Predictor.for_model(
+                model,
+                name="my_triton",
+                loading_strategy=PREDICTOR.LOADING_STRATEGY_RUNAI_STREAMER,
+            )
+
+    def test_update_from_response_json_preserves_loading_strategy(
+        self, mocker, backend_fixtures
+    ):
+        # Arrange
+        self._mock_serving_variables(mocker, SERVING_NUM_INSTANCES_NO_LIMIT)
+        p_json = backend_fixtures["predictor"][
+            "get_deployment_vllm_kserve_vllm_variant"
+        ]["response"]
+
+        p = predictor.Predictor.from_response_json(copy.deepcopy(p_json))
+        p.loading_strategy = PREDICTOR.LOADING_STRATEGY_DOWNLOAD
+
+        # Act
+        p.update_from_response_json(copy.deepcopy(p_json))
+
+        # Assert the refreshed object carries the backend's effective value
+        assert p.loading_strategy == PREDICTOR.LOADING_STRATEGY_RUNAI_STREAMER
+
     # Triton
 
     def test_triton_image_tag_round_trip(self, mocker, backend_fixtures):
@@ -2485,3 +2877,65 @@ class TestPredictorDefaultPredictor:
             _fv(), training_dataset_version=1, script_file=str(script)
         )
         assert p.script_file == str(script)
+
+
+class TestPredictorLlm:
+    def _predictor(self, mocker, **kwargs):
+        mocker.patch(
+            "hopsworks_common.client._get_serving_num_instances_limits",
+            return_value=-1,
+        )
+        mocker.patch(
+            "hopsworks_common.client._is_scale_to_zero_required", return_value=False
+        )
+        mocker.patch("hopsworks_common.client._is_saas_connection", return_value=False)
+        mocker.patch("hopsworks_common.client._is_kserve_installed", return_value=True)
+        return predictor.Predictor(
+            name="my_agent",
+            model_server=PREDICTOR.MODEL_SERVER_PYTHON,
+            script_file="/Projects/p/Resources/agents/my_agent/agent.py",
+            **kwargs,
+        )
+
+    def test_to_dict_sends_the_pick(self, mocker):
+        p = self._predictor(mocker, llm={"source": "SHARED", "id": "owner/dep"})
+
+        assert p.to_dict()["llm"] == {"source": "SHARED", "id": "owner/dep"}
+
+    def test_to_dict_leaves_an_untouched_pick_out(self, mocker):
+        assert "llm" not in self._predictor(mocker).to_dict()
+
+    def test_to_dict_sends_the_explicit_default(self, mocker):
+        p = self._predictor(mocker)
+
+        p.llm = {"source": "DEFAULT"}
+
+        assert p.to_dict()["llm"] == {"source": "DEFAULT"}
+
+    def test_response_pick_is_read_and_not_resent(self, mocker):
+        p = self._predictor(mocker)
+        body = p.to_dict()
+        body["llm"] = {"source": "PROJECT", "id": "mymodel"}
+
+        p.update_from_response_json(body)
+
+        assert p.llm == {"source": "PROJECT", "id": "mymodel"}
+        assert "llm" not in p.to_dict()
+
+    def test_null_response_clears_the_local_value(self, mocker):
+        p = self._predictor(mocker)
+        p.llm = {"source": "DEFAULT"}
+        body = p.to_dict()
+        body["llm"] = None
+
+        p.update_from_response_json(body)
+
+        assert p.llm is None
+        assert "llm" not in p.to_dict()
+
+    @pytest.mark.parametrize(
+        "llm", ["gpt", {"source": "OTHER", "id": "x"}, {"source": "PROJECT"}]
+    )
+    def test_invalid_pick_is_refused(self, mocker, llm):
+        with pytest.raises(ValueError):
+            self._predictor(mocker, llm=llm)

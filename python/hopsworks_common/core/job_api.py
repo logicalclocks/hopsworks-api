@@ -69,6 +69,8 @@ class JobApi:
         Parameters:
             name: Name of the job.
             config: Configuration of the job.
+                Set the optional `llm` key to `{"source": "PROJECT" | "SHARED" | "EXTERNAL", "id": ...}`, a model listed by [`ModelServing.get_llm_models`][hsml.model_serving.ModelServing.get_llm_models], to choose the model the job gets in `HOPSWORKS_LLM_MODEL`; leave it out to follow the project default model.
+                The backend refuses a model the project cannot use.
 
         Returns:
             The created job.
@@ -200,6 +202,27 @@ class JobApi:
             str(job.name),
         ]
         _client._send_request("DELETE", path_params)
+
+    def _delete_files_job(
+        self, name: str, delete_files: bool = False, delete_index: bool = False
+    ) -> None:
+        """Delete a files ingestion job, optionally with its dataset and index feature group.
+
+        Parameters:
+            name: Name of the job.
+            delete_files: Also delete the dataset the files were copied into.
+            delete_index: Also delete the index feature group the job created.
+        """
+        _client = client._get_instance()
+        path_params = ["project", _client._project_id, "jobs", name]
+        _client._send_request(
+            "DELETE",
+            path_params,
+            query_params={
+                "deleteFiles": bool(delete_files),
+                "deleteIndex": bool(delete_index),
+            },
+        )
 
     def _update_job(self, name: str, config: dict) -> job.Job:
         """Update the job.

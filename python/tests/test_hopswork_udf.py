@@ -146,6 +146,24 @@ class TestHopsworksUdf:
             "from hsfs.transformation_statistics import TransformationStatistics",
         ]
 
+    @pytest.mark.parametrize(
+        ("header", "city", "encoding"),
+        [
+            ("", "Łódź", "utf-8"),
+            ("# -*- coding: latin-1 -*-\n", "Malmö", "latin-1"),
+        ],
+        ids=["utf-8", "declared"],
+    )
+    def test_get_module_imports_reads_the_file_as_python_does(
+        self, tmp_path, header, city, encoding
+    ):
+        # Not in the locale's encoding: on Windows that is a code page such as cp1252,
+        # which has no character for the second byte of Ł in UTF-8.
+        path = tmp_path / "udf.py"
+        text = f"{header}import pandas as pd\n\n\ndef city():\n    return '{city}'\n"
+        path.write_bytes(text.encode(encoding))
+        assert HopsworksUdf._get_module_imports(str(path)) == ["import pandas as pd"]
+
     def test_extract_source_code(self):
         from .test_helpers.transformation_test_helper import test_function
 

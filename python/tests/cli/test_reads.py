@@ -198,7 +198,68 @@ def test_fg_preview_bad_column_errors(mock_project):
     fg.select.assert_not_called()
 
 
+def test_fg_preview_rejects_repeated_columns_before_reading(mock_project):
+    fg = _feature_group("transactions", features=[_feature("id", "bigint")])
+    mock_project.get_feature_store.return_value.get_feature_group.return_value = fg
+
+    result = CliRunner().invoke(
+        cli, ["--json", "fg", "preview", "transactions", "--columns", "id, id"]
+    )
+
+    assert result.exit_code == 2
+    assert "--columns" in result.stderr
+    assert "unique" in result.stderr
+    assert result.stdout == ""
+    fg.select.assert_not_called()
+
+
 # --- fv --------------------------------------------------------------------
+
+
+def test_fv_deploy_uses_model_serving_and_keeps_stdout_machine_readable(mock_project):
+    view = mock_project.get_feature_store.return_value.get_feature_view.return_value
+    serving = mock_project.get_model_serving.return_value
+    predictor = serving.create_feature_view_predictor.return_value
+    deployment = mock.Mock(schema=None, schema_id=17)
+    deployment.name = "transactions-endpoint"
+
+    def deploy():
+        print("Deployment created")
+        return deployment
+
+    predictor.deploy.side_effect = deploy
+    result = CliRunner().invoke(
+        cli,
+        [
+            "--json",
+            "fv",
+            "deploy",
+            "transactions",
+            "--version",
+            "1",
+            "--deployment-name",
+            "transactions-endpoint",
+            "--passed-feature",
+            "amount",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {
+        "name": "transactions-endpoint",
+        "schema_id": 17,
+        "unresolved": [],
+    }
+    assert "Deployment created" in result.stderr
+    serving.create_feature_view_predictor.assert_called_once_with(
+        view,
+        name="transactions-endpoint",
+        description=None,
+        training_dataset_version=None,
+        passed_features=["amount"],
+        script_file=None,
+        environment=None,
+    )
 
 
 def test_fv_list_hits_rest_endpoint(mock_project):
@@ -354,6 +415,34 @@ def test_datasource_infer_metadata_platform_intelligence_disabled(mock_project):
     assert "not enabled" in result.output.lower()
 
 
+def test_datasource_platform_intelligence_says_whether_it_is_on(mock_project):
+    for answer, printed in (
+        ("true", "enabled"),
+        ("false", "disabled"),
+        ("", "disabled"),
+    ):
+        with mock.patch(
+            "hopsworks_common.core.variable_api.VariableApi._get_variable",
+            return_value=answer,
+        ) as get_variable:
+            result = CliRunner().invoke(cli, ["datasource", "platform-intelligence"])
+
+        assert result.exit_code == 0
+        assert result.output.strip() == printed
+        get_variable.assert_called_once_with("platformIntelligenceEnabled")
+
+
+def test_datasource_platform_intelligence_reports_a_failed_request(mock_project):
+    with mock.patch(
+        "hopsworks_common.core.variable_api.VariableApi._get_variable",
+        side_effect=RuntimeError("503"),
+    ):
+        result = CliRunner().invoke(cli, ["datasource", "platform-intelligence"])
+
+    assert result.exit_code != 0
+    assert "could not read the platform intelligence setting" in result.output.lower()
+
+
 # --- td --------------------------------------------------------------------
 
 
@@ -483,37 +572,18 @@ def test_job_info_not_found(mock_project):
     assert result.exit_code != 0
 
 
-# --- files -----------------------------------------------------------------
-# Group was renamed from ``dataset`` to ``files``.
-
-
-def test_files_list_strings(mock_project):
-    api = mock.MagicMock()
-    api.list.return_value = ["Resources", "Jupyter"]
-    mock_project.get_dataset_api.return_value = api
-    result = CliRunner().invoke(cli, ["files", "list"])
-    assert result.exit_code == 0, result.output
-    assert "Resources" in result.output
-
-
-def test_files_list_inodes(mock_project):
-    api = mock.MagicMock()
-    inode = mock.MagicMock()
-    inode.name, inode.dir, inode.size = "train.parquet", False, 1024
-    api.list.return_value = [inode]
-    mock_project.get_dataset_api.return_value = api
-    result = CliRunner().invoke(cli, ["files", "list", "Resources"])
-    assert result.exit_code == 0, result.output
-    assert "train.parquet" in result.output
-
-
 # --- context ---------------------------------------------------------------
 
 
 def test_context_markdown(mock_project):
     fs = mock_project.get_feature_store.return_value
-    fs.get_feature_groups.return_value = [
-        _feature_group("txn", features=[_feature("id", "bigint", primary=True)])
+    fs._feature_group_api._get_all_metadata.return_value = [
+        {
+            "type": "cachedFeaturegroupDTO",
+            "name": "txn",
+            "version": 1,
+            "features": [{"name": "id", "type": "bigint", "primary": True}],
+        }
     ]
     with (
         mock.patch.object(context_cmd.fv_cmd, "_list_feature_views", return_value=[]),
@@ -529,7 +599,9 @@ def test_context_markdown(mock_project):
 
 def test_context_json(mock_project):
     fs = mock_project.get_feature_store.return_value
-    fs.get_feature_groups.return_value = [_feature_group("txn")]
+    fs._feature_group_api._get_all_metadata.return_value = [
+        {"type": "cachedFeaturegroupDTO", "name": "txn", "version": 1}
+    ]
     with (
         mock.patch.object(context_cmd.fv_cmd, "_list_feature_views", return_value=[]),
         mock.patch.object(context_cmd.model_cmd, "_list_models", return_value=[]),
@@ -577,7 +649,9 @@ def test_login_banner_does_not_pollute_stdout(authed_config, capsys):
 
     def fake_login(**kwargs):
         print("Logged in to project, explore it here http://x")
-        return mock.MagicMock(name="Project")
+        project = mock.MagicMock()
+        project.name = kwargs["project"]
+        return project
 
     ctx = click.Context(click.Command("x"))
     with mock.patch.object(hopsworks, "login", side_effect=fake_login):

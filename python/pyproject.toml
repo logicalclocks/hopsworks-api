@@ -72,16 +72,22 @@ hopsworks = "hopsworks.cli.main:main"
 
 [project.optional-dependencies]
 python = [
-    "pyarrow>=17.0,<26",
+    "pyarrow>=17.0,<27",
     "confluent-kafka<=2.15.1",
     "fastavro>=1.4.11,<=1.12.1",
     "tqdm",
     "hops-deltalake==1.4.0-post131; sys_platform == 'linux' or (sys_platform == 'darwin' and platform_machine == 'arm64')",
     "pyiceberg>=0.11.0,<0.13.0",
     "httpx<=0.28.1",
+    # ModelServing.get_workload_llm_client in jobs, notebooks and apps, whose images install this extra.
+    # Below 3 because the python-feature-pipeline image installs auto-ontology-server on top of it, which requires openai<3.
+    "openai>=1.55.3,<3",
 ]
 sqlalchemy-1 = [
     "pandas<2.2.0; python_version < '3.13'",
+    # SQLAlchemy 1 resolves pandas<2.2 and NumPy 1, and pyarrow 26 only imports
+    # with NumPy 2 without declaring it.
+    "pyarrow<26",
     "sqlalchemy<2.0.0",
 ]
 great-expectations = ["great_expectations>=0.18.12,<=1.24.0"]
@@ -93,33 +99,58 @@ dev-no-opt = [
     # the job could no longer catch anything -- which matters because
     # project.get_agent_serving() is documented as working on the core
     # dependencies alone. They are in [dev], where the agent tests run.
+    # [python] brings openai for the workload images, so the job uninstalls it.
     "hopsworks[python,trino,terminal]",
+    # Test the newest pyarrow: uv locks one version for every extra, and the
+    # NumPy 1 extras hold pyarrow below 26, which only imports with NumPy 2.
+    "pyarrow>=26; python_version >= '3.11'",
+    "numpy>=2; python_version >= '3.11'",
     "httpx",
     "pytest==7.4.4",
     "pytest-mock==3.12.0",
     "pytest-cov>=4.0",
+    # the A2A task stores are tested on SQLite through SQLAlchemy's async engine.
+    # <0.22: in 0.22 a second close of a connection never returns, which hangs
+    # the A2A tests (https://github.com/omnilib/aiosqlite/issues/403)
+    "aiosqlite>=0.20,<0.22",
     "ruff==0.15.6",
     "docsig==0.79.0",
+    # astroid 4.4.0 breaks docsig 0.79.0.
+    "astroid<4.4",
     "pyspark==4.1.1",
     "moto[s3]==5.0.0",
     "pandas>=2.2.0",
     "typeguard==4.2.1",
     "delta-spark==4.3.1",
     "setuptools; python_version >= '3.12'",
+    # The Confluence sync job converts page bodies with it; the python-feature-pipeline image pins the same version.
+    # Not a dependency of any hopsworks extra, and imported only inside the job's functions.
+    "markdownify==1.2.4",
 ]
 dev-pandas1 = [
     "hopsworks[python,trino,terminal]",
     "pytest==7.4.4",
     "pytest-mock==3.12.0",
     "pytest-cov>=4.0",
+    # the A2A task stores are tested on SQLite through SQLAlchemy's async engine.
+    # <0.22: in 0.22 a second close of a connection never returns, which hangs
+    # the A2A tests (https://github.com/omnilib/aiosqlite/issues/403)
+    "aiosqlite>=0.20,<0.22",
     "ruff==0.15.6",
     "docsig==0.79.0",
+    # astroid 4.4.0 breaks docsig 0.79.0.
+    "astroid<4.4",
     "pyspark==4.1.1",
     "moto[s3]==5.0.0",
     "pandas<=1.5.3; python_version < '3.12'",
     "numpy<2; python_version < '3.12'",
+    # SQLAlchemy 1 keeps NumPy 1 on every Python, and pyarrow 26 only imports
+    # with NumPy 2 without declaring it.
+    "pyarrow<26",
     "sqlalchemy<=1.4.48",
     "delta-spark==4.3.1",
+    # The Confluence sync job tests convert page bodies with it, as in dev-no-opt.
+    "markdownify==1.2.4",
 ]
 dev = [
     "hopsworks[dev-no-opt,great-expectations,polars,python,mcp,trino]",
@@ -134,9 +165,16 @@ dev = [
     "prometheus-client==0.26.0",
     "opentelemetry-sdk==1.45.1",
 ]
+# The Claude Agent SDK and its instrumentor at the versions the agent image
+# installs, for the tests that run the real instrumentor. Not in dev, to keep
+# about 150 MB out of every test job: only the Python 3.13 job installs it.
+dev-claude-agents = [
+    "claude-agent-sdk==0.2.178",
+    "openinference-instrumentation-claude-agent-sdk==0.1.7",
+]
 polars = [
     "polars>=0.20.31,<=1.40.1",
-    "pyarrow>=17.0,<26",
+    "pyarrow>=17.0,<27",
 ]
 openai = [
     "openai>=1.55.3,<4",
@@ -167,6 +205,18 @@ agents = [
     # Pinned to a minor version so an upstream change to the protocol fails our
     # tests rather than a deployed agent.
     "ag-ui-protocol>=1.0.0,<1.1",
+    # A2A (Agent2Agent) 1.0: the card, the JSON-RPC and REST bindings, the task
+    # store and push delivery are the reference implementation's. Pinned to the
+    # minor version, as AG-UI is: the adapter builds on 1.3 internals (the V2
+    # request handler, the request-context builder, the compat card), which a
+    # minor release may move.
+    # Not [grpc]: the gRPC binding needs only grpcio, a core dependency, and the
+    # extra adds grpcio-tools and grpcio-reflection, which nothing here imports.
+    "a2a-sdk[fastapi,signing,encryption]>=1.3.0,<1.4",
+    # The async half of SQLAlchemy, which the A2A task stores on the project's
+    # online database run on. SQLAlchemy 2 itself comes with agents-memory, and
+    # the driver is the aiomysql build hopsworks already depends on.
+    "greenlet>=3.0",
     "opentelemetry-sdk>=1.0.0",
     "opentelemetry-exporter-otlp-proto-http>=1.0.0",
 ]
@@ -232,6 +282,7 @@ include = [
     "skills/**/*.js",
     "skills/**/*.json",
     "skills/**/*.css",
+    "skills/**/*.template",
     "skills/**/*.svg",
     "skills/**/*.png",
     "skills/**/*.ttf",

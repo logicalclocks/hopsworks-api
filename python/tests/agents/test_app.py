@@ -1,5 +1,6 @@
 import asyncio
 import json
+from pathlib import Path
 
 import hopsworks_agents.protocol.app as app_module
 import pytest
@@ -83,6 +84,10 @@ class TestManifestAndHealth:
             "run": "/v1/run",
             "chat": "/v1/chat",
             "feedback": "/v1/feedback",
+            "agent_card": "/.well-known/agent-card.json",
+            "a2a": "/a2a",
+            "a2a_rest": "/a2a/rest",
+            "a2a_notifications": "/a2a/notifications",
         }
         capabilities = manifest["capabilities"]
         # AG-UI's AgentCapabilities, so an AG-UI client can read it as it is
@@ -311,17 +316,22 @@ class TestSyncHandlersOffTheLoop:
         # blocking model call. Run inline it holds the event loop for the whole
         # turn: other conversations wait, and so does the liveness probe --
         # which on timing out restarts the pod mid-chat.
-        import time
+        import threading
 
         import httpx
 
         app = AgentApp(tracing=False, memory=None)
         events = []
+        started = threading.Event()
+        answered = threading.Event()
 
         @app.chat
         def chat(request):
             events.append("chat-start")
-            time.sleep(0.1)
+            started.set()
+            # Off the loop, the health check is answered while the handler waits.
+            # Inline, it cannot be, and the wait runs out first.
+            answered.wait(5)
             events.append("chat-end")
             return "hello"
 
@@ -331,8 +341,10 @@ class TestSyncHandlersOffTheLoop:
             ) as client:
 
                 async def health():
+                    await asyncio.to_thread(started.wait, 5)
                     await client.get("/health")
                     events.append("health")
+                    answered.set()
 
                 await asyncio.gather(
                     client.post("/v1/chat", json=make_request("q")), health()
@@ -523,6 +535,52 @@ class TestFrameworkAndTracing:
         monkeypatch.delenv("AGENT_FRAMEWORK", raising=False)
         app = AgentApp(framework=framework)
         assert app.framework == expected
+
+    def test_claude_discovers_only_selected_packaged_skills(
+        self, monkeypatch, tmp_path, skill_catalogue
+    ):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("AGENT_FRAMEWORK", "claude_agents")
+        monkeypatch.setenv("HOPSWORKS_AGENT_SKILLS", "jobs, orders")
+        app = AgentApp()
+        skills = app.platform_skills
+        directory = Path(skills.claude_dirs[0]) / ".claude" / "skills"
+        assert sorted(p.name for p in directory.iterdir()) == skills.names
+        assert (directory / "orders/references/guide.md").is_file()
+        assert not (tmp_path / ".claude").exists()
+        assert "jobs" in skills.catalogue()
+        assert "[Orders]" in skills.read_skill("jobs")
+
+        disabled = AgentApp(platform_skills="none").platform_skills
+        assert disabled.names == disabled.claude_dirs == []
+        assert disabled.catalogue() == ""
+
+    @pytest.mark.parametrize(
+        "framework", ["langgraph", "llamaindex", "openai_agents", "custom"]
+    )
+    def test_framework_skill_tool_obeys_selection(self, framework, skill_catalogue):
+        skills = AgentApp(
+            framework=framework, platform_skills=["orders"]
+        ).platform_skills
+        assert skills.claude_dirs == []
+        assert skills.names == ["orders"]
+        assert "jobs" not in skills.catalogue()
+        for unselected in ("jobs", "../orders"):
+            with pytest.raises(ValueError, match="not enabled"):
+                skills.read_skill(unselected)
+
+    def test_platform_skill_defaults_and_invalid_selection(
+        self, monkeypatch, skill_catalogue
+    ):
+        monkeypatch.delenv("HOPSWORKS_AGENT_SKILLS", raising=False)
+        for framework in ("langgraph", "llamaindex", "openai_agents", "custom"):
+            skills = AgentApp(framework=framework).platform_skills
+            assert sorted(skills.names) == ["jobs", "orders", "unused"]
+            assert skills.claude_dirs == []
+        claude_app = AgentApp(framework="claude-agent-sdk")
+        assert "jobs" in claude_app.platform_skills.names
+        with pytest.raises(ValueError, match="Unknown Hopsworks skill"):
+            AgentApp(platform_skills=["typo"])
 
     def test_unknown_framework_falls_back(self, monkeypatch):
         monkeypatch.delenv("AGENT_FRAMEWORK", raising=False)
@@ -4109,7 +4167,12 @@ class TestMemoryRoutesCanBeWithheld:
 
         # the agent still remembers; it just does not answer for it
         client.post("/v1/chat", json=make_request("hello", conversation_id="c1"))
-        assert [turn["content"] for turn in memory.get("c1")] == ["hello", "ok"]
+        # under the caller, which off the platform is the anonymous one: such
+        # an agent keeps each caller's conversations apart (see test_a2a_durable)
+        assert [turn["content"] for turn in memory.get("anonymous/c1")] == [
+            "hello",
+            "ok",
+        ]
 
     def test_they_are_served_by_default(self, tmp_path):
         app, _ = self._app(tmp_path)
@@ -4775,17 +4838,67 @@ class TestTheRelayConnectsAsTheDeployment:
         monkeypatch.setenv("REST_ENDPOINT", "https://hopsworks:8182")
         built = []
 
+        live = type("Client", (), {"_connected": True})()
+
         def fake_get_instance():
             if not built:
                 raise Exception("Couldn't find client. Try reconnecting to Hopsworks.")
-            return "the client"
+            return live
 
         monkeypatch.setattr(hopsworks_client, "_get_instance", fake_get_instance)
         monkeypatch.setattr(
             hopsworks_client, "_init", lambda kind: built.append(kind), raising=False
         )
 
-        assert platform._connect() == "the client"
+        assert platform._connect() is live
+        assert built == ["hopsworks"]
+
+    def test_a_login_after_the_first_call_does_not_strand_the_relay(self, monkeypatch):
+        # The card is signed at startup, and managed memory then logs in again,
+        # which stops the client the first call saw. The relay kept that one,
+        # so every verdict after it was a bare 500.
+        from hopsworks_agents.protocol.platform import PlatformClient
+        from hopsworks_common import client as hopsworks_client
+
+        platform = PlatformClient()
+        monkeypatch.setattr(PlatformClient, "deployment_id", "7", raising=False)
+        monkeypatch.setenv("REST_ENDPOINT", "https://hopsworks:8182")
+        first = type("Client", (), {"_connected": True})()
+        second = type("Client", (), {"_connected": True})()
+        current = [first]
+        monkeypatch.setattr(hopsworks_client, "_get_instance", lambda: current[0])
+        monkeypatch.setattr(
+            hopsworks_client,
+            "_init",
+            lambda kind: pytest.fail("a live client needs no new one"),
+            raising=False,
+        )
+
+        assert platform._connect() is first
+        first._connected = False  # what hopsworks.login() does to it
+        current[0] = second
+        assert platform._connect() is second
+
+    def test_a_stopped_client_is_replaced_by_the_deployments_own(self, monkeypatch):
+        from hopsworks_agents.protocol.platform import PlatformClient
+        from hopsworks_common import client as hopsworks_client
+
+        platform = PlatformClient()
+        monkeypatch.setattr(PlatformClient, "deployment_id", "7", raising=False)
+        monkeypatch.setenv("REST_ENDPOINT", "https://hopsworks:8182")
+        stopped = type("Client", (), {"_connected": False})()
+        fresh = type("Client", (), {"_connected": True})()
+        current = [stopped]
+        built = []
+
+        def fake_init(kind):
+            built.append(kind)
+            current[0] = fresh
+
+        monkeypatch.setattr(hopsworks_client, "_get_instance", lambda: current[0])
+        monkeypatch.setattr(hopsworks_client, "_init", fake_init, raising=False)
+
+        assert platform._connect() is fresh
         assert built == ["hopsworks"]
 
     def test_an_agent_outside_hopsworks_is_told_so(self, monkeypatch):

@@ -1,14 +1,14 @@
 ---
 name: hops-factory
-description: Use when creating, editing, cloning, importing, exporting or deleting a software factory in Hopsworks (the six built-in ML system and analytics layer factories, or a project's own), or writing a factory definition YAML. Auto-invoke on "factory", "new factory", "factory definition", "hops factory". Input what the factory should build; output a validated definition imported into the project.
+description: Use when creating, editing, cloning, importing, exporting or deleting a software factory in Hopsworks (the built-in ML system, LLM fine-tuning, analytics and ontology factories, or a project's own), or writing a factory definition YAML. Auto-invoke on "factory", "new factory", "factory definition", "hops factory". Input what the factory should build; output a validated definition imported into the project.
 ---
 
 # Hopsworks software factories
 
 A factory is a YAML definition: the questions of a creation form, the phases of the build, and the instructions Claude Code follows to build what the answers describe.
 The Hopsworks UI generates the form, the Factory page section and the progress bar from it.
-Nine factories are built in and read-only: `ml-batch`, `ml-realtime`, `ml-streaming` (batch features in dbt on Trino and streaming features in Spark Structured Streaming) and `ml-agent` (ML systems), `analytics-bronze`, `analytics-silver` and `analytics-gold` (analytics layers), `analytics-pipeline` (a data pipeline in PySpark, DuckDB, Polars or dbt on Trino, built from its written instructions, whose system.yaml has only the `features` block), and `analytics-ingestion` (dlt ingestion of data sources into feature groups, built from its written instructions, whose system.yaml has only the `ingestion` block); `analytics-bronze` builds only its examples, generated data from a generator in the hops-analytics references.
-A project's data owners add its own: written from scratch, cloned from any factory, or imported from a YAML file.
+Fourteen factories are built in and read-only: `ml-batch`, `ml-realtime`, `ml-streaming` (batch features in dbt on Trino and streaming features in Spark Structured Streaming) and `ml-agent` (ML systems), `ml-finetune` (LoRA or QLoRA fine-tuning of a foundation model on GPUs in a Python or Ray job, evaluated against the base model and served with vLLM, built from its written instructions), `ml-rag` (documents in chosen directories chunked and embedded into a feature group with a vector index, k chosen from a retrieval evaluation, and answered by an LLM through an agent deployment and an app or one Python app, built from its written instructions), `analytics-bronze`, `analytics-silver`, `analytics-gold` and `analytics-semantic` (analytics layers), `analytics-pipeline` (a data pipeline in PySpark, DuckDB, Polars or dbt on Trino, built from its written instructions, whose system.yaml has only the `features` block), `analytics-ingestion` (dlt ingestion of data sources into feature groups, built from its written instructions, whose system.yaml has only the `ingestion` block), `ontology` (an auto-generated ontology and chat over feature groups, SQL data sources and documents, as a Python app, jobs, a read-only relate graph, a vectors store and a generated semantic project the chat queries, with LLMs on the LLM gateway and the embedding model on CPU in the app by default, or vLLM deployments; see hops-ontology), and `custom-factory` (designs a project factory of your own in the requirements chat: purpose, data, steps, functional and non-functional requirements each with the test, evaluation or benchmark that checks it, and consumption; its build writes, validates and imports the definition, and the new factory's verify phase runs those checks on every system it builds); `analytics-bronze` builds only its examples, generated data from a generator in the hops-analytics references.
+A project's data owners add its own: designed with the Factory's coding agent through `custom-factory`, written from scratch, cloned from any factory, or imported from a YAML file.
 
 ## Contract
 - **Input:** what the factory should build and what to ask the user.
@@ -76,7 +76,7 @@ build:
 - `key` puts an answer at a dotted path of the answers the build gets; the id when absent.
 - `account_env` fields (`env: LLM_API_KEY`, `secret: true`) are saved as the user's account variables, never in `system.yaml`.
 - `secrets` fields ask for rows of a variable name and a hidden value; each value is saved as a private account variable, and only the names reach `system.yaml`.
-- A credential the answers lack is asked for in the chat with a `hops-secret` block, never in a message or with AskUserQuestion (see `hops-data-sources`): the chat saves it as a private account variable and you get its name.
+- A credential the answers lack is asked for in the chat with a `hops-secret` block, never in a message or with AskUserQuestion or `ask_user` (see `hops-data-sources`): the chat saves it as a private account variable and you get its name.
 - `presets` are named starting answers, listed under the factory's New button: `{id, label, answers: {<field id>: ...}, fixed: {...}}`.
 - A phase key cannot be `system`, `factory` or `schema_version`.
 - To extend a built-in instead of replacing it, clone it: the clone keeps `build.builtin` (`mlsystem`, `analytics-bronze`, `analytics-silver` or `analytics-gold`) and its questions; answers the built-in build does not read land in `requirements.extra` and the clone's instructions in `factory.instructions` of each system's `system.yaml`.
@@ -92,3 +92,4 @@ Field types, list columns and every rule: [references/definition.md](references/
 ## Next steps
 - [hops-job](../hops-job/SKILL.md) — the jobs a factory's build creates and schedules.
 - [hops-ui-navigation](../hops-ui-navigation/SKILL.md) — the Factory page and Manage factories.
+- [hops-ontology](../../data/hops-ontology/SKILL.md) — what the `ontology` factory builds, and how to ask its systems questions.

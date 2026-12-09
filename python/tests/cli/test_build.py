@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import shlex
 import subprocess
 import sys
 import threading
@@ -16,6 +17,8 @@ from hopsworks.cli import auth, session
 from hopsworks.cli.commands import analytics, build, mlsystem
 from hopsworks.cli.main import cli
 from hopsworks_common.core import factory_api
+
+from tests.cli.helpers import without_git
 
 
 if TYPE_CHECKING:
@@ -96,7 +99,10 @@ def _doc(target: Path) -> dict:
     return yaml.safe_load((target / "system.yaml").read_text(encoding="utf-8"))
 
 
-def test_an_example_asks_only_where_the_code_goes(tmp_path, monkeypatch, quiet):
+@pytest.mark.parametrize("git", [True, False], ids=["git", "no-git"])
+def test_an_example_asks_only_where_the_code_goes(tmp_path, monkeypatch, quiet, git):
+    if not git:
+        without_git(monkeypatch, tmp_path)
     done = _example(tmp_path, monkeypatch, ["1"], "churn-example")
     assert done.exit_code == 0, done.output
     doc = _doc(tmp_path / "churn-example")
@@ -107,7 +113,7 @@ def test_an_example_asks_only_where_the_code_goes(tmp_path, monkeypatch, quiet):
     assert (
         "Which data" not in done.output and "How are the predictions" not in done.output
     )
-    assert "claude '/hops-build churn-example'" in done.output
+    assert "hops factory launch -- '/hops-build churn-example'" in done.output
 
 
 def test_the_helpdesk_example_keeps_its_llm_in_account_env_vars(
@@ -132,7 +138,7 @@ def test_the_helpdesk_example_keeps_its_llm_in_account_env_vars(
     assert done.exit_code == 0, done.output
     assert saved == {
         "LLM_URL": ("https://llm.example/v1", "PRIVATE"),
-        "LLM_MODEL": ("gpt-4o-mini", "PRIVATE"),
+        "LLM_MODEL": ("gpt-6-luna", "PRIVATE"),
         "LLM_API_KEY": (key, "PRIVATE"),
     }
     assert key not in done.output
@@ -183,11 +189,20 @@ def test_the_build_starts_in_the_system_directory(tmp_path, monkeypatch, quiet):
     assert done.exit_code == 0, done.output
     [window] = windows
     assert window[window.index("-c") + 1] == str(tmp_path / "churn-example")
-    # The build holds the lease the run took, and gets its token.
+    # The window adopts the lease the run took, and opens the agent on it.
     lease = json.loads((tmp_path / "churn-example" / ".hops.lock").read_text())
-    assert (
-        window[-1]
-        == f"env HOPS_LEASE_TOKEN={lease['token']} claude '/hops-build churn-example'"
+    assert window[-1] == shlex.join(
+        [
+            "env",
+            f"HOPS_LEASE_TOKEN={lease['token']}",
+            "/usr/bin/hops",
+            "factory",
+            "launch",
+            "--dir",
+            str(tmp_path / "churn-example"),
+            "--",
+            "/hops-build churn-example",
+        ]
     )
     again = CliRunner(env={"HOPS_LEASE_TOKEN": ""}).invoke(
         cli, ["factory", "run", "ml-test", "churn-example"]
@@ -209,7 +224,7 @@ def test_the_ui_starts_an_example_by_name_and_resumes_it(tmp_path, monkeypatch, 
     again = _example(tmp_path, monkeypatch, [], "recs-example")
     assert again.exit_code == 0, again.output
     assert "Where should the code go?" not in again.output
-    assert "claude '/hops-build recs-example'" in again.output
+    assert "hops factory launch -- '/hops-build recs-example'" in again.output
     unknown = _example(tmp_path, monkeypatch, [], "fraud")
     assert unknown.exit_code != 0 and "churn-example" in unknown.output
 
@@ -333,7 +348,8 @@ def test_the_uis_answers_override_an_example(tmp_path, monkeypatch, quiet):
     assert doc["data"]["user_events"]["writes"]["feature_group"] == "user_events"
     # A second Create resumes the system rather than failing on it.
     again = _run(tmp_path, monkeypatch, [], "--answers", path)
-    assert again.exit_code == 0 and "resuming" in again.output
+    assert again.exit_code == 0
+    assert "Resuming my-helpdesk" in again.output
 
 
 def test_answers_are_checked(tmp_path, monkeypatch, quiet):
@@ -413,8 +429,10 @@ def test_code_outside_hopsfs_is_registered_by_its_repository(tmp_path, monkeypat
         check=True,
     )
     assert (
-        mlsystem.code_location(repo / "churn-example") == "git@github.com:o/churn.git"
+        mlsystem.code_location(repo / "churn-example")
+        == "git@github.com:o/churn.git#hopsworks-path=/churn-example"
     )
+    assert mlsystem.code_location(repo) == "git@github.com:o/churn.git"
     (tmp_path / "loose").mkdir()
     with pytest.raises(click.ClickException):
         mlsystem.code_location(tmp_path / "loose")

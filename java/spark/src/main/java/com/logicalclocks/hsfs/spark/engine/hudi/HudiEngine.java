@@ -76,6 +76,7 @@ import com.logicalclocks.hsfs.Feature;
 import com.logicalclocks.hsfs.FeatureGroupBase;
 import com.logicalclocks.hsfs.FeatureGroupCommit;
 import com.logicalclocks.hsfs.FeatureStoreException;
+import com.logicalclocks.hsfs.EntityEndpointType;
 import com.logicalclocks.hsfs.HudiOperationType;
 import com.logicalclocks.hsfs.constructor.FeatureGroupAlias;
 import com.logicalclocks.hsfs.engine.FeatureGroupUtils;
@@ -83,6 +84,7 @@ import com.logicalclocks.hsfs.metadata.FeatureGroupApi;
 import com.logicalclocks.hsfs.spark.FeatureGroup;
 import com.logicalclocks.hsfs.spark.FeatureStore;
 import com.logicalclocks.hsfs.spark.StreamFeatureGroup;
+import com.logicalclocks.hsfs.spark.engine.StatisticsEngine;
 
 import scala.collection.Seq;
 
@@ -163,7 +165,6 @@ public class HudiEngine {
   protected static final String DELTA_SOURCE_ORDERING_FIELD_OPT_KEY = "sourceOrderingField";
 
   protected static final String MIN_SYNC_INTERVAL_SECONDS = "minSyncIntervalSeconds";
-  protected static final String SPARK_MASTER = "yarn";
   protected static final String PROJECT_ID = "projectId";
   protected static final String FEATURE_STORE_NAME = "featureStoreName";
   protected static final String SUBJECT_ID = "subjectId";
@@ -685,7 +686,17 @@ public class HudiEngine {
     FeatureGroupCommit fgCommit = getLastCommitMetadata(sparkSession, streamFeatureGroup.getLocation());
     if (fgCommit != null) {
       featureGroupApi.featureGroupCommit(streamFeatureGroup, fgCommit);
-      streamFeatureGroup.computeStatistics();
+      if (streamFeatureGroup.getStatisticsConfig().getEnabled()
+          && new StatisticsEngine(EntityEndpointType.FEATURE_GROUP)
+              .incrementalStatisticsEnabled(streamFeatureGroup.getStatisticsConfig())) {
+        // The ingestion statistics run the commit triggers profiles the table and merges into the previous
+        // snapshot. A full profile saved here would be reused by that run as the commit's statistics, so no
+        // merge would ever happen.
+        LOGGER.info("Incremental statistics are on, leaving the statistics of commit "
+            + fgCommit.getCommitID() + " to the ingestion statistics run");
+      } else {
+        streamFeatureGroup.computeStatistics();
+      }
     }
   }
   

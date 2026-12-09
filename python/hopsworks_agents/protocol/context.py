@@ -14,9 +14,12 @@ SSE.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
+import threading
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 from hopsworks_apigen import public
@@ -26,6 +29,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, MutableMapping
 
     from .evaluation import EvalTrial
+    from .harness_sessions import ClaudeSession
     from .memory import ChatMemory, Turn
     from .models import ChatRequest, ResumeAnswer
 
@@ -51,6 +55,15 @@ class HandlerContext:
         # correlation ids: stable for the life of this turn
         self.response_id = response_id
         self.message_id = request.message.id
+        #: Which protocol the turn arrived on: ``chat`` (``/v1/chat``), ``agui``
+        #: (``/v1/run``) or ``a2a``. Set by the route; for the handler that cares.
+        self.protocol = "chat"
+        #: The A2A task this turn is, when it arrived over A2A; None otherwise.
+        self.task_id: str | None = None
+        #: Set when the caller cancelled the task or hung up, for a handler that
+        #: wants to stop early inside a long tool: ``if ctx.cancelled.is_set()``.
+        #: The turn itself is interrupted at its next ``await`` regardless.
+        self.cancelled = asyncio.Event()
         # turn identity: groups every memory row this turn writes, so a reply,
         # its tool calls, and anything derived from them stay linked
         self.turn_id = turn_id
@@ -97,6 +110,34 @@ class HandlerContext:
         self._claimed = False
         # the turn asked a person and is waiting: the record is fresh, not held
         self._paused = False
+        # The app's A2A side, for a call to another agent made from this turn
+        # (remote_agent): where its records are kept and its notifications land.
+        self._a2a: Any = None
+        # how many calls this turn made to each remote agent, which names a
+        # call the same way on every run of the turn
+        self._delegations_made: dict[str, int] = {}
+        # whether this turn looked at what earlier turns left recorded
+        self._delegations_checked = False
+        # what earlier runs of this turn asked of each remote agent, the calls
+        # of those this run has taken up, and the place its next new call gets
+        self._delegations_prior: dict[str, list[Any]] = {}
+        self._delegations_claimed: set[str] = set()
+        self._delegations_next: dict[str, int] = {}
+        # one call at a time decides which earlier call it is
+        self._delegations_lock = asyncio.Lock()
+        # the calls of this run by the record they file under, each with the
+        # future of its outcome: a second call under the same key waits for
+        # the first instead of sending the message again
+        self._delegations_inflight: dict[str, Any] = {}
+        # Whether the app keeps its callers apart (memory_routes=False): what
+        # this turn asks of other agents is then filed and named per caller,
+        # whether or not the app serves A2A itself.
+        self._private = False
+        # Questions a tool of this turn has for a person, asked where raising
+        # would not reach the handler (a framework that turns a tool's
+        # exception into a message for the model): the turn pauses with them
+        # once the handler returns.
+        self._deferred_interrupts: list[dict[str, Any]] = []
         # the turn's root OTel span, set by the route when tracing is active.
         # None when untraced, so every read must tolerate it.
         self._span: Any = None
@@ -105,6 +146,16 @@ class HandlerContext:
         self._event_queue: asyncio.Queue[Any] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._event_buffer: list[dict[str, Any]] = []
+        # artifact chunks emitted while no transport streams them: assembled
+        # onto the response's artifacts when the turn ends
+        self._artifact_buffer: list[dict[str, Any]] = []
+        # Where the questions this turn asks are recorded: the conversation,
+        # or over A2A the task, since one context may hold several tasks.
+        self._pending_key = self.conversation_id
+        # The history as this turn first read it. Several turns of one
+        # conversation can run at once (A2A tasks on one context), and a turn
+        # that reads the conversation twice must not see it change under it.
+        self._history_snapshot: list[Turn] | None = None
         #: Tool names the handler has emitted an event for in this turn. The
         #: automatic span-driven emitter stays off them: an agent that reports
         #: its own progress has said what it wants shown.
@@ -127,6 +178,21 @@ class HandlerContext:
             answer.interrupt_id: answer for answer in getattr(request, "resume", [])
         }
         self._interrupts_asked = 0
+        # The Claude sessions this turn ran in, copied to HopsFS when it ends.
+        # With what each restored, and when its content was first written.
+        self._claude_sessions: dict[str, tuple[Any, float | None]] = {}
+        # Sessions of an agent without memory: run once, then dropped.
+        self._ephemeral_claude_sessions: set[str] = set()
+        # Set when the turn has ended and its sessions were saved or released:
+        # a handler still running after a hang-up then opens no session, since
+        # nothing would save or release it. Read and set under the lock.
+        self._claude_sessions_closed = False
+        self._claude_sessions_lock = threading.Lock()
+        # Set while no `def` handler of this turn runs in a worker thread: its
+        # sessions are saved only once it has returned, since a client that
+        # hangs up does not stop the thread or the CLI it is running.
+        self._handler_returned = threading.Event()
+        self._handler_returned.set()
 
     @property
     def history(self) -> list[Turn]:
@@ -139,7 +205,9 @@ class HandlerContext:
         """
         if self.memory is None:
             return []
-        return self.memory.get(self.conversation_id)
+        if self._history_snapshot is None:
+            self._history_snapshot = self.memory.get(self.conversation_id)
+        return list(self._history_snapshot)
 
     @property
     def summary(self) -> str | None:
@@ -429,6 +497,187 @@ class HandlerContext:
         return self.conversation_id if self._in_trial else self.subject
 
     @public
+    def claude_session(self, *, cwd: str | None = None) -> ClaudeSession:
+        """This conversation's Claude Agent SDK session, kept on HopsFS between turns.
+
+        The Claude CLI keeps a session as a file on the pod's disk, which a restart, a scale to zero or a new revision starts without.
+        This gives the conversation a session id of its own, puts its latest transcript back from HopsFS before the turn, and copies it to HopsFS when the turn ends.
+        Deleting the conversation deletes the transcript too, and the deployment's message retention applies to it.
+
+        Spread the result's `options` into the `ClaudeAgentOptions` of the `query()` that answers the user, and only that one.
+        A nested `query()`, such as an analyst the coordinator calls as a tool, runs in a session of its own.
+        When the result's `resumed` is false, give the model `history` in the prompt: the session has none of the earlier turns.
+
+        An agent without memory gets a new session every turn, kept nowhere, so it stays stateless.
+
+        Example:
+            ```python
+            session = await asyncio.to_thread(ctx.claude_session)
+            options = ClaudeAgentOptions(**session.options, system_prompt=SYSTEM, tools=[])
+            prompt = request.text if session.resumed else with_history(ctx.history, request.text)
+            async for message in query(prompt=prompt, options=options):
+                ...
+            ```
+
+        Parameters:
+            cwd: The working directory the CLI runs in, when the agent sets one; it is then part of `options`, so do not pass `cwd` to `ClaudeAgentOptions` as well.
+
+        Returns:
+            The session, with the options to run in it and whether it carries the earlier turns.
+
+        Raises:
+            AgentError: The stored transcript exists but could not be read (status 503, retryable); answering without it would lose the conversation.
+                Also when the conversation is still answering an earlier message (status 409, retryable), or when the turn has already ended, such as after the client hung up (status 409).
+        """
+        import uuid
+
+        from .harness_sessions import (
+            ClaudeSession,
+            SessionUnavailable,
+            _claim,
+            _conversation_session_id,
+            _release,
+            _restore,
+        )
+        from .models import AgentError
+
+        turn_over = AgentError(
+            "This turn has ended; its session is no longer open.",
+            code="turn_ended",
+            status_code=409,
+        )
+        if self.memory is None:
+            session_id = str(uuid.uuid4())
+            with self._claude_sessions_lock:
+                if self._claude_sessions_closed:
+                    raise turn_over
+                self._ephemeral_claude_sessions.add(session_id)
+            return ClaudeSession(session_id, False, cwd)
+        if self._claude_sessions_closed:
+            raise turn_over
+        session_id = _conversation_session_id(self.conversation_id, self._private)
+        if session_id in self._claude_sessions:
+            # Asked again in the same turn: the same session, restored once.
+            return ClaudeSession(
+                session_id, self._claude_sessions[session_id][0].resumed, cwd
+            )
+        if not _claim(session_id):
+            # Two CLI processes on one transcript would interleave their turns
+            # in the copy that is saved.
+            raise AgentError(
+                "This conversation is still answering an earlier message; "
+                "try again when it is done.",
+                code="conversation_busy",
+                status_code=409,
+                retryable=True,
+            )
+        retention = self._message_retention()
+        try:
+            opened = _restore(session_id, retention, cwd)
+        except SessionUnavailable as err:
+            _release(session_id)
+            self.logger.warning("Claude session unavailable: %s", err)
+            raise AgentError(
+                "This conversation's session could not be read; try again.",
+                code="session_unavailable",
+                status_code=503,
+                retryable=True,
+            ) from err
+        except BaseException:
+            _release(session_id)
+            raise
+        # A session that resumed nothing may still be given the history in its
+        # prompt, so its content is as old as the oldest message memory holds:
+        # its retention runs from then, not from this turn.
+        first_written = (
+            self._oldest_message_time()
+            if not opened.resumed and retention is not None
+            else None
+        )
+        with self._claude_sessions_lock:
+            if not self._claude_sessions_closed:
+                self._claude_sessions[session_id] = (opened, first_written)
+                return ClaudeSession(session_id, opened.resumed, cwd)
+        # The turn ended while the session was restored: it would stay claimed,
+        # and every later turn of the conversation on this pod refused.
+        _release(session_id)
+        raise turn_over
+
+    def _oldest_message_time(self) -> float | None:
+        """When the oldest message memory holds for this conversation was written, None when it cannot say."""
+        from .scope import _scoped, _ScopedMemory
+
+        memory, key = self.memory, self.conversation_id
+        if isinstance(memory, _ScopedMemory):
+            # Past the wrapper: transcript() is not scoped by it.
+            memory, key = memory._inner, _scoped(key)
+        transcript = getattr(memory, "transcript", None)
+        if transcript is None:
+            return None
+        try:
+            rows = transcript(key)
+        except Exception:  # noqa: BLE001 -- retention then runs from this turn
+            self.logger.warning(
+                "Could not read when this conversation started", exc_info=True
+            )
+            return None
+        times = []
+        for row in rows:
+            created = row.get("created_at") if isinstance(row, dict) else None
+            if not isinstance(created, str):
+                continue
+            with contextlib.suppress(ValueError):
+                moment = datetime.fromisoformat(created)
+                if moment.tzinfo is None:
+                    moment = moment.replace(tzinfo=timezone.utc)
+                times.append(moment.timestamp())
+        return min(times) if times else None
+
+    def _message_retention(self) -> int | None:
+        """How many days the memory keeps a message, which the session transcript follows."""
+        days = getattr(self.memory, "_message_retention", None)
+        return days if isinstance(days, int) else None
+
+    def _close_claude_sessions_if_none(self) -> bool:
+        """End the turn's sessions when it opened none, so a handler still running opens none after this; whether it did."""
+        with self._claude_sessions_lock:
+            if self._claude_sessions or self._ephemeral_claude_sessions:
+                return False
+            self._claude_sessions_closed = True
+            return True
+
+    def _save_claude_sessions(self) -> None:
+        """Copy every session this turn ran in to HopsFS, and drop the ones kept nowhere."""
+        from .harness_sessions import _discard_ephemeral, _release, _save
+
+        retention = self._message_retention()
+        with self._claude_sessions_lock:
+            self._claude_sessions_closed = True
+            sessions, self._claude_sessions = self._claude_sessions, {}
+            ephemeral, self._ephemeral_claude_sessions = (
+                self._ephemeral_claude_sessions,
+                set(),
+            )
+        for session_id, (opened, first_written) in sorted(sessions.items()):
+            try:
+                _save(session_id, opened, first_written, retention)
+            finally:
+                _release(session_id)
+        for session_id in sorted(ephemeral):
+            _discard_ephemeral(session_id)
+
+    def _release_claude_sessions(self) -> None:
+        """Give up this turn's sessions without saving them, for a handler that is still running."""
+        from .harness_sessions import _release
+
+        with self._claude_sessions_lock:
+            self._claude_sessions_closed = True
+            sessions, self._claude_sessions = self._claude_sessions, {}
+            self._ephemeral_claude_sessions = set()
+        for session_id in sessions:
+            _release(session_id)
+
+    @public
     def system_context(
         self,
         header: str = "Context from earlier:",
@@ -471,7 +720,7 @@ class HandlerContext:
         """:attr:`history`, read in a worker thread."""
         if self.memory is None:
             return []
-        return await asyncio.to_thread(self.memory.get, self.conversation_id)
+        return await asyncio.to_thread(lambda: self.history)
 
     @public
     async def asummary(self) -> str | None:
@@ -624,6 +873,46 @@ class HandlerContext:
         self._handler_emitted.add(name)
         self._emit_sync(name, status, message, data, event_id)
 
+    @public
+    async def emit_artifact(
+        self,
+        name: str,
+        part: Any,
+        *,
+        append: bool = False,
+        last: bool = False,
+        artifact_id: str | None = None,
+        description: str | None = None,
+    ) -> None:
+        """Send a piece of a named artifact while the handler works.
+
+        An A2A client receives it as a task artifact chunk as soon as it is
+        emitted, so a long report or a large file can go out as it is built
+        instead of with the reply.
+        The reply text itself needs none of this: it is always the artifact
+        named `response`.
+
+        Parameters:
+            name: The artifact's name, as the client lists it.
+            part: What to send: a `TextContent`, `ImageContent`, `AudioContent`, `FileContent` or `UrlContent`.
+            append: Whether this continues the artifact's earlier chunks rather than starting it.
+                The first chunk of an artifact always starts it, whatever is passed.
+            last: Whether this is the artifact's final chunk.
+            artifact_id: A stable id for clients that follow the artifact across chunks; the name by default.
+            description: What the artifact is, for a client that lists it.
+        """
+        payload: dict[str, Any] = {
+            "kind": "artifact",
+            "name": name,
+            "id": artifact_id or name,
+            "part": part.model_dump() if hasattr(part, "model_dump") else part,
+            "append": append,
+            "last": last,
+        }
+        if description is not None:
+            payload["description"] = description
+        self._dispatch(payload)
+
     async def _emit_tool_call(
         self,
         name: str,
@@ -766,11 +1055,18 @@ class HandlerContext:
                 )
 
     def _dispatch(self, payload: dict[str, Any]) -> None:
-        self._recorded_events.append(payload)
+        artifact = payload.get("kind") == "artifact"
+        if artifact:
+            # not a progress event: it is output, and can be megabytes, so it
+            # is neither recorded in the transcript nor shown as a chip
+            kind, buffer = "artifact", self._artifact_buffer
+        else:
+            self._recorded_events.append(payload)
+            kind, buffer = "tool_event", self._event_buffer
         queue = self._event_queue
         loop = self._loop
         if queue is None or loop is None:
-            self._event_buffer.append(payload)
+            buffer.append(payload)
             return
         try:
             running = asyncio.get_running_loop()
@@ -779,11 +1075,11 @@ class HandlerContext:
         if running is loop:
             # already on the request's event loop (handler called emit_event):
             # enqueue directly so ordering vs. yielded deltas is preserved
-            queue.put_nowait(("tool_event", payload))
+            queue.put_nowait((kind, payload))
         else:
             # off-thread (a framework tool running in a threadpool): hop back
             # onto the loop safely
-            loop.call_soon_threadsafe(queue.put_nowait, ("tool_event", payload))
+            loop.call_soon_threadsafe(queue.put_nowait, (kind, payload))
 
 
 # Arguments and results ride on progress events and into the memory transcript,

@@ -502,6 +502,10 @@ class TestAppTables:
         assert app.table_prefix == "app_reviews__"
         assert app.table_count == 2
 
+    def test_identity_signing_from_response(self, mocker):
+        assert self._app(mocker, signIdentity=True).sign_identity is True
+        assert self._app(mocker).sign_identity is False
+
     def test_older_app_is_not_managed(self, mocker):
         app = self._app(mocker)
         assert app.managed_db is False
@@ -546,6 +550,62 @@ class TestAppTables:
         assert app.get_tables() == [{"name": "app_reviews__notes"}]
         get_tables.assert_called_once_with("reviews")
 
+    def test_get_tables_says_where_each_table_is_stored(self, mocker):
+        app = self._app(mocker, managedDb=True, tablePrefix="app_reviews__")
+        mocker.patch.object(
+            AppApi,
+            "_get_tables",
+            return_value=[
+                {"name": "app_reviews__notes", "onDisk": True, "inMemory": False},
+                {"name": "app_reviews__settings", "onDisk": False, "inMemory": True},
+                {"name": "app_reviews__later", "created": False},
+            ],
+        )
+        notes, settings, later = app.get_tables()
+        assert (notes["on_disk"], notes["in_memory"]) == (True, False)
+        assert (settings["on_disk"], settings["in_memory"]) == (False, True)
+        assert "in_memory" not in later
+        assert (notes["onDisk"], settings["onDisk"]) == (True, False)
+        assert "onDisk" not in later
+
+    def test_get_tables_keeps_on_disk_under_its_earlier_key(self, mocker):
+        app = self._app(mocker, managedDb=True, tablePrefix="app_reviews__")
+        # A backend from before in-memory app tables sends onDisk only.
+        mocker.patch.object(
+            AppApi,
+            "_get_tables",
+            return_value=[
+                {
+                    "name": "app_reviews__notes",
+                    "registered": "2026-11-01T10:00:00Z",
+                    "created": True,
+                    "rows": 3,
+                    "onDisk": True,
+                }
+            ],
+        )
+        (notes,) = app.get_tables()
+        assert notes["onDisk"] is True
+        assert notes["on_disk"] is True
+        assert "in_memory" not in notes
+
+    def test_get_table_says_where_the_table_is_stored(self, mocker):
+        app = self._app(mocker, managedDb=True, tablePrefix="app_reviews__")
+        mocker.patch.object(
+            AppApi,
+            "_get_table",
+            return_value={
+                "name": "app_reviews__settings",
+                "onDisk": False,
+                "inMemory": True,
+                "columns": [{"name": "name", "primary": True, "onDisk": False}],
+            },
+        )
+        table = app.get_table("app_reviews__settings")
+        assert table["in_memory"] is True
+        assert table["on_disk"] is False
+        assert table["columns"][0]["on_disk"] is False
+
     def test_preview_table_delegates_with_limit(self, mocker):
         app = self._app(mocker, managedDb=True, tablePrefix="app_reviews__")
         preview = mocker.patch.object(
@@ -584,7 +644,22 @@ class TestAppTables:
         name = app.create_table("notes", "id BIGINT PRIMARY KEY, note TEXT")
         assert name == "app_reviews__notes"
         register.assert_called_once_with(
-            app.name, "app_reviews__notes", "id BIGINT PRIMARY KEY, note TEXT"
+            app.name,
+            "app_reviews__notes",
+            "id BIGINT PRIMARY KEY, note TEXT",
+            in_memory=False,
+        )
+
+    def test_create_table_in_memory_passes_the_flag_not_sql(self, mocker):
+        app = self._app(mocker, managedDb=True, tablePrefix="app_reviews__")
+        register = mocker.patch.object(
+            AppApi, "_register_table", return_value={"name": "app_reviews__settings"}
+        )
+        definition = "name VARCHAR(100) PRIMARY KEY, value TEXT"
+        name = app.create_table("settings", definition, in_memory=True)
+        assert name == "app_reviews__settings"
+        register.assert_called_once_with(
+            app.name, "app_reviews__settings", definition, in_memory=True
         )
 
     def test_alter_table_sends_the_alteration(self, mocker):

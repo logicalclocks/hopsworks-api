@@ -20,6 +20,7 @@ import copy
 import logging
 import math
 import os
+import posixpath
 import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -736,9 +737,13 @@ class DatasetApi:
             "type": "DATASET",
         }
         headers = {"content-type": "application/json"}
-        return _client._send_request(
+        response = _client._send_request(
             "POST", path_params, headers=headers, query_params=query_params
-        )["attributes"]["path"]
+        )
+        # A subdirectory comes back as an inode, whose attributes carry its path.
+        # A top-level dataset comes back as a dataset, whose attributes the backend leaves empty.
+        created_path = response.get("attributes", {}).get("path")
+        return created_path or util._convert_to_abs(path, _client._project_name)
 
     @public
     @usage._method_logger
@@ -900,25 +905,34 @@ class DatasetApi:
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
         """
         _client = client._get_instance()
-        # Normalize path so we can check if the path refers to the root or not
-        # That is needed as different backend entities are returned depending on if it is a top level dataset or a subdirectory
-        normalized_path = os.path.normpath(path)
+        return [
+            util._convert_to_project_rel_path(item.path, _client._project_name)
+            for item in self._list_entries(path, offset=offset, limit=limit)
+        ]
+
+    def _list_entries(
+        self, path: str, offset: int = 0, limit: int = 1000
+    ) -> list[dataset.Dataset] | list[inode.Inode]:
+        """The entries of a directory: the datasets of the project root, or the files and directories below it.
+
+        Parameters:
+            path: Path in Hopsworks filesystem to the directory.
+            offset: The number of entities to skip.
+            limit: Max number of the returned entities.
+
+        Returns:
+            The datasets when `path` is the project root, otherwise the inodes in `path`.
+        """
+        # The backend returns datasets for the project root and inodes below it.
+        # A Hopsworks path is POSIX on every client OS; os.path would turn / into \ on Windows.
+        normalized_path = posixpath.normpath(path)
         if normalized_path == "/":
-            normalized_path = ""
-            cls = dataset.Dataset
+            _, items = self._list_dataset_path("", dataset.Dataset, offset, limit)
         else:
-            cls = inode.Inode
-
-        count, items = self._list_dataset_path(
-            normalized_path, cls, offset=offset, limit=limit
-        )
-
-        files = []
-        for item in items:
-            files.append(
-                util._convert_to_project_rel_path(item.path, _client._project_name)
+            _, items = self._list_dataset_path(
+                normalized_path, inode.Inode, offset, limit
             )
-        return files
+        return items
 
     @usage._method_logger
     def _list_dataset_path(

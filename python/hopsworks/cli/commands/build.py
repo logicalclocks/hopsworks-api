@@ -95,7 +95,9 @@ class _Prefetch(threading.Thread):
         cfg = session.get_config(ctx)
         self.host = cfg.host or ""
         self.project = cfg.project or ""
-        self.feature_groups: list[tuple[str, int]] = []
+        # Each feature group's name, version, and the shared store it is in, None in the project's own.
+        self.feature_groups: list[tuple[str, int, str | None]] = []
+        self.list_feature_groups = True
         self.error: str | None = None
 
     def run(self) -> None:
@@ -103,9 +105,14 @@ class _Prefetch(threading.Thread):
             session.require_auth(self.ctx)
             project = session.get_project(self.ctx)
             self.project = self.project or getattr(project, "name", "")
-            for fs in session.get_accessible_feature_stores(self.ctx):
+            if not self.list_feature_groups:
+                return
+            stores = session.get_accessible_feature_stores(self.ctx)
+            for index, fs in enumerate(stores):
+                # The project's own store comes first.
+                store = fs.name if index else None
                 for fg in fs.get_feature_groups():
-                    self.feature_groups.append((fg.name, fg.version))
+                    self.feature_groups.append((fg.name, fg.version, store))
         except (Exception, SystemExit) as exc:  # noqa: BLE001 - reported, not fatal
             self.error = str(exc)
 
@@ -544,15 +551,13 @@ def _data(ctx: click.Context, system: _System, prefetch: _Prefetch) -> None:
         "Generate synthetic data",
         "Add a new data source",
     ]
-    options = [f"{name} v{version}" for name, version in groups] + extra
-    default = [i for i, (name, _) in enumerate(groups) if name in suggested]
+    options = [_group_label(*group) for group in groups] + extra
+    default = [i for i, (name, _, _) in enumerate(groups) if name in suggested]
     if not groups:
         default = [len(options) - 2]
     for i in _choose_many("Which data should it learn from?", options, default):
         if i < len(groups):
-            name, version = groups[i]
-            source = {"name": name, "kind": "feature_group", "version": version}
-            source["status"] = "present"
+            source = _feature_group_source(*groups[i])
         elif options[i] == extra[0]:
             source = _files(system)
         elif options[i] == extra[1]:
@@ -563,6 +568,21 @@ def _data(ctx: click.Context, system: _System, prefetch: _Prefetch) -> None:
                 continue
         system.put("requirements.data_sources", source, append=True)
     system.save()
+
+
+def _group_label(name: str, version: int, store: str | None) -> str:
+    """A feature group as the data question offers it, with the shared store it is in."""
+    label = f"{name} v{version}"
+    return f"{label} in {store}" if store else label
+
+
+def _feature_group_source(name: str, version: int, store: str | None) -> dict:
+    """A feature group as `requirements.data_sources` records it, with the shared store it is in."""
+    source = {"name": name, "kind": "feature_group", "version": version}
+    if store:
+        source["feature_store"] = store
+    source["status"] = "present"
+    return source
 
 
 def _files(system: _System) -> dict:
@@ -812,7 +832,7 @@ def _llm_env_vars(slug: str) -> dict:
         "project.get_model_serving().get_openai_url(), a Hopsworks API key and the deployment name as the model."
     )
     url = click.prompt("LLM endpoint URL", default="https://api.openai.com/v1").strip()
-    model = click.prompt("Model", default="gpt-4o-mini").strip()
+    model = click.prompt("Model", default="gpt-6-luna").strip()
     key = click.prompt("API key (not shown)", hide_input=True).strip()
     for name, value in (
         (LLM_VARS["url"], url),
@@ -842,12 +862,16 @@ def _repository_choice(cwd: Path) -> str:
     """
     if _in_hopsworks_home(cwd):
         return "new"
-    origin = subprocess.run(
-        ["git", "-C", str(cwd), "remote", "get-url", "origin"],
-        capture_output=True,
-        text=True,
-        check=False,
-    ).stdout.strip()
+    try:
+        origin = subprocess.run(
+            ["git", "-C", str(cwd), "remote", "get-url", "origin"],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        ).stdout.strip()
+    except OSError:  # No git installed, as is common on Windows.
+        origin = ""
     options = [("A new private GitHub repository", "created when the build starts")]
     if origin:
         options.insert(0, (f"This repository ({origin})", "recommended"))
@@ -938,12 +962,8 @@ def _run(ctx: click.Context, launch: bool, open_system, ask: bool = True) -> Pat
     # Create and resume alike: where nobody can answer, the build asks in the chat.
     ask = ask and os.environ.get("HOPS_NO_INPUT") != "1"
     prefetch = _Prefetch(ctx)
-    # Without questions nothing reads the listing, and its login would race
-    # the registration's on the shared session.
-    if ask:
-        prefetch.start()
+    system = open_system(prefetch)
     try:
-        system = open_system(prefetch)
         _finish(ctx, prefetch, system, launch, ask)
     finally:
         # A login still importing the SDK at interpreter exit fails noisily.
@@ -971,17 +991,28 @@ def _finish(
             _repository(system)
         _launch(ctx, system, launch)
         return
+    asks_requirements = (
+        not system.doc.get("system", {}).get("example")
+        or system.requirements.get("system_type") == "agent"
+    )
+    prefetch.list_feature_groups = asks_requirements and not system.requirements.get(
+        "data_sources"
+    )
+    prefetch.start()
     prefetch.ready()
+    # Login can select a default project when the local config leaves it blank.
+    target = system.doc.get("system", {}).get("target")
+    if isinstance(target, dict) and target.get("project") == "" and prefetch.project:
+        system.put("system.target.project", prefetch.project)
+        system.save()
     if prefetch.error:
         output.warn(
             f"Could not list the project ({prefetch.error}); lists will be empty."
         )
-    if not system.doc.get("system", {}).get("example"):
+    if asks_requirements:
         {"batch": _batch, "realtime": _realtime, "agent": _agent}[
             system.requirements["system_type"]
         ](ctx, system, prefetch)
-    elif system.requirements.get("system_type") == "agent":
-        _agent(ctx, system, prefetch)
     if not system.doc.get("system", {}).get("repo"):
         _repository(system)
     _launch(ctx, system, launch)

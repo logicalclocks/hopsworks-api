@@ -119,6 +119,9 @@ class Predictor(DeployableComponent):
         # position keeps its bindings.
         agent_framework: str | None = None,
         chat_config: dict[str, Any] | None = None,
+        loading_strategy: str | None = None,
+        a2a_public_card: bool | None = None,
+        llm: dict[str, str] | None = None,
         **kwargs,
     ):
         self._missing_mandatory_tags = missing_mandatory_tags or []
@@ -187,6 +190,7 @@ class Predictor(DeployableComponent):
         self._memory = util._get_obj_from_json(memory, DeploymentMemoryConfig)
         self._agent_framework = agent_framework
         self._chat_config = chat_config
+        self._a2a_public_card = a2a_public_card
         self._feature_logging = util._get_obj_from_json(
             feature_logging, DeploymentLoggingConfig
         )
@@ -201,6 +205,13 @@ class Predictor(DeployableComponent):
         self._triton_image_tag = triton_image_tag
         self._knative_mode = knative_mode
         self._llm_gateway = llm_gateway
+        self._llm = util._normalize_llm_pick(llm, allow_default=True)
+        # Only a pick the caller set is sent: a stored pick resent on every save would be validated again and
+        # refused once its model is gone, failing unrelated updates.
+        self._llm_changed = self._llm is not None
+        self._loading_strategy = self._validate_loading_strategy(
+            loading_strategy, model_server
+        )
 
     @public
     def deploy(self) -> deployment.Deployment:
@@ -268,6 +279,33 @@ class Predictor(DeployableComponent):
         return serving_tool
 
     @classmethod
+    def _validate_loading_strategy(cls, loading_strategy, model_server):
+        if loading_strategy is None:
+            return None
+        strategies = sorted(util._get_members(PREDICTOR, prefix="LOADING_STRATEGY"))
+        if loading_strategy not in strategies:
+            raise ValueError(
+                "Loading strategy '{}' is not valid. Possible values are '{}'".format(
+                    loading_strategy, ", ".join(strategies)
+                )
+            )
+        if model_server is None:
+            return loading_strategy
+        # Every model server reads mounted files in place; only vLLM streams them.
+        unsupported = PREDICTOR.LOADING_STRATEGY_RUNAI_STREAMER
+        if (
+            model_server != PREDICTOR.MODEL_SERVER_VLLM
+            and loading_strategy == unsupported
+        ):
+            allowed = [s for s in strategies if s != unsupported]
+            raise ValueError(
+                "Loading strategy '{}' is not supported by the '{}' model server. Possible values are '{}'".format(
+                    loading_strategy, model_server, ", ".join(allowed)
+                )
+            )
+        return loading_strategy
+
+    @classmethod
     def _validate_script_file(
         cls, model_framework, script_file, default_predictor=False
     ):
@@ -303,8 +341,9 @@ class Predictor(DeployableComponent):
     def _get_effective_knative_mode(cls, knative_mode, model_server):
         """Resolve the effective Knative mode used for client-side scaling defaults.
 
-        An explicit `knative_mode` value always wins. Otherwise every model server defaults to Standard mode,
-        which KEDA scales (with scale-to-zero when idle) wherever KEDA is installed; Knative is the opt-in.
+        An explicit `knative_mode` value always wins.
+        Otherwise every model server defaults to Standard mode, which KEDA scales (with scale-to-zero when idle) wherever KEDA is installed.
+        Knative mode is deprecated and is never the default.
         """
         if knative_mode is not None:
             return knative_mode
@@ -339,6 +378,8 @@ class Predictor(DeployableComponent):
     @public
     @classmethod
     def for_model(cls, model, **kwargs):
+        if kwargs.get("knative_mode"):
+            util._warn_knative_mode_deprecated(direct_calls_only=True)
         kwargs["model_name"] = model.name
         kwargs["model_path"] = model.model_path
         kwargs["model_version"] = model.version
@@ -401,6 +442,8 @@ class Predictor(DeployableComponent):
         Returns:
             The predictor, with the schema pending until the deployment is saved.
         """
+        if kwargs.get("knative_mode"):
+            util._warn_knative_mode_deprecated(direct_calls_only=True)
         from hsml.python.feature_view_endpoint import FeatureViewEndpoint
 
         _reject_reserved_env_vars(kwargs.get("env_vars"))
@@ -462,6 +505,8 @@ class Predictor(DeployableComponent):
     @public
     @classmethod
     def for_server(cls, name: str, script_file: str, **kwargs):
+        if kwargs.get("knative_mode"):
+            util._warn_knative_mode_deprecated(direct_calls_only=True)
         # get predictor for a HTTP server without model
         return util._get_predictor_for_server(
             name=name, script_file=script_file, **kwargs
@@ -482,7 +527,12 @@ class Predictor(DeployableComponent):
 
     @classmethod
     def from_json(cls, json_decamelized):
-        predictor = Predictor(**cls.extract_fields_from_json(json_decamelized))
+        fields = cls.extract_fields_from_json(json_decamelized)
+        predictor = Predictor(**{**fields, "loading_strategy": None, "llm": None})
+        # The backend's strategy and llm as they are: a newer backend can have values this client does not know.
+        predictor._loading_strategy = fields["loading_strategy"]
+        predictor._llm = fields["llm"]
+        predictor._llm_changed = False
         predictor._set_state(PredictorState.from_response_json(json_decamelized))
         return predictor
 
@@ -540,6 +590,10 @@ class Predictor(DeployableComponent):
         )
         kwargs["chat_config"] = util._extract_field_from_json(
             json_decamelized, "chat_config"
+        )
+        # humps splits the digit off: a2aPublicCard decamelizes to a_2a_public_card
+        kwargs["a2a_public_card"] = util._extract_field_from_json(
+            json_decamelized, ["a2a_public_card", "a_2a_public_card"]
         )
         kwargs["feature_logging"] = util._extract_field_from_json(
             json_decamelized,
@@ -599,11 +653,20 @@ class Predictor(DeployableComponent):
         kwargs["llm_gateway"] = util._extract_field_from_json(
             json_decamelized, "llm_gateway"
         )
+        kwargs["loading_strategy"] = util._extract_field_from_json(
+            json_decamelized, "loading_strategy"
+        )
+        kwargs["llm"] = util._extract_field_from_json(json_decamelized, "llm")
         return kwargs
 
     def update_from_response_json(self, json_dict):
         json_decamelized = _decamelize_servings(json_dict)
-        self.__init__(**self.extract_fields_from_json(json_decamelized))
+        fields = self.extract_fields_from_json(json_decamelized)
+        self.__init__(**{**fields, "loading_strategy": None, "llm": None})
+        # The backend's strategy and llm as they are, as in from_json
+        self._loading_strategy = fields["loading_strategy"]
+        self._llm = fields["llm"]
+        self._llm_changed = False
         self._set_state(PredictorState.from_response_json(json_decamelized))
         return self
 
@@ -624,6 +687,8 @@ class Predictor(DeployableComponent):
             "configFile": self._config_file,
             "apiProtocol": self._api_protocol,
             "projectNamespace": self._project_namespace,
+            # None lets the backend choose on create and keeps the stored value on update.
+            "loadingStrategy": self._loading_strategy,
         }
         if self._model_server == PREDICTOR.MODEL_SERVER_VLLM:
             predictor_dict = {
@@ -680,6 +745,8 @@ class Predictor(DeployableComponent):
             }
         if self._agent_framework is not None:
             predictor_dict = {**predictor_dict, "agentFramework": self._agent_framework}
+        if self._a2a_public_card is not None:
+            predictor_dict = {**predictor_dict, "a2aPublicCard": self._a2a_public_card}
         if self._chat_config is not None:
             # Only the contract's own field names are camelized; the keys inside extraQuery and
             # extraBody are the agent's and go out as given.
@@ -716,6 +783,8 @@ class Predictor(DeployableComponent):
                 **predictor_dict,
                 "llmGateway": self._llm_gateway,
             }
+        if self._llm_changed and self._llm is not None:
+            predictor_dict = {**predictor_dict, "llm": self._llm}
         tags_dict = tag.Tag._tags_to_dict(self._tags)
         if tags_dict:
             predictor_dict = {**predictor_dict, "tags": tags_dict}
@@ -937,6 +1006,22 @@ class Predictor(DeployableComponent):
 
     @public
     @property
+    def a2a_public_card(self) -> bool | None:
+        """Whether anyone may read the agent's A2A Agent Card without a credential.
+
+        When `True`, the agent's hostname answers `GET /.well-known/agent-card.json` without authentication, so a client can discover the agent before it holds an API key; every other request still needs one, and the card served anonymously is the public card, never the extended one.
+        A cluster administrator decides whether deployments may opt in (`agents.publicCards.allowed`); the backend refuses `True` otherwise.
+        It takes effect on a cluster that serves agent hostnames.
+        `None` means the deployment does not say, which the backend stores as `False`; it is only meaningful for agent deployments.
+        """
+        return self._a2a_public_card
+
+    @a2a_public_card.setter
+    def a2a_public_card(self, a2a_public_card: bool | None):
+        self._a2a_public_card = a2a_public_card
+
+    @public
+    @property
     def feature_logging(self):
         """Feature logging configuration attached to the predictor."""
         return self._feature_logging
@@ -1155,6 +1240,33 @@ class Predictor(DeployableComponent):
 
     @public
     @property
+    def loading_strategy(self) -> str | None:
+        """How the model server reads the model files.
+
+        - `'MOUNT'` lets any model server read the files in place from a read-only HopsFS mount.
+          For plain vLLM, Hopsworks adds `--safetensors-load-strategy eager` by default, so each safetensors file is read into host memory before its tensors are loaded.
+          Hopsworks skips this flag for vLLM-Omni, when the vLLM configuration file sets `safetensors-load-strategy` or enables `enable_multithread_load` in `model-loader-extra-config`, or when Hopsworks cannot read the file.
+        - `'RUNAI_STREAMER'` uses the same mount and loads weights with the Run:ai Model Streamer, which can be faster on several GPUs.
+          It requires plain vLLM on GPUs and safetensors weights at the top level of the model's files.
+        - `'DOWNLOAD'` copies the files to the pod's local disk before the model server starts and works with every model server.
+
+        Both mount strategies require the HopsFS CSI driver on the cluster.
+        The values are also available as `PREDICTOR.LOADING_STRATEGY_*` constants in `hsml.constants`.
+
+        On creation, `None` selects `'RUNAI_STREAMER'` when its requirements are met and `'DOWNLOAD'` otherwise.
+        On update, `None` keeps the stored strategy.
+        A saved model deployment reports the strategy in effect. A deployment without a model reports `None`.
+        """
+        return self._loading_strategy
+
+    @loading_strategy.setter
+    def loading_strategy(self, loading_strategy: str | None):
+        self._loading_strategy = self._validate_loading_strategy(
+            loading_strategy, self._model_server
+        )
+
+    @public
+    @property
     def vllm_image_tag(self):
         """VLLM image tag override; None means use the cluster default."""
         return self._vllm_image_tag
@@ -1178,11 +1290,18 @@ class Predictor(DeployableComponent):
     def knative_mode(self):
         """Whether this deployment runs in KServe Knative mode.
 
+        Knative mode is deprecated since 5.3 and removed in 5.4.
+        A 5.3 cluster refuses to create a Knative deployment or switch one to Knative mode unless an administrator allows it; existing Knative deployments keep working.
+        Convert one with `deployment.knative_mode = False; deployment.save()` while it is stopped.
+        Stop a running one first with `deployment.stop()` and start it again with `deployment.start()`, so it restarts once; a stopped one stays stopped.
+        Knative-only scaling settings are dropped and Standard defaults fill the gaps.
+
         `True` selects Knative mode, which supports scale-to-zero and Knative-only autoscaling.
-        `False` selects Standard mode, which requires at least one instance and autoscales on a CPU/memory metric between the minimum and maximum instances, or runs a fixed replica count when they are equal.
-        `None` leaves the mode for the backend to decide: LLM (vLLM) deployments default to Standard, every other deployment defaults to Knative mode.
+        `False` selects Standard mode, which autoscales on a CPU/memory metric between the minimum and maximum instances, or runs a fixed replica count when they are equal.
+        `None` leaves the mode for the backend to decide, which is Standard for a new deployment and the stored mode on an update.
         Read the current mode from a saved deployment via this property.
         Setting it to `None` before a save call keeps the stored mode unchanged.
+        Setting it to `True` warns.
 
         Info: Adds Knative mode selection, ~=5.1.0
             Deployments can now select between KServe Knative and Standard mode.
@@ -1191,6 +1310,8 @@ class Predictor(DeployableComponent):
 
     @knative_mode.setter
     def knative_mode(self, knative_mode: bool | None):
+        if knative_mode:
+            util._warn_knative_mode_deprecated()
         self._knative_mode = knative_mode
 
     @public
@@ -1208,6 +1329,27 @@ class Predictor(DeployableComponent):
     @llm_gateway.setter
     def llm_gateway(self, llm_gateway: bool):
         self._llm_gateway = llm_gateway
+
+    @public
+    @property
+    def llm(self) -> dict[str, str] | None:
+        """The model of the project's LLM gateway that code running in this deployment gets by default.
+
+        A dict `{"source": "PROJECT" | "SHARED" | "EXTERNAL", "id": ...}` naming a model listed by [`ModelServing.get_llm_models`][hsml.model_serving.ModelServing.get_llm_models], or `None` when the deployment follows the project default model.
+        Code in the deployment reads the choice from the `HOPSWORKS_LLM_MODEL` environment variable, see [`ModelServing.get_workload_llm_client`][hsml.model_serving.ModelServing.get_workload_llm_client].
+
+        The value is what the backend reports.
+        A save sends the choice only when it was set on this object, so saving other changes keeps the stored choice as it is.
+        `None` before a save call, on a deployment you are about to save, means the saved choice stays as it is.
+        To go back to following the project default, set `{"source": "DEFAULT"}` and save the deployment; the property reads `None` again once the backend has answered.
+        A choice the project cannot use is refused by the backend when the deployment is saved.
+        """
+        return self._llm
+
+    @llm.setter
+    def llm(self, llm: dict[str, str] | None) -> None:
+        self._llm = util._normalize_llm_pick(llm, allow_default=True)
+        self._llm_changed = True
 
     @public
     def get_endpoint_url(self) -> str | None:

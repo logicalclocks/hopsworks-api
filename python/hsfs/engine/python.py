@@ -23,7 +23,6 @@ import numbers
 import os
 import random
 import re
-import sys
 import uuid
 import warnings
 from datetime import datetime, timedelta, timezone
@@ -53,8 +52,9 @@ import boto3
 import hsfs
 import pandas as pd
 import pyarrow as pa
+from botocore.config import Config as BotocoreConfig
 from botocore.response import StreamingBody
-from hopsworks_common import client
+from hopsworks_common import client, execution
 from hopsworks_common.client.exceptions import FeatureStoreException
 from hopsworks_common.core import inode
 from hopsworks_common.core.constants import HAS_POLARS, polars_not_installed_message
@@ -83,6 +83,7 @@ from hsfs.core import (
     job,
     job_api,
     kafka_engine,
+    seeded_split,
     statistics_api,
     storage_connector_api,
     training_dataset_api,
@@ -580,9 +581,16 @@ class Engine:
             return pd.read_csv(obj)
         if data_format.lower() == "tsv":
             return pd.read_csv(obj, sep="\t")
-        if data_format.lower() == "parquet" and isinstance(obj, StreamingBody):
-            return pd.read_parquet(BytesIO(obj.read()))
         if data_format.lower() == "parquet":
+            from hsfs.engine import _pandas_export
+
+            if isinstance(obj, StreamingBody):
+                obj = BytesIO(obj.read())
+            if _pandas_export._enabled.get():
+                import pyarrow.parquet as pq
+
+                table = pq.read_table(obj, use_pandas_metadata=True)
+                return table.to_pandas(types_mapper=_pandas_export._map_dtype)
             return pd.read_parquet(obj)
         raise TypeError(
             f"{data_format} training dataset format is not supported to read as pandas dataframe."
@@ -700,7 +708,35 @@ class Engine:
         # Connectors without a fixed bucket (e.g. Glue) take it from the path.
         bucket = storage_connector.bucket or location_bucket
 
-        if storage_connector.session_token is not None:
+        endpoint = getattr(storage_connector, "endpoint", None)
+        if endpoint:
+            # Stores such as Dell ECS refuse the flexible checksums botocore 1.36+ sends by default.
+            # Older botocore has neither the options nor the default.
+            checksums = (
+                {
+                    "request_checksum_calculation": "when_required",
+                    "response_checksum_validation": "when_required",
+                }
+                if "request_checksum_calculation" in BotocoreConfig.OPTION_DEFAULTS
+                else {}
+            )
+            s3 = boto3.client(
+                "s3",
+                aws_access_key_id=storage_connector.access_key,
+                aws_secret_access_key=storage_connector.secret_key,
+                aws_session_token=storage_connector.session_token,
+                endpoint_url=endpoint,
+                region_name=storage_connector.region,
+                config=BotocoreConfig(
+                    s3={
+                        "addressing_style": "path"
+                        if storage_connector.path_style_access
+                        else "virtual"
+                    },
+                    **checksums,
+                ),
+            )
+        elif storage_connector.session_token is not None:
             # This is only for AWS IAM role passthrough.
             # We don't need to set the endpoint_url and region here.
             s3 = boto3.client(
@@ -719,23 +755,10 @@ class Engine:
             )
 
         df_list = []
-        object_list = {"is_truncated": True}
-        while object_list.get("is_truncated", False):
-            if "NextContinuationToken" in object_list:
-                object_list = s3.list_objects_v2(
-                    Bucket=bucket,
-                    Prefix=prefix,
-                    MaxKeys=1000,
-                    ContinuationToken=object_list["NextContinuationToken"],
-                )
-            else:
-                object_list = s3.list_objects_v2(
-                    Bucket=bucket,
-                    Prefix=prefix,
-                    MaxKeys=1000,
-                )
-
-            for obj in object_list["Contents"]:
+        list_kwargs = {"Bucket": bucket, "Prefix": prefix, "MaxKeys": 1000}
+        while True:
+            object_list = s3.list_objects_v2(**list_kwargs)
+            for obj in object_list.get("Contents", []):
                 if not self._is_metadata_file(obj["Key"]) and obj["Size"] > 0:
                     obj = s3.get_object(
                         Bucket=bucket,
@@ -745,7 +768,9 @@ class Engine:
                         df_list.append(self._read_polars(data_format, obj["Body"]))
                     else:
                         df_list.append(self._read_pandas(data_format, obj["Body"]))
-        return df_list
+            if not object_list.get("IsTruncated"):
+                return df_list
+            list_kwargs["ContinuationToken"] = object_list["NextContinuationToken"]
 
     def _read_options(
         self, data_format: str | None, provided_options: dict[str, Any] | None
@@ -872,8 +897,34 @@ class Engine:
             f"Statistics Job started successfully, you can follow the progress at \n{util._get_job_url(job.href)}"
         )
 
-        job._wait_for_job()
+        started = self._started_execution(job)
+        if started is not None:
+            job._execution_engine._wait_until_finished(job=job, execution=started)
+        else:
+            job._wait_for_job()
         return job
+
+    @staticmethod
+    def _started_execution(started_job: job.Job) -> execution.Execution | None:
+        """The execution the compute endpoint started, when the backend returned it.
+
+        A feature group's statistics job is shared with the ingestion trigger, so waiting on the job's latest execution can wait on a run that a concurrent commit started.
+        The backend returns the execution it started with the job.
+        Older backends return the job alone, and the caller then falls back to the latest execution.
+        """
+        executions = started_job.executions
+        if isinstance(executions, list):
+            # a bare list of execution payloads: the first is the one the endpoint started
+            executions = executions[0] if executions else None
+        if not isinstance(executions, dict):
+            return None
+        # An older backend returns the unexpanded DTO, {"href": ".../executions"}.
+        if "id" not in executions and not executions.get("items"):
+            return None
+        started = execution.Execution.from_response_json(executions, started_job)
+        if isinstance(started, list):
+            return started[0] if started else None
+        return started
 
     def _profile(
         self,
@@ -884,41 +935,46 @@ class Engine:
         exact_uniqueness: bool = True,
         kll: bool = False,
         histogram_bins: int | None = None,
+        mergeable_state: bool = False,
     ) -> str:
+        """Profile a dataframe in process.
+
+        Parameters:
+            df: The dataframe to profile.
+            relevant_columns: Columns to include, all columns if empty.
+            correlations: Ignored, the in-process profiler computes no correlations.
+            histograms: Ignored, the in-process profiler computes no histograms.
+            exact_uniqueness: Ignored, the in-process profiler computes no exact uniqueness.
+            kll: Ignored, percentiles are always computed.
+            histogram_bins: Ignored, the in-process profiler computes no histograms.
+            mergeable_state: Accepted for the Spark Connect fallback and ignored, because the in-process profiler keeps no sketches.
+
+        Returns:
+            The profile as a JSON string.
+        """
         # TODO: add statistics for correlations, histograms and exact_uniqueness
         _logger.info("Computing insert statistics")
-        if HAS_POLARS and (
-            isinstance(df, (pl.DataFrame, pl.dataframe.frame.DataFrame))
-        ):
-            arrow_schema = df.to_arrow().schema
-        else:
-            arrow_schema = pa.Schema.from_pandas(df, preserve_index=False)
-
-        # parse timestamp columns to string columns
-        for field in arrow_schema:
-            if not (
-                pa.types.is_null(field.type)
-                or pa.types.is_list(field.type)
-                or pa.types.is_large_list(field.type)
-                or pa.types.is_struct(field.type)
-            ) and PYARROW_HOPSWORKS_DTYPE_MAPPING.get(field.type, None) in [
-                "timestamp",
-                "date",
-            ]:
-                if HAS_POLARS and (
-                    isinstance(df, (pl.DataFrame, pl.dataframe.frame.DataFrame))
-                ):
-                    _logger.debug(
-                        f"Casting polars dataframe column {field.name} from {field.type} to string"
-                    )
-                    df = df.with_columns(pl.col(field.name).cast(pl.String))
-                else:
-                    _logger.debug(
-                        f"Casting column pandas dataframe column {field.name} from {field.type} to string"
-                    )
-                    df[field.name] = df[field.name].astype(str)
-
-        # complex columns — pandas describe() hangs on unhashable types; identify upfront
+        is_polars = HAS_POLARS and isinstance(
+            df, (pl.DataFrame, pl.dataframe.frame.DataFrame)
+        )
+        if relevant_columns is None or len(relevant_columns) == 0:
+            relevant_columns = list(df.columns)
+        # Transformation statistics list a label-encoded feature both as a statistics feature
+        # and as an encoder feature; a frame with duplicate columns has no Arrow schema.
+        relevant_columns = list(dict.fromkeys(relevant_columns))
+        # Selecting builds a new frame, so schema inference only scans the profiled columns
+        # and nothing below can modify the caller's frame.
+        df = df.select(relevant_columns) if is_polars else df[relevant_columns]
+        arrow_schema = (
+            df.to_arrow().schema
+            if is_polars
+            else pa.Schema.from_pandas(df, preserve_index=False)
+        )
+        data_types = {
+            field.name: self._profile_data_type(field.name, field.type)
+            for field in arrow_schema
+        }
+        # pandas describe() and nunique() hang or fail on unhashable values
         complex_cols = {
             field.name
             for field in arrow_schema
@@ -930,102 +986,172 @@ class Engine:
                 or pa.types.is_map(field.type)
             )
         }
-        if relevant_columns is None or len(relevant_columns) == 0:
-            relevant_columns = df.columns
-            describe_cols = [col for col in relevant_columns if col not in complex_cols]
-            stats = df[describe_cols].describe().to_dict() if describe_cols else {}
+        numeric_cols = [
+            col
+            for col in relevant_columns
+            if data_types[col] in ("Integral", "Fractional")
+        ]
+        other_cols = [
+            col
+            for col in relevant_columns
+            if col not in numeric_cols and col not in complex_cols
+        ]
+
+        if is_polars:
+            stats, counts = self._profile_polars(df, numeric_cols, other_cols)
         else:
-            target_cols = [
-                col
-                for col in df.columns
-                if col in relevant_columns and col not in complex_cols
-            ]
-            _logger.debug(f"Target columns for describe: {target_cols}")
-            stats = df[target_cols].describe().to_dict() if target_cols else {}
-        # pre-populate empty stats for complex columns so describe() is never called on them
+            stats, counts = self._profile_pandas(df, numeric_cols, other_cols)
         for col in complex_cols:
-            if col in relevant_columns:
-                stats[col] = {}
-        _logger.debug(f"Column stats computed via describe for: {stats.keys()}")
-        # df.describe() does not _compute stats for all col types (e.g., string)
-        # we need to _compute stats for the rest of the cols iteratively
-        missing_cols = list(set(relevant_columns) - set(stats.keys()))
-        _logger.debug(f"Columns missing stats from describe: {missing_cols}")
-        for col in missing_cols:
-            # for some datatypes (e.g list[int]) the describe method fails
-            try:
-                _logger.debug(f"Computing stats for column {col}")
-                stats[col] = df[col].describe().to_dict()
-            except Exception as e:
-                warnings.warn(
-                    f"Failed to compute stats for column {col}: {e}, adding empty stats",
-                    util.FeatureGroupWarning,
-                    stacklevel=1,
-                )
-                stats[col] = {}
+            stats[col] = {}
+        num_rows = len(df)
+
         final_stats = []
         for col in relevant_columns:
-            # Polars 1.36+ ``DataFrame.describe().to_dict()`` returns each
-            # column as a ``pl.Series`` rather than a Python list. The old
-            # ``isinstance(stats[col], list)`` guard fell through for Series,
-            # leaving the raw Series in place; downstream code then evaluated
-            # ``"count" in stat`` which routes through ``pl.Series.__contains__``
-            # and raises ``InvalidOperationError``. Accept both shapes.
-            if HAS_POLARS and (
-                isinstance(df, (pl.DataFrame, pl.dataframe.frame.DataFrame))
-                and not isinstance(stats[col], dict)
-            ):
-                stats[col] = dict(zip(stats["statistic"], stats[col], strict=False))
-            # set data type
-            arrow_type = arrow_schema.field(col).type
-            if (
-                pa.types.is_null(arrow_type)
-                or pa.types.is_list(arrow_type)
-                or pa.types.is_large_list(arrow_type)
-                or pa.types.is_fixed_size_list(arrow_type)
-                or pa.types.is_struct(arrow_type)
-                or pa.types.is_map(arrow_type)
-                or PYARROW_HOPSWORKS_DTYPE_MAPPING.get(arrow_type, None)
-                in ["timestamp", "date", "binary", "string"]
-            ):
-                dataType = "String"
-            elif PYARROW_HOPSWORKS_DTYPE_MAPPING.get(arrow_type, None) in [
-                "float",
-                "double",
-            ]:
-                dataType = "Fractional"
-            elif PYARROW_HOPSWORKS_DTYPE_MAPPING.get(arrow_type, None) in [
-                "int",
-                "bigint",
-            ]:
-                dataType = "Integral"
-            elif PYARROW_HOPSWORKS_DTYPE_MAPPING.get(arrow_type, None) == "boolean":
-                dataType = "Boolean"
-            else:
-                print(
-                    "Data type could not be inferred for column '"
-                    + col.split(".")[-1]
-                    + "'. Defaulting to 'String'",
-                    file=sys.stderr,
-                )
-                dataType = "String"
-
-            stat = self._convert_pandas_statistics(stats[col], dataType)
+            stat = self._convert_pandas_statistics(stats[col], data_types[col])
             stat["isDataTypeInferred"] = "false"
             stat["column"] = col.split(".")[-1]
-            stat["completeness"] = 1
-
+            stat["completeness"] = counts[col] / num_rows if num_rows > 0 else 0.0
             final_stats.append(stat)
 
         return json.dumps(
             {"columns": final_stats},
         )
 
+    # Fractions 0.01 .. 0.99, the 99 entries of approxPercentiles the Spark profiler emits.
+    # Transformations that index them (winsorize) find the same shape on every engine; the interpolation differs.
+    _PERCENTILE_FRACTIONS = [(ii + 1) / 100 for ii in range(99)]
+
+    def _profile_pandas(
+        self, df: pd.DataFrame, numeric_cols: list[str], other_cols: list[str]
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, int]]:
+        stats = {}
+        if numeric_cols:
+            numeric = df[numeric_cols]
+            # An object column of Python numbers infers a numeric Arrow type, but describe()
+            # skips object columns.
+            object_cols = [col for col in numeric_cols if numeric[col].dtype == object]
+            if object_cols:
+                numeric = numeric.assign(
+                    **{col: pd.to_numeric(numeric[col]) for col in object_cols}
+                )
+            stats = numeric.describe().to_dict()
+            # Linear interpolation, as describe() uses for its 25%, 50% and 75%.
+            percentiles = numeric.quantile(self._PERCENTILE_FRACTIONS)
+            for col in numeric_cols:
+                stats[col]["percentiles"] = percentiles[col].tolist()
+        if other_cols:
+            try:
+                unique = df[other_cols].nunique().to_dict()
+            except Exception:
+                unique = {}
+                for col in other_cols:
+                    try:
+                        unique[col] = df[col].nunique()
+                    except Exception as e:
+                        warnings.warn(
+                            f"Failed to compute stats for column {col}: {e}, adding empty stats",
+                            util.FeatureGroupWarning,
+                            stacklevel=1,
+                        )
+            non_null = df[other_cols].count().to_dict()
+            for col in other_cols:
+                stats[col] = (
+                    {"count": non_null[col], "unique": unique[col]}
+                    if col in unique
+                    else {}
+                )
+        return stats, df.count().to_dict()
+
+    def _profile_polars(
+        self, df: pl.DataFrame, numeric_cols: list[str], other_cols: list[str]
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, int]]:
+        stats = {}
+        counts = df.select([pl.col(col).count() for col in df.columns]).row(
+            0, named=True
+        )
+        if numeric_cols:
+            described = df.select(numeric_cols).describe().to_dict(as_series=False)
+            for col in numeric_cols:
+                stats[col] = dict(
+                    zip(described["statistic"], described[col], strict=False)
+                )
+            # Nearest-rank, as describe() uses for its 25%, 50% and 75%.
+            # One sort per column, gathered at the 99 ranks, instead of one quantile()
+            # call per rank.
+            fractions = pl.lit(pl.Series(self._PERCENTILE_FRACTIONS))
+            # NaN is missing in pandas but a value in Polars, where it sorts last and
+            # would land on the top percentiles.
+            valid = {}
+            for col in numeric_cols:
+                values = pl.col(col).drop_nulls()
+                if df.schema[col].is_float():
+                    values = values.drop_nans()
+                valid[col] = values
+            lengths = df.select(
+                [values.len().alias(col) for col, values in valid.items()]
+            ).row(0, named=True)
+            with_values = [col for col in numeric_cols if lengths[col] > 0]
+            percentiles = {}
+            if with_values:
+                ranked = []
+                for col in with_values:
+                    values = valid[col]
+                    # Rounded half away from zero, as Polars' "nearest" does.
+                    rank = (
+                        ((values.len() - 1).cast(pl.Float64) * fractions + 0.5)
+                        .floor()
+                        .cast(pl.Int64)
+                    )
+                    ranked.append(values.sort().gather(rank).alias(col))
+                percentiles = (
+                    df.lazy().select(ranked).collect().to_dict(as_series=False)
+                )
+            for col in numeric_cols:
+                stats[col]["percentiles"] = percentiles.get(
+                    col, [None] * len(self._PERCENTILE_FRACTIONS)
+                )
+        if other_cols:
+            row = df.select(
+                [pl.col(col).count().alias(f"count_{col}") for col in other_cols]
+                + [
+                    pl.col(col).drop_nulls().n_unique().alias(f"unique_{col}")
+                    for col in other_cols
+                ]
+            ).row(0, named=True)
+            for col in other_cols:
+                stats[col] = {
+                    "count": row[f"count_{col}"],
+                    "unique": row[f"unique_{col}"],
+                }
+        return stats, counts
+
+    def _profile_data_type(self, col: str, arrow_type: pa.DataType) -> str:
+        hopsworks_type = PYARROW_HOPSWORKS_DTYPE_MAPPING.get(arrow_type, None)
+        if (
+            pa.types.is_null(arrow_type)
+            or pa.types.is_list(arrow_type)
+            or pa.types.is_large_list(arrow_type)
+            or pa.types.is_fixed_size_list(arrow_type)
+            or pa.types.is_struct(arrow_type)
+            or pa.types.is_map(arrow_type)
+            or hopsworks_type in ["timestamp", "date", "binary", "string"]
+        ):
+            return "String"
+        if hopsworks_type in ["float", "double"]:
+            return "Fractional"
+        if hopsworks_type in ["int", "bigint"]:
+            return "Integral"
+        if hopsworks_type == "boolean":
+            return "Boolean"
+        _logger.warning(
+            "Data type could not be inferred for column '%s'. Defaulting to 'String'",
+            col.split(".")[-1],
+        )
+        return "String"
+
     def _convert_pandas_statistics(
         self, stat: dict[str, Any], dataType: str
     ) -> dict[str, Any]:
-        # For now transformation only need 25th, 50th, 75th percentiles
-        # TODO: calculate properly all percentiles
         _logger.debug(
             f"Converting pandas statistics: {stat} of type {dataType} to be similar to Deequ stats"
         )
@@ -1036,7 +1162,10 @@ class Engine:
             # pandas emits NaN for the statistics of all-null or constant
             # columns; skip those values so they are not serialized (NaN is
             # not valid JSON and aborts the statistics registration)
-            if "25%" in stat and not pd.isna(stat["25%"]):
+            if "percentiles" in stat:
+                if not any(pd.isna(value) for value in stat["percentiles"]):
+                    content_dict["approxPercentiles"] = stat["percentiles"]
+            elif "25%" in stat and not pd.isna(stat["25%"]):
                 percentiles = [0] * 100
                 percentiles[24] = stat["25%"]
                 percentiles[49] = stat["50%"]
@@ -1171,6 +1300,56 @@ class Engine:
             "The provided dataframe type is not recognized. Supported types are: pandas dataframe, polars dataframe. "
             f"The provided dataframe has type: {type(dataframe)}"
         )
+
+    @staticmethod
+    def _widen_integer_arrays(dataframe, names: set[str]):
+        """Turn the columns in `names` that are arrays of 8- or 16-bit integers into arrays of wider integers, and fixed-width arrays into lists."""
+        narrow = (pa.int8(), pa.int16(), pa.uint8(), pa.uint16())
+        if isinstance(dataframe, pd.DataFrame):
+            schema = pa.Schema.from_pandas(dataframe, preserve_index=False)
+            widened = {}
+            for column in dataframe.columns:
+                field_type = schema.field(column).type
+                if util._autofix_feature_name(column) not in names:
+                    continue
+                if pa.types.is_fixed_size_list(field_type):
+                    # A fixed-width Arrow list, which schema inference does not take, becomes a list.
+                    value_type = (
+                        pa.int32()
+                        if field_type.value_type in narrow
+                        else field_type.value_type
+                    )
+                    widened[column] = dataframe[column].astype(
+                        pd.ArrowDtype(pa.list_(value_type))
+                    )
+                elif pa.types.is_list(field_type) and field_type.value_type in narrow:
+                    widened[column] = dataframe[column].map(
+                        lambda vector: (
+                            None
+                            if vector is None
+                            else [int(component) for component in vector]
+                        )
+                    )
+            return dataframe.assign(**widened) if widened else dataframe
+        if HAS_POLARS and isinstance(dataframe, pl.DataFrame):
+            narrow_polars = (pl.Int8, pl.Int16, pl.UInt8, pl.UInt16)
+            columns = []
+            for column, dtype in dataframe.schema.items():
+                if util._autofix_feature_name(column) not in names or not isinstance(
+                    dtype, (pl.List, pl.Array)
+                ):
+                    continue
+                inner = pl.Int32 if dtype.inner in narrow_polars else dtype.inner
+                # A fixed-width pl.Array becomes an Arrow fixed-size list, which the schema conversion does not take.
+                expression = (
+                    pl.col(column).arr.to_list()
+                    if isinstance(dtype, pl.Array)
+                    else pl.col(column)
+                )
+                if isinstance(dtype, pl.Array) or inner != dtype.inner:
+                    columns.append(expression.cast(pl.List(inner)).alias(column))
+            return dataframe.with_columns(columns) if columns else dataframe
+        return dataframe
 
     def _parse_schema_feature_group(
         self,
@@ -1488,15 +1667,27 @@ class Engine:
                 n_processes=n_processes,
             )
         df = query_obj.read(read_options=read_options, dataframe_type=dataframe_type)
-        # Statistics are always refit (training_dataset_version not passed): an
-        # in-memory training dataset retrieved by version is not consistent.
         return transformation_function_engine.TransformationFunctionEngine._fit_and_transform(
             training_dataset_obj,
             feature_view_obj,
             df,
             transformation_context=transformation_context,
             n_processes=n_processes,
+            training_dataset_version=self._statistics_version(
+                training_dataset_obj, training_dataset_version
+            ),
         )
+
+    @staticmethod
+    def _statistics_version(
+        training_dataset_obj: TrainingDataset, training_dataset_version: int | None
+    ) -> int | None:
+        """The version whose stored transformation statistics a read applies, or None to fit them on the rows read.
+
+        A reproducible version reads the rows it was created from, so the statistics stored with it still apply.
+        Any other version reads the current data and refits them.
+        """
+        return training_dataset_version if training_dataset_obj.reproducible else None
 
     def _split_labels(
         self,
@@ -1623,26 +1814,32 @@ class Engine:
             result_dfs = self._random_split(
                 query_obj.read(read_options=read_option, dataframe_type=dataframe_type),
                 training_dataset_obj,
+                identity=seeded_split._identity(feature_view_obj),
             )
 
-        # Statistics are always refit (training_dataset_version not passed): an
-        # in-memory training dataset retrieved by version is not consistent.
         return transformation_function_engine.TransformationFunctionEngine._fit_and_transform(
             training_dataset_obj,
             feature_view_obj,
             result_dfs,
             transformation_context=transformation_context,
             n_processes=n_processes,
+            training_dataset_version=self._statistics_version(
+                training_dataset_obj, training_dataset_version
+            ),
         )
 
     def _random_split(
         self,
         df: pd.DataFrame | pl.DataFrame,
         training_dataset_obj: TrainingDataset,
+        identity: list[tuple[str, str]] | None = None,
     ) -> dict[str, pd.DataFrame | pl.DataFrame]:
         split_column = f"_SPLIT_INDEX_{uuid.uuid1()}"
         result_dfs = {}
         splits = training_dataset_obj.splits
+        if training_dataset_obj.reproducibility_protocol:
+            # The backend lists splits in no fixed order, and each split's interval follows from the order.
+            splits = sorted(splits, key=lambda split: split.name)
         if (
             not math.isclose(
                 sum([split.percentage for split in splits]), 1
@@ -1654,16 +1851,23 @@ class Engine:
                 "Sum of split ratios should be 1 and each values should be in range (0, 1)"
             )
 
-        df_size = len(df)
-        groups = []
-        for i, split in enumerate(splits):
-            groups += [i] * int(df_size * split.percentage)
-        groups += [len(splits) - 1] * (df_size - len(groups))
-        # Honor the user-provided seed so random splits are reproducible across
-        # runs, mirroring the Spark engine (randomSplit(..., seed)). A private
-        # generator avoids touching the process-global random module; seed=None
-        # falls back to entropy seeding, preserving the previous behaviour.
-        random.Random(training_dataset_obj.seed).shuffle(groups)
+        if training_dataset_obj.reproducibility_protocol:
+            # A re-read puts the same rows in the same split whatever order the Query Service returns them in.
+            groups = seeded_split._assign(
+                df,
+                identity,
+                training_dataset_obj.seed,
+                [split.percentage for split in splits],
+            ).tolist()
+        else:
+            # A training dataset created before reproducible splits keeps its old split: the
+            # seed shuffles the split labels over the rows in read order.
+            df_size = len(df)
+            groups = []
+            for i, split in enumerate(splits):
+                groups += [i] * int(df_size * split.percentage)
+            groups += [len(splits) - 1] * (df_size - len(groups))
+            random.Random(training_dataset_obj.seed).shuffle(groups)
         if HAS_POLARS and (
             isinstance(df, (pl.DataFrame, pl.dataframe.frame.DataFrame))
         ):
@@ -1678,7 +1882,9 @@ class Engine:
             else:
                 split_df = df[df[split_column] == i].drop(split_column, axis=1)
             result_dfs[split.name] = split_df
-        return result_dfs
+        return {
+            split.name: result_dfs[split.name] for split in training_dataset_obj.splits
+        }
 
     def _time_series_split(
         self,
@@ -2131,6 +2337,26 @@ class Engine:
             debug_kafka=offline_write_options.get("debug_kafka", False),
         )
 
+    @staticmethod
+    def _produce_encoded_row_kafka(
+        feature_group: FeatureGroup | ExternalFeatureGroup,
+        producer: Any,
+        encoded_row: tuple[bytes, str],
+        headers: dict[str, bytes],
+        acked: Any,
+        offline_write_options: dict[str, Any],
+    ) -> None:
+        payload, key = encoded_row
+        kafka_engine._kafka_produce(
+            producer=producer,
+            key=key,
+            encoded_row=payload,
+            topic_name=feature_group._online_topic_name,
+            headers=headers,
+            acked=acked,
+            debug_kafka=offline_write_options.get("debug_kafka", False),
+        )
+
     def _write_dataframe_kafka(
         self,
         feature_group: FeatureGroup | ExternalFeatureGroup,
@@ -2189,38 +2415,69 @@ class Engine:
             )
         )
 
-        # loop over rows
-        for row, online_flag in zip(
-            self._iter_dataframe_rows(dataframe),
-            online_flags if online_flags is not None else itertools.repeat(None),
-            strict=False,
-        ):
-            # A row the online store has no use for goes to the offline table alone, so
-            # override the destination of the write for that row only.
-            # Rows that do belong online keep the headers of the write: they are the common
-            # case, and leaving the header out of them is what keeps the default insert cheap
-            # on the wire.
-            row_headers = headers
-            if online_flag is not None and not online_flag:
-                if storage == kafka_engine._STORAGE_ONLINE:
-                    # Online-only write — nobody would read the row, so do not produce it.
-                    continue
-                row_headers = offline_row_headers
-
-            self._produce_row_kafka(
-                feature_group,
+        encoded_rows = kafka_engine._prepare_native_rows(feature_group, dataframe)
+        if encoded_rows is not None and kafka_engine._is_native_producer(producer):
+            kafka_engine._produce_native_rows(
                 producer,
-                row,
-                row_headers,
-                feature_writers,
-                writer,
-                acked,
-                offline_write_options,
+                encoded_rows,
+                headers,
+                None
+                if storage == kafka_engine._STORAGE_ONLINE
+                else offline_row_headers,
+                online_flags,
+                progress_bar,
             )
+        else:
+            native_rows = (
+                None
+                if encoded_rows is None
+                else kafka_engine._encoded_row_pairs(encoded_rows)
+            )
+
+            # loop over rows
+            for row, online_flag in zip(
+                self._iter_dataframe_rows(dataframe)
+                if native_rows is None
+                else native_rows,
+                online_flags if online_flags is not None else itertools.repeat(None),
+                strict=False,
+            ):
+                # A row the online store has no use for goes to the offline table alone, so
+                # override the destination of the write for that row only.
+                # Rows that do belong online keep the headers of the write: they are the common
+                # case, and leaving the header out of them is what keeps the default insert cheap
+                # on the wire.
+                row_headers = headers
+                if online_flag is not None and not online_flag:
+                    if storage == kafka_engine._STORAGE_ONLINE:
+                        # Online-only write — nobody would read the row, so do not produce it.
+                        continue
+                    row_headers = offline_row_headers
+
+                if native_rows is None:
+                    self._produce_row_kafka(
+                        feature_group,
+                        producer,
+                        row,
+                        row_headers,
+                        feature_writers,
+                        writer,
+                        acked,
+                        offline_write_options,
+                    )
+                else:
+                    self._produce_encoded_row_kafka(
+                        feature_group,
+                        producer,
+                        row,
+                        row_headers,
+                        acked,
+                        offline_write_options,
+                    )
 
         # make sure producer blocks and everything is delivered
         if not feature_group._multi_part_insert:
-            producer.flush()
+            kafka_engine._flush_producer(producer, progress_bar)
             del producer
             progress_bar.close()
 
@@ -2271,26 +2528,47 @@ class Engine:
 
         row_headers = {**headers, "operation": b"delete"}
 
-        for row in self._iter_dataframe_rows(dataframe):
-            # Build the tombstone from the primary key only: null every non-key
-            # field and keep just the caller's primary-key values. Any other columns
-            # in `delete_df` are ignored for the online delete (OnlineFS deletes by
-            # primary key and discards the values), so a stale or unserializable
-            # non-key value cannot fail the tombstone after the offline delete has
-            # already committed.
-            row = {**fill_values, **{pk: row[pk] for pk in feature_group.primary_key}}
-            self._produce_row_kafka(
-                feature_group,
-                producer,
-                row,
-                row_headers,
-                feature_writers,
-                writer,
-                acked,
-                offline_write_options,
+        # Build the tombstone from the primary key only: null every non-key
+        # field and keep just the caller's primary-key values. Any other columns
+        # in `delete_df` are ignored for the online delete (OnlineFS deletes by
+        # primary key and discards the values), so a stale or unserializable
+        # non-key value cannot fail the tombstone after the offline delete has
+        # already committed.
+        encoded_rows = kafka_engine._prepare_native_rows(
+            feature_group, dataframe, primary_key_only=True
+        )
+        if encoded_rows is not None and kafka_engine._is_native_producer(producer):
+            kafka_engine._produce_native_rows(
+                producer, encoded_rows, row_headers, None, None, progress_bar
             )
+        elif encoded_rows is None:
+            for row in self._iter_dataframe_rows(dataframe):
+                row = {
+                    **fill_values,
+                    **{pk: row[pk] for pk in feature_group.primary_key},
+                }
+                self._produce_row_kafka(
+                    feature_group,
+                    producer,
+                    row,
+                    row_headers,
+                    feature_writers,
+                    writer,
+                    acked,
+                    offline_write_options,
+                )
+        else:
+            for encoded_row in kafka_engine._encoded_row_pairs(encoded_rows):
+                self._produce_encoded_row_kafka(
+                    feature_group,
+                    producer,
+                    encoded_row,
+                    row_headers,
+                    acked,
+                    offline_write_options,
+                )
 
-        producer.flush()
+        kafka_engine._flush_producer(producer, progress_bar)
         del producer
         if progress_bar is not None:
             progress_bar.close()

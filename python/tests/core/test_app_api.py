@@ -208,6 +208,27 @@ class TestAppApiCreate:
         body = json.loads(mock_client._send_request.call_args.kwargs["data"])
         assert body["agentDeploymentId"] == 8
 
+    def test_create_app_leaves_identity_signing_out_unless_asked(
+        self, mock_client, api
+    ):
+        api.create_app("dash", app_path="Resources/dash.py")
+
+        body = json.loads(mock_client._send_request.call_args.kwargs["data"])
+        assert "signIdentity" not in body
+
+    def test_create_custom_app_with_identity_signing(self, mock_client, api):
+        api.create_app(
+            "sales-ontology",
+            app_path="Resources/sales-ontology/app.py",
+            app_kind="CUSTOM",
+            entrypoint_command="python app.py",
+            sign_identity=True,
+        )
+
+        body = json.loads(mock_client._send_request.call_args.kwargs["data"])
+        assert body["signIdentity"] is True
+        assert "agentDeploymentId" not in body
+
     def test_create_app_leaves_idle_scale_to_zero_to_the_cluster_default(
         self, mock_client, api
     ):
@@ -217,6 +238,52 @@ class TestAppApiCreate:
         assert "idleScaleToZero" not in body
         assert "idleCooldownSeconds" not in body
         assert "coldStartTimeoutSeconds" not in body
+
+    def test_create_app_sends_the_llm_pick(self, mock_client, api):
+        api.create_app(
+            "dash",
+            app_path="Resources/dash.py",
+            llm={"source": "external", "id": "openai/gpt-5.4-mini"},
+        )
+
+        body = json.loads(mock_client._send_request.call_args.kwargs["data"])
+        assert body["llm"] == {"source": "EXTERNAL", "id": "openai/gpt-5.4-mini"}
+
+    @pytest.mark.parametrize("llm", [None, {"source": "DEFAULT"}])
+    def test_create_app_without_a_pick_follows_the_default(self, mock_client, api, llm):
+        api.create_app("dash", app_path="Resources/dash.py", llm=llm)
+
+        body = json.loads(mock_client._send_request.call_args.kwargs["data"])
+        assert "llm" not in body
+
+    def test_create_app_refuses_a_pick_without_an_id(self, mock_client, api):
+        with pytest.raises(ValueError, match="id"):
+            api.create_app(
+                "dash", app_path="Resources/dash.py", llm={"source": "PROJECT"}
+            )
+
+    def test_app_reads_the_llm_pick_from_the_response(self):
+        monitor = {
+            "jobId": 12,
+            "name": "dash",
+            "state": "RUNNING",
+            "serving": True,
+            "appUrl": "pythonapp/demo/dash/",
+            "appKind": "STREAMLIT",
+            "appPath": "Resources/dash.py",
+            "executionId": 3,
+            "creator": "meb10000",
+            "environmentName": "pandas-inference-pipeline",
+            "envVars": ["A=b"],
+            "kubeMonitor": {"podName": "dash-0"},
+            "llm": {"source": "PROJECT", "id": "mymodel"},
+        }
+
+        app = App.from_response_json(monitor)
+
+        assert app.llm == {"source": "PROJECT", "id": "mymodel"}
+        assert App.from_response_json({**monitor, "llm": None}).llm is None
+        assert App.from_response_json({"name": "dash"}).llm is None
 
     def test_create_app_with_idle_scale_to_zero_off_sends_it_off(
         self, mock_client, api
@@ -417,6 +484,36 @@ class TestAppApiCreate:
             "POST",
             ["project", 119, "apps", "my_app", "tables"],
         )
+        body = json.loads(mock_client._send_request.call_args.kwargs["data"])
+        assert body == {"name": "app_my_app__notes"}
+
+    def test_create_on_disk_sends_no_storage(self, mock_client):
+        AppApi()._register_table("my_app", "app_my_app__notes", "id INT PRIMARY KEY")
+
+        body = json.loads(mock_client._send_request.call_args.kwargs["data"])
+        assert body == {"name": "app_my_app__notes", "definition": "id INT PRIMARY KEY"}
+
+    def test_create_in_memory_sends_the_flag_beside_the_definition(self, mock_client):
+        definition = "id INT PRIMARY KEY, note TEXT"
+        AppApi()._register_table(
+            "my_app", "app_my_app__notes", definition, in_memory=True
+        )
+
+        assert mock_client._send_request.call_args.args == (
+            "POST",
+            ["project", 119, "apps", "my_app", "tables"],
+        )
+        body = json.loads(mock_client._send_request.call_args.kwargs["data"])
+        # The storage is a field of its own: the definition travels as it was given.
+        assert body == {
+            "name": "app_my_app__notes",
+            "definition": definition,
+            "inMemory": True,
+        }
+
+    def test_registering_without_a_definition_sends_no_storage(self, mock_client):
+        AppApi()._register_table("my_app", "app_my_app__notes", in_memory=True)
+
         body = json.loads(mock_client._send_request.call_args.kwargs["data"])
         assert body == {"name": "app_my_app__notes"}
 

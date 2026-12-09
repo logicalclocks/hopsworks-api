@@ -185,12 +185,8 @@ class FeatureStore:
                 stacklevel=1,
             )
             version = self.DEFAULT_VERSION
-        feature_group_object = self._feature_group_api._get(self.id, name, version)
-        if feature_group_object:
-            feature_group_object.feature_store = self
-            util._check_missing_mandatory_tags(
-                feature_group_object.missing_mandatory_tags
-            )
+        feature_group_object = self._get_feature_group_in_store(name, version)
+        if feature_group_object is not None:
             return feature_group_object
 
         # Not in this store. The same feature group may live in a store shared
@@ -207,6 +203,25 @@ class FeatureStore:
                 f"`project.get_feature_store(name='{shared_store}')"
                 f".get_feature_group('{name}', version={version})`."
             )
+        return None
+
+    def _get_feature_group_in_store(
+        self, name: str, version: int
+    ) -> (
+        feature_group.FeatureGroup
+        | feature_group.ExternalFeatureGroup
+        | feature_group.SpineGroup
+        | None
+    ):
+        """Get this store's version without searching stores shared with the project."""
+        feature_group_object = self._feature_group_api._get(self.id, name, version)
+        if feature_group_object:
+            feature_group_object.feature_store = self
+            util._check_missing_mandatory_tags(
+                feature_group_object.missing_mandatory_tags
+            )
+            return feature_group_object
+
         return None
 
     def _find_in_shared_stores(self, name: str, version: int) -> str | None:
@@ -571,10 +586,12 @@ class FeatureStore:
 
         Raises:
             hopsworks.client.exceptions.FeatureStoreException: If `tags` are passed to a Hopsworks backend older than 5.3, which cannot store data source tags.
+                Also if an S3 data source has an endpoint, which such a backend cannot store: the request is not sent, or, when the backend's version is unknown, the data source is stored without the endpoint and targets AWS S3.
             hopsworks.client.exceptions.RestAPIError: If a tag that is mandatory for data sources is missing from `tags`, if a tag value does not match its schema, or if the backend encounters another error when handling the request.
         """
         connector._featurestore_id = self._id
         saved = self._storage_connector_api._create(connector, tags)
+        connector._check_stored(saved)
         return ds.DataSource(storage_connector=saved)
 
     @public
@@ -949,7 +966,7 @@ class FeatureStore:
                 Defaults to using cluster wide configuration 'featurestore_online_tablespace' to identify tablespace for disk storage.
             sink_enabled:
                 Enable automatic ingestion from the configured data source using a sink job.
-                A SQL data source must name a table: ingesting from a SQL query is not supported.
+                A SQL data source names either a table or a SQL query to ingest, not both.
             sink_job_conf:
                 Optional configuration describing the sink job to create when `sink_enabled` is True.
                 Accepts either a job configuration object or a dictionary.
@@ -1233,7 +1250,7 @@ class FeatureStore:
                 Defaults to using cluster wide configuration 'featurestore_online_tablespace' to identify tablespace for disk storage.
             sink_enabled:
                 Enable copying data from the configured data source to the feature group.
-                A SQL data source must name a table: ingesting from a SQL query is not supported.
+                A SQL data source names either a table or a SQL query to ingest, not both.
             sink_job_conf:
                 Optional configuration describing the sink job to create when `sink_enabled` is True.
             sink_job:

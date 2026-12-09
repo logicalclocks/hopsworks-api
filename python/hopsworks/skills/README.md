@@ -10,13 +10,17 @@ into bucket folders:
 ## data/ — discovery, sources, SQL, Spark, table maintenance
 - [hops-airflow](data/hops-airflow/SKILL.md) — orchestrate Hopsworks jobs with Airflow DAGs.
 - [hops-data-discovery](data/hops-data-discovery/SKILL.md) — find FGs, data sources, search, files.
-- [hops-data-sources](data/hops-data-sources/SKILL.md) — mount external tables / DLTHub ingestion / copy or sync SharePoint folders into a dataset.
+- [hops-data-sources](data/hops-data-sources/SKILL.md) — mount external tables / DLTHub ingestion / copy or sync SharePoint folders or S3, GCS and ADLS files into a dataset.
+- [hops-confluence-search](data/hops-confluence-search/SKILL.md) — Search Confluence pages a Confluence data source mirrored into a feature group, with DuckDB.
 - [hops-email-search](data/hops-email-search/SKILL.md) — Search emails a Gmail or Outlook data source copied into a feature group, with DuckDB.
-- [hops-sharepoint-search](data/hops-sharepoint-search/SKILL.md) — search the files a SharePoint sync copied in, through its index feature group, with the DuckDB CLI.
+- [hops-files-search](data/hops-files-search/SKILL.md) — search the files a SharePoint sync or an S3/GCS/ADLS files ingestion copied in, through the index feature group, with the DuckDB CLI.
 - [hops-delta](data/hops-delta/SKILL.md) — maintain Delta feature groups: optimize, vacuum, write modes and layout.
+- [hops-ontology](data/hops-ontology/SKILL.md) — ontology systems: an auto-generated business glossary and a chat over feature groups, SQL data sources and documents, answered through a generated semantic project, built by the `ontology` factory.
 - [hops-partitioning](data/hops-partitioning/SKILL.md) — Whether a derived feature group should be partitioned by time, from the source table's files.
 - [hops-analytics](data/hops-analytics/SKILL.md) — Analytics layers: the analytics_table tag, incremental silver tables from bronze feature groups, and gold layers of Kimball data marts from silver.
 - [hops-dbt](data/hops-dbt/SKILL.md) — dbt models over feature groups in Trino, with tests and an execution graph.
+- [hops-semantic](data/hops-semantic/SKILL.md): metrics in YAML over feature groups, scaffolded, compiled, tagged, discovered and queried.
+- [hops-semantic-views](data/hops-semantic-views/SKILL.md): scope a semantic view to one domain and keep it under 100k tokens so agents can read it whole.
 - [hops-spark](data/hops-spark/SKILL.md) — PySpark on Hopsworks (Spark Connect + Delta).
 - [hops-synthetic-data](data/hops-synthetic-data/SKILL.md) — seeded synthetic batch tables or event streams into feature groups.
 - [hops-table-maintenance](data/hops-table-maintenance/SKILL.md) — Table layout maintenance for offline feature groups.
@@ -36,7 +40,7 @@ into bucket folders:
 - [hops-monitoring](ml/hops-monitoring/SKILL.md) — statistics, drift monitoring, validation, alerts.
 
 ## agents/ — served agents, their evaluation, and scheduled agent tasks
-- [hops-agent-deployment](agents/hops-agent-deployment/SKILL.md) — served, chat-ready interactive agent (`AgentApp`); talk to it from Python.
+- [hops-agent-deployment](agents/hops-agent-deployment/SKILL.md) — served, chat-ready interactive agent (`AgentApp`) with a chosen framework and managed memory; talk to it from Python.
 - [hops-agent-chat](agents/hops-agent-chat/SKILL.md) — the agent's chat app, customizing it, or the chat embedded in an app of your own.
 - [hops-agent-evals](agents/hops-agent-evals/SKILL.md) — suites, LLM judges, traces and feedback, failure analysis into regression tests.
 - [hops-agent-task](agents/hops-agent-task/SKILL.md) — scheduled coding-agent task (claude-code / codex job).

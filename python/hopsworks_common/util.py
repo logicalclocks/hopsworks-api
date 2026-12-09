@@ -140,6 +140,15 @@ def _validate_embedding_feature_type(embedding_index, schema):
                 f"Provide feature `{embedding.name}` has type `{feature_type}`, "
                 f"but requires one of the following: {', '.join(VALID_EMBEDDING_TYPE)}"
             )
+        data_type = getattr(embedding, "data_type", None)
+        if data_type in ("byte", "binary") and feature_type not in (
+            "array<int>",
+            "array<bigint>",
+        ):
+            raise FeatureStoreException(
+                f"Embedding feature `{embedding.name}` has data_type `{data_type}`, so it must be an array of integers "
+                f"from -128 to 127 of type array<int> or array<bigint>, but has type `{feature_type}`."
+            )
 
 
 @also_available_as("hopsworks.util._autofix_feature_name")
@@ -549,6 +558,68 @@ class ProvenanceWarning(Warning):
     pass
 
 
+@also_available_as("hopsworks.util.KnativeModeWarning", "hsml.util.KnativeModeWarning")
+class KnativeModeWarning(Warning):
+    """Warning about Knative mode, shown on every occurrence.
+
+    A `DeprecationWarning` is hidden unless it is attributed to `__main__`, which would hide a notice raised while loading a deployment.
+    """
+
+
+_KNATIVE_CONVERSION_RECIPE = (
+    "To convert a deployment to Standard mode, set deployment.knative_mode = False "
+    "and call deployment.save() while it is stopped. "
+    "A running deployment is stopped first with deployment.stop() and started again "
+    "with deployment.start(); a stopped one stays stopped."
+)
+
+
+_SDK_PACKAGES = ("hopsworks", "hopsworks_common", "hsfs", "hsml")
+
+
+def _is_sdk_module(module_name: str) -> bool:
+    return any(
+        module_name == package or module_name.startswith(package + ".")
+        for package in _SDK_PACKAGES
+    )
+
+
+def _warn_knative_mode_deprecated(direct_calls_only: bool = False) -> None:
+    """Warn that Knative mode is deprecated, attributed to the user's call.
+
+    Must be called directly from the public method or property setter the user called.
+    The usage-logging wrapper around public methods is skipped when attributing the warning.
+
+    Parameters:
+        direct_calls_only: Warn only when the caller is outside the SDK.
+            The predictor factories pass it, since the SDK methods that delegate to them have already warned.
+    """
+    stacklevel = 3
+    frame = sys._getframe(stacklevel - 1)
+    while frame.f_globals.get("__name__") == "hopsworks_common.usage":
+        stacklevel += 1
+        frame = frame.f_back
+    if direct_calls_only and _is_sdk_module(frame.f_globals.get("__name__", "")):
+        return
+    warnings.warn(
+        "Knative mode (knative_mode=True) is deprecated since 5.3 and will be removed in 5.4; "
+        "new deployments run in Standard mode, and 5.3 clusters refuse Knative mode unless an administrator allows it. "
+        + _KNATIVE_CONVERSION_RECIPE,
+        DeprecationWarning,
+        stacklevel=stacklevel,
+    )
+
+
+def _warn_knative_deployment_loaded(name: str) -> None:
+    """Warn that a loaded deployment runs in Knative mode, which is deprecated."""
+    warnings.warn(
+        f"Deployment '{name}' runs in Knative mode, which is deprecated since 5.3 and will be removed in 5.4. "
+        + _KNATIVE_CONVERSION_RECIPE,
+        KnativeModeWarning,
+        stacklevel=3,
+    )
+
+
 @also_available_as("hopsworks.util.JobWarning")
 class JobWarning(Warning):
     pass
@@ -839,6 +910,33 @@ def _get_predictor_for_server(name: str, script_file: str, **kwargs):
 
 
 # General
+
+
+_LLM_PICK_SOURCES = ("PROJECT", "SHARED", "EXTERNAL")
+
+
+def _normalize_llm_pick(llm: dict | None, allow_default: bool = False) -> dict | None:
+    """Validate an `llm` pick and return it as `{"source", "id"}`.
+
+    A `DEFAULT` source stands for following the project default.
+    It is returned as `{"source": "DEFAULT"}` when `allow_default` is set and as `None` otherwise.
+    """
+    if llm is None:
+        return None
+    if not isinstance(llm, dict):
+        raise ValueError(
+            'llm must be a dict {"source": "PROJECT" | "SHARED" | "EXTERNAL", "id": str}.'
+        )
+    source = str(llm.get("source") or "").upper()
+    if source == "DEFAULT":
+        return {"source": "DEFAULT"} if allow_default else None
+    if source not in _LLM_PICK_SOURCES:
+        raise ValueError(
+            f"llm source must be one of {', '.join(_LLM_PICK_SOURCES)}, got {llm.get('source')!r}."
+        )
+    if not llm.get("id"):
+        raise ValueError("llm needs an id.")
+    return {"source": source, "id": str(llm["id"])}
 
 
 @also_available_as("hsml.util._pretty_print")

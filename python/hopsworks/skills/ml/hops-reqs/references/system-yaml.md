@@ -91,6 +91,7 @@ system:
   #     kind: initial (0.1.0) | patch (bug fixes) | minor (new or changed specification) | major (breaking, stable: 1.0.0)
   #     a version not in releases is the release still to come: 0.2.0 here, released when PR 14 merges
   created: 2026-09-22
+  agent: claude                       # claude | copilot: the agent that builds it, chosen at creation and kept; absent means claude
   edits: [{id: e1a2b3c, paths: ["features.pipelines[0]"], box: telco_churn_features, phase: features,
            at: 2026-09-23T10:02Z, by: meb10000}]   # UI edits not yet applied; /hops-build removes an entry once applied
   versions: {hopsworks: 4.6.0, cli: 4.6.0, skills: 2026-09-22, protocol: hops-train/references/autoresearch.md@1133d9c}
@@ -110,7 +111,7 @@ requirements:                         # owner: reqs
     generalises_to: new_periods | new_entities   # new_periods: time-ordered split; new_entities: split grouped by entity
   system_type: batch | realtime | agent
   data_sources:                       # one of the three routes per source; the data phase turns every status into present
-    - {name: telco_customers, kind: feature_group, version: 1, grain: one row per customer, status: present}
+    - {name: telco_customers, kind: feature_group, version: 1, grain: one row per customer, status: present}   # feature_store: <store> when shared with the project
     - {name: billing, kind: datasource, type: snowflake, connector: acme_snowflake, table: BILLING.INVOICES,
        grain: one row per invoice, event_time: invoice_date, status: needs_connection,
        needs: [account url, user, database, schema, warehouse; password by stdin or HOPSWORKS_DS_SNOWFLAKE_PASSWORD]}
@@ -155,7 +156,7 @@ requirements:                         # owner: reqs
     training:  {run: scheduled, cadence: "0 0 3 1 * ?", promote: when the test metric holds on the new split}
     inference: {run: scheduled, cadence: "0 0 4 1 * ?"}   # batch; a realtime system runs a deployment instead
     ordering: cadence | dag           # cadence gaps sized from measured durations, or one Airflow DAG per system
-    alerts: {receiver: ml-oncall, on: [job_failed, freshness_missed, retrain_rejected]}
+    alerts: {receiver: ml-oncall, events: [job_failed, freshness_missed, retrain_rejected]}
   consumers: ui | api | both
   reference_code: /opt/hopsworks-api/python/hopsworks/skills/ml/hops-reqs/references/recommender   # optional: a path or URL of sample code the system is based on; the build reads it first
   monitoring:                         # batch and realtime; built by infer, recorded in inference.monitoring
@@ -223,6 +224,7 @@ training:                             # owner: train (the training agent); budge
           note: event_time present and generalises_to new_periods, so time-ordered with test last}
   harness: {evaluate: src/telco_churn/evaluate.py, commit: 3f9e2a1, training_dataset_version: 1}   # frozen before the first run; travels in every run bundle
   runs:                               # research mode: every run registers a version of telco_churn_research; the row exists before the job is submitted
+                                      # a run in the Terminal has ran_in: terminal and elapsed_s in place of execution
     - {run_id: train-1-1, n: 1, attempt: 1, commit: 8c1d0e4, bundle: runs/train-1-1, execution: 1101, state: finished,
        model: {name: telco_churn_research, version: 1}, algorithm: xgboost, changed: baseline, pr_auc_validation: 0.58, status: keep, met: false}
     - {run_id: train-2-1, n: 2, attempt: 1, commit: b72f9aa, bundle: runs/train-2-1, execution: 1104, state: finished,
@@ -276,12 +278,12 @@ inference:                            # owner: infer (the inference agent); budg
     feature_logging: {feature_view: telco_churn_fv, version: 1, log_feature_group: telco_churn_fv_1_logging, rows: 5200, at: 2026-09-22T11:35Z}
     tracing: {deployment: telcochurn, sampling_percentage: 10, active_until: 2026-09-29T11:35Z, stages: [feature_lookup, transformations, model_predict, feature_log]}   # realtime, as built
     checks:                           # one per thing watched; `from` quotes the part of requirements.monitoring.watch it serves
-      - {name: monthly_charges_drift, on: {feature_view: telco_churn_fv, version: 1}, feature: monthly_charges,
+      - {name: monthly_charges_drift, subject: {feature_view: telco_churn_fv, version: 1}, feature: monthly_charges,
          compare: {metric: mean, threshold: 0.2, relative: true, reference: training_dataset 1}, cron: "0 0 5 1 * ?", job: telco_churn_fv_1_run_feature_monitoring,
          from: drift in monthly_charges against the training data}
     alerts:                           # every job of the system on failure, every check on shift
-      - {on: {job: telco-churn-inference}, status: failed, receiver: ml-oncall, severity: critical}
-      - {on: {feature_view: telco_churn_fv, version: 1}, status: feature_monitor_shift_detected, receiver: ml-oncall, severity: warning}
+      - {subject: {job: telco-churn-inference}, status: failed, receiver: ml-oncall, severity: critical}
+      - {subject: {feature_view: telco_churn_fv, version: 1}, status: feature_monitor_shift_detected, receiver: ml-oncall, severity: warning}
     unavailable: []                   # what the cluster could not do, e.g. feature monitoring off (270234); never silently dropped
   status: pending | running | met | unmet | accepted | stale
 
@@ -301,7 +303,7 @@ verify:                               # owner: verify; the only thing it writes
   stale: []                           # phases marked stale by this run, e.g. [inference]
   expired: []                         # evidence past its expiry, e.g. [inference.measured[2]]
   failures: []                        # e.g. [{claim: inference.measured meets sla.realtime.p99_ms, owner: inference, declared: 50, observed: 74}]
-  tests: {unit: "36 passed", integration: not run}   # integration and benchmark only with /hops verify integration|benchmark
+  tests: {unit: "36 passed", integration: not run}   # integration and benchmark only with /hops-build verify integration|benchmark
   status: pass | fail
 
 decisions:                            # append-only, one line each, who made it and why
@@ -335,7 +337,7 @@ redo the edit) and 2 when the new file is not valid YAML. The Hopsworks UI saves
 an edited `system.yaml` the same way.
 
 The lock is the build lease `<slug>/.hops.lock`, JSON written by
-`hops factory run` before it starts Claude Code, which gets its token as
+`hops factory run` before it starts the system's agent (Claude Code or GitHub Copilot), which gets its token as
 `$HOPS_LEASE_TOKEN`:
 
 ```json

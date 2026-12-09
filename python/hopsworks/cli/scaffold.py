@@ -238,6 +238,7 @@ CLI_BUNDLE = {
     ".claude/commands/hops-bronze.md": "hops-bronze.md",
     ".claude/commands/hops-silver.md": "hops-silver.md",
     ".claude/commands/hops-gold.md": "hops-gold.md",
+    ".claude/commands/hops-semantic-layer.md": "hops-semantic-layer.md",
     ".claude/agents/hops-train-agent.md": "hops-train-agent.md",
     ".claude/agents/hops-infer-agent.md": "hops-infer-agent.md",
     ".claude/agents/hops-dashboard-builder.md": "hops-dashboard-builder.md",
@@ -245,6 +246,107 @@ CLI_BUNDLE = {
 }
 AGENTS_PATH = "AGENTS.md"
 HOPS_PERMISSION = "Bash(hops *)"
+
+# GitHub Copilot's copies of the factory builds' commands and sub-agents, written in a
+# Hopsworks terminal, where ~/.copilot/skills and ~/.copilot/agents point at these
+# directories of the project home. Copilot reads neither ~/.claude/commands nor
+# ~/.claude/agents. /hops and /hops-ml stay Claude's: the Factory never starts them, and
+# a `hops` skill already exists for every agent.
+COPILOT_SKILLS = {
+    name: f"{name}.md"
+    for name in (
+        "hops-build",
+        "hops-bronze",
+        "hops-silver",
+        "hops-gold",
+        "hops-semantic-layer",
+    )
+}
+COPILOT_AGENTS = {
+    name: f"{name}.md"
+    for name in (
+        "hops-train-agent",
+        "hops-infer-agent",
+        "hops-dashboard-builder",
+        "hops-app-builder",
+    )
+}
+# What the Claude Code wording of the templates means to GitHub Copilot, in order.
+_COPILOT_WORDS = (
+    (
+        "Already known, no need to look again before the first question:",
+        "Run these commands in one shell call before the first question, and read their output:",
+    ),
+    ("sub-agent with the Agent tool and", "custom agent, delegating to it, with"),
+    ("sub-agent with:", "custom agent, delegating to it, with:"),
+    ("starts Claude Code", "starts GitHub Copilot"),
+    ("start Claude Code", "start GitHub Copilot"),
+    (".claude/skills/", ".agents/skills/"),
+    ("`by: claude`", "`by: copilot`"),
+    ("AskUserQuestion", "ask_user"),
+)
+_COPILOT_NOTE = """## In GitHub Copilot
+
+- `ask_user` asks with a form, and the questions this file asks in one call are the fields of one `ask_user` call, at most four.
+  A field is a single choice whose choices are the options, the recommended one first with " (Recommended)" at the end of its label, or free text.
+  Never use a multi-select field: ask for several picks as free text that names the options.
+- A sub-agent named here is the custom agent of that name: delegate to it with the prompt given.
+- The Hopsworks skills are in `~/.agents/skills/<name>/`, which a Hopsworks terminal links to `/opt/hops/agent-skills/`.
+
+"""
+_FRONTMATTER_RE = re.compile(r"\A---\n(?P<head>.*?)\n---\n", re.DOTALL)
+
+
+def copilot_text(template: str, name: str) -> str:
+    """GitHub Copilot's copy of a Claude Code command or sub-agent template.
+
+    The front matter keeps only `name` and `description`: Copilot reads a command
+    as a skill, which takes no `argument-hint`, and a factory build allows every
+    tool, so a sub-agent's `tools` and Claude's `model` tiers are dropped.
+    Copilot does not run Claude's `` !`command` `` lines, so they become commands
+    the agent runs first.
+
+    Args:
+        template: The Claude Code template's text.
+        name: The skill's or agent's name.
+
+    Returns:
+        The text.
+    """
+    import yaml
+
+    found = _FRONTMATTER_RE.match(template)
+    head = (yaml.safe_load(found.group("head")) if found else None) or {}
+    body = template[found.end() :] if found else template
+    for claude, copilot in _COPILOT_WORDS:
+        body = body.replace(claude, copilot)
+    body = re.sub(r"!`([^`\n]+)`", r"`\1`", body)
+    front = (
+        f"---\nname: {name}\n"
+        f"description: {json.dumps(str(head.get('description', name)))}\n---\n\n"
+    )
+    return front + _COPILOT_NOTE + body.lstrip("\n")
+
+
+def copilot_bundle() -> dict[str, str]:
+    """GitHub Copilot's skills and custom agents for the factory builds, by root-relative path.
+
+    Returns:
+        Path to content.
+    """
+    files = {
+        f".copilot/skills/{name}/SKILL.md": copilot_text(load_template(source), name)
+        for name, source in COPILOT_SKILLS.items()
+    }
+    files.update(
+        {
+            f".copilot/agents/{name}.agent.md": copilot_text(
+                load_template(source), name
+            )
+            for name, source in COPILOT_AGENTS.items()
+        }
+    )
+    return files
 
 
 def build_files(*, internal: bool, project: str | None) -> dict[str, str]:
@@ -267,6 +369,7 @@ def build_files(*, internal: bool, project: str | None) -> dict[str, str]:
     """
     files = {path: load_template(name) for path, name in CLI_BUNDLE.items()}
     if internal:
+        files.update(copilot_bundle())
         return files
 
     files[AGENTS_PATH] = render(

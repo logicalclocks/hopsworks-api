@@ -23,7 +23,7 @@ the code is tested as it is.
 
 Create the docs directory without asking: `hops files mkdir <data.docs.path>`
 (`Resources/helpdesk-docs` for the example; creating an existing one is fine).
-Then ask with `AskUserQuestion`, printing where and what:
+Then ask with `AskUserQuestion` (`ask_user` in GitHub Copilot), printing where and what:
 
 > Upload the help desk documents to `Resources/helpdesk-docs` (in the Hopsworks
 > file browser: Resources, then helpdesk-docs, then drag the files in). PDF, TXT,
@@ -115,10 +115,10 @@ the embedder need 3 GB; the 1 GB default is OOM-killed. Deploy it as an agent:
 ```bash
 hops agent create src/<slug_pkg>/agent.py --name <inference.agent.deployment> --environment <slug>-agent-env --memory 3072
 hops agent start <inference.agent.deployment>
-hops agent query <inference.agent.deployment> --data '{"user_id": 17, "query": "Where is my refund?"}'
+hops agent query <inference.agent.deployment> --data '{"instances": [{"user_id": 17, "query": "Where is my refund?"}]}'
 ```
 
-The request is `{user_id, query, k}`; the reply is `{answer, sources: [{doc_name,
+The request is `{user_id, query, k}`, wrapped in `instances` as KServe's predict route takes it; the reply is `{answer, sources: [{doc_name,
 url, path, page, offset, score, text}], events, trace}`, where `trace` holds
 every step's inputs and outputs. `measured` gets one line per benchmark run: the
 p99 over 50 questions of the sample set against `requirements.sla.agent`.

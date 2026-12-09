@@ -8,9 +8,11 @@ follows the same memoized-session pattern as the rest of the CLI.
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import shutil
 import tempfile
+from datetime import timezone
 from typing import TYPE_CHECKING, Any
 
 import click
@@ -53,9 +55,10 @@ def _ts_label(value: Any) -> str:
     if isinstance(value, (int, float)):
         seconds = value / 1000 if value > 10**12 else value
         from datetime import datetime as _dt  # noqa: PLC0415
-        from datetime import timezone as _tz
 
-        return _dt.fromtimestamp(seconds, tz=_tz.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return _dt.fromtimestamp(seconds, tz=timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
     return str(value)
 
 
@@ -155,6 +158,69 @@ def _job_to_dict(job: Any) -> dict[str, Any]:
 # region Write commands
 
 
+# The main class of the backend's default Spark configuration, which runs a Python script.
+_PYTHON_RUNNER = "org.apache.spark.deploy.PythonRunner"
+_SPARK_FILES = {"PYSPARK": (".py", ".ipynb"), "SPARK": (".jar",)}
+
+
+def _set_spark_entry(
+    config: dict, job_type: str, app_path: str, main_class: str | None
+) -> None:
+    """Set the entry class of a Spark JAR, and refuse an application the job type cannot run.
+
+    The backend takes a Spark job's type from its entry class, so a PYSPARK job runs a Python file and a SPARK job a JAR.
+    """
+    jar = app_path.endswith(".jar")
+    if main_class is not None and not jar:
+        raise click.BadParameter(
+            "A main class applies only to a Spark JAR.", param_hint="--main-class"
+        )
+    if not app_path.endswith(_SPARK_FILES[job_type]):
+        raise click.UsageError(
+            "A PYSPARK application is a .py or .ipynb file, and a SPARK one a .jar file."
+        )
+    if job_type == "PYSPARK":
+        return
+    if main_class is not None:
+        if not main_class.strip():
+            raise click.BadParameter(
+                "Specify a JVM entry class for a Spark JAR.", param_hint="--main-class"
+            )
+        config["mainClass"] = main_class.strip()
+    if (config.get("mainClass") or "").strip() in {"", _PYTHON_RUNNER}:
+        # The backend treats a JAR with the PythonRunner class as a Python script.
+        raise click.UsageError(
+            "Set --main-class to the JVM entry class of the Spark JAR."
+        )
+
+
+def _job_config(
+    api: Any,
+    job_type: str,
+    app_path: str,
+    environment: str | None,
+    main_class: str | None,
+    app_args: str | None,
+) -> dict:
+    """The type's default configuration, with the job's application, environment, entry class and arguments."""
+    try:
+        config = api.get_configuration(job_type.upper())
+    except Exception as exc:  # noqa: BLE001
+        raise click.ClickException(f"Could not load default config: {exc}") from exc
+    config["appPath"] = app_path
+    if environment:
+        config["environmentName"] = environment
+    if app_args:
+        config["defaultArgs"] = app_args
+    if job_type.upper() in {"SPARK", "PYSPARK"}:
+        _set_spark_entry(config, job_type.upper(), app_path, main_class)
+    elif main_class is not None:
+        raise click.BadParameter(
+            "A main class applies only to a Spark JAR.", param_hint="--main-class"
+        )
+    return config
+
+
 @job_group.command("create")
 @click.argument("name")
 @click.option(
@@ -172,6 +238,9 @@ def _job_to_dict(job: Any) -> dict[str, Any]:
     "environment",
     help="Python environment name (sets environmentName; otherwise the type default).",
 )
+@click.option(
+    "--main-class", help="JVM entry class for a Spark JAR (e.g. com.example.Main)."
+)
 @click.option("--args", "app_args", help="Arguments passed to the program.")
 @click.option("--description", help="Free-form description of the job.")
 @click.pass_context
@@ -181,6 +250,7 @@ def job_create(
     job_type: str,
     app_path: str,
     environment: str | None,
+    main_class: str | None,
     app_args: str | None,
     description: str | None,
 ) -> None:
@@ -192,20 +262,13 @@ def job_create(
         job_type: One of ``PYTHON``/``PYSPARK``/``SPARK``/``DOCKER``.
         app_path: HopsFS path to the script or JAR.
         environment: Python environment the job runs in; the type's default when omitted.
+        main_class: JVM entry class for a Spark JAR.
         app_args: Optional argument string passed to the job.
         description: Optional free-form description.
     """
     project = session.get_project(ctx)
     api = project.get_job_api()
-    try:
-        config = api.get_configuration(job_type.upper())
-    except Exception as exc:  # noqa: BLE001
-        raise click.ClickException(f"Could not load default config: {exc}") from exc
-    config["appPath"] = app_path
-    if environment:
-        config["environmentName"] = environment
-    if app_args:
-        config["defaultArgs"] = app_args
+    config = _job_config(api, job_type, app_path, environment, main_class, app_args)
     if description:
         config["description"] = description
     try:
@@ -230,6 +293,9 @@ def job_create(
     "--env",
     "environment",
     help="Python environment name (sets environmentName; otherwise the type default).",
+)
+@click.option(
+    "--main-class", help="JVM entry class for a Spark JAR (e.g. com.example.Main)."
 )
 @click.option("--args", "app_args", help="Arguments passed to the program.")
 @click.option(
@@ -258,6 +324,7 @@ def job_deploy(
     script: str,
     job_type: str,
     environment: str | None,
+    main_class: str | None,
     app_args: str | None,
     cron: str | None,
     do_run: bool,
@@ -267,9 +334,8 @@ def job_deploy(
 ) -> None:
     """Deploy a job end to end: upload, set environment, schedule, run.
 
-    One-shot for what ``create`` + ``schedule`` + ``run`` do separately, plus
-    the environment selection that ``create`` cannot set. ``SCRIPT`` is either
-    a local file (uploaded to HopsFS) or an existing HopsFS path.
+    One-shot for what ``create``, ``schedule`` and ``run`` do separately, plus the local file upload.
+    ``SCRIPT`` is either a local file, which is uploaded to HopsFS, or an existing HopsFS path.
 
     Args:
         ctx: Click context.
@@ -277,6 +343,7 @@ def job_deploy(
         script: Local file to upload, or an existing HopsFS path.
         job_type: One of PYTHON/PYSPARK/SPARK/DOCKER.
         environment: Python environment name; the type default if omitted.
+        main_class: JVM entry class for a Spark JAR.
         app_args: Argument string passed to the job.
         cron: Schedule; Quartz or a shorthand. No schedule if omitted.
         do_run: Run once after deploying.
@@ -287,8 +354,8 @@ def job_deploy(
     project = session.get_project(ctx)
     api = project.get_job_api()
 
-    # 1. Resolve the app path — upload when a local file was given.
-    app_path = script
+    config = _job_config(api, job_type, script, environment, main_class, app_args)
+
     if os.path.isfile(script):
         dataset = project.get_dataset_api()
         dest_dir = upload_dir or f"Resources/jobs/{name}"
@@ -300,28 +367,17 @@ def job_deploy(
             )
         except Exception as exc:  # noqa: BLE001
             raise click.ClickException(f"Could not upload script: {exc}") from exc
-        app_path = uploaded or f"{dest_dir}/{os.path.basename(script)}"
-        output.success("✓ Uploaded %s -> %s", os.path.basename(script), app_path)
+        config["appPath"] = uploaded or f"{dest_dir}/{os.path.basename(script)}"
+        output.success(
+            "✓ Uploaded %s -> %s", os.path.basename(script), config["appPath"]
+        )
 
-    # 2. Build the config, including the environment the CLI otherwise can't set.
-    try:
-        config = api.get_configuration(job_type.upper())
-    except Exception as exc:  # noqa: BLE001
-        raise click.ClickException(f"Could not load default config: {exc}") from exc
-    config["appPath"] = app_path
-    if app_args:
-        config["defaultArgs"] = app_args
-    if environment:
-        config["environmentName"] = environment
-
-    # 3. Create or update the job.
     try:
         job = api.create_job(name=name, config=config)
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Could not deploy job: {exc}") from exc
     output.success("✓ Deployed job %s (env=%s)", name, environment or "default")
 
-    # 4. Schedule.
     if cron:
         cron_expr = _expand_cron_alias(cron)
         try:
@@ -330,21 +386,32 @@ def job_deploy(
             raise click.ClickException(f"Schedule failed: {exc}") from exc
         output.success("✓ Scheduled %s (%s)", name, cron_expr)
 
-    # 5. Run.
     if do_run:
-        try:
-            execution = job.run(args=app_args, await_termination=wait)
-        except Exception as exc:  # noqa: BLE001
-            raise click.ClickException(f"Run failed: {exc}") from exc
+        execution = _submit(job, "Run", args=app_args, await_termination=wait)
         output.success(
             "✓ Started %s (execution #%s, state=%s)",
             name,
             getattr(execution, "id", "?"),
             getattr(execution, "state", "?"),
         )
+        if output.JSON_MODE:
+            output.print_json(_execution_to_dict(execution))
+    elif output.JSON_MODE:
+        output.print_json({"id": job.id, "name": job.name})
 
 
 _DT_FORMATS = ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%d"]
+
+
+class _UtcDateTime(click.DateTime):
+    """A timestamp without an offset is UTC, so it compares with one that has one."""
+
+    def convert(self, value, param, ctx):
+        parsed = super().convert(value, param, ctx)
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+_UTC_DATETIME = _UtcDateTime(formats=_DT_FORMATS)
 
 
 @job_group.command("run")
@@ -353,15 +420,24 @@ _DT_FORMATS = ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%d"]
 @click.option("--wait", is_flag=True, help="Block until the execution terminates.")
 @click.option(
     "--start-time",
-    type=click.DateTime(formats=_DT_FORMATS),
+    type=_UTC_DATETIME,
     default=None,
     help="ISO timestamp for HOPS_START_TIME (data interval start).",
 )
 @click.option(
     "--end-time",
-    type=click.DateTime(formats=_DT_FORMATS),
+    type=_UTC_DATETIME,
     default=None,
     help="ISO timestamp for HOPS_END_TIME (data interval end). Requires --start-time.",
+)
+@click.option(
+    "--resources",
+    default=None,
+    help=(
+        "Resources for this execution alone, as JSON with the compute fields to change, e.g. "
+        '\'{"resourceConfig": {"memory": 16384, "gpus": 1}}\' or '
+        "'{\"spark.executor.memory\": 16384}'. Other fields keep the job's value."
+    ),
 )
 @click.pass_context
 def job_run(
@@ -371,6 +447,7 @@ def job_run(
     wait: bool,
     start_time: datetime | None,
     end_time: datetime | None,
+    resources: str | None,
 ) -> None:
     """Start a new one-off execution of ``name``.
 
@@ -386,19 +463,27 @@ def job_run(
         wait: Block until the execution terminates.
         start_time: ISO timestamp for ``HOPS_START_TIME``.
         end_time: ISO timestamp for ``HOPS_END_TIME``.
+        resources: JSON with the compute fields to change for this execution alone.
     """
     if end_time is not None and start_time is None:
         raise click.UsageError("--end-time requires --start-time.")
-    job = _get_job(ctx, name)
-    try:
-        execution = job.run(
-            args=app_args,
-            await_termination=wait,
-            start_time=start_time,
-            end_time=end_time,
-        )
-    except Exception as exc:  # noqa: BLE001
-        raise click.ClickException(f"Run failed: {exc}") from exc
+    run_resources = None
+    if resources:
+        try:
+            run_resources = json.loads(resources)
+        except ValueError as exc:
+            raise click.UsageError(f"--resources is not valid JSON: {exc}") from exc
+        if not isinstance(run_resources, dict):
+            raise click.UsageError("--resources must be a JSON object.")
+    execution = _submit(
+        _get_job(ctx, name),
+        "Run",
+        args=app_args,
+        await_termination=wait,
+        start_time=start_time,
+        end_time=end_time,
+        resources=run_resources,
+    )
 
     output.success(
         "✓ Started job %s (execution #%s, state=%s)",
@@ -414,13 +499,13 @@ def job_run(
 @click.argument("name")
 @click.option(
     "--start-time",
-    type=click.DateTime(formats=_DT_FORMATS),
+    type=_UTC_DATETIME,
     required=True,
     help="ISO timestamp for the start of the backfill window (HOPS_START_TIME).",
 )
 @click.option(
     "--end-time",
-    type=click.DateTime(formats=_DT_FORMATS),
+    type=_UTC_DATETIME,
     required=True,
     help="ISO timestamp for the end of the backfill window (HOPS_END_TIME).",
 )
@@ -458,16 +543,14 @@ def job_backfill(
     """
     if end_time <= start_time:
         raise click.UsageError("--end-time must be strictly after --start-time.")
-    job = _get_job(ctx, name)
-    try:
-        execution = job.run(
-            args=app_args,
-            await_termination=wait,
-            start_time=start_time,
-            end_time=end_time,
-        )
-    except Exception as exc:  # noqa: BLE001
-        raise click.ClickException(f"Backfill failed: {exc}") from exc
+    execution = _submit(
+        _get_job(ctx, name),
+        "Backfill",
+        args=app_args,
+        await_termination=wait,
+        start_time=start_time,
+        end_time=end_time,
+    )
 
     output.success(
         "✓ Backfill of %s started (execution #%s, window %s → %s)",
@@ -478,6 +561,16 @@ def job_backfill(
     )
     if output.JSON_MODE:
         output.print_json(_execution_to_dict(execution))
+
+
+def _submit(job: Any, action: str, **kwargs: Any) -> Any:
+    try:
+        execution = job.run(**kwargs)
+    except Exception as exc:  # noqa: BLE001
+        raise click.ClickException(f"{action} failed: {exc}") from exc
+    if execution is None:
+        raise click.ClickException(f"{action} skipped: no new execution was started.")
+    return execution
 
 
 @job_group.command("stop")
@@ -659,12 +752,12 @@ def _expand_cron_alias(cron: str) -> str:
 @click.argument("cron")
 @click.option(
     "--start-time",
-    type=click.DateTime(formats=_DT_FORMATS),
+    type=_UTC_DATETIME,
     help="ISO timestamp for the first trigger (e.g. 2026-04-26T09:00:00).",
 )
 @click.option(
     "--end-time",
-    type=click.DateTime(formats=_DT_FORMATS),
+    type=_UTC_DATETIME,
     help="ISO timestamp for the last trigger.",
 )
 @click.option(
@@ -779,11 +872,11 @@ def job_schedule_info(ctx: click.Context, name: str) -> None:
     """
     job = _get_job(ctx, name)
     schedule = getattr(job, "job_schedule", None)
+    if output.JSON_MODE:
+        output.print_json(_schedule_to_dict(schedule) if schedule else None)
+        return
     if schedule is None:
         output.info("No schedule attached to %s.", name)
-        return
-    if output.JSON_MODE:
-        output.print_json(_schedule_to_dict(schedule))
         return
     rows = [
         ["Cron", getattr(schedule, "cron_expression", "-")],
@@ -953,6 +1046,7 @@ def _execution_to_dict(execution: Any) -> dict[str, Any]:
         "final_status": getattr(execution, "final_status", None),
         "submission_time": getattr(execution, "submission_time", None),
         "duration_s": _duration_s(execution),
+        "resources": getattr(execution, "resources", None),
     }
 
 

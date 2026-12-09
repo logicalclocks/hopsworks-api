@@ -468,7 +468,7 @@ class TestNativeAsyncLookup:
         def steps(*args, **kwargs):
             # The body hands out everything the fetch needs, including the two options
             # that shape it.
-            return (yield ["entry"], "sql", False, False, None)
+            return (yield ["entry"], "sql", False, False, None, None, False)
 
         mocker.patch.object(VectorServer, "_feature_vectors_steps", steps)
 
@@ -490,7 +490,7 @@ class TestNativeAsyncLookup:
         )
 
         def steps(*args, **kwargs):
-            return (yield {"pk": 1}, "sql", False, False, None)
+            return (yield {"pk": 1}, "sql", False, False, None, None)
 
         mocker.patch.object(VectorServer, "_feature_vector_steps", steps)
 
@@ -541,7 +541,7 @@ class TestNativeAsyncLookup:
         mocker.patch.object(VectorServer, "_batch_lookup_arguments", return_value=False)
 
         def steps(*args, **kwargs):
-            return (yield ["entry"], "sql", True, True, None)
+            return (yield ["entry"], "sql", True, True, None, None, False)
 
         mocker.patch.object(VectorServer, "_feature_vectors_steps", steps)
 
@@ -566,7 +566,7 @@ class TestNativeAsyncLookup:
         mocker.patch.object(VectorServer, "_batch_lookup_arguments", return_value=True)
 
         def steps(*args, **kwargs):
-            return (yield ["entry"], "rest", False, False, None)
+            return (yield ["entry"], "rest", False, False, None, None, False)
 
         mocker.patch.object(VectorServer, "_feature_vectors_steps", steps)
 
@@ -607,7 +607,7 @@ class TestNativeAsyncLookup:
 
         def steps(*args, **kwargs):
             assert "timeout" not in kwargs
-            return (yield ["entry"], "sql", False, False, None)
+            return (yield ["entry"], "sql", False, False, None, None, False)
 
         mocker.patch.object(VectorServer, "_feature_vectors_steps", steps)
 
@@ -628,7 +628,7 @@ class TestNativeAsyncLookup:
         )
 
         def steps(*args, **kwargs):
-            return (yield {"pk": 1}, "sql", False, False, None)
+            return (yield {"pk": 1}, "sql", False, False, None, None)
 
         mocker.patch.object(VectorServer, "_feature_vector_steps", steps)
 

@@ -276,9 +276,9 @@ class DataSource:
 
     @public
     def sync(self, **kwargs: Any) -> Job:
-        """Copy a Gmail or Outlook data source into a Delta feature group with a job.
+        """Copy a Gmail, Outlook or Confluence data source into a Delta feature group with a job.
 
-        Takes the arguments of [`GmailConnector.sync`][hsfs.storage_connector.GmailConnector.sync] or [`OutlookConnector.sync`][hsfs.storage_connector.OutlookConnector.sync].
+        Takes the arguments of [`GmailConnector.sync`][hsfs.storage_connector.GmailConnector.sync], [`OutlookConnector.sync`][hsfs.storage_connector.OutlookConnector.sync] or [`ConfluenceConnector.sync`][hsfs.storage_connector.ConfluenceConnector.sync].
 
         Example:
             ```python
@@ -289,13 +289,14 @@ class DataSource:
             The sync job.
 
         Raises:
-            ValueError: If the data source is not a Gmail or Outlook data source.
+            ValueError: If the data source is not a Gmail, Outlook or Confluence data source.
         """
         if not isinstance(
-            self._storage_connector, (sc.GmailConnector, sc.OutlookConnector)
+            self._storage_connector,
+            (sc.GmailConnector, sc.OutlookConnector, sc.ConfluenceConnector),
         ):
             raise ValueError(
-                "Only Gmail and Outlook data sources can be synced into a feature group."
+                "Only Gmail, Outlook and Confluence data sources can be synced into a feature group."
             )
         return self._storage_connector.sync(**kwargs)
 
@@ -445,7 +446,7 @@ class DataSource:
             An object containing the suggested feature renames, types, descriptions, primary key, event time, and feature group description.
 
         Raises:
-            hopsworks.client.exceptions.PlatformIntelligenceException: If platform intelligence is not enabled on the cluster, or the LLM call fails.
+            hopsworks.client.exceptions.PlatformIntelligenceException: If platform intelligence is not available to the project, the LLM Gateway cannot be used right now, or the LLM call fails.
         """
         return self._storage_connector.infer_metadata(self, preview_data=preview_data)
 

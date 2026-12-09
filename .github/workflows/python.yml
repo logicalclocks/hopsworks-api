@@ -5,22 +5,27 @@ on: pull_request
 env:
   APP_API_KEY: ${{ secrets.APP_API_KEY }}
   ENABLE_HOPSWORKS_USAGE: "false"
+  # Spark resolves --packages from Maven Central, which rate-limits the runners (HTTP 429, reported by Ivy as "not found").
+  # Spark's central resolver reads its URL from this variable, here Google's mirror of Maven Central.
+  DEFAULT_ARTIFACT_REPOSITORY: https://maven-central.storage-download.googleapis.com/maven2/
 
 jobs:
   lint_stylecheck:
     name: Lint and Stylecheck
     runs-on: ubuntu-latest
+    # Without a limit, a hung test holds the job until GitHub cancels it after 6 h.
+    timeout-minutes: 45
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
 
       - name: Get all changed files
         id: get-changed-files
-        uses: tj-actions/changed-files@v47
+        uses: tj-actions/changed-files@9426d40962ed5378910ee2e21d5f8c6fcbf2dd96 # v47.0.6
         with:
           files_yaml: |
             src:
@@ -54,7 +59,8 @@ jobs:
         run: ruff format --config python/pyproject.toml --check $ALL_CHANGED_FILES
 
       - name: install docsig
-        run: pip install docsig==0.79.0
+        # astroid 4.4.0 breaks docsig 0.79.0 (AttributeError: 'PosixPath' object has no attribute 'endswith').
+        run: pip install docsig==0.79.0 "astroid<4.4"
 
       - name: docsig
         if: steps.get-changed-files.outputs.src_any_changed == 'true'
@@ -65,6 +71,7 @@ jobs:
     name: Importability Check
     needs: lint_stylecheck
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     strategy:
       matrix:
         # Run with the full dev extra (all optional deps present, exercises
@@ -74,18 +81,21 @@ jobs:
         extra: ["dev", "dev-no-opt"]
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Copy README
         run: cp README.md python/
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         name: Setup Python
         with:
           python-version: "3.11"
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@v10.4.0
         with:
+          # Restoring uv's cache (about 2 GB per job) takes longer than uv's own install, and the entries fill the
+          # repository's 10 GB of Actions cache, which evicts the Maven and Ivy caches.
+          enable-cache: false
           activate-environment: true
           working-directory: python
 
@@ -100,18 +110,20 @@ jobs:
   pep8_public:
     name: PEP-8 / @public check
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         name: Setup Python
         with:
           python-version: "3.13"
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@v10.4.0
         with:
+          enable-cache: false
           working-directory: python
 
       # The checker parses the four packages statically with griffe (it never
@@ -127,13 +139,14 @@ jobs:
     name: Unit Tests
     needs: lint_stylecheck
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     strategy:
       matrix:
         python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
 
     steps:
       - name: Set up JDK 17
-        uses: actions/setup-java@v3
+        uses: actions/setup-java@v6
         with:
           java-version: "17"
           distribution: "temurin"
@@ -141,18 +154,19 @@ jobs:
       - name: Set Timezone
         run: sudo timedatectl set-timezone UTC && echo UTC | sudo tee /etc/timezone
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Copy README
         run: cp README.md python/
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         name: Setup Python
         with:
           python-version: ${{ matrix.python-version }}
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@v10.4.0
         with:
+          enable-cache: false
           activate-environment: true
           working-directory: python
 
@@ -161,6 +175,14 @@ jobs:
           uv cache clean hopsworks
           uv sync --extra dev --project python --reinstall-package hopsworks
 
+      # The real Claude instrumentor at the agent image's versions, in one job
+      # only, which then fails rather than skips the cases that need it.
+      - name: Install the Claude Agent SDK
+        if: matrix.python-version == '3.13'
+        run: |
+          uv sync --extra dev --extra dev-claude-agents --project python --reinstall-package hopsworks
+          echo "HOPSWORKS_REQUIRE_CLAUDE_SDK=1" >> $GITHUB_ENV
+
       - name: Display Python version
         run: python --version
 
@@ -168,9 +190,9 @@ jobs:
       # Spark JVM at launch (JAVA_GATEWAY_EXITED) and fails every Spark test in
       # the job. Cache the resolved ivy artifacts so warm runs never re-resolve.
       - name: Cache Spark ivy packages
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
-          path: ~/.ivy2
+          path: ~/.ivy2.5.2 # Spark 4's Ivy home; spark-ivy-cache.yml saves this entry on main
           key: ivy-spark-avro-4.1.1
 
       - name: Set PYSPARK_SUBMIT_ARGS for Avro support
@@ -179,14 +201,64 @@ jobs:
       - name: Run Pytest suite
         run: pytest python/tests
 
+  native:
+    name: Native Kafka encoder
+    needs: lint_stylecheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v7
+      - name: Copy README
+        run: cp README.md python/
+
+      - uses: actions/setup-python@v7
+        name: Setup Python
+        with:
+          python-version: "3.13"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.0
+        with:
+          enable-cache: false
+          activate-environment: true
+          working-directory: python
+
+      - name: Install the latest stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
+          rustup default stable
+
+      - name: Check the locked crates against the RustSec advisories
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit --file rust/Cargo.lock
+
+      - name: Rust format, lints and tests
+        run: |
+          cargo fmt --manifest-path rust/Cargo.toml --check
+          cargo clippy --manifest-path rust/Cargo.toml --features python --all-targets -- -D warnings
+          cargo test --manifest-path rust/Cargo.toml
+
+      - name: Install dependencies, and hopsworks-native as hopsworks_common._native
+        run: |
+          uv sync --extra dev --project python --reinstall-package hopsworks
+          cargo build --release --manifest-path rust/Cargo.toml --features python,pyo3/extension-module
+          cp rust/target/release/libhopsworks_native.so python/hopsworks_common/_native.abi3.so
+
+      # The parity tests compare the native encoding with the fastavro loop of this commit.
+      - name: Run the Kafka insert tests
+        run: pytest python/tests/core/test_kafka_engine_native.py python/tests/core/test_kafka_engine.py python/tests/engine/test_python.py python/tests/core/test_vector_server_native.py python/tests/core/test_vector_server.py python/tests/core/test_online_store_rest_client_engine.py
+
   unit_tests_no_opt:
     name: Unit Tests (No Optional Dependencies)
     needs: lint_stylecheck
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
       - name: Set up JDK 17
-        uses: actions/setup-java@v3
+        uses: actions/setup-java@v6
         with:
           java-version: "17"
           distribution: "temurin"
@@ -194,18 +266,19 @@ jobs:
       - name: Set Timezone
         run: sudo timedatectl set-timezone UTC && echo UTC | sudo tee /etc/timezone
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Copy README
         run: cp README.md python/
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         name: Setup Python
         with:
           python-version: "3.11"
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@v10.4.0
         with:
+          enable-cache: false
           activate-environment: true
           working-directory: python
 
@@ -214,13 +287,18 @@ jobs:
           uv cache clean hopsworks
           uv sync --extra dev-no-opt --project python --reinstall-package hopsworks
 
+      # The python extra brings openai for the workload images; this job must
+      # run without it to catch an unguarded import openai.
+      - name: Remove openai
+        run: uv pip uninstall openai
+
       # A transient Maven Central failure while resolving spark-avro kills the
       # Spark JVM at launch (JAVA_GATEWAY_EXITED) and fails every Spark test in
       # the job. Cache the resolved ivy artifacts so warm runs never re-resolve.
       - name: Cache Spark ivy packages
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
-          path: ~/.ivy2
+          path: ~/.ivy2.5.2 # Spark 4's Ivy home; spark-ivy-cache.yml saves this entry on main
           key: ivy-spark-avro-4.1.1
 
       - name: Set PYSPARK_SUBMIT_ARGS for Avro support
@@ -233,10 +311,11 @@ jobs:
     name: Unit Tests (Pandas 1.x)
     needs: lint_stylecheck
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
       - name: Set up JDK 17
-        uses: actions/setup-java@v3
+        uses: actions/setup-java@v6
         with:
           java-version: "17"
           distribution: "temurin"
@@ -244,18 +323,19 @@ jobs:
       - name: Set Timezone
         run: sudo timedatectl set-timezone UTC && echo UTC | sudo tee /etc/timezone
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Copy README
         run: cp README.md python/
 
-      - uses: actions/setup-python@v4
+      - uses: actions/setup-python@v7
         name: Setup Python
         with:
           python-version: "3.11"
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@v10.4.0
         with:
+          enable-cache: false
           activate-environment: true
           working-directory: python
 
@@ -271,9 +351,9 @@ jobs:
       # Spark JVM at launch (JAVA_GATEWAY_EXITED) and fails every Spark test in
       # the job. Cache the resolved ivy artifacts so warm runs never re-resolve.
       - name: Cache Spark ivy packages
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
-          path: ~/.ivy2
+          path: ~/.ivy2.5.2 # Spark 4's Ivy home; spark-ivy-cache.yml saves this entry on main
           key: ivy-spark-avro-4.1.1
 
       - name: Set PYSPARK_SUBMIT_ARGS for Avro support
@@ -286,10 +366,11 @@ jobs:
     name: Unit Tests (Legacy Optional Deps)
     needs: lint_stylecheck
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
       - name: Set up JDK 17
-        uses: actions/setup-java@v3
+        uses: actions/setup-java@v6
         with:
           java-version: "17"
           distribution: "temurin"
@@ -297,18 +378,19 @@ jobs:
       - name: Set Timezone
         run: sudo timedatectl set-timezone UTC && echo UTC | sudo tee /etc/timezone
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Copy README
         run: cp README.md python/
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         name: Setup Python
         with:
           python-version: "3.11"
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@v10.4.0
         with:
+          enable-cache: false
           activate-environment: true
           working-directory: python
 
@@ -317,16 +399,17 @@ jobs:
           uv cache clean hopsworks
           uv sync --extra dev --project python --reinstall-package hopsworks
 
+      # Great Expectations 0.18 needs NumPy 1, and pyarrow 26 only imports with NumPy 2.
       - name: Pin Great Expectations and Polars to lower bounds
-        run: uv pip install "great-expectations==0.18.12" "polars==0.20.31"
+        run: uv pip install "great-expectations==0.18.12" "polars==0.20.31" "pyarrow<26"
 
       # A transient Maven Central failure while resolving spark-avro kills the
       # Spark JVM at launch (JAVA_GATEWAY_EXITED) and fails every Spark test in
       # the job. Cache the resolved ivy artifacts so warm runs never re-resolve.
       - name: Cache Spark ivy packages
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
-          path: ~/.ivy2
+          path: ~/.ivy2.5.2 # Spark 4's Ivy home; spark-ivy-cache.yml saves this entry on main
           key: ivy-spark-avro-4.1.1
 
       - name: Set PYSPARK_SUBMIT_ARGS for Avro support
@@ -339,10 +422,11 @@ jobs:
     name: Unit Tests (Local TZ)
     needs: lint_stylecheck
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
       - name: Set up JDK 17
-        uses: actions/setup-java@v3
+        uses: actions/setup-java@v6
         with:
           java-version: "17"
           distribution: "temurin"
@@ -350,18 +434,19 @@ jobs:
       - name: Set Timezone
         run: sudo timedatectl set-timezone Europe/Amsterdam && echo Europe/Amsterdam | sudo tee /etc/timezone
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Copy README
         run: cp README.md python/
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         name: Setup Python
         with:
           python-version: "3.11"
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@v10.4.0
         with:
+          enable-cache: false
           activate-environment: true
           working-directory: python
 
@@ -377,9 +462,9 @@ jobs:
       # Spark JVM at launch (JAVA_GATEWAY_EXITED) and fails every Spark test in
       # the job. Cache the resolved ivy artifacts so warm runs never re-resolve.
       - name: Cache Spark ivy packages
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
-          path: ~/.ivy2
+          path: ~/.ivy2.5.2 # Spark 4's Ivy home; spark-ivy-cache.yml saves this entry on main
           key: ivy-spark-avro-4.1.1
 
       - name: Set PYSPARK_SUBMIT_ARGS for Avro support
@@ -392,20 +477,22 @@ jobs:
     name: Unit Tests (Typechecked)
     needs: lint_stylecheck
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v7
       - name: Copy README
         run: cp README.md python/
 
-      - uses: actions/setup-python@v4
+      - uses: actions/setup-python@v7
         name: Setup Python
         with:
           python-version: "3.11"
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@v10.4.0
         with:
+          enable-cache: false
           activate-environment: true
           working-directory: python
 
@@ -418,9 +505,9 @@ jobs:
       # Spark JVM at launch (JAVA_GATEWAY_EXITED) and fails every Spark test in
       # the job. Cache the resolved ivy artifacts so warm runs never re-resolve.
       - name: Cache Spark ivy packages
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
-          path: ~/.ivy2
+          path: ~/.ivy2.5.2 # Spark 4's Ivy home; spark-ivy-cache.yml saves this entry on main
           key: ivy-spark-avro-4.1.1
 
       - name: Set PYSPARK_SUBMIT_ARGS for Avro support
@@ -436,23 +523,25 @@ jobs:
     name: Unit Tests (Windows)
     needs: lint_stylecheck
     runs-on: windows-latest
+    timeout-minutes: 45
 
     steps:
       - name: Set Timezone
         run: tzutil /s "UTC"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Copy README
         run: cp README.md python/
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         name: Setup Python
         with:
           python-version: "3.11"
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@v10.4.0
         with:
+          enable-cache: false
           activate-environment: true
           working-directory: python
 
@@ -467,9 +556,9 @@ jobs:
       # See the ubuntu jobs: cached ivy artifacts keep a Maven Central blip
       # from failing every Spark test in the job.
       - name: Cache Spark ivy packages
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
-          path: ~/.ivy2
+          path: ~/.ivy2.5.2 # Spark 4's Ivy home; spark-ivy-cache.yml saves this entry on main
           key: ivy-spark-avro-4.1.1
 
       - name: Set PYSPARK_SUBMIT_ARGS for Avro support
@@ -484,23 +573,25 @@ jobs:
     name: Unit Tests (Windows) (Local TZ)
     needs: lint_stylecheck
     runs-on: windows-latest
+    timeout-minutes: 45
 
     steps:
       - name: Set Timezone
         run: tzutil /s "W. Europe Standard Time"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Copy README
         run: cp README.md python/
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         name: Setup Python
         with:
           python-version: "3.11"
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@v10.4.0
         with:
+          enable-cache: false
           activate-environment: true
           working-directory: python
 
@@ -518,15 +609,129 @@ jobs:
       # See the ubuntu jobs: cached ivy artifacts keep a Maven Central blip
       # from failing every Spark test in the job.
       - name: Cache Spark ivy packages
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
-          path: ~/.ivy2
+          path: ~/.ivy2.5.2 # Spark 4's Ivy home; spark-ivy-cache.yml saves this entry on main
           key: ivy-spark-avro-4.1.1
 
       - name: Set PYSPARK_SUBMIT_ARGS for Avro support
         shell: cmd
         run: |
           echo PYSPARK_SUBMIT_ARGS=--packages org.apache.spark:spark-avro_2.13:4.1.1 pyspark-shell >> %GITHUB_ENV%
+
+      - name: Run Pytest suite
+        run: pytest python/tests
+
+  unit_tests_macos:
+    name: Unit Tests (macOS)
+    needs: lint_stylecheck
+    runs-on: macos-latest
+    timeout-minutes: 45
+
+    steps:
+      # Spark 4 needs Java 17 or later, which the runner's default JDK need not be.
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          java-version: "17"
+          distribution: "temurin"
+
+      # systemsetup knows no zone named UTC.
+      - name: Set Timezone
+        run: sudo ln -sf /usr/share/zoneinfo/UTC /etc/localtime
+
+      - uses: actions/checkout@v7
+      - name: Copy README
+        run: cp README.md python/
+
+      - uses: actions/setup-python@v7
+        name: Setup Python
+        with:
+          python-version: "3.14"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.0
+        with:
+          enable-cache: false
+          activate-environment: true
+          working-directory: python
+
+      - name: Install dependencies
+        run: |
+          uv cache clean hopsworks
+          uv sync --extra dev --project python --reinstall-package hopsworks
+
+      - name: Display Python version
+        run: python --version
+
+      # See the ubuntu jobs: cached ivy artifacts keep a Maven Central blip
+      # from failing every Spark test in the job.
+      - name: Cache Spark ivy packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.ivy2.5.2 # Spark 4's Ivy home; spark-ivy-cache.yml saves this entry on main
+          key: ivy-spark-avro-4.1.1
+
+      - name: Set PYSPARK_SUBMIT_ARGS for Avro support
+        run: echo "PYSPARK_SUBMIT_ARGS=--packages org.apache.spark:spark-avro_2.13:4.1.1 pyspark-shell" >> $GITHUB_ENV
+
+      - name: Run Pytest suite
+        run: pytest python/tests
+
+  unit_tests_macos_local_tz:
+    name: Unit Tests (macOS) (Local TZ)
+    needs: lint_stylecheck
+    runs-on: macos-latest
+    timeout-minutes: 45
+
+    steps:
+      # Spark 4 needs Java 17 or later, which the runner's default JDK need not be.
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          java-version: "17"
+          distribution: "temurin"
+
+      - name: Set Timezone
+        run: sudo systemsetup -settimezone Europe/Amsterdam
+
+      - uses: actions/checkout@v7
+      - name: Copy README
+        run: cp README.md python/
+
+      - uses: actions/setup-python@v7
+        name: Setup Python
+        with:
+          python-version: "3.14"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.0
+        with:
+          enable-cache: false
+          activate-environment: true
+          working-directory: python
+
+      - name: Install dependencies
+        run: |
+          uv cache clean hopsworks
+          uv sync --extra dev --project python --reinstall-package hopsworks
+
+      - name: Display Python version
+        run: python --version
+
+      - name: Display pip freeze
+        run: uv pip freeze
+
+      # See the ubuntu jobs: cached ivy artifacts keep a Maven Central blip
+      # from failing every Spark test in the job.
+      - name: Cache Spark ivy packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.ivy2.5.2 # Spark 4's Ivy home; spark-ivy-cache.yml saves this entry on main
+          key: ivy-spark-avro-4.1.1
+
+      - name: Set PYSPARK_SUBMIT_ARGS for Avro support
+        run: echo "PYSPARK_SUBMIT_ARGS=--packages org.apache.spark:spark-avro_2.13:4.1.1 pyspark-shell" >> $GITHUB_ENV
 
       - name: Run Pytest suite
         run: pytest python/tests
