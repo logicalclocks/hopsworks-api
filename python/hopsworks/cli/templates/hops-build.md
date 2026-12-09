@@ -317,7 +317,7 @@ at their natural grain with an `event_time`, and labels in their own group at th
 never a snapshot or pre-joined group for point-in-time correctness, which the feature view's join
 provides (**hops-fv**). Write the unit and integration tests. Commit, build the bundle, run the backfill
 with `hops job backfill`, verify with bounded reads (`hops sql` count and newest event time,
-`hops fg preview`), attach the schedule with its offsets and a failure alert
+`hops fg preview`), attach the schedule with `--time-window` and a failure alert
 (`hops alert job create ... --status failed`), or start the continuous execution; for a batch
 system run `benchmarks/benchmark_features.py` over one full window. Record each pipeline with its
 environment, job, tests and benchmark. `met` when every pipeline has verified rows, a verified

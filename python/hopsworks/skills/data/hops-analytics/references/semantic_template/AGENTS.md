@@ -25,7 +25,7 @@ The LLM settings are the account environment variables `LLM_URL`, `LLM_MODEL` an
 
 ## Incremental runs
 
-The daily job writes only the days of the window `[HOPS_START_TIME, HOPS_END_TIME)` that Hopsworks injects into the run.
+The daily job writes only the days of the window `[HOPS_START_TIME, HOPS_END_TIME)` that Hopsworks injects into the run of a job scheduled with `--time-window`.
 Every row is a function of its day, so a replayed day rewrites the same rows.
 A run without the variables writes the last full day.
 

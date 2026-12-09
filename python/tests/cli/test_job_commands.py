@@ -272,6 +272,18 @@ def test_deploy_reports_a_failing_schedule(job_api):
     assert "Schedule failed: invalid cron" in result.output
 
 
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [(["--time-window"], True), (["--no-time-window"], False), ([], None)],
+)
+def test_deploy_sends_the_time_window_only_when_given(job_api, args, expected):
+    job_api.create_job.return_value = _job()
+    result = _invoke("deploy", "ingest", "Resources/ingest.py", *args)
+    assert result.exit_code == 0, result.output
+    config = job_api.create_job.call_args.kwargs["config"]
+    assert config.get("timeWindowEnvVars") is expected
+
+
 def _deployable(job_api) -> None:
     """Make `deploy` create the job `ingest`, whose run is execution 9."""
     job = _job()
@@ -458,6 +470,38 @@ def test_schedule_reports_a_failure(ingest):
     result = _invoke("schedule", "ingest", "nonsense")
     assert result.exit_code == 1
     assert "Schedule failed: invalid cron" in result.output
+
+
+def test_schedule_with_time_window_saves_it_before_scheduling(ingest):
+    calls = mock.Mock()
+    ingest.save.side_effect = lambda: calls.save(ingest.time_window_env_vars)
+    ingest._job_api._schedule_job.side_effect = lambda name, body: calls.schedule()
+    result = _invoke("schedule", "ingest", "@hourly", "--time-window")
+    assert result.exit_code == 0, result.output
+    assert calls.mock_calls == [mock.call.save(True), mock.call.schedule()]
+
+
+def test_schedule_keeps_the_time_window_when_not_given_or_unchanged(ingest):
+    ingest.time_window_env_vars = True
+    _invoke("schedule", "ingest", "@hourly")
+    _invoke("schedule", "ingest", "@hourly", "--time-window")
+    ingest.save.assert_not_called()
+
+
+def test_schedule_turns_the_time_window_off(ingest):
+    ingest.time_window_env_vars = True
+    result = _invoke("schedule", "ingest", "@hourly", "--no-time-window")
+    assert result.exit_code == 0, result.output
+    assert ingest.time_window_env_vars is False
+    ingest.save.assert_called_once_with()
+
+
+def test_schedule_reports_a_failing_time_window_save(ingest):
+    ingest.save.side_effect = RuntimeError("forbidden")
+    result = _invoke("schedule", "ingest", "@hourly", "--time-window")
+    assert result.exit_code == 1
+    assert "Could not save the time window setting: forbidden" in result.output
+    ingest._job_api._schedule_job.assert_not_called()
 
 
 def _scheduled(job_api) -> Job:

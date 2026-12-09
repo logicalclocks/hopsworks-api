@@ -17,7 +17,7 @@ with bronze as (
 ```
 
 ```python
-bronze = fs.get_feature_group("crm_customers", version=1).read()  # HOPS_START_TIME/HOPS_END_TIME applied
+bronze = fs.get_feature_group("crm_customers", version=1).read()  # HOPS_START_TIME/HOPS_END_TIME applied when the run has them
 ```
 
 ## Third normal form (every layer)

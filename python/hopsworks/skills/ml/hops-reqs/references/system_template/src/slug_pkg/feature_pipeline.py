@@ -2,7 +2,8 @@
 
 One program serves the backfill and the scheduled increments. The window comes
 from HOPS_START_TIME and HOPS_END_TIME, which the scheduler sets on every fire
-and `hops job backfill <name> --start-time --end-time` sets for a past interval;
+of a job scheduled with `--time-window` and
+`hops job backfill <name> --start-time --end-time` sets for a past interval;
 `--start`/`--end` override them for a manual run. Writes are idempotent over the
 window: the sink's primary key and event time make a replayed window an upsert.
 

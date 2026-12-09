@@ -29,14 +29,14 @@ Every silver feature group carries the `analytics_table` tag with `layer: silver
 
 ## Incremental runs
 
-The job runs on a schedule and processes only the bronze rows whose arrival column is in `[HOPS_START_TIME, HOPS_END_TIME)`, the window Hopsworks injects into each scheduled run.
+The job runs on a schedule and processes only the bronze rows whose arrival column is in `[HOPS_START_TIME, HOPS_END_TIME)`, the window Hopsworks injects into each scheduled run of a job scheduled with `--time-window`.
 A run without the variables processes the whole bronze history; that is how the first backfill runs.
 A replayed window must leave the silver tables unchanged.
 
 ## Lineage, schedule, status and backfill
 
 Every silver feature group is created with the bronze feature groups it reads as `parents`.
-There is one job per refresh cadence (`<slug>-silver-<cadence>`), each writing the silver tables of that cadence and scheduled with `--catchup`, so missed windows are replayed.
+There is one job per refresh cadence (`<slug>-silver-<cadence>`), each writing the silver tables of that cadence and scheduled with `--time-window --catchup`, so missed windows are replayed.
 `hops factory system status <slug>` writes the layer's health report to `status/report.html`; `hops job run <job> --start-time 1970-01-01 --end-time <now> --wait` reprocesses the whole bronze history for a job (a plain run of the scheduled job gets only the last cron interval).
 
 ## Logs stay out of the repository

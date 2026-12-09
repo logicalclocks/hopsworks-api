@@ -212,6 +212,7 @@ hops job stop <name>
 hops job logs <name> [--execution ID]
 hops job history <name>
 hops job schedule <name> "0 0 * * * ?"              # Quartz 6-field cron
+hops job schedule <name> "0 0 * * * ?" --time-window  # runs also get HOPS_START_TIME/HOPS_END_TIME
 hops job schedule-info <name>
 hops job unschedule <name>
 hops job delete <name> --yes

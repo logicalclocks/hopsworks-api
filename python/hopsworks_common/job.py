@@ -147,6 +147,28 @@ class Job:
 
     @public
     @property
+    def time_window_env_vars(self) -> bool:
+        """Whether runs of this job get the `HOPS_LOGICAL_DATE`, `HOPS_START_TIME` and `HOPS_END_TIME` environment variables for their interval.
+
+        Off unless set to `True`, also for a job saved before the setting existed.
+        With `True`, a scheduled run gets them, and so does a run started by hand on a job with an enabled schedule; turn it on for an incremental job.
+        With `False`, those runs get none of them, so [`FeatureGroup.read`][hsfs.feature_group.FeatureGroup.read] without a time range reads the whole feature group.
+        A window passed with the run, as by [`Job.run`][hopsworks.job.Job.run] with `start_time` and `end_time`, still sets `HOPS_START_TIME` and `HOPS_END_TIME`, but with the setting off the run gets no `HOPS_LOGICAL_DATE`.
+        A backfill window saved on the job reaches a run started by hand, as all three variables, whatever the setting.
+        A re-run of an execution follows the setting as it is when the re-run starts.
+        It applies to Python and Spark jobs; call [`Job.save`][hopsworks.job.Job.save] to apply a change.
+        """
+        if isinstance(self._config, dict):
+            return self._config.get("timeWindowEnvVars") is True
+        return False
+
+    @time_window_env_vars.setter
+    def time_window_env_vars(self, enabled: bool):
+        if isinstance(self._config, dict):
+            self._config["timeWindowEnvVars"] = enabled
+
+    @public
+    @property
     def job_type(self):
         """Type of the job."""
         return self._job_type

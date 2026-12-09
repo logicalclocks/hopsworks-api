@@ -4096,16 +4096,17 @@ class FeatureGroup(FeatureGroupBase):
             ```
 
         Example: Incremental feature pipeline — let the scheduler supply the window.
-            When the Hopsworks scheduler fires a job, it injects `HOPS_START_TIME`
+            When the Hopsworks scheduler fires a job whose [`Job.time_window_env_vars`][hopsworks.job.Job.time_window_env_vars] is `True`, it injects `HOPS_START_TIME`
             and `HOPS_END_TIME` env vars describing the data interval the run
             should process. If `start_time` / `end_time` are not passed to `read`,
             these env vars are used as defaults, so the same feature-pipeline
             code works whether launched by the scheduler, by a backfill
-            (`Job.run(start_time=..., end_time=...)`), or manually:
+            (`Job.run(start_time=..., end_time=...)`), or manually.
+            A job with the setting off, the default, gets no window from the scheduler, so its `read()` returns the whole feature group:
 
             ```python
             # No explicit time args — falls back to HOPS_START_TIME / HOPS_END_TIME
-            # (scheduler-supplied) if set, otherwise reads the whole feature group.
+            # (set for a job with the time window on) if set, otherwise reads the whole feature group.
             fg.read()
             ```
 
@@ -4142,8 +4143,8 @@ class FeatureGroup(FeatureGroupBase):
             start_time:
                 Inclusive lower bound on the `event_time` column (`event_time >= start_time`).
                 If not provided and `wallclock_time` is also not set, defaults to the
-                `HOPS_START_TIME` environment variable when set (scheduler-supplied
-                data-interval start). When `wallclock_time` is set the env-var fallback is
+                `HOPS_START_TIME` environment variable when set (the data-interval start of a
+                scheduled run of a job with the time window on, or of a backfill run). When `wallclock_time` is set the env-var fallback is
                 skipped — wallclock_time takes precedence. An explicit `start_time` always
                 wins over both. If neither `start_time` nor `HOPS_START_TIME` is set, no
                 lower bound is applied (the whole feature group is read).
@@ -4157,8 +4158,8 @@ class FeatureGroup(FeatureGroupBase):
                 with the inclusive `start_time`, back-to-back scheduled windows partition the
                 timeline — events at the boundary are read exactly once and never dropped.
                 If not provided and `wallclock_time` is also not set, defaults to the
-                `HOPS_END_TIME` environment variable when set (scheduler-supplied
-                data-interval end). When `wallclock_time` is set the env-var fallback is
+                `HOPS_END_TIME` environment variable when set (the data-interval end of a
+                scheduled run of a job with the time window on, or of a backfill run). When `wallclock_time` is set the env-var fallback is
                 skipped — wallclock_time takes precedence. An explicit `end_time` always
                 wins over both. If neither `end_time` nor `HOPS_END_TIME` is set, no upper
                 bound is applied (the whole feature group is read).
@@ -6825,14 +6826,15 @@ class ExternalFeatureGroup(FeatureGroupBase):
             ```
 
         Example: Incremental feature pipeline — let the scheduler supply the window.
-            When the Hopsworks scheduler fires a job, it injects `HOPS_START_TIME`
+            When the Hopsworks scheduler fires a job whose [`Job.time_window_env_vars`][hopsworks.job.Job.time_window_env_vars] is `True`, it injects `HOPS_START_TIME`
             and `HOPS_END_TIME` env vars describing the data interval the run
             should process. If `start_time` / `end_time` are not passed to `read`,
             these env vars are used as defaults.
+            A job with the setting off, the default, gets no window from the scheduler, so its `read()` returns the whole feature group:
 
             ```python
             # No explicit time args — falls back to HOPS_START_TIME / HOPS_END_TIME
-            # (scheduler-supplied) if set, otherwise reads the whole feature group.
+            # (set for a job with the time window on) if set, otherwise reads the whole feature group.
             fg.read()
             ```
 
@@ -6855,7 +6857,7 @@ class ExternalFeatureGroup(FeatureGroupBase):
             read_options: Additional options as key/value pairs to pass to the spark engine.
             start_time:
                 Inclusive lower bound on the `event_time` column (`event_time >= start_time`).
-                If not provided, defaults to the `HOPS_START_TIME` environment variable when set (scheduler-supplied data-interval start), unless `all_rows` is `True`.
+                If not provided, defaults to the `HOPS_START_TIME` environment variable when set (the data-interval start of a scheduled run of a job with the time window on, or of a backfill run), unless `all_rows` is `True`.
                 An explicit value always takes precedence.
                 Can be a `datetime`, `date`, Unix timestamp (int), pandas `Timestamp`, or a string formatted as
                 `%Y-%m-%d`, `%Y-%m-%d %H`, `%Y-%m-%d %H:%M`, `%Y-%m-%d %H:%M:%S`, `%Y-%m-%d %H:%M:%S.%f`,
@@ -6865,7 +6867,7 @@ class ExternalFeatureGroup(FeatureGroupBase):
                 Exclusive upper bound on the `event_time` column (`event_time < end_time`). Combined
                 with the inclusive `start_time`, back-to-back scheduled windows partition the
                 timeline — events at the boundary are read exactly once and never dropped.
-                If not provided, defaults to the `HOPS_END_TIME` environment variable when set (scheduler-supplied data-interval end), unless `all_rows` is `True`.
+                If not provided, defaults to the `HOPS_END_TIME` environment variable when set (the data-interval end of a scheduled run of a job with the time window on, or of a backfill run), unless `all_rows` is `True`.
                 An explicit value always takes precedence.
                 Can be a `datetime`, `date`, Unix timestamp (int), pandas `Timestamp`, or a string formatted as
                 `%Y-%m-%d`, `%Y-%m-%d %H`, `%Y-%m-%d %H:%M`, `%Y-%m-%d %H:%M:%S`, `%Y-%m-%d %H:%M:%S.%f`,

@@ -62,7 +62,7 @@ Record each in `outputs.tables` (`name`, `version`, `cadence`, `primary_key`, `e
 ### schedule
 
 For each cadence in `schedule.cadences`, deploy its job: `hops job deploy <slug>-<cadence> <generator.program> --env <generator.environment> --args "<its args>"`.
-Schedule it from the backfill's end, with catch-up, so the windows continue from the history: `hops job schedule <slug>-<cadence> "<its cron>" --start-time <the backfill's end> --catchup --max-catchup-runs <its max_catchup_runs>`.
+Schedule it from the backfill's end, with catch-up, so the windows continue from the history: `hops job schedule <slug>-<cadence> "<its cron>" --time-window --start-time <the backfill's end> --catchup --max-catchup-runs <its max_catchup_runs>`.
 The hourly job's catch-up then writes today's hours so far, one run each; the daily job first runs at the next midnight.
 Record each in `outputs.jobs` (`{name, cadence, cron, environment, tables}`).
 
