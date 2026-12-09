@@ -1060,11 +1060,11 @@ def _time_spine_frame(
 def _read_arrow_stream(
     sp: semantic_layer.SemanticProject, response: requests.Response
 ) -> tuple[pa.Table, str | None]:
-    """The table of an Arrow answer and the SQL that ran, which raises unless the body is read whole and ends with the end-of-stream marker.
+    """The table of an Arrow answer and the SQL that ran; raises unless the body is read whole and ends with the end-of-stream marker.
 
     The gateway sends its headers before the first batch, so a query that fails later can only end the body early.
     pyarrow reads a stream that stops between two batches as a complete one, so the marker is checked here.
-    The SQL comes in the schema metadata, which the table is returned without; it is `None` when the gateway sent none.
+    The SQL comes in the schema metadata, which the returned table leaves out; it is `None` when the gateway sent none.
     """
     import pyarrow as pa
 
@@ -1086,17 +1086,12 @@ def _read_arrow_stream(
         raise _cut_off(sp, str(err)) from err
     if not complete:
         raise _cut_off(sp, "the Arrow stream has no end-of-stream marker")
-    metadata = dict(reader.schema.metadata or {})
+    schema = reader.schema
+    metadata = dict(schema.metadata or {})
     sql = metadata.pop(_SQL_METADATA, None)
-    schema = (
-        reader.schema.with_metadata(metadata)
-        if metadata
-        else reader.schema.remove_metadata()
-    )
-    return (
-        pa.Table.from_batches(batches, schema=schema),
-        None if sql is None else sql.decode("utf-8"),
-    )
+    schema = schema.with_metadata(metadata) if metadata else schema.remove_metadata()
+    table = pa.Table.from_batches(batches, schema=schema)
+    return table, None if sql is None else sql.decode("utf-8")
 
 
 def _cut_off(sp: semantic_layer.SemanticProject, cause: str) -> SemanticLayerException:
