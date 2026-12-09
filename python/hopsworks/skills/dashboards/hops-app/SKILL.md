@@ -430,10 +430,11 @@ When the app fails to start, stops serving, or a smoke test fails:
    (`hops files upload ... --overwrite`), or push for a git-backed app. A running
    app: `hops app redeploy <name>`; an app that failed to start:
    `hops app start <name>`. Wait for `RUNNING` and serving, and rerun the smoke
-   tests. At most two attempts for one cause. Never a workaround in the code.
+   tests. One fix per cause, at most three fixes in a run. Never a workaround in the code.
 3. A cause that needs more (another environment, an install into an environment
    beyond the app's `app-requirements.txt`, a library stack such as torch, a
-   probe job, a second deploy path), or a second failure for one cause: stop the
+   probe job, a second deploy path), a deploy that fails again for the same cause,
+   or a fourth cause: stop the
    app (`hops app stop <name>`) and stop there, with the cause, the last lines of
    the logs, the next step and what it costs (minutes, new assets).
 

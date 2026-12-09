@@ -66,10 +66,10 @@ On a failed start, a stop in serving, or a failed smoke test: `hops app logs <na
 in one line. A cause that one change fixes and the next deploy checks (a typo, an import, a route,
 one missing pin in `app-requirements.txt`; out of memory raises `--memory` once): change the source,
 upload, then `hops app redeploy <name>` for a running app or `hops app start <name>` for one that
-failed, and smoke-test again, at most two attempts for one cause; never a workaround in the code. A
+failed, and smoke-test again, one fix per cause, at most three fixes in a run; never a workaround in the code. A
 cause that needs more (another environment, an install into an environment beyond the app's
-`app-requirements.txt`, a library stack such as torch, a probe job, a second deploy path), or a
-second failure for one cause, ends the run: stop the app and return the cause, the last lines of
+`app-requirements.txt`, a library stack such as torch, a probe job, a second deploy path), a
+deploy that fails again for the same cause, or a fourth cause ends the run: stop the app and return the cause, the last lines of
 the logs, the next step and what it costs (minutes, new assets).
 
 ## Return
