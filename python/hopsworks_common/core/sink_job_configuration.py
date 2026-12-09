@@ -598,7 +598,7 @@ class SinkJobConfiguration:
     def batch_size(self) -> int | None:
         """Rows written to the feature group per batch.
 
-        When unset, the server picks a default for the source: 400 rows for REST, CRM and Google Sheets sources, which return rows slowly, and 100000 rows for the others.
+        When unset, the server picks a default for the source: 800 rows for REST, CRM and Google Sheets sources, which return rows slowly, and 100000 rows for the others.
         For REST, CRM and Google Sheets sources the job writes while it reads, once this many rows have been read or after 60 seconds, whichever comes first.
         """
         return self._batch_size
