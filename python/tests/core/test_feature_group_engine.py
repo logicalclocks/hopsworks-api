@@ -14,12 +14,17 @@
 #   limitations under the License.
 #
 
+import decimal
+
+import pandas as pd
+import pyarrow as pa
 import pytest
 from hopsworks_common.core import sink_job_configuration
 from hsfs import feature, feature_group, feature_group_commit, validation_report
 from hsfs.client import exceptions
 from hsfs.core import feature_group_engine
 from hsfs.core.data_source import DataSource
+from hsfs.engine import python
 from hsfs.hopsworks_udf import udf
 from hsfs.storage_connector import (
     BigQueryConnector,
@@ -264,6 +269,49 @@ class TestFeatureGroupEngine:
 
         # Assert
         assert mock_engine_get_instance.return_value._save_dataframe.call_count == 1
+
+    def test_save_decimals_declared_schema(self, mocker):
+        # Arrange
+        feature_store_id = 99
+
+        python_engine = python.Engine()
+        mocker.patch("hsfs.engine._get_instance", return_value=python_engine)
+        mock_save_dataframe = mocker.patch.object(python_engine, "_save_dataframe")
+        mock_save_metadata = mocker.patch(
+            "hsfs.core.feature_group_engine.FeatureGroupEngine._save_feature_group_metadata"
+        )
+        mocker.patch("hsfs.core.great_expectation_engine.GreatExpectationEngine")
+
+        fg_engine = feature_group_engine.FeatureGroupEngine(
+            feature_store_id=feature_store_id
+        )
+
+        fg = feature_group.FeatureGroup(
+            name="test",
+            version=1,
+            featurestore_id=feature_store_id,
+            primary_key=["id"],
+            foreign_key=[],
+            partition_key=[],
+            features=[
+                feature.Feature(name="id", type="bigint", primary=True),
+                feature.Feature(name="amount", type="decimal(12,2)"),
+            ],
+        )
+        df = pd.DataFrame({"id": [1], "amount": [decimal.Decimal("123.45")]})
+
+        # Act
+        fg_engine._save(
+            feature_group=fg,
+            feature_dataframe=df,
+            write_options=None,
+        )
+
+        # Assert
+        dataframe_features = mock_save_metadata.call_args[0][1]
+        assert [f.type for f in dataframe_features] == ["bigint", "decimal(12,2)"]
+        written = mock_save_dataframe.call_args[0][1]
+        assert written["amount"].dtype == pd.ArrowDtype(pa.decimal128(12, 2))
 
     def test_save_dataframe_transformation_functions(self, mocker):
         # Arrange
@@ -1205,6 +1253,107 @@ class TestFeatureGroupEngine:
         assert mock_engine_get_instance.return_value._save_dataframe.call_count == 1
         assert mock_fg_api.return_value._delete_content.call_count == 0
         assert mock_validate_schema.called == should_validate_schema
+
+    def test_insert_decimals_read_back(self, mocker):
+        # Arrange
+        feature_store_id = 99
+
+        python_engine = python.Engine()
+        mocker.patch("hsfs.engine._get_instance", return_value=python_engine)
+        mock_save_dataframe = mocker.patch.object(python_engine, "_save_dataframe")
+        mocker.patch("hsfs.core.great_expectation_engine.GreatExpectationEngine")
+        mocker.patch("hsfs.core.feature_group_api.FeatureGroupApi")
+
+        fg_engine = feature_group_engine.FeatureGroupEngine(
+            feature_store_id=feature_store_id
+        )
+
+        fg = feature_group.FeatureGroup(
+            name="test",
+            version=1,
+            featurestore_id=feature_store_id,
+            primary_key=["id"],
+            foreign_key=[],
+            partition_key=[],
+            id=10,
+            features=[
+                feature.Feature(name="id", type="bigint", primary=True),
+                feature.Feature(name="amount", type="decimal(12,2)"),
+                feature.Feature(name="price", type="decimal(10,2)"),
+            ],
+        )
+        # As a read of the feature group returns them: Decimal objects, whose
+        # precision and scale pyarrow takes from the values, decimal(5,2) here.
+        df = pd.DataFrame(
+            {
+                "id": [1, 2],
+                "amount": [decimal.Decimal("123.45"), decimal.Decimal("10.00")],
+                "price": [decimal.Decimal("1.99"), decimal.Decimal("100.50")],
+            }
+        )
+
+        # Act
+        fg_engine._insert(
+            feature_group=fg,
+            feature_dataframe=df,
+            overwrite=None,
+            operation=None,
+            storage=None,
+            write_options=None,
+        )
+
+        # Assert
+        written = mock_save_dataframe.call_args[0][1]
+        assert written["amount"].dtype == pd.ArrowDtype(pa.decimal128(12, 2))
+        assert written["price"].dtype == pd.ArrowDtype(pa.decimal128(10, 2))
+        assert written["amount"].tolist() == df["amount"].tolist()
+
+    def test_insert_decimals_beyond_declared_scale(self, mocker):
+        # Arrange
+        feature_store_id = 99
+
+        python_engine = python.Engine()
+        mocker.patch("hsfs.engine._get_instance", return_value=python_engine)
+        mock_save_dataframe = mocker.patch.object(python_engine, "_save_dataframe")
+        mocker.patch("hsfs.core.great_expectation_engine.GreatExpectationEngine")
+        mocker.patch("hsfs.core.feature_group_api.FeatureGroupApi")
+
+        fg_engine = feature_group_engine.FeatureGroupEngine(
+            feature_store_id=feature_store_id
+        )
+
+        fg = feature_group.FeatureGroup(
+            name="test",
+            version=1,
+            featurestore_id=feature_store_id,
+            primary_key=["id"],
+            foreign_key=[],
+            partition_key=[],
+            id=10,
+            features=[
+                feature.Feature(name="id", type="bigint", primary=True),
+                feature.Feature(name="amount", type="decimal(12,2)"),
+            ],
+        )
+        df = pd.DataFrame({"id": [1], "amount": [decimal.Decimal("1.005")]})
+
+        # Act
+        with pytest.raises(exceptions.FeatureStoreException) as e_info:
+            fg_engine._insert(
+                feature_group=fg,
+                feature_dataframe=df,
+                overwrite=None,
+                operation=None,
+                storage=None,
+                write_options=None,
+            )
+
+        # Assert
+        assert (
+            "amount (expected type: 'decimal(12,2)', derived from input: "
+            "'decimal(4,3)') has the wrong type." in str(e_info.value)
+        )
+        assert mock_save_dataframe.call_count == 0
 
     def test_insert_storage(self, mocker):
         # Arrange

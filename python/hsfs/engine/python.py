@@ -1351,6 +1351,70 @@ class Engine:
             return dataframe.with_columns(columns) if columns else dataframe
         return dataframe
 
+    @staticmethod
+    def _cast_decimals_to_declared(dataframe, features: list[feature.Feature]):
+        """Cast the decimal columns of `dataframe` to the precision and scale their features declare, where every value fits.
+
+        Without a declared type, pyarrow gives a column of decimals the smallest precision and scale that hold its values.
+        A feature group's own read-back data, declared decimal(12,2), would then arrive as decimal(5,2) and fail the schema check.
+        The cast is safe: a column with a value that needs more digits or decimal places than declared is left as it is, so the schema check still rejects it.
+        """
+        declared = {}
+        for feat in features or []:
+            offline_type = (feat.type or "").lower().replace(" ", "")
+            if not offline_type.startswith("decimal("):
+                continue
+            decimal_type = _convert_offline_type_to_pyarrow_type(offline_type)
+            # Only a type that names both precision and scale; the schema check keeps handling one such as decimal(10).
+            if _convert_pandas_dtype_to_offline_type(decimal_type) == offline_type:
+                declared[util._autofix_feature_name(feat.name)] = decimal_type
+        if not declared:
+            return dataframe
+
+        def cast_if_fits(
+            array: pa.Array, decimal_type: pa.Decimal128Type
+        ) -> pa.Array | None:
+            if not pa.types.is_decimal(array.type) or array.type == decimal_type:
+                return None
+            try:
+                return array.cast(decimal_type)
+            except pa.ArrowInvalid:
+                return None
+
+        if isinstance(dataframe, pd.DataFrame):
+            # pandas 1.5 added ArrowDtype, the only pandas type that keeps a decimal's precision and scale.
+            if getattr(pd, "ArrowDtype", None) is None:
+                return dataframe
+            cast = {}
+            for column in dataframe.columns:
+                decimal_type = declared.get(util._autofix_feature_name(column))
+                if decimal_type is None:
+                    continue
+                try:
+                    array = pa.Array.from_pandas(dataframe[column])
+                except (pa.ArrowException, TypeError, ValueError):
+                    # The schema check reports a column pyarrow cannot convert.
+                    continue
+                fitted = cast_if_fits(array, decimal_type)
+                if fitted is not None:
+                    cast[column] = pd.Series(
+                        pd.arrays.ArrowExtensionArray(fitted),
+                        index=dataframe.index,
+                        name=column,
+                    )
+            return dataframe.assign(**cast) if cast else dataframe
+        if HAS_POLARS and isinstance(dataframe, pl.DataFrame):
+            columns = []
+            for column, dtype in dataframe.schema.items():
+                decimal_type = declared.get(util._autofix_feature_name(column))
+                if decimal_type is None or not isinstance(dtype, pl.Decimal):
+                    continue
+                fitted = cast_if_fits(dataframe[column].to_arrow(), decimal_type)
+                if fitted is not None:
+                    columns.append(pl.Series(column, fitted))
+            return dataframe.with_columns(columns) if columns else dataframe
+        return dataframe
+
     def _parse_schema_feature_group(
         self,
         dataframe: pd.DataFrame | pl.DataFrame,
