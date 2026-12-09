@@ -30,7 +30,7 @@ from .evaluator_spec import SpecError, _evaluators_for_suite
 from .judges import LlmJudgeEvaluator
 from .metrics import _run_metrics
 from .models import ExecutionMode, PassPolicy, Suite, Task
-from .run_fields import _run_trials
+from .run_fields import _deployment_ready_timeout_s, _run_trials
 from .runner import RunnerConfig, SuiteRefused, _run_suite
 from .sample_job import _evaluators_for, _run_sample
 
@@ -44,6 +44,259 @@ log = logging.getLogger(__name__)
 TRIALS_FG = "agent_eval_trials"
 EVALUATOR_RESULTS_FG = "agent_eval_evaluator_results"
 RUN_METRICS_FG = "agent_eval_run_metrics"
+
+
+class ResultsNotStored(RuntimeError):
+    """The online store refused rows a run produced, after the retries.
+
+    Carries the rows by table, so the caller can keep them somewhere else: a
+    verdict is a judge call someone paid for, and a store that is full is not a
+    reason to throw it away.
+    """
+
+    def __init__(
+        self, unwritten: dict[str, list[dict[str, Any]]], cause: BaseException
+    ):
+        self.unwritten = unwritten
+        self.cause = cause
+        super().__init__(_storage_failure(unwritten, cause))
+
+
+def _out_of_space(err: BaseException) -> bool:
+    """MySQL error 1114, which is how RonDB reports a tablespace with no room left."""
+    seen: set[int] = set()
+    current: BaseException | None = err
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        args = getattr(current, "args", ())
+        if args and args[0] == 1114:
+            return True
+        text = str(current)
+        if "(1114," in text or ("The table '" in text and "' is full" in text):
+            return True
+        current = getattr(current, "orig", None) or current.__cause__
+    return False
+
+
+def _rows_of(counts: dict[str, int]) -> str:
+    return ", ".join(
+        f"{count} rows of {name}" for name, count in counts.items() if count
+    )
+
+
+def _storage_failure(
+    unwritten: dict[str, list[dict[str, Any]]],
+    cause: BaseException,
+    kept: str | None = None,
+    lost: dict[str, int] | None = None,
+) -> str:
+    """What to tell the person who started the run; short enough to survive the report.
+
+    ``kept`` is the folder the refused rows were written to as files, and
+    ``lost`` how many rows of each table are in no file. A folder with some of
+    the rows is said as that, never as the rows having been kept.
+    """
+    tables = _rows_of({name: len(rows) for name, rows in unwritten.items()})
+    missing = _rows_of(lost or {})
+    if kept and not missing:
+        where = f" The rows were kept in {kept}."
+    elif kept:
+        where = f" Only part was kept in {kept}: {missing} could not be kept as files."
+    else:
+        where = " The rows could not be kept as files either."
+    # The driver's own error, not SQLAlchemy's wrapping of it, which carries the
+    # statement and every parameter and would push the rest out of the message.
+    said = str(getattr(cause, "orig", None) or cause)
+    if _out_of_space(cause):
+        return (
+            "the online feature store (RonDB) is out of space, so the results of this "
+            f"run could not be stored ({tables}).{where} This is a cluster capacity "
+            "problem, not a fault of the suite or the agent: ask an administrator to "
+            f"free or add RonDB disk space, then run it again. RonDB said: {said}"
+        )
+    return (
+        f"the results of this run could not be stored ({tables}).{where} Cause: {said}"
+    )
+
+
+def _store_rows(
+    feature_store: Any, tables: Sequence[tuple[str, list[dict[str, Any]]]]
+) -> None:
+    """Write each table's rows online, and say together which could not be written.
+
+    Every table is tried even after one refuses: the trials table can have room
+    when the results table has none, and a trial row with no verdict still says
+    the agent answered.
+    """
+    unwritten: dict[str, list[dict[str, Any]]] = {}
+    cause: BaseException | None = None
+    for name, rows in tables:
+        if not rows:
+            continue
+        # Online only, so no offline materialization job is started -- see the
+        # note in _write_results. Retried, because an online insert is an upsert
+        # and a 500 under load is the platform's, not the run's.
+        try:
+            _retrying(
+                lambda name=name, rows=rows: _insert_online(feature_store, name, rows),
+                what=f"writing {len(rows)} rows to {name}",
+            )
+        except Exception as err:  # noqa: BLE001 -- gathered, and raised as one below
+            log.error("could not write %d rows to %s: %s", len(rows), name, err)
+            unwritten[name] = rows
+            cause = cause or err
+            continue
+        log.info("wrote %d rows to %s", len(rows), name)
+    if cause is not None:
+        raise ResultsNotStored(unwritten, cause) from cause
+
+
+class _Unwritten:
+    """The rows of one run the online store refused, kept as files as they are refused.
+
+    A batch refused while the run is going is kept at once, not at the end: the
+    runner carries on after a failed progress write, and a run stopped before
+    its final write would otherwise leave those verdicts nowhere but in memory.
+    The final write tries every such trial again, so what was kept is cleared
+    when it succeeds, and when it fails only the rows not already kept are added.
+
+    What is in a file is counted per file that was uploaded, so a folder that
+    holds one batch and not the rest is never reported as holding them all.
+    """
+
+    def __init__(self, dataset_api: Any, project_name: str, run_id: str):
+        self._api = dataset_api
+        self._project = project_name
+        self._run_id = run_id
+        self._batches = 0
+        #: Per table, the trials whose rows a batch file already holds.
+        self._kept: dict[str, set[str]] = {}
+        #: Per table, how many rows the final write could put in no file.
+        self.lost: dict[str, int] = {}
+        self.folder: str | None = None
+
+    def _keep(self, unwritten: dict[str, list[dict[str, Any]]], label: str) -> set[str]:
+        """Write each table's rows to a file of its own; the tables whose file was uploaded."""
+        folder, uploaded = _keep_unwritten(
+            self._api, self._project, self._run_id, unwritten, label
+        )
+        if uploaded:
+            self.folder = folder
+        for name in uploaded:
+            self._kept.setdefault(name, set()).update(
+                str(row["trial_id"]) for row in unwritten[name] if row.get("trial_id")
+            )
+        return uploaded
+
+    def _batch(self, unwritten: dict[str, list[dict[str, Any]]]) -> None:
+        """Keep a batch refused while the run is still going."""
+        self._batches += 1
+        self._keep(unwritten, f"batch-{self._batches:04d}")
+
+    def _final(self, unwritten: dict[str, list[dict[str, Any]]]) -> str | None:
+        """Keep what the final write could not store and no batch file holds.
+
+        Returns the folder when it holds any of this run's rows, and leaves in
+        ``lost`` how many rows of each table are in no file.
+        """
+        left = {
+            name: [
+                row
+                for row in rows
+                if str(row.get("trial_id") or "") not in self._kept.get(name, ())
+            ]
+            for name, rows in unwritten.items()
+        }
+        uploaded = self._keep(left, "final")
+        self.lost = {
+            name: len(rows)
+            for name, rows in left.items()
+            if rows and name not in uploaded
+        }
+        return self.folder
+
+    def _clear(self) -> None:
+        """Remove the batch files once the final write has stored their rows after all."""
+        if self.folder is None:
+            return
+        try:
+            _within(PART_STORE_TIMEOUT_S, self._api.remove, self.folder)
+            self.folder = None
+            self._kept.clear()
+        except Exception:  # noqa: BLE001 -- stale copies of rows that are stored; said, not fatal
+            log.warning(
+                "the rows in %s were stored after all, but the folder could not be removed",
+                self.folder,
+                exc_info=True,
+            )
+
+
+def _unwritten_dir(project_name: str, run_id: str) -> str:
+    from .parts import _segment
+
+    return (
+        f"/Projects/{project_name}/Resources/agent_evals/runs/"
+        f"{_segment(run_id, 'run')}/unwritten"
+    )
+
+
+def _keep_unwritten(
+    dataset_api: Any,
+    project_name: str,
+    run_id: str,
+    unwritten: dict[str, list[dict[str, Any]]],
+    label: str = "final",
+) -> tuple[str, set[str]]:
+    """Keep the rows the online store refused as JSON lines in the project.
+
+    Under ``Resources/agent_evals/runs/<run>/unwritten/``, one file per table
+    and ``label``: ``<table>-<label>.jsonl``. The label keeps the files of one
+    refused batch from replacing those of the batch before it.
+
+    Returns the folder and the tables whose file was uploaded. Each file is on
+    its own: one that cannot be written does not stop the next, and is not among
+    the tables returned. Best effort throughout: when the store is full the
+    filesystem may be refusing too, and then the run's own error is all there is.
+    """
+    import tempfile
+    from pathlib import Path
+
+    folder = _unwritten_dir(project_name, run_id)
+    unwritten = {name: rows for name, rows in unwritten.items() if rows}
+    uploaded: set[str] = set()
+    if dataset_api is None or not unwritten:
+        return folder, uploaded
+    try:
+        _within(PART_STORE_TIMEOUT_S, dataset_api.mkdir, folder)
+    except _StorageStalled:
+        log.error("the dataset service did not answer; the unwritten rows are not kept")
+        return folder, uploaded
+    except Exception as err:  # noqa: BLE001 -- it may exist; the upload says if not
+        log.debug("mkdir %s: %s", folder, err)
+    with tempfile.TemporaryDirectory() as scratch:
+        for name, rows in unwritten.items():
+            try:
+                local = Path(scratch) / f"{name}-{label}.jsonl"
+                with local.open("w", encoding="utf-8") as out:
+                    for row in rows:
+                        out.write(json.dumps(row, default=str) + "\n")
+                _within(
+                    PART_STORE_TIMEOUT_S,
+                    dataset_api.upload,
+                    str(local),
+                    folder,
+                    overwrite=True,
+                )
+                uploaded.add(name)
+            except Exception:  # noqa: BLE001 -- the run's error is reported all the same
+                log.exception(
+                    "could not keep %d unwritten rows of %s of run %s in %s",
+                    len(rows),
+                    name,
+                    run_id,
+                    folder,
+                )
+    return folder, uploaded
 
 
 def _api(host: str, project_id: int) -> str:
@@ -161,6 +414,11 @@ def _to_suite(run: dict[str, Any], tasks: list[dict[str, Any]]) -> Suite:
                 category=t.get("category") or "",
                 subject=t.get("subject") or "",
                 context=_context(t.get("context")),
+                attachments=[
+                    a
+                    for a in (t.get("attachments") or [])
+                    if isinstance(a, dict) and a.get("name")
+                ],
             )
             for t in tasks
         ],
@@ -210,20 +468,9 @@ def _write_trials(feature_store: Any, trials: Sequence[Any]) -> None:
     now = datetime.now(tz=timezone.utc)
     rows = _trial_rows(trials, now)
     evaluator_rows = _evaluator_rows(trials, now)
-    for name, batch in (
-        (TRIALS_FG, rows),
-        (EVALUATOR_RESULTS_FG, evaluator_rows),
-    ):
-        if not batch:
-            continue
-        # Online only, so no offline materialization job is started -- see the
-        # note on the run-metrics write below. Retried, because an online insert
-        # is an upsert and a 500 under load is the platform's, not the run's.
-        _retrying(
-            lambda name=name, batch=batch: _insert_online(feature_store, name, batch),
-            what=f"writing {len(batch)} rows to {name}",
-        )
-        log.info("wrote %d rows to %s", len(batch), name)
+    _store_rows(
+        feature_store, [(TRIALS_FG, rows), (EVALUATOR_RESULTS_FG, evaluator_rows)]
+    )
 
 
 def _trial_rows(trials: Sequence[Any], now: datetime) -> list[dict[str, Any]]:
@@ -246,6 +493,13 @@ def _trial_rows(trials: Sequence[Any], now: datetime) -> list[dict[str, Any]]:
             "output_tokens": t.output_tokens or 0,
             "estimated_cost": t.estimated_cost,
             "final_output": t.final_output,
+            # Without the bytes: those are files under the run's folder, and
+            # each part's `path` says where.
+            "output_parts": (
+                json.dumps([part._row() for part in t.output_parts])
+                if t.output_parts
+                else ""
+            ),
             "error_type": t.error_type,
             "error_message": t.error_message,
             "created_at": now,
@@ -316,26 +570,22 @@ def _write_results(
         )
     ]
 
-    for name, rows in (
-        (TRIALS_FG, trials),
-        (EVALUATOR_RESULTS_FG, evaluator_rows),
-        (RUN_METRICS_FG, metric_rows),
-    ):
-        if not rows:
-            continue
-        # Online only, and deliberately: an insert that is not online-only
-        # starts the feature group's offline materialization job, which is a
-        # Spark driver and its executors per write. These rows are read back
-        # over JDBC from the online store -- nothing reads the offline copy --
-        # so that was a cluster's worth of work per run for an output nobody
-        # looks at, scheduled against the same nodes as the agent pods it is
-        # recording. `mode: append` went with it: it configures the Delta
-        # writer, which an online-only write never reaches.
-        _retrying(
-            lambda name=name, rows=rows: _insert_online(feature_store, name, rows),
-            what=f"writing {len(rows)} rows to {name}",
-        )
-        log.info("wrote %d rows to %s", len(rows), name)
+    # Online only, and deliberately: an insert that is not online-only
+    # starts the feature group's offline materialization job, which is a
+    # Spark driver and its executors per write. These rows are read back
+    # over JDBC from the online store -- nothing reads the offline copy --
+    # so that was a cluster's worth of work per run for an output nobody
+    # looks at, scheduled against the same nodes as the agent pods it is
+    # recording. `mode: append` went with it: it configures the Delta
+    # writer, which an online-only write never reaches.
+    _store_rows(
+        feature_store,
+        [
+            (TRIALS_FG, trials),
+            (EVALUATOR_RESULTS_FG, evaluator_rows),
+            (RUN_METRICS_FG, metric_rows),
+        ],
+    )
 
 
 def _insert_online(feature_store: Any, name: str, rows: Sequence[Any]) -> None:
@@ -355,7 +605,187 @@ def _insert_online(feature_store: Any, name: str, rows: Sequence[Any]) -> None:
             "Hopsworks provisions it when a run is started -- check the server log for why "
             "that failed"
         )
-    _write_online(feature_store, group, _match_schema(group, pd.DataFrame(rows)))
+    frame = _without_undeclared(group, pd.DataFrame(rows))
+    _write_online(feature_store, group, _match_schema(group, frame))
+
+
+#: Columns added after the feature groups were first created. A project whose
+#: group predates one does not get it -- a group that holds data is never
+#: dropped to add a column -- so the rows are written without it there rather
+#: than refused.
+_LATER_COLUMNS = frozenset({"output_parts"})
+
+
+def _without_undeclared(group: Any, frame: Any) -> Any:
+    declared = {
+        getattr(f, "name", None) for f in getattr(group, "features", None) or []
+    }
+    if not declared:
+        return frame
+    missing = [c for c in _LATER_COLUMNS if c in frame.columns and c not in declared]
+    if missing:
+        log.info(
+            "%s has no %s column (created before it existed); written without it",
+            getattr(group, "name", "the feature group"),
+            ", ".join(missing),
+        )
+        frame = frame.drop(columns=missing)
+    return frame
+
+
+#: How long one call to the dataset service may take while storing a part. The
+#: service's client sets no timeout of its own, and the trial rows -- the
+#: verdicts -- are written after the parts, so a stalled service would hold them.
+PART_STORE_TIMEOUT_S = 60.0
+
+
+class _StorageStalled(Exception):
+    """A call to the dataset service did not come back in time."""
+
+
+def _within(seconds: float, call: Any, *args: Any, **kwargs: Any) -> Any:
+    """Run a call that has no timeout of its own, and stop waiting after ``seconds``.
+
+    On a daemon thread, so a call that never returns does not keep the job
+    alive after everything else is done.
+    """
+    import threading
+
+    outcome: dict[str, Any] = {}
+
+    def run() -> None:
+        try:
+            outcome["value"] = call(*args, **kwargs)
+        except BaseException as err:  # noqa: BLE001 -- handed to the caller
+            outcome["error"] = err
+
+    worker = threading.Thread(target=run, daemon=True, name="eval-store-part")
+    worker.start()
+    worker.join(seconds)
+    if worker.is_alive():
+        raise _StorageStalled(f"no answer in {seconds:.0f} s")
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome.get("value")
+
+
+def _store_output_parts(
+    dataset_api: Any,
+    project_name: str,
+    run_id: str,
+    trials: Sequence[Any],
+    state: dict[str, Any] | None = None,
+    timeout_s: float = PART_STORE_TIMEOUT_S,
+) -> None:
+    """Write the bytes of what each trial's reply returned, for the run's page to show.
+
+    Under ``Resources/agent_evals/runs/<run>/outputs/<trial>/``, one file per
+    part, and the part's ``path`` set to where it went. Best effort: a part
+    that cannot be written -- too large, a filesystem refusal -- keeps no path,
+    and its trial is graded and recorded all the same, because the picture is
+    evidence for a person and the verdict was reached without it.
+    """
+    import tempfile
+    from pathlib import Path
+
+    from .parts import MAX_STORED_BYTES, _segment, _trial_dir
+
+    def unsettled(part: Any) -> bool:
+        # A part given by address has no bytes; one already settled has had
+        # them stored or found too large. An empty file is still a file.
+        return part.type != "url" and not part.kept
+
+    state = state if state is not None else {}
+
+    def let_go(remaining: Sequence[Any]) -> None:
+        for trial in remaining:
+            for part in trial.output_parts:
+                if unsettled(part):
+                    part.size = part.size or len(part.data)
+                    part.kept, part.data = True, b""
+
+    pending = [t for t in trials if any(unsettled(p) for p in t.output_parts)]
+    if not pending:
+        return
+    if dataset_api is None or state.get("stalled"):
+        # Nowhere to write them, now or later -- or a service that has already
+        # stopped answering once this run: let go rather than held to the end
+        # of a run that will not store them, or waited for part by part.
+        let_go(pending)
+        return
+    root = (
+        f"/Projects/{project_name}/Resources/agent_evals/runs/"
+        f"{_segment(run_id, 'run')}/outputs"
+    )
+    for trial in pending:
+        folder = _trial_dir(trial.task_id, trial.task_version, trial.trial_index)
+        try:
+            _within(timeout_s, dataset_api.mkdir, f"{root}/{folder}")
+        except _StorageStalled:
+            state["stalled"] = True
+        except Exception as err:  # noqa: BLE001 -- it may exist; the upload says if not
+            log.debug("mkdir %s/%s: %s", root, folder, err)
+        if state.get("stalled"):
+            log.warning(
+                "the dataset service did not answer in %.0f s; the parts of this run "
+                "are graded and recorded but no longer stored",
+                timeout_s,
+            )
+            let_go(pending)
+            return
+        for index, part in enumerate(trial.output_parts):
+            if not unsettled(part):
+                continue
+            part.size = part.size or len(part.data)
+            if len(part.data) > MAX_STORED_BYTES:
+                log.info(
+                    "not storing %s of trial %s: %d bytes is over %d",
+                    part.name,
+                    trial.trial_id,
+                    len(part.data),
+                    MAX_STORED_BYTES,
+                )
+                part.kept, part.data = True, b""
+                continue
+            file_name = f"{index + 1}-{_segment(part.name)}"
+            try:
+                with tempfile.TemporaryDirectory() as scratch:
+                    local = Path(scratch) / file_name
+                    local.write_bytes(part.data)
+                    _within(
+                        timeout_s,
+                        dataset_api.upload,
+                        str(local),
+                        f"{root}/{folder}",
+                        overwrite=True,
+                    )
+                part.path = f"{folder}/{file_name}"
+                # Graded and written: the bytes are a file now, and a run of
+                # many charts does not keep them all until it ends.
+                part.kept, part.data = True, b""
+            except _StorageStalled:
+                state["stalled"] = True
+                log.warning(
+                    "storing %s of trial %s got no answer in %.0f s; the parts of "
+                    "this run are graded and recorded but no longer stored",
+                    part.name,
+                    trial.trial_id,
+                    timeout_s,
+                )
+                let_go(pending)
+                return
+            except Exception:  # noqa: BLE001 -- see the docstring
+                log.warning(
+                    "could not store %s of trial %s",
+                    part.name,
+                    trial.trial_id,
+                    exc_info=True,
+                )
+                # One attempt, then let go. Kept for a retry, the bytes of every
+                # trial stayed in memory for as long as the storage stayed
+                # broken, which is the whole run; and the trial's row is
+                # written either way, so nothing would come back for them.
+                part.kept, part.data = True, b""
 
 
 # What pandas infers, against what a feature group declares. Two dtypes per
@@ -478,6 +908,8 @@ def _execute(run_id: str, session, base: str, project, host: str, args) -> bool:
             log.exception("could not report status %s", status)
 
     sources = None
+    outputs_api = None
+    unwritten: _Unwritten | None = None
     try:
         run = session.get(f"{base}/runs/{run_id}", timeout=60).json()
 
@@ -495,6 +927,9 @@ def _execute(run_id: str, session, base: str, project, host: str, args) -> bool:
             project_id=project.id,
             project_name=project.name,
             deployment_id=run["deploymentId"],
+            # set when the deployment scales to zero: the route that wakes it
+            agent_url=run.get("agentUrl"),
+            agent_host=run.get("agentHost"),
         )
         sources = _check_sources(session, base, host, project, run)
 
@@ -506,9 +941,34 @@ def _execute(run_id: str, session, base: str, project, host: str, args) -> bool:
         # The ids are remembered so the final write does not append them twice.
         written: set[str] = set()
         store = project.get_feature_store()
+        try:
+            outputs_api = project.get_dataset_api()
+        except Exception:  # noqa: BLE001 -- then output parts are not stored
+            outputs_api = None
+
+        storing: dict[str, Any] = {}
+
+        def keep_parts(trials: list) -> None:
+            # Never in the way of the rows: a verdict is written whether or not
+            # the picture beside it could be kept.
+            try:
+                _store_output_parts(
+                    outputs_api, project.name, run_id, trials, state=storing
+                )
+            except Exception:  # noqa: BLE001 -- the trial rows are written all the same
+                log.exception("could not store what %d trials returned", len(trials))
+
+        unwritten = _Unwritten(outputs_api, project.name, run_id)
 
         def record(finished: list) -> None:
-            _write_trials(store, finished)
+            keep_parts(finished)
+            try:
+                _write_trials(store, finished)
+            except ResultsNotStored as refused:
+                # Kept now, because the runner goes on after a failed progress
+                # write and the run may be stopped before its final one.
+                unwritten._batch(refused.unwritten)
+                raise
             written.update(t.trial_id for t in finished)
 
         from .checks import _preload
@@ -530,6 +990,7 @@ def _execute(run_id: str, session, base: str, project, host: str, args) -> bool:
                 on_progress=record,
             )
             _write_results(store, result, run, already_written=written)
+            unwritten._clear()
             report(
                 result.status,
                 error=result.error_message or None,
@@ -567,12 +1028,17 @@ def _execute(run_id: str, session, base: str, project, host: str, args) -> bool:
                 **({"timeout_s": args.trial_timeout_s} if args.trial_timeout_s else {}),
                 readiness_timeout_s=args.readiness_timeout_s,
                 max_concurrency=args.max_concurrency,
+                deployment_ready_timeout_s=_deployment_ready_timeout_s(
+                    run, RunnerConfig.deployment_ready_timeout_s
+                ),
                 input_token_price_per_million=run.get("inputTokenPricePerMillion"),
                 output_token_price_per_million=run.get("outputTokenPricePerMillion"),
             ),
             on_progress=record,
         )
+        keep_parts([t for t in result.trials if t.trial_id not in written])
         _write_results(store, result, run, tasks, already_written=written)
+        unwritten._clear()
         report(result.status)
         log.info("run %s finished: %s", run_id, result.status)
         return result.status == "SUCCEEDED"
@@ -582,6 +1048,18 @@ def _execute(run_id: str, session, base: str, project, host: str, args) -> bool:
         # than an agent one.
         log.exception("a task has an unusable evaluator spec")
         report("FAILED", f"evaluator spec: {err}")
+        return False
+    except ResultsNotStored as err:
+        # The work was done and the store had no room for it. Said as that, and
+        # the rows kept as files, rather than a bare FAILED with a driver error.
+        log.error("run %s: %s", run_id, err)
+        kept = unwritten._final(err.unwritten) if unwritten is not None else None
+        lost = (
+            unwritten.lost
+            if unwritten is not None
+            else {name: len(rows) for name, rows in err.unwritten.items()}
+        )
+        report("FAILED", _storage_failure(err.unwritten, err.cause, kept, lost))
         return False
     except SuiteRefused as err:
         # A refusal is a result, not a crash: the run would have produced

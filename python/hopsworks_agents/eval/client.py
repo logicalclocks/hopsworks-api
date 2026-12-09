@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 from hopsworks_agents.protocol import conventions
 
+from .parts import _parts_of
 from .runner import _AGENT_REPORTED_FAILURE, AgentResponse
 
 
@@ -49,12 +50,14 @@ class HopsworksAgentClient:
         deployment_id: int,
         agent_url: str | None = None,
         timeout_s: float = 120.0,
+        agent_host: str | None = None,
     ):
         self._session = session
         self._api = f"{api_base.rstrip('/')}/hopsworks-api/api/project/{project_id}"
         self._deployment_id = deployment_id
         self._project_name = project_name
         self._agent_url = agent_url
+        self._agent_host = agent_host
         self._timeout_s = timeout_s
         self._manifest: dict[str, Any] | None = None
         self._chat_path = "/v1/chat"
@@ -78,7 +81,11 @@ class HopsworksAgentClient:
         there is no project-and-name path prefix, and assuming one produced a 404
         that read as a missing agent.
 
-        `agent_url` overrides all of it, for reaching a deployment from outside.
+        `agent_url` overrides all of it: for reaching a deployment from outside, and
+        for one that scales to zero when idle. That one has no pods behind its Service
+        while it is idle and a request sent there wakes nothing, so the run row names
+        the KEDA interceptor instead, which holds the request and starts the agent, with
+        the `agent_host` it picks the deployment by.
         """
         if self._agent_url:
             return [self._agent_url.rstrip("/")]
@@ -103,6 +110,13 @@ class HopsworksAgentClient:
         """The address that answered, or the likeliest one before anything has."""
         return (self._agent_url or self._candidate_urls()[0]).rstrip("/")
 
+    def _agent_headers(self, headers: dict[str, str] | None = None) -> dict[str, str]:
+        """The headers of a request to the agent: the caller's, and the Host that routes it."""
+        headers = dict(headers or {})
+        if self._agent_host:
+            headers["Host"] = self._agent_host
+        return headers
+
     def _fetch_manifest(self) -> dict[str, Any]:
         """The agent's self-description, which is what the runner refuses on.
 
@@ -115,7 +129,9 @@ class HopsworksAgentClient:
             for url in self._candidate_urls():
                 try:
                     response = self._session.get(
-                        f"{url}/.well-known/hopsworks-agent.json", timeout=60
+                        f"{url}/.well-known/hopsworks-agent.json",
+                        headers=self._agent_headers(),
+                        timeout=60,
                     )
                     response.raise_for_status()
                 except Exception as err:  # noqa: BLE001 — try the other name first
@@ -140,14 +156,20 @@ class HopsworksAgentClient:
         conversation_id: str | None = None,
         subject: str | None = None,
         context: dict | None = None,
+        parts: list[dict] | None = None,
     ) -> AgentResponse:
         import time
 
         # The payload is the hopsworks-agent protocol's, taken from the manifest
         # rather than configured per deployment: the SDK exists precisely so
         # every agent speaks one wire format regardless of its framework.
+        # `parts` are the task's attachments, already shaped as content parts
+        # (eval.parts._deliver), after the text as the chat panel sends them.
         payload: dict = {
-            "message": {"role": "user", "content": [{"type": "text", "text": prompt}]}
+            "message": {
+                "role": "user",
+                "content": [{"type": "text", "text": prompt}, *(parts or [])],
+            }
         }
         # Threaded so the agent's own memory sees the turns as one conversation.
         # Without it every turn is a first turn, and a suite testing whether the
@@ -166,7 +188,9 @@ class HopsworksAgentClient:
             response = self._session.post(
                 f"{self._base_url()}{self._chat_path}",
                 json=payload,
-                headers={"traceparent": traceparent, "baggage": baggage},
+                headers=self._agent_headers(
+                    {"traceparent": traceparent, "baggage": baggage}
+                ),
                 timeout=timeout_s,
             )
         except Exception as err:  # noqa: BLE001 — classified by the runner
@@ -181,6 +205,11 @@ class HopsworksAgentClient:
                 latency_ms=latency_ms,
                 error=f"agent returned {response.status_code}: {response.text[:200]}",
                 status_code=response.status_code,
+                # The agent's own refusal of a request over its declared size:
+                # the task asked more of it than it takes, which counts against
+                # it like any other task it could not do. A 413 from anything
+                # in between carries no such code and stays the harness's.
+                agent_at_fault=_refused_for_size(response),
             )
 
         body = response.json()
@@ -225,6 +254,9 @@ class HopsworksAgentClient:
                     ),
                     status_code=response.status_code,
                     interrupts=asked,
+                    # as on the first request: the agent refusing the answer
+                    # for its size is the agent's limit, not the harness
+                    agent_at_fault=_refused_for_size(response),
                 )
             body = response.json()
         latency_ms = (time.monotonic() - started) * 1000
@@ -247,6 +279,7 @@ class HopsworksAgentClient:
             )
         return AgentResponse(
             text=text,
+            parts=_parts_of(body),
             # The SDK reports the trace id it actually used. The runner already
             # knows it from the traceparent it sent; reading it back is what
             # catches an agent that ignored the header rather than adopting it.
@@ -286,9 +319,23 @@ class HopsworksAgentClient:
             f"{self._base_url()}{self._chat_path}",
             json={"conversation_id": conversation_id, "resume": resume},
             # the same trace: the pause and the answer are one trial
-            headers={"traceparent": traceparent, "baggage": baggage},
+            headers=self._agent_headers(
+                {"traceparent": traceparent, "baggage": baggage}
+            ),
             timeout=timeout_s,
         )
+
+    def _fetch_attachment(self, task_id: str, name: str) -> bytes:
+        """One of a task's attachments, as the backend stores it."""
+        from urllib.parse import quote
+
+        response = self._session.get(
+            f"{self._api}/agent-evals/tasks/{quote(task_id, safe='')}"
+            f"/attachments/{quote(name, safe='')}",
+            timeout=120,
+        )
+        response.raise_for_status()
+        return response.content
 
     # ── the trace ───────────────────────────────────────────────────────────
 
@@ -434,3 +481,14 @@ def _assemble_trace(trace_id: str, trace: dict[str, Any]) -> Trace | None:
         "input_tokens": tokens(conventions.INPUT_TOKEN_KEYS),
         "output_tokens": tokens(conventions.OUTPUT_TOKEN_KEYS),
     }
+
+
+def _refused_for_size(response: Any) -> bool:
+    """Whether the SDK itself refused the request as over ``max_request_bytes``."""
+    if response.status_code != 413:
+        return False
+    try:
+        detail = response.json().get("detail")
+    except Exception:  # noqa: BLE001 -- not the SDK's JSON refusal
+        return False
+    return isinstance(detail, dict) and detail.get("code") == "request_too_large"

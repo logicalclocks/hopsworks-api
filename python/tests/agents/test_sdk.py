@@ -269,6 +269,210 @@ class TestSuites:
         ]
         assert rows[1] == {"inputMessages": "[]"}
 
+    def test_an_imported_row_with_attachments_is_created_attached_then_joined(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "chart.png").write_bytes(b"\x89PNG\r\n")
+        evals, session = client(
+            Reply([]),  # what the suite holds
+            Reply({"taskId": "t9"}),
+            Reply({"name": "chart.png", "size": 6}),
+            Reply({"taskId": "t9"}),
+            Reply({"imported": 1, "skipped": 0}),
+        )
+        result = evals.suites.import_tasks(
+            "s",
+            [
+                {"question": "plain"},
+                {
+                    "question": "what is in the chart?",
+                    "attachments": ["chart.png"],
+                    "expectations": {"names it": "revenue"},
+                },
+            ],
+            version=1,
+        )
+        assert result == {"imported": 2, "skipped": 0}
+        sent = [(method, path) for method, path, _, _ in session.sent]
+        assert sent[:3] == [
+            ("GET", "/agent-evals/suites/s/tasks"),
+            ("POST", "/agent-evals/tasks"),
+            ("POST", "/agent-evals/tasks/t9/attachments/chart.png"),
+        ]
+        # the rows without files go last, in one bulk import
+        assert sent[-1] == ("POST", "/agent-evals/suites/s/tasks/import")
+        assert len(session.sent[-1][3]) == 1
+        # the local path is not part of the task
+        assert "attachments" not in session.sent[1][3]
+        assert session.sent[2][2] == {"mimeType": "image/png"}
+        assert session.sent[2][3] == b"\x89PNG\r\n"
+
+    def test_a_row_the_suite_already_holds_with_the_same_file_is_skipped(
+        self, tmp_path, monkeypatch
+    ):
+        import hashlib
+
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "chart.png").write_bytes(b"\x89PNG\r\n")
+        digest = hashlib.sha256(b"\x89PNG\r\n").hexdigest()
+        held = {
+            "taskId": "t1",
+            # as the backend returns it: compact, where the SDK writes spaces
+            "inputMessages": '[{"role":"user","content":"what is in the chart?"}]',
+            "attachments": [
+                {"name": "chart.png", "mimeType": "image/png", "sha256": digest}
+            ],
+        }
+        evals, session = client(Reply([held]))
+        result = evals.suites.import_tasks(
+            "s", [{"question": "what is in the chart?", "attachments": ["chart.png"]}]
+        )
+        # a repeated call makes no second copy, however the JSON is spelled
+        assert result == {"imported": 0, "skipped": 1}
+        assert [m for m, _, _, _ in session.sent] == ["GET"]
+
+    def test_the_same_question_and_file_for_two_people_are_two_tasks(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "chart.png").write_bytes(b"\x89PNG\r\n")
+        evals, session = client(
+            Reply([]),
+            Reply({"taskId": "t1"}),
+            Reply({"name": "chart.png", "size": 6}),
+            Reply({"taskId": "t1"}),
+            Reply({"taskId": "t2"}),
+            Reply({"name": "chart.png", "size": 6}),
+            Reply({"taskId": "t2"}),
+        )
+        rows = [
+            {"question": "my chart?", "subject": who, "attachments": ["chart.png"]}
+            for who in ("ada@example.com", "bo@example.com")
+        ]
+        # who asks is part of the case, so neither is the other's duplicate
+        assert evals.suites.import_tasks("s", rows) == {"imported": 2, "skipped": 0}
+
+    def test_two_plain_prompts_about_one_file_are_two_tasks(
+        self, tmp_path, monkeypatch
+    ):
+        import hashlib
+
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "chart.png").write_bytes(b"\x89PNG\r\n")
+        digest = hashlib.sha256(b"\x89PNG\r\n").hexdigest()
+        held = {
+            "taskId": "t1",
+            # a plain prompt, which the backend and the runner take as it is
+            "inputMessages": "How many red bars?",
+            "attachments": [
+                {"name": "chart.png", "mimeType": "image/png", "sha256": digest}
+            ],
+        }
+        evals, _ = client(
+            Reply([held]),
+            Reply({"taskId": "t2"}),
+            Reply({"name": "chart.png", "size": 6}),
+            Reply({"taskId": "t2"}),
+        )
+        result = evals.suites.import_tasks(
+            "s",
+            [{"inputMessages": "How many blue bars?", "attachments": ["chart.png"]}],
+        )
+        assert result == {"imported": 1, "skipped": 0}
+
+    def test_two_files_of_one_name_in_a_row_are_refused(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        for day in ("today", "yesterday"):
+            (tmp_path / day).mkdir()
+            (tmp_path / day / "report.csv").write_text(day)
+        evals, session = client()
+        with pytest.raises(ValueError, match="two files named report.csv"):
+            evals.suites.import_tasks(
+                "s",
+                [
+                    {
+                        "question": "compare them",
+                        "attachments": ["today/report.csv", "yesterday/report.csv"],
+                    }
+                ],
+            )
+        # refused before anything is created
+        assert session.sent == []
+
+    def test_a_row_cannot_attach_a_file_outside_the_base_directory(
+        self, tmp_path, monkeypatch
+    ):
+        # the rows may come from a file someone else wrote, and they decide
+        # which local files are uploaded into the project
+        inside = tmp_path / "tasks"
+        inside.mkdir()
+        (tmp_path / "secret.txt").write_text("not for upload")
+        monkeypatch.chdir(inside)
+        evals, session = client()
+        for path in ("../secret.txt", str(tmp_path / "secret.txt")):
+            with pytest.raises(ValueError, match="outside"):
+                evals.suites.import_tasks(
+                    "s", [{"question": "q", "attachments": [path]}]
+                )
+        assert session.sent == []
+
+    def test_attachments_are_read_from_the_base_directory_given(self, tmp_path):
+        (tmp_path / "chart.png").write_bytes(b"\x89PNG\r\n")
+        evals, session = client(
+            Reply([]),
+            Reply({"taskId": "t1"}),
+            Reply({"name": "chart.png", "size": 6}),
+            Reply({"taskId": "t1"}),
+        )
+        result = evals.suites.import_tasks(
+            "s",
+            [{"question": "q", "attachments": ["chart.png"]}],
+            base_dir=tmp_path,
+        )
+        assert result == {"imported": 1, "skipped": 0}
+        assert session.sent[2][3] == b"\x89PNG\r\n"
+
+    def test_a_failed_import_takes_back_what_it_created(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "a.png").write_bytes(b"a")
+        (tmp_path / "b.png").write_bytes(b"b")
+        evals, session = client(
+            Reply([]),
+            Reply({"taskId": "t1"}),
+            Reply({"name": "a.png", "size": 1}),
+            Reply({"taskId": "t1"}),
+            Reply({"taskId": "t2"}),
+            Reply({"errorMsg": "disk full"}, status=500),  # the second upload fails
+            Reply(None),
+            Reply(None),
+        )
+        with pytest.raises(Exception, match="500|disk full"):
+            evals.suites.import_tasks(
+                "s",
+                [
+                    {"question": "first", "attachments": ["a.png"]},
+                    {"question": "second", "attachments": ["b.png"]},
+                    {"question": "plain"},
+                ],
+            )
+        deleted = [path for method, path, _, _ in session.sent if method == "DELETE"]
+        # both tasks this call made are gone, and the plain row was never sent
+        assert deleted == ["/agent-evals/tasks/t1", "/agent-evals/tasks/t2"]
+        assert not any(path.endswith("/tasks/import") for _, path, _, _ in session.sent)
+
+    def test_a_missing_attachment_stops_the_import_before_anything_is_created(self):
+        evals, session = client()
+        with pytest.raises(FileNotFoundError, match="nowhere.png"):
+            evals.suites.import_tasks(
+                "s",
+                [
+                    {"question": "plain"},
+                    {"question": "q", "attachments": "nowhere.png"},
+                ],
+            )
+        assert session.sent == []
+
     def test_delete_and_find(self):
         evals, session = client(
             Reply(None),
@@ -287,6 +491,17 @@ class TestSuites:
             None,
         )
         assert evals.suites.find("x").version == 3
+
+    def test_find_can_skip_a_draft_standing_in_front_of_the_published_version(self):
+        rows = [
+            {"suiteId": "a", "name": "x", "version": 1, "status": "PUBLISHED"},
+            {"suiteId": "a", "name": "x", "version": 2, "status": "PUBLISHED"},
+            {"suiteId": "a", "name": "x", "version": 3, "status": "DRAFT"},
+        ]
+        evals, _ = client(Reply(rows), Reply(rows), Reply(rows[2:]))
+        assert evals.suites.find("x").version == 3
+        assert evals.suites.find("x", published=True).version == 2
+        assert evals.suites.find("x", published=True) is None
 
 
 class TestTasks:
@@ -379,6 +594,17 @@ class TestTasks:
         # the bytes themselves, not base64 in a JSON field
         assert body == b"\x89PNG\r\n"
         assert session.headers["Content-Type"] == "application/octet-stream"
+
+    def test_an_attachment_is_typed_by_its_name_when_no_type_is_given(self, tmp_path):
+        # the type decides whether a run sends a picture as a picture or a file
+        clip = tmp_path / "clip.wav"
+        clip.write_bytes(b"RIFF")
+        evals, session = client(Reply({"name": "clip.wav", "size": 4}))
+
+        evals.tasks.attach("t", clip)
+
+        # audio/wav or audio/x-wav, depending on the Python's mimetypes table
+        assert session.sent[0][2]["mimeType"] in ("audio/wav", "audio/x-wav")
 
     def test_attaching_bytes_needs_a_name(self):
         evals, _ = client()
@@ -3014,3 +3240,38 @@ class TestChecks:
             "tokens": 13,
         }
         assert [m for m, *_ in session.sent] == ["GET", "GET", "GET"]
+
+
+class TestCaseIdentity:
+    def test_the_same_question_about_two_pictures_is_two_cases(self):
+        from hopsworks_agents.eval.sdk.evals import _case_key
+        from hopsworks_agents.eval.sdk.models import Task
+
+        def asked(**fields):
+            return _case_key(Task(task_id="t", **fields), ["Describe this image"])
+
+        cat = asked(attachments=[{"name": "image.png", "sha256": "aa", "size": 10}])
+        # how a file is sent is part of the case: a picture stored as a plain
+        # file reaches the agent as a file part, which is another request
+        as_file = asked(
+            attachments=[{"name": "image.png", "sha256": "aa", "mimeType": "image/png"}]
+        )
+        assert as_file != cat
+        dog = asked(attachments=[{"name": "image.png", "sha256": "bb", "size": 10}])
+        assert cat != dog
+        # stored before digests were kept: told apart by size
+        assert asked(attachments=[{"name": "a.png", "size": 1}]) != asked(
+            attachments=[{"name": "a.png", "size": 2}]
+        )
+        # the order is part of the case: "which picture is first?" about the
+        # same two pictures swapped is sent as a different request
+        both = [{"name": "a.png", "sha256": "aa"}, {"name": "b.png", "sha256": "bb"}]
+        assert asked(attachments=both) != asked(attachments=both[::-1])
+
+    def test_a_task_that_attaches_nothing_keeps_the_key_it_had(self):
+        from hopsworks_agents.eval.sdk.evals import _case_key
+        from hopsworks_agents.eval.sdk.models import Task
+
+        assert _case_key(Task(task_id="t"), ["Where is order 4182?"]) == (
+            "Where is order 4182?"
+        )

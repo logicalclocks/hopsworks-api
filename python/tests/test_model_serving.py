@@ -173,7 +173,7 @@ class TestTracingForwarding:
         mock_for_server = mocker.patch("hsml.model_serving.Predictor.for_server")
 
         # Act
-        ms.deploy_agent(entry=str(script), name="my_agent", knative_mode=False)
+        ms.deploy_agent(entry=str(script), name="myagent", knative_mode=False)
 
         # Assert
         assert mock_for_server.call_args.kwargs["knative_mode"] is False
@@ -308,6 +308,29 @@ class TestDeployAgentIdentifierValidation:
         with pytest.raises(ValueError, match="name must match"):
             ms.deploy_agent(entry=str(script), name=bad)
 
+    @pytest.mark.parametrize("bad", ["my_agent", "my-agent", "1agent", "MyAgent"])
+    def test_rejects_a_name_the_backend_would_refuse_before_any_write(
+        self, ms, script, mocker, bad
+    ):
+        # The backend takes letters and digits only; refused here, before the environment and upload.
+        upload = mocker.patch("hopsworks_common.core.dataset_api.DatasetApi.upload")
+        with pytest.raises(ValueError, match="part of its inference URL"):
+            ms.deploy_agent(entry=str(script), name=bad)
+        upload.assert_not_called()
+
+    def test_a_refused_default_name_says_it_came_from_the_entry(self, ms, tmp_path):
+        script = tmp_path / "my_agent.py"
+        script.write_text("")
+        with pytest.raises(ValueError, match="entry's file name.*name='myagent'"):
+            ms.deploy_agent(entry=str(script))
+
+    def test_a_refused_name_is_told_a_name_the_backend_takes(self, ms, tmp_path):
+        # every deployment is a KServe one, whose name is a lowercase DNS label
+        script = tmp_path / "My_Agent2.py"
+        script.write_text("")
+        with pytest.raises(ValueError, match="name='myagent2'"):
+            ms.deploy_agent(entry=str(script))
+
     @pytest.mark.parametrize("bad", ["../escape", "a/b", ".."])
     def test_rejects_unsafe_environment(self, ms, script, bad):
         with pytest.raises(ValueError, match="environment must match"):
@@ -342,7 +365,7 @@ class TestDeployAgentScript:
     ):
         # Arrange
         ds_api, env_api, env = stub_apis
-        script = tmp_path / "my_agent.py"
+        script = tmp_path / "myagent.py"
         script.write_text("print('hi')")
         mocker.patch.object(ms, "get_deployment", return_value=None)
         mock_for_server = mocker.patch("hsml.model_serving.Predictor.for_server")
@@ -350,29 +373,29 @@ class TestDeployAgentScript:
         mock_for_server.return_value.deploy.return_value = deployed
 
         # Act
-        result = ms.deploy_agent(entry=str(script), name="my_agent")
+        result = ms.deploy_agent(entry=str(script), name="myagent")
 
         # Assert
         assert result is deployed
         ds_api.upload.assert_called_once_with(
-            str(script.resolve()), "Resources/agents/my_agent", overwrite=True
+            str(script.resolve()), "Resources/agents/myagent", overwrite=True
         )
-        env_api.get_environment.assert_called_once_with("my_agent")
+        env_api.get_environment.assert_called_once_with("myagent")
         env_api.create_environment.assert_not_called()
         env.install_wheel.assert_not_called()
         env.install_requirements.assert_not_called()
         kwargs = mock_for_server.call_args.kwargs
-        assert kwargs["name"] == "my_agent"
+        assert kwargs["name"] == "myagent"
         assert (
             kwargs["script_file"]
-            == "/Projects/proj/Resources/agents/my_agent/my_agent.py"
+            == "/Projects/proj/Resources/agents/myagent/myagent.py"
         )
-        assert kwargs["environment"] == "my_agent"
+        assert kwargs["environment"] == "myagent"
 
     def test_default_name_from_script_basename(self, ms, mocker, tmp_path, stub_apis):
         # Arrange: omit `name` — should be derived from the .py basename without extension.
         ds_api, env_api, _ = stub_apis
-        script = tmp_path / "my_agent.py"
+        script = tmp_path / "myagent.py"
         script.write_text("")
         mocker.patch.object(ms, "get_deployment", return_value=None)
         mock_for_server = mocker.patch("hsml.model_serving.Predictor.for_server")
@@ -381,11 +404,11 @@ class TestDeployAgentScript:
         ms.deploy_agent(entry=str(script))
 
         # Assert
-        env_api.get_environment.assert_called_once_with("my_agent")
+        env_api.get_environment.assert_called_once_with("myagent")
         ds_api.upload.assert_called_once_with(
-            str(script.resolve()), "Resources/agents/my_agent", overwrite=True
+            str(script.resolve()), "Resources/agents/myagent", overwrite=True
         )
-        assert mock_for_server.call_args.kwargs["name"] == "my_agent"
+        assert mock_for_server.call_args.kwargs["name"] == "myagent"
 
     def test_custom_upload_dir(self, ms, mocker, tmp_path, stub_apis):
         # Arrange
@@ -412,17 +435,17 @@ class TestDeployAgentScript:
         ds_api, env_api, env = stub_apis
         env_api.get_environment.return_value = None
         env_api.create_environment.return_value = env
-        script = tmp_path / "my_agent.py"
+        script = tmp_path / "myagent.py"
         script.write_text("")
         mocker.patch.object(ms, "get_deployment", return_value=None)
         mocker.patch("hsml.model_serving.Predictor.for_server")
 
         # Act
-        ms.deploy_agent(entry=str(script), name="my_agent")
+        ms.deploy_agent(entry=str(script), name="myagent")
 
         # Assert
         env_api.create_environment.assert_called_once_with(
-            "my_agent", base_environment_name="python-agent-pipeline"
+            "myagent", base_environment_name="python-agent-pipeline"
         )
 
     def test_custom_environment_name_overrides_default(
@@ -436,7 +459,7 @@ class TestDeployAgentScript:
         mock_for_server = mocker.patch("hsml.model_serving.Predictor.for_server")
 
         # Act
-        ms.deploy_agent(entry=str(script), name="my_agent", environment="shared_env")
+        ms.deploy_agent(entry=str(script), name="myagent", environment="shared_env")
 
         # Assert
         env_api.get_environment.assert_called_once_with("shared_env")
@@ -460,7 +483,7 @@ class TestDeployAgentScript:
 
         # Act
         result = ms.deploy_agent(
-            entry=str(script), name="my_agent", description="updated"
+            entry=str(script), name="myagent", description="updated"
         )
 
         # Assert: the existing deployment is returned, its predictor is replaced
@@ -489,13 +512,13 @@ class TestDeployAgentScript:
         mocker.patch("hsml.model_serving.Predictor.for_server")
 
         # Act
-        ms.deploy_agent(entry=str(script), name="my_agent", requirements=str(reqs))
+        ms.deploy_agent(entry=str(script), name="myagent", requirements=str(reqs))
 
         # Assert
         upload_calls = [c.args for c in ds_api.upload.call_args_list]
-        assert (str(reqs.resolve()), "Resources/agents/my_agent") in upload_calls
+        assert (str(reqs.resolve()), "Resources/agents/myagent") in upload_calls
         env.install_requirements.assert_called_once_with(
-            "Resources/agents/my_agent/requirements.txt"
+            "Resources/agents/myagent/requirements.txt"
         )
 
     def test_forwards_tracing(self, ms, mocker, tmp_path, stub_apis):
@@ -511,7 +534,7 @@ class TestDeployAgentScript:
         )
 
         # Act
-        ms.deploy_agent(entry=str(script), name="my_agent", tracing=tracing)
+        ms.deploy_agent(entry=str(script), name="myagent", tracing=tracing)
 
         # Assert
         ds_api.upload.assert_called_once()
@@ -527,7 +550,7 @@ class TestDeployAgentScript:
 
         # Act
         result = ms.deploy_agent(
-            entry="src/agents/my_agent.py",
+            entry="src/agents/myagent.py",
             git_url="https://github.com/example/repo.git",
             git_provider="github",
             git_branch="main",
@@ -537,10 +560,10 @@ class TestDeployAgentScript:
         assert result is deployed
         ds_api.upload.assert_not_called()
         ds_api.exists.assert_not_called()
-        env_api.get_environment.assert_called_once_with("my_agent")
+        env_api.get_environment.assert_called_once_with("myagent")
         kwargs = mock_for_server.call_args.kwargs
-        assert kwargs["name"] == "my_agent"
-        assert kwargs["script_file"] == "src/agents/my_agent.py"
+        assert kwargs["name"] == "myagent"
+        assert kwargs["script_file"] == "src/agents/myagent.py"
         assert kwargs["git_url"] == "https://github.com/example/repo.git"
         assert kwargs["git_provider"] == "GitHub"
         assert kwargs["git_branch"] == "main"
@@ -552,7 +575,7 @@ class TestDeployAgentScript:
 
         # Act
         ms.deploy_agent(
-            entry="src/agents/my_agent.py",
+            entry="src/agents/myagent.py",
             git_url="https://github.com/example/repo.git",
             git_provider="github",
             git_auto_redeploy=True,
@@ -566,7 +589,7 @@ class TestDeployAgentScript:
     ):
         # The flag is only meaningful for a git-backed agent; the backend rejects it otherwise.
         mocker.patch.object(ms, "get_deployment", return_value=None)
-        script = tmp_path / "my_agent.py"
+        script = tmp_path / "myagent.py"
         script.write_text("")
 
         with pytest.raises(ValueError, match="git_auto_redeploy requires git_url"):
@@ -574,7 +597,7 @@ class TestDeployAgentScript:
 
 
 class TestDeployAgentPackage:
-    def _make_package(self, tmp_path, pkg_name="my_agent"):
+    def _make_package(self, tmp_path, pkg_name="myagent"):
         pkg = tmp_path / pkg_name
         pkg.mkdir()
         (pkg / "pyproject.toml").write_text(
@@ -582,13 +605,13 @@ class TestDeployAgentPackage:
         )
         return pkg
 
-    def _write_wheel(self, wheel_path, top_level="my_agent"):
+    def _write_wheel(self, wheel_path, top_level="myagent"):
         """Write a minimal valid zip to `wheel_path` exposing `<top_level>/__main__.py`."""
         with zipfile.ZipFile(wheel_path, "w") as z:
             z.writestr(f"{top_level}/__init__.py", "")
             z.writestr(f"{top_level}/__main__.py", "")
 
-    def _patch_builder(self, mocker, wheel_path, top_level="my_agent"):
+    def _patch_builder(self, mocker, wheel_path, top_level="myagent"):
         self._write_wheel(wheel_path, top_level=top_level)
         mocker.patch("build.env.DefaultIsolatedEnv")
         mock_builder = mocker.patch("build.ProjectBuilder")
@@ -614,30 +637,30 @@ class TestDeployAgentPackage:
         # Arrange
         ds_api, _, env = stub_apis
         pkg = self._make_package(tmp_path)
-        wheel_local = tmp_path / "my_agent-0.1.0-py3-none-any.whl"
+        wheel_local = tmp_path / "myagent-0.1.0-py3-none-any.whl"
         mock_builder = self._patch_builder(mocker, wheel_local)
         captured = self._capture_runner(ds_api)
         mocker.patch.object(ms, "get_deployment", return_value=None)
         mock_for_server = mocker.patch("hsml.model_serving.Predictor.for_server")
 
         # Act
-        ms.deploy_agent(entry=str(pkg), name="my_agent")
+        ms.deploy_agent(entry=str(pkg), name="myagent")
 
         # Assert: wheel was built (in an isolated env), uninstalled, then installed.
         mock_builder.from_isolated_env.assert_called_once()
         assert mock_builder.from_isolated_env.call_args.args[1] == str(pkg.resolve())
-        env.uninstall.assert_called_once_with("my_agent")
+        env.uninstall.assert_called_once_with("myagent")
         env.install_wheel.assert_called_once_with(
-            f"Resources/agents/my_agent/{wheel_local.name}"
+            f"Resources/agents/myagent/{wheel_local.name}"
         )
 
         # The runner script was uploaded as the predictor's script_file.
         assert (
             mock_for_server.call_args.kwargs["script_file"]
-            == "/Projects/proj/Resources/agents/my_agent/runner.py"
+            == "/Projects/proj/Resources/agents/myagent/runner.py"
         )
         # The runner contains the runpy invocation for the package.
-        assert "runpy.run_module('my_agent'" in captured["content"]
+        assert "runpy.run_module('myagent'" in captured["content"]
         # Registered as __main__, so tracing reaches the names it imported.
         assert "alter_sys=True" in captured["content"]
         assert "run_name='__main__'" in captured["content"]
@@ -650,7 +673,7 @@ class TestDeployAgentPackage:
         # the result against the build directory it passed in.
         ds_api, _, _ = stub_apis
         pkg = self._make_package(tmp_path)
-        wheel_filename = "my_agent-0.1.0-py3-none-any.whl"
+        wheel_filename = "myagent-0.1.0-py3-none-any.whl"
         captured_build_dir = {}
 
         def fake_build(distribution, output_directory):
@@ -670,7 +693,7 @@ class TestDeployAgentPackage:
         mocker.patch.object(ms, "get_deployment", return_value=None)
         mocker.patch("hsml.model_serving.Predictor.for_server")
 
-        ms.deploy_agent(entry=str(pkg), name="my_agent")
+        ms.deploy_agent(entry=str(pkg), name="myagent")
 
         wheel_uploads = [p for p in captured_uploads if p.endswith(wheel_filename)]
         assert len(wheel_uploads) == 1
@@ -685,9 +708,9 @@ class TestDeployAgentPackage:
     ):
         # Arrange: omit `name` — should be the package directory's basename.
         _, env_api, env = stub_apis
-        pkg = self._make_package(tmp_path, pkg_name="my_pkg")
-        wheel_local = tmp_path / "my_pkg-0.1.0-py3-none-any.whl"
-        self._patch_builder(mocker, wheel_local, top_level="my_pkg")
+        pkg = self._make_package(tmp_path, pkg_name="mypkg")
+        wheel_local = tmp_path / "mypkg-0.1.0-py3-none-any.whl"
+        self._patch_builder(mocker, wheel_local, top_level="mypkg")
         mocker.patch.object(ms, "get_deployment", return_value=None)
         mock_for_server = mocker.patch("hsml.model_serving.Predictor.for_server")
 
@@ -695,9 +718,9 @@ class TestDeployAgentPackage:
         ms.deploy_agent(entry=str(pkg))
 
         # Assert
-        env_api.get_environment.assert_called_once_with("my_pkg")
-        env.uninstall.assert_called_once_with("my_pkg")
-        assert mock_for_server.call_args.kwargs["name"] == "my_pkg"
+        env_api.get_environment.assert_called_once_with("mypkg")
+        env.uninstall.assert_called_once_with("mypkg")
+        assert mock_for_server.call_args.kwargs["name"] == "mypkg"
 
     def test_uninstall_404_swallowed_on_first_deploy(
         self, ms, mocker, tmp_path, stub_apis
@@ -705,7 +728,7 @@ class TestDeployAgentPackage:
         # Arrange
         _, _, env = stub_apis
         pkg = self._make_package(tmp_path)
-        wheel_local = tmp_path / "my_agent-0.1.0-py3-none-any.whl"
+        wheel_local = tmp_path / "myagent-0.1.0-py3-none-any.whl"
         self._patch_builder(mocker, wheel_local)
 
         not_found = mocker.MagicMock()
@@ -717,7 +740,7 @@ class TestDeployAgentPackage:
         mocker.patch("hsml.model_serving.Predictor.for_server")
 
         # Act: must not raise on the 404 from the first-time uninstall.
-        ms.deploy_agent(entry=str(pkg), name="my_agent")
+        ms.deploy_agent(entry=str(pkg), name="myagent")
 
         # Assert: install still happened.
         env.install_wheel.assert_called_once()
@@ -726,7 +749,7 @@ class TestDeployAgentPackage:
         # Arrange
         _, _, env = stub_apis
         pkg = self._make_package(tmp_path)
-        wheel_local = tmp_path / "my_agent-0.1.0-py3-none-any.whl"
+        wheel_local = tmp_path / "myagent-0.1.0-py3-none-any.whl"
         self._patch_builder(mocker, wheel_local)
 
         server_error = mocker.MagicMock()
@@ -739,18 +762,18 @@ class TestDeployAgentPackage:
 
         # Act & Assert
         with pytest.raises(RestAPIError):
-            ms.deploy_agent(entry=str(pkg), name="my_agent")
+            ms.deploy_agent(entry=str(pkg), name="myagent")
         env.install_wheel.assert_not_called()
 
     def test_runner_uses_importable_module_not_distribution_name(
         self, ms, mocker, tmp_path, stub_apis
     ):
-        # Distribution name "my-agent" is not a valid Python identifier; the importable
-        # package is "my_agent". The runner must use the importable name.
+        # Distribution name "myagent" is not a valid Python identifier; the importable
+        # package is "myagent". The runner must use the importable name.
         ds_api, _, env = stub_apis
-        pkg = self._make_package(tmp_path, pkg_name="my-agent")
-        wheel_local = tmp_path / "my_agent-0.1.0-py3-none-any.whl"
-        self._patch_builder(mocker, wheel_local, top_level="my_agent")
+        pkg = self._make_package(tmp_path, pkg_name="myagent")
+        wheel_local = tmp_path / "myagent-0.1.0-py3-none-any.whl"
+        self._patch_builder(mocker, wheel_local, top_level="myagent")
         captured = self._capture_runner(ds_api)
         mocker.patch.object(ms, "get_deployment", return_value=None)
         mocker.patch("hsml.model_serving.Predictor.for_server")
@@ -759,18 +782,18 @@ class TestDeployAgentPackage:
         ms.deploy_agent(entry=str(pkg), name="myagent")
 
         # Assert: pip-side uninstall uses the dist name; runpy uses the importable name.
-        env.uninstall.assert_called_once_with("my-agent")
-        assert "runpy.run_module('my_agent'" in captured["content"]
+        env.uninstall.assert_called_once_with("myagent")
+        assert "runpy.run_module('myagent'" in captured["content"]
 
     def test_raises_when_wheel_has_no_runnable_module(
         self, ms, mocker, tmp_path, stub_apis
     ):
         ds_api, _, _ = stub_apis
         pkg = self._make_package(tmp_path)
-        wheel_local = tmp_path / "my_agent-0.1.0-py3-none-any.whl"
+        wheel_local = tmp_path / "myagent-0.1.0-py3-none-any.whl"
         # Wheel exists but has no top-level package with __main__.py.
         with zipfile.ZipFile(wheel_local, "w") as z:
-            z.writestr("my_agent/__init__.py", "")
+            z.writestr("myagent/__init__.py", "")
 
         mocker.patch("build.env.DefaultIsolatedEnv")
         mock_builder = mocker.patch("build.ProjectBuilder")
@@ -780,7 +803,7 @@ class TestDeployAgentPackage:
         mocker.patch.object(ms, "get_deployment", return_value=None)
 
         with pytest.raises(ValueError, match="no top-level package with `__main__.py`"):
-            ms.deploy_agent(entry=str(pkg), name="my_agent")
+            ms.deploy_agent(entry=str(pkg), name="myagent")
 
 
 class TestEnsureDatasetDir:
@@ -797,22 +820,22 @@ class TestEnsureDatasetDir:
         # "Resources" exists; everything below it does not.
         ds_api.exists.side_effect = lambda p: p == "Resources"
 
-        model_serving._ensure_dataset_dir(ds_api, "Resources/agents/my_agent")
+        model_serving._ensure_dataset_dir(ds_api, "Resources/agents/myagent")
 
         # Parents are created before children.
         assert [c.args[0] for c in ds_api.mkdir.call_args_list] == [
             "Resources/agents",
-            "Resources/agents/my_agent",
+            "Resources/agents/myagent",
         ]
 
 
 class TestReadPackageName:
     def test_reads_static_name(self, tmp_path):
         (tmp_path / "pyproject.toml").write_text(
-            '[project]\nname = "my_agent"\nversion = "0.1.0"\n'
+            '[project]\nname = "myagent"\nversion = "0.1.0"\n'
         )
 
-        assert model_serving._read_package_name(str(tmp_path)) == "my_agent"
+        assert model_serving._read_package_name(str(tmp_path)) == "myagent"
 
     def test_raises_when_name_missing(self, tmp_path):
         (tmp_path / "pyproject.toml").write_text('[project]\nversion = "0.1.0"\n')
@@ -1150,6 +1173,172 @@ class TestLlmGateway:
             "url": "https://istio.example.com/v1/ns/v1",
         }
 
+    def test_get_llm_models_lists_picks_and_the_default(self, mocker, istio):
+        ms = model_serving.ModelServing("proj", 1, project_namespace="ns")
+        mocker.patch.object(
+            ms._serving_api,
+            "_get_llm_models",
+            return_value={
+                "available": True,
+                "reason": None,
+                "defaultModel": {"source": "EXTERNAL", "id": "acme/big"},
+                "defaultInherited": True,
+                "defaultRoutable": True,
+                "items": [
+                    {
+                        "source": "SHARED",
+                        "id": "other/qwen",
+                        "name": "qwen",
+                        "gatewayName": "qwen",
+                        "servingId": 7,
+                        "owner": "other",
+                        "native": {"chat": True, "messages": False, "responses": False},
+                        "reachable": {
+                            "chat": True,
+                            "messages": True,
+                            "responses": False,
+                        },
+                        "contextWindow": 32768,
+                        "status": "STOPPED",
+                        "reason": "Not running",
+                    },
+                    {
+                        "source": "EXTERNAL",
+                        "id": "acme/big",
+                        "name": "big",
+                        "gatewayName": "acme/big",
+                        "provider": "acme",
+                        "projectOwned": True,
+                        "status": "RUNNING",
+                    },
+                ],
+            },
+        )
+
+        llms = ms.get_llm_models()
+
+        assert llms["available"] is True
+        assert llms["reason"] is None
+        assert llms["default_model"] == {"source": "EXTERNAL", "id": "acme/big"}
+        assert llms["default_inherited"] is True
+        assert llms["default_routable"] is True
+        assert llms["models"] == [
+            {
+                "source": "SHARED",
+                "id": "other/qwen",
+                "name": "qwen",
+                "gateway_name": "qwen",
+                "owner": "other",
+                "provider": None,
+                "project_owned": False,
+                "apis": {"chat": True, "messages": True, "responses": False},
+                "context_window": 32768,
+                "status": "STOPPED",
+                "reason": "Not running",
+            },
+            {
+                "source": "EXTERNAL",
+                "id": "acme/big",
+                "name": "big",
+                "gateway_name": "acme/big",
+                "owner": None,
+                "provider": "acme",
+                "project_owned": True,
+                "apis": {"chat": False, "messages": False, "responses": False},
+                "context_window": None,
+                "status": "RUNNING",
+                "reason": None,
+            },
+        ]
+
+    def test_get_llm_models_reads_the_handles_project(self, mocker, istio):
+        # The session may have moved to another project since the handle was taken.
+        ms = model_serving.ModelServing("proj", 1, project_namespace="ns")
+        get = mocker.patch.object(
+            ms._serving_api,
+            "_get_llm_models",
+            return_value={"available": True, "defaultModel": None, "items": []},
+        )
+
+        ms.get_llm_models()
+
+        get.assert_called_once_with(1)
+
+    def test_get_llm_models_without_models_or_default(self, mocker, istio):
+        ms = model_serving.ModelServing("proj", 1, project_namespace="ns")
+        mocker.patch.object(
+            ms._serving_api,
+            "_get_llm_models",
+            return_value={"available": False, "reason": "Switched off", "items": None},
+        )
+
+        assert ms.get_llm_models() == {
+            "available": False,
+            "reason": "Switched off",
+            "default_model": None,
+            "default_inherited": False,
+            "default_routable": False,
+            "models": [],
+        }
+
+    @pytest.mark.parametrize(
+        ("llm", "sent"),
+        [
+            (
+                {"source": "external", "id": "acme/big", "name": "ignored"},
+                {"source": "EXTERNAL", "id": "acme/big"},
+            ),
+            (None, None),
+            ({"source": "DEFAULT"}, None),
+        ],
+    )
+    def test_set_llm_default_model_sends_the_normalized_pick(
+        self, mocker, istio, llm, sent
+    ):
+        ms = model_serving.ModelServing("proj", 1, project_namespace="ns")
+        put = mocker.patch.object(
+            ms._serving_api,
+            "_set_llm_default",
+            return_value={
+                "available": True,
+                "defaultModel": sent,
+                "items": [
+                    {"source": "EXTERNAL", "id": "acme/big", "projectOwned": True}
+                ],
+            },
+        )
+
+        llms = ms.set_llm_default_model(llm)
+
+        put.assert_called_once_with(1, sent)
+        assert llms["default_model"] == sent
+        assert llms["models"][0]["project_owned"] is True
+
+    def test_set_llm_default_model_reads_the_list_on_an_empty_answer(
+        self, mocker, istio
+    ):
+        ms = model_serving.ModelServing("proj", 1, project_namespace="ns")
+        mocker.patch.object(ms._serving_api, "_set_llm_default", return_value=None)
+        get = mocker.patch.object(
+            ms._serving_api,
+            "_get_llm_models",
+            return_value={"available": True, "defaultModel": None, "items": []},
+        )
+
+        llms = ms.set_llm_default_model(None)
+
+        get.assert_called_once_with(1)
+        assert llms["default_model"] is None
+
+    def test_set_llm_default_model_rejects_a_bad_pick(self, mocker, istio):
+        ms = model_serving.ModelServing("proj", 1, project_namespace="ns")
+        put = mocker.patch.object(ms._serving_api, "_set_llm_default")
+
+        with pytest.raises(ValueError):
+            ms.set_llm_default_model({"source": "EXTERNAL"})
+
+        put.assert_not_called()
+
     def test_set_llm_gateway_puts_the_switch(self, mocker, istio):
         ms = model_serving.ModelServing("proj", 1, project_namespace="ns")
         put = mocker.patch.object(
@@ -1175,14 +1364,14 @@ class TestDeployAgentFrameworkAndChatConfig:
         mocker.patch.object(ms, "get_deployment", return_value=existing)
         mocker.patch("hsml.model_serving.Predictor.for_server")
         predictor = model_serving.Predictor.for_server.return_value
-        ms.deploy_agent(entry=str(entry), name="my_agent", **kwargs)
+        ms.deploy_agent(entry=str(entry), name="myagent", **kwargs)
         return predictor
 
     def _deploy_prepared(self, ms, mocker, entry, existing):
         """Deploy with a `Predictor.for_server` the test has already patched."""
         mocker.patch.object(ms, "get_deployment", return_value=existing)
         predictor = model_serving.Predictor.for_server.return_value
-        ms.deploy_agent(entry=str(entry), name="my_agent")
+        ms.deploy_agent(entry=str(entry), name="myagent")
         return predictor
 
     def test_reads_framework_and_contract_from_agent_app(
@@ -1656,7 +1845,7 @@ class TestDeployAgentFrameworkAndChatConfig:
         # Act
         ms.deploy_agent(
             entry="agent.py",
-            name="my_agent",
+            name="myagent",
             git_url="https://github.com/acme/repo.git",
             git_provider="GitHub",
             framework="langgraph",
@@ -1934,3 +2123,168 @@ class TestDeployAgentFrameworkAndChatConfig:
         # Assert
         assert predictor._agent_framework == "custom"
         assert predictor._chat_config == {"protocol": "hopsworks"}
+
+
+class TestWorkloadLlmClient:
+    NO_LLM = "No LLM is configured for this project: ask a Data Owner of the project or a cluster admin to set the project default model."
+
+    @pytest.fixture
+    def workload_env(self, monkeypatch):
+        monkeypatch.setenv(
+            "HOPSWORKS_LLM_OPENAI_BASE_URL", "http://istio.example.com/v1/ns/v1"
+        )
+        monkeypatch.setenv("HOPSWORKS_LLM_MODEL", "mymodel")
+        monkeypatch.setenv("SERVING_API_KEY", "key.secret")
+
+    def test_builds_the_client_from_the_environment(
+        self, ms, mocker, stub_openai, main_client, workload_env
+    ):
+        get_models = mocker.patch.object(ms._serving_api, "_get_llm_gateway")
+
+        llm_client, model = ms.get_workload_llm_client(timeout=3)
+
+        assert model == "mymodel"
+        assert llm_client.kwargs["base_url"] == "http://istio.example.com/v1/ns/v1"
+        assert llm_client.kwargs["api_key"] == "key.secret"
+        assert llm_client.kwargs["timeout"] == 3
+        get_models.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "missing", ["HOPSWORKS_LLM_OPENAI_BASE_URL", "HOPSWORKS_LLM_MODEL"]
+    )
+    def test_refuses_without_the_llm_variables(
+        self, ms, monkeypatch, workload_env, missing
+    ):
+        monkeypatch.delenv(missing)
+
+        with pytest.raises(ModelServingException) as error:
+            ms.get_workload_llm_client()
+
+        assert "HOPSWORKS_LLM_OPENAI_BASE_URL or HOPSWORKS_LLM_MODEL" in str(
+            error.value
+        )
+
+    def test_refuses_without_the_serving_api_key(self, ms, monkeypatch, workload_env):
+        monkeypatch.delenv("SERVING_API_KEY")
+
+        with pytest.raises(ModelServingException, match="SERVING_API_KEY"):
+            ms.get_workload_llm_client()
+
+    def test_default_model_needs_a_routable_default(
+        self, ms, mocker, monkeypatch, workload_env
+    ):
+        monkeypatch.setenv("HOPSWORKS_LLM_MODEL", "default")
+        mocker.patch.object(
+            ms._serving_api,
+            "_get_llm_gateway",
+            return_value={"available": True, "items": [], "defaultRoutable": False},
+        )
+
+        with pytest.raises(ModelServingException) as error:
+            ms.get_workload_llm_client()
+
+        assert str(error.value).endswith(self.NO_LLM)
+
+    def test_default_model_set_but_not_routable(
+        self, ms, mocker, monkeypatch, workload_env
+    ):
+        monkeypatch.setenv("HOPSWORKS_LLM_MODEL", "default")
+        mocker.patch.object(
+            ms._serving_api,
+            "_get_llm_gateway",
+            return_value={
+                "defaultModel": {"source": "SHARED", "id": "owner/qwen"},
+                "defaultRoutable": False,
+            },
+        )
+
+        with pytest.raises(ModelServingException) as error:
+            ms.get_workload_llm_client()
+
+        assert "The default LLM of this project is unavailable" in str(error.value)
+
+    @pytest.mark.parametrize(
+        ("state", "expected"),
+        [
+            ({"available": False}, "not published on this cluster"),
+            ({"enabled": False}, "switched off for this project"),
+            ({"reservedDeployment": "v1"}, "while the deployment v1 is started"),
+            (
+                {"defaultModel": {"source": "EXTERNAL", "id": "openai/gpt-5"}},
+                "the external model openai/gpt-5, cannot be called",
+            ),
+        ],
+    )
+    def test_default_model_not_routable_names_the_cause(
+        self, ms, mocker, monkeypatch, workload_env, state, expected
+    ):
+        monkeypatch.setenv("HOPSWORKS_LLM_MODEL", "default")
+        mocker.patch.object(
+            ms._serving_api,
+            "_get_llm_gateway",
+            return_value={
+                "defaultModel": {"source": "PROJECT", "id": "qwen"},
+                "defaultRoutable": False,
+                **state,
+            },
+        )
+
+        with pytest.raises(ModelServingException) as error:
+            ms.get_workload_llm_client()
+
+        assert expected in str(error.value)
+        assert "deployment is not running" not in str(error.value)
+
+    def test_default_model_with_a_routable_default(
+        self, ms, mocker, monkeypatch, stub_openai, main_client, workload_env
+    ):
+        monkeypatch.setenv("HOPSWORKS_LLM_MODEL", "default")
+        mocker.patch.object(
+            ms._serving_api,
+            "_get_llm_gateway",
+            return_value={"defaultRoutable": True},
+        )
+
+        _, model = ms.get_workload_llm_client()
+
+        assert model == "default"
+
+    def test_refuses_to_override_the_api_key(
+        self, ms, stub_openai, main_client, workload_env
+    ):
+        with pytest.raises(ValueError, match="api_key"):
+            ms.get_workload_llm_client(api_key="x")
+
+    def test_deploy_agent_refuses_an_invalid_llm_before_any_write(
+        self, ms, mocker, stub_apis, tmp_path
+    ):
+        script = tmp_path / "agent.py"
+        script.write_text("print('hi')")
+        requirements = tmp_path / "requirements.txt"
+        requirements.write_text("requests\n")
+        mocker.patch.object(ms, "get_deployment", return_value=None)
+        ds_api, env_api, env = stub_apis
+
+        with pytest.raises(ValueError, match="llm needs an id"):
+            ms.deploy_agent(
+                entry=str(script),
+                name="myagent",
+                requirements=str(requirements),
+                llm={"source": "PROJECT"},
+            )
+
+        env_api.get_environment.assert_not_called()
+        env_api.create_environment.assert_not_called()
+        ds_api.upload.assert_not_called()
+        env.install_requirements.assert_not_called()
+
+    def test_deploy_agent_forwards_llm(self, ms, mocker, stub_apis, tmp_path):
+        script = tmp_path / "agent.py"
+        script.write_text("print('hi')")
+        mocker.patch.object(ms, "get_deployment", return_value=None)
+        mock_for_server = mocker.patch("hsml.model_serving.Predictor.for_server")
+        pick = {"source": "PROJECT", "id": "mymodel"}
+
+        ms.deploy_agent(entry=str(script), name="myagent", llm=pick)
+
+        assert mock_for_server.call_args.kwargs["llm"] == pick

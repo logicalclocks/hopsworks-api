@@ -268,11 +268,47 @@ class ServingApi:
         """Get the LLM gateway switch and whether the cluster publishes the endpoint.
 
         Returns:
-            A dict with the keys `enabled` and `available`.
+            A dict with the keys `enabled`, `available` and `defaultRoutable`, among others.
         """
         _client = client._get_instance()
         path_params = ["project", _client._project_id, "serving", "llmGateway"]
         return _client._send_request("GET", path_params)
+
+    def _get_llm_models(self, project_id: int | None = None) -> dict[str, Any]:
+        """Get the models the project's workloads can use through its LLM gateway and the project default model.
+
+        Parameters:
+            project_id: The project to read, or `None` for the session's project.
+
+        Returns:
+            The backend's model list, with the keys `available`, `reason`, `items`, `defaultModel` and `defaultRoutable`.
+        """
+        _client = client._get_instance()
+        path_params = [
+            "project",
+            project_id if project_id is not None else _client._project_id,
+            "llm",
+            "models",
+        ]
+        return _client._send_request("GET", path_params)
+
+    def _set_llm_default(
+        self, project_id: int, pick: dict[str, str] | None
+    ) -> dict[str, Any]:
+        """Set or clear the project's default model.
+
+        Parameters:
+            project_id: The project whose default changes.
+            pick: The normalized `{"source", "id"}` pick, or `None` to clear the default.
+
+        Returns:
+            The backend's model list, as `_get_llm_models` returns it.
+        """
+        _client = client._get_instance()
+        path_params = ["project", project_id, "llm", "default"]
+        # A missing defaultModel reads as unchanged, so clearing is sent as source NONE.
+        body = {"defaultModel": pick or {"source": "NONE"}}
+        return self._send_switch("PUT", path_params, body)
 
     def _set_llm_gateway(self, enabled: bool) -> dict[str, Any]:
         """Switch the LLM gateway on or off for the whole project.
@@ -281,7 +317,7 @@ class ServingApi:
             enabled: Whether the LLM gateway serves the project's deployments.
 
         Returns:
-            A dict with the keys `enabled` and `available`.
+            A dict with the keys `enabled`, `available` and `defaultRoutable`, among others.
         """
         _client = client._get_instance()
         path_params = ["project", _client._project_id, "serving", "llmGateway"]

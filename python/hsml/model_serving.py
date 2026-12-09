@@ -44,7 +44,17 @@ except ImportError:
     import tomli as tomllib
 
 
+_LLM_BASE_URL_ENV = "HOPSWORKS_LLM_OPENAI_BASE_URL"
+_LLM_MODEL_ENV = "HOPSWORKS_LLM_MODEL"
+_LLM_DEFAULT_MODEL = "default"
+_NO_LLM_MESSAGE = "No LLM is configured for this project: ask a Data Owner of the project or a cluster admin to set the project default model."
+_DEFAULT_UNAVAILABLE_MESSAGE = (
+    "The default LLM of this project is unavailable: its deployment is not running or this project can no longer "
+    "reach it. Ask the deployment owner to start it, or a Data Owner of the project or a cluster admin to change the project default model."
+)
 _AGENT_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+# What the backend accepts as a deployment's name: letters and digits with no leading digit, as a segment of the inference URL, and a lowercase DNS label, as the name of the KServe resources.
+_DEPLOYMENT_NAME_RE = re.compile(r"^[a-z][a-z0-9]*$")
 _GIT_PROVIDER_ALIASES = {
     "github": "GitHub",
     "gitlab": "GitLab",
@@ -712,6 +722,7 @@ class ModelServing:
         framework: str | None = None,
         chat_config: dict[str, Any] | str | None = None,
         public_card: bool | None = None,
+        llm: dict[str, str] | None = None,
     ) -> Deployment:
         """Deploy a Python script or package as an agent.
 
@@ -741,7 +752,7 @@ class ModelServing:
             name:
                 Name of the deployment, also used as the default Python environment name.
                 Defaults to the basename of `entry` (without the `.py` extension for scripts).
-                Must match `[A-Za-z0-9_-]+`.
+                Lowercase letters and digits only, starting with a letter, because it is part of the deployment's inference URL and names its Kubernetes resources; an entry named `my_agent.py` or `MyAgent.py` needs a `name` such as `myagent`.
             requirements: Local path to a `requirements.txt` to install into the environment.
             environment:
                 Name of the Python environment to use; defaults to `name`.
@@ -797,12 +808,16 @@ class ModelServing:
                 The cluster administrator must allow public cards, or the backend refuses `True`.
                 When omitted, a new agent's card needs a credential and an existing agent keeps its setting.
                 See [`Predictor.a2a_public_card`][hsml.predictor.Predictor.a2a_public_card].
+            llm:
+                Model of the project's LLM gateway that code in the agent gets by default, as `{"source": "PROJECT" | "SHARED" | "EXTERNAL", "id": ...}` taken from [`ModelServing.get_llm_models`][hsml.model_serving.ModelServing.get_llm_models].
+                When omitted, a new agent follows the project default model and an existing agent keeps its choice.
+                To make an existing agent follow the project default again, set `{"source": "DEFAULT"}`.
 
         Returns:
             The deployment metadata object.
 
         Raises:
-            ValueError: If `entry` is neither a `.py` file nor a directory with `pyproject.toml`, or if `name`/`environment` contain characters outside `[A-Za-z0-9_-]`.
+            ValueError: If `entry` is neither a `.py` file nor a directory with `pyproject.toml`, or if `name` is not lowercase letters and digits starting with a letter, or `environment` contains characters outside `[A-Za-z0-9_-]`.
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
         """
         if knative_mode:
@@ -867,6 +882,7 @@ class ModelServing:
             if framework is None:
                 framework = detected_framework
 
+        name_from_entry = name is None
         if name is None:
             default_name_source = entry
             if not git_backed:
@@ -874,11 +890,13 @@ class ModelServing:
             name = os.path.basename(default_name_source)
             if is_script:
                 name = os.path.splitext(name)[0]
-        _validate_agent_identifier(name, "name")
+        _validate_agent_name(name, derived_from_entry=name_from_entry)
 
         env_name = environment or name
         if environment is not None:
             _validate_agent_identifier(environment, "environment")
+        # Refused here, before the environment, the files or the requirements are touched.
+        llm = util._normalize_llm_pick(llm, allow_default=True)
 
         agent_dir = f"{_normalize_upload_dir(upload_dir)}/{name}"
 
@@ -932,6 +950,7 @@ class ModelServing:
             git_branch=git_branch if git_backed else None,
             git_auto_redeploy=git_auto_redeploy if git_backed else False,
             knative_mode=knative_mode,
+            llm=llm,
         )
 
         existing = self.get_deployment(name)
@@ -1170,6 +1189,69 @@ class ModelServing:
         }
 
     @public
+    def get_llm_models(self) -> dict[str, Any]:
+        """Get the LLMs the project's workloads can use through its LLM gateway, and the project default model.
+
+        The list holds the project's own vLLM deployments, deployments shared with the project, the external provider models an administrator granted it, and the models of the providers the project registered itself.
+        To pick a model for a job, app, agent or deployment, pass `{"source": model["source"], "id": model["id"]}` as its `llm`.
+        Without a pick, a workload follows the project default model and calls it as `default`.
+
+        Returns:
+            The model list and the project default, as a dict with these keys.
+
+            - `available`: whether the LLM gateway is published on the cluster and switched on for the project; the models are listed either way.
+            - `reason`: why the gateway is not available, or `None`.
+            - `default_model`: the project default model as `{"source", "id"}`, or `None` when the project has none. A deployment another project shares with this one can be the default, as `{"source": "SHARED", "id": "<owner project>/<deployment>"}`.
+            - `default_inherited`: whether `default_model` is the cluster default model, which a project without a default of its own follows.
+            - `default_routable`: whether a call to the model `default` reaches the default model now.
+            - `models`: one dict per model with the keys `source` (`PROJECT`, `SHARED` or `EXTERNAL`), `id`, `name`, `gateway_name` (the `model` to send in a request), `owner` (the project sharing a `SHARED` deployment, or `None`), `provider` (the provider of an `EXTERNAL` model), `project_owned` (whether the model belongs to a provider the project registered itself), `apis` (whether `chat`, `messages` and `responses` can be called through the gateway), `context_window`, `status` (`RUNNING`, `STOPPED` or `UNAVAILABLE`) and `reason` (why it is not `RUNNING`).
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: In case the backend encounters an issue.
+
+        Example: Pick a running chat model for a job
+            ```python
+            ms = project.get_model_serving()
+            llms = ms.get_llm_models()
+            print("project default:", llms["default_model"])
+            chat = [m for m in llms["models"] if m["apis"]["chat"] and m["status"] == "RUNNING"]
+            config = project.get_job_api().get_configuration("PYTHON")
+            config["llm"] = {"source": chat[0]["source"], "id": chat[0]["id"]}
+            ```
+        """
+        # The handle's project, as set_llm_default_model writes it: a later login may have moved the session elsewhere.
+        return self._llm_models_from_response(
+            self._serving_api._get_llm_models(self._project_id)
+        )
+
+    @staticmethod
+    def _llm_models_from_response(llms: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "available": llms.get("available", False),
+            "reason": llms.get("reason"),
+            "default_model": llms.get("defaultModel"),
+            "default_inherited": llms.get("defaultInherited", False),
+            "default_routable": llms.get("defaultRoutable", False),
+            "models": [
+                {
+                    "source": item["source"],
+                    "id": item["id"],
+                    "name": item.get("name"),
+                    "gateway_name": item.get("gatewayName"),
+                    "owner": item.get("owner"),
+                    "provider": item.get("provider"),
+                    "project_owned": item.get("projectOwned", False),
+                    "apis": item.get("reachable")
+                    or {"chat": False, "messages": False, "responses": False},
+                    "context_window": item.get("contextWindow"),
+                    "status": item.get("status"),
+                    "reason": item.get("reason"),
+                }
+                for item in llms.get("items") or []
+            ],
+        }
+
+    @public
     def set_llm_gateway(self, enabled: bool) -> dict[str, Any]:
         """Switch the LLM gateway on or off for the whole project.
 
@@ -1198,6 +1280,37 @@ class ModelServing:
             "available": state["available"],
             "url": self.get_openai_url(),
         }
+
+    @public
+    def set_llm_default_model(self, llm: dict[str, str] | None) -> dict[str, Any]:
+        """Set the default model of the project, which workloads without a pick of their own follow.
+
+        Requires the data owner role in the project.
+
+        Parameters:
+            llm: The model as `{"source": "PROJECT" | "SHARED" | "EXTERNAL", "id": ...}`, taken from [`get_llm_models`][hsml.model_serving.ModelServing.get_llm_models].
+                `None`, or `{"source": "DEFAULT"}`, clears the default, and the project then inherits the cluster default model.
+
+        Returns:
+            The model list and the project default, as returned by [`get_llm_models`][hsml.model_serving.ModelServing.get_llm_models].
+
+        Raises:
+            ValueError: If `llm` is not a valid pick.
+            hopsworks.client.exceptions.RestAPIError: In case the backend refuses the model or encounters an issue.
+
+        Example: Make an external model the project default
+            ```python
+            ms = project.get_model_serving()
+            ms.set_llm_default_model({"source": "EXTERNAL", "id": "acme/big"})
+            ms.set_llm_default_model(None)
+            ```
+        """
+        pick = util._normalize_llm_pick(llm)
+        # The handle's project, not the session's: a later login may have moved the session elsewhere.
+        response = self._serving_api._set_llm_default(self._project_id, pick)
+        if not response:
+            response = self._serving_api._get_llm_models(self._project_id)
+        return self._llm_models_from_response(response)
 
     def _resolve_project_namespace(self) -> str:
         """Return the project's Kubernetes namespace.
@@ -1262,6 +1375,54 @@ class ModelServing:
         return _build_openai_client(url, **kwargs)
 
     @public
+    def get_workload_llm_client(self, **kwargs: Any) -> tuple[openai.OpenAI, str]:
+        """Get an OpenAI client and the model name for the LLM of the current workload.
+
+        Call it from code running in a Hopsworks job, app, notebook or deployment.
+        Hopsworks gives such code the address of the project's LLM gateway in `HOPSWORKS_LLM_OPENAI_BASE_URL` and the model to use in `HOPSWORKS_LLM_MODEL`, which is the model picked for the workload or `default` for the project default.
+        The client authenticates with the `SERVING_API_KEY` of the workload.
+        Requires the `openai` package, which the `python` and `openai` extras install.
+        Keyword arguments are passed to `openai.OpenAI`, for example `timeout` or `max_retries`.
+        `base_url` and `api_key` are set by Hopsworks and cannot be passed.
+
+        Returns:
+            The OpenAI client and the model name to pass as `model` in each request.
+
+        Raises:
+            hopsworks.client.exceptions.ModelServingException: If no LLM is configured for the workload, which includes the project having no default model while the workload follows it.
+            ValueError: If `base_url` or `api_key` is passed.
+            ModuleNotFoundError: If the `openai` package is not installed.
+            hopsworks.client.exceptions.RestAPIError: If the backend fails to list the project's models.
+
+        Example: Chat with the LLM of the workload
+            ```python
+            project = hopsworks.login()
+            llm_client, model = project.get_model_serving().get_workload_llm_client()
+            response = llm_client.chat.completions.create(
+                model=model,
+                messages=[{"role": "user", "content": "Hello"}],
+            )
+            ```
+        """
+        base_url = os.environ.get(_LLM_BASE_URL_ENV)
+        model = os.environ.get(_LLM_MODEL_ENV)
+        api_key = os.environ.get("SERVING_API_KEY")
+        if not base_url or not model:
+            raise ModelServingException(
+                f"{_LLM_BASE_URL_ENV} or {_LLM_MODEL_ENV} is not set: this is not a Hopsworks workload, "
+                "the LLM gateway is not published on the cluster, or it is switched off for the project."
+            )
+        if not api_key:
+            raise ModelServingException(
+                "SERVING_API_KEY is not set, so the workload cannot authenticate to the LLM gateway."
+            )
+        if model == _LLM_DEFAULT_MODEL:
+            gateway = self._serving_api._get_llm_gateway()
+            if not gateway.get("defaultRoutable"):
+                raise ModelServingException(_default_unusable_message(gateway))
+        return _build_openai_client(base_url, token=api_key, **kwargs), model
+
+    @public
     @property
     def project_name(self):
         """Name of the project in which Model Serving is located."""
@@ -1289,6 +1450,32 @@ class ModelServing:
         return f"ModelServing(project: {self._project_name!r})"
 
 
+def _default_unusable_message(gateway: dict[str, Any]) -> str:
+    """Say why the model `default` cannot be called, from the state of the project's LLM gateway."""
+    if gateway.get("available") is False:
+        return "The LLM gateway is not published on this cluster: ask a cluster admin to turn it on."
+    if gateway.get("enabled") is False:
+        return (
+            "The LLM gateway is switched off for this project: "
+            "ask a Data Owner to turn it on in the project settings."
+        )
+    reserved = gateway.get("reservedDeployment")
+    if reserved:
+        return (
+            f"The LLM gateway serves nothing in this project while the deployment {reserved} is started, "
+            "because the gateway reserves that name: stop it or recreate it under another name."
+        )
+    default_model = gateway.get("defaultModel")
+    if not default_model:
+        return _NO_LLM_MESSAGE
+    if default_model.get("source") == "EXTERNAL":
+        return (
+            f"The default LLM of this project, the external model {default_model.get('id')}, cannot be called: "
+            "ask a Data Owner of the project or a cluster admin to check its provider or change the project default model."
+        )
+    return _DEFAULT_UNAVAILABLE_MESSAGE
+
+
 def _validate_agent_identifier(value: str, field: str) -> None:
     """Reject identifiers that would be unsafe to interpolate into a dataset path.
 
@@ -1300,6 +1487,25 @@ def _validate_agent_identifier(value: str, field: str) -> None:
         raise ValueError(
             f"{field} must match {_AGENT_IDENTIFIER_RE.pattern!r}, got {value!r}"
         )
+
+
+def _validate_agent_name(value: str, derived_from_entry: bool = False) -> None:
+    """Reject a deployment name the backend would refuse, before anything is created or uploaded.
+
+    A deployment's name is a segment of its inference URL and the name of its Kubernetes resources, so the backend takes lowercase letters and digits only, starting with a letter.
+    Refused here because the backend says so only once the environment exists and the files are uploaded.
+    """
+    if _DEPLOYMENT_NAME_RE.fullmatch(value):
+        return
+    suggestion = re.sub(r"[^a-z0-9]", "", value.lower()).lstrip("0123456789")
+    raise ValueError(
+        f"name must match {_DEPLOYMENT_NAME_RE.pattern!r} (lowercase letters and digits, starting with a letter), "
+        f"got {value!r}"
+        + (", which was taken from the entry's file name" if derived_from_entry else "")
+        + ". "
+        "A deployment's name is part of its inference URL and names its Kubernetes resources, so uppercase letters, underscores and dashes are not allowed"
+        + (f"; pass name={suggestion!r}, for example." if suggestion else ".")
+    )
 
 
 def _normalize_upload_dir(value: str) -> str:

@@ -18,8 +18,8 @@ Start with a deterministic **LLM workflow** (a fixed sequence of steps) and only
 
 ```bash
 hops agent list                  # what agents exist (confirms auth + serving reachable)
-hops agent info my_agent         # status, URL, git source and commit
-hops agent logs my_agent         # startup and request errors land here
+hops agent info myagent         # status, URL, git source and commit
+hops agent logs myagent         # startup and request errors land here
 ```
 
 ## Ask the user (only when state is ambiguous)
@@ -134,6 +134,7 @@ What matters in the handler:
 - **Tracing is automatic** when enabled on the deployment. Every LLM call, tool call and retrieval becomes a span; these traces are what evaluation, feedback and failure analysis read. An agent without tracing cannot be debugged or improved, so enable it.
 - **Memory** comes from the deployment's policy, injected as `AGENT_MEMORY_CONFIG` and applied by `AgentApp` when the code passes no `memory=` (see **Every agent has memory**); `capabilities.custom.hopsworks.memory.source` says `deployment` or `code`. Read and write your own facts with `ctx.recall(key)` / `ctx.remember(key, value, scope="user"|"session")` / `ctx.forget(key)`, which key each scope the way `ctx.state(scope)` reads it (`app` scope is agent-wide and not a turn's to write). A store built in code, `ManagedMemoryService(summarize=..., long_term=True, ...)`, is for options the policy lacks; its summarizers are `openai_summarizer(model, base_url=...)`, `anthropic_summarizer()` (through Claude Code on a deployment that holds the Claude login and no key), `hopsworks_summarizer("<deployment name>")`, or any `(previous_summary, turns) -> str` callable.
 - **Embedding models never download in a pod.** Register once where there is internet with `register_sentence_transformer("all-MiniLM-L6-v2")` (a notebook or the feature pipeline that embeds the data) and load with `load_sentence_transformer("all-MiniLM-L6-v2")` in the agent; `sentence_transformer_embedder()` does the same for memory search. An unregistered model falls back to the hub with a warning; `fallback=False` forbids it.
+- **Documents.** `python-agent-pipeline` ships pypdf, pypdfium2, python-docx, openpyxl and python-pptx for PDF, Word, Excel and PowerPoint files, and poppler-utils: from bash, `pdftotext -l 2 <file>.pdf - | head -c 4000` reads a PDF's first pages, for example to classify a document before adding it.
 - **Evaluation-safe writes:** an agent that writes (refunds, tickets) checks `hopsworks_agents.protocol.evaluation.in_evaluation()` in its tools and skips the real write, so a sandboxed suite can run against the production deployment (`eval_per_request=True` on the app). A deployment that exists only to be evaluated sets `EVAL_MODE=true` instead.
 
 ## Ask a person before acting
@@ -182,17 +183,22 @@ Streaming, multimodal content, memory tiers, progress events and the structure g
 ## Deploy — CLI (preferred for local sources)
 
 ```bash
-hops agent create my_agent.py --name my_agent \
-  --requirements requirements.txt --environment my_agent \
+hops agent create my_agent.py --name myagent \
+  --requirements requirements.txt --environment myagent \
   --framework langgraph --chat-contract hopsworks [--memory 3072]
-hops agent start my_agent                       # waits for RUNNING
-hops agent info my_agent                        # status + URL
-hops agent logs my_agent                        # follow startup / errors
-hops agent stop my_agent
-hops agent delete my_agent --yes
+hops agent start myagent                       # waits for RUNNING
+hops agent info myagent                        # status + URL
+hops agent logs myagent                        # follow startup / errors
+hops agent stop myagent
+hops agent delete myagent --yes
 ```
 
-`create` re-run uploads the latest code and rewrites the predictor; a running agent is left untouched (`start`, or `restart` from Python, rolls it onto the new code). `hops agent query` posts a predictor-style body and is for the legacy `Predict` class contract; a protocol agent is spoken to with `agent.chat()` below or the UI chat panel.
+A deployment's name is lowercase letters and digits only, starting with a letter (it is part of the inference URL and names the Kubernetes resources), so an entry named `my_agent.py` or `MyAgent.py` needs `--name myagent`; the environment name may keep underscores and dashes.
+
+`create` re-run uploads the latest code and rewrites the predictor; a running agent is left untouched (`start`, or `restart` from Python, rolls it onto the new code).
+`hops agent query myagent --data '{"prompt": "hello"}'` sends one chat turn through the agent's chat contract: the one set with `--chat-contract`, or else the one its manifest or OpenAPI document publishes.
+A body with `instances` or `inputs` goes to KServe `predict` instead, which is what the legacy `Predict` class contract expects.
+From Python, a protocol agent is spoken to with `agent.chat()`; the UI chat panel works too.
 
 A model loaded inside the agent (torch, an embedder) needs more than the default 1 GB of memory: pass `--memory` to `hops agent create`, or the pod is OOM-killed while it loads.
 
@@ -204,7 +210,7 @@ Set them when you deploy, from the model the agent actually uses:
 
 ```python
 agents.deploy_agent(
-    "my_agent.py", name="my_agent",
+    "my_agent.py", name="myagent",
     tracing={
         "enabled": True,
         "input_token_price_per_million_tokens": 3.0,
@@ -268,9 +274,9 @@ agents = project.get_agent_serving()
 
 agent = agents.deploy_agent(
     entry="my_agent.py",                 # .py file or a dir with pyproject.toml
-    name="my_agent",
+    name="myagent",
     requirements="requirements.txt",
-    environment="my_agent",
+    environment="myagent",
     framework="langgraph",               # same value as AgentApp(framework=...)
     chat_config="hopsworks",             # AgentApp speaks the Hopsworks agent protocol
     tracing={"enabled": True},           # spans for evals, feedback and failure analysis
@@ -298,7 +304,7 @@ A new agent that builds an `AgentApp` gets the `"hopsworks"` contract.
 **A git-backed agent is not read, so pass both explicitly.**
 On a redeploy that omits them, the framework is the code's literal when it has one and the stored value otherwise, and the chat contract is kept.
 So a framework changed in the UI is replaced on the next bare redeploy when the code names a different one: change it in the code, or pass `framework=`.
-Check with `hops agent info my_agent` (the **Framework** and **Chat contract** rows) or `agent.deployment.predictor.agent_framework` / `.chat_config`.
+Check with `hops agent info myagent` (the **Framework** and **Chat contract** rows) or `agent.deployment.predictor.agent_framework` / `.chat_config`.
 
 ### A2A discovery: hostname, public card, gRPC
 
@@ -343,12 +349,12 @@ When the source lives in Git, give the repository instead of a local path. The r
 ```python
 agent = agents.deploy_agent(
     entry="agent.py",                    # repo-relative
-    name="my_agent",
+    name="myagent",
     git_url="https://github.com/acme/my-agent-repo.git",
     git_provider="GitHub",
     git_branch="main",
     git_auto_redeploy=True,              # roll to branch HEAD on every new commit
-    environment="my_agent",
+    environment="myagent",
     framework="langgraph",               # not read from a git source: always pass it
     chat_config="hopsworks",
 )
@@ -359,7 +365,7 @@ agent = agents.deploy_agent(
 ## Talk to the agent — SDK
 
 ```python
-agent = agents.get_agent("my_agent")           # by name or deployment id; None if missing
+agent = agents.get_agent("myagent")           # by name or deployment id; None if missing
 agents.get_agents()                            # every agent in the project, for scripts
 
 reply = agent.chat("hello")                    # ChatReply: .text, .conversation_id, .trace_id

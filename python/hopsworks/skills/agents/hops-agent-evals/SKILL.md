@@ -21,7 +21,7 @@ Three loops, cheapest first:
 
 ```python
 agents = project.get_agent_serving()
-agent = agents.get_agent("my_agent")
+agent = agents.get_agent("myagent")
 agent.tracing_ready()                 # the trace store answers
 agent.traces(limit=3)                 # traces are arriving
 agents.suites.list(); agents.runs.list(agent.id)
@@ -38,7 +38,7 @@ agents.suites.list(); agents.runs.list(agent.id)
 ```python
 from hopsworks_agents.eval.sdk import check
 
-agent = agents.get_agent("refunds_agent")     # the deployment these are written for
+agent = agents.get_agent("refundsagent")     # the deployment these are written for
 
 suite = agents.suites.create(
     "Refunds",
@@ -62,7 +62,8 @@ suite.import_tasks([{"question": "Where is my order?"}, {"question": "Cancel it"
 task = suite.tasks()[0]                     # while the suite is a draft:
 task.edit("Refund order 43")                # what it asks; a list makes it multi-turn
 task.edit(expectations={"quality": "Names the amount."})   # only what you pass changes
-task.attach("chart.png")                    # a picture or a recording the question is about
+task.attach("chart.png")                    # a picture, recording or file the question is about,
+                                            # sent on the first turn as the chat panel sends it
 task.attachment("chart.png")                # its bytes back; remove_attachment() drops it
 suite = suite.publish()                     # frozen; a run records the version it executed
 suite.update(description="Refund flows")    # name, tags, description at any time; checks via set_checks()
@@ -88,7 +89,7 @@ for result in run.results():
     print(result.evaluator_name, result.passed, traces.get(result.trial_id))
 ```
 
-Check kinds, their configuration keys and how each reads a task's expectation are in [references/checks.md](references/checks.md). A check that needs an expected answer cannot grade live traces; the library tells you which.
+Check kinds, their configuration keys and how each reads a task's expectation are in [references/checks.md](references/checks.md), including how attachments reach the agent and the checks for the pictures, recordings and files it returns (`response_part`, `file_part_contains`, `file_part_regex`, a judge with `images` in its inputs). A check that needs an expected answer cannot grade live traces; the library tells you which.
 
 When no built-in kind says what correct means, write your own: functions decorated with `@check` in a file the project owns (uploaded with `agents.checks.upload(path)`, or in the agent's git repository). A suite names the file as one `python` row and every check it declares runs, each reported under its own name; try one locally with `run_check(...)` first. How to write, try and place one is in [references/custom-checks.md](references/custom-checks.md).
 
@@ -122,6 +123,11 @@ pass. Gates are advisory — they report, they do not block a deploy.
 `suite.new_version()` copies a published suite's **checks** into a new draft — **not its tasks**. The draft comes back with `task_count` 0 and you re-add them, which is the point: a new version usually exists because the tasks are changing. Copy them across yourself if you only meant to change a check.
 
 **Human review of a judge.** `run.review_trial(trial, passed=..., reason=..., evaluator="quality")` records a person's verdict per judge; the UI shows judge agreement per evaluator from these.
+
+**When a run's results cannot be stored.** A run that fails with "the online feature store (RonDB) is out of space" graded its trials and could not write them; nothing is wrong with the suite or the agent.
+The rows it could not write are kept as JSON lines in `Resources/agent_evals/runs/<run id>/unwritten/`, one file per table and batch (`agent_eval_trials-batch-0001.jsonl`, `agent_eval_evaluator_results-final.jsonl`, ...), and the run's error says when only part of them could be kept.
+They are for reading, not a second store: `pd.read_json("/hopsfs/Resources/agent_evals/runs/<run id>/unwritten/agent_eval_evaluator_results-final.jsonl", lines=True)` gives the verdicts and their reasons, and nothing reads the folder back into the run, so `run.results()`, the run's page and `agent.gates()` stay empty for it.
+Once an administrator has freed or added RonDB disk space, run it again; the folder is removed with the suite, and a deletion request for a trace removes that trace's rows from it.
 
 ## 2. Online sampling and the evaluation job
 

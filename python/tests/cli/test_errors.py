@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 
 import click
+import pytest
 import requests
 from click.testing import CliRunner
 from hopsworks.cli.main import _explain_rest_error, cli
@@ -122,6 +123,65 @@ def test_unauthorized_points_at_the_cached_key(tmp_home):
 
     assert "HTTP 401, error 200003" in result.output
     assert "hops setup --force" in result.output
+
+
+SCHEMA_ERROR = {
+    "code": "SCHEMA_VALIDATION",
+    "message": "Prediction request does not match the deployment schema of 'echo'.",
+    "schema_id": "s1",
+    "errors": [
+        {"row": 0, "field": "x", "reason": "expected double, got str"},
+        {"row": None, "field": None, "reason": "instances must be an array"},
+    ],
+}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [{"detail": SCHEMA_ERROR}, {"usrMsg": json.dumps({"detail": SCHEMA_ERROR})}],
+    ids=["from-the-model-server", "wrapped-by-the-inference-proxy"],
+)
+def test_a_model_server_error_keeps_its_code_message_and_reasons(body):
+    text = _explain_rest_error(_rest_error(400, body, reason="Bad Request"))
+
+    assert text == (
+        "Hopsworks refused the request (HTTP 400, error SCHEMA_VALIDATION): "
+        "Prediction request does not match the deployment schema of 'echo'.; "
+        "row 0, x: expected double, got str; instances must be an array"
+    )
+
+
+@pytest.mark.parametrize(
+    ("errors", "reasons"),
+    [
+        (
+            ["the row is empty", {"row": 1, "reason": "too long"}],
+            "; the row is empty; row 1: too long",
+        ),
+        ("the row is empty", ""),
+    ],
+    ids=["text-entries", "text-instead-of-a-list"],
+)
+def test_a_custom_model_server_error_keeps_errors_it_does_not_structure(
+    errors, reasons
+):
+    custom = {"code": 422, "message": "Rejected by the predictor", "errors": errors}
+    body = {"usrMsg": json.dumps({"detail": custom})}
+
+    text = _explain_rest_error(_rest_error(422, body, reason="Unprocessable Entity"))
+
+    assert text == (
+        "Hopsworks refused the request (HTTP 422, error 422): "
+        f"Rejected by the predictor{reasons}"
+    )
+
+
+def test_a_model_server_detail_without_a_code_keeps_the_http_reason():
+    body = {"detail": "Not Found"}
+
+    text = _explain_rest_error(_rest_error(404, body, reason="Not Found"))
+
+    assert text == "Hopsworks refused the request (HTTP 404): Not Found"
 
 
 def test_non_json_error_body_falls_back_to_the_http_reason():

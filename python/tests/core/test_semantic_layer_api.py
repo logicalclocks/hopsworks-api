@@ -507,12 +507,13 @@ class TestDefinitionFiles:
 
         assert sales.list_files() == []
 
-    def test_read_file_returns_the_text_and_the_unquoted_etag(self, http, sales):
+    @pytest.mark.parametrize("etag", ['"bb"', 'W/"bb"'])
+    def test_read_file_returns_the_text_and_the_opaque_etag(self, http, sales, etag):
         text = "metrics:\n  - name: omsättning\n"
         http._send_request.return_value = _response(
             content=text.encode(),
             content_type="text/plain;charset=utf-8",
-            headers={"ETag": '"bb"'},
+            headers={"ETag": etag},
         )
 
         file = sales.read_file("models/metrics.yml")
@@ -548,7 +549,8 @@ class TestDefinitionFiles:
         )
 
     @pytest.mark.parametrize(
-        ("etag", "header"), [("bb", '"bb"'), ('"bb"', '"bb"'), ("*", "*")]
+        ("etag", "header"),
+        [("bb", '"bb"'), ('"bb"', '"bb"'), ('W/"bb"', '"bb"'), ("*", "*")],
     )
     def test_a_save_with_an_etag_replaces_only_that_version(
         self, http, sales, etag, header
@@ -1740,24 +1742,25 @@ class TestRowsWithoutMetrics:
 class TestExecute:
     SQL = "SELECT SUM(amount) AS revenue FROM orders_1"
 
-    def _arrow(self, rows=2, **headers):
+    def _arrow(self, rows=2, sql=None, **headers):
+        table = pa.table({"revenue": [1.0] * rows})
+        if sql is not None:
+            table = table.replace_schema_metadata({"hopsworks.semantic.sql": sql})
         return _response(
-            content=_arrow_stream(pa.table({"revenue": [1.0] * rows})),
+            content=_arrow_stream(table),
             content_type=ARROW,
             headers=headers,
         )
 
-    def test_an_arrow_answer_says_how_it_was_produced_in_its_headers(self, http, sales):
-        import base64
-
+    def test_an_arrow_answer_says_how_it_was_produced(self, http, sales):
         http._session.request.return_value = self._arrow(
+            sql=self.SQL,
             **{
                 "X-Semantic-Build": "12",
                 "X-Semantic-Stale": "false",
                 "X-Semantic-Max-Rows": "1000000",
-                "X-Semantic-Sql-Base64": base64.b64encode(self.SQL.encode()).decode(),
                 "X-Semantic-Cache": "hit",
-            }
+            },
         )
 
         result = sales.execute(["revenue"], dataframe_type="python")
@@ -1766,6 +1769,13 @@ class TestExecute:
         assert (result.sql, result.build_id) == (self.SQL, 12)
         assert (result.stale, result.truncated) == (False, False)
         assert (result.cache, result.served_from) == ("hit", None)
+
+    def test_the_sql_of_an_arrow_answer_is_not_in_its_rows(self, http, sales):
+        http._session.request.return_value = self._arrow(sql=self.SQL)
+
+        table = sales.query(["revenue"], dataframe_type="pyarrow")
+
+        assert table.schema.metadata is None
 
     def test_an_answer_read_from_an_export_names_it(self, http, sales):
         http._session.request.return_value = self._arrow(
@@ -1827,11 +1837,7 @@ class TestExecute:
         self, http, sales, caplog
     ):
         http._session.request.return_value = self._arrow(
-            **{
-                "X-Semantic-Sql-Base64": "not base64!",
-                "X-Semantic-Build": "twelve",
-                "X-Semantic-Cache": "hit",
-            }
+            **{"X-Semantic-Build": "twelve", "X-Semantic-Cache": "hit"}
         )
 
         with caplog.at_level(logging.WARNING):
@@ -1839,9 +1845,20 @@ class TestExecute:
             rows = sales.query(["revenue"], dataframe_type="python")
 
         assert result.rows == rows == [{"revenue": 1.0}, {"revenue": 1.0}]
-        assert (result.sql, result.build_id, result.cache) == (None, None, "hit")
-        assert "malformed X-Semantic-Sql-Base64" in caplog.text
+        assert (result.build_id, result.cache) == (None, "hit")
         assert "malformed X-Semantic-Build" in caplog.text
+
+    def test_sql_metadata_that_is_not_utf8_leaves_the_sql_none_and_keeps_the_rows(
+        self, http, sales, caplog
+    ):
+        http._session.request.return_value = self._arrow(sql=b"\xff")
+
+        with caplog.at_level(logging.WARNING):
+            result = sales.execute(["revenue"], dataframe_type="python")
+
+        assert result.rows == [{"revenue": 1.0}, {"revenue": 1.0}]
+        assert result.sql is None
+        assert "SQL metadata that is not UTF-8" in caplog.text
 
     def test_a_json_answer_says_it_in_its_body_and_headers(self, http, sales, mocker):
         mocker.patch("hopsworks_common.semantic_layer.HAS_PYARROW", False)
@@ -2397,6 +2414,13 @@ class TestExportJob:
         assert job.started_before_write == 1
         assert job.started[0]["status"] == "RUNNING"
         assert (job.started[0]["generation"], job.started[0]["executionId"]) == (3, 77)
+
+    def test_sql_metadata_that_is_not_utf8_does_not_fail_the_run(self, http, job):
+        job.rows = job.rows.replace_schema_metadata({"hopsworks.semantic.sql": b"\xff"})
+
+        semantic_layer_api._run_export(7, "revenue_daily", 3)
+
+        assert len(job.written) == 3
 
     def test_a_query_that_read_no_feature_group_reports_no_parents(self, http, job):
         semantic_layer_api._run_export(7, "revenue_daily", 3)

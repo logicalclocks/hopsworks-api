@@ -11,6 +11,7 @@ into bucket folders:
 - [hops-airflow](data/hops-airflow/SKILL.md) — orchestrate Hopsworks jobs with Airflow DAGs.
 - [hops-data-discovery](data/hops-data-discovery/SKILL.md) — find FGs, data sources, search, files.
 - [hops-data-sources](data/hops-data-sources/SKILL.md) — mount external tables / DLTHub ingestion / copy or sync SharePoint folders or S3, GCS and ADLS files into a dataset.
+- [hops-confluence-search](data/hops-confluence-search/SKILL.md) — Search Confluence pages a Confluence data source mirrored into a feature group, with DuckDB.
 - [hops-email-search](data/hops-email-search/SKILL.md) — Search emails a Gmail or Outlook data source copied into a feature group, with DuckDB.
 - [hops-files-search](data/hops-files-search/SKILL.md) — search the files a SharePoint sync or an S3/GCS/ADLS files ingestion copied in, through the index feature group, with the DuckDB CLI.
 - [hops-delta](data/hops-delta/SKILL.md) — maintain Delta feature groups: optimize, vacuum, write modes and layout.

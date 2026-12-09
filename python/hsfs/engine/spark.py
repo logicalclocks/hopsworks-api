@@ -128,6 +128,7 @@ from hsfs.core import (
     hudi_engine,
     iceberg_engine,
     kafka_engine,
+    seeded_split,
     transformation_execution_dag,
     transformation_function_engine,
 )
@@ -1212,12 +1213,18 @@ class Engine:
             else:
                 raise ValueError("Dataset should be a query.")
 
+            # A reproducible version reads the rows it was created from, so the statistics stored
+            # with it still apply; any other version refits them on the rows read now.
+            statistics_version = (
+                training_dataset_version if training_dataset.reproducible else None
+            )
             # Fitting statistics reads the query result and writing reads it again, so without
             # the cache the query runs twice.
             # A returned dataframe is not cached, as before: the caller would have no handle to
             # release the cache.
             fits_statistics = (
                 not to_df
+                and statistics_version is None
                 and feature_view_obj is not None
                 and any(
                     tf.hopsworks_udf.statistics_required
@@ -1227,9 +1234,6 @@ class Engine:
             if fits_statistics:
                 dataset = dataset.cache()
             try:
-                # Statistics are always refit (training_dataset_version not
-                # passed): an unsplit in-memory training dataset retrieved by
-                # version is not consistent.
                 # coalesce(1) must land between the fit and the transformations,
                 # so the engine applies it.
                 transformed = transformation_function_engine.TransformationFunctionEngine._fit_and_transform(
@@ -1237,6 +1241,7 @@ class Engine:
                     feature_view_obj,
                     dataset,
                     transformation_context=transformation_context,
+                    training_dataset_version=statistics_version,
                     pre_transform=(
                         (lambda frame: frame.coalesce(1))
                         if training_dataset.coalesce
@@ -1258,7 +1263,10 @@ class Engine:
                 if fits_statistics:
                     dataset.unpersist()
         split_dataset = self._split_df(
-            query_obj, training_dataset, read_options=read_options
+            query_obj,
+            training_dataset,
+            read_options=read_options,
+            identity=seeded_split._identity(feature_view_obj),
         )
         for key in split_dataset:
             if training_dataset.coalesce:
@@ -1295,7 +1303,7 @@ class Engine:
                 for split in cached_splits:
                     split.unpersist()
 
-    def _split_df(self, query_obj, training_dataset, read_options=None):
+    def _split_df(self, query_obj, training_dataset, read_options=None, identity=None):
         if read_options is None:
             read_options = {}
         if (
@@ -1340,14 +1348,29 @@ class Engine:
                 event_time,
             )
         return self._random_split(
-            query_obj.read(read_options=read_options), training_dataset
+            query_obj.read(read_options=read_options), training_dataset, identity
         )
 
-    def _random_split(self, dataset, training_dataset):
+    def _random_split(self, dataset, training_dataset, identity=None):
         splits = [(split.name, split.percentage) for split in training_dataset.splits]
+        if training_dataset.reproducibility_protocol:
+            # The backend lists splits in no fixed order, and each split's interval follows from the order.
+            splits.sort()
         split_weights = [split[1] for split in splits]
-        split_dataset = dataset.randomSplit(split_weights, training_dataset.seed)
-        return {split[0]: split_dataset[i] for i, split in enumerate(splits)}
+        if not training_dataset.reproducibility_protocol:
+            # a training dataset created before reproducible splits keeps its old split
+            split_dataset = dataset.randomSplit(split_weights, training_dataset.seed)
+            return {split[0]: split_dataset[i] for i, split in enumerate(splits)}
+        # randomSplit depends on how the input is partitioned, which a re-read does not keep;
+        # a point from a seeded hash of the row's content does not.
+        point = seeded_split._spark_point(dataset, identity, training_dataset.seed)
+        result, lower = {}, 0.0
+        for (name, _), upper in zip(
+            splits, seeded_split._upper_bounds(split_weights), strict=True
+        ):
+            result[name] = dataset.where((point >= lower) & (point < upper))
+            lower = upper
+        return {split.name: result[split.name] for split in training_dataset.splits}
 
     def _time_series_split(
         self, training_dataset, dataset, event_time, drop_event_time=False
@@ -1992,6 +2015,20 @@ class Engine:
             options = {}
             options.update(provided_options)
         return options
+
+    @staticmethod
+    def _widen_integer_arrays(dataframe, names: set[str]):
+        """Cast the columns in `names` that are arrays of 8- or 16-bit integers to arrays of 32-bit integers."""
+        for field in dataframe.schema:
+            if (
+                util._autofix_feature_name(field.name) in names
+                and isinstance(field.dataType, ArrayType)
+                and isinstance(field.dataType.elementType, (ByteType, ShortType))
+            ):
+                dataframe = dataframe.withColumn(
+                    field.name, col(field.name).cast(ArrayType(IntegerType()))
+                )
+        return dataframe
 
     def _parse_schema_feature_group(
         self,

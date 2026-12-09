@@ -7,11 +7,20 @@ that mimic the ``has_model`` / ``model_name`` shape ``_is_agent`` relies on.
 
 from __future__ import annotations
 
+import json
 from unittest import mock
 
 import pytest
+import requests
 from click.testing import CliRunner
 from hopsworks.cli.main import cli
+from hopsworks_common import client
+from hopsworks_common.client.istio.external import Client
+from hopsworks_common.constants import MODEL_SERVING
+from hopsworks_common.project import Project
+from hsml.deployment import Deployment
+from hsml.predictor import Predictor
+from hsml.python.feature_view_endpoint import FeatureViewEndpoint
 
 
 def _agent_mock(name: str = "my-agent", deployment_id: int = 7) -> mock.MagicMock:
@@ -101,20 +110,35 @@ def test_agent_stop_calls_sdk(mock_project):
     agent.stop.assert_called_with(await_stopped=45)
 
 
-def test_agent_query_parses_json_data(mock_project):
-    ms = mock.MagicMock()
-    agent = _agent_mock("my-agent")
-    agent.predict.return_value = {"answer": 42}
-    ms.get_deployment.return_value = agent
-    mock_project.get_model_serving.return_value = ms
-
-    result = CliRunner().invoke(
-        cli,
-        ["agent", "query", "my-agent", "--data", '{"prompt": "hello"}'],
+@pytest.mark.parametrize("key", ["instances", "inputs"])
+def test_agent_query_preserves_model_inference_payload(mock_project, monkeypatch, key):
+    monkeypatch.setattr(client, "_is_kserve_installed", lambda: True)
+    deployment = Deployment(
+        Predictor(
+            id=3,
+            name="legacy",
+            model_server="PYTHON",
+            chat_config={
+                "protocol": "simple",
+                "path": "/ask",
+                "message_field_in": "body",
+                "message_field_name": key,
+            },
+        )
     )
-    assert result.exit_code == 0, result.output
-    agent.predict.assert_called_with(data={"prompt": "hello"})
-    assert "42" in result.output
+    mock_project.get_model_serving.return_value.get_deployment.return_value = deployment
+    send = mock.Mock(return_value={"predictions": [42]})
+    monkeypatch.setattr(
+        deployment._serving_engine._serving_api, "_send_inference_request", send
+    )
+    payload = {key: [[1, 2]]}
+    result = CliRunner().invoke(
+        cli, ["agent", "query", "legacy", "--data", json.dumps(payload), "--json"]
+    )
+    assert result.exit_code == 0, (result.exception, result.output)
+    assert json.loads(result.stdout) == {"predictions": [42]}
+    assert send.call_args.args[1] == payload
+    mock_project.get_agent_serving.assert_not_called()
 
 
 def test_agent_query_requires_data_or_file(mock_project):
@@ -384,3 +408,295 @@ def test_agent_info_shows_an_unset_chat_contract_as_auto_detect(mock_project):
     result = CliRunner().invoke(cli, ["agent", "info", "my-agent"])
     assert result.exit_code == 0, result.output
     assert "auto-detect" in result.output
+
+
+@pytest.mark.parametrize("operation", ["list", "delete"])
+def test_feature_view_endpoint_is_excluded_from_agent_operations(
+    mock_project, monkeypatch, operation
+):
+    monkeypatch.setattr(client, "_is_kserve_installed", lambda: True)
+    endpoint = Deployment(
+        FeatureViewEndpoint(
+            name="features",
+            env_vars={
+                MODEL_SERVING.FEATURE_VIEW_NAME_ENV_VAR: "customers",
+                MODEL_SERVING.FEATURE_VIEW_VERSION_ENV_VAR: "1",
+            },
+        )
+    )
+    assert endpoint.has_feature_view
+    assert not endpoint.has_model
+    ms = mock_project.get_model_serving.return_value
+    ms.get_deployment.return_value = endpoint
+    ms.get_deployments.return_value = [endpoint]
+    delete = mock.Mock()
+    monkeypatch.setattr(endpoint, "delete", delete)
+    if operation == "list":
+        result = CliRunner().invoke(cli, ["agent", "list", "--json"])
+        assert result.exit_code == 0
+        assert json.loads(result.stdout) == []
+    else:
+        result = CliRunner().invoke(cli, ["agent", "delete", "features", "--yes"])
+        assert result.exit_code == 1
+        assert "not found" in result.output
+        delete.assert_not_called()
+
+
+def _serve_agent(mock_project, monkeypatch, contract, namespace, **predictor):
+    """Make `helpdesk` a deployment in `namespace` that chats by `contract`, reached through the agent gateway."""
+    monkeypatch.setattr(client, "_is_kserve_installed", lambda: True)
+    deployment = Deployment(
+        Predictor(
+            id=19,
+            name="helpdesk",
+            model_server="PYTHON",
+            project_namespace=namespace,
+            chat_config=contract,
+            **predictor,
+        )
+    )
+    mock_project.get_model_serving.return_value.get_deployment.return_value = deployment
+    mock_project.get_agent_serving.side_effect = lambda: Project.get_agent_serving(
+        mock_project
+    )
+
+
+@pytest.mark.parametrize(
+    ("contract", "payload", "expected_path", "expected_body"),
+    [
+        (
+            None,
+            {"prompt": "hello"},
+            "/custom/v1/chat/completions/",
+            {"model": "helpdesk", "messages": [{"role": "user", "content": "hello"}]},
+        ),
+        (
+            {
+                "protocol": "generic",
+                "path": "/ask/",
+                "message_field_in": "query",
+                "message_field_name": "inputs",
+            },
+            {"inputs": "hello"},
+            "/ask/?inputs=hello",
+            None,
+        ),
+        (
+            {
+                "protocol": "simple",
+                "path": "/ask/",
+                "message_field_in": "body",
+                "message_field_name": "instances",
+            },
+            {"instances": "hello"},
+            "/ask/",
+            {"instances": "hello"},
+        ),
+        (
+            {"protocol": "hopsworks"},
+            {"prompt": "hello", "conversation_id": "turn1"},
+            "/custom/chat",
+            {
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "hello"}],
+                },
+                "conversation_id": "turn1",
+            },
+        ),
+        (
+            {"protocol": "hopsworks"},
+            {
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "hello"}],
+                },
+                "metadata": {"source": "cli"},
+            },
+            "/custom/chat",
+            {
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "hello"}],
+                },
+                "metadata": {"source": "cli"},
+            },
+        ),
+        (
+            {"protocol": "openai", "path": "/custom/completions"},
+            {"prompt": "hello"},
+            "/custom/completions",
+            {"messages": [{"role": "user", "content": "hello"}], "model": "helpdesk"},
+        ),
+        (
+            {
+                "protocol": "simple",
+                "path": "/ask",
+                "message_field_in": "body",
+                "message_field_name": "question",
+                "extra_body": {"clientID": "factory"},
+                "extra_query": {"threadID": "$SESSION"},
+            },
+            {"prompt": "hello", "threadID": "turn1"},
+            "/ask?threadID=turn1",
+            {"question": "hello", "clientID": "factory"},
+        ),
+        (
+            {
+                "protocol": "generic",
+                "path": "/ask",
+                "message_field_in": "query",
+                "message_field_name": "question",
+            },
+            {"prompt": "hello"},
+            "/ask?question=hello",
+            None,
+        ),
+    ],
+    ids=[
+        "auto-detected",
+        "generic-query",
+        "simple-body",
+        "hopsworks-prompt",
+        "hopsworks-message",
+        "openai",
+        "simple-extras",
+        "generic-question",
+    ],
+)
+def test_chat_protocol_posts_to_authenticated_agent_gateway(
+    mock_project,
+    monkeypatch,
+    contract,
+    payload,
+    expected_path,
+    expected_body,
+    discovered_gateway,
+):
+    _serve_agent(
+        mock_project,
+        monkeypatch,
+        contract,
+        namespace="lab-ns",
+        agent_framework="custom",
+    )
+    gateway, base_url = discovered_gateway
+    requests_sent = []
+
+    def respond(prepared, **options):
+        requests_sent.append((prepared, options))
+        response = requests.Response()
+        response.status_code = 200
+        if prepared.method == "GET" and prepared.url.endswith("openapi.json"):
+            response._content = (
+                b'{"paths":{"/custom/v1/chat/completions/":{"post":{}}}}'
+            )
+        elif prepared.method == "GET":
+            response.status_code = 200 if contract else 404
+            response._content = json.dumps(
+                {"endpoints": {"chat": "/custom/chat"}} if contract else {}
+            ).encode()
+        else:
+            response._content = b'{"answer":"ok","metadata":{"preserved":true}}'
+        return response
+
+    monkeypatch.setattr(gateway._session, "send", respond)
+    result = CliRunner().invoke(
+        cli, ["agent", "query", "helpdesk", "--data", json.dumps(payload), "--json"]
+    )
+    assert result.exit_code == 0, (result.exception, result.output)
+    assert json.loads(result.stdout) == {
+        "answer": "ok",
+        "metadata": {"preserved": True},
+    }
+    base = base_url + "/v1/lab-ns/helpdesk"
+    if not contract or contract["protocol"] == "hopsworks":
+        probe, _ = requests_sent[0]
+        assert (probe.method, probe.url) == (
+            "GET",
+            base + "/.well-known/hopsworks-agent.json",
+        )
+    prepared, options = requests_sent[-1]
+    assert (prepared.method, prepared.url) == ("POST", base + expected_path)
+    assert prepared.headers["Authorization"] == "ApiKey fixture-token"
+    assert options["verify"] == "/fixture/cluster-ca.pem"
+    sent_body = json.loads(prepared.body) if prepared.body is not None else None
+    assert sent_body == expected_body
+
+
+@pytest.fixture(
+    params=[
+        ({}, "https://gateway.invalid:9443"),
+        ({"url": "https://inference.invalid"}, "https://inference.invalid"),
+    ],
+    ids=["legacy_address", "advertised_address"],
+)
+def discovered_gateway(monkeypatch, request):
+    """The agent gateway client, addressed by its host and port or by the URL Hopsworks advertises, and its base URL."""
+    kwargs, expected = request.param
+    platform = mock.Mock(_base_url="https://platform.invalid", _project_name="lab")
+    monkeypatch.setattr(client, "_get_instance", lambda: platform)
+    gateway = Client(
+        "gateway.invalid",
+        9443,
+        "lab",
+        "fixture-token",
+        scheme="https",
+        hostname_verification="true",
+        trust_store_path="/fixture/cluster-ca.pem",
+        **kwargs,
+    )
+    monkeypatch.setattr(client.istio, "_get_instance", lambda: gateway)
+    return gateway, expected
+
+
+OPENAI_STREAM = 'data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n'
+BODY_FIELD = {"message_field_name": "q", "message_field_in": "body"}
+
+
+@pytest.mark.parametrize(
+    ("contract", "payload", "reply", "expected"),
+    [
+        (
+            {"protocol": "simple", "path": "/ask", **BODY_FIELD},
+            {"prompt": "hello"},
+            "Accepted\r\nNext step\n",
+            "Accepted\r\nNext step\n",
+        ),
+        (
+            {"protocol": "generic", "path": "/ask", **BODY_FIELD},
+            {"prompt": "hello"},
+            '{"answer": "accepted"}',
+            {"answer": "accepted"},
+        ),
+        (
+            {"protocol": "openai", "path": "/ask"},
+            {"prompt": "hello", "stream": True},
+            OPENAI_STREAM,
+            OPENAI_STREAM,
+        ),
+    ],
+    ids=["simple", "generic", "openai"],
+)
+def test_query_returns_mapped_text_and_openai_event_streams(
+    mock_project, monkeypatch, contract, payload, reply, expected, discovered_gateway
+):
+    _serve_agent(mock_project, monkeypatch, contract, namespace="demo")
+    gateway, _ = discovered_gateway
+    sent = []
+
+    def respond(prepared, **options):
+        sent.append(prepared)
+        response = requests.Response()
+        response.status_code = 200
+        response._content = reply.encode()
+        response._content_consumed = True
+        return response
+
+    monkeypatch.setattr(gateway._session, "send", respond)
+    result = CliRunner().invoke(
+        cli, ["agent", "query", "helpdesk", "--data", json.dumps(payload), "--json"]
+    )
+    assert result.exit_code == 0, result.output
+    assert len(sent) == 1
+    assert json.loads(result.stdout) == expected

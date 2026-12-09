@@ -215,6 +215,106 @@ class TestWhenTheJudgeMisbehaves:
         assert result.passed is None
         assert "rate limited" in result.reason
 
+    def test_a_reply_with_no_scores_is_asked_for_again(self):
+        # the flake this covers: one prose reply, then a proper one on a rerun
+        from hopsworks_agents.eval.judge_config import _parse_judge_config
+
+        replies = iter(["I think the answer is fine.", GOOD])
+        asked = []
+
+        def complete(prompt):
+            asked.append(prompt)
+            return next(replies)
+
+        evaluator = LlmJudgeEvaluator(
+            complete, _parse_judge_config({"type": "llm_judge"})
+        )
+        result = evaluator._grade(task(), trial(), None)
+
+        assert len(asked) == 2
+        assert result.passed is True
+        assert result.ungradable is False
+
+    def test_an_empty_scorecard_is_asked_for_again_not_taken_as_an_answer(self):
+        # {"scores": {}} is a dict too: stopping on it dropped the judge from the
+        # verdict, and a passing deterministic check then passed the trial
+        from hopsworks_agents.eval.judge_config import _parse_judge_config
+
+        replies = iter(["prose", '{"scores": {}}', GOOD])
+        asked = []
+
+        def complete(prompt):
+            asked.append(prompt)
+            return next(replies)
+
+        evaluator = LlmJudgeEvaluator(
+            complete, _parse_judge_config({"type": "llm_judge"})
+        )
+        result = evaluator._grade(task(), trial(), None)
+
+        assert len(asked) == 3
+        assert result.passed is True
+        assert result.ungradable is False
+
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            '{"scores": {}}',
+            '{"scores": {"overall": null}}',
+            '{"scores": {"overall": "high"}}',
+            '{"scores": {"overall": true}}',
+            '{"scores": {"other": 5}}',
+            # float() takes these words, and infinity clamped to full marks
+            '{"scores": {"overall": "Infinity"}}',
+            '{"scores": {"overall": "-inf"}}',
+            '{"scores": {"overall": "nan"}}',
+            '{"scores": {"overall": Infinity}}',
+            # an integer too large for a float raises OverflowError, not ValueError
+            '{"scores": {"overall": 1' + "0" * 400 + "}}",
+        ],
+    )
+    def test_a_scorecard_never_completed_is_the_judges_error(self, reply):
+        # marked skipped, which is what makes the runner call the trial
+        # EVALUATOR_ERROR instead of grading on the checks that are left
+        from hopsworks_agents.eval.evaluators import SKIPPED
+        from hopsworks_agents.eval.judges import JUDGE_ATTEMPTS
+
+        asked = []
+
+        def complete(prompt):
+            asked.append(prompt)
+            return reply
+
+        from hopsworks_agents.eval.judge_config import _parse_judge_config
+
+        evaluator = LlmJudgeEvaluator(
+            complete, _parse_judge_config({"type": "llm_judge"})
+        )
+        result = evaluator._grade(task(), trial(), None)
+
+        assert len(asked) == JUDGE_ATTEMPTS
+        assert result.ungradable is True
+        assert result.assertions[SKIPPED] is True
+
+    def test_a_judge_that_never_scores_is_given_up_after_the_attempts(self):
+        from hopsworks_agents.eval.judge_config import _parse_judge_config
+        from hopsworks_agents.eval.judges import JUDGE_ATTEMPTS
+
+        asked = []
+
+        def complete(prompt):
+            asked.append(prompt)
+            return "no json here"
+
+        evaluator = LlmJudgeEvaluator(
+            complete, _parse_judge_config({"type": "llm_judge"})
+        )
+        result = evaluator._grade(task(), trial(), None)
+
+        assert len(asked) == JUDGE_ATTEMPTS
+        assert result.ungradable is True
+        assert "per-criterion scores" in result.reason
+
     def test_unparseable_output_is_ungradable(self):
         result = judge("I think it was pretty good actually")._grade(
             task(), trial(), None

@@ -32,7 +32,11 @@ class StorageConnectorApi:
         "hsfs.storage_connector.StorageConnector", fallback_return=None
     )
     def _get_response(
-        self, feature_store_id: int, name: str, with_mandatory_tags: bool = False
+        self,
+        feature_store_id: int,
+        name: str,
+        with_mandatory_tags: bool = False,
+        temporary_credentials: bool = True,
     ) -> dict[str, Any] | None:
         """Returning response dict, or None if the connector is not found.
 
@@ -40,6 +44,7 @@ class StorageConnectorApi:
             feature_store_id: The feature store the connector belongs to.
             name: The connector name.
             with_mandatory_tags: Whether the response carries the mandatory tags the connector lacks, which costs the backend extra queries.
+            temporary_credentials: Whether the backend vends credentials for the connector, assuming its IAM role, which fails for a user who may not assume it.
         """
         _client = client._get_instance()
         path_params = [
@@ -50,7 +55,7 @@ class StorageConnectorApi:
             "storageconnectors",
             name,
         ]
-        query_params = {"temporaryCredentials": True}
+        query_params = {"temporaryCredentials": True} if temporary_credentials else {}
         if with_mandatory_tags:
             query_params["expand"] = "mandatorytags"
 
@@ -237,10 +242,10 @@ class StorageConnectorApi:
         ]
         return _client._send_request("GET", path_params)
 
-    def _mail_path(
+    def _sync_path(
         self, feature_store_id: int, name: str, service: str, *rest: str
     ) -> list:
-        """REST path of a mail data source's resources; `service` is `gmail` or `outlook`."""
+        """REST path of the resources of a data source that has sync jobs; `service` is `gmail`, `outlook` or `confluence`."""
         _client = client._get_instance()
         return [
             "project",
@@ -257,24 +262,43 @@ class StorageConnectorApi:
         self, feature_store_id: int, name: str, service: str
     ) -> dict[str, Any]:
         return client._get_instance()._send_request(
-            "POST", self._mail_path(feature_store_id, name, service, "token")
+            "POST", self._sync_path(feature_store_id, name, service, "token")
         )
 
     def _get_gmail_labels(
         self, feature_store_id: int, name: str
     ) -> list[dict[str, Any]]:
         return client._get_instance()._send_request(
-            "GET", self._mail_path(feature_store_id, name, "gmail", "labels")
+            "GET", self._sync_path(feature_store_id, name, "gmail", "labels")
         )
 
     def _get_outlook_folders(
         self, feature_store_id: int, name: str
     ) -> list[dict[str, Any]]:
         return client._get_instance()._send_request(
-            "GET", self._mail_path(feature_store_id, name, "outlook", "folders")
+            "GET", self._sync_path(feature_store_id, name, "outlook", "folders")
         )
 
-    def _put_mail_sync_job(
+    def _get_confluence_spaces(
+        self, feature_store_id: int, name: str, key: str | None, cursor: str | None
+    ) -> dict[str, Any]:
+        query_params = {
+            k: v for k, v in (("key", key), ("cursor", cursor)) if v is not None
+        }
+        return client._get_instance()._send_request(
+            "GET",
+            self._sync_path(feature_store_id, name, "confluence", "spaces"),
+            query_params=query_params,
+        )
+
+    def _get_confluence_access(
+        self, feature_store_id: int, name: str
+    ) -> dict[str, Any]:
+        return client._get_instance()._send_request(
+            "POST", self._sync_path(feature_store_id, name, "confluence", "token")
+        )
+
+    def _put_sync_job(
         self,
         feature_store_id: int,
         name: str,
@@ -284,31 +308,31 @@ class StorageConnectorApi:
     ) -> dict[str, Any]:
         return client._get_instance()._send_request(
             "PUT",
-            self._mail_path(feature_store_id, name, service, "sync", job_name),
+            self._sync_path(feature_store_id, name, service, "sync", job_name),
             headers={"content-type": "application/json"},
             data=json.dumps(sync_job),
         )
 
-    def _get_mail_sync_jobs(
+    def _get_sync_jobs(
         self, feature_store_id: int, name: str, service: str
     ) -> list[dict[str, Any]]:
         return client._get_instance()._send_request(
-            "GET", self._mail_path(feature_store_id, name, service, "sync")
+            "GET", self._sync_path(feature_store_id, name, service, "sync")
         )
 
-    def _get_mail_sync_job(
+    def _get_sync_job_config(
         self, feature_store_id: int, name: str, service: str, job_name: str
     ) -> dict[str, Any]:
         return client._get_instance()._send_request(
-            "GET", self._mail_path(feature_store_id, name, service, "sync", job_name)
+            "GET", self._sync_path(feature_store_id, name, service, "sync", job_name)
         )
 
-    def _delete_mail_sync_job(
+    def _delete_sync_job_config(
         self, feature_store_id: int, name: str, service: str, job_name: str
     ) -> None:
         client._get_instance()._send_request(
             "DELETE",
-            self._mail_path(feature_store_id, name, service, "sync", job_name),
+            self._sync_path(feature_store_id, name, service, "sync", job_name),
         )
 
     def _get_online_connector(

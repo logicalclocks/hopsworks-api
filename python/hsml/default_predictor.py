@@ -1207,11 +1207,11 @@ class DefaultPredict:
             # The writer uploads what it holds within what is left of the same
             # budget, then the commit job is asked to pick up what was uploaded
             # so a stopped deployment's rows reach the log.
-            drained = (
-                self._file_transport._close(max(0.0, deadline - time.monotonic()))
-                and drained
-            )
-            self._trigger_commit_job(max(0.0, deadline - time.monotonic()))
+            left = max(0.0, deadline - time.monotonic())
+            drained = self._file_transport._close(left) and drained
+            # Never more than the writer had: two clock reads can differ by a
+            # rounding error in either direction on a coarse clock (Windows).
+            self._trigger_commit_job(min(left, max(0.0, deadline - time.monotonic())))
         return drained
 
     def _trigger_commit_job(self, timeout: float) -> None:

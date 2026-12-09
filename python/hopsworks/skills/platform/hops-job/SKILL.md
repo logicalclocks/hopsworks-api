@@ -82,6 +82,9 @@ for Python, ingestion and agent jobs, `spark.executor.memory`,
 `spark.executor.instances`, ... for Spark, `workerMemory`, `workerGpus`, ... for
 Ray. `execution.resources` shows what a run was given.
 
+To choose the LLM the job's code gets from the project's LLM gateway, set the `llm` key of the config to `{"source": "PROJECT" | "SHARED" | "EXTERNAL", "id": ...}`, a model listed by `project.get_model_serving().get_llm_models()`; leave it out to follow the project default model.
+Inside the job, `project.get_model_serving().get_workload_llm_client()` returns an OpenAI client and the model name.
+
 Pick the environment for the job's role: `python-feature-pipeline` (feature
 pipelines), `pandas-training-pipeline` (training). Inference environments (e.g.
 `pandas-inference-pipeline`) are deployment-only and cannot run as jobs.
@@ -169,6 +172,10 @@ instead of skipping them; `--max-active-runs 1` (the default) keeps a slow run
 from overlapping the next. Write the program so a replayed or retried window is
 an upsert on the sink's primary key and event time, never a duplicate.
 
+In a scheduled or backfill run, `fg.read()` without `start_time` and `end_time` reads only the window from a feature group that has an event time, whether one variable is set or both.
+A program that needs the whole feature group, such as a lookup table or the full entity population, calls `fg.read(all_rows=True)` and never clears the variables.
+`all_rows=True` together with `start_time` or `end_time` raises.
+
 ## Continuous jobs
 
 A 24x7 program consuming a stream is a PySpark Structured Streaming job in
@@ -194,7 +201,7 @@ hops job history telco-churn-usage-stream      # the check is a RUNNING executio
 hops job stop telco-churn-usage-stream
 ```
 
-Hopsworks jobs have no restart policy. Whatever checks the system (`/hops verify`,
+Hopsworks jobs have no restart policy. Whatever checks the system (`/hops-build verify`,
 `/hops status`) looks for a running execution and, when there is none, reports it
 and starts it again with `hops job run`; the failure alert covers the time in
 between. A continuous job holds a driver and its executors for as long as it

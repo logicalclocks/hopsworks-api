@@ -41,6 +41,22 @@ Full dev install.
 `PYSPARK_SUBMIT_ARGS` set to include the Avro package.
 Timezone set to `UTC`.
 
+### Native Kafka Encoder
+
+Python 3.13.
+Builds with the latest stable Rust, fails on any crate in `rust/Cargo.lock` with a RustSec advisory (`cargo audit`), checks the formatting, lints and tests the Rust crate in `rust/` (hopsworks-native), builds it into the source tree as `hopsworks_common/_native`, and runs the Kafka insert tests with it.
+`tests/core/test_kafka_engine_native.py` compares the native encoding with the fastavro row loop of the same commit, so a change to `kafka_engine._encode_row` that the crate does not follow fails here.
+It also writes the same frames through hopsworks-native's producer and through confluent-kafka to librdkafka's mock cluster (`hopsworks_common._native._MockCluster`) and compares the records each partition holds.
+`tests/core/test_vector_server_native.py` compares native feature vector reads with the Python REST engine's, every return type, against a stand-in server answering with rows the RonDB REST server returned for a feature of every type it serves (`tests/fixtures/rdrs_feature_vector_fixtures.json`).
+Every other job runs without hopsworks-native, and `tests/conftest.py` sets `HOPSWORKS_DISABLE_NATIVE` for every test but the native ones.
+
+```bash
+cargo test --manifest-path rust/Cargo.toml
+cargo build --release --manifest-path rust/Cargo.toml --features python,pyo3/extension-module
+cp rust/target/release/libhopsworks_native.so python/hopsworks_common/_native.abi3.so
+uv run --project python pytest python/tests/core/test_kafka_engine_native.py python/tests/core/test_vector_server_native.py
+```
+
 ### Unit Tests — No Optional Dependencies
 
 Python 3.10.

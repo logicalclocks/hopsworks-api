@@ -1,13 +1,13 @@
 ---
 name: hops-data-sources
-description: Mount or ingest a table from a supported datasource. Mount tables from a datasource as an external feature group or ingest data into a new feature group using DLTHub. Auto-invoke when user works with external data (Snowflake, BigQuery, Redshift, S3, ADLS, GCS, JDBC, SQL, Databricks Unity Catalog, Postgres, MySQL, Oracle, ClickHouse, Teradata, SQL Server, SAP, MongoDB, Elasticsearch, another Hopsworks cluster, CRM, REST APIs, Gmail) or copies files from SharePoint, S3, GCS, ADLS, an SFTP server or a Google Drive folder into a dataset. For searching copied emails use hops-email-search; for searching copied files use hops-files-search.
+description: Mount or ingest a table from a supported datasource. Mount tables from a datasource as an external feature group or ingest data into a new feature group using DLTHub. Auto-invoke when user works with external data (Snowflake, BigQuery, Redshift, S3, ADLS, GCS, JDBC, SQL, Databricks Unity Catalog, Postgres, MySQL, Oracle, ClickHouse, Teradata, SQL Server, SAP, MongoDB, Elasticsearch, another Hopsworks cluster, CRM, REST APIs, Gmail, Outlook, Confluence) or copies files from SharePoint, S3, GCS, ADLS, an SFTP server or a Google Drive folder into a dataset. For searching copied emails use hops-email-search; for searching copied Confluence pages use hops-confluence-search; for searching copied files use hops-files-search.
 ---
 
 Prefer the `hops` CLI for mounting or ingesting external tables from a datasource. Use the `hopsworks` Python SDK if the CLI is unsuccessful.
 
 A secret option of `hops datasource create` (`--password`, `--api-key`, ...) takes the value itself, `-` to read it from stdin, or `account:NAME` to read your account variable `NAME`. Use `account:NAME` for a credential the user saved in their account (the Factory's forms do): the value goes to the data source without a shell, a file or a printout, and never through `$(...)` around a command that also prints, such as `hopsworks.login()`.
 
-Never ask the user for a password, token or key in the conversation, in a message or with AskUserQuestion: whatever is typed there reaches the model. In the Factory's chat, end your reply with a `hops-secret` block instead. It is a form: the secret as a hidden field, the plain settings that go with it (`fields`, never a secret) and, for a data source, a `test` command the form's Test button runs:
+Never ask the user for a password, token or key in the conversation, in a message or with AskUserQuestion (`ask_user` in GitHub Copilot): whatever is typed there reaches the model. In the Factory's chat, end your reply with a `hops-secret` block instead. It is a form: the secret as a hidden field, the plain settings that go with it (`fields`, never a secret) and, for a data source, a `test` command the form's Test button runs:
 
 ```hops-secret
 {"name": "CRM_PASSWORD", "label": "CRM password", "description": "Password of the hopsworks_reader user",
@@ -41,7 +41,7 @@ Use platform intelligence to (1) select the primary key and event_time columns a
 hops datasource infer-metadata <connector-name> <table> [--database <db>]
 ```
 
-If platform intelligence is not available to the project, the command exits with the reason: no LLM Gateway model is named for it, or the project cannot call that model on its LLM Gateway.
+If platform intelligence is not available to the project, the command exits with the reason: the cluster does not publish the LLM Gateway, the project has no default model it can call, or the gateway does not admit your role.
 Ask the cluster admin to change what the error names rather than guessing the metadata by hand.
 To find out first without calling the model, `hops datasource platform-intelligence` prints `enabled` or `disabled`.
 
@@ -668,7 +668,7 @@ Its credentials are write-only; code that calls Gmail itself asks for a short-li
 It is not browsed or mounted: a sync job upserts its emails into a Delta feature group named after the mailbox (`jane.doe@gmail.com` → `jane_doe_gmails`), partitioned by the `day` of the UTC receive time (an hourly job adds a file per run, and the first run after midnight compacts the finished day), and writes attachments as files whose paths the `attachments` column lists.
 
 ```bash
-hops datasource create gmail support_inbox --mailbox support@example.com --auth-type OAUTH --client-id CID --client-secret - --refresh-token - < secrets.txt
+hops datasource create gmail support_inbox --mailbox support@example.com --auth-type OAUTH --client-id CID --client-secret - < client_secret.txt   # HOPSWORKS_DS_GMAIL_REFRESH_TOKEN for the refresh token
 hops datasource labels support_inbox    # label ids and names: INBOX, SENT, Label_12 (receipts), ...
 hops datasource sync support_inbox --label INBOX --label SENT --start-date 2026-01-01 --schedule hourly
 hops datasource sync-jobs support_inbox
@@ -704,6 +704,32 @@ hops datasource sync support_outlook --label <inbox folder id> --start-date 2026
 
 Without `--label` (SDK `folders=[...]`), every folder but Deleted Items, Junk Email, Drafts and Outbox and the folders below them is copied; a chosen folder's subfolders need choosing too.
 A message keeps its key when moved between folders, but its `labels` keep the folder it was in when copied.
+
+## Mirror Confluence spaces into a feature group
+
+A `confluence` data source is a Confluence Cloud site, read with the email address and API token of an account (or a service account's scoped token), or a Confluence Data Center 7.9+ server, read with a personal access token.
+The token is write-only; set it up as [references/confluence-setup.md](references/confluence-setup.md) describes.
+It is not browsed or mounted: a sync job mirrors the current pages and blog posts of up to 50 spaces into a Delta feature group (default `<data source>_pages`), one row per page keyed by `page_id`, with the body as Markdown (`body`) and in Confluence's storage format (`body_storage`), and writes attachments as files whose paths the `attachments` column lists.
+
+```bash
+hops datasource create confluence eng_wiki --deployment CLOUD --url https://example.atlassian.net --username sync@example.com --token account:CONFLUENCE_TOKEN
+hops datasource spaces eng_wiki           # space keys the token can read
+hops datasource sync eng_wiki --space ENG --space OPS --schedule daily
+hops datasource sync-jobs eng_wiki
+```
+
+```python
+confluence = fs.get_data_source("eng_wiki").storage_connector
+job = confluence.sync(spaces=["ENG"], include_attachments=False, schedule="daily")
+pages = fs.get_feature_group("eng_wiki_pages", version=1)
+```
+
+The copy is a mirror of what the token can read: each run lists every page of the spaces, copies new and changed pages, and removes pages deleted, archived, restricted away from the token or moved out of the spaces.
+A run that cannot list a space fails and removes nothing, so a space the token lost keeps its last copy until it is taken out of the job.
+A label-only or attachment-only change does not change a page's version, so it arrives with the next full fetch, which an incremental run does on its own every 7 days (`--full-refresh-days`, SDK `full_refresh_days`); `--full-load` fetches every page on every run.
+The feature group and attachments path of a sync job cannot change; sync into a new feature group instead.
+Everyone who can read the feature group or the attachments directory reads every page the token could read, whatever page restrictions apply in Confluence, so pick a token limited to the spaces the project may see.
+To search the pages, use **hops-confluence-search**.
 
 ## Next Steps
 

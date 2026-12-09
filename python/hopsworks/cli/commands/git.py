@@ -53,6 +53,22 @@ def default_host(provider: str) -> str:
     return _DEFAULT_HOST[provider]
 
 
+def cluster_host(provider: str) -> str:
+    """The host a new registration defaults to: the cluster's GitHub host for GitHub, else the provider's public host.
+
+    Args:
+        provider: The provider label.
+
+    Returns:
+        The host.
+    """
+    if provider == "GitHub":
+        from hopsworks.cli import github_host
+
+        return github_host.host()
+    return default_host(provider)
+
+
 def provider_for_host(host: str) -> str | None:
     """Resolve the provider behind a Git host name.
 
@@ -62,7 +78,12 @@ def provider_for_host(host: str) -> str | None:
     Returns:
         The provider label for a well-known host, or None for a custom host.
     """
-    return _HOST_TO_PROVIDER.get((host or "").lower())
+    from hopsworks.cli import github_host
+
+    name = (host or "").lower()
+    if github_host.is_github(name):
+        return "GitHub"
+    return _HOST_TO_PROVIDER.get(name)
 
 
 def list_providers() -> list:
@@ -166,7 +187,10 @@ def list_cmd(ctx: click.Context) -> None:
     help="Personal access token. Prompted for (hidden) when not given; never "
     "logged or echoed.",
 )
-@click.option("--host", help="Provider host (default: the provider's public host).")
+@click.option(
+    "--host",
+    help="Provider host (default: the cluster's GitHub host for GitHub, else the provider's public host).",
+)
 @click.option(
     "--force",
     is_flag=True,
@@ -191,11 +215,11 @@ def set_cmd(
         provider: github, gitlab or bitbucket.
         username: Your username on the provider.
         token: The personal access token; prompted for when absent.
-        host: Provider host, defaulting to the provider's public host.
+        host: Provider host, defaulting to the cluster's GitHub host for GitHub, else the provider's public host.
         force: Replace an existing registration.
     """
     label = canonical_provider(provider)
-    host = (host or default_host(label)).strip()
+    host = (host or cluster_host(label)).strip()
     session.get_project(ctx)
     existing = find_provider(label, host)
     if existing and not force:
@@ -231,7 +255,10 @@ def set_cmd(
 
 @provider_group.command("delete")
 @click.option("--provider", default="github", show_default=True)
-@click.option("--host", help="Provider host (default: the provider's public host).")
+@click.option(
+    "--host",
+    help="Provider host (default: the cluster's GitHub host for GitHub, else the provider's public host).",
+)
 @click.pass_context
 def delete_cmd(ctx: click.Context, provider: str, host: str | None) -> None:
     """Remove a registered Git provider token.
@@ -239,10 +266,10 @@ def delete_cmd(ctx: click.Context, provider: str, host: str | None) -> None:
     Args:
         ctx: Click context.
         provider: github, gitlab or bitbucket.
-        host: Provider host, defaulting to the provider's public host.
+        host: Provider host, defaulting to the cluster's GitHub host for GitHub, else the provider's public host.
     """
     label = canonical_provider(provider)
-    host = (host or default_host(label)).strip()
+    host = (host or cluster_host(label)).strip()
     session.get_project(ctx)
     if not find_provider(label, host):
         raise click.ClickException(f"No {label} token registered for {host}.")

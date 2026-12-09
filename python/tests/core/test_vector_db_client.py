@@ -15,6 +15,8 @@
 #
 import copy
 import gc
+import logging
+import math
 import time
 import weakref
 from datetime import datetime
@@ -38,6 +40,7 @@ from opensearchpy.exceptions import (
     ConnectionError,
     NotFoundError,
     RequestError,
+    TransportError,
 )
 
 
@@ -476,6 +479,38 @@ class TestVectorDbClient:
     def test_check_filter_when_filter_is_not_logic_or_filter(self):
         with pytest.raises(FeatureStoreException):
             self.target._check_filter("f1 > 20", self.fg2)
+
+    @pytest.mark.parametrize("not_a_filter", [False, True])
+    def test_check_filter_refuses_a_comparison_that_gave_a_bool(self, not_a_filter):
+        # `fg.subject == "x"` on a feature named like a FeatureGroup attribute is a bool; False used to search unfiltered.
+        with pytest.raises(FeatureStoreException, match='fg\\["<name>"\\]'):
+            self.target._check_filter(not_a_filter, self.fg)
+
+    def test_find_neighbors_refuses_a_bool_filter(self):
+        with pytest.raises(FeatureStoreException, match="not a `Filter` or `Logic`"):
+            self.target._find_neighbors(
+                [1.0, 2.0, 3.0], feature=self.f2, k=5, filter=False
+            )
+        self.mock_os_wrapper._search.assert_not_called()
+
+    def test_an_expected_refusal_is_kept_out_of_the_opensearch_log(self, caplog):
+        # The records as opensearch-py's log_request_fail writes them.
+        opensearch_log = logging.getLogger("opensearch")
+        line = "%s %s [status:%s request:%.3fs]"
+        with caplog.at_level(logging.DEBUG, logger="opensearch"):
+            with vector_db_client._expecting_refusal():
+                opensearch_log.warning(line, "POST", "/i/_search", 400, 0.01)
+                opensearch_log.warning(line, "POST", "/i/_search", 503, 0.01)
+                opensearch_log.warning(line, "POST", "/i/_search", "N/A", 0.01)
+                opensearch_log.warning("Connection refused")
+            opensearch_log.warning(line, "POST", "/i/_search", 400, 0.02)
+
+        # Only the probe's own 400: a real fault during the probe, and a 400 outside it, stay.
+        assert "status:400 request:0.010s" not in caplog.text
+        assert "status:503" in caplog.text
+        assert "status:N/A" in caplog.text
+        assert "Connection refused" in caplog.text
+        assert "status:400 request:0.020s" in caplog.text
 
     def test_read_with_keys(self):
         actual = self.target._read(
@@ -1033,6 +1068,472 @@ class TestVectorDbClient:
         )
 
         assert result["f_ts"] == datetime(1970, 1, 1)
+
+    # region Search options
+
+    def _last_knn(self):
+        return self.mock_os_wrapper._search.call_args.kwargs["body"]["query"]["knn"][
+            "f2"
+        ]
+
+    def test_find_neighbors_without_search_options_sends_the_same_knn(self):
+        self.target._find_neighbors([1.0, 2.0, 3.0], feature=self.f2, k=5)
+
+        assert set(self._last_knn()) == {"vector", "k", "filter"}
+
+    def test_find_neighbors_ef_search_goes_in_method_parameters(self):
+        self.target._find_neighbors(
+            [1.0, 2.0, 3.0], feature=self.f2, k=5, ef_search=300
+        )
+
+        knn = self._last_knn()
+        assert knn["k"] == 5
+        assert knn["method_parameters"] == {"ef_search": 300}
+
+    @pytest.mark.parametrize("bound", ["max_distance", "min_score"])
+    def test_find_neighbors_radial_search_replaces_k(self, bound):
+        self.target._find_neighbors(
+            [1.0, 2.0, 3.0], feature=self.f2, k=50, **{bound: 0.5}
+        )
+
+        body = self.mock_os_wrapper._search.call_args.kwargs["body"]
+        knn = body["query"]["knn"]["f2"]
+        # OpenSearch takes exactly one of k, max_distance and min_score; k still caps the hits.
+        assert "k" not in knn
+        assert knn[bound] == 0.5
+        assert body["size"] == 50
+        assert knn["filter"] == {"bool": {"must": [{"exists": {"field": "f2"}}]}}
+
+    def test_find_neighbors_radial_search_is_not_retried_on_project_index(self, mocker):
+        # The k nearest of a project index are widened when filters drop some; a radial search has no k nearest.
+        mocker.patch.object(self.embedding_index, "_col_prefix", "1_")
+        self.mock_os_wrapper._get_field_mapping.return_value = self._field_mapping(
+            "1_f2", "faiss"
+        )
+        target = vector_db_client.VectorDbClient(self.fg.select_all())
+        self.mock_os_wrapper._search.return_value = {
+            "hits": {"hits": [{"_score": 1.0, "_source": {"1_f1": 4}}]}
+        }
+
+        target._find_neighbors([1.0, 2.0, 3.0], feature=self.f2, k=5, max_distance=2)
+
+        assert self.mock_os_wrapper._search.call_count == 1
+
+    def test_find_neighbors_with_ef_search_still_widens_on_project_index(self, mocker):
+        # The oversized k probe must come back as the k-too-large refusal, not as a refused search option.
+        mocker.patch.object(self.embedding_index, "_col_prefix", "1_")
+        mocker.patch.object(
+            vector_db_client.VectorDbClient, "_index_result_limit_k", {}
+        )
+        self.mock_os_wrapper._get_field_mapping.return_value = self._field_mapping(
+            "1_f2", "faiss"
+        )
+        target = vector_db_client.VectorDbClient(self.fg.select_all())
+        hits = {"hits": {"hits": [{"_score": 1.0, "_source": {"1_f1": 4}}]}}
+        bodies = []
+
+        def search(body, index, options):
+            bodies.append(copy.deepcopy(body))
+            if len(bodies) == 2:
+                refusal = VectorDatabaseException(
+                    VectorDatabaseException.REQUESTED_K_TOO_LARGE,
+                    "",
+                    {VectorDatabaseException.REQUESTED_K_TOO_LARGE_INFO_K: 10000},
+                )
+                refusal.__cause__ = self._opensearch_error(
+                    "illegal_argument_exception", "k is too large"
+                )
+                raise refusal
+            return hits
+
+        self.mock_os_wrapper._search.side_effect = search
+
+        target._find_neighbors([1.0, 2.0, 3.0], feature=self.f2, k=5, ef_search=64)
+
+        knns = [b["query"]["knn"]["1_f2"] for b in bodies]
+        assert [knn["k"] for knn in knns] == [5, 2**31 - 1, 15]
+        assert all(knn["method_parameters"] == {"ef_search": 64} for knn in knns)
+
+    @pytest.mark.parametrize(
+        "kwargs, expected",
+        [
+            ({"rescore": False}, False),
+            ({"rescore": True}, True),
+            ({"oversample_factor": 3.0}, {"oversample_factor": 3.0}),
+            ({"rescore": True, "oversample_factor": 2.0}, {"oversample_factor": 2.0}),
+        ],
+    )
+    def test_find_neighbors_rescore(self, kwargs, expected):
+        self.target._find_neighbors([1.0, 2.0, 3.0], feature=self.f2, k=5, **kwargs)
+
+        assert self._last_knn()["rescore"] == expected
+
+    @pytest.mark.parametrize(
+        "kwargs, message",
+        [
+            ({"max_distance": 1, "min_score": 0.5}, "not both"),
+            ({"max_distance": 1, "k": None}, "needs k"),
+            ({"ef_search": 0}, "ef_search must be at least 1"),
+            ({"oversample_factor": 0.5}, "oversample_factor must be at least 1"),
+            ({"oversample_factor": 2.0, "rescore": False}, "rescore=False"),
+            ({"exact": True, "ef_search": 100}, "ef_search"),
+            ({"exact": True, "oversample_factor": 2.0}, "oversample_factor"),
+            # OpenSearch refuses a rescore clause in a radial search, even rescore=False
+            ({"max_distance": 10, "rescore": False}, "max_distance or min_score"),
+            ({"min_score": 0.5, "rescore": True}, "max_distance or min_score"),
+            (
+                {"max_distance": 10, "oversample_factor": 2.0},
+                "max_distance or min_score",
+            ),
+        ],
+    )
+    def test_find_neighbors_refuses_search_options_opensearch_cannot_run(
+        self, kwargs, message
+    ):
+        kwargs = {"k": 5, **kwargs}
+        with pytest.raises(ValueError, match=message):
+            self.target._find_neighbors([1.0, 2.0, 3.0], feature=self.f2, **kwargs)
+
+        self.mock_os_wrapper._search.assert_not_called()
+
+    def test_find_neighbors_exact_scores_every_filtered_row(self):
+        self.target._find_neighbors(
+            [1.0, 2.0, 3.0], feature=self.f2, k=5, filter=self.f3 > 10, exact=True
+        )
+
+        body = self.mock_os_wrapper._search.call_args.kwargs["body"]
+        assert body["size"] == 5
+        assert "min_score" not in body
+        script_score = body["query"]["script_score"]
+        assert script_score["query"] == {
+            "bool": {
+                "filter": [
+                    {"exists": {"field": "f2"}},
+                    {"range": {"f3": {"gt": 10}}},
+                ]
+            }
+        }
+        assert script_score["script"] == {
+            "source": "knn_score",
+            "lang": "knn",
+            "params": {
+                "field": "f2",
+                "query_value": [1.0, 2.0, 3.0],
+                "space_type": "l2",
+            },
+        }
+
+    @pytest.mark.parametrize(
+        "similarity, space_type, max_distance, min_score",
+        [
+            # scores as OpenSearch 3.8 gives them: l2 1/(1+d), inner product 1-d below 0 and 1/(1+d) above
+            ("l2_norm", "l2", 0.89, 1 / 1.89),
+            ("dot_product", "innerproduct", -2.0, 3.0),
+            ("dot_product", "innerproduct", 3.0, 0.25),
+        ],
+    )
+    def test_find_neighbors_exact_turns_max_distance_into_min_score(
+        self, mocker, similarity, space_type, max_distance, min_score
+    ):
+        mocker.patch.object(
+            self.embedding_index.get_embedding("f2"),
+            "_similarity_function_type",
+            similarity,
+        )
+
+        self.target._find_neighbors(
+            [1.0, 2.0, 3.0],
+            feature=self.f2,
+            k=5,
+            max_distance=max_distance,
+            exact=True,
+        )
+
+        body = self.mock_os_wrapper._search.call_args.kwargs["body"]
+        assert body["min_score"] == pytest.approx(min_score)
+        assert (
+            body["query"]["script_score"]["script"]["params"]["space_type"]
+            == space_type
+        )
+
+    @pytest.mark.parametrize(
+        "max_distance, min_score", [(None, None), (1.0, 0.5), (0.0, 1.0), (2.0, 0.0)]
+    )
+    def test_find_neighbors_exact_cosine_scores_the_same_on_every_index(
+        self, mocker, max_distance, min_score
+    ):
+        # knn_score scores cosine by the version that created the index: 1 + cos before OpenSearch 2.19, (1 + cos) / 2 since.
+        # The Painless script gives (1 + cos) / 2 everywhere, so the distance d = 1 - cos bounds it at 1 - d / 2.
+        mocker.patch.object(
+            self.embedding_index.get_embedding("f2"),
+            "_similarity_function_type",
+            "cosine",
+        )
+
+        self.target._find_neighbors(
+            [1.0, 2.0, 3.0],
+            feature=self.f2,
+            k=5,
+            max_distance=max_distance,
+            exact=True,
+        )
+
+        body = self.mock_os_wrapper._search.call_args.kwargs["body"]
+        assert body.get("min_score") == (
+            None if min_score is None else pytest.approx(min_score)
+        )
+        script = body["query"]["script_score"]["script"]
+        assert script["lang"] == "painless"
+        assert (
+            "cosineSimilarity(params.query_value, doc[params.field])"
+            in script["source"]
+        )
+        assert script["params"] == {"field": "f2", "query_value": [1.0, 2.0, 3.0]}
+
+    @pytest.mark.parametrize("similarity", ["l2_norm", "cosine", "dot_product"])
+    def test_find_neighbors_exact_sends_a_float_query_vector(self, mocker, similarity):
+        # OpenSearch 1.3 cannot cast an integer component of the script's query vector to a double.
+        mocker.patch.object(
+            self.embedding_index.get_embedding("f2"),
+            "_similarity_function_type",
+            similarity,
+        )
+
+        self.target._find_neighbors([1, 2, 3], feature=self.f2, k=5, exact=True)
+
+        query_value = self.mock_os_wrapper._search.call_args.kwargs["body"]["query"][
+            "script_score"
+        ]["script"]["params"]["query_value"]
+        assert query_value == [1.0, 2.0, 3.0]
+        assert all(type(component) is float for component in query_value)
+
+    @pytest.mark.parametrize("exact", [True, False])
+    def test_find_neighbors_returns_a_zero_score_as_infinitely_far(self, exact):
+        # A vector opposite to the query scores 0 under cosine; it must not lose the other neighbors to a ZeroDivisionError.
+        self.mock_os_wrapper._search.return_value = {
+            "hits": {
+                "hits": [
+                    {"_score": 1.0, "_source": {"f1": 1}},
+                    {"_score": 0.0, "_source": {"f1": 2}},
+                ]
+            }
+        }
+
+        results = self.target._find_neighbors(
+            [1.0, 2.0, 3.0], feature=self.f2, k=2, exact=exact
+        )
+
+        assert [distance for distance, _ in results] == [0.0, math.inf]
+
+    def _typed(self, mocker, data_type, dimension, similarity="l2_norm"):
+        feature = self.embedding_index.get_embedding("f2")
+        mocker.patch.object(feature, "_data_type", data_type)
+        mocker.patch.object(feature, "_dimension", dimension)
+        mocker.patch.object(feature, "_similarity_function_type", similarity)
+
+    def test_find_neighbors_sends_a_byte_query_as_integers(self, mocker):
+        self._typed(mocker, "byte", 3)
+
+        self.target._find_neighbors([1.0, -128, 127], feature=self.f2, k=5)
+
+        vector = self._last_knn()["vector"]
+        assert vector == [1, -128, 127]
+        assert all(type(component) is int for component in vector)
+
+    @pytest.mark.parametrize(
+        "data_type, dimension, vector, message",
+        [
+            ("byte", 3, [1.5, 2, 3], "integers from -128 to 127"),
+            ("byte", 3, [200, 0, 0], "integers from -128 to 127"),
+            ("byte", 3, [1, 2], "3 components, got 2"),
+            # 16 bits are 2 components of 8
+            ("binary", 16, [1, 2, 3], "so 2 components, got 3"),
+            ("binary", 16, [255, 0], "integers from -128 to 127"),
+        ],
+    )
+    def test_find_neighbors_refuses_a_query_the_data_type_cannot_hold(
+        self, mocker, data_type, dimension, vector, message
+    ):
+        self._typed(
+            mocker,
+            data_type,
+            dimension,
+            "hamming" if data_type == "binary" else "l2_norm",
+        )
+
+        with pytest.raises(ValueError, match=message):
+            self.target._find_neighbors(vector, feature=self.f2, k=5)
+
+        self.mock_os_wrapper._search.assert_not_called()
+
+    def test_find_neighbors_refuses_a_radial_search_of_binary_vectors(self, mocker):
+        # OpenSearch: "Binary data type does not support radial search"
+        self._typed(mocker, "binary", 16, "hamming")
+
+        with pytest.raises(ValueError, match="search on binary vectors"):
+            self.target._find_neighbors([0, 0], feature=self.f2, k=5, max_distance=2)
+
+        self.mock_os_wrapper._search.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "mode, compression, refused",
+        [
+            # measured on OpenSearch 3.8: radial search only on full-precision or 16-bit vectors
+            (None, None, False),
+            (None, "2x", False),
+            ("on_disk", "2x", False),
+            (None, "8x", True),
+            (None, "32x", True),
+            ("on_disk", None, True),  # on_disk compresses 32x by default
+        ],
+    )
+    def test_find_neighbors_radial_on_quantized_vectors(
+        self, mocker, mode, compression, refused
+    ):
+        feature = self.embedding_index.get_embedding("f2")
+        mocker.patch.object(feature, "_mode", mode)
+        mocker.patch.object(feature, "_compression_level", compression)
+
+        if refused:
+            with pytest.raises(ValueError, match="exact=True"):
+                self.target._find_neighbors(
+                    [1.0, 2.0, 3.0], feature=self.f2, k=5, max_distance=2
+                )
+            self.mock_os_wrapper._search.assert_not_called()
+            # the exact search bounds its own scores, so it runs
+            self.target._find_neighbors(
+                [1.0, 2.0, 3.0], feature=self.f2, k=5, max_distance=2, exact=True
+            )
+        else:
+            self.target._find_neighbors(
+                [1.0, 2.0, 3.0], feature=self.f2, k=5, max_distance=2
+            )
+        self.mock_os_wrapper._search.assert_called_once()
+
+    def test_find_neighbors_exact_hamming_bounds_the_bit_distance(self, mocker):
+        # An exact search bounds its own scores, so it takes a bound on binary vectors; hamming scores 1 / (1 + bits).
+        self._typed(mocker, "binary", 16, "hamming")
+
+        self.target._find_neighbors(
+            [1, 0], feature=self.f2, k=5, exact=True, max_distance=3
+        )
+
+        body = self.mock_os_wrapper._search.call_args.kwargs["body"]
+        assert body["min_score"] == pytest.approx(0.25)
+        assert body["query"]["script_score"]["script"]["params"] == {
+            "field": "f2",
+            "query_value": [1.0, 0.0],
+            "space_type": "hamming",
+        }
+
+    def test_find_neighbors_exact_asks_for_every_shard(self):
+        self.target._find_neighbors([1.0, 2.0, 3.0], feature=self.f2, k=1, exact=True)
+
+        assert self.mock_os_wrapper._search.call_args.kwargs["params"] == {
+            "allow_partial_search_results": "false"
+        }
+
+    @pytest.mark.parametrize(
+        "response, message",
+        [
+            # what OpenSearch 3.8 answered with the primary of one of two shards unassigned: no failure, no error
+            (
+                {
+                    "_shards": {"total": 2, "successful": 1, "skipped": 0, "failed": 0},
+                    "timed_out": False,
+                },
+                "reached 1 of 2 shards",
+            ),
+            (
+                {
+                    "_shards": {"total": 2, "successful": 2, "skipped": 0, "failed": 0},
+                    "timed_out": True,
+                },
+                "timed out",
+            ),
+        ],
+    )
+    def test_find_neighbors_exact_refuses_an_incomplete_response(
+        self, response, message
+    ):
+        self.mock_os_wrapper._search.return_value = {
+            **response,
+            "hits": {"hits": [{"_score": 0.5, "_source": {"f1": 4004}}]},
+        }
+
+        with pytest.raises(FeatureStoreException, match=message):
+            self.target._find_neighbors(
+                [-1.0, 0.0, 0.0], feature=self.f2, k=1, exact=True
+            )
+
+    def test_find_neighbors_exact_explains_unavailable_shards(self, mocker):
+        # With allow_partial_search_results=false, OpenSearch refuses the search with a 503 instead.
+        client = MagicMock()
+        client.search.side_effect = TransportError(
+            503,
+            "search_phase_execution_exception",
+            {
+                "error": {
+                    "root_cause": [],
+                    "type": "search_phase_execution_exception",
+                    "reason": "Partial shards failure (1 shards unavailable)",
+                }
+            },
+        )
+        mocker.patch(
+            "hsfs.core.vector_db_client.OpenSearchClientSingleton",
+            return_value=ProjectOpenSearchClient(
+                client, feature_store_id=99, is_cluster_client=False
+            ),
+        )
+
+        with pytest.raises(FeatureStoreException, match="1 shards unavailable"):
+            self.target._find_neighbors(
+                [-1.0, 0.0, 0.0], feature=self.f2, k=1, exact=True
+            )
+
+        assert (
+            client.search.call_args.kwargs["params"]["allow_partial_search_results"]
+            == "false"
+        )
+
+    def test_find_neighbors_approximate_keeps_partial_results(self):
+        # Only the exact search is the reference that must be complete; the approximate one is unchanged.
+        self.mock_os_wrapper._search.return_value = {
+            "_shards": {"total": 2, "successful": 1, "skipped": 0, "failed": 0},
+            "hits": {"hits": [{"_score": 0.5, "_source": {"f1": 4}}]},
+        }
+
+        assert (
+            len(self.target._find_neighbors([1.0, 2.0, 3.0], feature=self.f2, k=1)) == 1
+        )
+        assert "params" not in self.mock_os_wrapper._search.call_args.kwargs
+
+    def test_find_neighbors_explains_a_search_option_opensearch_refuses(self, mocker):
+        client = MagicMock()
+        client.indices.get_field_mapping.return_value = self._field_mapping(
+            "f2", "faiss"
+        )
+        client.search.side_effect = self._opensearch_error(
+            "x_content_parse_exception", "[knn] unknown field [method_parameters]"
+        )
+        mocker.patch(
+            "hsfs.core.vector_db_client.OpenSearchClientSingleton",
+            return_value=ProjectOpenSearchClient(
+                client, feature_store_id=99, is_cluster_client=False
+            ),
+        )
+
+        with pytest.raises(FeatureStoreException) as e:
+            self.target._find_neighbors(
+                [1.0, 2.0, 3.0], feature=self.f2, k=2, ef_search=200
+            )
+
+        assert "ef_search" in str(e.value)
+        assert "[knn] unknown field [method_parameters]" in str(e.value)
+        assert "2.16" in str(e.value)
+
+    # endregion
 
 
 class TestBatchedEmbeddingReads:

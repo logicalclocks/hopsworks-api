@@ -1175,6 +1175,32 @@ class TestFeatureGroup:
         assert fg.stream is False
 
 
+def test_finalize_multi_part_insert_keeps_the_insert_when_the_flush_fails(mocker):
+    fg = feature_group.FeatureGroup(
+        name="test", version=1, featurestore_id=99, primary_key=[], partition_key=[]
+    )
+    fg._multi_part_insert = True
+    producer = mocker.Mock()
+    fg._kafka_producer = producer
+    fg._kafka_headers = {"projectId": b"1"}
+    flush = mocker.patch(
+        "hsfs.core.kafka_engine._flush_producer",
+        side_effect=[FeatureStoreException("Failed to deliver row"), None],
+    )
+
+    with pytest.raises(FeatureStoreException, match="Failed to deliver row"):
+        fg.finalize_multi_part_insert()
+
+    # A retry flushes the same producer, as confluent-kafka's flush did before.
+    assert fg._kafka_producer is producer
+    assert fg._multi_part_insert
+    fg.finalize_multi_part_insert()
+    assert flush.call_count == 2
+    assert fg._kafka_producer is None
+    assert fg._kafka_headers is None
+    assert not fg._multi_part_insert
+
+
 class TestExternalFeatureGroup:
     def test_from_response_json(self, backend_fixtures):
         # Arrange
@@ -1912,12 +1938,124 @@ class TestFeatureGroupExecuteOdts:
         )
 
 
+_START = "2026-01-01T00:00:00Z"
+_END = "2026-02-01T00:00:00Z"
+
+# Scheduled and backfill runs may set either variable alone, or both.
+_SCHEDULER_WINDOWS = [
+    pytest.param({"HOPS_START_TIME": _START}, (_START, None), id="start-only"),
+    pytest.param({"HOPS_END_TIME": _END}, (None, _END), id="end-only"),
+    pytest.param(
+        {"HOPS_START_TIME": _START, "HOPS_END_TIME": _END}, (_START, _END), id="both"
+    ),
+]
+
+_EXPLICIT_BOUNDS = [
+    pytest.param({"start_time": "2024-01-01"}, id="start_time"),
+    pytest.param({"end_time": "2024-01-31"}, id="end_time"),
+    pytest.param({"start_time": 0}, id="start_time-zero"),
+]
+
+
+def _set_scheduler_env(monkeypatch, env):
+    monkeypatch.delenv("HOPS_START_TIME", raising=False)
+    monkeypatch.delenv("HOPS_END_TIME", raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+
 class TestFeatureGroupRead:
     @pytest.fixture(autouse=True)
     def mock_has_deltalake(self, mocker):
         mocker.patch(
             "hsfs.feature_group.FeatureGroup._has_deltalake", return_value=True
         )
+
+    @staticmethod
+    def _fg_with_mock_query(mocker):
+        fg = feature_group.FeatureGroup(
+            name="test",
+            version=1,
+            featurestore_id=1,
+            featurestore_name="fs",
+            features=[feature.Feature("pk", primary=True), feature.Feature("ts")],
+            primary_key=["pk"],
+            partition_key=[],
+            event_time="ts",
+            time_travel_format="DELTA",
+        )
+        query = mock.MagicMock()
+        query.filter.return_value = query
+        query.limit.return_value = query
+        query.as_of.return_value = query
+        mocker.patch.object(fg, "select_all", return_value=query)
+        mocker.patch("hsfs.engine._get_instance")
+        build_filter = mocker.patch("hsfs.util._build_time_filter")
+        return fg, query, build_filter
+
+    @pytest.mark.parametrize("all_rows", [None, False])
+    @pytest.mark.parametrize(("env", "window"), _SCHEDULER_WINDOWS)
+    def test_read_applies_scheduler_window_unless_all_rows(
+        self, mocker, monkeypatch, env, window, all_rows
+    ):
+        _set_scheduler_env(monkeypatch, env)
+        fg, query, build_filter = self._fg_with_mock_query(mocker)
+
+        fg.read(all_rows=all_rows)
+
+        assert build_filter.call_args.args[1:] == window
+        query.filter.assert_called_once_with(build_filter.return_value)
+
+    @pytest.mark.parametrize(("env", "window"), _SCHEDULER_WINDOWS)
+    def test_read_all_rows_ignores_scheduler_window(
+        self, mocker, monkeypatch, env, window
+    ):
+        _set_scheduler_env(monkeypatch, env)
+        fg, query, build_filter = self._fg_with_mock_query(mocker)
+
+        fg.read(all_rows=True)
+
+        build_filter.assert_not_called()
+        query.filter.assert_not_called()
+        query.read.assert_called_once()
+
+    def test_read_all_rows_false_without_scheduler_env_reads_everything(
+        self, mocker, monkeypatch
+    ):
+        _set_scheduler_env(monkeypatch, {})
+        fg, query, _ = self._fg_with_mock_query(mocker)
+
+        fg.read(all_rows=False)
+
+        query.filter.assert_not_called()
+
+    @pytest.mark.parametrize("bounds", _EXPLICIT_BOUNDS)
+    def test_read_all_rows_with_explicit_bound_raises(self, mocker, bounds):
+        fg, query, _ = self._fg_with_mock_query(mocker)
+
+        with pytest.raises(FeatureStoreException, match="Cannot use all_rows=True"):
+            fg.read(all_rows=True, **bounds)
+        query.read.assert_not_called()
+
+    def test_read_all_rows_online_ignores_scheduler_window(self, mocker, monkeypatch):
+        _set_scheduler_env(monkeypatch, {"HOPS_START_TIME": _START})
+        fg, query, _ = self._fg_with_mock_query(mocker)
+
+        fg.read(online=True, all_rows=True)
+
+        query.filter.assert_not_called()
+        query.read.assert_called_once_with(True, "default", {})
+
+    def test_read_all_rows_keeps_wallclock_time_and_limit(self, mocker, monkeypatch):
+        _set_scheduler_env(monkeypatch, {"HOPS_START_TIME": _START})
+        fg, query, _ = self._fg_with_mock_query(mocker)
+        mocker.patch("hsfs.engine._get_type", return_value="spark")
+
+        fg.read(wallclock_time="2024-01-01", limit=5, all_rows=True)
+
+        query.as_of.assert_called_once_with("2024-01-01")
+        query.limit.assert_called_once_with(5)
+        query.filter.assert_not_called()
 
     def test_read_with_start_time_no_event_time_raises(self):
         # Arrange
@@ -2118,6 +2256,110 @@ class TestExternalFeatureGroupRead:
 
         fake_query.filter.assert_not_called()
         fake_query.read.assert_called_once()
+
+    @staticmethod
+    def _external_fg_with_mock_query(mocker, backend_fixtures, unity_catalog_df=None):
+        json = backend_fixtures["external_feature_group"]["get"]["response"]
+        fg = feature_group.ExternalFeatureGroup.from_response_json(json)
+        query = mock.MagicMock()
+        query.filter.return_value = query
+        query.limit.return_value = query
+        mocker.patch.object(fg, "select_all", return_value=query)
+        mocker.patch("hsfs.engine._get_type", return_value="spark")
+        mocker.patch("hsfs.engine._get_instance")
+        build_filter = mocker.patch("hsfs.util._build_time_filter")
+        read_unity_catalog = mocker.patch.object(
+            fg, "_maybe_read_unity_catalog_via_spark", return_value=unity_catalog_df
+        )
+        return fg, query, build_filter, read_unity_catalog
+
+    @pytest.mark.parametrize("all_rows", [None, False])
+    @pytest.mark.parametrize(("env", "window"), _SCHEDULER_WINDOWS)
+    def test_read_applies_scheduler_window_unless_all_rows(
+        self, mocker, monkeypatch, backend_fixtures, env, window, all_rows
+    ):
+        _set_scheduler_env(monkeypatch, env)
+        fg, query, build_filter, read_unity_catalog = self._external_fg_with_mock_query(
+            mocker, backend_fixtures
+        )
+
+        fg.read(all_rows=all_rows)
+
+        assert build_filter.call_args.args[1:] == window
+        query.filter.assert_called_once_with(build_filter.return_value)
+        read_unity_catalog.assert_not_called()
+
+    @pytest.mark.parametrize(("env", "window"), _SCHEDULER_WINDOWS)
+    def test_read_all_rows_ignores_scheduler_window(
+        self, mocker, monkeypatch, backend_fixtures, env, window
+    ):
+        _set_scheduler_env(monkeypatch, env)
+        fg, query, build_filter, _ = self._external_fg_with_mock_query(
+            mocker, backend_fixtures
+        )
+
+        fg.read(all_rows=True)
+
+        build_filter.assert_not_called()
+        query.filter.assert_not_called()
+        query.read.assert_called_once()
+
+    def test_read_all_rows_false_without_scheduler_env_reads_everything(
+        self, mocker, monkeypatch, backend_fixtures
+    ):
+        _set_scheduler_env(monkeypatch, {})
+        fg, query, _, _ = self._external_fg_with_mock_query(mocker, backend_fixtures)
+
+        fg.read(all_rows=False)
+
+        query.filter.assert_not_called()
+
+    def test_read_all_rows_online_ignores_scheduler_window(
+        self, mocker, monkeypatch, backend_fixtures
+    ):
+        _set_scheduler_env(monkeypatch, {"HOPS_START_TIME": _START})
+        fg, query, _, read_unity_catalog = self._external_fg_with_mock_query(
+            mocker, backend_fixtures
+        )
+
+        fg.read(online=True, all_rows=True)
+
+        query.filter.assert_not_called()
+        read_unity_catalog.assert_not_called()
+        query.read.assert_called_once_with(
+            dataframe_type="default", online=True, read_options={}
+        )
+
+    @pytest.mark.parametrize("bounds", _EXPLICIT_BOUNDS)
+    def test_read_all_rows_with_explicit_bound_raises(
+        self, mocker, backend_fixtures, bounds
+    ):
+        fg, query, _, read_unity_catalog = self._external_fg_with_mock_query(
+            mocker, backend_fixtures
+        )
+
+        with pytest.raises(FeatureStoreException, match="Cannot use all_rows=True"):
+            fg.read(all_rows=True, **bounds)
+        read_unity_catalog.assert_not_called()
+        query.read.assert_not_called()
+
+    def test_read_all_rows_reaches_unity_catalog_path_with_limit(
+        self, mocker, monkeypatch, backend_fixtures
+    ):
+        _set_scheduler_env(
+            monkeypatch, {"HOPS_START_TIME": _START, "HOPS_END_TIME": _END}
+        )
+        unity_catalog_df = mock.MagicMock()
+        fg, query, _, read_unity_catalog = self._external_fg_with_mock_query(
+            mocker, backend_fixtures, unity_catalog_df=unity_catalog_df
+        )
+
+        result = fg.read(limit=10, all_rows=True)
+
+        read_unity_catalog.assert_called_once_with(force_vended=False)
+        unity_catalog_df.limit.assert_called_once_with(10)
+        assert result is unity_catalog_df.limit.return_value
+        query.read.assert_not_called()
 
 
 def _fg_with_partitioned_by(

@@ -44,6 +44,7 @@ from hsfs.core import (
     statistics_engine,
     tags_api,
     training_dataset_engine,
+    training_snapshot,
     transformation_execution_dag,
     transformation_function_engine,
 )
@@ -53,6 +54,7 @@ from hsfs.core.feature_logging import (
     _materialization_cron,
     _transport,
 )
+from hsfs.engine import _pandas_export
 from hsfs.training_dataset_split import TrainingDatasetSplit
 
 
@@ -290,9 +292,12 @@ class FeatureViewEngine:
         Returns:
             List of training dataset features objects.
         """
-        # This is used to verify that the training dataset version actually exists, otherwise it raises an exception
         if training_dataset_version:
             self._get_training_dataset_metadata(feature_view, training_dataset_version)
+        return self._training_schema_for_version(feature_view, training_dataset_version)
+
+    def _training_schema_for_version(self, feature_view, training_dataset_version):
+        """Compute the output schema after the caller has resolved the training dataset."""
         if not feature_view.transformation_functions:
             # Return the features in the feature view if the no transformation functions in the feature view.
             return feature_view.features
@@ -390,6 +395,7 @@ class FeatureViewEngine:
         extra_filter=None,
         lookback=None,
         inference_spine=None,
+        training_data=False,
     ):
         extra_filter = self._normalize_extra_filter(extra_filter)
 
@@ -417,6 +423,7 @@ class FeatureViewEngine:
                 inference_helper_columns=inference_helper_columns,
                 training_helper_columns=training_helper_columns,
                 extra_filter=extra_filter,
+                training_data=training_data,
             )
             # Attach the lookback config to the Query so it rides on the wire as
             # `QueryDTO.lookback` (top-level). The backend resolves it against the
@@ -594,6 +601,7 @@ class FeatureViewEngine:
         transformation_context: dict[str, Any] = None,
         n_processes: int | None = None,
         spine_df=None,
+        selected_split=None,
     ):
         # check if provided td version has already existed.
         if training_dataset_version:
@@ -613,7 +621,17 @@ class FeatureViewEngine:
         # check splits
         if splits is None:
             splits = []
-        if len(splits) != len(td_updated.splits):
+        stored_splits = td_updated.splits
+        if selected_split is not None:
+            stored_splits = [
+                part for part in stored_splits if part.name == selected_split
+            ]
+            if not stored_splits:
+                raise ValueError(
+                    f"Training dataset version {td_updated.version} has no {selected_split!r} split."
+                )
+            splits = [selected_split]
+        elif len(splits) != len(stored_splits):
             if len(td_updated.splits) == 0:
                 method_name = "get_training_data"
             elif len(td_updated.splits) == 2:
@@ -631,7 +649,7 @@ class FeatureViewEngine:
         if td_updated.training_dataset_type != td_updated.IN_MEMORY:
             split_df = self._read_from_storage_connector(
                 td_updated,
-                td_updated.splits,
+                stored_splits,
                 read_options,
                 with_primary_keys=primary_keys,
                 # at this stage training dataset was already written and if there was any name clash it should have
@@ -678,8 +696,12 @@ class FeatureViewEngine:
                 spine=spine,
                 lookback=td_updated._lookback,
                 inference_spine=query_spine,
+                training_data=True,
             )
-            with contextlib.ExitStack() as stack:
+            with (
+                contextlib.ExitStack() as stack,
+                self._recreating(feature_view_obj, td_updated.version),
+            ):
                 if query_spine is not None:
                     stack.enter_context(self._staged_spine(query_spine))
                 split_df = engine._get_instance()._get_training_data(
@@ -697,9 +719,12 @@ class FeatureViewEngine:
             )
 
         # Set training dataset schema after training dataset has been generated
-        td_updated.schema = self._get_training_dataset_schema(
-            feature_view=feature_view_obj, training_dataset_version=td_updated.version
+        td_updated.schema = self._training_schema_for_version(
+            feature_view_obj, td_updated.version
         )
+        parquet_read = _pandas_export._enabled.get()
+        if parquet_read is not None:
+            parquet_read.training_schema = td_updated.schema
 
         # Updating labels based if transformation functions are attached to the feature view.
         labels = (
@@ -710,11 +735,12 @@ class FeatureViewEngine:
 
         # split df into features and labels df
         if td_updated.splits:
-            for split in td_updated.splits:
-                split_name = split.name
+            for split_name in splits:
                 split_df[split_name] = engine._get_instance()._split_labels(
                     split_df[split_name], labels, dataframe_type
                 )
+            if selected_split is not None:
+                return td_updated, split_df[selected_split]
             feature_dfs = []
             label_dfs = []
             for split in splits:
@@ -983,6 +1009,7 @@ class FeatureViewEngine:
             spine=spine,
             lookback=getattr(training_dataset_obj, "_lookback", None),
             inference_spine=materialisation_spine,
+            training_data=True,
         )
 
         # for spark job
@@ -990,7 +1017,10 @@ class FeatureViewEngine:
         user_write_options["primary_keys"] = primary_keys
         user_write_options["event_time"] = event_time
 
-        with contextlib.ExitStack() as stack:
+        with (
+            contextlib.ExitStack() as stack,
+            self._recreating(feature_view_obj, training_dataset_obj.version),
+        ):
             if materialisation_spine is not None:
                 # The job reads the spine after this call returns, so the file outlives the
                 # request and the backend sweeper reclaims it rather than this finally block.
@@ -1087,9 +1117,27 @@ class FeatureViewEngine:
         return [super(td.__class__, td) for td in tds]
 
     def _create_training_data_metadata(self, feature_view_obj, training_dataset_obj):
-        return self._feature_view_api._create_training_dataset(
+        created = self._feature_view_api._create_training_dataset(
             feature_view_obj.name, feature_view_obj.version, training_dataset_obj
         )
+        if created.reproducible is False:
+            warnings.warn(
+                f"Training dataset version {created.version} cannot be re-created exactly: "
+                + " ".join(created.not_reproducible_reasons or []),
+                stacklevel=3,
+            )
+        return created
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _recreating(feature_view_obj, training_dataset_version):
+        """Report a removed snapshot as the training dataset version it stops from being re-created."""
+        try:
+            yield
+        except training_snapshot.MissingSnapshotError as e:
+            raise training_snapshot._for_training_dataset(
+                e, feature_view_obj, training_dataset_version
+            ) from e
 
     def _delete_training_data(self, feature_view_obj, training_data_version=None):
         if training_data_version:

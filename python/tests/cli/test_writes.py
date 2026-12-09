@@ -16,7 +16,10 @@ from unittest import mock
 import pytest
 from click.testing import CliRunner
 from hopsworks.cli.main import cli
+from hsfs.builtin_transformations import min_max_scaler
 from hsfs.feature_view import FeatureView
+from hsfs.serving_key import ServingKey
+from hsfs.transformation_function import TransformationFunction
 
 
 # --- fg delete ------------------------------------------------------------
@@ -301,6 +304,14 @@ def test_fv_create_parses_joins(mock_project):
 def test_fv_get_parses_entry(mock_project):
     fs = mock_project.get_feature_store.return_value
     fv = mock.MagicMock()
+    fg = mock.Mock(id=1)
+    fg.get_feature.side_effect = lambda name: mock.Mock(
+        type={"id": "bigint", "region": "string"}[name]
+    )
+    fv.query.featuregroups = [fg]
+    fv.serving_keys = [
+        ServingKey(name, 0, feature_group=fg) for name in ("id", "region")
+    ]
     fv.get_feature_vector.return_value = [1, 2, 3]
     fs.get_feature_view.return_value = fv
     result = CliRunner().invoke(
@@ -445,15 +456,15 @@ def test_model_delete_requires_version(mock_project):
 
 def test_transformation_list(mock_project):
     fs = mock_project.get_feature_store.return_value
-    tf = mock.MagicMock()
-    tf.id, tf.version = 1, 2
-    udf = mock.MagicMock()
-    udf.function_name, udf.output_type = "min_max_scaler", float
-    tf.hopsworks_udf = udf
-    fs.get_transformation_functions.return_value = [tf]
+    fs.get_transformation_functions.return_value = [
+        TransformationFunction(
+            featurestore_id=fs.id, hopsworks_udf=min_max_scaler, version=2, id=1
+        )
+    ]
     result = CliRunner().invoke(cli, ["transformation", "list"])
     assert result.exit_code == 0, result.output
     assert "min_max_scaler" in result.output
+    assert "double" in result.output
 
 
 # --- transformation create (file parsing) ----------------------------------

@@ -38,6 +38,80 @@ def datasource_group() -> None:
     """Data source (storage connector) commands."""
 
 
+def _data_source(ctx: click.Context, name: str) -> Any:
+    """The data source of the current feature store called *name*.
+
+    The SDK answers a name it does not know with a data source that has no connector, so that is reported as not found too.
+    """
+    fs = session.get_feature_store(ctx)
+    try:
+        ds = fs.get_data_source(name)
+    except Exception as exc:  # noqa: BLE001
+        raise click.ClickException(f"Data source '{name}' not found: {exc}") from exc
+    if ds.storage_connector is None:
+        raise click.ClickException(f"Data source '{name}' not found.")
+    return ds
+
+
+def _table(
+    ds: Any, name: str, table: str, database: str | None, schema: str | None = None
+) -> Any:
+    """Resolve a table or object-store path in the data source.
+
+    BigQuery can read a fully qualified table directly, while listing enumerates every dataset in the project.
+    Resolve special names through the catalog so a wildcard or partition decorator cannot expand a literal table selection.
+    """
+    if (
+        database
+        and schema
+        and ds.storage_connector.type == "BIGQUERY"
+        and all(re.fullmatch(r"[\w-]+", part) for part in (database, schema, table))
+    ):
+        from hsfs.core.data_source import DataSource
+
+        return DataSource(
+            storage_connector=ds.storage_connector,
+            database=database,
+            group=schema,
+            table=table,
+        )
+    try:
+        tables = ds.get_tables(database=database) or []
+    except Exception as exc:  # noqa: BLE001
+        raise click.ClickException(f"Could not list tables: {exc}") from exc
+    matches = [t for t in tables if _is_table(t, table, schema)]
+    if not matches:
+        raise click.ClickException(
+            f"Table '{table}' not found in connector '{name}'"
+            + (f" / database '{database}'" if database else "")
+            + (f" / schema '{schema}'" if schema else "")
+        )
+    if len(matches) > 1:
+        names = ", ".join(sorted(_table_label(t) for t in matches))
+        files = any(getattr(t, "path", None) for t in matches)
+        hint = "Name one by its path." if files else "Choose one with --schema."
+        raise click.ClickException(
+            f"Several tables are named '{table}' in connector '{name}': {names}. {hint}"
+        )
+    return matches[0]
+
+
+def _is_table(listed: Any, table: str, schema: str | None) -> bool:
+    """Whether a listed table is *table*, by its name or, for a file in an object store, its path."""
+    named = table in (listed.table, getattr(listed, "path", None))
+    return named and (schema is None or getattr(listed, "group", None) == schema)
+
+
+def _table_label(listed: Any) -> str:
+    """A listed table as the user names it: a file by its path, a table by its database, schema and name."""
+    path = getattr(listed, "path", None)
+    if path:
+        return path
+    return ".".join(
+        part for part in (listed.database, listed.group, listed.table) if part
+    )
+
+
 @datasource_group.command("list")
 @click.pass_context
 def connector_list(ctx: click.Context) -> None:
@@ -82,13 +156,7 @@ def connector_info(ctx: click.Context, name: str) -> None:
         ctx: Click context.
         name: Connector name.
     """
-    fs = session.get_feature_store(ctx)
-    try:
-        ds = fs.get_data_source(name)
-    except Exception as exc:  # noqa: BLE001
-        raise click.ClickException(f"Connector '{name}' not found: {exc}") from exc
-
-    sc = getattr(ds, "storage_connector", ds)
+    sc = _data_source(ctx, name).storage_connector
     if output.JSON_MODE:
         to_dict = getattr(sc, "to_dict", None)
         payload = to_dict() if callable(to_dict) else _connector_to_dict(sc)
@@ -123,6 +191,13 @@ _INFO_FIELDS: dict[str, tuple[tuple[str, str], ...]] = {
         ("Folder ID", "folder_id"),
         ("Folder name", "folder_name"),
         ("Service account", "service_account_email"),
+    ),
+    "CONFLUENCE": (
+        ("Deployment", "deployment"),
+        ("URL", "base_url"),
+        ("Username", "username"),
+        ("Cloud ID", "cloud_id"),
+        ("Credentials set", "credentials_set"),
     ),
 }
 
@@ -185,7 +260,7 @@ def _read_secret(
 ) -> str | None:
     """Resolve a secret option at parse time.
 
-    ``-`` reads one line from stdin, once per command since stdin is consumed.
+    ``-`` reads one line from stdin (the whole stream for a PEM private key).
     A required secret that was not given is prompted for without echo when
     stdin is a terminal, and is a missing option otherwise, so a script or an
     agent gets an error instead of a hang.
@@ -200,7 +275,11 @@ def _read_secret(
                 f"Only one secret can be read from stdin; {taken} already was.", ctx
             )
         ctx.meta[_STDIN_SECRET_KEY] = flag
-        value = sys.stdin.readline().rstrip("\r\n")
+        value = (
+            sys.stdin.read()
+            if param.name == "private_key"
+            else sys.stdin.readline().rstrip("\r\n")
+        )
         if not value:
             raise click.BadParameter("stdin was empty", ctx=ctx, param=param)
     # An empty value (``--password ""`` or an empty env var) is missing, not a secret.
@@ -371,7 +450,13 @@ def connector_create_s3(
 @click.argument("name")
 @click.option("--url", required=True, help="Snowflake account URL.")
 @click.option("--user", required=True, help="User name.")
-@_secret_option("snowflake", "--password", "Password.", required=True)
+@_secret_option("snowflake", "--password", "Password (alternative to --private-key).")
+@_secret_option(
+    "snowflake",
+    "--private-key",
+    "PEM private key for key-pair authentication. Use --private-key - < key.p8 to keep the key out of the process list.",
+)
+@_secret_option("snowflake", "--passphrase", "Passphrase for an encrypted private key.")
 @click.option("--database", required=True, help="Database name.")
 @click.option("--schema", "db_schema", required=True, help="Schema name.")
 @click.option("--warehouse", required=True, help="Warehouse name.")
@@ -383,7 +468,9 @@ def connector_create_snowflake(
     name: str,
     url: str,
     user: str,
-    password: str,
+    password: str | None,
+    private_key: str | None,
+    passphrase: str | None,
     database: str,
     db_schema: str,
     warehouse: str,
@@ -397,25 +484,40 @@ def connector_create_snowflake(
         name: Connector name.
         url: Snowflake account URL.
         user: User.
-        password: Password.
+        password: Password for password authentication.
+        private_key: PEM key for key-pair authentication.
+        passphrase: Optional passphrase for an encrypted key.
         database: Database.
         db_schema: Schema.
         warehouse: Warehouse.
         role: Optional role.
         description: Description.
     """
+    if password and private_key:
+        raise click.UsageError("Choose either --password or --private-key.")
+    if passphrase and not private_key:
+        raise click.UsageError("--passphrase requires --private-key.")
+    if not password and not private_key:
+        if not _interactive():
+            raise click.UsageError("Provide --password or --private-key.")
+        password = click.prompt("password", hide_input=True)
     body = {
         "type": "featurestoreSnowflakeConnectorDTO",
         "name": name,
         "storageConnectorType": "SNOWFLAKE",
         "url": url,
         "user": user,
-        "password": password,
         "database": database,
         "schema": db_schema,
         "warehouse": warehouse,
         "description": description,
     }
+    if private_key:
+        body["privateKey"] = private_key
+        if passphrase:
+            body["passphrase"] = passphrase
+    else:
+        body["password"] = password
     if role:
         body["role"] = role
     _create_connector(ctx, body)
@@ -730,6 +832,14 @@ def _check_outlook(v: dict[str, Any]) -> str | None:
     return _needs(v, "--auth-type CLIENT_CREDENTIALS", "--client-secret") or _refuses(
         v, "--auth-type CLIENT_CREDENTIALS", "--refresh-token"
     )
+
+
+def _check_confluence(v: dict[str, Any]) -> str | None:
+    if not (v.get(_dest("--url")) or "").lower().startswith("https://"):
+        return "--url takes the https:// URL of the Confluence site or server."
+    if v["deployment"] == "CLOUD":
+        return _needs(v, "--deployment CLOUD", "--username")
+    return _refuses(v, "--deployment DATA_CENTER", "--username")
 
 
 def _check_bigquery(v: dict[str, Any]) -> str | None:
@@ -1651,6 +1761,39 @@ _SPECS: dict[str, _Spec] = {
         ),
         check=_check_outlook,
     ),
+    "confluence": _Spec(
+        "featurestoreConfluenceConnectorDTO",
+        "CONFLUENCE",
+        "Register a Confluence Cloud site or Data Center server. Mirror its spaces into a feature group with `hops datasource sync`.",
+        (
+            _Opt(
+                "--deployment",
+                "deployment",
+                "CLOUD for a Confluence Cloud site, DATA_CENTER for a Confluence Data Center 7.9+ server.",
+                required=True,
+                choices=("CLOUD", "DATA_CENTER"),
+            ),
+            _Opt(
+                "--url",
+                "baseUrl",
+                "Site URL, e.g. https://example.atlassian.net, or the Data Center server URL with its context path.",
+                required=True,
+            ),
+            _Opt(
+                "--username",
+                "username",
+                "Email address of the Cloud account the API token belongs to; Cloud only.",
+            ),
+            _Opt(
+                "--token",
+                "token",
+                "API token (Cloud) or personal access token (Data Center).",
+                required=True,
+                secret=True,
+            ),
+        ),
+        check=_check_confluence,
+    ),
     "bigquery": _Spec(
         "featurestoreBigqueryConnectorDTO",
         "BIGQUERY",
@@ -1857,6 +2000,21 @@ def _option(opt: _Opt, connector: str) -> Callable[[Any], Any]:
     return click.option(opt.flag, required=opt.required, **kwargs)
 
 
+# The types the backend can test a connection of; it refuses the others as not yet supported.
+_TESTABLE_TYPES = {
+    "CONFLUENCE",
+    "ELASTICSEARCH",
+    "GMAIL",
+    "GOOGLE_DRIVE",
+    "HOPSWORKS",
+    "OUTLOOK",
+    "SFTP",
+    "SHAREPOINT",
+    "SQL",
+    "UNITY_CATALOG",
+}
+
+
 def _build_create_command(name: str, spec: _Spec) -> click.Command:
     """Build the ``create <name>`` command for one connector type."""
 
@@ -1864,7 +2022,7 @@ def _build_create_command(name: str, spec: _Spec) -> click.Command:
         ctx: click.Context,
         connector_name: str,
         description: str,
-        test: bool,
+        test: bool = False,
         **values: Any,
     ) -> None:
         problem = spec.check(values) if spec.check else None
@@ -1918,11 +2076,12 @@ def _build_create_command(name: str, spec: _Spec) -> click.Command:
     run.__doc__ = spec.summary
     cmd = click.pass_context(run)
     cmd = click.option("--description", default="", help="Free-form description.")(cmd)
-    cmd = click.option(
-        "--test",
-        is_flag=True,
-        help="Only test the connection; create nothing. Exits 1 when it fails.",
-    )(cmd)
+    if spec.connector_type in _TESTABLE_TYPES:
+        cmd = click.option(
+            "--test",
+            is_flag=True,
+            help="Only test the connection; create nothing. Exits 1 when it fails.",
+        )(cmd)
     for opt in reversed(spec.opts):
         cmd = _option(opt, name)(cmd)
     cmd = click.argument("connector_name", metavar="NAME")(cmd)
@@ -2049,12 +2208,7 @@ def _credential_arguments(
 
 
 def _provided_connector(ctx: click.Context, name: str) -> Any:
-    fs = session.get_feature_store(ctx)
-    try:
-        ds = fs.get_data_source(name)
-    except Exception as exc:  # noqa: BLE001
-        raise click.ClickException(f"Data source '{name}' not found: {exc}") from exc
-    sc = getattr(ds, "storage_connector", ds)
+    sc = _data_source(ctx, name).storage_connector
     mode = getattr(sc, "credentials_mode", None)
     if mode == "SHARED":
         raise click.ClickException(
@@ -2285,6 +2439,20 @@ def connector_delete(ctx: click.Context, name: str, yes: bool, keep_data: bool) 
                 f"Hopsworks {backend_version} cannot keep the data of the feature "
                 "groups of a deleted data source; it needs Hopsworks 5.3 or later."
             )
+    # The backend answers the delete of an unknown name as a success.
+    # The connector is read as the backend sends it, so that one of a type this client cannot read can still be deleted, and without credentials, which the delete does not need and a user may not be allowed to assume a role for.
+    from hsfs.core import storage_connector_api
+
+    try:
+        found = storage_connector_api.StorageConnectorApi()._get_response(
+            getattr(fs, "id", None), name, temporary_credentials=False
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise click.ClickException(
+            f"Could not look up data source '{name}': {exc}"
+        ) from exc
+    if found is None:
+        raise click.ClickException(f"Data source '{name}' not found.")
     if not yes and not output.JSON_MODE:
         kept = " Their offline data on it is kept." if keep_data else ""
         click.confirm(
@@ -2315,9 +2483,8 @@ def connector_databases(ctx: click.Context, name: str) -> None:
         ctx: Click context.
         name: Connector name.
     """
-    fs = session.get_feature_store(ctx)
+    ds = _data_source(ctx, name)
     try:
-        ds = fs.get_data_source(name)
         databases = ds.get_databases()
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Could not list databases: {exc}") from exc
@@ -2331,13 +2498,14 @@ def connector_databases(ctx: click.Context, name: str) -> None:
 @click.argument("name")
 @click.option(
     "--feature-group",
-    help="Feature group to upsert the emails into; defaults to one named after the mailbox, "
-    "e.g. jane_doe_gmails for jane.doe@gmail.com or jane_doe_outlooks for jane.doe@outlook.com.",
+    help="Feature group to upsert into; defaults to one named after the mailbox, "
+    "e.g. jane_doe_gmails for jane.doe@gmail.com or jane_doe_outlooks for jane.doe@outlook.com, "
+    "or <data source>_pages for Confluence.",
 )
 @click.option(
     "--attachments-path",
-    help="Directory inside a dataset for attachment files; defaults to Resources/gmail/<feature group> "
-    "or Resources/outlook/<feature group>.",
+    help="Directory inside a dataset for attachment files; defaults to Resources/gmail/<feature group>, "
+    "Resources/outlook/<feature group> or Resources/confluence/<feature group>.",
 )
 @click.option(
     "--query", help="Gmail search query, as typed in the Gmail search box; Gmail only."
@@ -2354,9 +2522,32 @@ def connector_databases(ctx: click.Context, name: str) -> None:
     type=click.Choice(["INCREMENTAL_TIMESTAMP", "FULL_LOAD"], case_sensitive=False),
     default="INCREMENTAL_TIMESTAMP",
     show_default=True,
-    help="INCREMENTAL_TIMESTAMP adds new messages; FULL_LOAD copies them all again and removes the rest.",
+    help="Gmail and Outlook: INCREMENTAL_TIMESTAMP adds new messages; FULL_LOAD copies them all again and removes the rest.",
 )
 @click.option("--start-date", help="Earliest receive time to copy, e.g. 2026-01-01.")
+@click.option(
+    "--space",
+    "spaces",
+    multiple=True,
+    help="Confluence space key to mirror, e.g. ENG; repeatable, up to 50. "
+    "'hops datasource spaces' lists them.",
+)
+@click.option(
+    "--no-blog-posts", is_flag=True, help="Confluence: copy pages only, not blog posts."
+)
+@click.option(
+    "--no-attachments", is_flag=True, help="Confluence: do not write attachment files."
+)
+@click.option(
+    "--full-load",
+    is_flag=True,
+    help="Confluence: fetch every page on every run instead of the changed ones.",
+)
+@click.option(
+    "--full-refresh-days",
+    type=click.IntRange(1, 90),
+    help="Confluence: days after which an incremental run fetches every page again; 7 by default.",
+)
 @click.option(
     "--schedule",
     type=click.Choice(["hourly", "daily"], case_sensitive=False),
@@ -2364,7 +2555,7 @@ def connector_databases(ctx: click.Context, name: str) -> None:
 )
 @click.option(
     "--job-name",
-    help="Job name; defaults to <data source>_gmail_sync or _outlook_sync.",
+    help="Job name; defaults to <data source>_gmail_sync, _outlook_sync or _confluence_sync.",
 )
 @click.option("--environment", help="Python environment for the job.")
 @click.option(
@@ -2380,46 +2571,102 @@ def connector_sync(
     labels: tuple[str, ...],
     strategy: str,
     start_date: str | None,
+    spaces: tuple[str, ...],
+    no_blog_posts: bool,
+    no_attachments: bool,
+    full_load: bool,
+    full_refresh_days: int | None,
     schedule: str | None,
     job_name: str | None,
     environment: str | None,
     start: bool,
 ) -> None:
-    """Create or update a job that copies a Gmail or Outlook data source into a Delta feature group.
+    """Create or update a job that copies a Gmail, Outlook or Confluence data source into a Delta feature group.
 
     Args:
         ctx: Click context.
-        name: Gmail or Outlook data source name.
+        name: Gmail, Outlook or Confluence data source name.
         feature_group: Feature group name.
         attachments_path: Directory for attachment files.
         query: Gmail search query.
         labels: Gmail label ids or Outlook folder ids; a message in any of them is copied.
-        strategy: INCREMENTAL_TIMESTAMP or FULL_LOAD.
+        strategy: INCREMENTAL_TIMESTAMP or FULL_LOAD, for Gmail and Outlook.
         start_date: Earliest receive time to copy.
+        spaces: Confluence space keys.
+        no_blog_posts: Leave Confluence blog posts out.
+        no_attachments: Write no Confluence attachment files.
+        full_load: Fetch every Confluence page on every run.
+        full_refresh_days: Days after which an incremental Confluence run fetches every page again.
         schedule: hourly or daily.
         job_name: Job name.
         environment: Python environment for the job.
         start: Start a run now when True.
     """
-    from hsfs.storage_connector import OutlookConnector
+    from hsfs.storage_connector import ConfluenceConnector, OutlookConnector
 
-    fs = session.get_feature_store(ctx)
+    confluence_flags = {
+        "--space": bool(spaces),
+        "--no-blog-posts": no_blog_posts,
+        "--no-attachments": no_attachments,
+        "--full-load": full_load,
+        "--full-refresh-days": full_refresh_days is not None,
+    }
+    mail_flags = {
+        "--query": bool(query),
+        "--label": bool(labels),
+        "--start-date": bool(start_date),
+        "--strategy": ctx.get_parameter_source("strategy")
+        is not ParameterSource.DEFAULT,
+    }
+    data_source = _data_source(ctx, name)
     try:
-        data_source = fs.get_data_source(name)
-        if isinstance(data_source.storage_connector, OutlookConnector):
+        connector = data_source.storage_connector
+        is_confluence = isinstance(connector, ConfluenceConnector)
+        refused = [
+            flag
+            for flag, given in (
+                mail_flags if is_confluence else confluence_flags
+            ).items()
+            if given
+        ]
+        if refused:
+            kind = "Gmail and Outlook" if is_confluence else "Confluence"
+            raise click.ClickException(
+                f"{', '.join(refused)} only applies to {kind} data sources"
+            )
+        if is_confluence:
+            if not spaces:
+                raise click.ClickException(
+                    "Choose the spaces to mirror with --space; 'hops datasource spaces' lists them"
+                )
+            selection = {
+                "spaces": list(spaces),
+                "include_blog_posts": not no_blog_posts,
+                "include_attachments": not no_attachments,
+                "sync_mode": "FULL_LOAD" if full_load else "INCREMENTAL",
+                "full_refresh_days": full_refresh_days or 7,
+            }
+        elif isinstance(connector, OutlookConnector):
             if query:
                 raise click.ClickException(
                     "--query is Gmail only; select Outlook messages with --label folder ids"
                 )
-            selection = {"folders": list(labels)}
+            selection = {
+                "folders": list(labels),
+                "loading_strategy": strategy.upper(),
+                "initial_value": start_date,
+            }
         else:
-            selection = {"query": query, "labels": list(labels)}
+            selection = {
+                "query": query,
+                "labels": list(labels),
+                "loading_strategy": strategy.upper(),
+                "initial_value": start_date,
+            }
         job = data_source.sync(
             feature_group_name=feature_group,
             attachments_path=attachments_path,
             **selection,
-            loading_strategy=strategy.upper(),
-            initial_value=start_date,
             schedule=schedule,
             job_name=job_name,
             environment=environment,
@@ -2439,6 +2686,36 @@ def connector_sync(
     )
 
 
+@datasource_group.command("spaces")
+@click.argument("name")
+@click.option("--key", help="A space key, to check that the token can read that space.")
+@click.pass_context
+def connector_spaces(ctx: click.Context, name: str, key: str | None) -> None:
+    """List the Confluence spaces a data source's token can read, which a sync can select.
+
+    Args:
+        ctx: Click context.
+        name: Confluence data source name.
+        key: Space key to look up.
+    """
+    from hsfs.storage_connector import ConfluenceConnector
+
+    sc = _data_source(ctx, name).storage_connector
+    if not isinstance(sc, ConfluenceConnector):
+        raise click.ClickException(f"{name} is not a Confluence data source")
+    try:
+        spaces = sc.get_spaces(key=key)
+    except Exception as exc:  # noqa: BLE001
+        raise click.ClickException(f"Could not list spaces: {exc}") from exc
+    if output.JSON_MODE:
+        output.print_json(spaces)
+        return
+    output.print_table(
+        ["KEY", "NAME", "TYPE"],
+        [[s.get("key"), s.get("name"), s.get("type")] for s in spaces],
+    )
+
+
 @datasource_group.command("labels")
 @click.argument("name")
 @click.pass_context
@@ -2449,9 +2726,8 @@ def connector_labels(ctx: click.Context, name: str) -> None:
         ctx: Click context.
         name: Gmail or Outlook data source name.
     """
-    fs = session.get_feature_store(ctx)
+    sc = _data_source(ctx, name).storage_connector
     try:
-        sc = fs.get_data_source(name).storage_connector
         lister = getattr(sc, "get_labels", None) or sc.get_folders
         labels = lister()
     except AttributeError as exc:
@@ -2470,19 +2746,18 @@ def connector_labels(ctx: click.Context, name: str) -> None:
 @click.argument("name")
 @click.pass_context
 def connector_sync_jobs(ctx: click.Context, name: str) -> None:
-    """List the sync jobs of a Gmail or Outlook data source.
+    """List the sync jobs of a Gmail, Outlook or Confluence data source.
 
     Args:
         ctx: Click context.
-        name: Gmail or Outlook data source name.
+        name: Gmail, Outlook or Confluence data source name.
     """
-    fs = session.get_feature_store(ctx)
+    sc = _data_source(ctx, name).storage_connector
     try:
-        sc = fs.get_data_source(name).storage_connector
         jobs = sc.list_sync_jobs()
     except AttributeError as exc:
         raise click.ClickException(
-            f"{name} is not a Gmail or Outlook data source"
+            f"{name} is not a Gmail, Outlook or Confluence data source"
         ) from exc
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Could not list sync jobs: {exc}") from exc
@@ -2493,7 +2768,7 @@ def connector_sync_jobs(ctx: click.Context, name: str) -> None:
                     "job": j.job_name,
                     "featureGroup": j.feature_group_name,
                     "attachments": j.path,
-                    "strategy": j.loading_strategy,
+                    "strategy": _sync_strategy(j),
                 }
                 for j in jobs
             ]
@@ -2501,8 +2776,13 @@ def connector_sync_jobs(ctx: click.Context, name: str) -> None:
         return
     output.print_table(
         ["JOB", "FEATURE GROUP", "ATTACHMENTS", "STRATEGY"],
-        [[j.job_name, j.feature_group_name, j.path, j.loading_strategy] for j in jobs],
+        [[j.job_name, j.feature_group_name, j.path, _sync_strategy(j)] for j in jobs],
     )
+
+
+def _sync_strategy(job: Any) -> str | None:
+    """A mail sync job's loading strategy, or a Confluence sync job's mode."""
+    return getattr(job, "loading_strategy", None) or getattr(job, "sync_mode", None)
 
 
 @datasource_group.command("tables")
@@ -2517,9 +2797,8 @@ def connector_tables(ctx: click.Context, name: str, database: str | None) -> Non
         name: Connector name.
         database: Database name.
     """
-    fs = session.get_feature_store(ctx)
+    ds = _data_source(ctx, name)
     try:
-        ds = fs.get_data_source(name)
         tables = ds.get_tables(database=database)
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Could not list tables: {exc}") from exc
@@ -2536,34 +2815,223 @@ def connector_tables(ctx: click.Context, name: str, database: str | None) -> Non
 
 @datasource_group.command("preview")
 @click.argument("name")
+@click.argument("table", required=False)
+@click.option("--database", help="Database the table lives in (connector-dependent).")
+@click.option(
+    "--schema",
+    help="Schema (on BigQuery, dataset) of the table, when several hold one by its name.",
+)
 @click.pass_context
-def connector_preview(ctx: click.Context, name: str) -> None:
-    """Fetch a small data preview through a connector.
+def connector_preview(
+    ctx: click.Context,
+    name: str,
+    table: str | None,
+    database: str | None,
+    schema: str | None,
+) -> None:
+    """Show the first rows of TABLE, or preview NAME using its saved configuration.
 
     Args:
         ctx: Click context.
-        name: Connector name.
+        name: Data source name.
+        table: Table to preview, as `hops datasource tables` lists it, or the path of a file in an object store.
+        database: Database that contains the table.
+        schema: Schema that contains the table.
     """
-    fs = session.get_feature_store(ctx)
+    if table is None and (database or schema):
+        raise click.UsageError("--database and --schema require a table name.")
+    source = _data_source(ctx, name)
+    if table is not None:
+        source = _table(source, name, table, database, schema)
     try:
-        ds = fs.get_data_source(name)
-        data = ds.get_data()
+        data = source.get_data()
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Preview failed: {exc}") from exc
-    if output.JSON_MODE:
-        to_dict = getattr(data, "to_dict", None)
-        output.print_json(to_dict() if callable(to_dict) else str(data))
+    if table is None:
+        # The original one-argument command exposes the SDK's preview representation.
+        if output.JSON_MODE:
+            to_dict = getattr(data, "to_dict", None)
+            output.print_json(to_dict() if callable(to_dict) else str(data))
+        else:
+            click.echo(str(data))
         return
-    click.echo(str(data))
+    features = data.features if data else []
+    # Each row holds its cells as {"value0": column, "value1": value}, in the order of the features.
+    rows = [row.get("values") or [] for row in _preview_rows(data)]
+    clashes = "; ".join(
+        " and ".join(repr(n) for n in names) for names in _same_json_keys(rows)
+    )
+    if output.JSON_MODE:
+        from hopsworks_common import util
+
+        if clashes:
+            raise click.ClickException(
+                f"Columns {clashes} have the same name in JSON rows; "
+                "preview without --json to see each."
+            )
+        records = []
+        for row in rows:
+            records.append(
+                {
+                    util._autofix_feature_name(cell["value0"]): cell["value1"]
+                    for cell in row
+                }
+            )
+        output.print_json(
+            {
+                "features": [{"name": f.name, "type": f.type} for f in features],
+                "rows": records,
+            }
+        )
+        return
+    if clashes:
+        output.warn(
+            f"Columns {clashes} have one feature name; a row that holds only some of them shows none."
+        )
+    output.print_table([f.name for f in features], _text_rows(features, rows))
+
+
+def _same_json_keys(rows: list[list[dict]]) -> list[list[str]]:
+    """The names of the columns that the rows would write under one JSON key.
+
+    The backend lowercases a column's name in the rows only, and the SDK also turns its spaces into underscores.
+    So columns such as `ID` and `id` are two cells of one name in a row.
+    A document store's rows each hold their own fields, so two rows can also each hold one of two such names.
+    """
+    from hopsworks_common import util
+
+    # Per key, the names of all rows, and the most names one row holds, repeats included.
+    distinct: dict[str, list[str]] = {}
+    widest: dict[str, list[str]] = {}
+    for row in rows:
+        in_row: dict[str, list[str]] = {}
+        for cell in row:
+            name = cell["value0"]
+            in_row.setdefault(util._autofix_feature_name(name), []).append(name)
+        for key, names in in_row.items():
+            known = distinct.setdefault(key, [])
+            known.extend(name for name in names if name not in known)
+            if len(names) > len(widest.get(key, [])):
+                widest[key] = names
+    clashes = [max(names, widest[key], key=len) for key, names in distinct.items()]
+    return [names for names in clashes if len(names) > 1]
+
+
+def _text_rows(features: list, rows: list[list[dict]]) -> list[list]:
+    """The rows' values under the features: by column name, since a document store's row lists only its own fields, in its own order."""
+    from hopsworks_common import util
+
+    names = [util._autofix_feature_name(f.name) for f in features]
+    return [
+        ["" if value is None else value for value in _row_values(row, names)]
+        for row in rows
+    ]
+
+
+# The inference endpoint's DataSourceInferenceController.formatPreview reads fewer rows for wider schemas.
+# truncateValue folds ASCII whitespace, trims U+0000 through U+0020 and clips at 120 UTF-16 code units.
+_INFERENCE_VALUE_CHARS = 120
+_INFERENCE_WHITESPACE = re.compile(r"\s+", re.ASCII)
+_INFERENCE_TRIM = "".join(map(chr, range(33)))
+
+
+def _preview_rows(data: Any) -> list:
+    """The preview rows of `data`, which the backend nests in an object of their own, {"preview": [rows]}."""
+    preview = data.preview if data else None
+    if isinstance(preview, dict):
+        preview = preview.get("preview")
+    return preview if isinstance(preview, list) else []
+
+
+def _cells(row: Any) -> list[dict]:
+    """The column and value pairs of a preview row."""
+    cells = row.get("values") if isinstance(row, dict) else None
+    if not isinstance(cells, list):
+        return []
+    return [cell if isinstance(cell, dict) else {} for cell in cells]
+
+
+def _row_values(cells: list[dict], names: list[str]) -> list:
+    """The value of each feature named in `names` in one row, None where the row has none.
+
+    Feature names are autofixed, as the cells' column names are not, so columns such as `customer id` and `customer_id` have one feature name.
+    Features that share a name take the cells of that name in order when the row holds one for each.
+    In a row that holds fewer, which feature a cell is of is unknown, and none of them takes it.
+    """
+    from collections import Counter
+
+    from hopsworks_common import util
+
+    by_name: dict[str, list] = {}
+    for cell in cells:
+        name = util._autofix_feature_name(str(cell.get("value0")))
+        by_name.setdefault(name, []).append(cell.get("value1"))
+    wanted = Counter(names)
+    known = {
+        name: iter(values)
+        for name, values in by_name.items()
+        if len(values) == wanted[name]
+    }
+    return [next(known[name]) if name in known else None for name in names]
+
+
+def _inference_value(value: Any) -> Any:
+    """Keep enough of a long cell for the server to produce the same prompt."""
+    if not isinstance(value, str) or len(value) <= _INFERENCE_VALUE_CHARS:
+        return value
+    # Trimming the prefix also removes an incomplete whitespace run at its end.
+    # Once more than 120 characters remain, no suffix can change the first 120.
+    end = _INFERENCE_VALUE_CHARS * 2
+    while True:
+        normalized = _INFERENCE_WHITESPACE.sub(" ", value[:end]).strip(_INFERENCE_TRIM)
+        if len(normalized) > _INFERENCE_VALUE_CHARS:
+            # This many code points retain at least the 120 UTF-16 units the server uses.
+            return normalized[:_INFERENCE_VALUE_CHARS] + "…"
+        if end >= len(value):
+            return normalized
+        end *= 2
+
+
+def _inference_preview(data: Any) -> Any:
+    """The preview to infer metadata from: the rows the inference endpoint reads, each with a cell per feature, in the order of the features.
+
+    The SDK takes the i-th cell of a row as the i-th feature's sample.
+    A document store's row holds only its own document's fields, in its own order, so the cells are matched to the features by name.
+    """
+    from hsfs.core.data_source_data import DataSourceData
+
+    features = data.features or []
+    names = [feature.name for feature in features]
+    row_limit = max(3, int(100 * 1.1 ** -len(features)))
+    rows = [
+        {
+            "values": [
+                {"value0": feature.column_name, "value1": _inference_value(value)}
+                for feature, value in zip(
+                    features, _row_values(_cells(row), names), strict=True
+                )
+            ]
+        }
+        for row in _preview_rows(data)[:row_limit]
+    ]
+    return DataSourceData(features=features, preview=rows)
 
 
 @datasource_group.command("infer-metadata")
 @click.argument("name")
 @click.argument("table")
 @click.option("--database", help="Database the table lives in (connector-dependent).")
+@click.option(
+    "--schema",
+    help="Schema (on BigQuery, dataset) of the table, when several hold one by its name.",
+)
 @click.pass_context
 def connector_infer_metadata(
-    ctx: click.Context, name: str, table: str, database: str | None
+    ctx: click.Context,
+    name: str,
+    table: str,
+    database: str | None,
+    schema: str | None,
 ) -> None:
     """Use platform intelligence to infer feature metadata for a table.
 
@@ -2576,27 +3044,19 @@ def connector_infer_metadata(
     Args:
         ctx: Click context.
         name: Connector name.
-        table: Table name to infer metadata for.
+        table: Table name to infer metadata for, or the path of a file in an object store.
         database: Database that contains the table.
+        schema: Schema that contains the table.
     """
     from hopsworks_common.client.exceptions import PlatformIntelligenceException
 
-    fs = session.get_feature_store(ctx)
+    match = _table(_data_source(ctx, name), name, table, database, schema)
     try:
-        ds = fs.get_data_source(name)
-        tables = ds.get_tables(database=database) or []
-    except Exception as exc:  # noqa: BLE001
-        raise click.ClickException(f"Could not list tables: {exc}") from exc
-
-    match = next((t for t in tables if getattr(t, "table", None) == table), None)
-    if match is None:
-        raise click.ClickException(
-            f"Table '{table}' not found in connector '{name}'"
-            + (f" / database '{database}'" if database else "")
+        data = match.get_data()
+        # With no data, the SDK fetches the preview again and says there is nothing to infer from.
+        inferred = match.infer_metadata(
+            preview_data=_inference_preview(data) if data is not None else None
         )
-
-    try:
-        inferred = match.infer_metadata()
     except PlatformIntelligenceException as exc:
         raise click.ClickException(str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
@@ -2658,13 +3118,7 @@ _FILES_SOURCE_TYPES = ("S3", "GCS", "ADLS", "SFTP", "GOOGLE_DRIVE")
 
 
 def _files_source(ctx: click.Context, name: str) -> Any:
-    fs = session.get_feature_store(ctx)
-    try:
-        sc = fs.get_data_source(name).storage_connector
-    except Exception as exc:  # noqa: BLE001
-        raise click.ClickException(f"Data source '{name}' not found: {exc}") from exc
-    if sc is None:
-        raise click.ClickException(f"Data source '{name}' not found.")
+    sc = _data_source(ctx, name).storage_connector
     if getattr(sc, "type", None) not in _FILES_SOURCE_TYPES:
         raise click.ClickException(
             f"Data source '{name}' is {getattr(sc, 'type', None)}, not S3, GCS, "
@@ -2869,13 +3323,7 @@ def connector_files_jobs(ctx: click.Context, name: str) -> None:
 
 
 def _sharepoint(ctx: click.Context, name: str) -> Any:
-    fs = session.get_feature_store(ctx)
-    try:
-        sc = fs.get_data_source(name).storage_connector
-    except Exception as exc:  # noqa: BLE001
-        raise click.ClickException(f"Data source '{name}' not found: {exc}") from exc
-    if sc is None:
-        raise click.ClickException(f"Data source '{name}' not found.")
+    sc = _data_source(ctx, name).storage_connector
     if getattr(sc, "type", None) != "SHAREPOINT":
         raise click.ClickException(
             f"Data source '{name}' is {getattr(sc, 'type', None)}, not SHAREPOINT."
@@ -3490,6 +3938,11 @@ def _create_connector(ctx: click.Context, body: dict[str, Any]) -> None:
             json_body=body,
         )
     except Exception as exc:  # noqa: BLE001
+        if "privateKey" in body and body.get("storageConnectorType") == "SNOWFLAKE":
+            # A server error may echo the submitted PEM or passphrase.
+            raise click.ClickException(
+                "Snowflake connector creation failed. Check the connection and key-pair settings."
+            ) from None
         raise click.ClickException(f"Create failed: {exc}") from exc
     # A cluster that predates S3-compatible storage drops the endpoint and creates an AWS data source.
     if body.get("endpoint") and not (stored or {}).get("endpoint"):

@@ -83,6 +83,7 @@ from hsfs.core import (
     job,
     job_api,
     kafka_engine,
+    seeded_split,
     statistics_api,
     storage_connector_api,
     training_dataset_api,
@@ -580,9 +581,16 @@ class Engine:
             return pd.read_csv(obj)
         if data_format.lower() == "tsv":
             return pd.read_csv(obj, sep="\t")
-        if data_format.lower() == "parquet" and isinstance(obj, StreamingBody):
-            return pd.read_parquet(BytesIO(obj.read()))
         if data_format.lower() == "parquet":
+            from hsfs.engine import _pandas_export
+
+            if isinstance(obj, StreamingBody):
+                obj = BytesIO(obj.read())
+            if _pandas_export._enabled.get():
+                import pyarrow.parquet as pq
+
+                table = pq.read_table(obj, use_pandas_metadata=True)
+                return table.to_pandas(types_mapper=_pandas_export._map_dtype)
             return pd.read_parquet(obj)
         raise TypeError(
             f"{data_format} training dataset format is not supported to read as pandas dataframe."
@@ -1293,6 +1301,56 @@ class Engine:
             f"The provided dataframe has type: {type(dataframe)}"
         )
 
+    @staticmethod
+    def _widen_integer_arrays(dataframe, names: set[str]):
+        """Turn the columns in `names` that are arrays of 8- or 16-bit integers into arrays of wider integers, and fixed-width arrays into lists."""
+        narrow = (pa.int8(), pa.int16(), pa.uint8(), pa.uint16())
+        if isinstance(dataframe, pd.DataFrame):
+            schema = pa.Schema.from_pandas(dataframe, preserve_index=False)
+            widened = {}
+            for column in dataframe.columns:
+                field_type = schema.field(column).type
+                if util._autofix_feature_name(column) not in names:
+                    continue
+                if pa.types.is_fixed_size_list(field_type):
+                    # A fixed-width Arrow list, which schema inference does not take, becomes a list.
+                    value_type = (
+                        pa.int32()
+                        if field_type.value_type in narrow
+                        else field_type.value_type
+                    )
+                    widened[column] = dataframe[column].astype(
+                        pd.ArrowDtype(pa.list_(value_type))
+                    )
+                elif pa.types.is_list(field_type) and field_type.value_type in narrow:
+                    widened[column] = dataframe[column].map(
+                        lambda vector: (
+                            None
+                            if vector is None
+                            else [int(component) for component in vector]
+                        )
+                    )
+            return dataframe.assign(**widened) if widened else dataframe
+        if HAS_POLARS and isinstance(dataframe, pl.DataFrame):
+            narrow_polars = (pl.Int8, pl.Int16, pl.UInt8, pl.UInt16)
+            columns = []
+            for column, dtype in dataframe.schema.items():
+                if util._autofix_feature_name(column) not in names or not isinstance(
+                    dtype, (pl.List, pl.Array)
+                ):
+                    continue
+                inner = pl.Int32 if dtype.inner in narrow_polars else dtype.inner
+                # A fixed-width pl.Array becomes an Arrow fixed-size list, which the schema conversion does not take.
+                expression = (
+                    pl.col(column).arr.to_list()
+                    if isinstance(dtype, pl.Array)
+                    else pl.col(column)
+                )
+                if isinstance(dtype, pl.Array) or inner != dtype.inner:
+                    columns.append(expression.cast(pl.List(inner)).alias(column))
+            return dataframe.with_columns(columns) if columns else dataframe
+        return dataframe
+
     def _parse_schema_feature_group(
         self,
         dataframe: pd.DataFrame | pl.DataFrame,
@@ -1609,15 +1667,27 @@ class Engine:
                 n_processes=n_processes,
             )
         df = query_obj.read(read_options=read_options, dataframe_type=dataframe_type)
-        # Statistics are always refit (training_dataset_version not passed): an
-        # in-memory training dataset retrieved by version is not consistent.
         return transformation_function_engine.TransformationFunctionEngine._fit_and_transform(
             training_dataset_obj,
             feature_view_obj,
             df,
             transformation_context=transformation_context,
             n_processes=n_processes,
+            training_dataset_version=self._statistics_version(
+                training_dataset_obj, training_dataset_version
+            ),
         )
+
+    @staticmethod
+    def _statistics_version(
+        training_dataset_obj: TrainingDataset, training_dataset_version: int | None
+    ) -> int | None:
+        """The version whose stored transformation statistics a read applies, or None to fit them on the rows read.
+
+        A reproducible version reads the rows it was created from, so the statistics stored with it still apply.
+        Any other version reads the current data and refits them.
+        """
+        return training_dataset_version if training_dataset_obj.reproducible else None
 
     def _split_labels(
         self,
@@ -1744,26 +1814,32 @@ class Engine:
             result_dfs = self._random_split(
                 query_obj.read(read_options=read_option, dataframe_type=dataframe_type),
                 training_dataset_obj,
+                identity=seeded_split._identity(feature_view_obj),
             )
 
-        # Statistics are always refit (training_dataset_version not passed): an
-        # in-memory training dataset retrieved by version is not consistent.
         return transformation_function_engine.TransformationFunctionEngine._fit_and_transform(
             training_dataset_obj,
             feature_view_obj,
             result_dfs,
             transformation_context=transformation_context,
             n_processes=n_processes,
+            training_dataset_version=self._statistics_version(
+                training_dataset_obj, training_dataset_version
+            ),
         )
 
     def _random_split(
         self,
         df: pd.DataFrame | pl.DataFrame,
         training_dataset_obj: TrainingDataset,
+        identity: list[tuple[str, str]] | None = None,
     ) -> dict[str, pd.DataFrame | pl.DataFrame]:
         split_column = f"_SPLIT_INDEX_{uuid.uuid1()}"
         result_dfs = {}
         splits = training_dataset_obj.splits
+        if training_dataset_obj.reproducibility_protocol:
+            # The backend lists splits in no fixed order, and each split's interval follows from the order.
+            splits = sorted(splits, key=lambda split: split.name)
         if (
             not math.isclose(
                 sum([split.percentage for split in splits]), 1
@@ -1775,16 +1851,23 @@ class Engine:
                 "Sum of split ratios should be 1 and each values should be in range (0, 1)"
             )
 
-        df_size = len(df)
-        groups = []
-        for i, split in enumerate(splits):
-            groups += [i] * int(df_size * split.percentage)
-        groups += [len(splits) - 1] * (df_size - len(groups))
-        # Honor the user-provided seed so random splits are reproducible across
-        # runs, mirroring the Spark engine (randomSplit(..., seed)). A private
-        # generator avoids touching the process-global random module; seed=None
-        # falls back to entropy seeding, preserving the previous behaviour.
-        random.Random(training_dataset_obj.seed).shuffle(groups)
+        if training_dataset_obj.reproducibility_protocol:
+            # A re-read puts the same rows in the same split whatever order the Query Service returns them in.
+            groups = seeded_split._assign(
+                df,
+                identity,
+                training_dataset_obj.seed,
+                [split.percentage for split in splits],
+            ).tolist()
+        else:
+            # A training dataset created before reproducible splits keeps its old split: the
+            # seed shuffles the split labels over the rows in read order.
+            df_size = len(df)
+            groups = []
+            for i, split in enumerate(splits):
+                groups += [i] * int(df_size * split.percentage)
+            groups += [len(splits) - 1] * (df_size - len(groups))
+            random.Random(training_dataset_obj.seed).shuffle(groups)
         if HAS_POLARS and (
             isinstance(df, (pl.DataFrame, pl.dataframe.frame.DataFrame))
         ):
@@ -1799,7 +1882,9 @@ class Engine:
             else:
                 split_df = df[df[split_column] == i].drop(split_column, axis=1)
             result_dfs[split.name] = split_df
-        return result_dfs
+        return {
+            split.name: result_dfs[split.name] for split in training_dataset_obj.splits
+        }
 
     def _time_series_split(
         self,
@@ -2252,6 +2337,26 @@ class Engine:
             debug_kafka=offline_write_options.get("debug_kafka", False),
         )
 
+    @staticmethod
+    def _produce_encoded_row_kafka(
+        feature_group: FeatureGroup | ExternalFeatureGroup,
+        producer: Any,
+        encoded_row: tuple[bytes, str],
+        headers: dict[str, bytes],
+        acked: Any,
+        offline_write_options: dict[str, Any],
+    ) -> None:
+        payload, key = encoded_row
+        kafka_engine._kafka_produce(
+            producer=producer,
+            key=key,
+            encoded_row=payload,
+            topic_name=feature_group._online_topic_name,
+            headers=headers,
+            acked=acked,
+            debug_kafka=offline_write_options.get("debug_kafka", False),
+        )
+
     def _write_dataframe_kafka(
         self,
         feature_group: FeatureGroup | ExternalFeatureGroup,
@@ -2310,38 +2415,69 @@ class Engine:
             )
         )
 
-        # loop over rows
-        for row, online_flag in zip(
-            self._iter_dataframe_rows(dataframe),
-            online_flags if online_flags is not None else itertools.repeat(None),
-            strict=False,
-        ):
-            # A row the online store has no use for goes to the offline table alone, so
-            # override the destination of the write for that row only.
-            # Rows that do belong online keep the headers of the write: they are the common
-            # case, and leaving the header out of them is what keeps the default insert cheap
-            # on the wire.
-            row_headers = headers
-            if online_flag is not None and not online_flag:
-                if storage == kafka_engine._STORAGE_ONLINE:
-                    # Online-only write — nobody would read the row, so do not produce it.
-                    continue
-                row_headers = offline_row_headers
-
-            self._produce_row_kafka(
-                feature_group,
+        encoded_rows = kafka_engine._prepare_native_rows(feature_group, dataframe)
+        if encoded_rows is not None and kafka_engine._is_native_producer(producer):
+            kafka_engine._produce_native_rows(
                 producer,
-                row,
-                row_headers,
-                feature_writers,
-                writer,
-                acked,
-                offline_write_options,
+                encoded_rows,
+                headers,
+                None
+                if storage == kafka_engine._STORAGE_ONLINE
+                else offline_row_headers,
+                online_flags,
+                progress_bar,
             )
+        else:
+            native_rows = (
+                None
+                if encoded_rows is None
+                else kafka_engine._encoded_row_pairs(encoded_rows)
+            )
+
+            # loop over rows
+            for row, online_flag in zip(
+                self._iter_dataframe_rows(dataframe)
+                if native_rows is None
+                else native_rows,
+                online_flags if online_flags is not None else itertools.repeat(None),
+                strict=False,
+            ):
+                # A row the online store has no use for goes to the offline table alone, so
+                # override the destination of the write for that row only.
+                # Rows that do belong online keep the headers of the write: they are the common
+                # case, and leaving the header out of them is what keeps the default insert cheap
+                # on the wire.
+                row_headers = headers
+                if online_flag is not None and not online_flag:
+                    if storage == kafka_engine._STORAGE_ONLINE:
+                        # Online-only write — nobody would read the row, so do not produce it.
+                        continue
+                    row_headers = offline_row_headers
+
+                if native_rows is None:
+                    self._produce_row_kafka(
+                        feature_group,
+                        producer,
+                        row,
+                        row_headers,
+                        feature_writers,
+                        writer,
+                        acked,
+                        offline_write_options,
+                    )
+                else:
+                    self._produce_encoded_row_kafka(
+                        feature_group,
+                        producer,
+                        row,
+                        row_headers,
+                        acked,
+                        offline_write_options,
+                    )
 
         # make sure producer blocks and everything is delivered
         if not feature_group._multi_part_insert:
-            producer.flush()
+            kafka_engine._flush_producer(producer, progress_bar)
             del producer
             progress_bar.close()
 
@@ -2392,26 +2528,47 @@ class Engine:
 
         row_headers = {**headers, "operation": b"delete"}
 
-        for row in self._iter_dataframe_rows(dataframe):
-            # Build the tombstone from the primary key only: null every non-key
-            # field and keep just the caller's primary-key values. Any other columns
-            # in `delete_df` are ignored for the online delete (OnlineFS deletes by
-            # primary key and discards the values), so a stale or unserializable
-            # non-key value cannot fail the tombstone after the offline delete has
-            # already committed.
-            row = {**fill_values, **{pk: row[pk] for pk in feature_group.primary_key}}
-            self._produce_row_kafka(
-                feature_group,
-                producer,
-                row,
-                row_headers,
-                feature_writers,
-                writer,
-                acked,
-                offline_write_options,
+        # Build the tombstone from the primary key only: null every non-key
+        # field and keep just the caller's primary-key values. Any other columns
+        # in `delete_df` are ignored for the online delete (OnlineFS deletes by
+        # primary key and discards the values), so a stale or unserializable
+        # non-key value cannot fail the tombstone after the offline delete has
+        # already committed.
+        encoded_rows = kafka_engine._prepare_native_rows(
+            feature_group, dataframe, primary_key_only=True
+        )
+        if encoded_rows is not None and kafka_engine._is_native_producer(producer):
+            kafka_engine._produce_native_rows(
+                producer, encoded_rows, row_headers, None, None, progress_bar
             )
+        elif encoded_rows is None:
+            for row in self._iter_dataframe_rows(dataframe):
+                row = {
+                    **fill_values,
+                    **{pk: row[pk] for pk in feature_group.primary_key},
+                }
+                self._produce_row_kafka(
+                    feature_group,
+                    producer,
+                    row,
+                    row_headers,
+                    feature_writers,
+                    writer,
+                    acked,
+                    offline_write_options,
+                )
+        else:
+            for encoded_row in kafka_engine._encoded_row_pairs(encoded_rows):
+                self._produce_encoded_row_kafka(
+                    feature_group,
+                    producer,
+                    encoded_row,
+                    row_headers,
+                    acked,
+                    offline_write_options,
+                )
 
-        producer.flush()
+        kafka_engine._flush_producer(producer, progress_bar)
         del producer
         if progress_bar is not None:
             progress_bar.close()

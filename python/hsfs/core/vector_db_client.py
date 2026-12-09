@@ -19,6 +19,8 @@ import base64
 import contextlib
 import json
 import logging
+import math
+import threading
 import time
 import weakref
 from datetime import datetime, timezone
@@ -44,6 +46,47 @@ if TYPE_CHECKING:
     from hsfs.feature import Feature
 
 _logger = logging.getLogger(__name__)
+
+
+# The threads whose next OpenSearch request is expected to be refused.
+_expecting_refusal_threads: set[int] = set()
+
+
+def _keep_log_record(record: logging.LogRecord) -> bool:
+    """Drop the OpenSearch client's warning of the 400 this thread expects, and nothing else.
+
+    opensearch-py logs a failed request as `"%s %s [status:%s request:%.3fs]"` with the status as the third argument.
+    Only that record with status 400 is the probe's refusal: a 503, a timeout or a failed connection during the probe is a real fault and stays in the log.
+    """
+    if threading.get_ident() not in _expecting_refusal_threads:
+        return True
+    args = record.args
+    return not (
+        record.levelno == logging.WARNING
+        and isinstance(args, tuple)
+        and len(args) >= 3
+        and args[2] == 400
+    )
+
+
+# The logger opensearch-py reports a failed request on, as a warning with the request line and status.
+logging.getLogger("opensearch").addFilter(_keep_log_record)
+
+
+@contextlib.contextmanager
+def _expecting_refusal():
+    """Keep a request that is meant to fail out of the log.
+
+    The probes for an index's result limits send a request that OpenSearch always answers with 400, and read the limit from the error.
+    The OpenSearch client logs every 400 as a warning, which reads as a fault in each process that searches the index: an agent deployment logged one at every start.
+    Only this thread's warnings of a 400 are dropped, and only while the probe runs.
+    """
+    thread = threading.get_ident()
+    _expecting_refusal_threads.add(thread)
+    try:
+        yield
+    finally:
+        _expecting_refusal_threads.discard(thread)
 
 
 class VectorDbClient:
@@ -137,7 +180,16 @@ class VectorDbClient:
         k=10,
         filter: Filter | Logic = None,
         options=None,
+        ef_search: int | None = None,
+        max_distance: float | None = None,
+        min_score: float | None = None,
+        rescore: bool | None = None,
+        oversample_factor: float | None = None,
+        exact: bool = False,
     ):
+        self._check_search_options(
+            k, ef_search, max_distance, min_score, rescore, oversample_factor, exact
+        )
         if not feature:
             if not self._embedding_features:
                 raise ValueError("embedding col is not defined.")
@@ -151,6 +203,12 @@ class VectorDbClient:
                     f"feature: {feature.name} is not an embedding feature."
                 )
         self._check_filter(filter, embedding_feature.feature_group)
+        # An exact search bounds the scores itself, so it takes a bound on binary vectors too.
+        embedding = self._check_query_vector(
+            embedding_feature,
+            embedding,
+            not exact and (max_distance is not None or min_score is not None),
+        )
         col_name = embedding_feature.embedding_index.col_prefix + embedding_feature.name
         filter_clauses = [
             {"exists": {"field": col_name}},
@@ -170,23 +228,74 @@ class VectorDbClient:
             ),
         }
 
+        radial = max_distance is not None or min_score is not None
+        search_options = {
+            "ef_search": ef_search,
+            "max_distance": max_distance,
+            "min_score": min_score,
+            "rescore": rescore,
+            "oversample_factor": oversample_factor,
+        }
+        search_options = {
+            name: value for name, value in search_options.items() if value is not None
+        }
+
         def search(knn_k):
-            return self._knn_search(
-                opensearch_client,
-                embedding_feature.feature_group.feature_store_id,
-                index_name,
-                col_name,
-                {"vector": embedding, "k": knn_k},
-                filter_clauses,
-                body,
-                options,
-            )
+            try:
+                if exact:
+                    return self._exact_search(
+                        opensearch_client,
+                        index_name,
+                        col_name,
+                        embedding,
+                        embedding_feature.similarity_function_type,
+                        filter_clauses,
+                        body,
+                        options,
+                        max_distance,
+                        min_score,
+                    )
+                return self._knn_search(
+                    opensearch_client,
+                    embedding_feature.feature_group.feature_store_id,
+                    index_name,
+                    col_name,
+                    self._knn_clause(
+                        embedding,
+                        knn_k,
+                        ef_search,
+                        max_distance,
+                        min_score,
+                        rescore,
+                        oversample_factor,
+                    ),
+                    filter_clauses,
+                    body,
+                    options,
+                )
+            except VectorDatabaseException as e:
+                # The project index probes the largest k on purpose and expects this refusal back.
+                if (
+                    search_options
+                    and e.reason != VectorDatabaseException.REQUESTED_K_TOO_LARGE
+                    and isinstance(e.__cause__, RequestError)
+                ):
+                    raise FeatureStoreException(
+                        f"The vector database refused the search with {', '.join(search_options)}: "
+                        f"{self._opensearch_reason(e.__cause__)}. "
+                        "max_distance and min_score need OpenSearch 2.14 or later, ef_search 2.16, "
+                        "rescore and oversample_factor 2.17."
+                    ) from e
+                raise
 
         results = search(k)
 
         # When using project index (`embedding_feature.embedding_index.col_prefix` is not empty), sometimes the total number of result returned is less than k. Possible reason is that when using project index, some embedding columns have null value if the row is from a different feature group. And opensearch filter out the result where embedding is null after retrieving the top k results. So search 3 times more data if it is using project index and size of result is not k.
+        # A radial or exact search has no k nearest to widen: it returns every match within the bound, up to `size`.
         if (
             embedding_feature.embedding_index.col_prefix
+            and not radial
+            and not exact
             and len(results["hits"]["hits"]) != k
         ):
             # Get the max number of results allowed to request if it is not available.
@@ -195,7 +304,8 @@ class VectorDbClient:
                 try:
                     # It is expected that this request ALWAYS fails because requested k is too large.
                     # The purpose here is to get the max k allowed from the vector database, and cache it.
-                    search(2**31 - 1)
+                    with _expecting_refusal():
+                        search(2**31 - 1)
                 except VectorDatabaseException as e:
                     if (
                         e.reason == VectorDatabaseException.REQUESTED_K_TOO_LARGE
@@ -215,7 +325,7 @@ class VectorDbClient:
         # https://opensearch.org/docs/latest/search-plugins/knn/approximate-knn/#spaces
         return [
             (
-                1 / item["_score"] - 1,
+                self._score_to_distance(item["_score"]),
                 self._convert_to_pandas_type(
                     embedding_feature.feature_group.columns,
                     self._rewrite_result_key(
@@ -226,6 +336,268 @@ class VectorDbClient:
             )
             for item in results["hits"]["hits"]
         ]
+
+    # OpenSearch's names of the similarity functions, for the exact k-NN script; cosine uses a Painless script instead.
+    _script_space_types = {
+        "l2_norm": "l2",
+        "dot_product": "innerproduct",
+        "hamming": "hamming",
+    }
+
+    @staticmethod
+    def _check_radial(embedding_feature) -> None:
+        """Refuse an approximate radial search of a feature OpenSearch runs none on: binary or quantized vectors.
+
+        OpenSearch 3.8 refuses it for every compression above 2x, including `on_disk`, which compresses 32x unless told otherwise.
+        """
+        data_type = getattr(embedding_feature, "data_type", None)
+        compression = getattr(embedding_feature, "compression_level", None)
+        if (
+            compression is None
+            and getattr(embedding_feature, "mode", None) == "on_disk"
+        ):
+            compression = "32x"
+        if data_type == "binary":
+            what = "binary vectors"
+        elif compression not in (None, "1x", "2x"):
+            what = f"vectors compressed {compression}"
+        else:
+            return
+        raise ValueError(
+            f"OpenSearch runs no approximate max_distance or min_score search on {what}: "
+            "pass exact=True to score every row against the bound, or k instead of the bound."
+        )
+
+    @staticmethod
+    def _check_query_vector(embedding_feature, embedding, radial: bool):
+        """Refuse a query vector the embedding feature's data type cannot hold, and send a byte or binary one as integers.
+
+        OpenSearch refuses a fractional component with a parse error that does not say which, and a binary feature takes `dimension / 8` components.
+        """
+        data_type = getattr(embedding_feature, "data_type", None)
+        if radial:
+            VectorDbClient._check_radial(embedding_feature)
+        if data_type not in ("byte", "binary"):
+            return embedding
+        components = list(embedding)
+        expected = (
+            embedding_feature.dimension // 8
+            if data_type == "binary"
+            else embedding_feature.dimension
+        )
+        if expected and len(components) != expected:
+            what = (
+                f"bits packed 8 to a component, so {expected} components"
+                if data_type == "binary"
+                else f"{expected} components"
+            )
+            raise ValueError(
+                f"Embedding feature `{embedding_feature.name}` holds {data_type} vectors of {what}, got {len(components)}."
+            )
+        if any(
+            not float(c).is_integer() or not -128 <= float(c) <= 127 for c in components
+        ):
+            raise ValueError(
+                f"Embedding feature `{embedding_feature.name}` holds {data_type} vectors, whose components are integers from -128 to 127."
+            )
+        return [int(c) for c in components]
+
+    @staticmethod
+    def _check_search_options(
+        k: int | None,
+        ef_search: int | None,
+        max_distance: float | None,
+        min_score: float | None,
+        rescore: bool | None,
+        oversample_factor: float | None,
+        exact: bool,
+    ) -> None:
+        """Refuse combinations of search options that OpenSearch cannot run, before sending the search."""
+        if max_distance is not None and min_score is not None:
+            raise ValueError("Pass either max_distance or min_score, not both.")
+        if (max_distance is not None or min_score is not None) and not k:
+            raise ValueError(
+                "A radial search with max_distance or min_score needs k, the most results to return."
+            )
+        if ef_search is not None and ef_search < 1:
+            raise ValueError(f"ef_search must be at least 1, got {ef_search}.")
+        if (max_distance is not None or min_score is not None) and (
+            rescore is not None or oversample_factor is not None
+        ):
+            # OpenSearch refuses a rescore clause in a radial search, even rescore=False.
+            raise ValueError(
+                "rescore and oversample_factor apply to the k nearest and cannot be combined with max_distance or min_score."
+            )
+        if oversample_factor is not None:
+            if rescore is False:
+                raise ValueError(
+                    "oversample_factor rescores the candidates, so it cannot be combined with rescore=False."
+                )
+            if oversample_factor < 1:
+                raise ValueError(
+                    f"oversample_factor must be at least 1, got {oversample_factor}."
+                )
+        if exact:
+            approximate_only = [
+                name
+                for name, value in (
+                    ("ef_search", ef_search),
+                    ("rescore", rescore),
+                    ("oversample_factor", oversample_factor),
+                )
+                if value is not None
+            ]
+            if approximate_only:
+                raise ValueError(
+                    f"{', '.join(approximate_only)} tune the approximate search and cannot be combined with exact=True."
+                )
+
+    @staticmethod
+    def _knn_clause(
+        embedding,
+        k: int,
+        ef_search: int | None,
+        max_distance: float | None,
+        min_score: float | None,
+        rescore: bool | None,
+        oversample_factor: float | None,
+    ) -> dict[str, Any]:
+        """The knn clause of an approximate search: the k nearest, or a radial search when a bound is given."""
+        knn: dict[str, Any] = {"vector": embedding}
+        # OpenSearch takes exactly one of k, max_distance and min_score.
+        if max_distance is not None:
+            knn["max_distance"] = max_distance
+        elif min_score is not None:
+            knn["min_score"] = min_score
+        else:
+            knn["k"] = k
+        if ef_search is not None:
+            knn["method_parameters"] = {"ef_search": ef_search}
+        if oversample_factor is not None:
+            knn["rescore"] = {"oversample_factor": oversample_factor}
+        elif rescore is not None:
+            knn["rescore"] = rescore
+        return knn
+
+    @staticmethod
+    def _score_to_distance(score: float) -> float:
+        """The score `find_neighbors` returns for a hit: `1 / score - 1`, smaller is nearer, which is the squared L2 distance for `l2_norm`.
+
+        A hit with an OpenSearch score of 0, such as a vector opposite to the query under cosine, is infinitely far.
+        """
+        return math.inf if score <= 0 else 1 / score - 1
+
+    @staticmethod
+    def _distance_to_score(similarity_function_type: str, distance: float) -> float:
+        """The score of a document at `distance` in OpenSearch's distance space, which bounds an exact search as `max_distance` bounds a radial one.
+
+        It is the score the exact search gives, and the score the approximate search gives on OpenSearch 2.19 and later.
+        """
+        if similarity_function_type == "cosine":
+            # distance is 1 - cosine similarity, from 0 to 2
+            return 1 - distance / 2
+        # l2_norm: distance is the squared L2 distance; dot_product: distance is the negated inner product
+        return 1 - distance if distance < 0 else 1 / (1 + distance)
+
+    def _exact_search(
+        self,
+        opensearch_client: ProjectOpenSearchClient,
+        index_name: str,
+        col_name: str,
+        embedding,
+        similarity_function_type: str,
+        filter_clauses: list[dict[str, Any]],
+        body: dict[str, Any],
+        options: dict[str, Any] | None,
+        max_distance: float | None,
+        min_score: float | None,
+    ) -> dict[str, Any]:
+        """Score every document that passes the filters against `embedding`, instead of walking the HNSW graph.
+
+        It returns the true nearest neighbors, so it is the reference to measure the recall of an approximate search against, and is the faster search when the filters leave few documents.
+        """
+        # OpenSearch 1.3 refuses integers in the query vector of the scoring script.
+        query_value = [float(component) for component in embedding]
+        if similarity_function_type == "cosine":
+            # The knn_score script scores cosine as 1 + cosine on an index created before OpenSearch 2.19 and as (1 + cosine) / 2 on a newer one, which a client cannot tell apart.
+            # Painless gives the newer score on every index and OpenSearch version, so a bound converts to the same min_score everywhere.
+            script = {
+                "source": "Math.max(0, (1.0 + cosineSimilarity(params.query_value, doc[params.field])) / 2.0)",
+                "lang": "painless",
+                "params": {"field": col_name, "query_value": query_value},
+            }
+        else:
+            script = {
+                "source": "knn_score",
+                "lang": "knn",
+                "params": {
+                    "field": col_name,
+                    "query_value": query_value,
+                    "space_type": self._script_space_types.get(
+                        similarity_function_type, "l2"
+                    ),
+                },
+            }
+        exact_body = {
+            **body,
+            "query": {
+                "script_score": {
+                    "query": {"bool": {"filter": filter_clauses}},
+                    "script": script,
+                }
+            },
+        }
+        if max_distance is not None:
+            min_score = self._distance_to_score(similarity_function_type, max_distance)
+        if min_score is not None:
+            exact_body["min_score"] = min_score
+        # By default OpenSearch answers from the shards it reaches and reports the rest only in _shards: a missing primary
+        # would make another row the exact nearest, with no error.
+        try:
+            response = opensearch_client._search(
+                body=exact_body,
+                index=index_name,
+                options=options,
+                params={"allow_partial_search_results": "false"},
+            )
+        except TransportError as e:
+            if e.status_code != 503:
+                raise
+            raise FeatureStoreException(
+                f"The exact search of {index_name} could not reach every shard, so it cannot tell the true nearest neighbors: "
+                f"{self._opensearch_reason(e).rstrip('.')}."
+            ) from e
+        self._check_complete(response, index_name)
+        return response
+
+    @staticmethod
+    def _check_complete(response: dict[str, Any], index_name: str) -> None:
+        """Raise when a search response covers only some of the index, which OpenSearch reports without an error."""
+        shards = response.get("_shards") or {}
+        total = shards.get("total", 0)
+        # Skipped shards are counted as successful.
+        if response.get("timed_out") or shards.get("successful", total) < total:
+            raise FeatureStoreException(
+                f"The exact search of {index_name} "
+                + (
+                    "timed out"
+                    if response.get("timed_out")
+                    else f"reached {shards.get('successful')} of {total} shards"
+                )
+                + ", so it cannot tell the true nearest neighbors. "
+                "Retry when the index is healthy, or with a longer timeout in options."
+            )
+
+    @staticmethod
+    def _opensearch_reason(error: TransportError) -> str:
+        info = error.info.get("error") if isinstance(error.info, dict) else None
+        if isinstance(info, dict):
+            cause = (info.get("root_cause") or [info])[0]
+            # A search failure can carry its reason only in caused_by, as a 503 for unavailable shards does.
+            while not cause.get("reason") and isinstance(cause.get("caused_by"), dict):
+                cause = cause["caused_by"]
+            return str(cause.get("reason") or error.error)
+        return str(error.error)
 
     def _knn_search(
         self,
@@ -382,8 +754,17 @@ class VectorDbClient:
         return result
 
     def _check_filter(self, filter, fg):
-        if not filter:
+        # Only None is no filter: a bool is a comparison that never became a filter, and searching unfiltered for it would return rows the caller asked to exclude.
+        if filter is None:
             return
+        if isinstance(filter, bool):
+            raise FeatureStoreException(
+                f"filter is `{filter}`, not a `Filter` or `Logic`: the comparison was made on "
+                "something that is not a feature. "
+                "`fg.<name>` is the feature group's own attribute when the two share a name "
+                "(such as `subject`, `name`, `version` or `description`); "
+                'use `fg["<name>"]` or `fg.get_feature("<name>")` to build the filter.'
+            )
         if isinstance(filter, Filter):
             if filter.feature.feature_group_id != fg.id:
                 raise FeatureStoreException(
@@ -624,7 +1005,7 @@ class VectorDbClient:
             if not pk:
                 raise FeatureStoreException("No pk provided.")
 
-            if filter:
+            if filter is not None:
                 self._check_filter(filter, self._fg_embedding_map[fg_id].feature_group)
                 filter_query = self._get_query_filter(
                     filter,
@@ -642,7 +1023,8 @@ class VectorDbClient:
                 if VectorDbClient._index_result_limit_n.get(index_name) is None:
                     try:
                         query["size"] = 2**31 - 1
-                        opensearch_client._search(body=query, index=index_name)
+                        with _expecting_refusal():
+                            opensearch_client._search(body=query, index=index_name)
                     except VectorDatabaseException as e:
                         if (
                             e.reason

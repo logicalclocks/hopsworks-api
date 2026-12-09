@@ -52,7 +52,23 @@ class FeatureGroupApi:
 
         Returns:
             updated metadata object of the feature group
+
+        Raises:
+            hopsworks.client.exceptions.FeatureStoreException: If the embedding index sets index options and the backend predates Hopsworks 5.3.
         """
+        embedding_index = getattr(feature_group_instance, "embedding_index", None)
+        requested_options = (
+            embedding_index._requested_options() if embedding_index else []
+        )
+        if requested_options:
+            # An older backend ignores the options and creates the index with OpenSearch's defaults, which cannot be changed afterwards.
+            backend_version = client._backend_before_5_3()
+            if backend_version:
+                raise FeatureStoreException(
+                    f"Hopsworks {backend_version} cannot set the embedding index options {', '.join(requested_options)}; "
+                    "they need Hopsworks 5.3 or later. "
+                    "Leave them out to create the index with OpenSearch's defaults."
+                )
         _client = client._get_instance()
         path_params = [
             "project",
@@ -221,20 +237,33 @@ class FeatureGroupApi:
         return self._from_json(fg_json)
 
     @staticmethod
+    def _group_class(
+        fg_json: dict,
+    ) -> (
+        type[fg_mod.FeatureGroup | fg_mod.SpineGroup | fg_mod.ExternalFeatureGroup]
+        | None
+    ):
+        kind = fg_json.get("type")
+        if kind in (
+            FeatureGroupApi.BACKEND_FG_STREAM,
+            FeatureGroupApi.BACKEND_FG_BATCH,
+        ):
+            return fg_mod.FeatureGroup
+        if kind == FeatureGroupApi.BACKEND_FG_EXTERNAL:
+            return (
+                fg_mod.SpineGroup
+                if fg_json.get("spine")
+                else fg_mod.ExternalFeatureGroup
+            )
+        return None
+
+    @staticmethod
     def _from_json(
         fg_json: dict,
     ) -> fg_mod.FeatureGroup | fg_mod.SpineGroup | fg_mod.ExternalFeatureGroup | None:
         """Build the feature group class matching the backend type, or None for an unknown type."""
-        if fg_json.get("type") in (
-            FeatureGroupApi.BACKEND_FG_STREAM,
-            FeatureGroupApi.BACKEND_FG_BATCH,
-        ):
-            return fg_mod.FeatureGroup.from_response_json(fg_json)
-        if fg_json.get("type") == FeatureGroupApi.BACKEND_FG_EXTERNAL:
-            if fg_json.get("spine", False):
-                return fg_mod.SpineGroup.from_response_json(fg_json)
-            return fg_mod.ExternalFeatureGroup.from_response_json(fg_json)
-        return None
+        cls = FeatureGroupApi._group_class(fg_json)
+        return cls.from_response_json(fg_json) if cls is not None else None
 
     def _get_all(
         self,
@@ -250,6 +279,15 @@ class FeatureGroupApi:
         Returns:
             List of feature group metadata objects.
         """
+        return [
+            self._from_json(item)
+            for item in self._get_all_metadata(feature_store_id, with_features)
+        ]
+
+    def _get_all_metadata(
+        self, feature_store_id: int, with_features: bool = False
+    ) -> list[dict]:
+        """Get the supported feature groups in backend order without building SDK objects."""
         _client = client._get_instance()
         path_params = [
             "project",
@@ -266,15 +304,14 @@ class FeatureGroupApi:
 
         fgs = []
         for fg_json in res.get("items", [res] if "type" in res else []):
-            fg_obj = self._from_json(fg_json)
-            if fg_obj is None:
+            if self._group_class(fg_json) is None:
                 _logger.warning(
                     "Skipping feature group %s of unknown type %s.",
                     fg_json.get("name"),
                     fg_json.get("type"),
                 )
             else:
-                fgs.append(fg_obj)
+                fgs.append(fg_json)
         return fgs
 
     def _delete_content(

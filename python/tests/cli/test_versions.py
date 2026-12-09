@@ -108,12 +108,12 @@ def test_a_destructive_fv_command_needs_a_version_when_several_exist(
         item.delete.assert_not_called()
 
 
-def test_fg_delete_needs_a_version_when_several_exist(mock_project, monkeypatch):
+def test_fg_delete_needs_a_version_when_several_exist(mock_project):
     from hopsworks.cli import session
 
     fs = mock.MagicMock()
     fs.get_feature_groups.return_value = _versioned(1, 2)
-    monkeypatch.setattr(session, "get_accessible_feature_stores", lambda ctx: [fs])
+    session.get_feature_store.return_value = fs
     result = CliRunner().invoke(cli, ["fg", "delete", "orders", "--yes"])
     assert result.exit_code != 0
     assert "has versions 1, 2; pass --version" in result.output

@@ -76,9 +76,12 @@ python = [
     "confluent-kafka<=2.15.1",
     "fastavro>=1.4.11,<=1.12.1",
     "tqdm",
-    "hops-deltalake==1.4.0-post122; sys_platform == 'linux' or (sys_platform == 'darwin' and platform_machine == 'arm64')",
+    "hops-deltalake==1.4.0-post123; sys_platform == 'linux' or (sys_platform == 'darwin' and platform_machine == 'arm64')",
     "pyiceberg>=0.11.0,<0.13.0",
     "httpx<=0.28.1",
+    # ModelServing.get_workload_llm_client in jobs, notebooks and apps, whose images install this extra.
+    # Below 3 because the python-feature-pipeline image installs auto-ontology-server on top of it, which requires openai<3.
+    "openai>=1.55.3,<3",
 ]
 sqlalchemy-1 = [
     "pandas<2.2.0; python_version < '3.13'",
@@ -96,6 +99,7 @@ dev-no-opt = [
     # the job could no longer catch anything -- which matters because
     # project.get_agent_serving() is documented as working on the core
     # dependencies alone. They are in [dev], where the agent tests run.
+    # [python] brings openai for the workload images, so the job uninstalls it.
     "hopsworks[python,trino,terminal]",
     # Test the newest pyarrow: uv locks one version for every extra, and the
     # NumPy 1 extras hold pyarrow below 26, which only imports with NumPy 2.
@@ -119,6 +123,9 @@ dev-no-opt = [
     "typeguard==4.2.1",
     "delta-spark==4.3.1",
     "setuptools; python_version >= '3.12'",
+    # The Confluence sync job converts page bodies with it; the python-feature-pipeline image pins the same version.
+    # Not a dependency of any hopsworks extra, and imported only inside the job's functions.
+    "markdownify==1.2.4",
 ]
 dev-pandas1 = [
     "hopsworks[python,trino,terminal]",
@@ -142,6 +149,8 @@ dev-pandas1 = [
     "pyarrow<26",
     "sqlalchemy<=1.4.48",
     "delta-spark==4.3.1",
+    # The Confluence sync job tests convert page bodies with it, as in dev-no-opt.
+    "markdownify==1.2.4",
 ]
 dev = [
     "hopsworks[dev-no-opt,great-expectations,polars,python,mcp,trino]",

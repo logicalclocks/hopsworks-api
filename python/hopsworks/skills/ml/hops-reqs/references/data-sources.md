@@ -15,6 +15,9 @@ key, event time) and let the user pick.
 - {name: telco_customers, kind: feature_group, version: 1, grain: one row per customer, event_time: snapshot_date, status: present}
 ```
 
+A feature group in a feature store shared with the project also records that store, as `feature_store: <store>`.
+Read it with `hops fg --featurestore <store>` and, in pipeline code, through `project.get_feature_store("<store>")`.
+
 The data phase checks it exists, has rows (`hops fg preview <name> --n 5`, a
 bounded read) and that its key and event time match the declared grain.
 
@@ -40,11 +43,12 @@ into, so the data phase offers two ways, in this order:
   ```bash
   ( read -rsp 'Snowflake password: ' HOPSWORKS_DS_SNOWFLAKE_PASSWORD; echo
     export HOPSWORKS_DS_SNOWFLAKE_PASSWORD
-    hops datasource create snowflake acme_snowflake --url ... --user ... --database ... )
+    hops datasource create snowflake acme_snowflake --url "https://ACCOUNT.snowflakecomputing.com" --user USER \
+      --database DATABASE --schema SCHEMA --warehouse WAREHOUSE )
   ```
 
   One `read -rsp` per secret the chosen mode needs. Tell the user not to run it
-  with Claude Code's `!` prefix, which puts the command and its output into the
+  with the agent's `!` prefix (Claude Code and GitHub Copilot both have one), which puts the command and its output into the
   conversation, and not to use `--password -` at a terminal, which echoes what
   is typed.
 - The user writes the secret to a file outside the repository (`chmod 600`),
@@ -70,6 +74,7 @@ index must be loaded, or the source is an API with no table to mount.
 | --- | --- | --- | --- |
 | adls | Azure Data Lake Storage | `--account-name`, `--generation`, `--directory-id`, `--application-id` | `--service-credential` (`HOPSWORKS_DS_ADLS_SERVICE_CREDENTIAL`) |
 | bigquery | Google BigQuery | `--parent-project`, `--key-path` | none; the key file is uploaded to HopsFS first |
+| confluence | Confluence Cloud or Data Center spaces, mirrored into a Delta feature group by `hops datasource sync --space`; Cloud also needs `--username` | `--deployment`, `--url` | `--token` (`HOPSWORKS_DS_CONFLUENCE_TOKEN`) |
 | crm | CRM and analytics APIs | `--crm-type` | `--api-key`, `--password`, `--dev-token`, `--refresh-token`, `--private-app-password`, `--client-secret` (`HOPSWORKS_DS_CRM_<OPTION>`) |
 | elasticsearch | Elasticsearch | `--host` | `--password`, `--api-key`, `--truststore-password` (`HOPSWORKS_DS_ELASTICSEARCH_<OPTION>`) |
 | gcs | Google Cloud Storage | `--bucket`, `--key-path` | `--encryption-key` (`HOPSWORKS_DS_GCS_ENCRYPTION_KEY`) |
@@ -111,7 +116,7 @@ enters the feature store:
 hops datasource info acme_snowflake
 hops datasource databases acme_snowflake
 hops datasource tables acme_snowflake --database BILLING
-hops datasource preview acme_snowflake                                   # a small sample through the connector
+hops datasource preview acme_snowflake INVOICES --database BILLING        # a small sample through the connector
 hops datasource infer-metadata acme_snowflake INVOICES --database BILLING  # primary key, event time, descriptions, when the cluster has it
 ```
 

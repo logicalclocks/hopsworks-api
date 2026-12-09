@@ -25,6 +25,7 @@ from email.message import EmailMessage
 import pytest
 from hsfs.core import gmail_sync_job as g
 from hsfs.core import mail_sync_job as m
+from hsfs.core import source_sync
 
 
 NOW_MS = int(datetime(2026, 10, 25, 12, 0, tzinfo=timezone.utc).timestamp() * 1000)
@@ -968,7 +969,10 @@ class TestLease:
             _run(tmp_path, client, _config(), FakeWriter(), is_running=lambda h: None)
         lease.write_text(
             json.dumps(
-                {"holder": "local-x", "since": NOW_MS - m.UNVERIFIABLE_LEASE_MS - 1}
+                {
+                    "holder": "local-x",
+                    "since": NOW_MS - source_sync.UNVERIFIABLE_LEASE_MS - 1,
+                }
             )
         )
         result = _run(
@@ -977,7 +981,7 @@ class TestLease:
         assert result.copied == 1
 
     def test_a_running_holder_without_progress_fails_the_run(self, tmp_path):
-        self._lease(tmp_path, "5", NOW_MS - m.STALLED_LEASE_MS - 1)
+        self._lease(tmp_path, "5", NOW_MS - source_sync.STALLED_LEASE_MS - 1)
         with pytest.raises(m._MailSyncError, match="has recorded no progress") as e:
             _run(
                 tmp_path,
@@ -1014,7 +1018,7 @@ class TestLease:
             clock[0] += 10
             lease._touch()
             assert json.loads(lease._path.read_text())["progress"] == NOW_MS
-            clock[0] += m.LEASE_TOUCH_INTERVAL_S
+            clock[0] += source_sync.LEASE_TOUCH_INTERVAL_S
             lease._touch()
             assert json.loads(lease._path.read_text())["progress"] == int(
                 clock[0] * 1000

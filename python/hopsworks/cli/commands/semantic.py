@@ -16,9 +16,11 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import posixpath
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -28,7 +30,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 import click
-from hopsworks.cli import output, session
+from hopsworks.cli import github_host, output, session
 from hopsworks.cli.commands import fg as fg_cmd
 from hopsworks.cli.commands import git as git_cmd
 from hopsworks_common.client.exceptions import (
@@ -1556,19 +1558,28 @@ def export_run_cmd(ctx: click.Context, name: str, export: str, wait: bool) -> No
 @semantic_group.command("connect")
 @click.argument("name")
 @click.option("--ca-path", help="File to write the cluster's CA certificate to.")
+@click.option(
+    "--shell",
+    type=click.Choice(["posix", "powershell"]),
+    help="The shell the export lines are for. By default PowerShell on Windows, "
+    "except in Git Bash or another shell that sets SHELL, and POSIX elsewhere.",
+)
 @click.pass_context
-def connect_cmd(ctx: click.Context, name: str, ca_path: str | None) -> None:
+def connect_cmd(
+    ctx: click.Context, name: str, ca_path: str | None, shell: str | None
+) -> None:
     """Print how a dbt Semantic Layer client reaches a semantic project: the URLs, and export lines for dbt-sl-sdk.
 
-    The export lines go to stdout and the rest to stderr, so
-    `eval "$(hops semantic connect sales)"` sets the variables. The client also needs
-    the Hopsworks host and an API key with the FEATURESTORE and TRINO scopes.
+    The export lines go to stdout and the rest to stderr, so `eval "$(hops semantic connect sales)"` sets the variables.
+    In PowerShell they are PowerShell lines, for `hops semantic connect sales | Invoke-Expression`.
+    The client also needs the Hopsworks host and an API key with the FEATURESTORE and TRINO scopes.
     GraphQL serves metadata and compileSql; queries run over Arrow Flight SQL (ADBC, JDBC).
 
     Args:
         ctx: Click context.
         name: Semantic project name.
         ca_path: Where to write the CA certificate.
+        shell: The shell the export lines are for; guessed when None.
     """
     info = _semantic_project(ctx, name).connection_info(ca_path=ca_path)
     if output.JSON_MODE:
@@ -1580,8 +1591,23 @@ def connect_cmd(ctx: click.Context, name: str, ca_path: str | None) -> None:
     output.info("JDBC (queries): %s", info["jdbc_url"])
     if info["ca_path"]:
         output.info("CA certificate: %s", info["ca_path"])
+    shell = shell or _default_shell()
     for key, value in info["env"].items():
-        click.echo(f"export {key}={shlex.quote(str(value))}")
+        click.echo(_env_line(key, str(value), shell))
+
+
+def _default_shell() -> str:
+    """PowerShell on Windows, unless the command runs in a POSIX shell there, such as Git Bash."""
+    in_posix_shell = "MSYSTEM" in os.environ or "SHELL" in os.environ
+    return "powershell" if output.WINDOWS and not in_posix_shell else "posix"
+
+
+def _env_line(key: str, value: str, shell: str) -> str:
+    """A line that sets the variable `key` to `value` in `shell`."""
+    if shell == "powershell":
+        quoted = value.replace("'", "''")
+        return f"$env:{key} = '{quoted}'"
+    return f"export {key}={shlex.quote(value)}"
 
 
 # endregion
@@ -1675,7 +1701,11 @@ def test_cmd(
         group_by = ["metric_time"] if metric in by_time else None
         try:
             rows = sp.query(
-                [metric], group_by=group_by, limit=1, dataframe_type="python"
+                [metric],
+                group_by=group_by,
+                limit=1,
+                dataframe_type="python",
+                read_cache=False,
             )
             results.append({"metric": metric, "status": "PASS", "rows": len(rows)})
         except SemanticLayerException as exc:
@@ -2210,13 +2240,30 @@ def _write_scaffold(ctx: click.Context, path: str, files: dict[str, str]) -> str
 def _sh(
     args: list[str], cwd: str | Path | None = None, timeout: float = 120
 ) -> subprocess.CompletedProcess:
-    """Run a program with its output captured; a missing program exits 127 and a timeout 124, as in a shell."""
+    """Run a program with its output captured, exiting as in a shell.
+
+    A program that cannot be run exits 126, a missing one 127 and a timeout 124.
+    An unreadable PATH entry turns the lookup of a missing program into a permission error.
+    So a permission error means 126 only when a file of that name is on the PATH, and 127 otherwise.
+    """
     try:
         return subprocess.run(
-            args, cwd=cwd, capture_output=True, text=True, timeout=timeout, check=False
+            args,
+            cwd=cwd,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
         )
     except FileNotFoundError:
         return subprocess.CompletedProcess(args, 127, "", f"{args[0]}: not found")
+    except PermissionError:
+        if shutil.which(args[0], mode=os.F_OK) is None:
+            return subprocess.CompletedProcess(args, 127, "", f"{args[0]}: not found")
+        return subprocess.CompletedProcess(
+            args, 126, "", f"{args[0]}: permission denied"
+        )
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(
             args, 124, "", f"{' '.join(args[:3])} timed out after {timeout:.0f} s"
@@ -2255,7 +2302,7 @@ def _clone(
 
 
 def _free_repo_name(owner: str, name: str, datasets: Any, parent: str) -> str:
-    """``hops-semantic-<name>``, or the first ``-<n>`` after it that is free on GitHub and in ``parent``."""
+    """``hops-semantic-<name>``, or the first ``-<n>`` after it that is free on the GitHub host (``gh`` follows ``GH_HOST``) and in ``parent``."""
     base = f"hops-semantic-{name}"
     for n in range(1, 100):
         candidate = base if n == 1 else f"{base}-{n}"
@@ -2273,20 +2320,21 @@ def _new_repo(
     Returns:
         The clone's HopsFS path, its git repository id, and the repository URL.
     """
-    status = _sh(["gh", "auth", "status"])
+    host = github_host.host()
+    status = _sh(["gh", "auth", "status", "--hostname", host])
     if status.returncode != 0:
         raise click.ClickException(
             "--repo new needs the GitHub CLI logged in, and `gh auth status` failed: "
             f"{(status.stderr or status.stdout).strip()} Log in with `gh auth login` "
             "(`github-login` in a Hopsworks terminal) and run init again."
         )
-    owner = _checked(["gh", "api", "user", "--jq", ".login"])
+    owner = _checked(["gh", "api", "--hostname", host, "user", "--jq", ".login"])
     parent = _api(ctx)._absolute_path(_SEMANTIC_DIR)
     repo = _free_repo_name(
         owner, name, session.get_project(ctx).get_dataset_api(), parent
     )
-    url = f"https://github.com/{owner}/{repo}.git"
-    register = git_cmd.find_provider("GitHub", "github.com") is None
+    url = f"https://{host}/{owner}/{repo}.git"
+    register = git_cmd.find_provider("GitHub", host) is None
     if not yes and output.JSON_MODE:
         # JSON mode cannot ask, and creating a repository or storing a token needs consent.
         raise click.ClickException(
@@ -2307,14 +2355,14 @@ def _new_repo(
                 abort=True,
             )
     if register:
-        token = _sh(["gh", "auth", "token"])
+        token = _sh(["gh", "auth", "token", "--hostname", host])
         if token.returncode != 0 or not token.stdout.strip():
             raise click.ClickException(
                 f"`gh auth token` failed: {token.stderr.strip()}"
             )
-        git_cmd.register_provider("GitHub", owner, token.stdout.strip(), "github.com")
+        git_cmd.register_provider("GitHub", owner, token.stdout.strip(), host)
         output.info(
-            "Registered your GitHub CLI token for github.com (username %s).", owner
+            "Registered your GitHub CLI token for %s (username %s).", host, owner
         )
     with tempfile.TemporaryDirectory() as tmp:
         local = _write_local(Path(tmp) / repo, files)
@@ -2326,7 +2374,7 @@ def _new_repo(
                 "-c",
                 f"user.name={owner}",
                 "-c",
-                f"user.email={owner}@users.noreply.github.com",
+                f"user.email={owner}@users.noreply.{host}",
             ]
         _checked(
             ["git", *identity, "commit", "-m", f"Scaffold semantic project {name}"],

@@ -21,7 +21,6 @@ Discovery and queries go to the semantic gateway with the same credential and TL
 
 from __future__ import annotations
 
-import base64
 import datetime
 import json
 import logging
@@ -65,6 +64,8 @@ _HISTORY_PAGE = 1000
 _ARROW_STREAM = "application/vnd.apache.arrow.stream"
 # The end-of-stream marker of the Arrow IPC streaming format, which only a complete stream ends with.
 _ARROW_END_OF_STREAM = b"\xff\xff\xff\xff\x00\x00\x00\x00"
+# The schema metadata key of an Arrow answer that holds the SQL that ran.
+_SQL_METADATA = b"hopsworks.semantic.sql"
 # The gateway sends nothing until its answer is ready, so the read timeout bounds a whole query.
 # 330 s outlasts the gateway's QUERY_TIMEOUT_SECONDS and the ingress proxy timeout, both 300 s
 # by default, so the gateway's own 504 arrives first.
@@ -232,8 +233,7 @@ class SemanticLayerApi:
                 f"Project '{self._project_name}' has no semantic project named '{name}'.",
                 error_code="SEMANTIC_LAYER_NOT_FOUND",
             )
-        _client = client._get_instance()
-        _client._send_request("DELETE", self._path(sp.id))
+        self._delete_by_id(sp.id)
 
     # endregion
 
@@ -366,7 +366,7 @@ class SemanticLayerApi:
         return semantic_layer.SemanticFile(
             path=path,
             size=len(response.content),
-            etag=(response.headers.get("ETag") or "").strip('"') or None,
+            etag=_opaque_tag(response.headers.get("ETag") or "") or None,
             content=response.content.decode("utf-8"),
         )
 
@@ -456,6 +456,10 @@ class SemanticLayerApi:
         return semantic_layer.SemanticProject.from_response_json(
             _client._send_request("GET", self._path(sp_id)), self
         )
+
+    def _delete_by_id(self, sp_id: int) -> None:
+        _client = client._get_instance()
+        _client._send_request("DELETE", self._path(sp_id))
 
     def _update(
         self,
@@ -816,7 +820,7 @@ class SemanticLayerApi:
         if headers.get("Content-Type", "").startswith(_ARROW_STREAM):
             build_id = headers.get("X-Semantic-Build")
             _warn_if_stale(sp, headers.get("X-Semantic-Stale"), build_id)
-            table = _read_arrow_stream(sp, response)
+            table, sql = _read_arrow_stream(sp, response)
             # An Arrow stream cannot flag truncation, so a result that fills the cap may have been cut.
             # An older gateway sends no cap.
             max_rows = headers.get("X-Semantic-Max-Rows")
@@ -835,7 +839,7 @@ class SemanticLayerApi:
                 # The gateway sends the header only when the result was cut, and the result is below the cap.
                 truncated = False
             answered.update(
-                sql=_decoded(sp, "X-Semantic-Sql-Base64", headers, _base64_text),
+                sql=sql,
                 build_id=_decoded(sp, "X-Semantic-Build", headers, int),
                 stale=_flag(headers.get("X-Semantic-Stale")),
                 truncated=truncated,
@@ -875,10 +879,6 @@ def _flag(value: Any) -> bool | None:
     if isinstance(value, str) and value.lower() in ("true", "false"):
         return value.lower() == "true"
     return None
-
-
-def _base64_text(value: str) -> str:
-    return base64.b64decode(value, validate=True).decode("utf-8")
 
 
 def _decoded(
@@ -969,7 +969,12 @@ def _precondition(etag: str | None) -> dict[str, str]:
         return {"If-None-Match": "*"}
     if etag == "*":
         return {"If-Match": "*"}
-    return {"If-Match": '"' + etag.strip('"') + '"'}
+    return {"If-Match": '"' + _opaque_tag(etag) + '"'}
+
+
+def _opaque_tag(etag: str) -> str:
+    """The tag inside `"..."` or `W/"..."`: the ingress weakens the ETag of a read it compresses."""
+    return etag.removeprefix("W/").strip('"')
 
 
 def _file_conflict(
@@ -1054,11 +1059,12 @@ def _time_spine_frame(
 @_uses_pyarrow
 def _read_arrow_stream(
     sp: semantic_layer.SemanticProject, response: requests.Response
-) -> pa.Table:
-    """The table of an Arrow answer, which raises unless the body is read whole and ends with the end-of-stream marker.
+) -> tuple[pa.Table, str | None]:
+    """The table of an Arrow answer and the SQL that ran; raises unless the body is read whole and ends with the end-of-stream marker.
 
     The gateway sends its headers before the first batch, so a query that fails later can only end the body early.
     pyarrow reads a stream that stops between two batches as a complete one, so the marker is checked here.
+    The SQL comes in the schema metadata, which the returned table leaves out; it is `None` when the gateway sent none.
     """
     import pyarrow as pa
 
@@ -1080,7 +1086,26 @@ def _read_arrow_stream(
         raise _cut_off(sp, str(err)) from err
     if not complete:
         raise _cut_off(sp, "the Arrow stream has no end-of-stream marker")
-    return pa.Table.from_batches(batches, schema=reader.schema)
+    schema = reader.schema
+    metadata = dict(schema.metadata or {})
+    sql = _sql_text(sp, metadata.pop(_SQL_METADATA, None))
+    schema = schema.with_metadata(metadata) if metadata else schema.remove_metadata()
+    table = pa.Table.from_batches(batches, schema=schema)
+    return table, sql
+
+
+def _sql_text(sp: semantic_layer.SemanticProject, value: bytes | None) -> str | None:
+    """The SQL of an Arrow answer, which the rows do not depend on; `None`, with a warning, when it is not UTF-8."""
+    if value is None:
+        return None
+    try:
+        return value.decode("utf-8")
+    except UnicodeDecodeError:
+        _logger.warning(
+            "Semantic project '%s' answered with SQL metadata that is not UTF-8, which is ignored.",
+            sp.name,
+        )
+        return None
 
 
 def _cut_off(sp: semantic_layer.SemanticProject, cause: str) -> SemanticLayerException:
@@ -1337,7 +1362,7 @@ def _complete_result(
         raise SemanticLayerException(
             f"The gateway answered saved query '{saved_query}' without an Arrow stream."
         )
-    table = _read_arrow_stream(sp, response)
+    table, _ = _read_arrow_stream(sp, response)
     max_rows = response.headers.get("X-Semantic-Max-Rows")
     flagged = response.headers.get("X-Semantic-Truncated", "").lower() == "true"
     # The gateway streams Arrow, so its headers go out before it knows whether the cap

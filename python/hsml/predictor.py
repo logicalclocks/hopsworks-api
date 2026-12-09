@@ -121,6 +121,7 @@ class Predictor(DeployableComponent):
         chat_config: dict[str, Any] | None = None,
         loading_strategy: str | None = None,
         a2a_public_card: bool | None = None,
+        llm: dict[str, str] | None = None,
         **kwargs,
     ):
         self._missing_mandatory_tags = missing_mandatory_tags or []
@@ -204,6 +205,10 @@ class Predictor(DeployableComponent):
         self._triton_image_tag = triton_image_tag
         self._knative_mode = knative_mode
         self._llm_gateway = llm_gateway
+        self._llm = util._normalize_llm_pick(llm, allow_default=True)
+        # Only a pick the caller set is sent: a stored pick resent on every save would be validated again and
+        # refused once its model is gone, failing unrelated updates.
+        self._llm_changed = self._llm is not None
         self._loading_strategy = self._validate_loading_strategy(
             loading_strategy, model_server
         )
@@ -523,9 +528,11 @@ class Predictor(DeployableComponent):
     @classmethod
     def from_json(cls, json_decamelized):
         fields = cls.extract_fields_from_json(json_decamelized)
-        predictor = Predictor(**{**fields, "loading_strategy": None})
-        # The backend's strategy as it is: a newer backend can have one this client does not know.
+        predictor = Predictor(**{**fields, "loading_strategy": None, "llm": None})
+        # The backend's strategy and llm as they are: a newer backend can have values this client does not know.
         predictor._loading_strategy = fields["loading_strategy"]
+        predictor._llm = fields["llm"]
+        predictor._llm_changed = False
         predictor._set_state(PredictorState.from_response_json(json_decamelized))
         return predictor
 
@@ -649,14 +656,17 @@ class Predictor(DeployableComponent):
         kwargs["loading_strategy"] = util._extract_field_from_json(
             json_decamelized, "loading_strategy"
         )
+        kwargs["llm"] = util._extract_field_from_json(json_decamelized, "llm")
         return kwargs
 
     def update_from_response_json(self, json_dict):
         json_decamelized = _decamelize_servings(json_dict)
         fields = self.extract_fields_from_json(json_decamelized)
-        self.__init__(**{**fields, "loading_strategy": None})
-        # The backend's strategy as it is, as in from_json
+        self.__init__(**{**fields, "loading_strategy": None, "llm": None})
+        # The backend's strategy and llm as they are, as in from_json
         self._loading_strategy = fields["loading_strategy"]
+        self._llm = fields["llm"]
+        self._llm_changed = False
         self._set_state(PredictorState.from_response_json(json_decamelized))
         return self
 
@@ -773,6 +783,8 @@ class Predictor(DeployableComponent):
                 **predictor_dict,
                 "llmGateway": self._llm_gateway,
             }
+        if self._llm_changed and self._llm is not None:
+            predictor_dict = {**predictor_dict, "llm": self._llm}
         tags_dict = tag.Tag._tags_to_dict(self._tags)
         if tags_dict:
             predictor_dict = {**predictor_dict, "tags": tags_dict}
@@ -1317,6 +1329,27 @@ class Predictor(DeployableComponent):
     @llm_gateway.setter
     def llm_gateway(self, llm_gateway: bool):
         self._llm_gateway = llm_gateway
+
+    @public
+    @property
+    def llm(self) -> dict[str, str] | None:
+        """The model of the project's LLM gateway that code running in this deployment gets by default.
+
+        A dict `{"source": "PROJECT" | "SHARED" | "EXTERNAL", "id": ...}` naming a model listed by [`ModelServing.get_llm_models`][hsml.model_serving.ModelServing.get_llm_models], or `None` when the deployment follows the project default model.
+        Code in the deployment reads the choice from the `HOPSWORKS_LLM_MODEL` environment variable, see [`ModelServing.get_workload_llm_client`][hsml.model_serving.ModelServing.get_workload_llm_client].
+
+        The value is what the backend reports.
+        A save sends the choice only when it was set on this object, so saving other changes keeps the stored choice as it is.
+        `None` before a save call, on a deployment you are about to save, means the saved choice stays as it is.
+        To go back to following the project default, set `{"source": "DEFAULT"}` and save the deployment; the property reads `None` again once the backend has answered.
+        A choice the project cannot use is refused by the backend when the deployment is saved.
+        """
+        return self._llm
+
+    @llm.setter
+    def llm(self, llm: dict[str, str] | None) -> None:
+        self._llm = util._normalize_llm_pick(llm, allow_default=True)
+        self._llm_changed = True
 
     @public
     def get_endpoint_url(self) -> str | None:
