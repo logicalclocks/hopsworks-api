@@ -244,7 +244,7 @@
 | python/hopsworks\_common/core/secret\_api.py                                     |       61 |       16 |     74% |57-62, 92-93, 119-125, 161-163, 231-237 |
 | python/hopsworks\_common/core/semantic\_layer\_api.py                            |      588 |       12 |     98% |475, 679, 988-989, 991, 1203, 1362, 1446-1450 |
 | python/hopsworks\_common/core/services\_api.py                                   |       10 |        3 |     70% |     30-35 |
-| python/hopsworks\_common/core/sink\_job\_configuration.py                        |      426 |       60 |     86% |67, 95-96, 99, 106-107, 115, 119, 124, 128, 152, 186-193, 195, 203, 249, 332, 341, 439, 443, 448, 452, 463, 467, 480, 486-498, 507-515, 520, 594, 605, 614, 623, 632, 641, 650, 674, 683, 692, 702, 714, 726, 864 |
+| python/hopsworks\_common/core/sink\_job\_configuration.py                        |      433 |       59 |     86% |67, 95-96, 99, 106-107, 115, 119, 124, 128, 152, 186-193, 195, 203, 249, 332, 341, 448, 452, 457, 461, 472, 476, 489, 495-507, 516-524, 608, 624, 633, 642, 651, 660, 669, 693, 702, 711, 721, 733, 745, 884 |
 | python/hopsworks\_common/core/superset\_api.py                                   |      174 |       46 |     74% |111-112, 212, 242-254, 267, 277, 292, 305, 339-352, 365, 375, 390, 403, 435-449, 462, 472, 487, 502, 512 |
 | python/hopsworks\_common/core/superset\_mcp\_api.py                              |       85 |        6 |     93% |122, 148, 163, 179, 183-184 |
 | python/hopsworks\_common/core/tag\_schemas\_api.py                               |       62 |       20 |     68% |66-67, 83-86, 150, 161-164, 200-203, 226, 232-235 |
@@ -380,7 +380,7 @@
 | python/hsfs/core/mail\_sync\_job.py                                              |      592 |       32 |     95% |322-323, 391-392, 412-413, 463-465, 472-473, 500, 523, 598-605, 649, 656-662, 823, 989-990, 1198-1199, 1238, 1270-1271 |
 | python/hsfs/core/monitoring\_window\_config.py                                   |      130 |       29 |     78% |49, 53-55, 63, 67, 70, 152-153, 168-169, 174, 177, 180, 186, 197, 203-214, 231, 236-240, 257, 280, 289 |
 | python/hsfs/core/monitoring\_window\_config\_engine.py                           |      252 |       41 |     84% |52, 79, 88, 133, 170, 234, 247-255, 268, 355-402, 746-757, 797-798, 921, 964, 982 |
-| python/hsfs/core/multi\_table\_ingestion.py                                      |      156 |        7 |     96% |72, 263-264, 273, 320, 336, 412 |
+| python/hsfs/core/multi\_table\_ingestion.py                                      |      181 |        7 |     96% |72, 278, 318-319, 375, 413, 489 |
 | python/hsfs/core/online\_ingestion.py                                            |      172 |       12 |     93% |120, 125, 128-133, 138-139, 147, 155, 176, 211, 346 |
 | python/hsfs/core/online\_ingestion\_api.py                                       |       14 |        7 |     50% |52-64, 93-104 |
 | python/hsfs/core/online\_ingestion\_failure.py                                   |       62 |        2 |     97% |  129, 132 |
@@ -562,7 +562,7 @@
 | python/hsml/utils/schema/tensor.py                                               |        8 |        0 |    100% |           |
 | python/hsml/utils/schema/tensor\_schema.py                                       |       34 |        0 |    100% |           |
 | python/hsml/version.py                                                           |        2 |        2 |      0% |     17-22 |
-| **TOTAL**                                                                        | **70806** | **11246** | **84%** |           |
+| **TOTAL**                                                                        | **70838** | **11245** | **84%** |           |
 
 
 ## Setup coverage badge
