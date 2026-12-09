@@ -34,6 +34,8 @@ app = agent.customize_chat_app()  # restarts from Resources/chat-apps/support_ch
 
 The app copies its template into that folder (`server.mjs` on `@hopsworks/agent-chat`, `web/main.jsx`, `web/theme.css`, `AGENTS.md`) and runs from it. **Read the folder's `AGENTS.md` before changing anything**: `<HopsworksChat />` slots (`headerStart`, `headerEnd`, `footer`, `children`, `components`, `chatProps`), the exported parts (`Header`, `Sidebar`, `Questions`, `AssistantMessage`, `NegativeFeedback`, `useChat()`), `startChatApp()` settings and its `routes` hook (given `who`: never trust the request for who is asking), and what must stay the package's. The package is in the app's image, not the terminal's: try a change with `app.redeploy()` and `app.get_logs()`; a folder that fails to build is logged and the default page served. Removing `CHAT_APP_DIR` from the app's variables goes back to the default app.
 
+**Links in the agent's replies to the app's own routes** are written relative to the page, with no leading slash: `[Question 3 (page 4)](api/page/biology/4)`. The agent cannot know the path the proxy serves the app under, and the page resolves such a link against its own address; `/api/page/biology/4` goes to the host's root instead. Put the form in the agent's instructions. To handle a click in the page (open a viewer instead of a new tab), give `<HopsworksChat />` an `onLinkClick={(event, link) => …}`: `link.path` is the path within the app (`api/page/biology/4`), null for a link to anywhere else, and `event.preventDefault()` keeps the browser from following it. Both need `@hopsworks/agent-chat` 1.2.0 (the folder's `.hopsworks/agent-chat/package.json` says which the app runs on).
+
 ## 3. Embedding the chat in an app of your own
 
 For an app that already has a UI (a FastAPI or Flask app with its own pages, say) and wants the chat as a part of it. Opt-in per app: name the agent on it.
@@ -67,6 +69,8 @@ The app then runs three parts:
 Keep the chat server's own rules: do not add routes that read other people's conversations, never render what the agent or a visitor said as HTML, and keep the forward to the signed headers above (do not let the page set `X-Hopsworks-User`: the server refuses what the signature does not cover). A public link on such an app makes the agent reachable by anyone holding the link, as it does for a chat app.
 
 ## Pitfalls
+
+- A reply shows a link's text followed by "[blocked]": the chat's markdown renderer refused the link. On `@hopsworks/agent-chat` before 1.2.0 that is every link relative to the app (`api/page/4`); there, have the agent write a hash link (`#page/4`), which the page handles (a click listener, and `location.hash` at load), or an absolute `https://` one. On any version it is `javascript:`, `data:` and `file:` links, which stay refused.
 
 - A FastAPI app embeds the chat on `python-app-pipeline` (FastAPI, uvicorn, httpx and the package are there); `python-agent-pipeline` has no `@hopsworks/agent-chat`.
 - `create_app(agent=...)` only takes an agent deployment of the same project (`PYTHON_APP_AGENT_INVALID` otherwise); a model deployment is not an agent.
