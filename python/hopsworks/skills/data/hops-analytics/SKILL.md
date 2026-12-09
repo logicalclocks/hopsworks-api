@@ -93,7 +93,7 @@ A table that references one of a slower cadence (an hourly fact keyed on a daily
 ## Incremental processing
 
 Each silver job is a Hopsworks job with a cron schedule.
-Every scheduled run gets `HOPS_START_TIME` and `HOPS_END_TIME` (ISO-8601 UTC) in its environment: one cron interval, consecutive runs tiling with no gap or overlap, and a re-run of an execution gets the same window.
+Every scheduled run of a job scheduled with `--time-window` gets `HOPS_START_TIME` and `HOPS_END_TIME` (ISO-8601 UTC) in its environment; without it a run gets neither: one cron interval, consecutive runs tiling with no gap or overlap, and a re-run of an execution gets the same window.
 A scheduled run also gets `-start_time <fire instant>` (and may get `-end_time`) appended to its arguments: the instant the schedule fired, which ends the window rather than starting it. The program accepts both and ignores them, naming them in its parser rather than switching to `parse_known_args`, and never reads its window from them (**hops-job**, Windows and backfill).
 The job processes only the bronze rows whose arrival column falls in `[HOPS_START_TIME, HOPS_END_TIME)`:
 
@@ -105,7 +105,7 @@ The job processes only the bronze rows whose arrival column falls in `[HOPS_STAR
   Without the variables (the build's first run, before the job is scheduled) the filter is left out and the whole bronze history is processed; after that, a backfill reprocesses it (`hops job run <job> --start-time 1970-01-01 --end-time <now> --wait` for each job).
 - The silver feature group's primary key is the business key; with `history: full` its `event_time` is the record's own time, and the merge is on both; with `history: latest` it has none, and the merge is on the key. Either way a replayed window is idempotent.
 
-Order: deploy the job, run it once without a window to backfill the whole bronze history, then schedule it (`hops job schedule <job> "<cron>"`) with a start time at the end of that backfill, so the first scheduled window starts where the backfill ended.
+Order: deploy the job, run it once without a window to backfill the whole bronze history, then schedule it (`hops job schedule <job> "<cron>" --time-window`) with a start time at the end of that backfill, so the first scheduled window starts where the backfill ended.
 
 ## The layer's settings
 
@@ -125,7 +125,7 @@ The Factory form asks for these, with these defaults, and `system.yaml` records 
 
 - **Lineage.** Every silver feature group is created with `parents=[<bronze feature groups it reads>]`, and every rejects feature group with its silver table's sources, so Hopsworks' lineage shows bronze to silver (`hops fg lineage <silver>`).
 - **Partitioning.** Decided per silver table at design with **hops-partitioning**, from the bronze table's files on the terminal's mount (`/hopsfs/featurestore/<project>_featurestore.db/<fg>_<version>`): none for small tables, else by hour, day or week, and recorded in `system.yaml` `partitioning` with the evidence.
-- **Schedule.** Each job: `hops job schedule <slug>-silver-<cadence> "<schedule.cadences.<cadence>.cron>" --catchup --max-catchup-runs <its max_catchup_runs>`, so windows missed while the scheduler was down are replayed, one execution each, instead of skipped.
+- **Schedule.** Each job: `hops job schedule <slug>-silver-<cadence> "<schedule.cadences.<cadence>.cron>" --time-window --catchup --max-catchup-runs <its max_catchup_runs>`, so windows missed while the scheduler was down are replayed, one execution each, instead of skipped.
 - **Status.** `hops factory system status <layer>` writes `status/report.html` in the layer's directory: the job's runs, and for every silver and rejects table its rows, last write against the freshness target, rejected share against the gate, and file layout (the hops-table-maintenance scanner), with Claude's summary. The layer's page shows it with **Status**.
 - **Delete.** `hops factory system delete <layer> --assets` deletes a layer with its jobs, tables and directory, then its Factory entry; without `--assets` only the entry. If a semantic layer created an app, verify its recorded job ID, then remove that app with `hops app delete <name>` before retrying cleanup. Use `--force` to stop a running app. Keep an app the layer reused. Part of a layer (a job, or a data mart in gold) is deleted by a change request (**Delete job**, **Delete data mart**, the factory's `changes`), which the build carries out with `hops factory system delete-assets`; in silver the job's cadence and its sources leave the spec with it. A layer never deletes what it reads: a source, or a table tagged as a lower layer (bronze, and silver from gold), stops the delete before anything is deleted.
 - **Changes.** A change to a built layer is requested in the Factory, or with `hops factory run <factory> <slug> --change <id> [--answers FILE]`, as one of its factory's `changes` (silver: **Add tables**, **Delete job**; gold: **Add data mart**, **Edit data mart**, **Delete data mart**, **Delete job**). It is recorded in `system.yaml` under `changes` with `status: pending`, and the build carries it out when it resumes. **Add tables** adds bronze sources (each with its cadence) and a description of the tables wanted, recorded under `additions`, which `/hops-silver <slug> apply` builds.

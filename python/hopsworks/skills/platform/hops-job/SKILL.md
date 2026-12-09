@@ -39,7 +39,7 @@ separately, plus the environment selection `create` cannot do.
 # --overwrite replaces the uploaded script so a re-run does not error on the
 # existing file; without it a second deploy of the same name fails.
 hops job deploy feature-pipeline feature_pipeline.py \
-  --env python-feature-pipeline --cron @daily --run --wait --overwrite
+  --env python-feature-pipeline --cron @daily --time-window --run --wait --overwrite
 ```
 
 Key fact: a job created without an environment silently takes the job type's
@@ -136,7 +136,12 @@ spaces (`run3_baseline`), or put free text in the bundle instead.
 
 A scheduled program processes one data window per fire. The scheduler sets
 `HOPS_START_TIME` and `HOPS_END_TIME` (ISO-8601 with a trailing `Z`) on every
-execution; the window is the previous fire to this one. A scheduled run also
+execution of a job whose time window is on; the window is the previous fire to
+this one. It is off for a new job: turn it on with `--time-window` on
+`hops job schedule` or `hops job deploy`, or a scheduled run gets neither
+variable and a program that needs its window fails or reads the wrong data.
+`hops job info <name> --json` shows it as `config.timeWindowEnvVars`, absent
+for a job that never set it, which means off. A scheduled run also
 gets `-start_time <fire instant>` (and may get `-end_time`) appended to its
 arguments: that is the instant the schedule fired, the end of the window, not
 its start. A program that parses its arguments strictly must accept those two
@@ -156,7 +161,7 @@ the read window in the program from `HOPS_END_TIME`, for example "the newest
 snapshot in the 8 days before the window's end", recorded in `system.yaml`:
 
 ```bash
-hops job schedule telco-churn-inference "0 0 4 1 * ?"         # server default window
+hops job schedule telco-churn-inference "0 0 4 1 * ?" --time-window   # server default window
 hops job schedule-info telco-churn-inference                  # verify cron, enabled, next fire
 ```
 

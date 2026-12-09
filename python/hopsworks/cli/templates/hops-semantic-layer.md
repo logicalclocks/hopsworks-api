@@ -87,7 +87,7 @@ Record `outputs.app` (`name`, `id` from `hops --json app info <app.name>`, `url`
 ### schedule
 
 For each cadence in `schedule.cadences`, deploy its job: `hops job deploy <slug>-<cadence> <generator.program> --env <generator.environment> --args "<its args> --lifecycle <layer.lifecycle>"`.
-Schedule it from the backfill's end, with catch-up, so the days continue from the history: `hops job schedule <slug>-<cadence> "<its cron>" --start-time <the backfill's end> --catchup --max-catchup-runs <its max_catchup_runs>`.
+Schedule it from the backfill's end, with catch-up, so the days continue from the history: `hops job schedule <slug>-<cadence> "<its cron>" --time-window --start-time <the backfill's end> --catchup --max-catchup-runs <its max_catchup_runs>`.
 The catch-up writes the days since the backfill, one run each; wait for the first run (`hops job history <slug>-<cadence>`) and check from its log that it wrote its day.
 Record each in `outputs.jobs` (`{name, cadence, cron, environment, tables}`).
 Run `hops factory system status <slug>` and fix anything it flags.

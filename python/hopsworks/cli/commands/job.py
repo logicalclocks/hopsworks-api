@@ -302,6 +302,15 @@ def job_create(
     "--cron",
     help="Schedule (Quartz cron or @hourly/@daily/@weekly/@monthly shorthand).",
 )
+@click.option(
+    "--time-window/--no-time-window",
+    "time_window",
+    default=None,
+    help=(
+        "Give scheduled runs HOPS_START_TIME and HOPS_END_TIME (the run's data window) "
+        "and HOPS_LOGICAL_DATE. Off for a new job; omitted, the job's setting is kept."
+    ),
+)
 @click.option("--run", "do_run", is_flag=True, help="Run once after deploying.")
 @click.option(
     "--wait", is_flag=True, help="With --run, block until the execution finishes."
@@ -327,6 +336,7 @@ def job_deploy(
     main_class: str | None,
     app_args: str | None,
     cron: str | None,
+    time_window: bool | None,
     do_run: bool,
     wait: bool,
     upload_dir: str | None,
@@ -346,6 +356,7 @@ def job_deploy(
         main_class: JVM entry class for a Spark JAR.
         app_args: Argument string passed to the job.
         cron: Schedule; Quartz or a shorthand. No schedule if omitted.
+        time_window: Turn the scheduled runs' time window on or off; unchanged if omitted.
         do_run: Run once after deploying.
         wait: With ``do_run``, block until the execution terminates.
         upload_dir: HopsFS directory for a local script upload.
@@ -355,6 +366,8 @@ def job_deploy(
     api = project.get_job_api()
 
     config = _job_config(api, job_type, script, environment, main_class, app_args)
+    if time_window is not None:
+        config["timeWindowEnvVars"] = time_window
 
     if os.path.isfile(script):
         dataset = project.get_dataset_api()
@@ -804,6 +817,15 @@ def _expand_cron_alias(cron: str) -> str:
     default=None,
     help="Upper bound on missed intervals to replay during catchup (most-recent wins).",
 )
+@click.option(
+    "--time-window/--no-time-window",
+    "time_window",
+    default=None,
+    help=(
+        "Give scheduled runs HOPS_START_TIME and HOPS_END_TIME (the run's data window) "
+        "and HOPS_LOGICAL_DATE. Off for a new job; omitted, the job's setting is kept."
+    ),
+)
 @click.pass_context
 def job_schedule(
     ctx: click.Context,
@@ -816,11 +838,14 @@ def job_schedule(
     catchup: bool,
     max_active_runs: int,
     max_catchup_runs: int | None,
+    time_window: bool | None,
 ) -> None:
     """Attach (or update) a Quartz cron schedule to ``name``.
 
-    The cron interval is the firing cadence. The data window the job
-    consumes per fire is the previous fire to this one; current servers
+    The cron interval is the firing cadence. A run gets its data window,
+    ``HOPS_START_TIME`` and ``HOPS_END_TIME``, only when the job's time
+    window is on (``--time-window``). The window is the previous fire to
+    this one; current servers
     refuse a negative ``--start-offset-seconds`` and ignore
     ``--end-offset-seconds``, so a program that needs another window derives
     it from ``HOPS_END_TIME``. ``--catchup``
@@ -839,9 +864,19 @@ def job_schedule(
         catchup: Replay missed fires on recovery.
         max_active_runs: Upper bound on concurrent executions.
         max_catchup_runs: Upper bound on missed intervals to replay during catchup.
+        time_window: Turn the scheduled runs' time window on or off; unchanged if omitted.
     """
     job = _get_job(ctx, name)
     cron = _expand_cron_alias(cron)
+    # Saved before the schedule, so its first fire already follows the setting.
+    if time_window is not None and job.time_window_env_vars is not time_window:
+        job.time_window_env_vars = time_window
+        try:
+            job.save()
+        except Exception as exc:  # noqa: BLE001
+            raise click.ClickException(
+                f"Could not save the time window setting: {exc}"
+            ) from exc
     try:
         schedule = job.schedule(
             cron_expression=cron,
