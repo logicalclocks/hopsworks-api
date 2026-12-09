@@ -71,13 +71,13 @@ Then say something in one conversation, start a second one as the same `subject`
 Deploy it like any agent. It imports only `openai`, so the default policy folds the summary with OpenAI on the pod's `OPENAI_API_KEY`:
 
 ```bash
-hops agent create minimal_agent.py --name minimal_agent --framework custom --chat-contract hopsworks
-hops agent start minimal_agent
+hops agent create minimal_agent.py --name minimalagent --framework custom --chat-contract hopsworks
+hops agent start minimalagent
 ```
 
 `deploy_agent(..., memory=False)` deploys the same file stateless, since nothing in it builds a store of its own.
 `hops agent create` has no option for that or for naming a summarizer (its `--memory` is the pod's memory limit in MB), so use the SDK or the deployment form:
 
 ```python
-agents.deploy_agent("minimal_agent.py", name="minimal_agent", memory=False)
+agents.deploy_agent("minimal_agent.py", name="minimalagent", memory=False)
 ```

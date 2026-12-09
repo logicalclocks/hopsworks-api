@@ -401,3 +401,57 @@ class TestToolErrorRate:
 
     def test_no_visible_trajectory_at_all_reports_zero(self):
         assert self.value(self.make([None], trace_status=TraceStatus.MISSING)) == 0.0
+
+
+class TestNoToolErrorSaysWhichToolAndWhy:
+    def grade(self, trace):
+        from hopsworks_agents.eval.evaluators import NoToolErrorEvaluator
+
+        return NoToolErrorEvaluator()._grade(None, None, trace)
+
+    def test_the_failed_tool_and_its_error_are_in_the_verdict(self):
+        result = self.grade(
+            {
+                "tool_error_count": 1,
+                "tool_calls": [
+                    {"name": "search", "status": "STATUS_CODE_OK", "result": "[]"},
+                    {
+                        "name": "read_page",
+                        "status": "STATUS_CODE_ERROR",
+                        "result": "page 9 not found",
+                    },
+                ],
+            }
+        )
+
+        assert result.passed is False
+        assert result.reason == "1 tool call(s) failed: read_page (page 9 not found)"
+        assert result.assertions["failed"] == [
+            {"name": "read_page", "error": "page 9 not found"}
+        ]
+
+    def test_a_failure_with_no_recorded_error_still_names_the_tool(self):
+        result = self.grade(
+            {
+                "tool_error_count": 1,
+                "tool_calls": [{"name": "read_page", "status": "STATUS_CODE_ERROR"}],
+            }
+        )
+
+        assert result.reason == "1 tool call(s) failed: read_page"
+
+    def test_a_long_error_is_clipped(self):
+        result = self.grade(
+            {
+                "tool_error_count": 1,
+                "tool_calls": [
+                    {"name": "t", "status": "STATUS_CODE_ERROR", "result": "x" * 5000}
+                ],
+            }
+        )
+
+        assert len(result.assertions["failed"][0]["error"]) == 300
+
+    def test_a_trace_with_only_the_count_reads_as_before(self):
+        assert self.grade({"tool_error_count": 2}).reason == "2 tool call(s) failed"
+        assert self.grade({"tool_error_count": 0}).passed is True
