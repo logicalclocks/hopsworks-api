@@ -30,7 +30,7 @@ from .evaluator_spec import SpecError, _evaluators_for_suite
 from .judges import LlmJudgeEvaluator
 from .metrics import _run_metrics
 from .models import ExecutionMode, PassPolicy, Suite, Task
-from .run_fields import _run_trials
+from .run_fields import _deployment_ready_timeout_s, _run_trials
 from .runner import RunnerConfig, SuiteRefused, _run_suite
 from .sample_job import _evaluators_for, _run_sample
 
@@ -927,6 +927,9 @@ def _execute(run_id: str, session, base: str, project, host: str, args) -> bool:
             project_id=project.id,
             project_name=project.name,
             deployment_id=run["deploymentId"],
+            # set when the deployment scales to zero: the route that wakes it
+            agent_url=run.get("agentUrl"),
+            agent_host=run.get("agentHost"),
         )
         sources = _check_sources(session, base, host, project, run)
 
@@ -1025,6 +1028,9 @@ def _execute(run_id: str, session, base: str, project, host: str, args) -> bool:
                 **({"timeout_s": args.trial_timeout_s} if args.trial_timeout_s else {}),
                 readiness_timeout_s=args.readiness_timeout_s,
                 max_concurrency=args.max_concurrency,
+                deployment_ready_timeout_s=_deployment_ready_timeout_s(
+                    run, RunnerConfig.deployment_ready_timeout_s
+                ),
                 input_token_price_per_million=run.get("inputTokenPricePerMillion"),
                 output_token_price_per_million=run.get("outputTokenPricePerMillion"),
             ),
