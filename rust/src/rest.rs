@@ -24,9 +24,11 @@ use std::time::{Duration, Instant};
 use chrono::{NaiveDate, NaiveDateTime};
 use serde::Deserialize;
 use serde_json::Value;
-use ureq::unversioned::resolver::DefaultResolver;
+use ureq::config::{Config, IpFamily};
+use ureq::http::Uri;
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
 use ureq::unversioned::transport::{
-    Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport,
+    Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport, time,
 };
 
 /// A feature's type as far as reading its value back matters.
@@ -269,15 +271,63 @@ pub enum RestError {
 /// How long a read waits for input before it asks whether to stop.
 const INTERRUPT_CHECK: Duration = Duration::from_millis(100);
 
-/// ureq's connector, reporting any timeout while it connects as a connect timeout.
+/// The agent's resolver, which looks nothing up and leaves the lookup to `Connecting`.
 ///
+/// ureq asks its resolver on every call, before it looks in its pool, whereas urllib3 looks the host
+/// up only when it opens a connection.
+#[derive(Debug)]
+struct OnConnect;
+
+impl Resolver for OnConnect {
+    fn resolve(
+        &self,
+        _uri: &Uri,
+        _config: &Config,
+        _timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        Ok(self.empty())
+    }
+}
+
+/// ureq's connector, looking the host up first and reporting any timeout while it connects as a
+/// connect timeout.
+///
+/// ureq calls this only for a new connection, never for one it takes from its pool.
 /// Under a caller's deadline ureq reports the whole-call timeout whatever it was doing; urllib3 tells
-/// a connection it could not make in time from a response that did not come. ureq calls this only
-/// for a new connection, never for one it takes from its pool.
+/// a connection it could not make in time from a response that did not come.
 #[derive(Debug)]
 struct Connecting {
     connector: DefaultConnector,
+    resolver: Box<dyn Resolver>,
     interrupted: fn() -> bool,
+}
+
+impl Connecting {
+    /// `details` with the host's addresses, looked up as urllib3 looks them up: for as long as the
+    /// lookup takes, with the time to connect counted from its end.
+    fn looked_up<'a>(
+        &'a self,
+        details: &ConnectionDetails<'a>,
+    ) -> Result<ConnectionDetails<'a>, ureq::Error> {
+        let no_limit = NextTimeout {
+            after: time::Duration::NotHappening,
+            ..details.timeout
+        };
+        Ok(ConnectionDetails {
+            addrs: self
+                .resolver
+                .resolve(details.uri, details.config, no_limit)?,
+            now: (details.current_time)(),
+            resolver: &*self.resolver,
+            uri: details.uri,
+            config: details.config,
+            request_level: details.request_level,
+            timeout: details.timeout,
+            current_time: details.current_time.clone(),
+            run_connector: details.run_connector.clone(),
+            register_shutdown: details.register_shutdown.clone(),
+        })
+    }
 }
 
 impl Connector<()> for Connecting {
@@ -290,7 +340,7 @@ impl Connector<()> for Connecting {
     ) -> Result<Option<Self::Out>, ureq::Error> {
         let transport = self
             .connector
-            .connect(details, chained)
+            .connect(&self.looked_up(details)?, chained)
             .map_err(|error| match error {
                 ureq::Error::Timeout(_) => ureq::Error::Timeout(ureq::Timeout::Connect),
                 other => other,
@@ -414,6 +464,30 @@ impl Client {
         max_idle: usize,
         interrupted: fn() -> bool,
     ) -> Result<Self, String> {
+        Self::with_connector(
+            base_url,
+            headers,
+            verify,
+            ca_pem,
+            timeout,
+            max_idle,
+            Connecting {
+                connector: DefaultConnector::new(),
+                resolver: Box::new(DefaultResolver::default()),
+                interrupted,
+            },
+        )
+    }
+
+    fn with_connector(
+        base_url: &str,
+        headers: Vec<(String, String)>,
+        verify: bool,
+        ca_pem: Option<&[u8]>,
+        timeout: Duration,
+        max_idle: usize,
+        connecting: Connecting,
+    ) -> Result<Self, String> {
         let mut tls = ureq::tls::TlsConfig::builder().disable_verification(!verify);
         if let (true, Some(pem)) = (verify, ca_pem) {
             let certs: Vec<_> = ureq::tls::parse_pem(pem)
@@ -433,6 +507,12 @@ impl Client {
             // header goes to no other host, and no proxy, which hopsworks-api decided against.
             .max_redirects(0)
             .proxy(None)
+            // As urllib3: IPv4 addresses alone on a system that cannot bind an IPv6 one.
+            .ip_family(if can_bind_ipv6() {
+                IpFamily::Any
+            } else {
+                IpFamily::Ipv4Only
+            })
             // As urllib3's default: a bound on each connection attempt and each read, so a large
             // batch whose reads each arrive in time succeeds however long it takes in total.
             .timeout_connect(Some(timeout))
@@ -443,14 +523,7 @@ impl Client {
             .max_idle_connections(max_idle.max(1))
             .tls_config(tls.build())
             .build();
-        let agent = ureq::Agent::with_parts(
-            config,
-            Connecting {
-                connector: DefaultConnector::new(),
-                interrupted,
-            },
-            DefaultResolver::default(),
-        );
+        let agent = ureq::Agent::with_parts(config, connecting, OnConnect);
         let base = base_url.trim_end_matches('/');
         Ok(Client {
             agent,
@@ -530,6 +603,11 @@ impl Client {
     }
 }
 
+/// Whether this system can bind an IPv6 address, as urllib3 asks to choose the addresses it connects to.
+fn can_bind_ipv6() -> bool {
+    std::net::UdpSocket::bind((std::net::Ipv6Addr::LOCALHOST, 0)).is_ok()
+}
+
 fn transport_error(error: ureq::Error) -> RestError {
     match error {
         ureq::Error::Timeout(t @ (ureq::Timeout::Connect | ureq::Timeout::Resolve)) => {
@@ -561,6 +639,7 @@ fn transport_error(error: ureq::Error) -> RestError {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use super::*;
 
@@ -626,6 +705,144 @@ mod tests {
     }
 
     const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+    const OK_CLOSING: &[u8] =
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}";
+
+    /// A server on a local port that answers each request with `OK` and closes a connection after
+    /// `per_connection` answers, with the number of connections it has accepted.
+    fn serving(per_connection: usize) -> (u16, Arc<AtomicUsize>) {
+        use std::io::{BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&accepted);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let mut reader = BufReader::new(stream);
+                for answered in 1..=per_connection {
+                    if !read_request(&mut reader) {
+                        break;
+                    }
+                    let last = answered == per_connection;
+                    let response = if last { OK_CLOSING } else { OK };
+                    reader.get_mut().write_all(response).unwrap();
+                }
+            }
+        });
+        (port, accepted)
+    }
+
+    /// Read one request, false when the client has closed the connection instead.
+    fn read_request(reader: &mut impl std::io::BufRead) -> bool {
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return false;
+            }
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).is_ok()
+    }
+
+    /// ureq's resolver, recording for each lookup whether it was given a time limit.
+    #[derive(Clone, Debug, Default)]
+    struct Recording {
+        time_limited: Arc<Mutex<Vec<bool>>>,
+    }
+
+    impl Resolver for Recording {
+        fn resolve(
+            &self,
+            uri: &Uri,
+            config: &Config,
+            timeout: NextTimeout,
+        ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+            let limited = !timeout.after.is_not_happening();
+            self.time_limited.lock().unwrap().push(limited);
+            DefaultResolver::default().resolve(uri, config, timeout)
+        }
+    }
+
+    #[derive(Debug)]
+    struct NotFound;
+
+    impl Resolver for NotFound {
+        fn resolve(
+            &self,
+            _uri: &Uri,
+            _config: &Config,
+            _timeout: NextTimeout,
+        ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+            Err(ureq::Error::HostNotFound)
+        }
+    }
+
+    fn looking_up_with(port: u16, resolver: impl Resolver) -> Client {
+        Client::with_connector(
+            &format!("http://127.0.0.1:{port}/0.1.0"),
+            vec![],
+            false,
+            None,
+            Duration::from_secs(5),
+            1,
+            Connecting {
+                connector: DefaultConnector::new(),
+                resolver: Box::new(resolver),
+                interrupted: || false,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_call_on_a_pooled_connection_looks_nothing_up() {
+        let (port, accepted) = serving(usize::MAX);
+        let lookups = Recording::default();
+        let client = looking_up_with(port, lookups.clone());
+        let five_seconds = Some(Duration::from_secs(5));
+        for deadline in [None, None, five_seconds, five_seconds] {
+            assert_eq!(client.post(true, b"{}", deadline).unwrap(), b"{}");
+        }
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+        assert_eq!(*lookups.time_limited.lock().unwrap(), [false]);
+    }
+
+    #[test]
+    fn a_new_connection_looks_the_host_up_again() {
+        let (port, accepted) = serving(1);
+        let lookups = Recording::default();
+        let client = looking_up_with(port, lookups.clone());
+        assert_eq!(client.post(true, b"{}", None).unwrap(), b"{}");
+        assert_eq!(
+            client
+                .post(true, b"{}", Some(Duration::from_secs(5)))
+                .unwrap(),
+            b"{}"
+        );
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        // urllib3 puts no time limit on a lookup, a caller's deadline included.
+        assert_eq!(*lookups.time_limited.lock().unwrap(), [false, false]);
+    }
+
+    #[test]
+    fn a_failed_lookup_is_a_transport_error() {
+        // Raised as a ConnectionError, as urllib3's NameResolutionError is.
+        let client = looking_up_with(1, NotFound);
+        for deadline in [None, Some(Duration::from_secs(5))] {
+            let error = client.post(true, b"{}", deadline).unwrap_err();
+            assert!(matches!(error, RestError::Transport(_)), "{error:?}");
+        }
+    }
 
     #[test]
     fn a_wait_for_the_response_stops_when_interrupted() {
