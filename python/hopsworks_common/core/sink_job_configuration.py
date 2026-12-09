@@ -774,6 +774,7 @@ class TableIngestionTarget:
         data_processing_workers: Per-target number of data processing workers.
         resource_config: Per-target worker pod resources, e.g.
             `{"cores": 2, "memory": 4096}`.
+            Hopsworks runs an ingestion worker with at least 2048 MB, which it needs to start and log in: a lower `memory` is raised to it.
         endpoint_config: Per-target REST endpoint configuration.
         file_columns: SQL Server `varbinary(max)` or `image` columns of this table stored as files, besides its FILESTREAM columns; see `SinkJobConfiguration.file_columns`.
         files_directory: The project directory this table's files are written to.
