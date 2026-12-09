@@ -265,7 +265,7 @@ class MultiTableIngestionJob:
             feature_group: The target feature group.
             feature_group_id: The id of the target feature group, as an alternative to passing the object.
             resource_config: The worker pod resources, e.g. `{"memory": 4096, "cores": 2}`.
-                Hopsworks runs an ingestion worker with at least 2048 MB, which it needs to start and log in: a lower `memory` is raised to it.
+                An ingestion worker needs at least 2048 MB to start and log in to Hopsworks: saving the job with a lower `memory` fails.
 
         Returns:
             This ingestion job, so calls can be chained.
