@@ -95,7 +95,10 @@ def robust_scaler(
 def label_encoder(
     feature: pd.Series, statistics: TransformationStatistics = feature_statistics
 ) -> pd.Series:
-    unique_data = sorted(statistics.feature.unique_values)
+    # Missing values get no code: they cannot be sorted with the categories, and missing data stays missing.
+    unique_data = sorted(
+        value for value in statistics.feature.unique_values if not pd.isna(value)
+    )
     value_to_index = {value: index for index, value in enumerate(unique_data)}
     # Unknown categories not present in training dataset are encoded as -1.
     return pd.Series(
@@ -118,6 +121,7 @@ def one_hot_encoder(
     Creates one boolean column per category seen during training.
     Categories absent from training statistics are encoded as all-False.
     Output columns are sorted alphabetically for consistent ordering.
+    A missing value seen during training keeps a column after the categories, which is always False.
 
     Parameters:
         feature: Categorical feature to encode.
@@ -127,15 +131,17 @@ def one_hot_encoder(
         Boolean DataFrame with one column per category seen during training.
     """
     unique_data = list(statistics.feature.unique_values)
+    # Sorting by columns so as to maintain consistency in column order.
+    # A missing value cannot be sorted with the categories, so its column goes last.
+    # It keeps that column because the output width is the number of unique values in the statistics.
+    categories = sorted(value for value in unique_data if not pd.isna(value))
+    missing = [value for value in unique_data if pd.isna(value)]
 
     # One hot encode features. Re-indexing to set missing categories to False and drop categories not in training data statistics.
     # Hence one-hot encoded features would have all categories as False when a category not in training dataset is encountered.
-    one_hot = pd.get_dummies(feature, dtype="bool").reindex(
-        unique_data, axis=1, fill_value=False
+    return pd.get_dummies(feature, dtype="bool").reindex(
+        categories + missing, axis=1, fill_value=False
     )
-
-    # Sorting by columns so as to maintain consistency in column order.
-    return one_hot.reindex(sorted(one_hot.columns), axis=1)
 
 
 @public
