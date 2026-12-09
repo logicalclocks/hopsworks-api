@@ -1742,24 +1742,25 @@ class TestRowsWithoutMetrics:
 class TestExecute:
     SQL = "SELECT SUM(amount) AS revenue FROM orders_1"
 
-    def _arrow(self, rows=2, **headers):
+    def _arrow(self, rows=2, sql=None, **headers):
+        table = pa.table({"revenue": [1.0] * rows})
+        if sql is not None:
+            table = table.replace_schema_metadata({"hopsworks.semantic.sql": sql})
         return _response(
-            content=_arrow_stream(pa.table({"revenue": [1.0] * rows})),
+            content=_arrow_stream(table),
             content_type=ARROW,
             headers=headers,
         )
 
-    def test_an_arrow_answer_says_how_it_was_produced_in_its_headers(self, http, sales):
-        import base64
-
+    def test_an_arrow_answer_says_how_it_was_produced(self, http, sales):
         http._session.request.return_value = self._arrow(
+            sql=self.SQL,
             **{
                 "X-Semantic-Build": "12",
                 "X-Semantic-Stale": "false",
                 "X-Semantic-Max-Rows": "1000000",
-                "X-Semantic-Sql-Base64": base64.b64encode(self.SQL.encode()).decode(),
                 "X-Semantic-Cache": "hit",
-            }
+            },
         )
 
         result = sales.execute(["revenue"], dataframe_type="python")
@@ -1768,6 +1769,13 @@ class TestExecute:
         assert (result.sql, result.build_id) == (self.SQL, 12)
         assert (result.stale, result.truncated) == (False, False)
         assert (result.cache, result.served_from) == ("hit", None)
+
+    def test_the_sql_of_an_arrow_answer_is_not_in_its_rows(self, http, sales):
+        http._session.request.return_value = self._arrow(sql=self.SQL)
+
+        table = sales.query(["revenue"], dataframe_type="pyarrow")
+
+        assert table.schema.metadata is None
 
     def test_an_answer_read_from_an_export_names_it(self, http, sales):
         http._session.request.return_value = self._arrow(
@@ -1829,11 +1837,7 @@ class TestExecute:
         self, http, sales, caplog
     ):
         http._session.request.return_value = self._arrow(
-            **{
-                "X-Semantic-Sql-Base64": "not base64!",
-                "X-Semantic-Build": "twelve",
-                "X-Semantic-Cache": "hit",
-            }
+            **{"X-Semantic-Build": "twelve", "X-Semantic-Cache": "hit"}
         )
 
         with caplog.at_level(logging.WARNING):
@@ -1841,8 +1845,7 @@ class TestExecute:
             rows = sales.query(["revenue"], dataframe_type="python")
 
         assert result.rows == rows == [{"revenue": 1.0}, {"revenue": 1.0}]
-        assert (result.sql, result.build_id, result.cache) == (None, None, "hit")
-        assert "malformed X-Semantic-Sql-Base64" in caplog.text
+        assert (result.build_id, result.cache) == (None, "hit")
         assert "malformed X-Semantic-Build" in caplog.text
 
     def test_a_json_answer_says_it_in_its_body_and_headers(self, http, sales, mocker):
