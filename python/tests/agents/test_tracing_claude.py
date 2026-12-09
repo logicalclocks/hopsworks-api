@@ -430,3 +430,92 @@ class TestWithTheRealInstrumentor:
             if span.name == "ClaudeAgentSDK.query"
         )
         assert "the secret prompt" not in str(dict(model.attributes))
+
+
+class TestAFailingToolSaysWhy:
+    """The error of a tool that raised is on its span and in the log."""
+
+    class Span:
+        def __init__(self):
+            self.attributes = {}
+            self.ended = False
+
+        def set_attribute(self, key, value):
+            assert not self.ended, "an ended span takes no attributes"
+            self.attributes[key] = value
+
+    @pytest.fixture
+    def tracker(self, monkeypatch):
+        span_type = self.Span
+
+        class _ToolSpanTracker:
+            def __init__(self):
+                self._in_flight = {"toolu_1": span_type()}
+                self._tool_names = {"toolu_1": "mcp__papers__read_page"}
+                self.ended_with = []
+
+            def end_tool_span_with_error(self, tool_use_id, error):
+                span = self._in_flight.pop(str(tool_use_id), None)
+                if span is not None:
+                    span.ended = True
+                self.ended_with.append((tool_use_id, error))
+
+        wrappers = types.ModuleType(
+            "openinference.instrumentation.claude_agent_sdk._wrappers"
+        )
+        wrappers._ToolSpanTracker = _ToolSpanTracker
+        wrappers._format_tool_error = lambda error: str(error)
+        package = types.ModuleType("openinference.instrumentation.claude_agent_sdk")
+        package._wrappers = wrappers
+        monkeypatch.setitem(
+            sys.modules, "openinference.instrumentation.claude_agent_sdk", package
+        )
+        monkeypatch.setitem(sys.modules, wrappers.__name__, wrappers)
+        return _ToolSpanTracker
+
+    def test_the_error_becomes_the_spans_output_and_is_logged(self, tracker, caplog):
+        from hopsworks_agents.protocol import tracing
+
+        assert tracing._surface_claude_tool_errors() is True
+        instance = tracker()
+        span = instance._in_flight["toolu_1"]
+
+        with caplog.at_level("WARNING", logger=tracing.log.name):
+            instance.end_tool_span_with_error("toolu_1", ValueError("page 9 not found"))
+
+        assert span.attributes["output.value"] == "page 9 not found"
+        assert span.ended is True
+        assert instance.ended_with == [("toolu_1", instance.ended_with[0][1])]
+        assert "mcp__papers__read_page failed: page 9 not found" in caplog.text
+
+    def test_setting_up_twice_wraps_once(self, tracker):
+        from hopsworks_agents.protocol import tracing
+
+        tracing._surface_claude_tool_errors()
+        wrapped = tracker.end_tool_span_with_error
+        tracing._surface_claude_tool_errors()
+
+        assert tracker.end_tool_span_with_error is wrapped
+
+    def test_a_span_already_gone_still_ends_as_before(self, tracker):
+        from hopsworks_agents.protocol import tracing
+
+        tracing._surface_claude_tool_errors()
+        instance = tracker()
+
+        instance.end_tool_span_with_error("unknown", "boom")
+        instance.end_tool_span_with_error(None, "boom")
+
+        assert len(instance.ended_with) == 2
+
+    def test_an_instrumentor_without_the_tracker_is_left_alone(self, monkeypatch):
+        from hopsworks_agents.protocol import tracing
+
+        package = types.ModuleType("openinference.instrumentation.claude_agent_sdk")
+        monkeypatch.setitem(
+            sys.modules, "openinference.instrumentation.claude_agent_sdk", package
+        )
+        # None makes the import fail even where the real instrumentor is installed.
+        monkeypatch.setitem(sys.modules, package.__name__ + "._wrappers", None)
+
+        assert tracing._surface_claude_tool_errors() is False

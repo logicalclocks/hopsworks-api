@@ -285,6 +285,15 @@ class ToolOrderEvaluator:
         )
 
 
+#: How much of a failed tool's error a verdict quotes.
+_TOOL_ERROR_CHARS = 300
+
+
+def _clip(value: Any, limit: int) -> str:
+    text = "" if value is None else str(value).strip()
+    return text if len(text) <= limit else text[: limit - 1] + "\u2026"
+
+
 class NoToolErrorEvaluator:
     type = "no_tool_error"
     needs_trace = True
@@ -296,13 +305,30 @@ class NoToolErrorEvaluator:
         if trace is None:
             return _ungradable(self.name, self.type, "no trace: tool errors unknown")
         errors = int(trace.get("tool_error_count") or 0)
+        # Which tools, and what they said: a count alone sends the reader off to
+        # reproduce the call by hand to learn what went wrong.
+        failed = [
+            {
+                "name": str(call.get("name") or ""),
+                "error": _clip(call.get("result"), _TOOL_ERROR_CHARS),
+            }
+            for call in trace.get("tool_calls") or []
+            if isinstance(call, dict)
+            and str(call.get("status") or "").endswith("ERROR")
+        ]
+        reason = "no tool errors" if errors == 0 else f"{errors} tool call(s) failed"
+        if errors and failed:
+            reason += ": " + "; ".join(
+                f"{call['name']} ({call['error']})" if call["error"] else call["name"]
+                for call in failed
+            )
         return EvaluatorResult(
             self.name,
             self.type,
             1.0 if errors == 0 else 0.0,
             errors == 0,
-            "no tool errors" if errors == 0 else f"{errors} tool call(s) failed",
-            {"tool_error_count": errors},
+            reason,
+            {"tool_error_count": errors, **({"failed": failed} if failed else {})},
         )
 
 

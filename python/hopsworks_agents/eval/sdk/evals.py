@@ -157,10 +157,18 @@ class Suites:
         )
 
     @public
-    def find(self, name: str) -> Suite | None:
-        """The newest version of the suite with this name, or none."""
-        matches = [s for s in self.list() if s.name == name]
-        return max(matches, key=lambda s: s.version) if matches else None
+    def find(self, name: str, *, published: bool = False) -> Suite | None:
+        """The newest version of the suite with this name, or none.
+
+        The newest version can be a draft, which cannot run: a ``new_version()``
+        that was never published stands in front of the version before it.
+        ``published=True`` returns the newest published version instead, which
+        is the one to hand to ``agent.run()``.
+        """
+        matches = [
+            s for s in self.list() if s.name == name and (s.published or not published)
+        ]
+        return max(matches, key=lambda s: s.version or 0) if matches else None
 
     @public
     def create(

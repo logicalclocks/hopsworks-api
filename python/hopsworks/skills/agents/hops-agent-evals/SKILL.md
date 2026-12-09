@@ -21,7 +21,7 @@ Three loops, cheapest first:
 
 ```python
 agents = project.get_agent_serving()
-agent = agents.get_agent("my_agent")
+agent = agents.get_agent("myagent")
 agent.tracing_ready()                 # the trace store answers
 agent.traces(limit=3)                 # traces are arriving
 agents.suites.list(); agents.runs.list(agent.id)
@@ -38,7 +38,7 @@ agents.suites.list(); agents.runs.list(agent.id)
 ```python
 from hopsworks_agents.eval.sdk import check
 
-agent = agents.get_agent("refunds_agent")     # the deployment these are written for
+agent = agents.get_agent("refundsagent")     # the deployment these are written for
 
 suite = agents.suites.create(
     "Refunds",

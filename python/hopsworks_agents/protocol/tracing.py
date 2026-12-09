@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, Any
 
 from hopsworks_apigen import public
 
-from .conventions import BAGGAGE_PREFIXES
+from .conventions import BAGGAGE_PREFIXES, OUTPUT_VALUE
 
 
 if TYPE_CHECKING:
@@ -433,6 +433,7 @@ def _instrument(framework: str, provider: Any) -> bool:
                 instrumentor.instrument(tracer_provider=provider)
             else:
                 instrumentor.instrument(tracer_provider=provider, config=config)
+            _surface_claude_tool_errors()
             traced = claude_agent_sdk.query
             # The wrapper keeps the function it wraps.
             original = getattr(traced, "__wrapped__", None)
@@ -453,6 +454,51 @@ def _instrument(framework: str, provider: Any) -> bool:
             )
     # 'custom': provider only — the agent instruments itself
     return False
+
+
+#: The longest tool error kept on a span and written to the log.
+MAX_TOOL_ERROR_CHARS = 4000
+
+
+def _surface_claude_tool_errors() -> bool:
+    """Make a failing Claude Agent SDK tool say why, on its span and in the log.
+
+    OpenInference ends the span of a tool that raised with an error status and an exception event, and writes no ``output.value``.
+    A trace reader that shows a tool's result, and every check that reads one, then sees a failed call with nothing in it.
+    The exception never reaches the log either, because the SDK hands it to the model as a tool result instead of raising it.
+    So the error is written as the span's output before the span ends, and logged with the tool's name.
+
+    Reaches into the instrumentor's tool tracker (`_wrappers._ToolSpanTracker` in openinference-instrumentation-claude-agent-sdk 0.1.7).
+    A version without it is left as it is: its spans are the instrumentor's own, as before.
+    """
+    try:
+        from openinference.instrumentation.claude_agent_sdk import _wrappers
+
+        tracker = _wrappers._ToolSpanTracker
+        original = tracker.end_tool_span_with_error
+    except (ImportError, AttributeError):
+        log.debug("this Claude Agent SDK instrumentor has no tool tracker to extend")
+        return False
+    if getattr(original, "_hopsworks_surfaces_error", False):
+        return True
+    describe = getattr(_wrappers, "_format_tool_error", str)
+
+    def end_tool_span_with_error(self: Any, tool_use_id: Any, error: Any) -> None:
+        try:
+            key = None if tool_use_id is None else str(tool_use_id)
+            span = getattr(self, "_in_flight", {}).get(key)
+            if span is not None:
+                message = str(describe(error))[:MAX_TOOL_ERROR_CHARS]
+                name = getattr(self, "_tool_names", {}).get(key) or "tool"
+                span.set_attribute(OUTPUT_VALUE, message)
+                log.warning("Tool %s failed: %s", name, message)
+        except Exception:  # noqa: BLE001 -- saying why must not get in the way of the span ending
+            log.debug("could not record a tool error on its span", exc_info=True)
+        original(self, tool_use_id, error)
+
+    end_tool_span_with_error._hopsworks_surfaces_error = True  # type: ignore[attr-defined]
+    tracker.end_tool_span_with_error = end_tool_span_with_error
+    return True
 
 
 def _instrumentation_config(instrumentor: Any) -> Any:

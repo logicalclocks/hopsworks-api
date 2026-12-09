@@ -10,6 +10,7 @@ time.
 from __future__ import annotations
 
 import json
+import os
 
 import pytest
 from hopsworks_agents.eval.evaluator_spec import _evaluators_for_suite
@@ -431,3 +432,109 @@ class TestTheJobAsksATaskAsItsSubject:
     def test_a_context_that_is_not_an_object_is_dropped(self):
         suite = _to_suite(run(), [task(context="[1, 2]")])
         assert suite.tasks[0].context == {}
+
+
+class TestResultsTheStoreRefused:
+    """A full online store is said as that, and the rows are kept as files."""
+
+    FULL = Exception(1114, "The table 'agent_eval_evaluator_results_1' is full")
+
+    def refuse(self, monkeypatch, refused):
+        from hopsworks_agents.eval import run_job
+
+        written = []
+
+        def insert(store, name, rows):
+            if name in refused:
+                raise self.FULL
+            written.append(name)
+
+        monkeypatch.setattr(run_job, "_insert_online", insert)
+        monkeypatch.setattr(run_job, "_retrying", lambda call, **_: call())
+        return written
+
+    def test_every_table_is_tried_and_the_refused_rows_are_carried(self, monkeypatch):
+        from hopsworks_agents.eval.run_job import ResultsNotStored, _store_rows
+
+        written = self.refuse(monkeypatch, {"results"})
+
+        with pytest.raises(ResultsNotStored) as raised:
+            _store_rows(
+                None,
+                [
+                    ("trials", [{"a": 1}]),
+                    ("results", [{"b": 2}]),
+                    ("metrics", [{"c": 3}]),
+                ],
+            )
+
+        assert written == ["trials", "metrics"]
+        assert raised.value.unwritten == {"results": [{"b": 2}]}
+
+    def test_a_full_store_is_named_as_a_capacity_problem(self, monkeypatch):
+        from hopsworks_agents.eval.run_job import ResultsNotStored, _store_rows
+
+        self.refuse(monkeypatch, {"results"})
+
+        with pytest.raises(ResultsNotStored, match="out of space") as raised:
+            _store_rows(None, [("results", [{"b": 2}])])
+
+        assert "1 rows of results" in str(raised.value)
+        assert "is full" in str(raised.value)
+
+    def test_the_wrapped_driver_error_is_recognised_and_quoted_short(self):
+        from hopsworks_agents.eval.run_job import _out_of_space, _storage_failure
+
+        wrapped = Exception(
+            "(pymysql.err.OperationalError) ... [SQL: INSERT " + "x" * 5000
+        )
+        wrapped.orig = self.FULL
+
+        assert _out_of_space(wrapped)
+        message = _storage_failure({"results": [{}]}, wrapped, kept="/Projects/p/x")
+        assert "kept in /Projects/p/x" in message
+        assert len(message) < 700
+
+    def test_another_failure_is_not_called_a_capacity_problem(self):
+        from hopsworks_agents.eval.run_job import _out_of_space, _storage_failure
+
+        err = Exception(2003, "Can't connect to MySQL server")
+        assert not _out_of_space(err)
+        assert "out of space" not in _storage_failure({"results": [{}]}, err)
+
+    def test_the_refused_rows_are_kept_as_json_lines(self):
+        from datetime import datetime, timezone
+
+        from hopsworks_agents.eval.run_job import _keep_unwritten
+
+        uploads = {}
+
+        class Datasets:
+            def mkdir(self, path):
+                pass
+
+            def upload(self, local, remote, overwrite=False):
+                with open(local, encoding="utf-8") as kept:
+                    uploads[f"{remote}/{os.path.basename(local)}"] = kept.read()
+
+        rows = [
+            {"trial_id": "t", "created_at": datetime(2026, 1, 1, tzinfo=timezone.utc)}
+        ]
+        folder = _keep_unwritten(Datasets(), "proj", "run-1", {"results": rows})
+
+        assert folder == "/Projects/proj/Resources/agent_evals/runs/run-1/unwritten"
+        (line,) = uploads[f"{folder}/results.jsonl"].splitlines()
+        assert json.loads(line)["trial_id"] == "t"
+
+    def test_keeping_them_never_raises(self):
+        from hopsworks_agents.eval.run_job import _keep_unwritten
+
+        class Datasets:
+            def mkdir(self, path):
+                pass
+
+            def upload(self, *args, **kwargs):
+                raise OSError("no space left")
+
+        assert _keep_unwritten(Datasets(), "proj", "run-1", {"results": [{}]}) is None
+        assert _keep_unwritten(None, "proj", "run-1", {"results": [{}]}) is None

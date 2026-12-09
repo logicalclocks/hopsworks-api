@@ -46,6 +46,146 @@ EVALUATOR_RESULTS_FG = "agent_eval_evaluator_results"
 RUN_METRICS_FG = "agent_eval_run_metrics"
 
 
+class ResultsNotStored(RuntimeError):
+    """The online store refused rows a run produced, after the retries.
+
+    Carries the rows by table, so the caller can keep them somewhere else: a
+    verdict is a judge call someone paid for, and a store that is full is not a
+    reason to throw it away.
+    """
+
+    def __init__(
+        self, unwritten: dict[str, list[dict[str, Any]]], cause: BaseException
+    ):
+        self.unwritten = unwritten
+        self.cause = cause
+        super().__init__(_storage_failure(unwritten, cause))
+
+
+def _out_of_space(err: BaseException) -> bool:
+    """MySQL error 1114, which is how RonDB reports a tablespace with no room left."""
+    seen: set[int] = set()
+    current: BaseException | None = err
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        args = getattr(current, "args", ())
+        if args and args[0] == 1114:
+            return True
+        text = str(current)
+        if "(1114," in text or ("The table '" in text and "' is full" in text):
+            return True
+        current = getattr(current, "orig", None) or current.__cause__
+    return False
+
+
+def _storage_failure(
+    unwritten: dict[str, list[dict[str, Any]]],
+    cause: BaseException,
+    kept: str | None = None,
+) -> str:
+    """What to tell the person who started the run; short enough to survive the report."""
+    tables = ", ".join(
+        f"{len(rows)} rows of {name}" for name, rows in unwritten.items()
+    )
+    where = f" The rows were kept in {kept}." if kept else ""
+    # The driver's own error, not SQLAlchemy's wrapping of it, which carries the
+    # statement and every parameter and would push the rest out of the message.
+    said = str(getattr(cause, "orig", None) or cause)
+    if _out_of_space(cause):
+        return (
+            "the online feature store (RonDB) is out of space, so the results of this "
+            f"run could not be stored ({tables}).{where} This is a cluster capacity "
+            "problem, not a fault of the suite or the agent: ask an administrator to "
+            f"free or add RonDB disk space, then run the suite again. RonDB said: {said}"
+        )
+    return (
+        f"the results of this run could not be stored ({tables}).{where} Cause: {said}"
+    )
+
+
+def _store_rows(
+    feature_store: Any, tables: Sequence[tuple[str, list[dict[str, Any]]]]
+) -> None:
+    """Write each table's rows online, and say together which could not be written.
+
+    Every table is tried even after one refuses: the trials table can have room
+    when the results table has none, and a trial row with no verdict still says
+    the agent answered.
+    """
+    unwritten: dict[str, list[dict[str, Any]]] = {}
+    cause: BaseException | None = None
+    for name, rows in tables:
+        if not rows:
+            continue
+        # Online only, so no offline materialization job is started -- see the
+        # note in _write_results. Retried, because an online insert is an upsert
+        # and a 500 under load is the platform's, not the run's.
+        try:
+            _retrying(
+                lambda name=name, rows=rows: _insert_online(feature_store, name, rows),
+                what=f"writing {len(rows)} rows to {name}",
+            )
+        except Exception as err:  # noqa: BLE001 -- gathered, and raised as one below
+            log.error("could not write %d rows to %s: %s", len(rows), name, err)
+            unwritten[name] = rows
+            cause = cause or err
+            continue
+        log.info("wrote %d rows to %s", len(rows), name)
+    if cause is not None:
+        raise ResultsNotStored(unwritten, cause) from cause
+
+
+def _keep_unwritten(
+    dataset_api: Any,
+    project_name: str,
+    run_id: str,
+    unwritten: dict[str, list[dict[str, Any]]],
+) -> str | None:
+    """Keep the rows the online store refused as JSON lines in the project; where, or none.
+
+    Under ``Resources/agent_evals/runs/<run>/unwritten/``, one file per table.
+    Best effort: when the store is full the filesystem may be refusing too, and
+    then the run's own error is all there is.
+    """
+    import tempfile
+    from pathlib import Path
+
+    from .parts import _segment
+
+    if dataset_api is None or not unwritten:
+        return None
+    folder = (
+        f"/Projects/{project_name}/Resources/agent_evals/runs/"
+        f"{_segment(run_id, 'run')}/unwritten"
+    )
+    try:
+        try:
+            _within(PART_STORE_TIMEOUT_S, dataset_api.mkdir, folder)
+        except _StorageStalled:
+            raise
+        except Exception as err:  # noqa: BLE001 -- it may exist; the upload says if not
+            log.debug("mkdir %s: %s", folder, err)
+        with tempfile.TemporaryDirectory() as scratch:
+            for name, rows in unwritten.items():
+                local = Path(scratch) / f"{name}.jsonl"
+                with local.open("w", encoding="utf-8") as out:
+                    for row in rows:
+                        out.write(json.dumps(row, default=str) + "\n")
+                _within(
+                    PART_STORE_TIMEOUT_S,
+                    dataset_api.upload,
+                    str(local),
+                    folder,
+                    overwrite=True,
+                )
+    except Exception:  # noqa: BLE001 -- the run's error is reported all the same
+        log.exception(
+            "could not keep the unwritten rows of run %s in %s", run_id, folder
+        )
+        return None
+    return folder
+
+
 def _api(host: str, project_id: int) -> str:
     return f"{host.rstrip('/')}/hopsworks-api/api/project/{project_id}/agent-evals"
 
@@ -215,20 +355,9 @@ def _write_trials(feature_store: Any, trials: Sequence[Any]) -> None:
     now = datetime.now(tz=timezone.utc)
     rows = _trial_rows(trials, now)
     evaluator_rows = _evaluator_rows(trials, now)
-    for name, batch in (
-        (TRIALS_FG, rows),
-        (EVALUATOR_RESULTS_FG, evaluator_rows),
-    ):
-        if not batch:
-            continue
-        # Online only, so no offline materialization job is started -- see the
-        # note on the run-metrics write below. Retried, because an online insert
-        # is an upsert and a 500 under load is the platform's, not the run's.
-        _retrying(
-            lambda name=name, batch=batch: _insert_online(feature_store, name, batch),
-            what=f"writing {len(batch)} rows to {name}",
-        )
-        log.info("wrote %d rows to %s", len(batch), name)
+    _store_rows(
+        feature_store, [(TRIALS_FG, rows), (EVALUATOR_RESULTS_FG, evaluator_rows)]
+    )
 
 
 def _trial_rows(trials: Sequence[Any], now: datetime) -> list[dict[str, Any]]:
@@ -328,26 +457,22 @@ def _write_results(
         )
     ]
 
-    for name, rows in (
-        (TRIALS_FG, trials),
-        (EVALUATOR_RESULTS_FG, evaluator_rows),
-        (RUN_METRICS_FG, metric_rows),
-    ):
-        if not rows:
-            continue
-        # Online only, and deliberately: an insert that is not online-only
-        # starts the feature group's offline materialization job, which is a
-        # Spark driver and its executors per write. These rows are read back
-        # over JDBC from the online store -- nothing reads the offline copy --
-        # so that was a cluster's worth of work per run for an output nobody
-        # looks at, scheduled against the same nodes as the agent pods it is
-        # recording. `mode: append` went with it: it configures the Delta
-        # writer, which an online-only write never reaches.
-        _retrying(
-            lambda name=name, rows=rows: _insert_online(feature_store, name, rows),
-            what=f"writing {len(rows)} rows to {name}",
-        )
-        log.info("wrote %d rows to %s", len(rows), name)
+    # Online only, and deliberately: an insert that is not online-only
+    # starts the feature group's offline materialization job, which is a
+    # Spark driver and its executors per write. These rows are read back
+    # over JDBC from the online store -- nothing reads the offline copy --
+    # so that was a cluster's worth of work per run for an output nobody
+    # looks at, scheduled against the same nodes as the agent pods it is
+    # recording. `mode: append` went with it: it configures the Delta
+    # writer, which an online-only write never reaches.
+    _store_rows(
+        feature_store,
+        [
+            (TRIALS_FG, trials),
+            (EVALUATOR_RESULTS_FG, evaluator_rows),
+            (RUN_METRICS_FG, metric_rows),
+        ],
+    )
 
 
 def _insert_online(feature_store: Any, name: str, rows: Sequence[Any]) -> None:
@@ -670,6 +795,7 @@ def _execute(run_id: str, session, base: str, project, host: str, args) -> bool:
             log.exception("could not report status %s", status)
 
     sources = None
+    outputs_api = None
     try:
         run = session.get(f"{base}/runs/{run_id}", timeout=60).json()
 
@@ -792,6 +918,13 @@ def _execute(run_id: str, session, base: str, project, host: str, args) -> bool:
         # than an agent one.
         log.exception("a task has an unusable evaluator spec")
         report("FAILED", f"evaluator spec: {err}")
+        return False
+    except ResultsNotStored as err:
+        # The work was done and the store had no room for it. Said as that, and
+        # the rows kept as files, rather than a bare FAILED with a driver error.
+        log.error("run %s: %s", run_id, err)
+        kept = _keep_unwritten(outputs_api, project.name, run_id, err.unwritten)
+        report("FAILED", _storage_failure(err.unwritten, err.cause, kept))
         return False
     except SuiteRefused as err:
         # A refusal is a result, not a crash: the run would have produced

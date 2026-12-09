@@ -15,6 +15,7 @@
 #
 import copy
 import gc
+import logging
 import math
 import time
 import weakref
@@ -478,6 +479,29 @@ class TestVectorDbClient:
     def test_check_filter_when_filter_is_not_logic_or_filter(self):
         with pytest.raises(FeatureStoreException):
             self.target._check_filter("f1 > 20", self.fg2)
+
+    @pytest.mark.parametrize("not_a_filter", [False, True])
+    def test_check_filter_refuses_a_comparison_that_gave_a_bool(self, not_a_filter):
+        # `fg.subject == "x"` on a feature named like a FeatureGroup attribute is a bool; False used to search unfiltered.
+        with pytest.raises(FeatureStoreException, match='fg\\["<name>"\\]'):
+            self.target._check_filter(not_a_filter, self.fg)
+
+    def test_find_neighbors_refuses_a_bool_filter(self):
+        with pytest.raises(FeatureStoreException, match="not a `Filter` or `Logic`"):
+            self.target._find_neighbors(
+                [1.0, 2.0, 3.0], feature=self.f2, k=5, filter=False
+            )
+        self.mock_os_wrapper._search.assert_not_called()
+
+    def test_an_expected_refusal_is_kept_out_of_the_opensearch_log(self, caplog):
+        opensearch_log = logging.getLogger("opensearch")
+        with caplog.at_level(logging.WARNING, logger="opensearch"):
+            with vector_db_client._expecting_refusal():
+                opensearch_log.warning("POST /i/_search [status:400 request:0.010s]")
+            opensearch_log.warning("POST /i/_search [status:500 request:0.010s]")
+
+        assert "status:400" not in caplog.text
+        assert "status:500" in caplog.text
 
     def test_read_with_keys(self):
         actual = self.target._read(

@@ -20,6 +20,7 @@ import contextlib
 import json
 import logging
 import math
+import threading
 import time
 import weakref
 from datetime import datetime, timezone
@@ -45,6 +46,35 @@ if TYPE_CHECKING:
     from hsfs.feature import Feature
 
 _logger = logging.getLogger(__name__)
+
+
+# The threads whose next OpenSearch request is expected to be refused.
+_expecting_refusal_threads: set[int] = set()
+
+
+def _keep_log_record(record: logging.LogRecord) -> bool:
+    """Drop the OpenSearch client's log records of a request this thread expects to be refused."""
+    return threading.get_ident() not in _expecting_refusal_threads
+
+
+# The logger opensearch-py reports a failed request on, as a warning with the request line and status.
+logging.getLogger("opensearch").addFilter(_keep_log_record)
+
+
+@contextlib.contextmanager
+def _expecting_refusal():
+    """Keep a request that is meant to fail out of the log.
+
+    The probes for an index's result limits send a request that OpenSearch always answers with 400, and read the limit from the error.
+    The OpenSearch client logs every 400 as a warning, which reads as a fault in each process that searches the index: an agent deployment logged one at every start.
+    Only this thread's records are dropped, and only while the probe runs.
+    """
+    thread = threading.get_ident()
+    _expecting_refusal_threads.add(thread)
+    try:
+        yield
+    finally:
+        _expecting_refusal_threads.discard(thread)
 
 
 class VectorDbClient:
@@ -262,7 +292,8 @@ class VectorDbClient:
                 try:
                     # It is expected that this request ALWAYS fails because requested k is too large.
                     # The purpose here is to get the max k allowed from the vector database, and cache it.
-                    search(2**31 - 1)
+                    with _expecting_refusal():
+                        search(2**31 - 1)
                 except VectorDatabaseException as e:
                     if (
                         e.reason == VectorDatabaseException.REQUESTED_K_TOO_LARGE
@@ -711,8 +742,17 @@ class VectorDbClient:
         return result
 
     def _check_filter(self, filter, fg):
-        if not filter:
+        # Only None is no filter: a bool is a comparison that never became a filter, and searching unfiltered for it would return rows the caller asked to exclude.
+        if filter is None:
             return
+        if isinstance(filter, bool):
+            raise FeatureStoreException(
+                f"filter is `{filter}`, not a `Filter` or `Logic`: the comparison was made on "
+                "something that is not a feature. "
+                "`fg.<name>` is the feature group's own attribute when the two share a name "
+                "(such as `subject`, `name`, `version` or `description`); "
+                'use `fg["<name>"]` or `fg.get_feature("<name>")` to build the filter.'
+            )
         if isinstance(filter, Filter):
             if filter.feature.feature_group_id != fg.id:
                 raise FeatureStoreException(
@@ -953,7 +993,7 @@ class VectorDbClient:
             if not pk:
                 raise FeatureStoreException("No pk provided.")
 
-            if filter:
+            if filter is not None:
                 self._check_filter(filter, self._fg_embedding_map[fg_id].feature_group)
                 filter_query = self._get_query_filter(
                     filter,
@@ -971,7 +1011,8 @@ class VectorDbClient:
                 if VectorDbClient._index_result_limit_n.get(index_name) is None:
                     try:
                         query["size"] = 2**31 - 1
-                        opensearch_client._search(body=query, index=index_name)
+                        with _expecting_refusal():
+                            opensearch_client._search(body=query, index=index_name)
                     except VectorDatabaseException as e:
                         if (
                             e.reason

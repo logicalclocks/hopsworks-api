@@ -446,6 +446,9 @@ JUDGE_IMAGE_TYPES = ("image/png", "image/jpeg", "image/gif", "image/webp")
 #: How many images one judgement is shown, attachments first.
 MAX_JUDGE_IMAGES = 8
 
+#: How many times a judge is asked before a reply with no scores gives the trial up.
+JUDGE_ATTEMPTS = 3
+
 
 def _images_for(task: Task, trial: Trial) -> tuple[list[Any], str, int]:
     """The images a judge is shown, the prompt's list of them, and how many are the reply's.
@@ -613,26 +616,42 @@ class LlmJudgeEvaluator:
             images=listing,
         )
 
-        try:
-            # Images only when there are some, so a completer written before
-            # judges could see them -- one taking just the prompt -- still works.
-            raw = (
-                self._complete(prompt, images=images)
-                if images
-                else self._complete(prompt)
-            )
-        except Exception as err:  # noqa: BLE001 — a broken judge is not a broken agent
-            log.warning("judge call failed: %s", err)
-            return _judge_unusable(self.name, self.type, f"judge call failed: {err}")
+        parsed: Any = None
+        scores: Any = None
+        for attempt in range(1, JUDGE_ATTEMPTS + 1):
+            try:
+                # Images only when there are some, so a completer written before
+                # judges could see them -- one taking just the prompt -- still works.
+                raw = (
+                    self._complete(prompt, images=images)
+                    if images
+                    else self._complete(prompt)
+                )
+            except Exception as err:  # noqa: BLE001 — a broken judge is not a broken agent
+                log.warning("judge call failed: %s", err)
+                return _judge_unusable(
+                    self.name, self.type, f"judge call failed: {err}"
+                )
 
-        parsed = _json_from(raw)
-        scores = (parsed or {}).get("scores")
+            parsed = _json_from(raw)
+            scores = (parsed or {}).get("scores")
+            if isinstance(scores, dict):
+                break
+            # A model asked for JSON now and then answers in prose, or stops
+            # before the object closes. Asked again it almost always answers
+            # properly, so the trial is not given up on the first such reply.
+            log.warning(
+                "judge %s returned no per-criterion scores (attempt %d of %d)",
+                self.name,
+                attempt,
+                JUDGE_ATTEMPTS,
+            )
         if not isinstance(scores, dict):
             return _judge_unusable(
                 self.name,
                 self.type,
-                "judge did not return per-criterion scores; scoring zero here "
-                "would blame the agent for the judge",
+                f"judge did not return per-criterion scores in {JUDGE_ATTEMPTS} "
+                "attempts; scoring zero here would blame the agent for the judge",
             )
 
         graded: dict[str, float] = {}

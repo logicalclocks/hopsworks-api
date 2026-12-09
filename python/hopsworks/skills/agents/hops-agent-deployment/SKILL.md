@@ -18,8 +18,8 @@ Start with a deterministic **LLM workflow** (a fixed sequence of steps) and only
 
 ```bash
 hops agent list                  # what agents exist (confirms auth + serving reachable)
-hops agent info my_agent         # status, URL, git source and commit
-hops agent logs my_agent         # startup and request errors land here
+hops agent info myagent         # status, URL, git source and commit
+hops agent logs myagent         # startup and request errors land here
 ```
 
 ## Ask the user (only when state is ambiguous)
@@ -183,18 +183,20 @@ Streaming, multimodal content, memory tiers, progress events and the structure g
 ## Deploy — CLI (preferred for local sources)
 
 ```bash
-hops agent create my_agent.py --name my_agent \
-  --requirements requirements.txt --environment my_agent \
+hops agent create my_agent.py --name myagent \
+  --requirements requirements.txt --environment myagent \
   --framework langgraph --chat-contract hopsworks [--memory 3072]
-hops agent start my_agent                       # waits for RUNNING
-hops agent info my_agent                        # status + URL
-hops agent logs my_agent                        # follow startup / errors
-hops agent stop my_agent
-hops agent delete my_agent --yes
+hops agent start myagent                       # waits for RUNNING
+hops agent info myagent                        # status + URL
+hops agent logs myagent                        # follow startup / errors
+hops agent stop myagent
+hops agent delete myagent --yes
 ```
 
+A deployment's name is letters and digits only, starting with a letter (it is part of the inference URL), so an entry named `my_agent.py` needs `--name myagent`; the environment name may keep underscores and dashes.
+
 `create` re-run uploads the latest code and rewrites the predictor; a running agent is left untouched (`start`, or `restart` from Python, rolls it onto the new code).
-`hops agent query my_agent --data '{"prompt": "hello"}'` sends one chat turn through the agent's chat contract: the one set with `--chat-contract`, or else the one its manifest or OpenAPI document publishes.
+`hops agent query myagent --data '{"prompt": "hello"}'` sends one chat turn through the agent's chat contract: the one set with `--chat-contract`, or else the one its manifest or OpenAPI document publishes.
 A body with `instances` or `inputs` goes to KServe `predict` instead, which is what the legacy `Predict` class contract expects.
 From Python, a protocol agent is spoken to with `agent.chat()`; the UI chat panel works too.
 
@@ -208,7 +210,7 @@ Set them when you deploy, from the model the agent actually uses:
 
 ```python
 agents.deploy_agent(
-    "my_agent.py", name="my_agent",
+    "my_agent.py", name="myagent",
     tracing={
         "enabled": True,
         "input_token_price_per_million_tokens": 3.0,
@@ -272,9 +274,9 @@ agents = project.get_agent_serving()
 
 agent = agents.deploy_agent(
     entry="my_agent.py",                 # .py file or a dir with pyproject.toml
-    name="my_agent",
+    name="myagent",
     requirements="requirements.txt",
-    environment="my_agent",
+    environment="myagent",
     framework="langgraph",               # same value as AgentApp(framework=...)
     chat_config="hopsworks",             # AgentApp speaks the Hopsworks agent protocol
     tracing={"enabled": True},           # spans for evals, feedback and failure analysis
@@ -302,7 +304,7 @@ A new agent that builds an `AgentApp` gets the `"hopsworks"` contract.
 **A git-backed agent is not read, so pass both explicitly.**
 On a redeploy that omits them, the framework is the code's literal when it has one and the stored value otherwise, and the chat contract is kept.
 So a framework changed in the UI is replaced on the next bare redeploy when the code names a different one: change it in the code, or pass `framework=`.
-Check with `hops agent info my_agent` (the **Framework** and **Chat contract** rows) or `agent.deployment.predictor.agent_framework` / `.chat_config`.
+Check with `hops agent info myagent` (the **Framework** and **Chat contract** rows) or `agent.deployment.predictor.agent_framework` / `.chat_config`.
 
 ### A2A discovery: hostname, public card, gRPC
 
@@ -347,12 +349,12 @@ When the source lives in Git, give the repository instead of a local path. The r
 ```python
 agent = agents.deploy_agent(
     entry="agent.py",                    # repo-relative
-    name="my_agent",
+    name="myagent",
     git_url="https://github.com/acme/my-agent-repo.git",
     git_provider="GitHub",
     git_branch="main",
     git_auto_redeploy=True,              # roll to branch HEAD on every new commit
-    environment="my_agent",
+    environment="myagent",
     framework="langgraph",               # not read from a git source: always pass it
     chat_config="hopsworks",
 )
@@ -363,7 +365,7 @@ agent = agents.deploy_agent(
 ## Talk to the agent — SDK
 
 ```python
-agent = agents.get_agent("my_agent")           # by name or deployment id; None if missing
+agent = agents.get_agent("myagent")           # by name or deployment id; None if missing
 agents.get_agents()                            # every agent in the project, for scripts
 
 reply = agent.chat("hello")                    # ChatReply: .text, .conversation_id, .trace_id

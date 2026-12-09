@@ -215,6 +215,45 @@ class TestWhenTheJudgeMisbehaves:
         assert result.passed is None
         assert "rate limited" in result.reason
 
+    def test_a_reply_with_no_scores_is_asked_for_again(self):
+        # the flake this covers: one prose reply, then a proper one on a rerun
+        from hopsworks_agents.eval.judge_config import _parse_judge_config
+
+        replies = iter(["I think the answer is fine.", GOOD])
+        asked = []
+
+        def complete(prompt):
+            asked.append(prompt)
+            return next(replies)
+
+        evaluator = LlmJudgeEvaluator(
+            complete, _parse_judge_config({"type": "llm_judge"})
+        )
+        result = evaluator._grade(task(), trial(), None)
+
+        assert len(asked) == 2
+        assert result.passed is True
+        assert result.ungradable is False
+
+    def test_a_judge_that_never_scores_is_given_up_after_the_attempts(self):
+        from hopsworks_agents.eval.judge_config import _parse_judge_config
+        from hopsworks_agents.eval.judges import JUDGE_ATTEMPTS
+
+        asked = []
+
+        def complete(prompt):
+            asked.append(prompt)
+            return "no json here"
+
+        evaluator = LlmJudgeEvaluator(
+            complete, _parse_judge_config({"type": "llm_judge"})
+        )
+        result = evaluator._grade(task(), trial(), None)
+
+        assert len(asked) == JUDGE_ATTEMPTS
+        assert result.ungradable is True
+        assert "per-criterion scores" in result.reason
+
     def test_unparseable_output_is_ungradable(self):
         result = judge("I think it was pretty good actually")._grade(
             task(), trial(), None

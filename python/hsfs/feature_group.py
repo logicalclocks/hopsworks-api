@@ -4335,6 +4335,8 @@ class FeatureGroup(FeatureGroupBase):
                 Required only if there are multiple embeddings.
             k: The number of nearest neighbors to retrieve.
             filter: A filter expression to restrict the search space.
+                Build it from features read by name, as in `fg["subject"] == "physics"`.
+                `fg.subject` is the feature group's own attribute when a feature shares its name, and comparing that gives a `bool`, which is refused.
             options:
                 The options used for the request to the vector database.
                 The keys are attribute values of the `hsfs.core.opensearch.OpensearchRequestOption` class.
@@ -7034,6 +7036,8 @@ class ExternalFeatureGroup(FeatureGroupBase):
                 Required only if there are multiple embeddings.
             k: The number of nearest neighbors to retrieve.
             filter: A filter expression to restrict the search space.
+                Build it from features read by name, as in `fg["subject"] == "physics"`.
+                `fg.subject` is the feature group's own attribute when a feature shares its name, and comparing that gives a `bool`, which is refused.
             options:
                 The options used for the request to the vector database.
                 The keys are attribute values of the `hsfs.core.opensearch.OpensearchRequestOption` class.
