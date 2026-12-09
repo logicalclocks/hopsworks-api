@@ -112,7 +112,7 @@ def _storage_failure(
             "the online feature store (RonDB) is out of space, so the results of this "
             f"run could not be stored ({tables}).{where} This is a cluster capacity "
             "problem, not a fault of the suite or the agent: ask an administrator to "
-            f"free or add RonDB disk space, then run the suite again. RonDB said: {said}"
+            f"free or add RonDB disk space, then run it again. RonDB said: {said}"
         )
     return (
         f"the results of this run could not be stored ({tables}).{where} Cause: {said}"

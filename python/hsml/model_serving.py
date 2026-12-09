@@ -53,8 +53,8 @@ _DEFAULT_UNAVAILABLE_MESSAGE = (
     "reach it. Ask the deployment owner to start it, or a cluster admin to change the project default model."
 )
 _AGENT_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_-]+$")
-# What the backend accepts as a deployment's name: it is a segment of the inference URL.
-_DEPLOYMENT_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]*$")
+# What the backend accepts as a deployment's name: letters and digits with no leading digit, as a segment of the inference URL, and a lowercase DNS label, as the name of the KServe resources.
+_DEPLOYMENT_NAME_RE = re.compile(r"^[a-z][a-z0-9]*$")
 _GIT_PROVIDER_ALIASES = {
     "github": "GitHub",
     "gitlab": "GitLab",
@@ -752,7 +752,7 @@ class ModelServing:
             name:
                 Name of the deployment, also used as the default Python environment name.
                 Defaults to the basename of `entry` (without the `.py` extension for scripts).
-                Letters and digits only, starting with a letter, because it is part of the deployment's inference URL; an entry named `my_agent.py` needs a `name` such as `myagent`.
+                Lowercase letters and digits only, starting with a letter, because it is part of the deployment's inference URL and names its Kubernetes resources; an entry named `my_agent.py` or `MyAgent.py` needs a `name` such as `myagent`.
             requirements: Local path to a `requirements.txt` to install into the environment.
             environment:
                 Name of the Python environment to use; defaults to `name`.
@@ -817,7 +817,7 @@ class ModelServing:
             The deployment metadata object.
 
         Raises:
-            ValueError: If `entry` is neither a `.py` file nor a directory with `pyproject.toml`, or if `name` is not letters and digits starting with a letter, or `environment` contains characters outside `[A-Za-z0-9_-]`.
+            ValueError: If `entry` is neither a `.py` file nor a directory with `pyproject.toml`, or if `name` is not lowercase letters and digits starting with a letter, or `environment` contains characters outside `[A-Za-z0-9_-]`.
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
         """
         if knative_mode:
@@ -1454,18 +1454,18 @@ def _validate_agent_identifier(value: str, field: str) -> None:
 def _validate_agent_name(value: str, derived_from_entry: bool = False) -> None:
     """Reject a deployment name the backend would refuse, before anything is created or uploaded.
 
-    A deployment's name is a segment of its inference URL, so the backend takes letters and digits only, starting with a letter.
+    A deployment's name is a segment of its inference URL and the name of its Kubernetes resources, so the backend takes lowercase letters and digits only, starting with a letter.
     Refused here because the backend says so only once the environment exists and the files are uploaded.
     """
     if _DEPLOYMENT_NAME_RE.fullmatch(value):
         return
-    suggestion = re.sub(r"[^A-Za-z0-9]", "", value).lstrip("0123456789")
+    suggestion = re.sub(r"[^a-z0-9]", "", value.lower()).lstrip("0123456789")
     raise ValueError(
-        f"name must match {_DEPLOYMENT_NAME_RE.pattern!r} (letters and digits, starting with a letter), "
+        f"name must match {_DEPLOYMENT_NAME_RE.pattern!r} (lowercase letters and digits, starting with a letter), "
         f"got {value!r}"
         + (", which was taken from the entry's file name" if derived_from_entry else "")
         + ". "
-        "A deployment's name is part of its inference URL, so underscores and dashes are not allowed"
+        "A deployment's name is part of its inference URL and names its Kubernetes resources, so uppercase letters, underscores and dashes are not allowed"
         + (f"; pass name={suggestion!r}, for example." if suggestion else ".")
     )
 

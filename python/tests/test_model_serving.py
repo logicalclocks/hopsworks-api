@@ -308,7 +308,7 @@ class TestDeployAgentIdentifierValidation:
         with pytest.raises(ValueError, match="name must match"):
             ms.deploy_agent(entry=str(script), name=bad)
 
-    @pytest.mark.parametrize("bad", ["my_agent", "my-agent", "1agent"])
+    @pytest.mark.parametrize("bad", ["my_agent", "my-agent", "1agent", "MyAgent"])
     def test_rejects_a_name_the_backend_would_refuse_before_any_write(
         self, ms, script, mocker, bad
     ):
@@ -322,6 +322,13 @@ class TestDeployAgentIdentifierValidation:
         script = tmp_path / "my_agent.py"
         script.write_text("")
         with pytest.raises(ValueError, match="entry's file name.*name='myagent'"):
+            ms.deploy_agent(entry=str(script))
+
+    def test_a_refused_name_is_told_a_name_the_backend_takes(self, ms, tmp_path):
+        # every deployment is a KServe one, whose name is a lowercase DNS label
+        script = tmp_path / "My_Agent2.py"
+        script.write_text("")
+        with pytest.raises(ValueError, match="name='myagent2'"):
             ms.deploy_agent(entry=str(script))
 
     @pytest.mark.parametrize("bad", ["../escape", "a/b", ".."])

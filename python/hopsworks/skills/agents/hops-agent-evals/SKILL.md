@@ -124,6 +124,11 @@ pass. Gates are advisory — they report, they do not block a deploy.
 
 **Human review of a judge.** `run.review_trial(trial, passed=..., reason=..., evaluator="quality")` records a person's verdict per judge; the UI shows judge agreement per evaluator from these.
 
+**When a run's results cannot be stored.** A run that fails with "the online feature store (RonDB) is out of space" graded its trials and could not write them; nothing is wrong with the suite or the agent.
+The rows it could not write are kept as JSON lines in `Resources/agent_evals/runs/<run id>/unwritten/`, one file per table and batch (`agent_eval_trials-batch-0001.jsonl`, `agent_eval_evaluator_results-final.jsonl`, ...), and the run's error says when only part of them could be kept.
+They are for reading, not a second store: `pd.read_json("/hopsfs/Resources/agent_evals/runs/<run id>/unwritten/agent_eval_evaluator_results-final.jsonl", lines=True)` gives the verdicts and their reasons, and nothing reads the folder back into the run, so `run.results()`, the run's page and `agent.gates()` stay empty for it.
+Once an administrator has freed or added RonDB disk space, run it again; the folder is removed with the suite, and a deletion request for a trace removes that trace's rows from it.
+
 ## 2. Online sampling and the evaluation job
 
 ```python

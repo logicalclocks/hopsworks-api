@@ -193,7 +193,7 @@ hops agent stop myagent
 hops agent delete myagent --yes
 ```
 
-A deployment's name is letters and digits only, starting with a letter (it is part of the inference URL), so an entry named `my_agent.py` needs `--name myagent`; the environment name may keep underscores and dashes.
+A deployment's name is lowercase letters and digits only, starting with a letter (it is part of the inference URL and names the Kubernetes resources), so an entry named `my_agent.py` or `MyAgent.py` needs `--name myagent`; the environment name may keep underscores and dashes.
 
 `create` re-run uploads the latest code and rewrites the predictor; a running agent is left untouched (`start`, or `restart` from Python, rolls it onto the new code).
 `hops agent query myagent --data '{"prompt": "hello"}'` sends one chat turn through the agent's chat contract: the one set with `--chat-contract`, or else the one its manifest or OpenAPI document publishes.
