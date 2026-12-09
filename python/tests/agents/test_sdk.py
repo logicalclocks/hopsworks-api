@@ -492,6 +492,17 @@ class TestSuites:
         )
         assert evals.suites.find("x").version == 3
 
+    def test_find_can_skip_a_draft_standing_in_front_of_the_published_version(self):
+        rows = [
+            {"suiteId": "a", "name": "x", "version": 1, "status": "PUBLISHED"},
+            {"suiteId": "a", "name": "x", "version": 2, "status": "PUBLISHED"},
+            {"suiteId": "a", "name": "x", "version": 3, "status": "DRAFT"},
+        ]
+        evals, _ = client(Reply(rows), Reply(rows), Reply(rows[2:]))
+        assert evals.suites.find("x").version == 3
+        assert evals.suites.find("x", published=True).version == 2
+        assert evals.suites.find("x", published=True) is None
+
 
 class TestTasks:
     def test_the_promotion_queue_is_a_filter(self):

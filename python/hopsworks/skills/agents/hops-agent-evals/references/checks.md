@@ -36,6 +36,8 @@ The sizes above are defaults: an agent declares its own in `AgentApp(attachment_
 
 What the reply carries beyond text -- its non-text parts and every part of the artifacts it returns -- is graded by the three part checks above and kept with the trial: `trial.output_parts` lists them, `agents.runs.output_part(trial, "chart.png")` reads one's bytes (kept up to 10 MB), and the run's page shows them.
 A judge whose `inputs` include `images` is shown the task's attached pictures and the reply's pictures (PNG, JPEG, GIF, WebP; up to 8) and needs a key: the Claude Code login cannot show a judge images.
+A picture a tool returns is not among them: the judge reads a tool's result as the text on its span (`tool_results`), so details the agent read off such a picture -- the labels of a diagram, the marks on a scanned page -- look unsupported to it and can be scored as fabrication.
+Until a judge is shown those pictures, put what the picture shows into the task's expectation for that judge, so it grades the reply against it.
 Audio is not transcribed for a judge; grade it with `response_part` or a `python` check, whose `ctx.attachments` and `ctx.output_parts` carry the bytes (`part.text` for a text file).
 Part checks grade suite runs only: a trace keeps no parts, so a monitor refuses them.
 

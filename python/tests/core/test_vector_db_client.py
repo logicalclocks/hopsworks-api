@@ -15,6 +15,7 @@
 #
 import copy
 import gc
+import logging
 import math
 import time
 import weakref
@@ -478,6 +479,38 @@ class TestVectorDbClient:
     def test_check_filter_when_filter_is_not_logic_or_filter(self):
         with pytest.raises(FeatureStoreException):
             self.target._check_filter("f1 > 20", self.fg2)
+
+    @pytest.mark.parametrize("not_a_filter", [False, True])
+    def test_check_filter_refuses_a_comparison_that_gave_a_bool(self, not_a_filter):
+        # `fg.subject == "x"` on a feature named like a FeatureGroup attribute is a bool; False used to search unfiltered.
+        with pytest.raises(FeatureStoreException, match='fg\\["<name>"\\]'):
+            self.target._check_filter(not_a_filter, self.fg)
+
+    def test_find_neighbors_refuses_a_bool_filter(self):
+        with pytest.raises(FeatureStoreException, match="not a `Filter` or `Logic`"):
+            self.target._find_neighbors(
+                [1.0, 2.0, 3.0], feature=self.f2, k=5, filter=False
+            )
+        self.mock_os_wrapper._search.assert_not_called()
+
+    def test_an_expected_refusal_is_kept_out_of_the_opensearch_log(self, caplog):
+        # The records as opensearch-py's log_request_fail writes them.
+        opensearch_log = logging.getLogger("opensearch")
+        line = "%s %s [status:%s request:%.3fs]"
+        with caplog.at_level(logging.DEBUG, logger="opensearch"):
+            with vector_db_client._expecting_refusal():
+                opensearch_log.warning(line, "POST", "/i/_search", 400, 0.01)
+                opensearch_log.warning(line, "POST", "/i/_search", 503, 0.01)
+                opensearch_log.warning(line, "POST", "/i/_search", "N/A", 0.01)
+                opensearch_log.warning("Connection refused")
+            opensearch_log.warning(line, "POST", "/i/_search", 400, 0.02)
+
+        # Only the probe's own 400: a real fault during the probe, and a 400 outside it, stay.
+        assert "status:400 request:0.010s" not in caplog.text
+        assert "status:503" in caplog.text
+        assert "status:N/A" in caplog.text
+        assert "Connection refused" in caplog.text
+        assert "status:400 request:0.020s" in caplog.text
 
     def test_read_with_keys(self):
         actual = self.target._read(

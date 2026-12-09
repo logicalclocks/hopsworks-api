@@ -36,7 +36,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 from ._retry import _retrying
-from .evaluators import Evaluator, Trace, _verdict
+from .evaluators import Evaluator, Trace, _verdict, _was_skipped
 from .models import PassPolicy, Task, TraceStatus, Trial, TrialStatus
 from .run_fields import _run_trials
 from .runner import RunnerConfig, RunResult, _cost, _transcript
@@ -345,6 +345,20 @@ def _grade_trace(
     # not -- a judge whose provider refused the call (out of credits, a bad key). That
     # second case used to be TRACE_MISSING too, so a window graded by a judge with no
     # credits read as a broken tracing pipeline while every trace was there.
+    if _was_skipped(trial.evaluator_results):
+        # A check the sample asked for could not reach a verdict -- a judge with
+        # no key, or one that never returned a full scorecard. The checks that
+        # are left are not the answer, as in a suite run: `no_tool_error` passing
+        # says nothing about whether the reply was right, and counting the trace
+        # as passed would report a judged pass rate nobody judged.
+        trial.status = TrialStatus.EVALUATOR_ERROR
+        trial.error_type = "EVALUATOR_SKIPPED"
+        trial.error_message = "; ".join(
+            str(r.reason or "")
+            for r in trial.evaluator_results
+            if r.assertions.get("skipped")
+        )
+        return trial
     trial.status = (
         TrialStatus.PASSED
         if outcome
