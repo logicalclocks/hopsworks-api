@@ -242,7 +242,7 @@
 | python/hopsworks\_common/core/rest\_endpoint.py                                  |      236 |       59 |     75% |48-51, 60, 63, 68, 102, 106-109, 115, 124, 130, 141, 144-146, 152, 157, 167, 182-183, 186, 201-203, 206, 271-277, 280, 305-310, 313, 325, 333, 366, 382, 385, 410-413, 418, 429-433, 440, 450 |
 | python/hopsworks\_common/core/search\_api.py                                     |      133 |       62 |     53% |59-61, 67, 73, 79, 83, 86, 98-117, 124, 129, 133, 136, 148-152, 251, 313-322, 376-385, 439-448, 499-508, 528-539, 561-576, 602, 608, 624-626, 630-632 |
 | python/hopsworks\_common/core/secret\_api.py                                     |       61 |       16 |     74% |57-62, 92-93, 119-125, 161-163, 231-237 |
-| python/hopsworks\_common/core/semantic\_layer\_api.py                            |      577 |       12 |     98% |474, 678, 991-992, 994, 1186, 1345, 1429-1433 |
+| python/hopsworks\_common/core/semantic\_layer\_api.py                            |      588 |       12 |     98% |475, 679, 988-989, 991, 1203, 1362, 1446-1450 |
 | python/hopsworks\_common/core/services\_api.py                                   |       10 |        3 |     70% |     30-35 |
 | python/hopsworks\_common/core/sink\_job\_configuration.py                        |      426 |       60 |     86% |67, 95-96, 99, 106-107, 115, 119, 124, 128, 152, 186-193, 195, 203, 249, 332, 341, 439, 443, 448, 452, 463, 467, 480, 486-498, 507-515, 520, 594, 605, 614, 623, 632, 641, 650, 674, 683, 692, 702, 714, 726, 864 |
 | python/hopsworks\_common/core/superset\_api.py                                   |      174 |       46 |     74% |111-112, 212, 242-254, 267, 277, 292, 305, 339-352, 365, 375, 390, 403, 435-449, 462, 472, 487, 502, 512 |
@@ -562,7 +562,7 @@
 | python/hsml/utils/schema/tensor.py                                               |        8 |        0 |    100% |           |
 | python/hsml/utils/schema/tensor\_schema.py                                       |       34 |        0 |    100% |           |
 | python/hsml/version.py                                                           |        2 |        2 |      0% |     17-22 |
-| **TOTAL**                                                                        | **70794** | **11245** | **84%** |           |
+| **TOTAL**                                                                        | **70805** | **11245** | **84%** |           |
 
 
 ## Setup coverage badge
