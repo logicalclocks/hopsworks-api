@@ -1088,10 +1088,24 @@ def _read_arrow_stream(
         raise _cut_off(sp, "the Arrow stream has no end-of-stream marker")
     schema = reader.schema
     metadata = dict(schema.metadata or {})
-    sql = metadata.pop(_SQL_METADATA, None)
+    sql = _sql_text(sp, metadata.pop(_SQL_METADATA, None))
     schema = schema.with_metadata(metadata) if metadata else schema.remove_metadata()
     table = pa.Table.from_batches(batches, schema=schema)
-    return table, None if sql is None else sql.decode("utf-8")
+    return table, sql
+
+
+def _sql_text(sp: semantic_layer.SemanticProject, value: bytes | None) -> str | None:
+    """The SQL of an Arrow answer, which the rows do not depend on; `None`, with a warning, when it is not UTF-8."""
+    if value is None:
+        return None
+    try:
+        return value.decode("utf-8")
+    except UnicodeDecodeError:
+        _logger.warning(
+            "Semantic project '%s' answered with SQL metadata that is not UTF-8, which is ignored.",
+            sp.name,
+        )
+        return None
 
 
 def _cut_off(sp: semantic_layer.SemanticProject, cause: str) -> SemanticLayerException:

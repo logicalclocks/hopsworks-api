@@ -1848,6 +1848,18 @@ class TestExecute:
         assert (result.build_id, result.cache) == (None, "hit")
         assert "malformed X-Semantic-Build" in caplog.text
 
+    def test_sql_metadata_that_is_not_utf8_leaves_the_sql_none_and_keeps_the_rows(
+        self, http, sales, caplog
+    ):
+        http._session.request.return_value = self._arrow(sql=b"\xff")
+
+        with caplog.at_level(logging.WARNING):
+            result = sales.execute(["revenue"], dataframe_type="python")
+
+        assert result.rows == [{"revenue": 1.0}, {"revenue": 1.0}]
+        assert result.sql is None
+        assert "SQL metadata that is not UTF-8" in caplog.text
+
     def test_a_json_answer_says_it_in_its_body_and_headers(self, http, sales, mocker):
         mocker.patch("hopsworks_common.semantic_layer.HAS_PYARROW", False)
         http._session.request.return_value = _response(
@@ -2402,6 +2414,13 @@ class TestExportJob:
         assert job.started_before_write == 1
         assert job.started[0]["status"] == "RUNNING"
         assert (job.started[0]["generation"], job.started[0]["executionId"]) == (3, 77)
+
+    def test_sql_metadata_that_is_not_utf8_does_not_fail_the_run(self, http, job):
+        job.rows = job.rows.replace_schema_metadata({"hopsworks.semantic.sql": b"\xff"})
+
+        semantic_layer_api._run_export(7, "revenue_daily", 3)
+
+        assert len(job.written) == 3
 
     def test_a_query_that_read_no_feature_group_reports_no_parents(self, http, job):
         semantic_layer_api._run_export(7, "revenue_daily", 3)
