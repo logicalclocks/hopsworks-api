@@ -24,3 +24,17 @@ def _run_trials(run: dict[str, Any], default: int) -> int:
             except (TypeError, ValueError):
                 return default
     return default
+
+
+def _deployment_ready_timeout_s(run: dict[str, Any], default: float) -> float:
+    """How long to wait for the run's deployment to answer at all.
+
+    A deployment reached through the KEDA interceptor is held there for its cold-start timeout while it wakes, and the run row says how long that is.
+    Giving up sooner would refuse a suite for an agent the interceptor was still, rightly, waiting for.
+    Never shorter than the default, which is what a deployment restarted by an update needs.
+    """
+    try:
+        cold_start = float(run.get("agentColdStartTimeoutS") or 0)
+    except (TypeError, ValueError):
+        return default
+    return max(default, cold_start)

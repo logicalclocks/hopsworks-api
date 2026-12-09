@@ -865,3 +865,19 @@ class TestTheBudgetField:
         assert _run_trials({"ntrials": 7}, 0) == 7
         assert _run_trials({}, 3) == 3
         assert _run_trials({"nTrials": "x"}, 3) == 3
+
+
+class TestTheWaitForTheDeployment:
+    def test_is_as_long_as_the_interceptor_holds_a_waking_agent(self):
+        from hopsworks_agents.eval.run_fields import _deployment_ready_timeout_s
+
+        assert (
+            _deployment_ready_timeout_s({"agentColdStartTimeoutS": 900}, 300.0) == 900
+        )
+        # never shorter than a restarted deployment needs
+        assert _deployment_ready_timeout_s({"agentColdStartTimeoutS": 60}, 300.0) == 300
+        # a deployment reached at its Service, or an older backend
+        assert _deployment_ready_timeout_s({}, 300.0) == 300
+        assert (
+            _deployment_ready_timeout_s({"agentColdStartTimeoutS": "x"}, 300.0) == 300
+        )
