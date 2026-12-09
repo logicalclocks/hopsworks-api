@@ -19,7 +19,7 @@ Never clean it here; cleansing is the silver layer's job.
 
 ## Incremental runs
 
-Each scheduled job writes only the window `[HOPS_START_TIME, HOPS_END_TIME)` that Hopsworks injects into the run, and seeds its random generator with the window's start, so a replayed window rewrites the same rows.
+Each scheduled job writes only the window `[HOPS_START_TIME, HOPS_END_TIME)` that Hopsworks injects into the run of a job scheduled with `--time-window`, and seeds its random generator with the window's start, so a replayed window rewrites the same rows.
 A run without the variables writes the last full window of its cadence.
 
 ## Logs stay out of the repository

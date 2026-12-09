@@ -134,17 +134,12 @@ spaces (`run3_baseline`), or put free text in the bundle instead.
 
 ## Windows and backfill
 
-A scheduled program processes one data window per fire. The scheduler sets
-`HOPS_START_TIME` and `HOPS_END_TIME` (ISO-8601 with a trailing `Z`) on every
-execution of a job whose time window is on; the window is the previous fire to
-this one. It is off for a new job: turn it on with `--time-window` on
-`hops job schedule` or `hops job deploy`, or a scheduled run gets neither
-variable and a program that needs its window fails or reads the wrong data.
-`hops job info <name> --json` shows it as `config.timeWindowEnvVars`, absent
-for a job that never set it, which means off. A scheduled run also
-gets `-start_time <fire instant>` (and may get `-end_time`) appended to its
-arguments: that is the instant the schedule fired, the end of the window, not
-its start. A program that parses its arguments strictly must accept those two
+A scheduled program processes one data window per fire.
+The scheduler sets `HOPS_START_TIME` and `HOPS_END_TIME` (ISO-8601 with a trailing `Z`) on every execution of a job whose time window is on; the window is the previous fire to this one.
+It is off for a new job: turn it on with `--time-window` on `hops job schedule` or `hops job deploy`, or a scheduled run gets neither variable and a program that needs its window fails or reads the wrong data.
+`hops job info <name> --json` shows it as `config.timeWindowEnvVars`, absent for a job that never set it, which means off.
+On a cluster that sets `job_start_time_argument_enabled`, a scheduled run also gets `-start_time <fire instant>` (and may get `-end_time`) appended to its arguments: that is the instant the schedule fired, the end of the window, not its start.
+A program that parses its arguments strictly must accept those two
 and ignore them, or argparse exits with "unrecognized arguments" before any
 code runs: `parser.add_argument("-start_time", dest="_fired_at",
 help=argparse.SUPPRESS)` and the same for `-end_time`. Never read the window
@@ -177,7 +172,7 @@ instead of skipping them; `--max-active-runs 1` (the default) keeps a slow run
 from overlapping the next. Write the program so a replayed or retried window is
 an upsert on the sink's primary key and event time, never a duplicate.
 
-In a scheduled or backfill run, `fg.read()` without `start_time` and `end_time` reads only the window from a feature group that has an event time, whether one variable is set or both.
+In a backfill run, or a scheduled run of a job whose time window is on, `fg.read()` without `start_time` and `end_time` reads only the window from a feature group that has an event time, whether one variable is set or both.
 A program that needs the whole feature group, such as a lookup table or the full entity population, calls `fg.read(all_rows=True)` and never clears the variables.
 `all_rows=True` together with `start_time` or `end_time` raises.
 

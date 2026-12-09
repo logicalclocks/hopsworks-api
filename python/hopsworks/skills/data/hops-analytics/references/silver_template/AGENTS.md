@@ -29,7 +29,7 @@ Every silver feature group carries the `analytics_table` tag with `layer: silver
 
 ## Incremental runs
 
-The job runs on a schedule and processes only the bronze rows whose arrival column is in `[HOPS_START_TIME, HOPS_END_TIME)`, the window Hopsworks injects into each scheduled run.
+The job runs on a schedule and processes only the bronze rows whose arrival column is in `[HOPS_START_TIME, HOPS_END_TIME)`, the window Hopsworks injects into each scheduled run of a job scheduled with `--time-window`.
 A run without the variables processes the whole bronze history; that is how the first backfill runs.
 A replayed window must leave the silver tables unchanged.
 
