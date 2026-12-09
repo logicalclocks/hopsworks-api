@@ -50,8 +50,7 @@ def prune_cmd(ctx: click.Context, yes: bool, **flags: tuple[str, ...]) -> None:
     Args:
         ctx: Click context.
         yes: Delete when True.
-        **flags: The assets named, by flag.
-    """
+    """  # noqa: D301 - click's \f ends the help text before Args
     from hopsworks.cli import prune, teardown
     from hopsworks_common.core import users_api
 

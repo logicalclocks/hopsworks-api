@@ -487,6 +487,18 @@ def test_a_monitoring_job_is_deleted_through_its_configuration(project):
     assert view.calls == [("delete", None)]
 
 
+def test_a_monitoring_job_named_without_its_owner_blocks(project):
+    job = project.job("sales_fv_1_run_fm_drift")
+    project.view("sales_fv", 1)
+    result = run("--job", "sales_fv_1_run_fm_drift", "--yes")
+    assert result.exit_code == 2
+    assert (
+        "job sales_fv_1_run_fm_drift is a feature monitoring job: delete its feature view or group"
+        in result.output
+    )
+    assert job.calls == []
+
+
 def test_an_external_group_says_its_data_stays(project):
     class ExternalFeatureGroup(Item):
         pass

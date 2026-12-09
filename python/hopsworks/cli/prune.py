@@ -348,6 +348,18 @@ def plan(project: Any, caller: Any, asked: list[Named]) -> Plan:
             and getattr(schedule, "enabled", False)
         ):
             out.unchecked.append(name)
+    # Hopsworks refuses to delete a monitoring job itself: it goes through its configuration, which only a named owner
+    # reaches.
+    for named in found:
+        if (
+            named.kind == "job"
+            and named not in out.configs
+            and teardown._MONITORING_JOB.match(named.name)
+        ):
+            out.blocks.append(
+                f"job {named.name} is a feature monitoring job: delete its feature view or group, "
+                "or its monitoring configuration"
+            )
 
     models = {(n.name, n.version): n for n in found if n.kind == "model"}
     deployments = {
@@ -442,7 +454,17 @@ def plan(project: Any, caller: Any, asked: list[Named]) -> Plan:
 
 
 def gone(reader: Reader, named: Named, sleep=time.sleep, clock=time.monotonic) -> bool:
-    """Whether Hopsworks stops listing `named` within its bound, asked every `POLL_SECONDS`."""
+    """Whether Hopsworks stops listing `named` within its bound, asked every `POLL_SECONDS`.
+
+    Args:
+        reader: Reads the asset again.
+        named: The asset deleted.
+        sleep: Waits between reads.
+        clock: The monotonic clock the bound is read on.
+
+    Returns:
+        True once Hopsworks no longer lists the asset, False at the bound.
+    """
     deadline = clock() + GONE_SECONDS.get(named.kind, GONE_SECONDS_DEFAULT)
     while True:
         if reader.get(named) is None:
