@@ -365,7 +365,7 @@ class SemanticLayerApi:
         return semantic_layer.SemanticFile(
             path=path,
             size=len(response.content),
-            etag=(response.headers.get("ETag") or "").strip('"') or None,
+            etag=_opaque_tag(response.headers.get("ETag") or "") or None,
             content=response.content.decode("utf-8"),
         )
 
@@ -972,7 +972,12 @@ def _precondition(etag: str | None) -> dict[str, str]:
         return {"If-None-Match": "*"}
     if etag == "*":
         return {"If-Match": "*"}
-    return {"If-Match": '"' + etag.strip('"') + '"'}
+    return {"If-Match": '"' + _opaque_tag(etag) + '"'}
+
+
+def _opaque_tag(etag: str) -> str:
+    """The tag inside `"..."` or `W/"..."`: the ingress weakens the ETag of a read it compresses."""
+    return etag.removeprefix("W/").strip('"')
 
 
 def _file_conflict(
