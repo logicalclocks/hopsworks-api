@@ -523,7 +523,7 @@ class TestResultsTheStoreRefused:
         folder = _keep_unwritten(Datasets(), "proj", "run-1", {"results": rows})
 
         assert folder == "/Projects/proj/Resources/agent_evals/runs/run-1/unwritten"
-        (line,) = uploads[f"{folder}/results.jsonl"].splitlines()
+        (line,) = uploads[f"{folder}/results-final.jsonl"].splitlines()
         assert json.loads(line)["trial_id"] == "t"
 
     def test_keeping_them_never_raises(self):
@@ -538,3 +538,106 @@ class TestResultsTheStoreRefused:
 
         assert _keep_unwritten(Datasets(), "proj", "run-1", {"results": [{}]}) is None
         assert _keep_unwritten(None, "proj", "run-1", {"results": [{}]}) is None
+
+
+class TestRefusedBatchesAreKeptAsTheyHappen:
+    """A run stopped before its final write still leaves the verdicts a full store refused."""
+
+    class Datasets:
+        def __init__(self):
+            self.files = {}
+            self.removed = []
+
+        def mkdir(self, path):
+            pass
+
+        def upload(self, local, remote, overwrite=False):
+            with open(local, encoding="utf-8") as kept:
+                self.files[os.path.basename(local)] = [
+                    json.loads(line) for line in kept.read().splitlines()
+                ]
+
+        def remove(self, path):
+            self.removed.append(path)
+            self.files.clear()
+
+    def unwritten(self):
+        from hopsworks_agents.eval.run_job import _Unwritten
+
+        datasets = self.Datasets()
+        return datasets, _Unwritten(datasets, "proj", "run-1")
+
+    def test_each_refused_batch_gets_files_of_its_own(self):
+        datasets, unwritten = self.unwritten()
+
+        unwritten._batch({"results": [{"trial_id": "a"}]})
+        unwritten._batch({"results": [{"trial_id": "b"}]})
+
+        assert datasets.files == {
+            "results-batch-0001.jsonl": [{"trial_id": "a"}],
+            "results-batch-0002.jsonl": [{"trial_id": "b"}],
+        }
+
+    def test_the_final_file_holds_only_what_no_batch_file_does(self):
+        datasets, unwritten = self.unwritten()
+        unwritten._batch({"results": [{"trial_id": "a"}]})
+
+        folder = unwritten._final(
+            {
+                "results": [{"trial_id": "a"}, {"trial_id": "c"}],
+                # refused for the first time at the end: nothing of it was kept
+                "trials": [{"trial_id": "a"}],
+                "metrics": [{"metric": "pass_rate"}],
+            }
+        )
+
+        assert folder == "/Projects/proj/Resources/agent_evals/runs/run-1/unwritten"
+        assert datasets.files["results-final.jsonl"] == [{"trial_id": "c"}]
+        assert datasets.files["trials-final.jsonl"] == [{"trial_id": "a"}]
+        assert datasets.files["metrics-final.jsonl"] == [{"metric": "pass_rate"}]
+        assert datasets.files["results-batch-0001.jsonl"] == [{"trial_id": "a"}]
+
+    def test_a_final_write_with_nothing_new_still_names_the_folder(self):
+        datasets, unwritten = self.unwritten()
+        unwritten._batch({"results": [{"trial_id": "a"}]})
+
+        assert unwritten._final({"results": [{"trial_id": "a"}]}) is not None
+        assert "results-final.jsonl" not in datasets.files
+
+    def test_the_files_go_once_the_final_write_stored_the_rows_after_all(self):
+        datasets, unwritten = self.unwritten()
+        unwritten._batch({"results": [{"trial_id": "a"}]})
+
+        unwritten._clear()
+
+        assert datasets.removed == [
+            "/Projects/proj/Resources/agent_evals/runs/run-1/unwritten"
+        ]
+        assert unwritten.folder is None
+
+    def test_nothing_is_removed_when_nothing_was_kept(self):
+        datasets, unwritten = self.unwritten()
+
+        unwritten._clear()
+
+        assert datasets.removed == []
+
+    def test_a_batch_that_could_not_be_kept_is_tried_again_at_the_end(self):
+        from hopsworks_agents.eval.run_job import _Unwritten
+
+        class Refusing(self.Datasets):
+            refuse = True
+
+            def upload(self, local, remote, overwrite=False):
+                if self.refuse:
+                    raise OSError("not now")
+                super().upload(local, remote, overwrite)
+
+        datasets = Refusing()
+        unwritten = _Unwritten(datasets, "proj", "run-1")
+        unwritten._batch({"results": [{"trial_id": "a"}]})
+        datasets.refuse = False
+
+        unwritten._final({"results": [{"trial_id": "a"}]})
+
+        assert datasets.files == {"results-final.jsonl": [{"trial_id": "a"}]}

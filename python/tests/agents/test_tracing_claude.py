@@ -488,6 +488,39 @@ class TestAFailingToolSaysWhy:
         assert instance.ended_with == [("toolu_1", instance.ended_with[0][1])]
         assert "mcp__papers__read_page failed: page 9 not found" in caplog.text
 
+    def test_an_error_the_span_redacted_stays_out_of_the_log(self, tracker, caplog):
+        # hide_outputs masks the attribute as it is set; the log must not say what the span will not
+        from hopsworks_agents.protocol import tracing
+
+        tracing._surface_claude_tool_errors()
+        instance = tracker()
+        span = instance._in_flight["toolu_1"]
+        span.set_attribute = lambda key, value: span.attributes.update(
+            {key: "__REDACTED__"}
+        )
+
+        with caplog.at_level("WARNING", logger=tracing.log.name):
+            instance.end_tool_span_with_error("toolu_1", "card 4111 1111 declined")
+
+        assert "4111" not in caplog.text
+        assert "mcp__papers__read_page failed; its error is redacted" in caplog.text
+
+    def test_a_span_that_cannot_be_read_back_is_treated_as_redacted(
+        self, tracker, caplog
+    ):
+        from hopsworks_agents.protocol import tracing
+
+        tracing._surface_claude_tool_errors()
+        instance = tracker()
+        span = instance._in_flight["toolu_1"]
+        span.set_attribute = lambda key, value: None
+
+        with caplog.at_level("WARNING", logger=tracing.log.name):
+            instance.end_tool_span_with_error("toolu_1", "card 4111 1111 declined")
+
+        assert "4111" not in caplog.text
+        assert "is redacted" in caplog.text
+
     def test_setting_up_twice_wraps_once(self, tracker):
         from hopsworks_agents.protocol import tracing
 

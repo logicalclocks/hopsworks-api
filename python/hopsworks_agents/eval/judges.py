@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
@@ -38,7 +39,7 @@ from .models import EvaluatorResult, Task, Trial
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
 
 log = logging.getLogger(__name__)
@@ -546,6 +547,34 @@ class LlmJudgeEvaluator:
             {"tool_calls", "tool_results"} & set(self.config.inputs)
         )
 
+    def _graded(
+        self, scores: Any, criteria: Sequence[Any]
+    ) -> tuple[dict[str, float], list[str]]:
+        """The criteria a reply scored with a number, and the ones it did not."""
+        graded: dict[str, float] = {}
+        missing: list[str] = []
+        for criterion in criteria:
+            value = scores.get(criterion.name) if isinstance(scores, dict) else None
+            try:
+                if isinstance(value, bool):
+                    raise TypeError("a bool is not a score")
+                # Pinned to the configured scale before anything reads it. A
+                # model told to answer 1-5 occasionally answers 0 or 7, and
+                # the raw value went straight into the weighted total and the
+                # floor check: on a 1-5 scale with a pass score of 4, scores
+                # of 1 and 7 averaged 4.0 and passed, where the clamped 1 and
+                # 5 average 3.0 and fail. The stored score was clamped
+                # afterwards, so it disagreed with the verdict beside it.
+                score = float(value)
+                if math.isnan(score):
+                    raise ValueError("NaN is not a score")
+                graded[criterion.name] = min(
+                    self.config.score_max, max(self.config.score_min, score)
+                )
+            except (TypeError, ValueError):
+                missing.append(criterion.name)
+        return graded, missing
+
     def _grade(self, task: Task, trial: Trial, trace: Trace | None) -> EvaluatorResult:
         criteria = self.config._effective_criteria()
         if not self.config.multi and not task._expects_text(self.name):
@@ -618,6 +647,8 @@ class LlmJudgeEvaluator:
 
         parsed: Any = None
         scores: Any = None
+        graded: dict[str, float] = {}
+        missing: list[str] = [c.name for c in criteria]
         for attempt in range(1, JUDGE_ATTEMPTS + 1):
             try:
                 # Images only when there are some, so a completer written before
@@ -635,56 +666,40 @@ class LlmJudgeEvaluator:
 
             parsed = _json_from(raw)
             scores = (parsed or {}).get("scores")
-            if isinstance(scores, dict):
+            graded, missing = self._graded(scores, criteria)
+            if not missing:
                 break
-            # A model asked for JSON now and then answers in prose, or stops
-            # before the object closes. Asked again it almost always answers
-            # properly, so the trial is not given up on the first such reply.
+            # A model asked for JSON now and then answers in prose, stops before
+            # the object closes, or returns a scorecard with a criterion left
+            # out. Asked again it almost always answers properly, so the trial
+            # is not given up on the first such reply. Only a reply that scores
+            # every criterion ends the asking: an empty scorecard is a dict too,
+            # and stopping on it left the trial to the other checks to pass.
             log.warning(
-                "judge %s returned no per-criterion scores (attempt %d of %d)",
+                "judge %s did not score %s (attempt %d of %d)",
                 self.name,
+                ", ".join(missing),
                 attempt,
                 JUDGE_ATTEMPTS,
             )
-        if not isinstance(scores, dict):
+        if missing:
+            # The judge's failure, not the agent's: marked so the runner makes
+            # the trial EVALUATOR_ERROR rather than grading on what is left.
+            # Partial results are no better than none: a weighted total over the
+            # criteria that happened to come back is a different measurement
+            # each time, and comparing it across runs is meaningless.
+            what = (
+                "judge did not return per-criterion scores"
+                if not isinstance(scores, dict)
+                else "judge scored none of the criteria"
+                if not graded
+                else f"judge did not score {', '.join(missing)}"
+            )
             return _judge_unusable(
                 self.name,
                 self.type,
-                f"judge did not return per-criterion scores in {JUDGE_ATTEMPTS} "
-                "attempts; scoring zero here would blame the agent for the judge",
-            )
-
-        graded: dict[str, float] = {}
-        missing: list[str] = []
-        for criterion in criteria:
-            value = scores.get(criterion.name)
-            try:
-                # Pinned to the configured scale before anything reads it. A
-                # model told to answer 1-5 occasionally answers 0 or 7, and
-                # the raw value went straight into the weighted total and the
-                # floor check: on a 1-5 scale with a pass score of 4, scores
-                # of 1 and 7 averaged 4.0 and passed, where the clamped 1 and
-                # 5 average 3.0 and fail. The stored score was clamped
-                # afterwards, so it disagreed with the verdict beside it.
-                graded[criterion.name] = min(
-                    self.config.score_max,
-                    max(self.config.score_min, float(value)),
-                )
-            except (TypeError, ValueError):
-                missing.append(criterion.name)
-
-        if not graded:
-            return _ungradable(
-                self.name, self.type, "judge scored none of the criteria"
-            )
-        if missing:
-            # Partial results are worse than none: a weighted total over the
-            # criteria that happened to come back is a different measurement
-            # each time, and comparing it across runs is meaningless.
-            return _ungradable(
-                self.name,
-                self.type,
-                f"judge did not score {', '.join(missing)}",
+                f"{what} in {JUDGE_ATTEMPTS} attempts; scoring zero here would "
+                "blame the agent for the judge",
             )
 
         weights = {c.name: c.weight for c in criteria}

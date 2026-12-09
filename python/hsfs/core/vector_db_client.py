@@ -53,8 +53,20 @@ _expecting_refusal_threads: set[int] = set()
 
 
 def _keep_log_record(record: logging.LogRecord) -> bool:
-    """Drop the OpenSearch client's log records of a request this thread expects to be refused."""
-    return threading.get_ident() not in _expecting_refusal_threads
+    """Drop the OpenSearch client's warning of the 400 this thread expects, and nothing else.
+
+    opensearch-py logs a failed request as `"%s %s [status:%s request:%.3fs]"` with the status as the third argument.
+    Only that record with status 400 is the probe's refusal: a 503, a timeout or a failed connection during the probe is a real fault and stays in the log.
+    """
+    if threading.get_ident() not in _expecting_refusal_threads:
+        return True
+    args = record.args
+    return not (
+        record.levelno == logging.WARNING
+        and isinstance(args, tuple)
+        and len(args) >= 3
+        and args[2] == 400
+    )
 
 
 # The logger opensearch-py reports a failed request on, as a warning with the request line and status.
@@ -67,7 +79,7 @@ def _expecting_refusal():
 
     The probes for an index's result limits send a request that OpenSearch always answers with 400, and read the limit from the error.
     The OpenSearch client logs every 400 as a warning, which reads as a fault in each process that searches the index: an agent deployment logged one at every start.
-    Only this thread's records are dropped, and only while the probe runs.
+    Only this thread's warnings of a 400 are dropped, and only while the probe runs.
     """
     thread = threading.get_ident()
     _expecting_refusal_threads.add(thread)

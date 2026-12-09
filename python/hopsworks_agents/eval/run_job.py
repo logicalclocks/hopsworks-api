@@ -135,29 +135,101 @@ def _store_rows(
         raise ResultsNotStored(unwritten, cause) from cause
 
 
+class _Unwritten:
+    """The rows of one run the online store refused, kept as files as they are refused.
+
+    A batch refused while the run is going is kept at once, not at the end: the
+    runner carries on after a failed progress write, and a run stopped before
+    its final write would otherwise leave those verdicts nowhere but in memory.
+    The final write tries every such trial again, so what was kept is cleared
+    when it succeeds, and when it fails only the rows not already kept are added.
+    """
+
+    def __init__(self, dataset_api: Any, project_name: str, run_id: str):
+        self._api = dataset_api
+        self._project = project_name
+        self._run_id = run_id
+        self._batches = 0
+        #: Per table, the trials whose rows a batch file already holds.
+        self._kept: dict[str, set[str]] = {}
+        self.folder: str | None = None
+
+    def _keep(self, unwritten: dict[str, list[dict[str, Any]]], label: str) -> None:
+        folder = _keep_unwritten(
+            self._api, self._project, self._run_id, unwritten, label
+        )
+        if folder is None:
+            return
+        self.folder = folder
+        for name, rows in unwritten.items():
+            self._kept.setdefault(name, set()).update(
+                str(row["trial_id"]) for row in rows if row.get("trial_id")
+            )
+
+    def _batch(self, unwritten: dict[str, list[dict[str, Any]]]) -> None:
+        """Keep a batch refused while the run is still going."""
+        self._batches += 1
+        self._keep(unwritten, f"batch-{self._batches:04d}")
+
+    def _final(self, unwritten: dict[str, list[dict[str, Any]]]) -> str | None:
+        """Keep what the final write could not store and no batch file holds; the folder, or none."""
+        left = {
+            name: [
+                row
+                for row in rows
+                if str(row.get("trial_id") or "") not in self._kept.get(name, ())
+            ]
+            for name, rows in unwritten.items()
+        }
+        self._keep(left, "final")
+        return self.folder
+
+    def _clear(self) -> None:
+        """Remove the batch files once the final write has stored their rows after all."""
+        if self.folder is None:
+            return
+        try:
+            _within(PART_STORE_TIMEOUT_S, self._api.remove, self.folder)
+            self.folder = None
+            self._kept.clear()
+        except Exception:  # noqa: BLE001 -- stale copies of rows that are stored; said, not fatal
+            log.warning(
+                "the rows in %s were stored after all, but the folder could not be removed",
+                self.folder,
+                exc_info=True,
+            )
+
+
+def _unwritten_dir(project_name: str, run_id: str) -> str:
+    from .parts import _segment
+
+    return (
+        f"/Projects/{project_name}/Resources/agent_evals/runs/"
+        f"{_segment(run_id, 'run')}/unwritten"
+    )
+
+
 def _keep_unwritten(
     dataset_api: Any,
     project_name: str,
     run_id: str,
     unwritten: dict[str, list[dict[str, Any]]],
+    label: str = "final",
 ) -> str | None:
     """Keep the rows the online store refused as JSON lines in the project; where, or none.
 
-    Under ``Resources/agent_evals/runs/<run>/unwritten/``, one file per table.
-    Best effort: when the store is full the filesystem may be refusing too, and
+    Under ``Resources/agent_evals/runs/<run>/unwritten/``, one file per table
+    and ``label``: ``<table>-<label>.jsonl``. The label keeps the files of one
+    refused batch from replacing those of the batch before it. Best effort: when the store is full the filesystem may be refusing too, and
     then the run's own error is all there is.
     """
     import tempfile
     from pathlib import Path
 
-    from .parts import _segment
-
+    unwritten = {name: rows for name, rows in unwritten.items() if rows}
     if dataset_api is None or not unwritten:
         return None
-    folder = (
-        f"/Projects/{project_name}/Resources/agent_evals/runs/"
-        f"{_segment(run_id, 'run')}/unwritten"
-    )
+    folder = _unwritten_dir(project_name, run_id)
     try:
         try:
             _within(PART_STORE_TIMEOUT_S, dataset_api.mkdir, folder)
@@ -167,7 +239,7 @@ def _keep_unwritten(
             log.debug("mkdir %s: %s", folder, err)
         with tempfile.TemporaryDirectory() as scratch:
             for name, rows in unwritten.items():
-                local = Path(scratch) / f"{name}.jsonl"
+                local = Path(scratch) / f"{name}-{label}.jsonl"
                 with local.open("w", encoding="utf-8") as out:
                     for row in rows:
                         out.write(json.dumps(row, default=str) + "\n")
@@ -796,6 +868,7 @@ def _execute(run_id: str, session, base: str, project, host: str, args) -> bool:
 
     sources = None
     outputs_api = None
+    unwritten: _Unwritten | None = None
     try:
         run = session.get(f"{base}/runs/{run_id}", timeout=60).json()
 
@@ -841,9 +914,17 @@ def _execute(run_id: str, session, base: str, project, host: str, args) -> bool:
             except Exception:  # noqa: BLE001 -- the trial rows are written all the same
                 log.exception("could not store what %d trials returned", len(trials))
 
+        unwritten = _Unwritten(outputs_api, project.name, run_id)
+
         def record(finished: list) -> None:
             keep_parts(finished)
-            _write_trials(store, finished)
+            try:
+                _write_trials(store, finished)
+            except ResultsNotStored as refused:
+                # Kept now, because the runner goes on after a failed progress
+                # write and the run may be stopped before its final one.
+                unwritten._batch(refused.unwritten)
+                raise
             written.update(t.trial_id for t in finished)
 
         from .checks import _preload
@@ -865,6 +946,7 @@ def _execute(run_id: str, session, base: str, project, host: str, args) -> bool:
                 on_progress=record,
             )
             _write_results(store, result, run, already_written=written)
+            unwritten._clear()
             report(
                 result.status,
                 error=result.error_message or None,
@@ -909,6 +991,7 @@ def _execute(run_id: str, session, base: str, project, host: str, args) -> bool:
         )
         keep_parts([t for t in result.trials if t.trial_id not in written])
         _write_results(store, result, run, tasks, already_written=written)
+        unwritten._clear()
         report(result.status)
         log.info("run %s finished: %s", run_id, result.status)
         return result.status == "SUCCEEDED"
@@ -923,7 +1006,11 @@ def _execute(run_id: str, session, base: str, project, host: str, args) -> bool:
         # The work was done and the store had no room for it. Said as that, and
         # the rows kept as files, rather than a bare FAILED with a driver error.
         log.error("run %s: %s", run_id, err)
-        kept = _keep_unwritten(outputs_api, project.name, run_id, err.unwritten)
+        kept = (
+            unwritten._final(err.unwritten)
+            if unwritten is not None
+            else _keep_unwritten(outputs_api, project.name, run_id, err.unwritten)
+        )
         report("FAILED", _storage_failure(err.unwritten, err.cause, kept))
         return False
     except SuiteRefused as err:

@@ -494,14 +494,23 @@ class TestVectorDbClient:
         self.mock_os_wrapper._search.assert_not_called()
 
     def test_an_expected_refusal_is_kept_out_of_the_opensearch_log(self, caplog):
+        # The records as opensearch-py's log_request_fail writes them.
         opensearch_log = logging.getLogger("opensearch")
-        with caplog.at_level(logging.WARNING, logger="opensearch"):
+        line = "%s %s [status:%s request:%.3fs]"
+        with caplog.at_level(logging.DEBUG, logger="opensearch"):
             with vector_db_client._expecting_refusal():
-                opensearch_log.warning("POST /i/_search [status:400 request:0.010s]")
-            opensearch_log.warning("POST /i/_search [status:500 request:0.010s]")
+                opensearch_log.warning(line, "POST", "/i/_search", 400, 0.01)
+                opensearch_log.warning(line, "POST", "/i/_search", 503, 0.01)
+                opensearch_log.warning(line, "POST", "/i/_search", "N/A", 0.01)
+                opensearch_log.warning("Connection refused")
+            opensearch_log.warning(line, "POST", "/i/_search", 400, 0.02)
 
-        assert "status:400" not in caplog.text
-        assert "status:500" in caplog.text
+        # Only the probe's own 400: a real fault during the probe, and a 400 outside it, stay.
+        assert "status:400 request:0.010s" not in caplog.text
+        assert "status:503" in caplog.text
+        assert "status:N/A" in caplog.text
+        assert "Connection refused" in caplog.text
+        assert "status:400 request:0.020s" in caplog.text
 
     def test_read_with_keys(self):
         actual = self.target._read(

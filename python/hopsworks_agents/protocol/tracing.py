@@ -467,6 +467,7 @@ def _surface_claude_tool_errors() -> bool:
     A trace reader that shows a tool's result, and every check that reads one, then sees a failed call with nothing in it.
     The exception never reaches the log either, because the SDK hands it to the model as a tool result instead of raising it.
     So the error is written as the span's output before the span ends, and logged with the tool's name.
+    The log carries the error text only when the span kept it: under `hide_outputs` both are redacted.
 
     Reaches into the instrumentor's tool tracker (`_wrappers._ToolSpanTracker` in openinference-instrumentation-claude-agent-sdk 0.1.7).
     A version without it is left as it is: its spans are the instrumentor's own, as before.
@@ -491,7 +492,16 @@ def _surface_claude_tool_errors() -> bool:
                 message = str(describe(error))[:MAX_TOOL_ERROR_CHARS]
                 name = getattr(self, "_tool_names", {}).get(key) or "tool"
                 span.set_attribute(OUTPUT_VALUE, message)
-                log.warning("Tool %s failed: %s", name, message)
+                # Only what the span itself kept goes to the log: the tracer applies the agent's redaction (hide_outputs) when the attribute is set, and an error can carry the same customer data or credentials an output does.
+                # A span that cannot be read back is treated as redacted.
+                kept = (getattr(span, "attributes", None) or {}).get(OUTPUT_VALUE)
+                if kept == message:
+                    log.warning("Tool %s failed: %s", name, message)
+                else:
+                    log.warning(
+                        "Tool %s failed; its error is redacted by the tracing configuration",
+                        name,
+                    )
         except Exception:  # noqa: BLE001 -- saying why must not get in the way of the span ending
             log.debug("could not record a tool error on its span", exc_info=True)
         original(self, tool_use_id, error)

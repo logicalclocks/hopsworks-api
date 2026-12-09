@@ -605,7 +605,7 @@ class TestTheConversationSoFar:
         assert f"question {6}" in judge.prompts[0]
 
     def test_a_session_is_fetched_once_per_run(self):
-        judge = StubJudge()
+        judge = StubJudge(criterion="supported")
         rows = [
             {
                 **summary(f"g{i}", 1),
