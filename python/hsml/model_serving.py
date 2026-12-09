@@ -47,10 +47,10 @@ except ImportError:
 _LLM_BASE_URL_ENV = "HOPSWORKS_LLM_OPENAI_BASE_URL"
 _LLM_MODEL_ENV = "HOPSWORKS_LLM_MODEL"
 _LLM_DEFAULT_MODEL = "default"
-_NO_LLM_MESSAGE = "No LLM is configured for this project: ask a cluster admin to set the project default model."
+_NO_LLM_MESSAGE = "No LLM is configured for this project: ask a Data Owner of the project or a cluster admin to set the project default model."
 _DEFAULT_UNAVAILABLE_MESSAGE = (
     "The default LLM of this project is unavailable: its deployment is not running or this project can no longer "
-    "reach it. Ask the deployment owner to start it, or a cluster admin to change the project default model."
+    "reach it. Ask the deployment owner to start it, or a Data Owner of the project or a cluster admin to change the project default model."
 )
 _AGENT_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 # What the backend accepts as a deployment's name: letters and digits with no leading digit, as a segment of the inference URL, and a lowercase DNS label, as the name of the KServe resources.
@@ -1192,7 +1192,7 @@ class ModelServing:
     def get_llm_models(self) -> dict[str, Any]:
         """Get the LLMs the project's workloads can use through its LLM gateway, and the project default model.
 
-        The list holds the project's own vLLM deployments, deployments shared with the project and the external provider models an administrator granted it.
+        The list holds the project's own vLLM deployments, deployments shared with the project, the external provider models an administrator granted it, and the models of the providers the project registered itself.
         To pick a model for a job, app, agent or deployment, pass `{"source": model["source"], "id": model["id"]}` as its `llm`.
         Without a pick, a workload follows the project default model and calls it as `default`.
 
@@ -1204,7 +1204,7 @@ class ModelServing:
             - `default_model`: the project default model as `{"source", "id"}`, or `None` when the project has none. A deployment another project shares with this one can be the default, as `{"source": "SHARED", "id": "<owner project>/<deployment>"}`.
             - `default_inherited`: whether `default_model` is the cluster default model, which a project without a default of its own follows.
             - `default_routable`: whether a call to the model `default` reaches the default model now.
-            - `models`: one dict per model with the keys `source` (`PROJECT`, `SHARED` or `EXTERNAL`), `id`, `name`, `gateway_name` (the `model` to send in a request), `owner` (the project sharing a `SHARED` deployment, or the provider of an `EXTERNAL` model), `provider`, `apis` (whether `chat`, `messages` and `responses` can be called through the gateway), `context_window`, `status` (`RUNNING`, `STOPPED` or `UNAVAILABLE`) and `reason` (why it is not `RUNNING`).
+            - `models`: one dict per model with the keys `source` (`PROJECT`, `SHARED` or `EXTERNAL`), `id`, `name`, `gateway_name` (the `model` to send in a request), `owner` (the project sharing a `SHARED` deployment, or `None`), `provider` (the provider of an `EXTERNAL` model), `project_owned` (whether the model belongs to a provider the project registered itself), `apis` (whether `chat`, `messages` and `responses` can be called through the gateway), `context_window`, `status` (`RUNNING`, `STOPPED` or `UNAVAILABLE`) and `reason` (why it is not `RUNNING`).
 
         Raises:
             hopsworks.client.exceptions.RestAPIError: In case the backend encounters an issue.
@@ -1219,7 +1219,13 @@ class ModelServing:
             config["llm"] = {"source": chat[0]["source"], "id": chat[0]["id"]}
             ```
         """
-        llms = self._serving_api._get_llm_models()
+        # The handle's project, as set_llm_default_model writes it: a later login may have moved the session elsewhere.
+        return self._llm_models_from_response(
+            self._serving_api._get_llm_models(self._project_id)
+        )
+
+    @staticmethod
+    def _llm_models_from_response(llms: dict[str, Any]) -> dict[str, Any]:
         return {
             "available": llms.get("available", False),
             "reason": llms.get("reason"),
@@ -1234,6 +1240,7 @@ class ModelServing:
                     "gateway_name": item.get("gatewayName"),
                     "owner": item.get("owner"),
                     "provider": item.get("provider"),
+                    "project_owned": item.get("projectOwned", False),
                     "apis": item.get("reachable")
                     or {"chat": False, "messages": False, "responses": False},
                     "context_window": item.get("contextWindow"),
@@ -1273,6 +1280,37 @@ class ModelServing:
             "available": state["available"],
             "url": self.get_openai_url(),
         }
+
+    @public
+    def set_llm_default_model(self, llm: dict[str, str] | None) -> dict[str, Any]:
+        """Set the default model of the project, which workloads without a pick of their own follow.
+
+        Requires the data owner role in the project.
+
+        Parameters:
+            llm: The model as `{"source": "PROJECT" | "SHARED" | "EXTERNAL", "id": ...}`, taken from [`get_llm_models`][hsml.model_serving.ModelServing.get_llm_models].
+                `None`, or `{"source": "DEFAULT"}`, clears the default, and the project then inherits the cluster default model.
+
+        Returns:
+            The model list and the project default, as returned by [`get_llm_models`][hsml.model_serving.ModelServing.get_llm_models].
+
+        Raises:
+            ValueError: If `llm` is not a valid pick.
+            hopsworks.client.exceptions.RestAPIError: In case the backend refuses the model or encounters an issue.
+
+        Example: Make an external model the project default
+            ```python
+            ms = project.get_model_serving()
+            ms.set_llm_default_model({"source": "EXTERNAL", "id": "acme/big"})
+            ms.set_llm_default_model(None)
+            ```
+        """
+        pick = util._normalize_llm_pick(llm)
+        # The handle's project, not the session's: a later login may have moved the session elsewhere.
+        response = self._serving_api._set_llm_default(self._project_id, pick)
+        if not response:
+            response = self._serving_api._get_llm_models(self._project_id)
+        return self._llm_models_from_response(response)
 
     def _resolve_project_namespace(self) -> str:
         """Return the project's Kubernetes namespace.
@@ -1433,7 +1471,7 @@ def _default_unusable_message(gateway: dict[str, Any]) -> str:
     if default_model.get("source") == "EXTERNAL":
         return (
             f"The default LLM of this project, the external model {default_model.get('id')}, cannot be called: "
-            "ask a cluster admin to check its provider or change the project default model."
+            "ask a Data Owner of the project or a cluster admin to check its provider or change the project default model."
         )
     return _DEFAULT_UNAVAILABLE_MESSAGE
 

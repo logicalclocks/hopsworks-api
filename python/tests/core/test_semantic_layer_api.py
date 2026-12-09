@@ -507,12 +507,13 @@ class TestDefinitionFiles:
 
         assert sales.list_files() == []
 
-    def test_read_file_returns_the_text_and_the_unquoted_etag(self, http, sales):
+    @pytest.mark.parametrize("etag", ['"bb"', 'W/"bb"'])
+    def test_read_file_returns_the_text_and_the_opaque_etag(self, http, sales, etag):
         text = "metrics:\n  - name: omsättning\n"
         http._send_request.return_value = _response(
             content=text.encode(),
             content_type="text/plain;charset=utf-8",
-            headers={"ETag": '"bb"'},
+            headers={"ETag": etag},
         )
 
         file = sales.read_file("models/metrics.yml")
@@ -548,7 +549,8 @@ class TestDefinitionFiles:
         )
 
     @pytest.mark.parametrize(
-        ("etag", "header"), [("bb", '"bb"'), ('"bb"', '"bb"'), ("*", "*")]
+        ("etag", "header"),
+        [("bb", '"bb"'), ('"bb"', '"bb"'), ('W/"bb"', '"bb"'), ("*", "*")],
     )
     def test_a_save_with_an_etag_replaces_only_that_version(
         self, http, sales, etag, header

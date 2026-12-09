@@ -1208,6 +1208,7 @@ class TestLlmGateway:
                         "name": "big",
                         "gatewayName": "acme/big",
                         "provider": "acme",
+                        "projectOwned": True,
                         "status": "RUNNING",
                     },
                 ],
@@ -1229,6 +1230,7 @@ class TestLlmGateway:
                 "gateway_name": "qwen",
                 "owner": "other",
                 "provider": None,
+                "project_owned": False,
                 "apis": {"chat": True, "messages": True, "responses": False},
                 "context_window": 32768,
                 "status": "STOPPED",
@@ -1241,12 +1243,26 @@ class TestLlmGateway:
                 "gateway_name": "acme/big",
                 "owner": None,
                 "provider": "acme",
+                "project_owned": True,
                 "apis": {"chat": False, "messages": False, "responses": False},
                 "context_window": None,
                 "status": "RUNNING",
                 "reason": None,
             },
         ]
+
+    def test_get_llm_models_reads_the_handles_project(self, mocker, istio):
+        # The session may have moved to another project since the handle was taken.
+        ms = model_serving.ModelServing("proj", 1, project_namespace="ns")
+        get = mocker.patch.object(
+            ms._serving_api,
+            "_get_llm_models",
+            return_value={"available": True, "defaultModel": None, "items": []},
+        )
+
+        ms.get_llm_models()
+
+        get.assert_called_once_with(1)
 
     def test_get_llm_models_without_models_or_default(self, mocker, istio):
         ms = model_serving.ModelServing("proj", 1, project_namespace="ns")
@@ -1264,6 +1280,64 @@ class TestLlmGateway:
             "default_routable": False,
             "models": [],
         }
+
+    @pytest.mark.parametrize(
+        ("llm", "sent"),
+        [
+            (
+                {"source": "external", "id": "acme/big", "name": "ignored"},
+                {"source": "EXTERNAL", "id": "acme/big"},
+            ),
+            (None, None),
+            ({"source": "DEFAULT"}, None),
+        ],
+    )
+    def test_set_llm_default_model_sends_the_normalized_pick(
+        self, mocker, istio, llm, sent
+    ):
+        ms = model_serving.ModelServing("proj", 1, project_namespace="ns")
+        put = mocker.patch.object(
+            ms._serving_api,
+            "_set_llm_default",
+            return_value={
+                "available": True,
+                "defaultModel": sent,
+                "items": [
+                    {"source": "EXTERNAL", "id": "acme/big", "projectOwned": True}
+                ],
+            },
+        )
+
+        llms = ms.set_llm_default_model(llm)
+
+        put.assert_called_once_with(1, sent)
+        assert llms["default_model"] == sent
+        assert llms["models"][0]["project_owned"] is True
+
+    def test_set_llm_default_model_reads_the_list_on_an_empty_answer(
+        self, mocker, istio
+    ):
+        ms = model_serving.ModelServing("proj", 1, project_namespace="ns")
+        mocker.patch.object(ms._serving_api, "_set_llm_default", return_value=None)
+        get = mocker.patch.object(
+            ms._serving_api,
+            "_get_llm_models",
+            return_value={"available": True, "defaultModel": None, "items": []},
+        )
+
+        llms = ms.set_llm_default_model(None)
+
+        get.assert_called_once_with(1)
+        assert llms["default_model"] is None
+
+    def test_set_llm_default_model_rejects_a_bad_pick(self, mocker, istio):
+        ms = model_serving.ModelServing("proj", 1, project_namespace="ns")
+        put = mocker.patch.object(ms._serving_api, "_set_llm_default")
+
+        with pytest.raises(ValueError):
+            ms.set_llm_default_model({"source": "EXTERNAL"})
+
+        put.assert_not_called()
 
     def test_set_llm_gateway_puts_the_switch(self, mocker, istio):
         ms = model_serving.ModelServing("proj", 1, project_namespace="ns")
@@ -2052,7 +2126,7 @@ class TestDeployAgentFrameworkAndChatConfig:
 
 
 class TestWorkloadLlmClient:
-    NO_LLM = "No LLM is configured for this project: ask a cluster admin to set the project default model."
+    NO_LLM = "No LLM is configured for this project: ask a Data Owner of the project or a cluster admin to set the project default model."
 
     @pytest.fixture
     def workload_env(self, monkeypatch):
