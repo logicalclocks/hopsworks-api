@@ -421,19 +421,21 @@ test, and the URL is handed to the user to open.
 
 ## Fix loop
 
-When the app fails to start, stops serving, or a smoke test fails, fix it
-without asking, at most five attempts:
+When the app fails to start, stops serving, or a smoke test fails:
 
 1. `hops app logs <name>`: read the error and name the cause in one line.
-2. Change the source. A missing library is an environment fix (a pin in
-   `app-requirements.txt` installed into the clone), never a workaround in the
-   code. Out of memory: raise `--memory` once and say so.
-3. Upload (`hops files upload ... --overwrite`), or push for a git-backed app.
-4. A running app: `hops app redeploy <name>`. An app that failed to start:
-   `hops app start <name>` (redeploy refuses an app that is not running). Wait
-   for `RUNNING` and serving, and rerun the smoke tests.
-
-After the fifth attempt, stop with the last lines of the logs and what was tried.
+2. A cause that one change fixes and the next deploy checks (a typo, an import,
+   a route, one missing pin in `app-requirements.txt`; out of memory: raise
+   `--memory` once and say so): fix it without asking. Upload
+   (`hops files upload ... --overwrite`), or push for a git-backed app. A running
+   app: `hops app redeploy <name>`; an app that failed to start:
+   `hops app start <name>`. Wait for `RUNNING` and serving, and rerun the smoke
+   tests. At most two attempts for one cause. Never a workaround in the code.
+3. A cause that needs more (another environment, an install into an environment
+   beyond the app's `app-requirements.txt`, a library stack such as torch, a
+   probe job, a second deploy path), or a second failure for one cause: stop the
+   app (`hops app stop <name>`) and stop there, with the cause, the last lines of
+   the logs, the next step and what it costs (minutes, new assets).
 
 **Edit** changes the source as asked, updates the docstring, redeploys and
 reruns the smoke tests. **Delete** confirms the exact name, runs
