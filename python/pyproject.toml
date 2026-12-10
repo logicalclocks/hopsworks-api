@@ -108,6 +108,8 @@ dev-no-opt = [
     "httpx",
     "pytest==7.4.4",
     "pytest-mock==3.12.0",
+    # CI runs the suite with `-n auto --dist worksteal`, one worker per CPU of the runner.
+    "pytest-xdist==3.8.0",
     "pytest-cov>=4.0",
     # the A2A task stores are tested on SQLite through SQLAlchemy's async engine.
     # <0.22: in 0.22 a second close of a connection never returns, which hangs
@@ -131,6 +133,8 @@ dev-pandas1 = [
     "hopsworks[python,trino,terminal]",
     "pytest==7.4.4",
     "pytest-mock==3.12.0",
+    # CI runs the suite with `-n auto --dist worksteal`, one worker per CPU of the runner.
+    "pytest-xdist==3.8.0",
     "pytest-cov>=4.0",
     # the A2A task stores are tested on SQLite through SQLAlchemy's async engine.
     # <0.22: in 0.22 a second close of a connection never returns, which hangs
