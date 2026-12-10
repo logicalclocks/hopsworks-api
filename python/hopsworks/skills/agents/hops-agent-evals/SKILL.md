@@ -179,7 +179,7 @@ assert (review.provider, review.model) == (job.judge_provider, job.judge_model)
 
 If they disagree, re-saving the evaluation's judge re-syncs the analysis job: `agents.jobs.update_eval_job(job.name, judge_provider=..., judge_model=...)`.
 
-**A judge on your own model needs its address on the job.** `custom` is any OpenAI-compatible endpoint (a model deployed on the cluster, a vLLM, a gateway) and has no address to guess, so the evaluation job is refused without `judge_base_url`:
+**A judge on your own model needs its address on the job.** `custom` is any OpenAI-compatible endpoint (a model deployed on the cluster, a vLLM, a gateway) and has no address or model to guess, so the evaluation job is refused without `judge_base_url` and `judge_model`:
 
 ```python
 agents.jobs.update_eval_job(

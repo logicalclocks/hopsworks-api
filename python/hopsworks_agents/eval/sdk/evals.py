@@ -1758,7 +1758,8 @@ class Jobs:
 
         ``judge_base_url`` is where the judge's API is when not the provider's own.
         The ``custom`` provider, any OpenAI-compatible endpoint such as a model served on
-        the cluster, has no address of its own, so the job is refused without one.
+        the cluster, has no address and no default model of its own, so the job is refused
+        without ``judge_base_url`` and ``judge_model``.
         ``judge_api_key_env`` names the environment variable holding the key when it is
         not the provider's own; a ``custom`` judge that names none is called without a key.
         """

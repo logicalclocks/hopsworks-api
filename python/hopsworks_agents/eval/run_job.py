@@ -374,6 +374,15 @@ def _judge_for(
             "default judge report nothing."
         )
         return None
+    if chosen == "custom" and not config.model:
+        # No default to fall back to either: whatever was sent instead would be
+        # a name the endpoint may not serve, and not the one recorded.
+        log.warning(
+            "the evaluation job's judge provider is custom (OpenAI-compatible) "
+            "but it names no model. Set judge_model on the evaluation job. "
+            "Tasks graded only by the default judge report nothing."
+        )
+        return None
     # A variable the job names wins, as it does for a check that names one.
     # Otherwise EVAL_JUDGE_API_KEY, then the provider's own variable, or for
     # Anthropic the Claude Code login the user connected, which the job is

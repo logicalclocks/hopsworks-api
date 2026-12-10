@@ -519,6 +519,29 @@ class TestGuardrails:
         assert default.model == "qwen15b"
         assert used.model == "qwen15b"
 
+    def test_a_custom_judge_with_no_model_is_no_judge_and_says_why(
+        self, monkeypatch, caplog
+    ):
+        # It asked the endpoint for one provider's default model and recorded
+        # another's.
+        import logging
+
+        from hopsworks_agents.eval.run_job import _judge_for
+
+        monkeypatch.delenv("EVAL_JUDGE_MODEL", raising=False)
+        with caplog.at_level(logging.WARNING):
+            assert _judge_for("custom", None, "http://qwen.svc/v1") is None
+        assert "judge_model" in caplog.text
+
+    def test_a_judge_with_no_model_named_records_the_one_it_asks_for(self, monkeypatch):
+        from hopsworks_agents.eval.judge_config import PROVIDERS
+        from hopsworks_agents.eval.run_job import _judge_for
+
+        monkeypatch.setenv("EVAL_JUDGE_API_KEY", "k")
+        monkeypatch.delenv("EVAL_JUDGE_MODEL", raising=False)
+        judge = _judge_for("openai")
+        assert judge.model == PROVIDERS["openai"]["default_model"]
+
     def test_a_custom_judge_with_no_endpoint_is_no_judge_and_says_why(
         self, monkeypatch, caplog
     ):
