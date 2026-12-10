@@ -1837,6 +1837,34 @@ def _api_key_for(config: JudgeConfig) -> str | None:
     return key
 
 
+#: Where each provider's own SDK calls when it is given no address.
+#:
+#: Only the providers whose entry in PROVIDERS leaves the address to the SDK.
+#: Both SDKs read one from the environment when given none (OPENAI_BASE_URL,
+#: ANTHROPIC_BASE_URL), which is how a job's environment can move its calls.
+_SDK_BASE_URLS = {
+    "openai": "https://api.openai.com/v1",
+    "anthropic": "https://api.anthropic.com",
+}
+
+
+def _stated_base_url(provider: str, base_url: str, api_key_env: str) -> str:
+    """The address a job's judge calls, said outright when the job names its key.
+
+    An evaluation job and its analysis job are configured as one judge and may be
+    handed the same key variable.
+    With no address named, each SDK would take one from its own job's environment,
+    so the two could send that key to different hosts.
+    A job that names the variable therefore calls the provider's own address unless
+    it names another.
+    A job that names no variable is left to the SDK: its key and its address then
+    come from the same environment, which is a pair somebody set together.
+    """
+    if base_url or not api_key_env:
+        return base_url
+    return _SDK_BASE_URLS.get(provider, "")
+
+
 def _routed_through_its_own_endpoint(config: JudgeConfig) -> bool:
     """Whether the judge is pointed at its own endpoint or sends its own headers.
 

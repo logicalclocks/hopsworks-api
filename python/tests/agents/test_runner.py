@@ -542,6 +542,50 @@ class TestGuardrails:
         judge = _judge_for("openai")
         assert judge.model == PROVIDERS["openai"]["default_model"]
 
+    def test_a_job_that_names_its_key_calls_the_providers_own_address(
+        self, monkeypatch
+    ):
+        # Left to the SDK, the address came from OPENAI_BASE_URL in each job's
+        # own environment, so the evaluation and its analysis could send one
+        # key variable to two hosts.
+        from hopsworks_agents.eval.run_job import _judge_for
+
+        monkeypatch.setenv("OPENAI_BASE_URL", "https://elsewhere.example.com/v1")
+        monkeypatch.setenv("JUDGE_KEY", "k")
+        judge = _judge_for("openai", "gpt-5.6-terra", None, "JUDGE_KEY")
+        assert judge.config.base_url == "https://api.openai.com/v1"
+
+        # an address the job names is the one it calls
+        named = _judge_for(
+            "openai", "gpt-5.6-terra", "https://proxy.example.com/v1", "JUDGE_KEY"
+        )
+        assert named.config.base_url == "https://proxy.example.com/v1"
+
+    def test_a_job_that_names_no_key_leaves_the_address_to_the_sdk(self, monkeypatch):
+        # the key and the address then come from one environment, set together
+        from hopsworks_agents.eval.run_job import _judge_for
+
+        monkeypatch.setenv("EVAL_JUDGE_API_KEY", "k")
+        assert _judge_for("openai", "gpt-5.6-terra").config.base_url == ""
+
+    def test_the_analysis_job_resolves_the_same_address(self, monkeypatch):
+        from hopsworks_agents.eval import review_job
+
+        seen = {}
+
+        def completer_for(config, key):
+            seen["base_url"] = config.base_url
+            return lambda prompt: ""
+
+        monkeypatch.setattr(review_job, "_completer_for", completer_for)
+        monkeypatch.setenv("JUDGE_KEY", "k")
+        settings = review_job._review_settings(
+            {"config": {"provider": "anthropic", "apiKeyEnv": "JUDGE_KEY"}}
+        )
+        completer, why = review_job._completer_from(settings)
+        assert completer is not None, why
+        assert seen["base_url"] == "https://api.anthropic.com"
+
     def test_a_custom_judge_with_no_endpoint_is_no_judge_and_says_why(
         self, monkeypatch, caplog
     ):
