@@ -32,6 +32,9 @@ _logger = logging.getLogger(__name__)
 
 SERVING_POLL_INTERVAL = 3.0
 SERVING_TIMEOUT = 600.0
+# A start or redeploy kills the app's execution before it submits the next one.
+# An execution that another call replaces is therefore KILLED for a few seconds before its replacement shows.
+_REPLACEMENT_GRACE = 15.0
 
 # Terminal failure states reported by the backend (mirrors JobState.getFinalStates()).
 # Image-pull and pod-scheduling failures surface as INITIALIZATION_FAILED or
@@ -791,9 +794,17 @@ class App:
             self._refresh()
             if self._serving:
                 if self.app_url:
+        killed_since = None
                     _logger.info("App is serving at:\n%s", self.app_url)
                 return self
-            if self._state in _FAILED_STATES:
+            if self._state == "KILLED":
+                if killed_since is None:
+                    killed_since = elapsed
+                if elapsed - killed_since >= _REPLACEMENT_GRACE:
+                    raise JobExecutionException(
+                        f"App failed to start. State: {self._state}"
+                    )
+            elif self._state in _FAILED_STATES:
                 raise JobExecutionException(
                     f"App failed to start. State: {self._state}"
                 )
@@ -801,6 +812,12 @@ class App:
             time.sleep(SERVING_POLL_INTERVAL)
             elapsed += SERVING_POLL_INTERVAL
 
+            elif killed_since is not None:
+                _logger.info(
+                    "Another start or redeploy of app %s replaced this one, waiting for it instead.",
+                    self._name,
+                )
+                killed_since = None
         raise JobExecutionException(
             f"Timed out waiting for app to reach Serving state after {SERVING_TIMEOUT}s. "
             f"Current state: {self._state}"

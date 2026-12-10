@@ -410,6 +410,7 @@ class TestApp:
     )
     def test_wait_for_serving_failed_state(self, mocker, failed_state):
         mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch("hopsworks_common.app.time.sleep")
         mock_api = mocker.patch("hopsworks_common.core.app_api.AppApi")
 
         failed = App(name="my_app", state=failed_state, serving=False)
@@ -423,6 +424,44 @@ class TestApp:
 
         assert "App failed to start" in str(e_info.value)
         assert failed_state in str(e_info.value)
+
+    def test_wait_for_serving_follows_a_replacing_redeploy(self, mocker):
+        mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch("hopsworks_common.app.time.sleep")
+        mock_api = mocker.patch("hopsworks_common.core.app_api.AppApi")
+
+        # Another call's redeploy kills this execution, then starts its own, which serves.
+        killed = App(name="my_app", state="KILLED", serving=False)
+        replacing = App(name="my_app", state="INITIALIZING", serving=False)
+        serving = App(
+            name="my_app",
+            state="RUNNING",
+            serving=True,
+            app_url="pythonapp/proj/my_app/",
+        )
+        mock_api.return_value.get_app.side_effect = [killed, replacing, serving]
+
+        app = App(name="my_app", state="RUNNING")
+        app._app_api = mock_api.return_value
+
+        assert app._wait_for_serving()._serving is True
+
+    def test_wait_for_serving_raises_once_a_killed_app_is_not_replaced(self, mocker):
+        mocker.patch("hopsworks_common.client._get_instance")
+        sleep = mocker.patch("hopsworks_common.app.time.sleep")
+        mock_api = mocker.patch("hopsworks_common.core.app_api.AppApi")
+
+        killed = App(name="my_app", state="KILLED", serving=False)
+        mock_api.return_value.get_app.return_value = killed
+
+        app = App(name="my_app", state="RUNNING")
+        app._app_api = mock_api.return_value
+
+        with pytest.raises(exceptions.JobExecutionException) as e_info:
+            app._wait_for_serving()
+
+        assert "App failed to start. State: KILLED" in str(e_info.value)
+        assert sleep.call_count == 5
 
     def test_str_repr(self, mocker):
         mocker.patch("hopsworks_common.client._get_instance")
