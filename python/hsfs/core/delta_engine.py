@@ -1296,6 +1296,7 @@ class DeltaEngine:
             _logger.debug(
                 f"Delta table found at {location}. Proceeding with merge operation."
             )
+            dataset = self._match_table_timestamp_zones(dataset, fg_source_table)
         except TableNotFoundError:
             _logger.debug(
                 f"Delta table not found at {location}. A new Delta table will be created."
@@ -1406,6 +1407,50 @@ class DeltaEngine:
         return self._get_last_commit_metadata(
             self._spark_session, location, storage_options=storage_options
         )
+
+    @staticmethod
+    def _match_table_timestamp_zones(dataset, delta_table):
+        """Give the dataset's timestamp columns the time zone of the table's columns.
+
+        `_prepare_df_for_delta` leaves every timestamp in UTC without a time zone.
+        A table whose timestamps carry a time zone, as Spark and Hopsworks create them, does not declare the `timestampNtz` table feature, and delta-rs then refuses an append or an overwrite of zone-less timestamps.
+        A merge casts its source to the table schema itself, so it never hit this.
+        The values are already UTC, so only the type changes.
+        """
+        try:
+            import pyarrow as pa
+        except ImportError:
+            return dataset
+        if not isinstance(dataset, pa.Table) or not any(
+            pa.types.is_timestamp(field.type) and field.type.tz is None
+            for field in dataset.schema
+        ):
+            return dataset
+
+        delta_schema = delta_table.schema()
+        table_schema = pa.schema(
+            delta_schema.to_arrow()
+            if hasattr(delta_schema, "to_arrow")
+            else delta_schema.to_pyarrow()
+        )
+        columns = []
+        changed = False
+        for field, column in zip(dataset.schema, dataset.columns, strict=True):
+            index = table_schema.get_field_index(field.name)
+            table_type = table_schema.field(index).type if index >= 0 else None
+            if (
+                table_type is not None
+                and pa.types.is_timestamp(field.type)
+                and field.type.tz is None
+                and pa.types.is_timestamp(table_type)
+                and table_type.tz is not None
+            ):
+                column = column.cast(pa.timestamp(field.type.unit, tz=table_type.tz))
+                changed = True
+            columns.append(column)
+        if not changed:
+            return dataset
+        return pa.Table.from_arrays(columns, names=dataset.column_names)
 
     @staticmethod
     def _prepare_df_for_delta(df, timestamp_precision="us"):

@@ -3439,6 +3439,34 @@ class TestReplaceWrite:
             ("SE", datetime(2026, 11, 1), 1.0)
         ]
 
+    @pytest.mark.parametrize(
+        "write_options",
+        [{"replace": True}, {"mode": "append"}],
+        ids=["replace", "append"],
+    )
+    def test_a_table_with_zoned_timestamps_takes_zone_less_rows(
+        self, engine, deltalake, write_options
+    ):
+        # Spark and Hopsworks create the table with zoned timestamps and no timestampNtz table feature, and delta-rs refuses zone-less ones on an overwrite or an append.
+        utc = pa.timestamp("us", tz="UTC")
+        self._seed(engine, deltalake, utc)
+        location = engine._get_delta_rs_location()
+        protocol = deltalake.DeltaTable(location).protocol()
+
+        engine._write_delta_rs_dataset(
+            self._table([("DK", datetime(2026, 11, 5), 5.0)]),
+            write_options=write_options,
+        )
+
+        rows = self._rows(location, deltalake)
+        assert ("DK", datetime(2026, 11, 5, tzinfo=timezone.utc), 5.0) in rows
+        assert len(rows) == (1 if "replace" in write_options else 4)
+        table = deltalake.DeltaTable(location)
+        assert table.protocol() == protocol
+        assert (
+            pa.schema(table.schema().to_arrow()).field("metric_time__day").type == utc
+        )
+
     def test_save_records_the_feature_group_commit(self, engine, deltalake, mocker):
         self._seed(engine, deltalake)
         commit = mocker.patch("hsfs.core.feature_group_api.FeatureGroupApi._commit")
