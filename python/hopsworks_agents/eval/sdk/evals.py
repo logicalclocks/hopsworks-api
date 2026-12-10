@@ -1758,6 +1758,7 @@ class Jobs:
         in its environment, one on the Claude SDK an Anthropic one.
 
         ``judge_base_url`` is where the judge's API is when not the provider's own.
+        It is refused without ``judge_provider``, which says what protocol it speaks.
         The ``custom`` provider, any OpenAI-compatible endpoint such as a model served on
         the cluster, has no address and no default model of its own, so the job is refused
         without ``judge_base_url`` and ``judge_model``.
@@ -1841,12 +1842,13 @@ class Jobs:
 
         Only what is passed is changed; an empty list clears a list, and an empty string
         clears a judge setting.
-        Changing ``judge_provider`` drops the ``judge_base_url`` and ``judge_api_key_env``
-        of the old provider unless the same call sets them.
+        Changing ``judge_provider`` drops the ``judge_model``, ``judge_base_url`` and
+        ``judge_api_key_env`` of the old provider unless the same call sets them.
+        Changing ``judge_base_url`` to another host drops ``judge_api_key_env`` unless the
+        same call sets it, since the variable names the old host's credential.
         ``llm`` is the model of the project's LLM gateway the job is given, which the
         ``hopsworks`` judge provider grades with; ``{"source": "DEFAULT"}`` puts the job
         back on the project's default model.
-        Moving to ``hopsworks`` also drops the ``judge_model`` of the old provider.
         """
         body: dict[str, Any] = {}
         if suites is not None:
