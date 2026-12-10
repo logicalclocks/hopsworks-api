@@ -203,8 +203,8 @@ class OnlineIngestion:
         Raises:
             Warning: If the timeout is exceeded before completion, if the ingestion completed with failed rows, or if the online ingestion service's logs could not be read.
                 [`get_failures`][hsfs.core.online_ingestion.OnlineIngestion.get_failures] lists which records failed and why.
-                Rows whose counts cannot be saved, as happens while the project's online storage memory quota is used up, are not counted in the results.
-                Once the counts stop moving, the wait reads the online ingestion service's logs, which report each of those rows, and completes when every row is counted or reported there.
+                While the project's online storage memory quota is used up, the counts of this ingestion's rows cannot be saved either, so the results miss them.
+                Once the counts stop moving, the wait reads the online ingestion service's logs, which report each row refused over a quota and each row written while its count could not be saved, and completes when every row is counted or reported there.
                 If the logs cannot be read, the wait goes on with the counts alone.
         """
         if options is None:
@@ -434,7 +434,7 @@ class OnlineIngestion:
     def get_failures(
         self, size: int | None = 100
     ) -> list[online_ingestion_failure.OnlineIngestionFailure]:
-        """Get the records of this ingestion that never reached the online feature store.
+        """Get the records of this ingestion that the online ingestion service reported as failed.
 
         [`results`][hsfs.core.online_ingestion.OnlineIngestion.results] reports how many rows failed; this reports which ones and why.
         Each failure identifies a Kafka record by topic, partition and offset, and carries the reason it was rejected: a value too long for its online column, a payload that does not match the schema, a row the database refused, or a write refused because the project's online storage quota is used up.
