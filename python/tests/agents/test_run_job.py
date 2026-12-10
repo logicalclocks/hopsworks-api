@@ -10,6 +10,7 @@ time.
 from __future__ import annotations
 
 import json
+import os
 
 import pytest
 from hopsworks_agents.eval.evaluator_spec import _evaluators_for_suite
@@ -431,3 +432,297 @@ class TestTheJobAsksATaskAsItsSubject:
     def test_a_context_that_is_not_an_object_is_dropped(self):
         suite = _to_suite(run(), [task(context="[1, 2]")])
         assert suite.tasks[0].context == {}
+
+
+class TestResultsTheStoreRefused:
+    """A full online store is said as that, and the rows are kept as files."""
+
+    FULL = Exception(1114, "The table 'agent_eval_evaluator_results_1' is full")
+
+    def refuse(self, monkeypatch, refused):
+        from hopsworks_agents.eval import run_job
+
+        written = []
+
+        def insert(store, name, rows):
+            if name in refused:
+                raise self.FULL
+            written.append(name)
+
+        monkeypatch.setattr(run_job, "_insert_online", insert)
+        monkeypatch.setattr(run_job, "_retrying", lambda call, **_: call())
+        return written
+
+    def test_every_table_is_tried_and_the_refused_rows_are_carried(self, monkeypatch):
+        from hopsworks_agents.eval.run_job import ResultsNotStored, _store_rows
+
+        written = self.refuse(monkeypatch, {"results"})
+
+        with pytest.raises(ResultsNotStored) as raised:
+            _store_rows(
+                None,
+                [
+                    ("trials", [{"a": 1}]),
+                    ("results", [{"b": 2}]),
+                    ("metrics", [{"c": 3}]),
+                ],
+            )
+
+        assert written == ["trials", "metrics"]
+        assert raised.value.unwritten == {"results": [{"b": 2}]}
+
+    def test_a_full_store_is_named_as_a_capacity_problem(self, monkeypatch):
+        from hopsworks_agents.eval.run_job import ResultsNotStored, _store_rows
+
+        self.refuse(monkeypatch, {"results"})
+
+        with pytest.raises(ResultsNotStored, match="out of space") as raised:
+            _store_rows(None, [("results", [{"b": 2}])])
+
+        assert "1 rows of results" in str(raised.value)
+        assert "is full" in str(raised.value)
+
+    def test_the_wrapped_driver_error_is_recognised_and_quoted_short(self):
+        from hopsworks_agents.eval.run_job import _out_of_space, _storage_failure
+
+        wrapped = Exception(
+            "(pymysql.err.OperationalError) ... [SQL: INSERT " + "x" * 5000
+        )
+        wrapped.orig = self.FULL
+
+        assert _out_of_space(wrapped)
+        message = _storage_failure({"results": [{}]}, wrapped, kept="/Projects/p/x")
+        assert "kept in /Projects/p/x" in message
+        assert len(message) < 700
+
+    def test_another_failure_is_not_called_a_capacity_problem(self):
+        from hopsworks_agents.eval.run_job import _out_of_space, _storage_failure
+
+        err = Exception(2003, "Can't connect to MySQL server")
+        assert not _out_of_space(err)
+        assert "out of space" not in _storage_failure({"results": [{}]}, err)
+
+    def test_the_refused_rows_are_kept_as_json_lines(self):
+        from datetime import datetime, timezone
+
+        from hopsworks_agents.eval.run_job import _keep_unwritten
+
+        uploads = {}
+
+        class Datasets:
+            def mkdir(self, path):
+                pass
+
+            def upload(self, local, remote, overwrite=False):
+                with open(local, encoding="utf-8") as kept:
+                    uploads[f"{remote}/{os.path.basename(local)}"] = kept.read()
+
+        rows = [
+            {"trial_id": "t", "created_at": datetime(2026, 1, 1, tzinfo=timezone.utc)}
+        ]
+        folder, uploaded = _keep_unwritten(
+            Datasets(), "proj", "run-1", {"results": rows}
+        )
+
+        assert folder == "/Projects/proj/Resources/agent_evals/runs/run-1/unwritten"
+        assert uploaded == {"results"}
+        (line,) = uploads[f"{folder}/results-final.jsonl"].splitlines()
+        assert json.loads(line)["trial_id"] == "t"
+
+    def test_keeping_them_never_raises(self):
+        from hopsworks_agents.eval.run_job import _keep_unwritten
+
+        class Datasets:
+            def mkdir(self, path):
+                pass
+
+            def upload(self, *args, **kwargs):
+                raise OSError("no space left")
+
+        assert (
+            _keep_unwritten(Datasets(), "proj", "run-1", {"results": [{}]})[1] == set()
+        )
+        assert _keep_unwritten(None, "proj", "run-1", {"results": [{}]})[1] == set()
+
+    def test_one_file_that_cannot_be_written_does_not_cost_the_next(self):
+        from hopsworks_agents.eval.run_job import _keep_unwritten
+
+        class Datasets:
+            def mkdir(self, path):
+                pass
+
+            def upload(self, local, remote, overwrite=False):
+                if "results" in local:
+                    raise OSError("no")
+
+        _, uploaded = _keep_unwritten(
+            Datasets(), "proj", "run-1", {"results": [{}], "metrics": [{}]}
+        )
+
+        assert uploaded == {"metrics"}
+
+    def test_the_message_says_what_is_in_no_file(self):
+        from hopsworks_agents.eval.run_job import _storage_failure
+
+        unwritten = {"results": [{}, {}], "metrics": [{}]}
+        whole = _storage_failure(unwritten, self.FULL, kept="/f")
+        part = _storage_failure(unwritten, self.FULL, kept="/f", lost={"results": 1})
+        none = _storage_failure(unwritten, self.FULL, lost={"results": 2, "metrics": 1})
+
+        assert "The rows were kept in /f." in whole
+        assert "Only part was kept in /f: 1 rows of results could not be kept" in part
+        assert "were kept" not in part
+        assert "could not be kept as files either" in none
+
+
+class TestRefusedBatchesAreKeptAsTheyHappen:
+    """A run stopped before its final write still leaves the verdicts a full store refused."""
+
+    class Datasets:
+        def __init__(self):
+            self.files = {}
+            self.removed = []
+
+        def mkdir(self, path):
+            pass
+
+        def upload(self, local, remote, overwrite=False):
+            with open(local, encoding="utf-8") as kept:
+                self.files[os.path.basename(local)] = [
+                    json.loads(line) for line in kept.read().splitlines()
+                ]
+
+        def remove(self, path):
+            self.removed.append(path)
+            self.files.clear()
+
+    def unwritten(self):
+        from hopsworks_agents.eval.run_job import _Unwritten
+
+        datasets = self.Datasets()
+        return datasets, _Unwritten(datasets, "proj", "run-1")
+
+    def test_each_refused_batch_gets_files_of_its_own(self):
+        datasets, unwritten = self.unwritten()
+
+        unwritten._batch({"results": [{"trial_id": "a"}]})
+        unwritten._batch({"results": [{"trial_id": "b"}]})
+
+        assert datasets.files == {
+            "results-batch-0001.jsonl": [{"trial_id": "a"}],
+            "results-batch-0002.jsonl": [{"trial_id": "b"}],
+        }
+
+    def test_the_final_file_holds_only_what_no_batch_file_does(self):
+        datasets, unwritten = self.unwritten()
+        unwritten._batch({"results": [{"trial_id": "a"}]})
+
+        folder = unwritten._final(
+            {
+                "results": [{"trial_id": "a"}, {"trial_id": "c"}],
+                # refused for the first time at the end: nothing of it was kept
+                "trials": [{"trial_id": "a"}],
+                "metrics": [{"metric": "pass_rate"}],
+            }
+        )
+
+        assert folder == "/Projects/proj/Resources/agent_evals/runs/run-1/unwritten"
+        assert datasets.files["results-final.jsonl"] == [{"trial_id": "c"}]
+        assert datasets.files["trials-final.jsonl"] == [{"trial_id": "a"}]
+        assert datasets.files["metrics-final.jsonl"] == [{"metric": "pass_rate"}]
+        assert datasets.files["results-batch-0001.jsonl"] == [{"trial_id": "a"}]
+
+    def test_a_final_write_with_nothing_new_still_names_the_folder(self):
+        datasets, unwritten = self.unwritten()
+        unwritten._batch({"results": [{"trial_id": "a"}]})
+
+        assert unwritten._final({"results": [{"trial_id": "a"}]}) is not None
+        assert "results-final.jsonl" not in datasets.files
+
+    def test_the_files_go_once_the_final_write_stored_the_rows_after_all(self):
+        datasets, unwritten = self.unwritten()
+        unwritten._batch({"results": [{"trial_id": "a"}]})
+
+        unwritten._clear()
+
+        assert datasets.removed == [
+            "/Projects/proj/Resources/agent_evals/runs/run-1/unwritten"
+        ]
+        assert unwritten.folder is None
+
+    def test_nothing_is_removed_when_nothing_was_kept(self):
+        datasets, unwritten = self.unwritten()
+
+        unwritten._clear()
+
+        assert datasets.removed == []
+
+    def test_a_batch_that_could_not_be_kept_is_tried_again_at_the_end(self):
+        from hopsworks_agents.eval.run_job import _Unwritten
+
+        class Refusing(self.Datasets):
+            refuse = True
+
+            def upload(self, local, remote, overwrite=False):
+                if self.refuse:
+                    raise OSError("not now")
+                super().upload(local, remote, overwrite)
+
+        datasets = Refusing()
+        unwritten = _Unwritten(datasets, "proj", "run-1")
+        unwritten._batch({"results": [{"trial_id": "a"}]})
+        datasets.refuse = False
+
+        unwritten._final({"results": [{"trial_id": "a"}]})
+
+        assert datasets.files == {"results-final.jsonl": [{"trial_id": "a"}]}
+
+    def test_a_final_upload_that_fails_is_not_reported_as_kept(self):
+        # one batch saved, then the final upload refused: the folder holds the
+        # first result row only, and the report has to say so
+        from hopsworks_agents.eval.run_job import _storage_failure, _Unwritten
+
+        class FailsLater(self.Datasets):
+            refuse = False
+
+            def upload(self, local, remote, overwrite=False):
+                if self.refuse:
+                    raise OSError("no space left")
+                super().upload(local, remote, overwrite)
+
+        datasets = FailsLater()
+        unwritten = _Unwritten(datasets, "proj", "run-1")
+        unwritten._batch({"results": [{"trial_id": "a"}]})
+        datasets.refuse = True
+        refused = {
+            "results": [{"trial_id": "a"}, {"trial_id": "b"}],
+            "metrics": [{"metric": "pass_rate"}],
+        }
+
+        folder = unwritten._final(refused)
+
+        assert list(datasets.files) == ["results-batch-0001.jsonl"]
+        assert unwritten.lost == {"results": 1, "metrics": 1}
+        message = _storage_failure(refused, Exception("x"), folder, unwritten.lost)
+        assert "Only part was kept" in message
+        assert "1 rows of results, 1 rows of metrics could not be kept" in message
+
+    def test_nothing_kept_at_all_names_no_folder(self):
+        from hopsworks_agents.eval.run_job import _Unwritten
+
+        class Refusing(self.Datasets):
+            def upload(self, local, remote, overwrite=False):
+                raise OSError("no")
+
+        unwritten = _Unwritten(Refusing(), "proj", "run-1")
+
+        assert unwritten._final({"results": [{"trial_id": "a"}]}) is None
+        assert unwritten.lost == {"results": 1}
+
+    def test_everything_kept_loses_nothing(self):
+        datasets, unwritten = self.unwritten()
+        unwritten._batch({"results": [{"trial_id": "a"}]})
+
+        unwritten._final({"results": [{"trial_id": "a"}, {"trial_id": "b"}]})
+
+        assert unwritten.lost == {}
