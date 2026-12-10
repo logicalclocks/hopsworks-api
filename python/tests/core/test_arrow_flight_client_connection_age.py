@@ -39,6 +39,8 @@ class _Server(pyarrow.flight.FlightServerBase):
         return pyarrow.flight.FlightInfo(pyarrow.schema([]), descriptor, [endpoint], -1, -1)
 
     def do_get(self, context, ticket):
+        # a read is two calls, so with two addresses round_robin can send every get_flight_info to the same one
+        self.peers.append(context.peer())
         delay = 0.1 if ticket.ticket == b"slow" else 0
 
         def batches():
