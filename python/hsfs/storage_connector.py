@@ -5422,7 +5422,11 @@ class HopsworksConnector(StorageConnector):
     @public
     @property
     def api_key(self) -> str | None:
-        """API key of a user of the remote project, resolved from the secret store."""
+        """API key of a user of the remote project, set to create the connector or to replace its key.
+
+        Hopsworks keeps the key in its secret store and does not return it, so a connector fetched from Hopsworks has none.
+        Saving such a connector keeps the stored key, unless the host, port or project changes or certificate verification is turned off, which needs a new key.
+        """
         return self._api_key
 
     @public
