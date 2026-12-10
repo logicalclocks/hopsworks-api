@@ -615,12 +615,14 @@ class App:
         """Get a registered table with its columns.
 
         Parameters:
-            name: The full table name.
+            name: The table name, with or without the app's `table_prefix`.
 
         Returns:
             The table dict of `get_tables` plus `columns`, each with `name`, `type`, `nullable`, `primary`, `default_value` and `on_disk`, which is False for the indexed columns of an on-disk table and for every column of an in-memory one.
         """
-        return humps.decamelize(self._app_api._get_table(self._name, name))
+        return humps.decamelize(
+            self._app_api._get_table(self._name, self._full_table_name(name))
+        )
 
     @public
     @usage._method_logger
@@ -628,13 +630,15 @@ class App:
         """Read the first rows of a registered table.
 
         Parameters:
-            name: The full table name.
+            name: The table name, with or without the app's `table_prefix`.
             limit: How many rows, at most 100.
 
         Returns:
             A dict with `columns`, the column names, and `rows`, a list of rows whose values are strings or `None`.
         """
-        return self._app_api._preview_table(self._name, name, limit)
+        return self._app_api._preview_table(
+            self._name, self._full_table_name(name), limit
+        )
 
     @public
     @usage._method_logger
@@ -790,11 +794,11 @@ class App:
             hopsworks.client.exceptions.JobExecutionException: If the app reaches an error state or the serving timeout is exceeded.
         """
         elapsed = 0.0
+        killed_since = None
         while elapsed < SERVING_TIMEOUT:
             self._refresh()
             if self._serving:
                 if self.app_url:
-        killed_since = None
                     _logger.info("App is serving at:\n%s", self.app_url)
                 return self
             if self._state == "KILLED":
@@ -808,16 +812,16 @@ class App:
                 raise JobExecutionException(
                     f"App failed to start. State: {self._state}"
                 )
-            _logger.info("Waiting for app to start. Current state: %s", self._state)
-            time.sleep(SERVING_POLL_INTERVAL)
-            elapsed += SERVING_POLL_INTERVAL
-
             elif killed_since is not None:
                 _logger.info(
                     "Another start or redeploy of app %s replaced this one, waiting for it instead.",
                     self._name,
                 )
                 killed_since = None
+            _logger.info("Waiting for app to start. Current state: %s", self._state)
+            time.sleep(SERVING_POLL_INTERVAL)
+            elapsed += SERVING_POLL_INTERVAL
+
         raise JobExecutionException(
             f"Timed out waiting for app to reach Serving state after {SERVING_TIMEOUT}s. "
             f"Current state: {self._state}"

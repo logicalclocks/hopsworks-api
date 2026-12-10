@@ -581,6 +581,19 @@ class TestAppTables:
         assert table["columns"][0]["default_value"] is None
         assert table["columns"][0]["primary"] is True
 
+    def test_get_table_and_preview_table_add_a_missing_prefix(self, mocker):
+        app = self._app(mocker, managedDb=True, tablePrefix="app_reviews__")
+        get_table = mocker.patch.object(
+            AppApi, "_get_table", return_value={"name": "app_reviews__notes"}
+        )
+        preview = mocker.patch.object(
+            AppApi, "_preview_table", return_value={"columns": [], "rows": []}
+        )
+        app.get_table("notes")
+        app.preview_table("notes", limit=5)
+        get_table.assert_called_once_with("reviews", "app_reviews__notes")
+        preview.assert_called_once_with("reviews", "app_reviews__notes", 5)
+
     def test_get_tables_delegates(self, mocker):
         app = self._app(mocker, managedDb=True, tablePrefix="app_reviews__")
         get_tables = mocker.patch.object(
