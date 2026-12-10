@@ -125,18 +125,29 @@ def _read_job(
     return job, ""
 
 
-def _launch_mismatch(settings: dict[str, Any]) -> str:
-    """Why the provider read off the job is not the one the job was launched for, or "".
+#: The provider Hopsworks launched the review job with.
+REVIEW_PROVIDER_ENV = "HOPSWORKS_REVIEW_PROVIDER"
 
-    Hopsworks sets HOPSWORKS_LLM_JUDGE=1 on a job whose judge is the project's
-    LLM gateway. A configuration that names another provider is one the launch
-    did not see, and is not followed.
+
+def _launch_mismatch(settings: dict[str, Any]) -> str:
+    """Why the provider read off the job is not the one the job was launched with, or "".
+
+    The pod's environment is fixed at launch -- the gateway's model among it --
+    while the rest of the settings are read off the job now, so an edit in
+    between could pair one provider with the other's model. Hopsworks records the
+    launch provider in HOPSWORKS_REVIEW_PROVIDER, and HOPSWORKS_LLM_JUDGE=1 when
+    it is the gateway; a configuration that names another is not followed, in
+    either direction.
     """
-    if os.environ.get(GATEWAY_JUDGE_ENV) == "1" and settings["provider"] != HOPSWORKS:
+    chosen = settings["provider"]
+    launched = (os.environ.get(REVIEW_PROVIDER_ENV) or "").strip().lower()
+    if not launched and os.environ.get(GATEWAY_JUDGE_ENV) == "1":
+        launched = HOPSWORKS
+    if launched and chosen != launched:
         return (
-            f"the job was launched to review on the project's LLM gateway, but its "
-            f"configuration names the {settings['provider']} provider; save the job "
-            "again and rerun"
+            f"the job was launched to review with the {launched} provider, but its "
+            f"configuration now names {chosen}: it was edited after the run was "
+            "queued. Run the review again"
         )
     return ""
 

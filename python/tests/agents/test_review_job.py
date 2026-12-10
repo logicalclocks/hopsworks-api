@@ -873,7 +873,29 @@ class TestOneExecution:
             run=run_row(),
             job={"config": {"provider": "anthropic"}},
         )
-        assert "LLM gateway" in self._failed_with(session)
+        reason = self._failed_with(session)
+        assert "hopsworks" in reason and "anthropic" in reason
+
+    def test_a_job_edited_onto_another_provider_after_launch_is_not_reviewed(
+        self, monkeypatch
+    ):
+        # Launched for OpenAI, edited to the gateway before the runner read it:
+        # the gateway model in the pod was picked by neither configuration.
+        monkeypatch.setenv("HOPSWORKS_REVIEW_PROVIDER", "openai")
+        monkeypatch.setenv("HOPSWORKS_LLM_OPENAI_BASE_URL", "http://gw/v1/ns/v1")
+        monkeypatch.setenv("HOPSWORKS_LLM_MODEL", "old-pick")
+        monkeypatch.setenv("SERVING_API_KEY", "k")
+        called = []
+        monkeypatch.setattr(
+            rj,
+            "_completer_for",
+            lambda config, key: called.append(config) or good_reply,
+        )
+        session = FakeSession(
+            [feedback(0)], run=run_row(), job={"config": {"provider": "hopsworks"}}
+        )
+        assert "openai" in self._failed_with(session)
+        assert called == []
 
     def test_a_run_of_the_wrong_type_is_refused_and_reported(self):
         session = FakeSession([], run=run_row(runType="SUITE"))
