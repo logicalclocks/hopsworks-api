@@ -47,8 +47,11 @@ if os.environ.get("PYTEST_XDIST_WORKER"):
         tempfile.mkdtemp(prefix=f"hopsworks-spark-{os.environ['PYTEST_XDIST_WORKER']}-")
     )
     atexit.register(shutil.rmtree, _spark_dir, ignore_errors=True)
+    # A session built without a master, as spark.Engine() builds one, runs local[*]: every worker's JVM would schedule on every CPU.
     os.environ["PYSPARK_SUBMIT_ARGS"] = " ".join(
         [
+            "--master",
+            "local[1]",
             "--conf",
             shlex.quote(
                 f"spark.sql.warehouse.dir={(_spark_dir / 'warehouse').as_uri()}"
