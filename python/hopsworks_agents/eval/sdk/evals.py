@@ -1728,6 +1728,8 @@ class Jobs:
         analysis_budget_calls: int | None = None,
         judge_provider: str | None = None,
         judge_model: str | None = None,
+        judge_base_url: str | None = None,
+        judge_api_key_env: str | None = None,
         environment_name: str | None = None,
         cores: int | None = None,
         memory: int | None = None,
@@ -1753,6 +1755,14 @@ class Jobs:
         job where somebody turned analysis off does not quietly turn it back on. The provider is guessed from the agent's framework when
         ``judge_provider`` names none -- an agent on the OpenAI Agents SDK has an OpenAI key
         in its environment, one on the Claude SDK an Anthropic one.
+
+        ``judge_base_url`` is where the judge's API is when not the provider's own.
+        It is refused without ``judge_provider``, which says what protocol it speaks.
+        The ``custom`` provider, any OpenAI-compatible endpoint such as a model served on
+        the cluster, has no address and no default model of its own, so the job is refused
+        without ``judge_base_url`` and ``judge_model``.
+        ``judge_api_key_env`` names the environment variable holding the key when it is
+        not the provider's own; a ``custom`` judge that names none is called without a key.
         """
         body = {
             "name": name,
@@ -1777,6 +1787,8 @@ class Jobs:
             "analysisBudgetCalls": analysis_budget_calls,
             "judgeProvider": judge_provider,
             "judgeModel": judge_model,
+            "judgeBaseUrl": judge_base_url,
+            "judgeApiKeyEnv": judge_api_key_env,
             "environmentName": environment_name,
             "cores": cores,
             "memory": memory,
@@ -1808,10 +1820,21 @@ class Jobs:
         analysis_budget_calls: int | None = None,
         judge_provider: str | None = None,
         judge_model: str | None = None,
+        judge_base_url: str | None = None,
+        judge_api_key_env: str | None = None,
         environment_name: str | None = None,
         cores: int | None = None,
         memory: int | None = None,
     ) -> EvalJob:
+        """Change what the evaluation job is configured with.
+
+        Only what is passed is changed; an empty list clears a list, and an empty string
+        clears a judge setting.
+        Changing ``judge_provider`` drops the ``judge_model``, ``judge_base_url`` and
+        ``judge_api_key_env`` of the old provider unless the same call sets them.
+        Changing ``judge_base_url`` to another host drops ``judge_api_key_env`` unless the
+        same call sets it, since the variable names the old host's credential.
+        """
         body: dict[str, Any] = {}
         if suites is not None:
             body["suites"] = [
@@ -1835,6 +1858,8 @@ class Jobs:
             ("analysisBudgetCalls", analysis_budget_calls),
             ("judgeProvider", judge_provider),
             ("judgeModel", judge_model),
+            ("judgeBaseUrl", judge_base_url),
+            ("judgeApiKeyEnv", judge_api_key_env),
             ("environmentName", environment_name),
             ("cores", cores),
             ("memory", memory),

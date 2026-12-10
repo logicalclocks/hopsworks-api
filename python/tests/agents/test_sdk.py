@@ -835,6 +835,25 @@ class TestRuns:
         assert sent["judgeModel"] == "claude-haiku-4-5"
         assert sent["analysisBudgetCalls"] == 100
 
+    def test_the_evaluation_job_can_name_its_judges_endpoint(self):
+        # custom is somebody's own endpoint: without an address the job had a
+        # provider and a model and no judge.
+        evals, session = client(Reply({"name": "nightly"}), Reply({"name": "nightly"}))
+        evals.jobs.ensure_eval_job(
+            7,
+            judge_provider="custom",
+            judge_model="qwen15b",
+            judge_base_url="http://qwen.svc/v1",
+            judge_api_key_env="QWEN_API_KEY",
+        )
+        sent = session.sent[0][3]
+        assert sent["judgeBaseUrl"] == "http://qwen.svc/v1"
+        assert sent["judgeApiKeyEnv"] == "QWEN_API_KEY"
+
+        # an empty string is sent, since it is how the setting is cleared
+        evals.jobs.update_eval_job("nightly", judge_base_url="", judge_api_key_env="")
+        assert session.sent[1][3] == {"judgeBaseUrl": "", "judgeApiKeyEnv": ""}
+
     def test_a_manual_job_run_can_name_the_window_it_samples(self):
         # A scheduled fire grades what arrived since the last one. Trying an
         # evaluator out means naming a window -- yesterday afternoon, twenty

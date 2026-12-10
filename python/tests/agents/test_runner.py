@@ -469,6 +469,197 @@ class TestGuardrails:
         monkeypatch.setenv("EVAL_JUDGE_API_KEY", "k")
         assert _judge_for("not-a-provider").config.provider == "anthropic"
 
+    def test_a_custom_judge_is_pointed_at_the_jobs_endpoint(self, monkeypatch):
+        # A provider and a model were all the job could say, so a judge on the
+        # cluster's own model had no address: every trial graded by the default
+        # judge ended "no judge model is configured for this deployment".
+        from hopsworks_agents.eval.run_job import _judge_for
+
+        monkeypatch.delenv("EVAL_JUDGE_API_KEY", raising=False)
+        judge = _judge_for("custom", "qwen15b", "http://qwen.svc/v1")
+        # no key either: a model served inside the cluster has no secret to name
+        assert judge is not None
+        assert judge.config.base_url == "http://qwen.svc/v1"
+        assert judge.config.model == "qwen15b"
+
+    def test_a_custom_judge_is_never_handed_the_accounts_evaluation_key(
+        self, monkeypatch
+    ):
+        # Its endpoint is somebody's own server. Left blank, the key variable
+        # means "no key", not "the key meant for another provider".
+        from hopsworks_agents.eval import judge_config
+        from hopsworks_agents.eval.run_job import _judge_for
+
+        used = {}
+
+        def completer_for(config, key):
+            used["key"] = key
+            return lambda prompt: ""
+
+        monkeypatch.setattr(judge_config, "_completer_for", completer_for)
+        monkeypatch.setenv("EVAL_JUDGE_API_KEY", "for-evaluation")
+        assert _judge_for("custom", "qwen15b", "http://qwen.svc/v1") is not None
+        assert not used["key"]
+
+    def test_a_check_graded_by_the_jobs_judge_records_its_model(self):
+        # It recorded the runner's built-in default, so a result graded by the
+        # project's own model named one that never saw it.
+        from hopsworks_agents.eval.evaluator_spec import _evaluators_from_spec
+
+        def judge(_prompt):
+            return "{}"
+
+        spec = [
+            {"type": "llm_judge", "name": "default"},
+            {"type": "tool_result_used", "name": "used"},
+        ]
+        default, used = _evaluators_from_spec(
+            spec, judge_completer=judge, judge_model="qwen15b"
+        )
+        assert default.model == "qwen15b"
+        assert used.model == "qwen15b"
+
+    def test_a_custom_judge_with_no_model_is_no_judge_and_says_why(
+        self, monkeypatch, caplog
+    ):
+        # It asked the endpoint for one provider's default model and recorded
+        # another's.
+        import logging
+
+        from hopsworks_agents.eval.run_job import _judge_for
+
+        monkeypatch.delenv("EVAL_JUDGE_MODEL", raising=False)
+        with caplog.at_level(logging.WARNING):
+            assert _judge_for("custom", None, "http://qwen.svc/v1") is None
+        assert "judge_model" in caplog.text
+
+    def test_a_judge_with_no_model_named_records_the_one_it_asks_for(self, monkeypatch):
+        from hopsworks_agents.eval.judge_config import PROVIDERS
+        from hopsworks_agents.eval.run_job import _judge_for
+
+        monkeypatch.setenv("EVAL_JUDGE_API_KEY", "k")
+        monkeypatch.delenv("EVAL_JUDGE_MODEL", raising=False)
+        judge = _judge_for("openai")
+        assert judge.model == PROVIDERS["openai"]["default_model"]
+
+    def test_a_named_key_variable_that_is_not_set_is_no_judge(
+        self, monkeypatch, caplog
+    ):
+        # A custom judge went on without a key and every trial failed at the
+        # endpoint; any other provider was told EVAL_JUDGE_API_KEY was looked
+        # at, which it is not when the job names its own variable.
+        from hopsworks_agents.eval.run_job import _judge_for
+
+        monkeypatch.delenv("MY_KEY", raising=False)
+        monkeypatch.setenv("EVAL_JUDGE_API_KEY", "k")
+        with caplog.at_level("WARNING"):
+            assert (
+                _judge_for("custom", "qwen15b", "http://qwen.svc/v1", "MY_KEY") is None
+            )
+            assert _judge_for("openai", "gpt-5.6-terra", None, "MY_KEY") is None
+        assert "MY_KEY" in caplog.text
+        assert "EVAL_JUDGE_API_KEY" not in caplog.text
+        # naming none is how a custom judge is keyless
+        assert _judge_for("custom", "qwen15b", "http://qwen.svc/v1") is not None
+
+    def test_a_job_with_no_address_is_left_to_the_sdk(self, monkeypatch):
+        # Its address comes from the job's environment, as an analysis job's
+        # did before: a gateway reached through OPENAI_BASE_URL keeps working.
+        # The backend shares a key variable between the two jobs only over an
+        # address both name, so no key is sent to a host it was not set for.
+        from hopsworks_agents.eval.run_job import _judge_for
+
+        monkeypatch.setenv("JUDGE_KEY", "k")
+        assert (
+            _judge_for("openai", "gpt-5.6-terra", None, "JUDGE_KEY").config.base_url
+            == ""
+        )
+        named = _judge_for(
+            "openai", "gpt-5.6-terra", "https://proxy.example.com/v1", "JUDGE_KEY"
+        )
+        assert named.config.base_url == "https://proxy.example.com/v1"
+
+    def test_the_analysis_job_keeps_its_environments_address(self, monkeypatch):
+        from hopsworks_agents.eval import review_job
+
+        seen = {}
+
+        def completer_for(config, key):
+            seen["base_url"] = config.base_url
+            return lambda prompt: ""
+
+        monkeypatch.setattr(review_job, "_completer_for", completer_for)
+        monkeypatch.setenv("JUDGE_KEY", "k")
+        settings = review_job._review_settings(
+            {"config": {"provider": "anthropic", "apiKeyEnv": "JUDGE_KEY"}}
+        )
+        completer, why = review_job._completer_from(settings)
+        assert completer is not None, why
+        assert seen["base_url"] == ""
+
+    def test_an_analysis_job_naming_an_unset_key_variable_has_no_model(
+        self, monkeypatch
+    ):
+        # A custom analysis job was called with no key and failed at the
+        # endpoint on every call, with nothing logged.
+        from hopsworks_agents.eval import review_job
+
+        monkeypatch.delenv("QWEN_KEY", raising=False)
+        settings = review_job._review_settings(
+            {
+                "config": {
+                    "provider": "custom",
+                    "model": "q",
+                    "baseUrl": "http://q/v1",
+                    "apiKeyEnv": "QWEN_KEY",
+                }
+            }
+        )
+        completer, why = review_job._completer_from(settings)
+        assert completer is None
+        assert "QWEN_KEY" in why
+        # naming none is how a custom endpoint is keyless
+        settings["api_key_env"] = ""
+        completer, why = review_job._completer_from(settings)
+        assert completer is not None, why
+
+    def test_a_custom_judge_with_no_endpoint_is_no_judge_and_says_why(
+        self, monkeypatch, caplog
+    ):
+        import logging
+
+        from hopsworks_agents.eval.run_job import _judge_for
+
+        monkeypatch.setenv("EVAL_JUDGE_API_KEY", "k")
+        with caplog.at_level(logging.WARNING):
+            assert _judge_for("custom", "qwen15b") is None
+        assert "judge_base_url" in caplog.text
+
+    def test_the_variable_the_job_names_holds_the_judges_key(self, monkeypatch):
+        from hopsworks_agents.eval import judge_config
+        from hopsworks_agents.eval.run_job import _judge_for
+
+        used = {}
+        monkeypatch.setattr(
+            judge_config,
+            "_completer_for",
+            lambda config, key: used.setdefault("key", key) and (lambda prompt: ""),
+        )
+        monkeypatch.setenv("EVAL_JUDGE_API_KEY", "for-evaluation")
+        monkeypatch.setenv("QWEN_API_KEY", "for-qwen")
+        judge = _judge_for("custom", "qwen15b", "http://qwen.svc/v1", "QWEN_API_KEY")
+        assert judge.config.api_key_env == "QWEN_API_KEY"
+        assert used["key"] == "for-qwen"
+
+    def test_a_known_provider_still_needs_a_key_whatever_its_endpoint(
+        self, monkeypatch
+    ):
+        from hopsworks_agents.eval.run_job import _judge_for
+
+        monkeypatch.delenv("EVAL_JUDGE_API_KEY", raising=False)
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+        assert _judge_for("openai", None, "https://proxy.example/v1") is None
+
     def test_no_key_means_no_default_judge_rather_than_a_failed_run(self, monkeypatch):
         from hopsworks_agents.eval.run_job import _judge_for
 
