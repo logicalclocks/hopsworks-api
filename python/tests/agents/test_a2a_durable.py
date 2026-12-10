@@ -168,6 +168,20 @@ async def change_leases(app, **values):
         await conn.execute(update(leases.table).values(**values))
 
 
+async def lose(app):
+    """Make the replica's leases those of a pod that is gone: another executor's, last renewed long ago.
+
+    With the replica's own executor on them, its execution would renew the
+    backdated heartbeat at its next beat, 10 s into a test on a slow runner,
+    before a survivor reaps them.
+    """
+    import datetime
+
+    await change_leases(
+        app, heartbeat_at=datetime.datetime(2000, 1, 1), executor="gone-pod"
+    )
+
+
 async def connect(app, *, headers=None, streaming=False):
     http = httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url=BASE, headers=headers or {}
@@ -518,9 +532,7 @@ class TestTheLease:
             await wait_for(leased)
             # the replica dies: it stops renewing, which a heartbeat that is
             # already too old says
-            import datetime
-
-            await change_leases(lost, heartbeat_at=datetime.datetime(2000, 1, 1))
+            await lose(lost)
             assert await survivor._a2a._reap() == 1
             failed = await b.get_task(GetTaskRequest(id=task.id))
             assert state_name(failed) == "TASK_STATE_FAILED"
@@ -555,8 +567,6 @@ class TestTheLease:
         survivor = replica(works, a2a=retries)
 
         async def scenario():
-            import datetime
-
             holder["never"] = asyncio.Event()
             a, b = await connect(lost), await connect(survivor)
             task = await send(a, user_message("report"), return_immediately=True)
@@ -565,7 +575,7 @@ class TestTheLease:
                 return await lease_rows(lost)
 
             await wait_for(leased)
-            await change_leases(lost, heartbeat_at=datetime.datetime(2000, 1, 1))
+            await lose(lost)
             assert await survivor._a2a._reap() == 1
 
             async def finished():
@@ -607,7 +617,7 @@ class TestTheLease:
 
             await wait_for(leased)
             old = datetime.datetime(2000, 1, 1)
-            await change_leases(lost, heartbeat_at=old)
+            await lose(lost)
             assert await survivor._a2a._reap() == 1
 
             async def running_again():
@@ -764,8 +774,6 @@ class TestPrivateMode:
         lost, survivor = private(stuck), private(works)
 
         async def scenario():
-            import datetime
-
             holder["never"] = asyncio.Event()
             a = await connect(lost, headers=signed("user:alice"))
             b = await connect(survivor, headers=signed("user:alice"))
@@ -776,7 +784,7 @@ class TestPrivateMode:
                 return await lease_rows(lost)
 
             await wait_for(leased)
-            await change_leases(lost, heartbeat_at=datetime.datetime(2000, 1, 1))
+            await lose(lost)
             assert await survivor._a2a._reap() == 1
 
             async def finished():
@@ -937,8 +945,6 @@ class TestReviewOfTheLease:
         survivor = replica()
 
         async def scenario():
-            import datetime
-
             holder["never"] = asyncio.Event()
             a, b = await connect(lost), await connect(survivor)
             await send(
@@ -947,7 +953,7 @@ class TestReviewOfTheLease:
             queued = await send(
                 a, user_message("two", context_id="ctx"), return_immediately=True
             )
-            await change_leases(lost, heartbeat_at=datetime.datetime(2000, 1, 1))
+            await lose(lost)
             assert await survivor._a2a._reap() == 2
             failed = await b.get_task(GetTaskRequest(id=queued.id))
             assert state_name(failed) == "TASK_STATE_FAILED"
@@ -1036,8 +1042,6 @@ class TestReviewOfTheLease:
         lost, survivor = replica(held), replica()
 
         async def scenario():
-            import datetime
-
             holder["never"] = asyncio.Event()
             a, b = await connect(lost), await connect(survivor)
             task = await send(a, user_message("go"), return_immediately=True)
@@ -1047,7 +1051,7 @@ class TestReviewOfTheLease:
 
             await wait_for(leased)
             await stored_as_working(b, task.id)
-            await change_leases(lost, heartbeat_at=datetime.datetime(2000, 1, 1))
+            await lose(lost)
             store = survivor._a2a.stores.task_store
             real_get, calls = store.get, {"n": 0}
 
@@ -1564,14 +1568,12 @@ class TestReviewRoundTwo:
         survivor = replica(works)
 
         async def scenario():
-            import datetime
-
             holder["never"] = asyncio.Event()
             a, b = await connect(lost), await connect(survivor)
             task = await send(a, user_message("report"), return_immediately=True)
             rows = await wait_for(lambda: lease_rows(lost))
             assert rows[0].retry_limit == 1
-            await change_leases(lost, heartbeat_at=datetime.datetime(2000, 1, 1))
+            await lose(lost)
             assert await survivor._a2a._reap() == 1
 
             async def finished():
@@ -1667,7 +1669,7 @@ class TestReviewRoundTwo:
         await wait_for(lambda: lease_rows(lost))
         await stored_as_working(b, task.id)
         old = datetime.datetime(2000, 1, 1)
-        await change_leases(lost, heartbeat_at=old)
+        await lose(lost)
         assert await survivor._a2a._reap() == 1
 
         async def running_again():
