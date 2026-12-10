@@ -378,8 +378,11 @@ def _judge_for(
     # Otherwise EVAL_JUDGE_API_KEY, then the provider's own variable, or for
     # Anthropic the Claude Code login the user connected, which the job is
     # handed as an agent deployment is.
+    # Never for the custom provider: its endpoint is somebody's own server, and
+    # the account's evaluation key is a credential for somewhere else. It gets
+    # a key only from the variable the job names for it.
     api_key = _api_key_for(config)
-    if not config.api_key_env:
+    if not config.api_key_env and chosen != "custom":
         api_key = os.environ.get("EVAL_JUDGE_API_KEY") or api_key
     if not api_key and chosen != "custom":
         log.info(
@@ -954,6 +957,9 @@ def _execute(run_id: str, session, base: str, project, host: str, args) -> bool:
         # The judge is a evaluator; the spec needs the bare completer behind it, so
         # a task can ask for a rubric judge and a pairwise judge independently.
         completer = judge._complete if judge is not None else None  # noqa: SLF001
+        # With the model behind it, so a check graded by this judge records the
+        # model that graded it rather than the runner's built-in default.
+        default_model = judge.model if judge is not None else ""
         query = _query_for(project)
 
         client = HopsworksAgentClient(
@@ -1010,7 +1016,10 @@ def _execute(run_id: str, session, base: str, project, host: str, args) -> bool:
 
         if run.get("runType") == "ONLINE_SAMPLE":
             evaluators = _evaluators_for(
-                run, judge_completer=completer, sources=sources
+                run,
+                judge_completer=completer,
+                sources=sources,
+                judge_model=default_model,
             )
             _preload(evaluators)
             result = _run_sample(
@@ -1049,7 +1058,11 @@ def _execute(run_id: str, session, base: str, project, host: str, args) -> bool:
         # One list for the whole suite: every task is measured the same way,
         # which is what makes the run's pass rate comparable to the next one's.
         evaluators = _evaluators_for_suite(
-            suite, judge_completer=completer, query=query, sources=sources
+            suite,
+            judge_completer=completer,
+            query=query,
+            sources=sources,
+            judge_model=default_model,
         )
         _preload(evaluators)
         result = _run_suite(

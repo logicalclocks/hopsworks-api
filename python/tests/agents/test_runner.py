@@ -482,6 +482,43 @@ class TestGuardrails:
         assert judge.config.base_url == "http://qwen.svc/v1"
         assert judge.config.model == "qwen15b"
 
+    def test_a_custom_judge_is_never_handed_the_accounts_evaluation_key(
+        self, monkeypatch
+    ):
+        # Its endpoint is somebody's own server. Left blank, the key variable
+        # means "no key", not "the key meant for another provider".
+        from hopsworks_agents.eval import judge_config
+        from hopsworks_agents.eval.run_job import _judge_for
+
+        used = {}
+
+        def completer_for(config, key):
+            used["key"] = key
+            return lambda prompt: ""
+
+        monkeypatch.setattr(judge_config, "_completer_for", completer_for)
+        monkeypatch.setenv("EVAL_JUDGE_API_KEY", "for-evaluation")
+        assert _judge_for("custom", "qwen15b", "http://qwen.svc/v1") is not None
+        assert not used["key"]
+
+    def test_a_check_graded_by_the_jobs_judge_records_its_model(self):
+        # It recorded the runner's built-in default, so a result graded by the
+        # project's own model named one that never saw it.
+        from hopsworks_agents.eval.evaluator_spec import _evaluators_from_spec
+
+        def judge(_prompt):
+            return "{}"
+
+        spec = [
+            {"type": "llm_judge", "name": "default"},
+            {"type": "tool_result_used", "name": "used"},
+        ]
+        default, used = _evaluators_from_spec(
+            spec, judge_completer=judge, judge_model="qwen15b"
+        )
+        assert default.model == "qwen15b"
+        assert used.model == "qwen15b"
+
     def test_a_custom_judge_with_no_endpoint_is_no_judge_and_says_why(
         self, monkeypatch, caplog
     ):
