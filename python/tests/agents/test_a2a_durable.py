@@ -1376,6 +1376,58 @@ class TestReviewRoundTwo:
 
         run(scenario())
 
+    @pytest.mark.parametrize("stopped", ["in the check", "while the lease is settled"])
+    def test_an_execution_stopped_after_a_cancel_elsewhere_gives_up_its_lease(
+        self, database, tmp_path, stopped
+    ):
+        holder = {}
+        first, second = self._approving(tmp_path, holder)
+
+        async def scenario():
+            holder["release"] = asyncio.Event()
+            a, b = await connect(first), await connect(second)
+            paused = await send(a, user_message("refund", context_id="ctx-f2d"))
+            store = first._a2a.stores.task_store
+            leases = first._a2a.stores.leases
+            real_protect, real_settle = store._protect, leases._settle
+
+            # The SDK stops the execution of a task that ended elsewhere, which
+            # under load can land anywhere after the cancel.
+            async def cancel_first(task_id, fence):
+                holder["execution"] = asyncio.current_task()
+                cancelled = await b.cancel_task(CancelTaskRequest(id=task_id))
+                holder["cancelled"] = state_name(cancelled)
+                if stopped == "in the check":
+                    holder["execution"].cancel()
+                    await asyncio.sleep(0)
+                return await real_protect(task_id, fence)
+
+            async def stop_meanwhile(task_id, fence, **kwargs):
+                if stopped == "while the lease is settled":
+                    holder["execution"].cancel()
+                    await asyncio.sleep(0)
+                return await real_settle(task_id, fence, **kwargs)
+
+            store._protect = cancel_first
+            leases._settle = stop_meanwhile
+            await send(
+                a,
+                user_message("yes", context_id="ctx-f2d", task_id=paused.id),
+                return_immediately=True,
+            )
+
+            async def settled():
+                return holder.get("cancelled") and not await lease_rows(first)
+
+            await wait_for(settled)
+            assert holder["cancelled"] == "TASK_STATE_CANCELED"
+            assert "acting" not in holder
+            final = await b.get_task(GetTaskRequest(id=paused.id))
+            assert state_name(final) == "TASK_STATE_CANCELED"
+            await shut(first, second)
+
+        run(scenario())
+
     # F3: the event log is followed by task version
 
     def test_events_committed_out_of_sequence_order_are_all_replayed(self, database):

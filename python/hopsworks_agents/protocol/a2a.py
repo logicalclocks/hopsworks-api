@@ -1530,6 +1530,8 @@ class _Held:
     cancelled: bool = False
     #: The turn asked a person: the paused state it saves ends the lease.
     paused: bool = False
+    #: The execution was cancelled before it returned: by CancelTask, by the pod stopping, or by the SDK for a task that ended elsewhere.
+    interrupted: bool = False
 
 
 class HopsworksAgentExecutor(AgentExecutor):
@@ -1546,6 +1548,8 @@ class HopsworksAgentExecutor(AgentExecutor):
         self._executing: set[asyncio.Task] = set()
         # what each execution in flight holds, by task id
         self._held: dict[str, _Held] = {}
+        # leases of cancelled tasks being given up, which outlive a cancelled execution
+        self._leaving: set[asyncio.Task] = set()
 
     async def _settled(self, timeout: float) -> None:
         """Wait for the executions in flight to end, for the drain."""
@@ -1575,6 +1579,10 @@ class HopsworksAgentExecutor(AgentExecutor):
             self._held[task_id] = held
             beat = asyncio.create_task(self._heartbeat(context, held))
             await self._execute(context, event_queue, held)
+        except asyncio.CancelledError:
+            if held is not None:
+                held.interrupted = True
+            raise
         finally:
             if beat is not None:
                 beat.cancel()
@@ -1882,6 +1890,11 @@ class HopsworksAgentExecutor(AgentExecutor):
         is saved (``A2AServer._saved``), which happens after it returns.
         A task another replica cancelled is already ended in the store, so
         its lease is settled here.
+        The SDK may stop the execution of such a task at any point: before the
+        heartbeat or ``_protect`` has seen the cancel, or while the lease is
+        settled.
+        So an interrupted execution reads the stored state, and the settling
+        runs in a task of its own, which stopping the execution does not stop.
         A lost lease is someone else's.
         An execution that returned without its last state ever being saved
         leaves a lease nobody renews, which a reaper takes.
@@ -1892,11 +1905,27 @@ class HopsworksAgentExecutor(AgentExecutor):
         if held.lost:
             stores.fence.held.pop(task_id, None)
             return
-        if not held.cancelled:
+        if not held.cancelled and not held.interrupted:
             return
-        if stores.fence.held.pop(task_id, None) is None:
-            return
+        leaving = asyncio.create_task(self._leave_cancelled(task_id, held, stores))
+        self._leaving.add(leaving)
+        leaving.add_done_callback(self._leaving.discard)
+        await asyncio.shield(leaving)
+
+    async def _leave_cancelled(
+        self, task_id: str, held: _Held, stores: _DurableStores
+    ) -> None:
+        """Settle the lease of a task another replica cancelled, once the store says it was."""
         try:
+            if not held.cancelled:
+                # A cancel on this replica, or the pod stopping, has not saved
+                # CANCELED yet: the SDK saves it once the execution has returned.
+                state = await stores._state(task_id)
+                held.cancelled = state == TaskState.Name(TaskState.TASK_STATE_CANCELED)
+                if not held.cancelled:
+                    return
+            if stores.fence.held.pop(task_id, None) is None:
+                return
             await self._app._a2a._settle_lease(task_id, held.fence)
         except Exception:  # noqa: BLE001 -- a row left behind is reaped
             _logger.debug(
