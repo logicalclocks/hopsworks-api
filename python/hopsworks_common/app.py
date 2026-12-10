@@ -602,7 +602,7 @@ class App:
         """List the tables the app registered.
 
         Returns:
-            One dict per table with `name`, `registered`, `created` (False until the table is created), `rows` (exact for a table in RonDB, an estimate otherwise) and, for a created table, where it is stored: `on_disk` is True for a table with its non-indexed columns on disk, `in_memory` for one with every column in RonDB memory.
+            One dict per table with `name`, `registered`, `created` (False until the table is created), `rows` with `rows_exact`, True when it is the exact count of a table in RonDB and False for an estimate, and, for a created table, where it is stored: `on_disk` is True for a table with its non-indexed columns on disk, `in_memory` for one with every column in RonDB memory.
             `onDisk` repeats `on_disk` under the name earlier versions of this method returned it.
         """
         tables = humps.decamelize(self._app_api._get_tables(self._name))
