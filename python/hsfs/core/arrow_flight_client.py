@@ -20,6 +20,7 @@ import contextlib
 import inspect
 import json
 import logging
+import random
 import re
 import threading
 import time
@@ -255,8 +256,9 @@ class ArrowFlightClient:
     DEFAULT_TIMEOUT_SECONDS = 900
     DEFAULT_HEALTHCHECK_TIMEOUT_SECONDS = 5
     DEFAULT_GRPC_MIN_RECONNECT_BACKOFF_MS = 2000
-    # A read after this many seconds opens a new connection, so long-lived clients spread over the Query Service
-    # replicas, including those added after they connected. 0 keeps one connection.
+    # A read after about this many seconds (0.5 to 1.5 times, drawn per connection) opens a new connection, so
+    # long-lived clients spread over the Query Service replicas, including those added after they connected.
+    # 0 keeps one connection.
     DEFAULT_MAX_CONNECTION_AGE_SECONDS = 60
 
     def __init__(self, disabled_for_session: bool = False):
@@ -274,6 +276,7 @@ class ArrowFlightClient:
             ArrowFlightClient.DEFAULT_MAX_CONNECTION_AGE_SECONDS
         )
         self._connected_at: float | None = None
+        self._age_factor: float = 1.0
         self._server_version = None
         self._connection_lock = threading.Lock()
         if disabled_for_session:
@@ -398,10 +401,14 @@ class ArrowFlightClient:
                     # https://arrow.apache.org/docs/cpp/flight.html#excessive-traffic
                     "GRPC_ARG_MIN_RECONNECT_BACKOFF_MS",
                     ArrowFlightClient.DEFAULT_GRPC_MIN_RECONNECT_BACKOFF_MS,
-                )
+                ),
+                # Inside the cluster the service name resolves to every replica: spread the calls over them.
+                ("grpc.lb_policy_name", "round_robin"),
             ],
         )
         self._connected_at = time.monotonic()
+        # Processes started together would otherwise reconnect together and land on the same replicas.
+        self._age_factor = random.uniform(0.5, 1.5)
 
     def _connection_for_read(self) -> pyarrow.flight.FlightClient:
         """The connection a read uses for all its calls, new once the current one is older than max_connection_age.
@@ -412,16 +419,20 @@ class ArrowFlightClient:
         if (
             self._max_connection_age
             and self._connected_at is not None
-            and time.monotonic() - self._connected_at >= self._max_connection_age
+            and self._connection_is_old()
         ):
             with self._connection_lock:
-                if time.monotonic() - self._connected_at >= self._max_connection_age:
+                if self._connection_is_old():
                     _logger.debug("Reconnecting to Hopsworks Query Service.")
                     self._initialize_flight_client()
                     if self._server_version is None:
                         # a server without get-version keeps client certificates per replica
                         self._register_certificates()
         return self._connection
+
+    def _connection_is_old(self) -> bool:
+        age = time.monotonic() - self._connected_at
+        return age >= self._max_connection_age * self._age_factor
 
     @retry(
         wait_exponential_multiplier=1000,

@@ -29,8 +29,8 @@ from hsfs.core import arrow_flight_client
 class _Server(pyarrow.flight.FlightServerBase):
     """Serves a 10-batch stream, slowly when asked, and records the client address of each call."""
 
-    def __init__(self):
-        super().__init__("grpc://127.0.0.1:0")
+    def __init__(self, location="grpc://127.0.0.1:0"):
+        super().__init__(location)
         self.peers = []
 
     def get_flight_info(self, context, descriptor):
@@ -59,9 +59,11 @@ def server():
     thread.join(5)
 
 
-def _client(server, mocker, age):
+def _client(server, mocker, age, host="127.0.0.1", jitter=False):
+    if not jitter:
+        mocker.patch("hsfs.core.arrow_flight_client.random.uniform", return_value=1.0)
     client = arrow_flight_client.ArrowFlightClient.__new__(arrow_flight_client.ArrowFlightClient)
-    client._host_url = f"grpc://127.0.0.1:{server.port}"
+    client._host_url = f"grpc://{host}:{server.port}"
     client._service_discovery_domain = "consul"
     client._health_check_timeout = 5
     client._timeout = 30
@@ -162,3 +164,30 @@ def test_a_server_without_get_version_gets_the_certificates_on_the_new_connectio
     _read(client, b"fast")
 
     assert registered == [client._connection]
+
+
+def test_the_age_of_each_connection_is_drawn_between_half_and_one_and_a_half_times(server, mocker):
+    client = _client(server, mocker, age=60, jitter=True)
+    factors = []
+    for _ in range(200):
+        client._initialize_flight_client()
+        factors.append(client._age_factor)
+
+    assert 0.5 <= min(factors) and max(factors) <= 1.5
+    assert len(set(factors)) > 150
+
+
+def test_one_connection_spreads_its_calls_over_every_address_of_the_name(mocker):
+    """localhost resolves to ::1 and 127.0.0.1; a server on both sees calls of one connection from both."""
+    server = _Server("grpc://[::]:0")
+    thread = threading.Thread(target=server.serve, daemon=True)
+    thread.start()
+    try:
+        client = _client(server, mocker, age=0, host="localhost")
+        for _ in range(20):
+            _read(client, b"fast")
+        families = {peer.split(":")[0] for peer in server.peers}
+        assert families == {"ipv4", "ipv6"}, server.peers[:4]
+    finally:
+        server.shutdown()
+        thread.join(5)
