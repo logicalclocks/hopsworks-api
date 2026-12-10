@@ -268,6 +268,33 @@ class TestSettings:
         )
         assert not unreadable._known()
 
+    def test_the_gateway_provider_reads_with_the_jobs_own_model(self, monkeypatch):
+        # hopsworks is the project's LLM gateway: its model is the job's llm pick,
+        # handed over in the environment, and nothing typed for another provider
+        monkeypatch.setenv("HOPSWORKS_LLM_OPENAI_BASE_URL", "http://ingress/v1/ns/v1")
+        monkeypatch.setenv("HOPSWORKS_LLM_MODEL", "qwen15b")
+        monkeypatch.setenv("SERVING_API_KEY", "the-jobs-own")
+        settings = rj._review_settings(
+            {
+                "config": {
+                    "provider": "Hopsworks",
+                    "model": "claude-sonnet-5-5",
+                    "baseUrl": "https://old.internal/v1",
+                    "apiKeyEnv": "OLD_KEY",
+                }
+            }
+        )
+        assert settings["provider"] == "hopsworks"
+        assert settings["model"] == "qwen15b"
+        assert (settings["base_url"], settings["api_key_env"]) == ("", "")
+        complete, why = rj._completer_from(settings)
+        assert complete is not None and why == ""
+
+        # a gateway that is not there is a reason, not a crash
+        monkeypatch.delenv("HOPSWORKS_LLM_OPENAI_BASE_URL")
+        complete, why = rj._completer_from(settings)
+        assert complete is None and "LLM gateway" in why
+
     def test_a_custom_endpoint_carries_its_base_url_and_headers(self, monkeypatch):
         settings = rj._review_settings(
             {

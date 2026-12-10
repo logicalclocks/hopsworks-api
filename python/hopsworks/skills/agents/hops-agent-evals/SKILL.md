@@ -30,7 +30,7 @@ agents.suites.list(); agents.runs.list(agent.id)
 ## Ask the user (only when state is ambiguous)
 - **What "good" means.** Exact strings and tool calls (deterministic checks) or a rubric (LLM judge)? A judge needs a provider and a key; deterministic checks need expectations per task.
 - **Read-only or sandboxed.** A suite whose tasks make the agent write (refunds, tickets) must be `sandboxed`; the agent must skip real writes under evaluation.
-- **Provider for judges and analysis.** `anthropic`, `openai`, `google`, `mistral`, `fireworks`, `groq`, `deepseek`, `xai` or `custom` (any OpenAI-compatible endpoint with `base_url`, optional `headers`).
+- **Provider for judges and analysis.** `anthropic`, `openai`, `google`, `mistral`, `fireworks`, `groq`, `deepseek`, `xai` or `custom` (any OpenAI-compatible endpoint with `base_url`, optional `headers`). Or `hopsworks`, the project's LLM gateway, which needs no key: see below.
 - **Schedule.** Run suites on demand, on every deployment update (`run_on_update`, the canary), or from the per-agent evaluation job on a cron.
 
 ## 1. Suites: author, publish, run
@@ -191,7 +191,21 @@ agents.jobs.update_eval_job(
 )
 ```
 
-The analysis job follows with the same address and key variable.
+**A judge on the project's LLM gateway needs no key.** `hopsworks` is the gateway a cluster admin or a Data Owner put models on (deployments in the project or shared with it, and external providers). The job gets its address and authenticates with its own API key, so there is no `judge_base_url`, `judge_api_key_env` or `judge_model`. The model is the job's `llm`, one entry of `project.get_model_serving().get_llm_models()`; left out, it is the project's default model:
+
+```python
+llms = project.get_model_serving().get_llm_models()
+chat = [m for m in llms["models"] if m["apis"]["chat"] and m["status"] == "RUNNING"]
+agents.jobs.update_eval_job(
+    job.name,
+    judge_provider="hopsworks",
+    llm={"source": chat[0]["source"], "id": chat[0]["id"]},   # {"source": "DEFAULT"} goes back to the project default
+)
+```
+
+The save is refused when the gateway is not published on the cluster or is switched off for the project. An evaluator that names its own judge can use `provider: hopsworks` too; its `model` is a model name of the project's gateway (`agents.evaluators.judge_models("hopsworks")`), or the job's model when it names none.
+
+The analysis job follows with the same address and key variable, and on `hopsworks` with the same `llm`.
 Changing `judge_provider` drops the old provider's `judge_base_url` and `judge_api_key_env` unless the same call sets them; pass `""` to clear one on its own.
 A known provider may also name `judge_base_url`, to be reached through a proxy.
 

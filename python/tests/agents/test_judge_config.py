@@ -450,10 +450,14 @@ class TestProviders:
         assert anthropic == ["anthropic"]
 
     def test_every_openai_shaped_provider_knows_where_to_call(self):
-        # except openai itself, whose SDK default is correct, and custom, which
-        # is refused without one
+        # except openai itself, whose SDK default is correct, custom, which is
+        # refused without one, and hopsworks, whose address is the job's to be told
         for key, entry in PROVIDERS.items():
-            if entry["adapter"] == "openai" and key not in ("openai", "custom"):
+            if entry["adapter"] == "openai" and key not in (
+                "openai",
+                "custom",
+                "hopsworks",
+            ):
                 assert entry["base_url"].startswith("https://"), key
 
     def test_a_custom_provider_needs_a_base_url(self):
@@ -545,6 +549,80 @@ class TestWhereAJudgesKeyComesFrom:
         from hopsworks_agents.eval.judge_config import _api_key_for
 
         assert _api_key_for(self.config(provider="custom")) is None
+
+    def test_the_gateway_provider_uses_the_jobs_own_key_and_nothing_else(
+        self, monkeypatch
+    ):
+        # the project's LLM gateway takes the key Hopsworks gave the job; a
+        # variable named for the provider the judge was on before is not read
+        from hopsworks_agents.eval.judge_config import _api_key_for, _api_key_source
+
+        monkeypatch.setenv("HOPSWORKS_LLM_OPENAI_BASE_URL", "http://ingress/v1/ns/v1")
+        monkeypatch.setenv("SERVING_API_KEY", "the-jobs-own")
+        monkeypatch.setenv("GATE_KEY", "its-own")
+        config = self.config(provider="hopsworks", named="GATE_KEY")
+        assert _api_key_for(config) == "the-jobs-own"
+
+        # with nowhere to send it there is no judge, and the reason is said
+        monkeypatch.delenv("HOPSWORKS_LLM_OPENAI_BASE_URL")
+        assert _api_key_for(config) is None
+        assert "switched off for the project" in _api_key_source(config)
+
+    def test_a_gateway_judge_in_a_spec_takes_its_model_and_drops_the_rest(
+        self, monkeypatch
+    ):
+        from hopsworks_agents.eval.judge_config import _parse_judge_config
+
+        monkeypatch.setenv("HOPSWORKS_LLM_MODEL", "qwen15b")
+        named = _parse_judge_config(
+            {
+                "provider": "hopsworks",
+                "model": "gpt-5.6-terra",
+                "base_url": "http://old.svc/v1",
+                "api_key_env": "OLD_KEY",
+            }
+        )
+        assert named.model == "gpt-5.6-terra"
+        assert (named.base_url, named.api_key_env) == ("", "")
+        # naming none, it grades with the job's model
+        assert _parse_judge_config({"provider": "hopsworks"}).model == "qwen15b"
+
+    def test_a_gateway_judge_is_sent_to_the_gateway_with_the_apikey_scheme(
+        self, monkeypatch
+    ):
+        import sys
+        import types
+
+        from hopsworks_agents.eval.judge_config import _completer_for
+
+        seen = {}
+
+        class Completions:
+            def create(self, **kwargs):
+                seen["model"] = kwargs["model"]
+                message = types.SimpleNamespace(content="{}")
+                return types.SimpleNamespace(
+                    choices=[
+                        types.SimpleNamespace(message=message, finish_reason="stop")
+                    ]
+                )
+
+        class Client:
+            def __init__(self, **options):
+                seen["options"] = options
+                self.chat = types.SimpleNamespace(completions=Completions())
+
+        monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=Client))
+        monkeypatch.setenv("HOPSWORKS_LLM_OPENAI_BASE_URL", "http://ingress/v1/ns/v1")
+        monkeypatch.setenv("HOPSWORKS_LLM_MODEL", "default")
+
+        _completer_for(self.config(provider="hopsworks"), "the-jobs-own")("grade this")
+
+        assert seen["options"]["base_url"] == "http://ingress/v1/ns/v1"
+        assert seen["options"]["default_headers"] == {
+            "Authorization": "ApiKey the-jobs-own"
+        }
+        assert seen["model"] == "default"
 
     def test_the_variable_read_is_reportable(self):
         # so a skipped judge says what to set, rather than that something is absent

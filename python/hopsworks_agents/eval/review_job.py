@@ -42,10 +42,13 @@ from .clusters import (
     _merge_decisions,
 )
 from .judge_config import (
+    HOPSWORKS,
     JudgeConfig,
     _api_key_for,
     _api_key_source,
     _completer_for,
+    _gateway_model,
+    _gateway_unusable,
     _tool_calls_text,
 )
 from .online_tables import _write_online
@@ -99,13 +102,17 @@ def _review_settings(job: dict[str, Any] | None) -> dict[str, Any]:
         tuple(s.strip() for s in raw_sources.split(",") if s.strip()) or DEFAULT_SOURCES
     )
     read_code = config.get("readSourceCode")
+    provider = str(config.get("provider") or "anthropic").strip().lower()
+    # The project's LLM gateway is reached at the address, with the model and the key Hopsworks
+    # gave the job: the model is the job's llm pick, not the one named for another provider.
+    on_gateway = provider == HOPSWORKS
     return {
-        "provider": str(config.get("provider") or "anthropic"),
-        "model": str(config.get("model") or ""),
+        "provider": provider,
+        "model": _gateway_model() if on_gateway else str(config.get("model") or ""),
         "reasoning_effort": str(config.get("reasoningEffort") or ""),
-        "api_key_env": str(config.get("apiKeyEnv") or ""),
+        "api_key_env": "" if on_gateway else str(config.get("apiKeyEnv") or ""),
         # where the model is when not the provider's own, and what a gateway in front of it wants
-        "base_url": str(config.get("baseUrl") or ""),
+        "base_url": "" if on_gateway else str(config.get("baseUrl") or ""),
         "headers": _headers_setting(config.get("headers")),
         # Zero is a choice -- "do not show the model the earlier turns" -- and `or`
         # read it as absent, so the one setting that turns the context off was the
@@ -197,6 +204,11 @@ def _completer_from(
         return (
             None,
             "an OpenAI-compatible provider needs a base URL; set one on the job",
+        )
+    if config.provider == HOPSWORKS and _gateway_unusable():
+        return (
+            None,
+            f"the project's LLM gateway cannot be used: {_gateway_unusable()}",
         )
     key = _api_key_for(config)
     # A custom provider is somebody's own endpoint -- a vLLM, an internal

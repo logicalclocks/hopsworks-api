@@ -347,11 +347,14 @@ def _judge_for(
     in a variable, so that provider alone runs without a key.
     """
     from .judge_config import (
+        HOPSWORKS,
         PROVIDERS,
         JudgeConfig,
         _api_key_for,
         _api_key_source,
         _completer_for,
+        _gateway_model,
+        _gateway_unusable,
     )
 
     chosen = (provider or os.environ.get("EVAL_JUDGE_PROVIDER") or "anthropic").lower()
@@ -369,6 +372,25 @@ def _judge_for(
         base_url=(base_url or "").strip(),
         api_key_env=(api_key_env or "").strip(),
     )
+    if chosen == HOPSWORKS:
+        # The project's LLM gateway. Its address, its model and the key are the
+        # job's own, given by Hopsworks: the model is the job's llm pick, or the
+        # project's default model. Nothing the job names for another provider
+        # applies, and no key of the account's is sent to it.
+        unusable = _gateway_unusable()
+        if unusable:
+            log.warning(
+                "the evaluation job's judge provider is hopsworks, the project's "
+                "LLM gateway, which cannot be used: %s. Tasks graded only by the "
+                "default judge report nothing.",
+                unusable,
+            )
+            return None
+        config.model = _gateway_model()
+        config.base_url = ""
+        config.api_key_env = ""
+        log.info("LLM judge enabled (provider=%s model=%s)", chosen, config.model)
+        return LlmJudgeEvaluator(_completer_for(config, _api_key_for(config)), config)
     if chosen == "custom" and not config.base_url:
         log.warning(
             "the evaluation job's judge provider is custom (OpenAI-compatible) "

@@ -131,7 +131,48 @@ PROVIDERS: dict[str, dict[str, str]] = {
         "base_url": "",
         "default_model": "",
     },
+    # The project's own LLM gateway: the deployments and providers a cluster
+    # admin or a Data Owner gave the project, behind one address. Nothing about
+    # it is configured on a judge. Hopsworks hands every job the address, the
+    # model to call and a key of the job's own, which is where they are read.
+    "hopsworks": {
+        "label": "Hopsworks LLM gateway",
+        "adapter": "openai",
+        "env_var": "SERVING_API_KEY",
+        "base_url": "",
+        "default_model": "",
+    },
 }
+
+#: The provider that is the project's LLM gateway.
+HOPSWORKS = "hopsworks"
+#: Where Hopsworks tells a workload its project's gateway is, and which model
+#: it should call: the one picked for the workload, or `default` for the
+#: project's default model.
+GATEWAY_BASE_URL_ENV = "HOPSWORKS_LLM_OPENAI_BASE_URL"
+GATEWAY_MODEL_ENV = "HOPSWORKS_LLM_MODEL"
+GATEWAY_KEY_ENV = "SERVING_API_KEY"
+
+
+def _gateway_unusable() -> str:
+    """Why the project's LLM gateway cannot be called from here, or "" when it can."""
+    if not os.environ.get(GATEWAY_BASE_URL_ENV):
+        return (
+            f"{GATEWAY_BASE_URL_ENV} is not set: the LLM gateway is not published "
+            "on the cluster or is switched off for the project"
+        )
+    if not os.environ.get(GATEWAY_KEY_ENV):
+        return (
+            f"{GATEWAY_KEY_ENV} is not set, so the job cannot authenticate to the "
+            "LLM gateway"
+        )
+    return ""
+
+
+def _gateway_model(named: str = "") -> str:
+    """The model a gateway judge calls: the one named, else the workload's own."""
+    return named or os.environ.get(GATEWAY_MODEL_ENV) or "default"
+
 
 # Enumerated rather than free text. An open-ended "what went wrong" field gives
 # a different phrasing every trial, which cannot be counted or compared — the
@@ -290,6 +331,14 @@ def _parse_judge_config(entry: dict[str, Any]) -> JudgeConfig:
     config.api_key_env = str(
         entry.get("api_key_env") or entry.get("apiKeyEnv") or config.api_key_env
     )
+    if provider == HOPSWORKS:
+        # One address and one key, both given to the job by Hopsworks. Whatever
+        # was typed for the provider this judge was on before does not apply. A
+        # model it names is sent to the gateway as typed; without one it is the
+        # job's own.
+        config.base_url = ""
+        config.api_key_env = ""
+        config.model = _gateway_model(config.model)
     raw_headers = entry.get("headers", entry.get("extra_headers"))
     if raw_headers not in (None, "", {}):
         if isinstance(raw_headers, str):
@@ -654,6 +703,12 @@ def _completer_for(config: JudgeConfig, api_key: str) -> Callable[[str], str]:
     base_url = config.base_url or registry["base_url"]
     model = config.model or registry["default_model"]
     headers = _resolve_headers(config)
+    if config.provider == HOPSWORKS:
+        base_url = os.environ.get(GATEWAY_BASE_URL_ENV, "")
+        model = _gateway_model(config.model)
+        # The gateway's authenticator takes the key under the ApiKey scheme,
+        # which is not the bearer token the client sends on its own.
+        headers = {**headers, "Authorization": f"ApiKey {api_key}"}
     if registry["adapter"] == "openai":
         parameters = _ChatCompletionParameters(
             config.provider,
@@ -1204,7 +1259,7 @@ def _supports_chat_completion_reasoning_effort(
         return effort in {"low", "medium", "high"} and _has_model_prefix(
             model, "grok-4", "grok-4.5", "grok-4.3"
         )
-    if provider == "custom":
+    if provider in ("custom", HOPSWORKS):
         return _supports_inferred_chat_reasoning_effort(model, effort)
     return False
 
@@ -1809,7 +1864,11 @@ def _api_key_for(config: JudgeConfig) -> str | None:
     everything else. Otherwise the provider's conventional name, which is what its
     own SDK reads and what a project will already have set.
     """
-    import os
+    if config.provider == HOPSWORKS:
+        # The job's own key, and only where the gateway can be reached: a key
+        # with no address to send it to is not a judge. No other variable is
+        # read for it, named or not.
+        return None if _gateway_unusable() else os.environ.get(GATEWAY_KEY_ENV)
 
     named = getattr(config, "api_key_env", "") or ""
     if named:
@@ -1863,6 +1922,12 @@ def _runs_on_claude_code(config: JudgeConfig) -> bool:
 
 def _api_key_source(config: JudgeConfig) -> str:
     """Which variable would be read, for an error that can be acted on."""
+    if config.provider == HOPSWORKS:
+        return (
+            f"{GATEWAY_BASE_URL_ENV} and {GATEWAY_KEY_ENV}, which Hopsworks sets on "
+            "a job when the project's LLM gateway is available"
+            + (f" ({_gateway_unusable()})" if _gateway_unusable() else "")
+        )
     named = getattr(config, "api_key_env", "") or ""
     if named:
         return f"the environment variable {named}"

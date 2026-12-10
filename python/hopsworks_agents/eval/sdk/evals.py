@@ -1730,6 +1730,7 @@ class Jobs:
         judge_model: str | None = None,
         judge_base_url: str | None = None,
         judge_api_key_env: str | None = None,
+        llm: dict[str, str] | None = None,
         environment_name: str | None = None,
         cores: int | None = None,
         memory: int | None = None,
@@ -1762,6 +1763,15 @@ class Jobs:
         without ``judge_base_url`` and ``judge_model``.
         ``judge_api_key_env`` names the environment variable holding the key when it is
         not the provider's own; a ``custom`` judge that names none is called without a key.
+
+        The ``hopsworks`` provider is the project's LLM gateway: the deployments and the
+        providers a cluster admin or a Data Owner gave the project.
+        It needs no key, address or ``judge_model``.
+        It grades with the job's ``llm``, a model of the gateway as
+        ``{"source": "PROJECT" | "SHARED" | "EXTERNAL", "id": ...}`` taken from
+        ``project.get_model_serving().get_llm_models()``, and with the project's default
+        model when ``llm`` is left out.
+        The job is refused when the gateway is not available to the project.
         """
         body = {
             "name": name,
@@ -1788,6 +1798,7 @@ class Jobs:
             "judgeModel": judge_model,
             "judgeBaseUrl": judge_base_url,
             "judgeApiKeyEnv": judge_api_key_env,
+            "llm": llm,
             "environmentName": environment_name,
             "cores": cores,
             "memory": memory,
@@ -1821,6 +1832,7 @@ class Jobs:
         judge_model: str | None = None,
         judge_base_url: str | None = None,
         judge_api_key_env: str | None = None,
+        llm: dict[str, str] | None = None,
         environment_name: str | None = None,
         cores: int | None = None,
         memory: int | None = None,
@@ -1831,6 +1843,10 @@ class Jobs:
         clears a judge setting.
         Changing ``judge_provider`` drops the ``judge_base_url`` and ``judge_api_key_env``
         of the old provider unless the same call sets them.
+        ``llm`` is the model of the project's LLM gateway the job is given, which the
+        ``hopsworks`` judge provider grades with; ``{"source": "DEFAULT"}`` puts the job
+        back on the project's default model.
+        Moving to ``hopsworks`` also drops the ``judge_model`` of the old provider.
         """
         body: dict[str, Any] = {}
         if suites is not None:
@@ -1857,6 +1873,7 @@ class Jobs:
             ("judgeModel", judge_model),
             ("judgeBaseUrl", judge_base_url),
             ("judgeApiKeyEnv", judge_api_key_env),
+            ("llm", llm),
             ("environmentName", environment_name),
             ("cores", cores),
             ("memory", memory),
@@ -1926,6 +1943,10 @@ class Jobs:
         ``api_key_env``, ``base_url``, ``headers`` (a dict), ``budget_calls``, ``context_turns``,
         ``sources`` (a list or comma-separated text), ``read_source_code``, ``auto_promote`` and its
         thresholds, plus ``name``, ``environment_name``, ``cores``, ``memory``.
+
+        With the provider ``hopsworks`` the analysis reads with the project's LLM gateway: no key,
+        address or ``model`` is needed, and ``llm`` picks the gateway model as
+        ``{"source": ..., "id": ...}``, the project's default model when left out.
         """
         return self._client._bind(
             ReviewJob.from_api(
