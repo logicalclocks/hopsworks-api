@@ -154,8 +154,9 @@ GATEWAY_MODEL_ENV = "HOPSWORKS_LLM_MODEL"
 GATEWAY_KEY_ENV = "SERVING_API_KEY"
 #: Where each model the project's gateway routes for chat is called, as JSON:
 #: ``{"<source>:<id>": {"base_url": ..., "model": ...}}``. Hopsworks sets it on an
-#: evaluation job, so an evaluator that picks its own model reaches it at the
-#: endpoint that serves it -- a shared deployment's owner's, not the job's.
+#: evaluation job for the models the run's checks pick, so an evaluator that picks
+#: its own model reaches it at the endpoint that serves it -- a shared
+#: deployment's owner's, not the job's. A pick it leaves out is not routable now.
 GATEWAY_ROUTES_ENV = "HOPSWORKS_LLM_ROUTES"
 #: Set to "1" by Hopsworks on a job whose judge is the project's LLM gateway.
 GATEWAY_JUDGE_ENV = "HOPSWORKS_LLM_JUDGE"
