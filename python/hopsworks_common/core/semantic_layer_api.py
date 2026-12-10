@@ -1255,7 +1255,11 @@ def _write_export(
         write_options["commit_properties"] = {"app_id": app_id, "version": attempt}
     try:
         fg.insert(
-            table.to_pandas(types_mapper=pd.ArrowDtype), write_options=write_options
+            table.to_pandas(types_mapper=pd.ArrowDtype),
+            write_options=write_options,
+            # The primary key is every group-by, and a dimension may group a NULL, which the default schema validation refuses.
+            # A replace write overwrites, never merges on the key, so a NULL key is stored as the saved query returns it.
+            validation_options={"schema_validation": False},
         )
     finally:
         # A first run that fails after creating the feature group still owns it;

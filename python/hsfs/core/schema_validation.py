@@ -52,9 +52,12 @@ class DataFrameValidator:
 
         return "\n".join(result)
 
-    def _raise_validation_error(self, errors):
-        """Raise a formatted validation error."""
-        base_message = "One or more schema validation errors found for online ingestion. For details about the validation, refer to the documentation(https://docs.hopsworks.ai/latest/user_guides/fs/feature_group/data_types/#string-online-data-types)."
+    def _raise_validation_error(self, feature_group, errors):
+        """Raise a formatted validation error, naming online ingestion only for an online enabled feature group."""
+        if getattr(feature_group, "online_enabled", False):
+            base_message = "One or more schema validation errors found for online ingestion. For details about the validation, refer to the documentation(https://docs.hopsworks.ai/latest/user_guides/fs/feature_group/data_types/#string-online-data-types)."
+        else:
+            base_message = "One or more schema validation errors found."
         formatted_errors = self._format_error_dict(errors)
         raise ValueError(f"{base_message}{formatted_errors}")
 
@@ -90,7 +93,7 @@ class DataFrameValidator:
         if is_pk_null or (
             is_string_length_exceeded and (feature_group.id or feature_group.columns)
         ):
-            self._raise_validation_error(errors)
+            self._raise_validation_error(feature_group, errors)
         elif is_string_length_exceeded:
             # If the feature group is not created and string lengths exceed default, adjust the string columns
             df_features = self._increase_string_columns(

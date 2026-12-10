@@ -2391,10 +2391,11 @@ class TestExportJob:
         state.fs = connection._get_feature_store.return_value
         state.fs.get_or_create_feature_group.return_value = state.fg
 
-        def insert(frame, write_options):
+        def insert(frame, write_options, validation_options):
             state.started_before_write = len(state.started)
             state.written = frame
             state.write_options = write_options
+            state.validation_options = validation_options
             if state.fg.id is None:
                 state.fg.id = 501
 
@@ -2453,6 +2454,7 @@ class TestExportJob:
             statistics_config=False,
         )
         assert job.write_options == _written(True)
+        assert job.validation_options == {"schema_validation": False}
         assert len(job.written) == 3
         assert str(job.written["customer__country"].dtype) == "string[pyarrow]"
         assert job.reports == [report]
@@ -2479,6 +2481,21 @@ class TestExportJob:
                 "status",
             ],
         )
+
+    def test_a_null_group_by_value_is_written_as_the_query_returns_it(self, job):
+        job.rows = job.rows.set_column(
+            1, "customer__country", pa.array(["SE", None, "NO"], pa.string())
+        )
+
+        report = semantic_layer_api._run_export(7, "revenue_daily", 3)
+
+        assert job.fs.get_or_create_feature_group.call_args.kwargs["primary_key"] == [
+            "customer__country"
+        ]
+        # The default schema validation would refuse the NULL primary key value.
+        assert job.validation_options == {"schema_validation": False}
+        assert job.written["customer__country"].isna().tolist() == [False, True, False]
+        assert (report["status"], report["rows"]) == ("SUCCEEDED", 3)
 
     def test_a_later_run_with_a_lookback_replaces_the_window_only(self, job):
         job.export.update(featureGroupId=501, lookback="7 days")
@@ -2625,7 +2642,7 @@ class TestExportJob:
         assert job.reports[0]["message"] == "HopsFS is down"
 
     def test_a_first_run_failing_after_creating_the_feature_group_reports_it(self, job):
-        def insert(frame, write_options):
+        def insert(frame, write_options, validation_options):
             job.fg.id = 501
             raise RuntimeError("the write failed")
 
