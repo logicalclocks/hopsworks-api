@@ -199,6 +199,17 @@ def _completer_from(
             "an OpenAI-compatible provider needs a base URL; set one on the job",
         )
     key = _api_key_for(config)
+    if not key and config.api_key_env:
+        # For every provider, custom included, as the evaluation job does: a
+        # custom endpoint may be keyless only by naming no variable. One that
+        # names a variable that is not set was called without a key, and every
+        # call failed at the endpoint with nothing here to say why.
+        return (
+            None,
+            f"the job names {config.api_key_env} for its key and it is not set; "
+            "set it in your account's environment variables, or clear the job's "
+            "API key environment variable",
+        )
     # A custom provider is somebody's own endpoint -- a vLLM, an internal
     # gateway, a model server on the cluster -- and those commonly want no
     # credential at all. Demanding one made them unusable: there is no secret to
