@@ -381,7 +381,7 @@
 | python/hsfs/core/monitoring\_window\_config.py                                   |      130 |       29 |     78% |49, 53-55, 63, 67, 70, 152-153, 168-169, 174, 177, 180, 186, 197, 203-214, 231, 236-240, 257, 280, 289 |
 | python/hsfs/core/monitoring\_window\_config\_engine.py                           |      252 |       41 |     84% |52, 79, 88, 133, 170, 234, 247-255, 268, 355-402, 746-757, 797-798, 921, 964, 982 |
 | python/hsfs/core/multi\_table\_ingestion.py                                      |      181 |        7 |     96% |72, 278, 318-319, 375, 413, 489 |
-| python/hsfs/core/online\_ingestion.py                                            |      172 |       12 |     93% |120, 125, 128-133, 138-139, 147, 155, 176, 211, 346 |
+| python/hsfs/core/online\_ingestion.py                                            |      172 |       12 |     93% |120, 125, 128-133, 138-139, 147, 155, 176, 211, 345 |
 | python/hsfs/core/online\_ingestion\_api.py                                       |       14 |        7 |     50% |52-64, 93-104 |
 | python/hsfs/core/online\_ingestion\_failure.py                                   |       62 |        2 |     97% |  129, 132 |
 | python/hsfs/core/online\_ingestion\_result.py                                    |       40 |       13 |     68% |64-75, 83, 95, 101 |
