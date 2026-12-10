@@ -3467,6 +3467,84 @@ class TestReplaceWrite:
             pa.schema(table.schema().to_arrow()).field("metric_time__day").type == utc
         )
 
+    @staticmethod
+    def _nested(shape, tz):
+        ts = pa.timestamp("us", tz=tz)
+        return {
+            "struct": pa.struct(
+                [pa.field("created_at", ts), pa.field("source", pa.string())]
+            ),
+            "list": pa.list_(ts),
+            "map": pa.map_(pa.string(), ts),
+        }[shape]
+
+    @staticmethod
+    def _nested_value(shape, day):
+        return {
+            "struct": {"created_at": day, "source": "crm"},
+            "list": [day, day],
+            "map": [("created", day)],
+        }[shape]
+
+    @pytest.mark.parametrize("shape", ["struct", "list", "map"])
+    @pytest.mark.parametrize(
+        "write_options",
+        [{"replace": True}, {"mode": "append"}],
+        ids=["replace", "append"],
+    )
+    def test_a_nested_zoned_timestamp_takes_zone_less_rows(
+        self, engine, deltalake, shape, write_options
+    ):
+        # The timestampNtz table feature is needed for a zone-less timestamp at any depth.
+        location = engine._get_delta_rs_location()
+
+        def table(day, tz):
+            return pa.table(
+                {
+                    "country": pa.array(["SE"], pa.string()),
+                    "payload": pa.array(
+                        [self._nested_value(shape, day)], self._nested(shape, tz)
+                    ),
+                }
+            )
+
+        deltalake.write_deltalake(
+            location, table(datetime(2026, 11, 1, tzinfo=timezone.utc), "UTC")
+        )
+        protocol = deltalake.DeltaTable(location).protocol()
+
+        engine._write_delta_rs_dataset(
+            table(datetime(2026, 11, 5), None), write_options=write_options
+        )
+
+        written = deltalake.DeltaTable(location)
+        assert written.protocol() == protocol
+        assert pa.schema(written.schema().to_arrow()).field(
+            "payload"
+        ).type == self._nested(shape, "UTC")
+        payloads = written.to_pyarrow_table().column("payload").to_pylist()
+        expected = self._nested_value(shape, datetime(2026, 11, 5, tzinfo=timezone.utc))
+        if shape == "map":
+            expected = [tuple(entry) for entry in expected]
+            payloads = [[tuple(entry) for entry in p] for p in payloads]
+        assert expected in payloads
+        assert len(payloads) == (1 if "replace" in write_options else 2)
+
+    def test_a_dataset_without_zone_less_timestamps_does_not_read_the_schema(
+        self, mocker
+    ):
+        dataset = pa.table(
+            {
+                "id": pa.array([1]),
+                "ts": pa.array([0], pa.timestamp("us", tz="UTC")),
+                "payload": pa.array([[0]], pa.list_(pa.timestamp("us", tz="UTC"))),
+            }
+        )
+        delta_table = mocker.Mock()
+
+        assert DeltaEngine._match_table_timestamp_zones(dataset, delta_table) is dataset
+        delta_table.schema.assert_not_called()
+
     def test_save_records_the_feature_group_commit(self, engine, deltalake, mocker):
         self._seed(engine, deltalake)
         commit = mocker.patch("hsfs.core.feature_group_api.FeatureGroupApi._commit")

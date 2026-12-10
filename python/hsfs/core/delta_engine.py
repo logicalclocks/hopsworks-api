@@ -1410,10 +1410,11 @@ class DeltaEngine:
 
     @staticmethod
     def _match_table_timestamp_zones(dataset, delta_table):
-        """Give the dataset's timestamp columns the time zone of the table's columns.
+        """Give the dataset's timestamps the time zone of the table's, at any depth.
 
         `_prepare_df_for_delta` leaves every timestamp in UTC without a time zone.
         A table whose timestamps carry a time zone, as Spark and Hopsworks create them, does not declare the `timestampNtz` table feature, and delta-rs then refuses an append or an overwrite of zone-less timestamps.
+        That holds for a timestamp inside a struct, a list or a map as well as for a top-level one.
         A merge casts its source to the table schema itself, so it never hit this.
         The values are already UTC, so only the type changes.
         """
@@ -1422,7 +1423,7 @@ class DeltaEngine:
         except ImportError:
             return dataset
         if not isinstance(dataset, pa.Table) or not any(
-            pa.types.is_timestamp(field.type) and field.type.tz is None
+            DeltaEngine._has_zone_less_timestamp(pa, field.type)
             for field in dataset.schema
         ):
             return dataset
@@ -1437,20 +1438,85 @@ class DeltaEngine:
         changed = False
         for field, column in zip(dataset.schema, dataset.columns, strict=True):
             index = table_schema.get_field_index(field.name)
-            table_type = table_schema.field(index).type if index >= 0 else None
-            if (
-                table_type is not None
-                and pa.types.is_timestamp(field.type)
-                and field.type.tz is None
-                and pa.types.is_timestamp(table_type)
-                and table_type.tz is not None
-            ):
-                column = column.cast(pa.timestamp(field.type.unit, tz=table_type.tz))
-                changed = True
+            if index >= 0:
+                zoned = DeltaEngine._zoned_like(
+                    pa, field.type, table_schema.field(index).type
+                )
+                if zoned != field.type:
+                    column = column.cast(zoned)
+                    changed = True
             columns.append(column)
         if not changed:
             return dataset
         return pa.Table.from_arrays(columns, names=dataset.column_names)
+
+    @staticmethod
+    def _has_zone_less_timestamp(pa, data_type) -> bool:
+        """Whether a zone-less timestamp sits anywhere in the type, nested ones included."""
+        if pa.types.is_timestamp(data_type):
+            return data_type.tz is None
+        if pa.types.is_struct(data_type):
+            return any(
+                DeltaEngine._has_zone_less_timestamp(pa, data_type.field(i).type)
+                for i in range(data_type.num_fields)
+            )
+        if pa.types.is_map(data_type):
+            return DeltaEngine._has_zone_less_timestamp(
+                pa, data_type.key_type
+            ) or DeltaEngine._has_zone_less_timestamp(pa, data_type.item_type)
+        if pa.types.is_list(data_type) or pa.types.is_large_list(data_type):
+            return DeltaEngine._has_zone_less_timestamp(pa, data_type.value_type)
+        return False
+
+    @staticmethod
+    def _zoned_like(pa, data_type, table_type):
+        """The data type with each zone-less timestamp given the zone of the table's timestamp at the same place.
+
+        Struct fields are matched by name; a field the table does not have keeps its type.
+        """
+        if pa.types.is_timestamp(data_type):
+            if (
+                data_type.tz is None
+                and pa.types.is_timestamp(table_type)
+                and table_type.tz is not None
+            ):
+                return pa.timestamp(data_type.unit, tz=table_type.tz)
+            return data_type
+        if pa.types.is_struct(data_type) and pa.types.is_struct(table_type):
+            fields = []
+            for i in range(data_type.num_fields):
+                field = data_type.field(i)
+                index = table_type.get_field_index(field.name)
+                if index >= 0:
+                    field = field.with_type(
+                        DeltaEngine._zoned_like(
+                            pa, field.type, table_type.field(index).type
+                        )
+                    )
+                fields.append(field)
+            return pa.struct(fields)
+        if pa.types.is_map(data_type) and pa.types.is_map(table_type):
+            return pa.map_(
+                data_type.key_field.with_type(
+                    DeltaEngine._zoned_like(pa, data_type.key_type, table_type.key_type)
+                ),
+                data_type.item_field.with_type(
+                    DeltaEngine._zoned_like(
+                        pa, data_type.item_type, table_type.item_type
+                    )
+                ),
+                keys_sorted=data_type.keys_sorted,
+            )
+        if (pa.types.is_list(data_type) or pa.types.is_large_list(data_type)) and (
+            pa.types.is_list(table_type) or pa.types.is_large_list(table_type)
+        ):
+            value_field = data_type.value_field.with_type(
+                DeltaEngine._zoned_like(pa, data_type.value_type, table_type.value_type)
+            )
+            if pa.types.is_large_list(data_type):
+                return pa.large_list(value_field)
+            return pa.list_(value_field)
+        return data_type
 
     @staticmethod
     def _prepare_df_for_delta(df, timestamp_precision="us"):
