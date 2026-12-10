@@ -363,7 +363,10 @@ def _judge_for(
     config = JudgeConfig(
         provider=chosen,
         model=named or registry["default_model"],
-        base_url=(base_url or os.environ.get("EVAL_JUDGE_BASE_URL") or "").strip(),
+        # From the job and nowhere else. An address read from the environment
+        # is one the backend cannot see, and it decides from the stored one
+        # whether the analysis job calls the same endpoint and may share a key.
+        base_url=(base_url or "").strip(),
         api_key_env=(api_key_env or "").strip(),
     )
     if chosen == "custom" and not config.base_url:

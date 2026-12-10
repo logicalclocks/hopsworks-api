@@ -550,7 +550,6 @@ class TestGuardrails:
         from hopsworks_agents.eval.run_job import _judge_for
 
         monkeypatch.setenv("EVAL_JUDGE_API_KEY", "k")
-        monkeypatch.delenv("EVAL_JUDGE_BASE_URL", raising=False)
         with caplog.at_level(logging.WARNING):
             assert _judge_for("custom", "qwen15b") is None
         assert "judge_base_url" in caplog.text
