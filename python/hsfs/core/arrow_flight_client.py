@@ -21,6 +21,8 @@ import inspect
 import json
 import logging
 import re
+import threading
+import time
 import warnings
 from functools import wraps
 from typing import TYPE_CHECKING, Any
@@ -253,6 +255,9 @@ class ArrowFlightClient:
     DEFAULT_TIMEOUT_SECONDS = 900
     DEFAULT_HEALTHCHECK_TIMEOUT_SECONDS = 5
     DEFAULT_GRPC_MIN_RECONNECT_BACKOFF_MS = 2000
+    # A read after this many seconds opens a new connection, so long-lived clients spread over the Query Service
+    # replicas, including those added after they connected. 0 keeps one connection.
+    DEFAULT_MAX_CONNECTION_AGE_SECONDS = 60
 
     def __init__(self, disabled_for_session: bool = False):
         _logger.debug("Initializing Hopsworks Query Service Client.")
@@ -265,6 +270,12 @@ class ArrowFlightClient:
         self._reads_snapshots: bool = False
         self._host_url: str | None = None
         self._connection: pyarrow.flight.FlightClient | None = None
+        self._max_connection_age: float = (
+            ArrowFlightClient.DEFAULT_MAX_CONNECTION_AGE_SECONDS
+        )
+        self._connected_at: float | None = None
+        self._server_version = None
+        self._connection_lock = threading.Lock()
         if disabled_for_session:
             self._disable_for_session(on_purpose=True)
             return
@@ -390,6 +401,27 @@ class ArrowFlightClient:
                 )
             ],
         )
+        self._connected_at = time.monotonic()
+
+    def _connection_for_read(self) -> pyarrow.flight.FlightClient:
+        """The connection a read uses for all its calls, new once the current one is older than max_connection_age.
+
+        The service picks a replica per connection (a load balancer, or DNS with pick_first), so a client that keeps
+        one connection keeps one replica. A read already running keeps the connection it started with.
+        """
+        if (
+            self._max_connection_age
+            and self._connected_at is not None
+            and time.monotonic() - self._connected_at >= self._max_connection_age
+        ):
+            with self._connection_lock:
+                if time.monotonic() - self._connected_at >= self._max_connection_age:
+                    _logger.debug("Reconnecting to Hopsworks Query Service.")
+                    self._initialize_flight_client()
+                    if self._server_version is None:
+                        # a server without get-version keeps client certificates per replica
+                        self._register_certificates()
+        return self._connection
 
     @retry(
         wait_exponential_multiplier=1000,
@@ -567,11 +599,13 @@ class ArrowFlightClient:
         stop_max_attempt_number=3,
         retry_on_exception=_should_retry,
     )
-    def _get_flight_info(self, descriptor):
+    def _get_flight_info(self, descriptor, connection=None):
         # The timeout needs not be as long as timeout for do_get or do_action
         _logger.debug("Getting flight info for descriptor: %s", str(descriptor))
+        if connection is None:
+            connection = self._connection_for_read()
         options = pyarrow.flight.FlightCallOptions(timeout=self.health_check_timeout)
-        return self._connection.get_flight_info(
+        return connection.get_flight_info(
             descriptor,
             options=options,
         )
@@ -586,7 +620,8 @@ class ArrowFlightClient:
     ):
         if timeout is None:
             timeout = self.timeout
-        info = self._get_flight_info(descriptor)
+        connection = self._connection_for_read()
+        info = self._get_flight_info(descriptor, connection)
         _logger.debug("Retrieved flight info: %s. Fetching dataset.", str(info))
 
         if headers is None:
@@ -594,7 +629,7 @@ class ArrowFlightClient:
 
         options = pyarrow.flight.FlightCallOptions(timeout=timeout, headers=headers)
 
-        reader = self._connection.do_get(info.endpoints[0].ticket, options)
+        reader = connection.do_get(info.endpoints[0].ticket, options)
         _logger.debug("Dataset fetched. Converting to dataframe %s.", dataframe_type)
         if dataframe_type.lower() == "polars":
             if not HAS_POLARS:
@@ -624,13 +659,14 @@ class ArrowFlightClient:
         """
         if timeout is None:
             timeout = self.timeout
-        info = self._get_flight_info(descriptor)
+        connection = self._connection_for_read()
+        info = self._get_flight_info(descriptor, connection)
         if headers is None:
             headers = self._certificates_headers()
         options = pyarrow.flight.FlightCallOptions(timeout=timeout, headers=headers)
 
         for endpoint in info.endpoints:
-            reader = self._connection.do_get(endpoint.ticket, options)
+            reader = connection.do_get(endpoint.ticket, options)
             try:
                 while True:
                     try:
@@ -731,6 +767,7 @@ class ArrowFlightClient:
         training_dataset["tds_version"] = training_dataset_obj.version
         training_dataset["query"] = json.loads(query_obj.hqs_payload)
         _logger.debug(f"Creating training dataset: {training_dataset}")
+        connection = self._connection_for_read()
         try:
             training_dataset_encoded = json.dumps(training_dataset).encode("ascii")
             training_dataset_buf = pyarrow.py_buffer(training_dataset_encoded)
@@ -745,7 +782,7 @@ class ArrowFlightClient:
             options = pyarrow.flight.FlightCallOptions(
                 timeout=timeout, headers=self._certificates_headers()
             )
-            for result in self._connection.do_action(action, options):
+            for result in connection.do_action(action, options):
                 return result.body.to_pybytes()
         except pyarrow.lib.ArrowIOError as e:
             _logger.debug("Caught ArrowIOError in create_training_dataset: %s", str(e))
@@ -778,6 +815,15 @@ class ArrowFlightClient:
     @health_check_timeout.setter
     def health_check_timeout(self, value: float) -> None:
         self._health_check_timeout = value
+
+    @property
+    def max_connection_age(self) -> int | float:
+        """Seconds after which a read opens a new connection to Hopsworks Query Service; 0 keeps one connection."""
+        return self._max_connection_age
+
+    @max_connection_age.setter
+    def max_connection_age(self, value: float) -> None:
+        self._max_connection_age = value
 
     @property
     def host_url(self) -> str | None:
