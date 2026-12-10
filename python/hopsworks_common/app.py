@@ -32,8 +32,8 @@ _logger = logging.getLogger(__name__)
 
 SERVING_POLL_INTERVAL = 3.0
 SERVING_TIMEOUT = 600.0
-# A start or redeploy kills the app's execution before it submits the next one.
-# An execution that another call replaces is therefore KILLED for a few seconds before its replacement shows.
+# A start or redeploy kills the app's execution before it submits the next one, holding the app's lifecycle lock in between.
+# A KILLED execution is waited on while the backend reports that lock held, and for this long after.
 _REPLACEMENT_GRACE = 15.0
 
 # Terminal failure states reported by the backend (mirrors JobState.getFinalStates()).
@@ -151,6 +151,8 @@ class App:
         # The backend's field arrives through kwargs, which keeps the constructor's signature unchanged.
         self._monitoring_config = kwargs.get("monitoring_config")
         self._sign_identity = bool(sign_identity)
+        # Whether a start, redeploy, stop or cleanup of the app is in progress; only the single-app endpoint of a backend that reports it sets it.
+        self._lifecycle_busy = bool(kwargs.get("lifecycle_busy"))
         # Runtime env-var override; set by AppApi.create_app() and applied on run().
         # Not part of the persisted app config — the backend has no field for it.
         self._env_vars: dict[str, str] | None = None
@@ -785,6 +787,7 @@ class App:
         self._agent_deployment_id = updated._agent_deployment_id
         self._agent_chat_app = updated._agent_chat_app
         self._sign_identity = updated._sign_identity
+        self._lifecycle_busy = updated._lifecycle_busy
         return self
 
     def _wait_for_serving(self) -> App:
@@ -802,7 +805,8 @@ class App:
                     _logger.info("App is serving at:\n%s", self.app_url)
                 return self
             if self._state == "KILLED":
-                if killed_since is None:
+                # Another call's redeploy may be between ending this execution and creating its own.
+                if killed_since is None or self._lifecycle_busy:
                     killed_since = elapsed
                 if elapsed - killed_since >= _REPLACEMENT_GRACE:
                     raise JobExecutionException(

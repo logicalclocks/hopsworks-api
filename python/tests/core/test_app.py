@@ -463,6 +463,53 @@ class TestApp:
         assert "App failed to start. State: KILLED" in str(e_info.value)
         assert sleep.call_count == 5
 
+    def test_wait_for_serving_waits_while_a_redeploy_holds_the_app(self, mocker):
+        mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch("hopsworks_common.app.time.sleep")
+        mock_api = mocker.patch("hopsworks_common.core.app_api.AppApi")
+
+        # Another call's redeploy ended this execution and creates its own 18 s later, holding the app throughout.
+        replacing = App(
+            name="my_app", state="KILLED", serving=False, lifecycle_busy=True
+        )
+        initializing = App(name="my_app", state="INITIALIZING", serving=False)
+        serving = App(
+            name="my_app",
+            state="RUNNING",
+            serving=True,
+            app_url="pythonapp/proj/my_app/",
+        )
+        mock_api.return_value.get_app.side_effect = [replacing] * 7 + [
+            initializing,
+            serving,
+        ]
+
+        app = App(name="my_app", state="RUNNING")
+        app._app_api = mock_api.return_value
+
+        assert app._wait_for_serving()._serving is True
+
+    def test_wait_for_serving_raises_once_nothing_holds_a_killed_app(self, mocker):
+        mocker.patch("hopsworks_common.client._get_instance")
+        sleep = mocker.patch("hopsworks_common.app.time.sleep")
+        mock_api = mocker.patch("hopsworks_common.core.app_api.AppApi")
+
+        stopping = App(
+            name="my_app", state="KILLED", serving=False, lifecycle_busy=True
+        )
+        stopped = App(name="my_app", state="KILLED", serving=False)
+        mock_api.return_value.get_app.side_effect = [stopping] * 2 + [stopped] * 10
+
+        app = App(name="my_app", state="RUNNING")
+        app._app_api = mock_api.return_value
+
+        with pytest.raises(exceptions.JobExecutionException) as e_info:
+            app._wait_for_serving()
+
+        assert "App failed to start. State: KILLED" in str(e_info.value)
+        # The grace starts at the last poll that found the app held, 3 s in.
+        assert sleep.call_count == 6
+
     def test_str_repr(self, mocker):
         mocker.patch("hopsworks_common.client._get_instance")
 
