@@ -399,6 +399,19 @@ def _judge_for(
     api_key = _api_key_for(config)
     if not config.api_key_env and chosen != "custom":
         api_key = os.environ.get("EVAL_JUDGE_API_KEY") or api_key
+    if not api_key and config.api_key_env:
+        # For every provider, custom included: a custom judge may be keyless
+        # only by naming no variable. One that names a variable that is not set
+        # was called without a key, and every trial failed at the endpoint with
+        # nothing here to say why.
+        log.warning(
+            "the evaluation job's judge names %s for its key and it is not set. "
+            "Set it in your account's environment variables, or clear "
+            "judge_api_key_env. Tasks graded only by the default judge report "
+            "nothing.",
+            config.api_key_env,
+        )
+        return None
     if not api_key and chosen != "custom":
         log.info(
             "no default judge key in EVAL_JUDGE_API_KEY or %s. Set one in your "

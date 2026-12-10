@@ -1829,8 +1829,8 @@ class Jobs:
 
         Only what is passed is changed; an empty list clears a list, and an empty string
         clears a judge setting.
-        Changing ``judge_provider`` drops the ``judge_base_url`` and ``judge_api_key_env``
-        of the old provider unless the same call sets them.
+        Changing ``judge_provider`` drops the ``judge_model``, ``judge_base_url`` and
+        ``judge_api_key_env`` of the old provider unless the same call sets them.
         Changing ``judge_base_url`` to another host drops ``judge_api_key_env`` unless the
         same call sets it, since the variable names the old host's credential.
         """

@@ -542,6 +542,26 @@ class TestGuardrails:
         judge = _judge_for("openai")
         assert judge.model == PROVIDERS["openai"]["default_model"]
 
+    def test_a_named_key_variable_that_is_not_set_is_no_judge(
+        self, monkeypatch, caplog
+    ):
+        # A custom judge went on without a key and every trial failed at the
+        # endpoint; any other provider was told EVAL_JUDGE_API_KEY was looked
+        # at, which it is not when the job names its own variable.
+        from hopsworks_agents.eval.run_job import _judge_for
+
+        monkeypatch.delenv("MY_KEY", raising=False)
+        monkeypatch.setenv("EVAL_JUDGE_API_KEY", "k")
+        with caplog.at_level("WARNING"):
+            assert (
+                _judge_for("custom", "qwen15b", "http://qwen.svc/v1", "MY_KEY") is None
+            )
+            assert _judge_for("openai", "gpt-5.6-terra", None, "MY_KEY") is None
+        assert "MY_KEY" in caplog.text
+        assert "EVAL_JUDGE_API_KEY" not in caplog.text
+        # naming none is how a custom judge is keyless
+        assert _judge_for("custom", "qwen15b", "http://qwen.svc/v1") is not None
+
     def test_a_job_that_names_its_key_calls_the_providers_own_address(
         self, monkeypatch
     ):

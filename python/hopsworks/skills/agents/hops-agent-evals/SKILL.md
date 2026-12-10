@@ -192,7 +192,7 @@ agents.jobs.update_eval_job(
 ```
 
 The analysis job follows with the same address and key variable.
-Changing `judge_provider` drops the old provider's `judge_base_url` and `judge_api_key_env` unless the same call sets them; pass `""` to clear one on its own.
+Changing `judge_provider` drops the old provider's `judge_model`, `judge_base_url` and `judge_api_key_env` unless the same call sets them; pass `""` to clear one on its own.
 Changing `judge_base_url` to another host drops `judge_api_key_env` too, unless the same call sets it: the variable names the old host's credential.
 The analysis job follows the same rule on its own updates, for its key variable and its headers.
 Changing the analysis job's provider drops its base URL as well, unless the same call sets one.
