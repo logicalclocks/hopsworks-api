@@ -318,7 +318,10 @@ def _query_for(project: Any) -> Any:
 
 
 def _judge_for(
-    provider: str | None = None, model: str | None = None
+    provider: str | None = None,
+    model: str | None = None,
+    base_url: str | None = None,
+    api_key_env: str | None = None,
 ) -> LlmJudgeEvaluator | None:
     """The judge used by a check that names no model of its own.
 
@@ -335,6 +338,13 @@ def _judge_for(
     Asking a secrets API for it was a second mechanism that had to be configured
     separately — and, being asked wrongly, silently skipped every judge while the
     run reported success.
+
+    ``base_url`` is where the judge's API is when not the provider's own, and
+    ``api_key_env`` the variable holding its key when not the provider's own.
+    The OpenAI-compatible provider is somebody's own endpoint, so it has no
+    address to fall back to and is no judge without one. It commonly wants no
+    credential either: a model served inside the cluster has no secret to put
+    in a variable, so that provider alone runs without a key.
     """
     from .judge_config import (
         PROVIDERS,
@@ -349,24 +359,44 @@ def _judge_for(
     if registry is None:
         log.warning("unknown judge provider %s; falling back to anthropic", chosen)
         chosen, registry = "anthropic", PROVIDERS["anthropic"]
-    # The provider's own variable, or for Anthropic the Claude Code login the
-    # user connected, which the job is handed as an agent deployment is.
-    api_key = os.environ.get("EVAL_JUDGE_API_KEY") or _api_key_for(
-        JudgeConfig(provider=chosen)
+    named = model or os.environ.get("EVAL_JUDGE_MODEL") or ""
+    config = JudgeConfig(
+        provider=chosen,
+        model=named or registry["default_model"],
+        base_url=(base_url or os.environ.get("EVAL_JUDGE_BASE_URL") or "").strip(),
+        api_key_env=(api_key_env or "").strip(),
     )
-    if not api_key:
+    if chosen == "custom" and not config.base_url:
+        log.warning(
+            "the evaluation job's judge provider is custom (OpenAI-compatible) "
+            "but it names no base URL, so there is no endpoint to call. Set "
+            "judge_base_url on the evaluation job. Tasks graded only by the "
+            "default judge report nothing."
+        )
+        return None
+    # A variable the job names wins, as it does for a check that names one.
+    # Otherwise EVAL_JUDGE_API_KEY, then the provider's own variable, or for
+    # Anthropic the Claude Code login the user connected, which the job is
+    # handed as an agent deployment is.
+    api_key = _api_key_for(config)
+    if not config.api_key_env:
+        api_key = os.environ.get("EVAL_JUDGE_API_KEY") or api_key
+    if not api_key and chosen != "custom":
         log.info(
             "no default judge key in EVAL_JUDGE_API_KEY or %s. Set one in your "
             "account's environment variables and it reaches every job. A judge "
             "naming its own variable is unaffected; tasks graded only by the "
             "default judge report nothing.",
-            _api_key_source(JudgeConfig(provider=chosen)),
+            _api_key_source(config),
         )
         return None
 
-    named = model or os.environ.get("EVAL_JUDGE_MODEL") or ""
-    config = JudgeConfig(provider=chosen, model=named or registry["default_model"])
-    log.info("LLM judge enabled (provider=%s model=%s)", chosen, config.model)
+    log.info(
+        "LLM judge enabled (provider=%s model=%s%s)",
+        chosen,
+        config.model,
+        f" base_url={config.base_url}" if config.base_url else "",
+    )
     return LlmJudgeEvaluator(_completer_for(config, api_key), config)
 
 
@@ -915,7 +945,12 @@ def _execute(run_id: str, session, base: str, project, host: str, args) -> bool:
 
         from .client import HopsworksAgentClient
 
-        judge = _judge_for(args.judge_provider, args.judge_model)
+        judge = _judge_for(
+            args.judge_provider,
+            args.judge_model,
+            args.judge_base_url,
+            args.judge_api_key_env,
+        )
         # The judge is a evaluator; the spec needs the bare completer behind it, so
         # a task can ask for a rubric judge and a pairwise judge independently.
         completer = judge._complete if judge is not None else None  # noqa: SLF001
@@ -1153,6 +1188,18 @@ def main() -> None:
         "one judge setting, passed by the backend",
     )
     parser.add_argument("--judge-model", default=None)
+    parser.add_argument(
+        "--judge-base-url",
+        default=None,
+        help="where the default judge's API is, when not the provider's own; "
+        "required by the custom (OpenAI-compatible) provider",
+    )
+    parser.add_argument(
+        "--judge-api-key-env",
+        default=None,
+        help="the environment variable holding the default judge's key, when "
+        "not the provider's own",
+    )
     parser.add_argument(
         "--sample-independent",
         action="store_true",

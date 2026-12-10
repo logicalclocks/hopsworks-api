@@ -179,6 +179,22 @@ assert (review.provider, review.model) == (job.judge_provider, job.judge_model)
 
 If they disagree, re-saving the evaluation's judge re-syncs the analysis job: `agents.jobs.update_eval_job(job.name, judge_provider=..., judge_model=...)`.
 
+**A judge on your own model needs its address on the job.** `custom` is any OpenAI-compatible endpoint (a model deployed on the cluster, a vLLM, a gateway) and has no address to guess, so the evaluation job is refused without `judge_base_url`:
+
+```python
+agents.jobs.update_eval_job(
+    job.name,
+    judge_provider="custom",
+    judge_model="qwen15b",
+    judge_base_url="http://<endpoint>/v1",
+    judge_api_key_env="MY_MODEL_API_KEY",   # optional: left out, the endpoint is called without a key
+)
+```
+
+The analysis job follows with the same address and key variable.
+Changing `judge_provider` drops the old provider's `judge_base_url` and `judge_api_key_env` unless the same call sets them; pass `""` to clear one on its own.
+A known provider may also name `judge_base_url`, to be reached through a proxy.
+
 **An agent gets its evaluation job with it**, empty — no suites, no monitors, nothing scheduled — so configuring evaluation starts from a form with the deployment's defaults rather than from a page asking you to create something first.
 
 **The jobs go with the deployment.** Deleting an agent deletes its evaluation and analysis jobs. A job holding the default name that a deployment deleted earlier left behind is taken over by the new agent of that name, starting from what you pass rather than from the dead agent's suites and evaluators; one a live deployment still owns is refused, so pass `name=`.
