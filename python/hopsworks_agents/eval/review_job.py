@@ -113,7 +113,8 @@ def _review_settings(job: dict[str, Any] | None) -> dict[str, Any]:
         "api_key_env": "" if on_gateway else str(config.get("apiKeyEnv") or ""),
         # where the model is when not the provider's own, and what a gateway in front of it wants
         "base_url": "" if on_gateway else str(config.get("baseUrl") or ""),
-        "headers": _headers_setting(config.get("headers")),
+        # the gateway takes the job's own key and no headers of another endpoint
+        "headers": {} if on_gateway else _headers_setting(config.get("headers")),
         # Zero is a choice -- "do not show the model the earlier turns" -- and `or`
         # read it as absent, so the one setting that turns the context off was the
         # one setting that could not be made. The backend keeps the same rule: only

@@ -281,12 +281,15 @@ class TestSettings:
                     "model": "claude-sonnet-5-5",
                     "baseUrl": "https://old.internal/v1",
                     "apiKeyEnv": "OLD_KEY",
+                    "headers": '{"X-Proxy-Token": "secret"}',
                 }
             }
         )
         assert settings["provider"] == "hopsworks"
         assert settings["model"] == "qwen15b"
         assert (settings["base_url"], settings["api_key_env"]) == ("", "")
+        # another endpoint's headers are not sent to the gateway
+        assert settings["headers"] == {}
         complete, why = rj._completer_from(settings)
         assert complete is not None and why == ""
 

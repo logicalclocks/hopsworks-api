@@ -624,6 +624,102 @@ class TestWhereAJudgesKeyComesFrom:
         }
         assert seen["model"] == "default"
 
+    def test_an_evaluator_that_picks_a_shared_model_is_called_at_its_owners_endpoint(
+        self, monkeypatch
+    ):
+        # Sent by name to the job's endpoint, it graded with whatever the job's
+        # project serves under that name, or failed.
+        import json
+        import sys
+        import types
+
+        from hopsworks_agents.eval.judge_config import (
+            _api_key_for,
+            _completer_for,
+            _parse_judge_config,
+        )
+
+        seen = {}
+
+        class Completions:
+            def create(self, **kwargs):
+                seen["model"] = kwargs["model"]
+                message = types.SimpleNamespace(content="{}")
+                return types.SimpleNamespace(
+                    choices=[
+                        types.SimpleNamespace(message=message, finish_reason="stop")
+                    ]
+                )
+
+        class Client:
+            def __init__(self, **options):
+                seen["options"] = options
+                self.chat = types.SimpleNamespace(completions=Completions())
+
+        monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=Client))
+        monkeypatch.setenv("HOPSWORKS_LLM_OPENAI_BASE_URL", "http://ingress/v1/mine/v1")
+        monkeypatch.setenv("HOPSWORKS_LLM_MODEL", "qwen")
+        monkeypatch.setenv("SERVING_API_KEY", "the-jobs-own")
+        monkeypatch.setenv(
+            "HOPSWORKS_LLM_ROUTES",
+            json.dumps(
+                {
+                    "SHARED:platform/llama": {
+                        "base_url": "http://ingress/v1/platform/v1",
+                        "model": "llama",
+                    }
+                }
+            ),
+        )
+
+        for llm in (
+            {"source": "SHARED", "id": "platform/llama"},
+            "shared:platform/llama",
+        ):
+            config = _parse_judge_config(
+                {
+                    "provider": "hopsworks",
+                    "llm": llm,
+                    "headers": {"X-Proxy-Token": "secret"},
+                }
+            )
+            assert (config.llm, config.model, config.headers) == (
+                "SHARED:platform/llama",
+                "llama",
+                {},
+            )
+            _completer_for(config, _api_key_for(config))("grade this")
+            assert seen["options"]["base_url"] == "http://ingress/v1/platform/v1"
+            # the job's key and nothing typed for another endpoint
+            assert seen["options"]["default_headers"] == {
+                "Authorization": "ApiKey the-jobs-own"
+            }
+            assert seen["model"] == "llama"
+
+    def test_a_pick_the_gateway_does_not_route_is_no_judge_and_says_why(
+        self, monkeypatch
+    ):
+        from hopsworks_agents.eval.judge_config import (
+            JudgeConfigError,
+            _api_key_for,
+            _api_key_source,
+            _parse_judge_config,
+        )
+
+        monkeypatch.setenv("HOPSWORKS_LLM_OPENAI_BASE_URL", "http://ingress/v1/mine/v1")
+        monkeypatch.setenv("SERVING_API_KEY", "the-jobs-own")
+        monkeypatch.setenv("HOPSWORKS_LLM_ROUTES", "{}")
+
+        config = _parse_judge_config(
+            {"provider": "hopsworks", "llm": {"source": "PROJECT", "id": "stopped"}}
+        )
+
+        # no falling back to the job's model at the job's endpoint
+        assert _api_key_for(config) is None
+        assert "PROJECT:stopped" in _api_key_source(config)
+        with pytest.raises(JudgeConfigError, match="source"):
+            _parse_judge_config({"provider": "hopsworks", "llm": "qwen"})
+
     def test_the_variable_read_is_reportable(self):
         # so a skipped judge says what to set, rather than that something is absent
         from hopsworks_agents.eval.judge_config import _api_key_source
