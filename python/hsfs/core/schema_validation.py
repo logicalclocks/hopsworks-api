@@ -53,7 +53,7 @@ class DataFrameValidator:
         return "\n".join(result)
 
     def _raise_validation_error(self, feature_group, errors):
-        """Raise a formatted validation error, naming online ingestion only for an online enabled feature group."""
+        """Raise a formatted validation error."""
         if getattr(feature_group, "online_enabled", False):
             base_message = "One or more schema validation errors found for online ingestion. For details about the validation, refer to the documentation(https://docs.hopsworks.ai/latest/user_guides/fs/feature_group/data_types/#string-online-data-types)."
         else:

@@ -2492,7 +2492,6 @@ class TestExportJob:
         assert job.fs.get_or_create_feature_group.call_args.kwargs["primary_key"] == [
             "customer__country"
         ]
-        # The default schema validation would refuse the NULL primary key value.
         assert job.validation_options == {"schema_validation": False}
         assert job.written["customer__country"].isna().tolist() == [False, True, False]
         assert (report["status"], report["rows"]) == ("SUCCEEDED", 3)

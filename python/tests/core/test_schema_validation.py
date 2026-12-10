@@ -169,7 +169,6 @@ class BaseDataFrameTest:
             DataFrameValidator()._validate_schema(
                 feature_group_data, modified_df, feature_group_data.columns
             )
-        # An offline feature group has no online ingestion to name.
         assert ("online ingestion" in str(excinfo.value)) == online_enabled
 
     # endregion
