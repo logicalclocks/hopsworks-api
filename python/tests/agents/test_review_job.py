@@ -818,6 +818,63 @@ class TestOneExecution:
         assert "processedThrough" not in params
         assert store.group.frames == []
 
+    def _failed_with(self, session) -> str:
+        assert (
+            rj._execute(
+                "run-1",
+                session,
+                "http://h/agent-evals",
+                self.Project(FakeFeatureStore()),
+                "http://h",
+            )
+            is False
+        )
+        params = session.puts[-1][1]
+        assert params["status"] == "FAILED"
+        return params["errorMessage"]
+
+    def test_a_job_that_cannot_be_read_is_not_reviewed_with_defaults(self, monkeypatch):
+        # The defaults are Anthropic: a gateway review whose job read failed sent
+        # the feedback, and the agent's code, to the account's Anthropic key.
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+        called = []
+        monkeypatch.setattr(
+            rj,
+            "_completer_for",
+            lambda config, key: called.append(config) or good_reply,
+        )
+
+        class ErrorAnswer(FakeSession):
+            def get(self, url, params=None, timeout=None):
+                if "/jobs/" in url:
+                    return FakeResponse({"errorMsg": "boom"}, status=500)
+                return super().get(url, params=params, timeout=timeout)
+
+        class Raising(FakeSession):
+            def get(self, url, params=None, timeout=None):
+                if "/jobs/" in url:
+                    raise ConnectionError("reset")
+                return super().get(url, params=params, timeout=timeout)
+
+        for session in (
+            ErrorAnswer([feedback(0)], run=run_row()),
+            Raising([feedback(0)], run=run_row()),
+            FakeSession([feedback(0)], run=run_row(), job={"errorMsg": "no"}),
+            FakeSession([feedback(0)], run=run_row(jobName=None), job={}),
+        ):
+            assert "job" in self._failed_with(session)
+        assert called == []
+
+    def test_a_gateway_launch_is_not_reviewed_by_another_provider(self, monkeypatch):
+        monkeypatch.setenv("HOPSWORKS_LLM_JUDGE", "1")
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+        session = FakeSession(
+            [feedback(0)],
+            run=run_row(),
+            job={"config": {"provider": "anthropic"}},
+        )
+        assert "LLM gateway" in self._failed_with(session)
+
     def test_a_run_of_the_wrong_type_is_refused_and_reported(self):
         session = FakeSession([], run=run_row(runType="SUITE"))
         assert (
@@ -841,7 +898,10 @@ class TestOneExecution:
                 raise RuntimeError("no such feature group")
 
         session = FakeSession(
-            [feedback(0)], details={"trace-0": detail()}, run=run_row(), job={}
+            [feedback(0)],
+            details={"trace-0": detail()},
+            run=run_row(),
+            job={"config": {"provider": "anthropic"}},
         )
         assert (
             rj._execute(

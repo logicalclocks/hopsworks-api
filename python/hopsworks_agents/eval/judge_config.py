@@ -157,6 +157,8 @@ GATEWAY_KEY_ENV = "SERVING_API_KEY"
 #: evaluation job, so an evaluator that picks its own model reaches it at the
 #: endpoint that serves it -- a shared deployment's owner's, not the job's.
 GATEWAY_ROUTES_ENV = "HOPSWORKS_LLM_ROUTES"
+#: Set to "1" by Hopsworks on a job whose judge is the project's LLM gateway.
+GATEWAY_JUDGE_ENV = "HOPSWORKS_LLM_JUDGE"
 #: The sources a gateway model is picked from.
 GATEWAY_SOURCES = ("PROJECT", "SHARED", "EXTERNAL")
 
@@ -214,10 +216,14 @@ def _gateway_unusable(config: Any = None) -> str:
             f"for chat now ({GATEWAY_ROUTES_ENV} has no entry for it): the model is "
             "stopped, no longer shared or granted, or blocked by the project's policy"
         )
-    if not os.environ.get(GATEWAY_BASE_URL_ENV):
+    # The job's own address is needed only by a judge that grades with the job's
+    # model: one with a route of its own is called there, and is not stopped by
+    # the job's model having gone (a shared deployment whose owner was deleted).
+    if not ref and not os.environ.get(GATEWAY_BASE_URL_ENV):
         return (
             f"{GATEWAY_BASE_URL_ENV} is not set: the LLM gateway is not published "
-            "on the cluster or is switched off for the project"
+            "on the cluster or is switched off for the project, or the job's model "
+            "cannot be resolved"
         )
     if not os.environ.get(GATEWAY_KEY_ENV):
         return (
@@ -405,7 +411,16 @@ def _parse_judge_config(entry: dict[str, Any]) -> JudgeConfig:
             route = _gateway_route(config.llm)
             config.model = route["model"] if route else ""
         else:
-            config.model = _gateway_model(config.model)
+            if config.model:
+                # A name alone does not say which project's endpoint serves it,
+                # and sent to the job's it can be another model or none: the
+                # check grades with the job's model, and says so.
+                log.warning(
+                    "a hopsworks judge names the model %r; a gateway model is "
+                    "picked as llm, so it grades with the job's model",
+                    config.model,
+                )
+            config.model = _gateway_model()
     raw_headers = entry.get("headers", entry.get("extra_headers"))
     if raw_headers not in (None, "", {}):
         if isinstance(raw_headers, str):

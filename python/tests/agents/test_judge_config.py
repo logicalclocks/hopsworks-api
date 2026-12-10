@@ -568,7 +568,7 @@ class TestWhereAJudgesKeyComesFrom:
         assert _api_key_for(config) is None
         assert "switched off for the project" in _api_key_source(config)
 
-    def test_a_gateway_judge_in_a_spec_takes_its_model_and_drops_the_rest(
+    def test_a_gateway_judge_in_a_spec_grades_with_the_jobs_model_and_drops_the_rest(
         self, monkeypatch
     ):
         from hopsworks_agents.eval.judge_config import _parse_judge_config
@@ -582,7 +582,8 @@ class TestWhereAJudgesKeyComesFrom:
                 "api_key_env": "OLD_KEY",
             }
         )
-        assert named.model == "gpt-5.6-terra"
+        # a name is not a pick: it does not say whose endpoint serves it
+        assert named.model == "qwen15b"
         assert (named.base_url, named.api_key_env) == ("", "")
         # naming none, it grades with the job's model
         assert _parse_judge_config({"provider": "hopsworks"}).model == "qwen15b"
@@ -695,6 +696,33 @@ class TestWhereAJudgesKeyComesFrom:
                 "Authorization": "ApiKey the-jobs-own"
             }
             assert seen["model"] == "llama"
+
+    def test_a_check_with_its_own_route_grades_without_the_jobs_address(
+        self, monkeypatch
+    ):
+        # The job's shared model lost its owner, so the job has no gateway
+        # address; a check routed to a model of its own is still a judge.
+        import json
+
+        from hopsworks_agents.eval.judge_config import (
+            _api_key_for,
+            _parse_judge_config,
+        )
+
+        monkeypatch.delenv("HOPSWORKS_LLM_OPENAI_BASE_URL", raising=False)
+        monkeypatch.setenv("SERVING_API_KEY", "the-jobs-own")
+        monkeypatch.setenv(
+            "HOPSWORKS_LLM_ROUTES",
+            json.dumps(
+                {"PROJECT:qwen": {"base_url": "http://gw/v1/mine/v1", "model": "qwen"}}
+            ),
+        )
+
+        own = _parse_judge_config({"provider": "hopsworks", "llm": "PROJECT:qwen"})
+        inherits = _parse_judge_config({"provider": "hopsworks"})
+
+        assert _api_key_for(own) == "the-jobs-own"
+        assert _api_key_for(inherits) is None
 
     def test_a_pick_the_gateway_does_not_route_is_no_judge_and_says_why(
         self, monkeypatch
