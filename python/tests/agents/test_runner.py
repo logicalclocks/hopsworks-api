@@ -562,33 +562,24 @@ class TestGuardrails:
         # naming none is how a custom judge is keyless
         assert _judge_for("custom", "qwen15b", "http://qwen.svc/v1") is not None
 
-    def test_a_job_that_names_its_key_calls_the_providers_own_address(
-        self, monkeypatch
-    ):
-        # Left to the SDK, the address came from OPENAI_BASE_URL in each job's
-        # own environment, so the evaluation and its analysis could send one
-        # key variable to two hosts.
+    def test_a_job_with_no_address_is_left_to_the_sdk(self, monkeypatch):
+        # Its address comes from the job's environment, as an analysis job's
+        # did before: a gateway reached through OPENAI_BASE_URL keeps working.
+        # The backend shares a key variable between the two jobs only over an
+        # address both name, so no key is sent to a host it was not set for.
         from hopsworks_agents.eval.run_job import _judge_for
 
-        monkeypatch.setenv("OPENAI_BASE_URL", "https://elsewhere.example.com/v1")
         monkeypatch.setenv("JUDGE_KEY", "k")
-        judge = _judge_for("openai", "gpt-5.6-terra", None, "JUDGE_KEY")
-        assert judge.config.base_url == "https://api.openai.com/v1"
-
-        # an address the job names is the one it calls
+        assert (
+            _judge_for("openai", "gpt-5.6-terra", None, "JUDGE_KEY").config.base_url
+            == ""
+        )
         named = _judge_for(
             "openai", "gpt-5.6-terra", "https://proxy.example.com/v1", "JUDGE_KEY"
         )
         assert named.config.base_url == "https://proxy.example.com/v1"
 
-    def test_a_job_that_names_no_key_leaves_the_address_to_the_sdk(self, monkeypatch):
-        # the key and the address then come from one environment, set together
-        from hopsworks_agents.eval.run_job import _judge_for
-
-        monkeypatch.setenv("EVAL_JUDGE_API_KEY", "k")
-        assert _judge_for("openai", "gpt-5.6-terra").config.base_url == ""
-
-    def test_the_analysis_job_resolves_the_same_address(self, monkeypatch):
+    def test_the_analysis_job_keeps_its_environments_address(self, monkeypatch):
         from hopsworks_agents.eval import review_job
 
         seen = {}
@@ -604,7 +595,33 @@ class TestGuardrails:
         )
         completer, why = review_job._completer_from(settings)
         assert completer is not None, why
-        assert seen["base_url"] == "https://api.anthropic.com"
+        assert seen["base_url"] == ""
+
+    def test_an_analysis_job_naming_an_unset_key_variable_has_no_model(
+        self, monkeypatch
+    ):
+        # A custom analysis job was called with no key and failed at the
+        # endpoint on every call, with nothing logged.
+        from hopsworks_agents.eval import review_job
+
+        monkeypatch.delenv("QWEN_KEY", raising=False)
+        settings = review_job._review_settings(
+            {
+                "config": {
+                    "provider": "custom",
+                    "model": "q",
+                    "baseUrl": "http://q/v1",
+                    "apiKeyEnv": "QWEN_KEY",
+                }
+            }
+        )
+        completer, why = review_job._completer_from(settings)
+        assert completer is None
+        assert "QWEN_KEY" in why
+        # naming none is how a custom endpoint is keyless
+        settings["api_key_env"] = ""
+        completer, why = review_job._completer_from(settings)
+        assert completer is not None, why
 
     def test_a_custom_judge_with_no_endpoint_is_no_judge_and_says_why(
         self, monkeypatch, caplog

@@ -1757,6 +1757,7 @@ class Jobs:
         in its environment, one on the Claude SDK an Anthropic one.
 
         ``judge_base_url`` is where the judge's API is when not the provider's own.
+        It is refused without ``judge_provider``, which says what protocol it speaks.
         The ``custom`` provider, any OpenAI-compatible endpoint such as a model served on
         the cluster, has no address and no default model of its own, so the job is refused
         without ``judge_base_url`` and ``judge_model``.

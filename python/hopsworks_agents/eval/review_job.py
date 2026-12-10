@@ -46,7 +46,6 @@ from .judge_config import (
     _api_key_for,
     _api_key_source,
     _completer_for,
-    _stated_base_url,
     _tool_calls_text,
 )
 from .online_tables import _write_online
@@ -187,13 +186,7 @@ def _completer_from(
         model=settings["model"],
         reasoning_effort=settings["reasoning_effort"],
         api_key_env=settings["api_key_env"],
-        # The same address the evaluation job's judge resolves, when the job
-        # names its key: the two may hold one key variable.
-        base_url=_stated_base_url(
-            str(settings["provider"]).strip().lower(),
-            settings.get("base_url", ""),
-            settings["api_key_env"],
-        ),
+        base_url=settings.get("base_url", ""),
         headers=dict(settings.get("headers") or {}),
         # A triage answers with findings and patches, against a prompt carrying the
         # agent's source; a reasoning model thinks inside the same budget. The judge
@@ -206,6 +199,17 @@ def _completer_from(
             "an OpenAI-compatible provider needs a base URL; set one on the job",
         )
     key = _api_key_for(config)
+    if not key and config.api_key_env:
+        # For every provider, custom included, as the evaluation job does: a
+        # custom endpoint may be keyless only by naming no variable. One that
+        # names a variable that is not set was called without a key, and every
+        # call failed at the endpoint with nothing here to say why.
+        return (
+            None,
+            f"the job names {config.api_key_env} for its key and it is not set; "
+            "set it in your account's environment variables, or clear the job's "
+            "API key environment variable",
+        )
     # A custom provider is somebody's own endpoint -- a vLLM, an internal
     # gateway, a model server on the cluster -- and those commonly want no
     # credential at all. Demanding one made them unusable: there is no secret to

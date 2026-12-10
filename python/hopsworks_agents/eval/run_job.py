@@ -352,7 +352,6 @@ def _judge_for(
         _api_key_for,
         _api_key_source,
         _completer_for,
-        _stated_base_url,
     )
 
     chosen = (provider or os.environ.get("EVAL_JUDGE_PROVIDER") or "anthropic").lower()
@@ -367,9 +366,7 @@ def _judge_for(
         # From the job and nowhere else. An address read from the environment
         # is one the backend cannot see, and it decides from the stored one
         # whether the analysis job calls the same endpoint and may share a key.
-        base_url=_stated_base_url(
-            chosen, (base_url or "").strip(), (api_key_env or "").strip()
-        ),
+        base_url=(base_url or "").strip(),
         api_key_env=(api_key_env or "").strip(),
     )
     if chosen == "custom" and not config.base_url:
