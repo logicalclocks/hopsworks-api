@@ -410,6 +410,7 @@ class TestApp:
     )
     def test_wait_for_serving_failed_state(self, mocker, failed_state):
         mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch("hopsworks_common.app.time.sleep")
         mock_api = mocker.patch("hopsworks_common.core.app_api.AppApi")
 
         failed = App(name="my_app", state=failed_state, serving=False)
@@ -423,6 +424,91 @@ class TestApp:
 
         assert "App failed to start" in str(e_info.value)
         assert failed_state in str(e_info.value)
+
+    def test_wait_for_serving_follows_a_replacing_redeploy(self, mocker):
+        mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch("hopsworks_common.app.time.sleep")
+        mock_api = mocker.patch("hopsworks_common.core.app_api.AppApi")
+
+        # Another call's redeploy kills this execution, then starts its own, which serves.
+        killed = App(name="my_app", state="KILLED", serving=False)
+        replacing = App(name="my_app", state="INITIALIZING", serving=False)
+        serving = App(
+            name="my_app",
+            state="RUNNING",
+            serving=True,
+            app_url="pythonapp/proj/my_app/",
+        )
+        mock_api.return_value.get_app.side_effect = [killed, replacing, serving]
+
+        app = App(name="my_app", state="RUNNING")
+        app._app_api = mock_api.return_value
+
+        assert app._wait_for_serving()._serving is True
+
+    def test_wait_for_serving_raises_once_a_killed_app_is_not_replaced(self, mocker):
+        mocker.patch("hopsworks_common.client._get_instance")
+        sleep = mocker.patch("hopsworks_common.app.time.sleep")
+        mock_api = mocker.patch("hopsworks_common.core.app_api.AppApi")
+
+        killed = App(name="my_app", state="KILLED", serving=False)
+        mock_api.return_value.get_app.return_value = killed
+
+        app = App(name="my_app", state="RUNNING")
+        app._app_api = mock_api.return_value
+
+        with pytest.raises(exceptions.JobExecutionException) as e_info:
+            app._wait_for_serving()
+
+        assert "App failed to start. State: KILLED" in str(e_info.value)
+        assert sleep.call_count == 5
+
+    def test_wait_for_serving_waits_while_a_redeploy_holds_the_app(self, mocker):
+        mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch("hopsworks_common.app.time.sleep")
+        mock_api = mocker.patch("hopsworks_common.core.app_api.AppApi")
+
+        # Another call's redeploy ended this execution and creates its own 18 s later, holding the app throughout.
+        replacing = App(
+            name="my_app", state="KILLED", serving=False, lifecycle_busy=True
+        )
+        initializing = App(name="my_app", state="INITIALIZING", serving=False)
+        serving = App(
+            name="my_app",
+            state="RUNNING",
+            serving=True,
+            app_url="pythonapp/proj/my_app/",
+        )
+        mock_api.return_value.get_app.side_effect = [replacing] * 7 + [
+            initializing,
+            serving,
+        ]
+
+        app = App(name="my_app", state="RUNNING")
+        app._app_api = mock_api.return_value
+
+        assert app._wait_for_serving()._serving is True
+
+    def test_wait_for_serving_raises_once_nothing_holds_a_killed_app(self, mocker):
+        mocker.patch("hopsworks_common.client._get_instance")
+        sleep = mocker.patch("hopsworks_common.app.time.sleep")
+        mock_api = mocker.patch("hopsworks_common.core.app_api.AppApi")
+
+        stopping = App(
+            name="my_app", state="KILLED", serving=False, lifecycle_busy=True
+        )
+        stopped = App(name="my_app", state="KILLED", serving=False)
+        mock_api.return_value.get_app.side_effect = [stopping] * 2 + [stopped] * 10
+
+        app = App(name="my_app", state="RUNNING")
+        app._app_api = mock_api.return_value
+
+        with pytest.raises(exceptions.JobExecutionException) as e_info:
+            app._wait_for_serving()
+
+        assert "App failed to start. State: KILLED" in str(e_info.value)
+        # The grace starts at the last poll that found the app held, 3 s in.
+        assert sleep.call_count == 6
 
     def test_str_repr(self, mocker):
         mocker.patch("hopsworks_common.client._get_instance")
@@ -541,6 +627,19 @@ class TestAppTables:
         table = app.get_table("app_reviews__notes")
         assert table["columns"][0]["default_value"] is None
         assert table["columns"][0]["primary"] is True
+
+    def test_get_table_and_preview_table_add_a_missing_prefix(self, mocker):
+        app = self._app(mocker, managedDb=True, tablePrefix="app_reviews__")
+        get_table = mocker.patch.object(
+            AppApi, "_get_table", return_value={"name": "app_reviews__notes"}
+        )
+        preview = mocker.patch.object(
+            AppApi, "_preview_table", return_value={"columns": [], "rows": []}
+        )
+        app.get_table("notes")
+        app.preview_table("notes", limit=5)
+        get_table.assert_called_once_with("reviews", "app_reviews__notes")
+        preview.assert_called_once_with("reviews", "app_reviews__notes", 5)
 
     def test_get_tables_delegates(self, mocker):
         app = self._app(mocker, managedDb=True, tablePrefix="app_reviews__")

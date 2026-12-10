@@ -32,6 +32,9 @@ _logger = logging.getLogger(__name__)
 
 SERVING_POLL_INTERVAL = 3.0
 SERVING_TIMEOUT = 600.0
+# A start or redeploy kills the app's execution before it submits the next one, holding the app's lifecycle lock in between.
+# A KILLED execution is waited on while the backend reports that lock held, and for this long after.
+_REPLACEMENT_GRACE = 15.0
 
 # Terminal failure states reported by the backend (mirrors JobState.getFinalStates()).
 # Image-pull and pod-scheduling failures surface as INITIALIZATION_FAILED or
@@ -148,6 +151,8 @@ class App:
         # The backend's field arrives through kwargs, which keeps the constructor's signature unchanged.
         self._monitoring_config = kwargs.get("monitoring_config")
         self._sign_identity = bool(sign_identity)
+        # Whether a start, redeploy, stop or cleanup of the app is in progress; only the single-app endpoint of a backend that reports it sets it.
+        self._lifecycle_busy = bool(kwargs.get("lifecycle_busy"))
         # Runtime env-var override; set by AppApi.create_app() and applied on run().
         # Not part of the persisted app config — the backend has no field for it.
         self._env_vars: dict[str, str] | None = None
@@ -597,7 +602,7 @@ class App:
         """List the tables the app registered.
 
         Returns:
-            One dict per table with `name`, `registered`, `created` (False until the table is created), `rows` (an estimate) and, for a created table, where it is stored: `on_disk` is True for a table with its non-indexed columns on disk, `in_memory` for one with every column in RonDB memory.
+            One dict per table with `name`, `registered`, `created` (False until the table is created), `rows`, `rows_exact` (True when `rows` is the exact count of a table in RonDB, False for an estimate) and, for a created table, where it is stored: `on_disk` is True for a table with its non-indexed columns on disk, `in_memory` for one with every column in RonDB memory.
             `onDisk` repeats `on_disk` under the name earlier versions of this method returned it.
         """
         tables = humps.decamelize(self._app_api._get_tables(self._name))
@@ -612,12 +617,14 @@ class App:
         """Get a registered table with its columns.
 
         Parameters:
-            name: The full table name.
+            name: The table name, with or without the app's `table_prefix`.
 
         Returns:
             The table dict of `get_tables` plus `columns`, each with `name`, `type`, `nullable`, `primary`, `default_value` and `on_disk`, which is False for the indexed columns of an on-disk table and for every column of an in-memory one.
         """
-        return humps.decamelize(self._app_api._get_table(self._name, name))
+        return humps.decamelize(
+            self._app_api._get_table(self._name, self._full_table_name(name))
+        )
 
     @public
     @usage._method_logger
@@ -625,13 +632,15 @@ class App:
         """Read the first rows of a registered table.
 
         Parameters:
-            name: The full table name.
+            name: The table name, with or without the app's `table_prefix`.
             limit: How many rows, at most 100.
 
         Returns:
             A dict with `columns`, the column names, and `rows`, a list of rows whose values are strings or `None`.
         """
-        return self._app_api._preview_table(self._name, name, limit)
+        return self._app_api._preview_table(
+            self._name, self._full_table_name(name), limit
+        )
 
     @public
     @usage._method_logger
@@ -778,6 +787,7 @@ class App:
         self._agent_deployment_id = updated._agent_deployment_id
         self._agent_chat_app = updated._agent_chat_app
         self._sign_identity = updated._sign_identity
+        self._lifecycle_busy = updated._lifecycle_busy
         return self
 
     def _wait_for_serving(self) -> App:
@@ -787,16 +797,31 @@ class App:
             hopsworks.client.exceptions.JobExecutionException: If the app reaches an error state or the serving timeout is exceeded.
         """
         elapsed = 0.0
+        killed_since = None
         while elapsed < SERVING_TIMEOUT:
             self._refresh()
             if self._serving:
                 if self.app_url:
                     _logger.info("App is serving at:\n%s", self.app_url)
                 return self
-            if self._state in _FAILED_STATES:
+            if self._state == "KILLED":
+                # Another call's redeploy may be between ending this execution and creating its own.
+                if killed_since is None or self._lifecycle_busy:
+                    killed_since = elapsed
+                if elapsed - killed_since >= _REPLACEMENT_GRACE:
+                    raise JobExecutionException(
+                        f"App failed to start. State: {self._state}"
+                    )
+            elif self._state in _FAILED_STATES:
                 raise JobExecutionException(
                     f"App failed to start. State: {self._state}"
                 )
+            elif killed_since is not None:
+                _logger.info(
+                    "Another start or redeploy of app %s replaced this one, waiting for it instead.",
+                    self._name,
+                )
+                killed_since = None
             _logger.info("Waiting for app to start. Current state: %s", self._state)
             time.sleep(SERVING_POLL_INTERVAL)
             elapsed += SERVING_POLL_INTERVAL
