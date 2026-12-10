@@ -545,6 +545,10 @@ class TestQueryServiceSnapshots:
     def _engine(self, mocker):
         mocker.patch("hsfs.engine._get_type", return_value="python")
         mocker.patch("hsfs.engine._get_instance")
+        # The DELTA feature groups below need deltalake under the python engine, which Windows does not install.
+        mocker.patch(
+            "hsfs.feature_group.FeatureGroup._has_deltalake", return_value=True
+        )
 
     def _query(self, end_time=None, commit_id=None, start_time=None, joins=()):
         fg = feature_group.FeatureGroup(

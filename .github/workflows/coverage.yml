@@ -69,7 +69,7 @@ jobs:
 
       - name: Run tests with coverage
         run: |
-          pytest -n auto --dist worksteal python/tests \
+          pytest -n logical --dist worksteal python/tests \
             --cov=hopsworks --cov=hsfs --cov=hsml --cov=hopsworks_common
 
       - name: Coverage comment

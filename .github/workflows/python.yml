@@ -199,7 +199,7 @@ jobs:
         run: echo "PYSPARK_SUBMIT_ARGS=--packages org.apache.spark:spark-avro_2.13:4.1.1 pyspark-shell" >> $GITHUB_ENV
 
       - name: Run Pytest suite
-        run: pytest -n auto --dist worksteal python/tests
+        run: pytest -n logical --dist worksteal python/tests
 
   native:
     name: Native Kafka encoder
@@ -248,7 +248,7 @@ jobs:
 
       # The parity tests compare the native encoding with the fastavro loop of this commit.
       - name: Run the Kafka insert tests
-        run: pytest -n auto --dist worksteal python/tests/core/test_kafka_engine_native.py python/tests/core/test_kafka_engine.py python/tests/engine/test_python.py python/tests/core/test_vector_server_native.py python/tests/core/test_vector_server.py python/tests/core/test_online_store_rest_client_engine.py
+        run: pytest -n logical --dist worksteal python/tests/core/test_kafka_engine_native.py python/tests/core/test_kafka_engine.py python/tests/engine/test_python.py python/tests/core/test_vector_server_native.py python/tests/core/test_vector_server.py python/tests/core/test_online_store_rest_client_engine.py
 
   unit_tests_no_opt:
     name: Unit Tests (No Optional Dependencies)
@@ -305,7 +305,7 @@ jobs:
         run: echo "PYSPARK_SUBMIT_ARGS=--packages org.apache.spark:spark-avro_2.13:4.1.1 pyspark-shell" >> $GITHUB_ENV
 
       - name: Run Pytest suite
-        run: pytest -n auto --dist worksteal python/tests
+        run: pytest -n logical --dist worksteal python/tests
 
   unit_tests_pandas1:
     name: Unit Tests (Pandas 1.x)
@@ -360,7 +360,7 @@ jobs:
         run: echo "PYSPARK_SUBMIT_ARGS=--packages org.apache.spark:spark-avro_2.13:4.1.1 pyspark-shell" >> $GITHUB_ENV
 
       - name: Run Pytest suite
-        run: pytest -n auto --dist worksteal python/tests
+        run: pytest -n logical --dist worksteal python/tests
 
   unit_tests_legacy_optional:
     name: Unit Tests (Legacy Optional Deps)
@@ -416,7 +416,7 @@ jobs:
         run: echo "PYSPARK_SUBMIT_ARGS=--packages org.apache.spark:spark-avro_2.13:4.1.1 pyspark-shell" >> $GITHUB_ENV
 
       - name: Run Pytest suite
-        run: pytest -n auto --dist worksteal python/tests
+        run: pytest -n logical --dist worksteal python/tests
 
   unit_tests_local_tz:
     name: Unit Tests (Local TZ)
@@ -471,7 +471,7 @@ jobs:
         run: echo "PYSPARK_SUBMIT_ARGS=--packages org.apache.spark:spark-avro_2.13:4.1.1 pyspark-shell" >> $GITHUB_ENV
 
       - name: Run Pytest suite
-        run: pytest -n auto --dist worksteal python/tests
+        run: pytest -n logical --dist worksteal python/tests
 
   unit_tests_typechecked:
     name: Unit Tests (Typechecked)
@@ -567,7 +567,7 @@ jobs:
           echo PYSPARK_SUBMIT_ARGS=--packages org.apache.spark:spark-avro_2.13:4.1.1 pyspark-shell >> %GITHUB_ENV%
 
       - name: Run Pytest suite
-        run: pytest -n auto --dist worksteal python/tests
+        run: pytest -n logical --dist worksteal python/tests
 
   unit_tests_windows_local_tz:
     name: Unit Tests (Windows) (Local TZ)
@@ -620,7 +620,7 @@ jobs:
           echo PYSPARK_SUBMIT_ARGS=--packages org.apache.spark:spark-avro_2.13:4.1.1 pyspark-shell >> %GITHUB_ENV%
 
       - name: Run Pytest suite
-        run: pytest -n auto --dist worksteal python/tests
+        run: pytest -n logical --dist worksteal python/tests
 
   unit_tests_macos:
     name: Unit Tests (macOS)
@@ -676,7 +676,7 @@ jobs:
         run: echo "PYSPARK_SUBMIT_ARGS=--packages org.apache.spark:spark-avro_2.13:4.1.1 pyspark-shell" >> $GITHUB_ENV
 
       - name: Run Pytest suite
-        run: pytest -n auto --dist worksteal python/tests
+        run: pytest -n logical --dist worksteal python/tests
 
   unit_tests_macos_local_tz:
     name: Unit Tests (macOS) (Local TZ)
@@ -734,4 +734,4 @@ jobs:
         run: echo "PYSPARK_SUBMIT_ARGS=--packages org.apache.spark:spark-avro_2.13:4.1.1 pyspark-shell" >> $GITHUB_ENV
 
       - name: Run Pytest suite
-        run: pytest -n auto --dist worksteal python/tests
+        run: pytest -n logical --dist worksteal python/tests
