@@ -303,8 +303,8 @@ class SinkJobConfiguration:
         environment_name: str | None = DEFAULT_ENVIRONMENT_NAME,
         transform_script_path: str | None = None,
         write_mode: WriteMode | str | None = WriteMode.APPEND,
-        batch_size: int | None = 100000,
-        sql_source_fetch_chunk_size: int | None = 50000,
+        batch_size: int | None = None,
+        sql_source_fetch_chunk_size: int | None = None,
         source_read_workers: int | None = 1,
         data_processing_workers: int | None = 1,
         max_upload_batch_size_mb: int | None = 128,
@@ -364,15 +364,25 @@ class SinkJobConfiguration:
             result["fileColumns"] = file_columns
         return result
 
+    def _batch_size_fields(self) -> dict:
+        # Unset sizes are left out rather than sent as null: the server then picks the
+        # default for the source, and an older server keeps its field initialisers
+        # instead of a null that its run config rejects.
+        fields = {}
+        if self._batch_size is not None:
+            fields["batchSize"] = self._batch_size
+        if self._sql_source_fetch_chunk_size is not None:
+            fields["sqlSourceFetchChunkSize"] = self._sql_source_fetch_chunk_size
+        return fields
+
     def _single_table_dict(self):
         return {
+            **self._batch_size_fields(),
             "type": self.DTO_TYPE,
             "name": self._name,
             "environmentName": self._environment_name,
             "transformScriptPath": self._transform_script_path,
             "writeMode": self._write_mode.value,
-            "batchSize": self._batch_size,
-            "sqlSourceFetchChunkSize": self._sql_source_fetch_chunk_size,
             "sourceReadWorkers": self._source_read_workers,
             "dataProcessingWorkers": self._data_processing_workers,
             "maxUploadBatchSizeMB": self._max_upload_batch_size_mb,
@@ -406,13 +416,12 @@ class SinkJobConfiguration:
         # the defaults the backend applies to any target that does not override
         # them; feature group, loading config and column mappings are per-target.
         return {
+            **self._batch_size_fields(),
             "type": self.DTO_TYPE,
             "name": self._name,
             "environmentName": self._environment_name,
             "transformScriptPath": self._transform_script_path,
             "writeMode": self._write_mode.value,
-            "batchSize": self._batch_size,
-            "sqlSourceFetchChunkSize": self._sql_source_fetch_chunk_size,
             "sourceReadWorkers": self._source_read_workers,
             "dataProcessingWorkers": self._data_processing_workers,
             "maxUploadBatchSizeMB": self._max_upload_batch_size_mb,
@@ -540,9 +549,9 @@ class SinkJobConfiguration:
             ),
             transform_script_path=json_decamelized.get("transform_script_path"),
             write_mode=json_decamelized.get("write_mode", WriteMode.APPEND.value),
-            batch_size=json_decamelized.get("batch_size", 100000),
+            batch_size=json_decamelized.get("batch_size"),
             sql_source_fetch_chunk_size=json_decamelized.get(
-                "sql_source_fetch_chunk_size", 50000
+                "sql_source_fetch_chunk_size"
             ),
             source_read_workers=json_decamelized.get("source_read_workers", 1),
             data_processing_workers=json_decamelized.get("data_processing_workers", 1),
@@ -587,6 +596,11 @@ class SinkJobConfiguration:
     @public
     @property
     def batch_size(self) -> int | None:
+        """Rows written to the feature group per batch.
+
+        When unset, the server picks a default for the source: 800 rows for REST, CRM and Google Sheets sources, which return rows slowly, and 100000 rows for the others.
+        For REST, CRM and Google Sheets sources the job writes while it reads, once this many rows have been read or after 60 seconds, whichever comes first.
+        """
         return self._batch_size
 
     @batch_size.setter
@@ -596,6 +610,11 @@ class SinkJobConfiguration:
     @public
     @property
     def sql_source_fetch_chunk_size(self) -> int | None:
+        """Rows read from the source per chunk, for SQL sources only.
+
+        Other sources are read page by page and ignore it.
+        When unset, the server uses 50000 rows for SQL sources.
+        """
         return self._sql_source_fetch_chunk_size
 
     @sql_source_fetch_chunk_size.setter
@@ -755,6 +774,7 @@ class TableIngestionTarget:
         data_processing_workers: Per-target number of data processing workers.
         resource_config: Per-target worker pod resources, e.g.
             `{"cores": 2, "memory": 4096}`.
+            An ingestion worker needs at least 2048 MB to start and log in to Hopsworks: saving the job with a lower `memory` fails.
         endpoint_config: Per-target REST endpoint configuration.
         file_columns: SQL Server `varbinary(max)` or `image` columns of this table stored as files, besides its FILESTREAM columns; see `SinkJobConfiguration.file_columns`.
         files_directory: The project directory this table's files are written to.
