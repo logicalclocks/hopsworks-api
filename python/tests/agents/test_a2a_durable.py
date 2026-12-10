@@ -138,6 +138,10 @@ def _fresh_mysql(url):
     engine.dispose()
 
 
+#: How long a test waits on SQLite: what it waits for normally takes well under a second.
+SLOW_IO_S = 30.0
+
+
 @pytest.fixture
 def database(tmp_path, monkeypatch):
     """One database for the test's replicas: SQLite, or the MySQL the environment names."""
@@ -147,7 +151,9 @@ def database(tmp_path, monkeypatch):
     if url:
         _fresh_mysql(url)
     else:
-        url = f"sqlite+aiosqlite:///{tmp_path / 'a2a.db'}"
+        # The replicas' writes wait on each other for SQLite's lock, longer than
+        # its default of 5 s on a Windows runner that runs 4 test workers.
+        url = f"sqlite+aiosqlite:///{tmp_path / 'a2a.db'}?timeout={SLOW_IO_S}"
     monkeypatch.setenv(a2a_store.DATABASE_URL_ENV, url)
     monkeypatch.delenv("DEPLOYMENT_ID", raising=False)
     return url
@@ -235,7 +241,7 @@ async def stored_as_working(client, task_id):
     await wait_for(working)
 
 
-async def wait_for(predicate, timeout=5.0):
+async def wait_for(predicate, timeout=SLOW_IO_S):
     deadline = asyncio.get_running_loop().time() + timeout
     while asyncio.get_running_loop().time() < deadline:
         value = await predicate()
