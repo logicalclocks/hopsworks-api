@@ -145,6 +145,8 @@ hops job run <name>                                   # the configured prompt
 hops job run <name> --args "Only check the transactions feature group today"   # prompt override for this run only
 hops job schedule <name> "0 0 6 * * ?"                # 6-field Quartz cron (@daily also accepted)
 hops job schedule-info <name>                        # check the schedule
+hops job schedule-pause <name>                       # stop firing; cron and settings kept
+hops job schedule-resume <name>                      # fire again
 hops job unschedule <name>                           # remove the schedule
 hops job stop <name>                                  # stop the running execution
 hops job logs <name> --stdout --tail 200
