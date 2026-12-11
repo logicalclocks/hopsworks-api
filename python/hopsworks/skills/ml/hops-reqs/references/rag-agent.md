@@ -187,8 +187,9 @@ read) and `k`. `subject` is who is asking, which keys the agent's per-user memor
 and labels its traces; the app sends the signed-in member. Without `user_id`, as
 from the Hopsworks chat panel, the question is general: the agent answers from the
 documents and calls `find_events` when it needs events. The reply is the answer, with the
-passages as `citations` (`doc_name, url, path, page, offset, score, text`) and
-the events read in `metadata.events`. From Python:
+passages as `citations` (`doc_name, url, path, page, offset, score, text`), the
+selected customer's events read in `metadata.events` and what `find_events`
+returned in `metadata.found`. From Python:
 
 ```python
 agent = project.get_agent_serving().get_agent("<inference.agent.deployment>")
@@ -210,9 +211,13 @@ earlier chats of the person using the app and who is signed in; beside it a top
 bar with the customer box, then the conversation and the input. A chat is about
 all customers until a customer is picked in that box (it searches the users with
 events as an id is typed; "All customers" clears it): the questions that follow
-are narrowed to that customer in the same chat, the top bar shows their recent
-events (`api/events`: the latest few as chips) and the "All N events" button opens
-and closes a panel on the right with all of them.
+are narrowed to that customer in the same chat. The top bar shows the latest
+events as chips (`api/events`: of all customers, or of the picked one) and its
+button opens and closes a panel on the right with more of them: the picked
+customer's, or the latest of all customers, each with its customer's id, which
+narrows the chat to that customer when clicked. An answer that looked events up
+across customers (`find_events`, in the reply's `metadata.found`) shows the events
+it found in that panel, and keeps a "N events found" button under it.
 What an answer used sits under that answer, not in a side panel: each citation the
 agent wrote (`[doc_name p.page ¶offset]`) becomes a numbered button, the cited
 sources are numbered chips under the answer that open the passage in place, and

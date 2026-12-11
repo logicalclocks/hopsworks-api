@@ -20,7 +20,7 @@ the agent answers from the documents, and looks events up across customers with
 its `find_events` tool when the question needs them.
 The reply is the answer, with the passages as `citations`
 (`doc_name, url, path, page, offset, score, text`) and the events read in
-`metadata["events"]`.
+`metadata["events"]`, and what `find_events` returned in `metadata["found"]`.
 
 Three steps, always in this order: `events` reads the user's recent events from
 the online `user_events` feature group, `retrieve` embeds the query with the
@@ -53,6 +53,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from contextvars import ContextVar
 from typing import Any, TypedDict
 
 CHUNKS = {"name": "helpdesk_doc_chunks", "version": 1}
@@ -63,6 +64,9 @@ MAX_K = 100
 RECENT_EVENTS = 20
 MAX_FOUND = 200  # events a search across customers hands the model
 FOUND_FIELDS = ("user_id", "event_time", "event_type", "product_name", "amount")
+# What the `find_events` calls of the turn being answered returned, for the reply's
+# metadata. Per turn, not on the agent: turns run at the same time.
+_FOUND: ContextVar[list | None] = ContextVar("helpdesk_found_events", default=None)
 SOURCE_FIELDS = ("doc_name", "url", "path", "page", "offset", "score", "text")
 
 NAME = "Help desk agent"
@@ -116,6 +120,8 @@ class State(TypedDict, total=False):
     memory: str
     events: list[dict]
     sources: list[dict]
+    # What each find_events call of the turn returned.
+    found: list[dict]
     answer: str
 
 
@@ -272,11 +278,15 @@ class Agent:
             rows = rows[rows["user_id"] == user_id]
         found = rows.sort_values("event_time", ascending=False).head(MAX_FOUND)
         found = found[[c for c in FOUND_FIELDS if c in found.columns]]
-        return {
+        result = {
             "matched": len(rows),
             "customers": int(rows["user_id"].nunique()),
             "events": json.loads(found.to_json(orient="records", date_format="iso")),
         }
+        kept = _FOUND.get()
+        if kept is not None:
+            kept.append({"product": product, "event_type": event_type, **result})
+        return result
 
     def search(self, query: str, k: int) -> list[dict]:
         """The k chunks nearest the query in the vector index, without their vectors."""
@@ -333,8 +343,13 @@ class Agent:
             *((turn["role"], turn["content"]) for turn in state.get("history", [])),
             ("user", context_prompt(state)),
         ]
-        reply = self.answerer.invoke({"messages": messages})
-        return {"answer": reply["messages"][-1].content}
+        found: list[dict] = []
+        token = _FOUND.set(found)  # the tool's calls run in a copy of this context
+        try:
+            reply = self.answerer.invoke({"messages": messages})
+        finally:
+            _FOUND.reset(token)
+        return {"answer": reply["messages"][-1].content, "found": found}
 
     # endregion
 
@@ -446,6 +461,7 @@ def build_app(agent: Agent):
                 "user_id": inputs["user_id"],
                 "k": inputs["k"],
                 "events": final.get("events", []),
+                "found": final.get("found", []),
             },
         )
 

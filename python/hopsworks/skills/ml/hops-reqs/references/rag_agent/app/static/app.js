@@ -91,7 +91,7 @@ const PROMPTS = {
 // The customer the chat is narrowed to (null: all customers), the customers there
 // are, the chat open (an AG-UI thread; null for a new one), and whether a run is
 // in flight.
-const state = { userId: null, users: [], threadId: null, busy: false };
+const state = { userId: null, users: [], threadId: null, busy: false, latest: null };
 
 // region The customer's recent events, above the conversation
 
@@ -108,42 +108,85 @@ function day(iso) {
   return at.toLocaleDateString([], { month: "short", day: "numeric" });
 }
 
-function showEvents(events, note) {
-  const all = $("#all");
-  all.hidden = !events || !events.length;
-  all.textContent = events ? `All ${events.length} events` : "";
-  $("#panel-title").textContent = `Customer ${state.userId} · events`;
-  showPanel(panelKept());
+// The panel's table: events, each named by its customer when they are of several,
+// who can then be picked from the table.
+function fillTable(title, events, withCustomer, note) {
+  $("#panel-title").textContent = title;
+  const columns = [...(withCustomer ? ["Customer"] : []), "When", "Event", "Product"];
+  $("#events thead tr").replaceChildren(...columns.map((name) => el("th", "", name)));
   const body = $("#events tbody");
   if (!events || !events.length) {
-    $("#recent").replaceChildren(el("span", "muted", note ?? "no events"));
     const cell = el("td", "muted", note ?? "No events");
-    cell.colSpan = 3;
+    cell.colSpan = columns.length;
     const tr = el("tr");
     tr.append(cell);
     body.replaceChildren(tr);
     return;
   }
-  $("#recent").replaceChildren(
-    ...events
-      .slice(0, SHOWN)
-      .map((e) =>
-        el(
-          "span",
-          "chip",
-          [words(e.event_type), e.product_name, day(e.event_time)].filter(Boolean).join(" · "),
-        ),
-      ),
-  );
   body.replaceChildren(
-    ...events.map((e) =>
-      row(new Date(e.event_time).toLocaleString(), words(e.event_type), e.product_name ?? ""),
+    ...events.map((e) => {
+      const at = new Date(e.event_time).toLocaleString([], { dateStyle: "short", timeStyle: "short" });
+      const tr = row(at, words(e.event_type), e.product_name ?? "");
+      if (withCustomer) {
+        const who = el("button", "link", String(e.user_id));
+        who.type = "button";
+        who.title = `Narrow the chat to customer ${e.user_id}`;
+        who.addEventListener("click", () => {
+          if (!state.busy && state.users.includes(e.user_id)) pickUser(e.user_id);
+        });
+        const cell = el("td");
+        cell.append(who);
+        tr.prepend(cell);
+      }
+      return tr;
+    }),
+  );
+}
+
+// The latest events: of the picked customer, or of all customers.
+function showEvents(events, note) {
+  const everyone = state.userId === null;
+  state.latest = events;
+  const all = $("#all");
+  all.hidden = !events || !events.length;
+  all.textContent = !events ? "" : everyone ? "Latest events" : `All ${events.length} events`;
+  fillTable(
+    everyone ? "All customers · latest events" : `Customer ${state.userId} · events`,
+    events,
+    everyone,
+    note,
+  );
+  if (!events || !events.length) {
+    $("#recent").replaceChildren(el("span", "muted", note ?? "no events"));
+    return;
+  }
+  $("#recent").replaceChildren(
+    ...(everyone ? [el("span", "muted", "latest events")] : []),
+    ...events.slice(0, SHOWN).map((e) =>
+      el(
+        "span",
+        "chip",
+        [everyone ? `Customer ${e.user_id}` : "", words(e.event_type), e.product_name, day(e.event_time)]
+          .filter(Boolean)
+          .join(" · "),
+      ),
     ),
   );
 }
 
-// The events panel opens and closes, and stays as it was left. It is one
-// customer's events, so it is only there while a customer is picked.
+// The events an answer found across customers, in the panel in place of the latest.
+function showFound(found) {
+  const of = [found.product, words(found.event_type).toLowerCase()].filter(Boolean).join(", ");
+  const shown = found.events.length < found.matched ? `, latest ${found.events.length} shown` : "";
+  fillTable(
+    `Found${of ? ` for ${of}` : ""} · ${found.matched} events of ${found.customers} customers${shown}`,
+    found.events,
+    true,
+  );
+  showPanel(true);
+}
+
+// The events panel opens and closes, and stays as it was left.
 const PANEL = "helpdesk.events";
 function panelKept() {
   try {
@@ -153,10 +196,9 @@ function panelKept() {
   }
 }
 function showPanel(open) {
-  const shown = open && state.userId !== null;
-  $("#panel").hidden = !shown;
-  $(".shell").classList.toggle("with-events", shown);
-  $("#all").setAttribute("aria-expanded", String(shown));
+  $("#panel").hidden = !open;
+  $(".shell").classList.toggle("with-events", open);
+  $("#all").setAttribute("aria-expanded", String(open));
 }
 function keepPanel(open) {
   try {
@@ -169,13 +211,9 @@ function keepPanel(open) {
 
 async function loadEvents() {
   const userId = state.userId;
-  if (userId === null) {
-    showEvents(null, "All customers. Type an id to narrow the chat to one customer.");
-    return;
-  }
-  showEvents(null, "reading their events…");
+  showEvents(null, "reading the events…");
   try {
-    const events = await request(`api/events?user_id=${userId}`);
+    const events = await request(`api/events${userId === null ? "" : `?user_id=${userId}`}`);
     if (state.userId === userId) showEvents(events);
   } catch (error) {
     if (state.userId === userId) showEvents(null, `events could not be read: ${error.message}`);
@@ -219,8 +257,9 @@ function sourceCard(source, number) {
 }
 
 // Writes the answer with each citation as a numbered button, and under it the
-// sources it cited, the other passages the agent read, and how many events.
-function showAnswer(body, text, sources, events) {
+// sources it cited, the other passages the agent read, how many events, and the
+// events it found across customers, which open in the events panel.
+function showAnswer(body, text, sources, events, found) {
   const message = body.parentElement;
   const byKey = new Map(sources.map((s) => [sourceKey(s.doc_name, s.page, s.offset), s]));
   const cited = []; // in the order the answer cites them
@@ -280,6 +319,16 @@ function showAnswer(body, text, sources, events) {
   if (events.length) {
     used.append(el("span", "note", `${events.length} event${events.length > 1 ? "s" : ""} read`));
   }
+  // What the agent looked up across customers: shown in the events panel.
+  found.forEach((result) => {
+    const label = `${result.matched} event${result.matched === 1 ? "" : "s"} found`;
+    const show = el("button", "link more", label);
+    show.type = "button";
+    show.title = "Show these events";
+    show.addEventListener("click", () => showFound(result));
+    used.append(show);
+  });
+  if (found.length) showFound(found[found.length - 1]);
   if (used.childElementCount) message.append(used, card);
 }
 
@@ -470,7 +519,8 @@ async function ask(query) {
         if (started) listNewChat(e.threadId, text);
         markChat();
       }
-      showAnswer(answer, said, result.citations ?? [], result.metadata?.events ?? []);
+      const used = result.metadata ?? {};
+      showAnswer(answer, said, result.citations ?? [], used.events ?? [], used.found ?? []);
       scrollDown();
     } else if (e.type === "RUN_ERROR") {
       throw new Error(e.message || "the agent failed");
@@ -522,7 +572,12 @@ query.addEventListener("input", () => {
 );
 
 
-$("#all").addEventListener("click", () => keepPanel($("#panel").hidden));
+// The top bar's button shows the latest events again when an answer's are shown.
+$("#all").addEventListener("click", () => {
+  const latest = $("#panel-title").textContent.startsWith("Found");
+  if (latest) showEvents(state.latest);
+  keepPanel(latest || $("#panel").hidden);
+});
 $("#hide").addEventListener("click", () => {
   keepPanel(false);
   $("#all").focus();
@@ -580,6 +635,7 @@ async function loadMe() {
 }
 
 welcome();
+showPanel(panelKept());
 showPrompts();
 loadEvents();
 loadMe();

@@ -285,6 +285,12 @@ def test_events_are_found_across_customers_by_product_kind_or_customer():
     assert [e["user_id"] for e in bought["events"]] == [12, 7]
     assert set(bought["events"][0]) == set(agent.FOUND_FIELDS)
     assert predict.find_events(user_id=9)["matched"] == 2
+    # Within a turn, what the lookup returned is kept for the reply's metadata.
+    kept = []
+    token = agent._FOUND.set(kept)
+    predict.find_events(product="desk")
+    agent._FOUND.reset(token)
+    assert [(k["product"], k["matched"]) for k in kept] == [("desk", 1)]
     assert predict.find_events()["matched"] == 4
     assert predict.find_events(product="kettle") == {
         "matched": 0,
@@ -645,6 +651,7 @@ def _app_client(monkeypatch, agent_serving):
         filter=lambda mask: SimpleNamespace(
             read=lambda online, dataframe_type: events[mask]
         ),
+        read=lambda online, dataframe_type: events,
     )
     project = SimpleNamespace(
         get_feature_store=lambda: SimpleNamespace(
@@ -895,7 +902,7 @@ def test_the_app_says_who_is_signed_in_only_with_the_proxys_signature(monkeypatc
     }
 
 
-def test_the_app_lists_the_picked_customers_events_latest_first(monkeypatch):
+def test_the_app_lists_the_latest_events_of_one_customer_or_all(monkeypatch):
     pytest.importorskip("fastapi")
     client = _app_client(monkeypatch, SimpleNamespace(get_agent=lambda n: None))
 
@@ -907,7 +914,13 @@ def test_the_app_lists_the_picked_customers_events_latest_first(monkeypatch):
     ]
     assert listed[0]["event_time"].startswith("2026-12-05")
     assert client.get("/api/events", params={"user_id": 99}).json() == []
-    assert client.get("/api/events").status_code == 422
+    # Without a customer: the latest events of all of them, each with its customer.
+    everyone = client.get("/api/events").json()
+    assert [(e["user_id"], e["event_type"]) for e in everyone] == [
+        (3, "refund_confirmed"),
+        (1, "order_placed"),
+        (3, "return_requested"),
+    ]
 
 
 def test_the_page_numbers_the_citations_the_agent_writes():

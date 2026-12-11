@@ -24,7 +24,7 @@
       <div class="me muted" id="me" hidden></div>
     </nav>
     <main class="talk empty" id="talk">
-      <section class="strip" aria-label="The customer the chat is narrowed to">
+      <section class="strip" aria-label="The customer the chat is narrowed to, and the latest events">
         <div class="recent">
           <label for="user">Customer</label>
           <input id="user" name="user_id" list="users" inputmode="numeric" autocomplete="off"
@@ -51,7 +51,7 @@
       <p class="disclaimer">AI can make mistakes. Please verify important information.</p>
       <div class="prompts" id="prompts"></div>
     </main>
-    <aside class="events" id="panel" aria-label="All of the customer's events" hidden>
+    <aside class="events" id="panel" aria-label="The latest events" hidden>
       <div class="head">
         <h2 id="panel-title">Events</h2>
         <button type="button" id="hide" class="tool" title="Hide events" aria-label="Hide events">
@@ -59,7 +59,7 @@
         </button>
       </div>
       <table id="events">
-        <thead><tr><th>When</th><th>Event</th><th>Product</th></tr></thead>
+        <thead><tr></tr></thead>
         <tbody></tbody>
       </table>
     </aside>

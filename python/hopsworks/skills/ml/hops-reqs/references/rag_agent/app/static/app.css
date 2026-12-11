@@ -186,7 +186,7 @@ main.talk {
 .strip #all { margin-left: auto; }
 
 /* All of the customer's events: a panel on the right that opens and closes. */
-.shell.with-events { grid-template-columns: 16rem minmax(0, 1fr) 22rem; }
+.shell.with-events { grid-template-columns: 16rem minmax(0, 1fr) 26rem; }
 aside.events {
   border-left: 1px solid var(--line); background: var(--panel); padding: 1rem;
   overflow-y: auto; min-height: 0; display: flex; flex-direction: column; gap: 0.75rem;
@@ -197,7 +197,9 @@ aside.events h2 {
   font-size: 0.8rem; font-weight: 600; color: var(--muted);
   text-transform: uppercase; letter-spacing: 0.04em;
 }
-aside.events table { font-size: 0.9rem; }
+aside.events table { font-size: 0.85rem; width: 100%; }
+aside.events th, aside.events td { padding: 0.45rem 0.4rem; overflow-wrap: anywhere; }
+aside.events td button.link { padding: 0 0.3rem; font-weight: 600; }
 aside.events .tool {
   width: 2rem; height: 2rem; padding: 0; display: grid; place-items: center;
   background: transparent; color: var(--muted); border-radius: 8px;
@@ -282,6 +284,7 @@ button.cite {
 .used .src[aria-expanded="true"], button.cite[aria-expanded="true"] { outline: 1px solid var(--accent); }
 .used .src[aria-expanded="true"] { background: var(--accent-soft); }
 .used .more { color: var(--muted); font-weight: 400; }
+aside.events h2 { overflow-wrap: anywhere; }
 .used .note { color: var(--muted); font-size: 0.85rem; }
 .source {
   border: 1px solid var(--line); border-radius: 10px; background: var(--bg);

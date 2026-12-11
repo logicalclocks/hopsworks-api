@@ -4,7 +4,8 @@
 A support chat over the help desk agent, for the support team. A question is
 general by default (what the documents say, or something across customers); picking
 a customer (a user id that has events) narrows the questions that follow to that
-customer, whose recent events (`api/events`) are then shown above the conversation.
+customer. The latest events (`api/events`), of all customers or of the picked
+one, are shown above the conversation and in a panel beside it.
 Each question is an AG-UI run on the agent deployment, and the page shows the answer
 as it is written, with each citation numbered and the passages it cited under it
 (name, page, paragraph, a link to the document).
@@ -50,7 +51,8 @@ _logger = logging.getLogger("helpdesk_app")
 
 AGENT = "helpdeskagent"
 MAX_CHATS = 20  # chats listed in the sidebar
-RECENT_EVENTS = 20  # the customer's events shown above the conversation
+RECENT_EVENTS = 20  # a customer's events shown above the conversation
+LATEST_EVENTS = 50  # events of all customers shown when no customer is picked
 TITLE_CHARS = 60
 # Whose memory a chat is kept under when the app is not told who is signed in
 # (created without `sign_identity=True`): everyone using the app shares the chats.
@@ -146,13 +148,17 @@ def users() -> list[int]:
 
 
 @app.get("/api/events")
-def events(user_id: int) -> list[dict]:
-    """The customer's most recent events, latest first, for the strip above the chat."""
+def events(user_id: int | None = None) -> list[dict]:
+    """The most recent events, latest first: one customer's, or all customers' without `user_id`."""
     fs = _project().get_feature_store()
     fg = fs.get_feature_group(EVENTS["name"], version=EVENTS["version"])
-    rows = fg.filter(fg.user_id == user_id).read(online=True, dataframe_type="pandas")
+    # All customers' events are sorted here, which suits a table of thousands of
+    # rows; a larger one needs the latest rows picked in the query.
+    scope = fg if user_id is None else fg.filter(fg.user_id == user_id)
+    rows = scope.read(online=True, dataframe_type="pandas")
     if len(rows):
-        rows = rows.sort_values("event_time", ascending=False).head(RECENT_EVENTS)
+        latest = LATEST_EVENTS if user_id is None else RECENT_EVENTS
+        rows = rows.sort_values("event_time", ascending=False).head(latest)
     return json.loads(rows.to_json(orient="records", date_format="iso"))
 
 
