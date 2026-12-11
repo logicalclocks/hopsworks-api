@@ -1,6 +1,6 @@
 # Building a RAG agent system
 
-An agent system with `requirements.task: rag` (the help desk example) answers a
+An agent system with `requirements.problem.task: rag` (the help desk example) answers a
 user's question from documents the user uploads and from the user's recent
 events. It is built phase by phase like a batch or real-time system, with these
 phases, from the reference implementation in [rag_agent/](rag_agent/):

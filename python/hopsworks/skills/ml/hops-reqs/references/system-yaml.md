@@ -144,6 +144,7 @@ requirements:                         # owner: reqs
     prevalence: 0.26                  # positive rate; distinct from the baseline
     how_measured: held-out temporal test split, never used for selection
     secondary: [recall_at_500]
+    note: lift the call list over the current rule   # the user's words for the goal; a relative goal becomes `target` once its baseline is measured
   sla:                                # the inference agent's goal, keyed by system_type
     batch:    {rows_per_run: 5200, cadence: monthly, window: closed billing month, must_finish_by: 06:00 UTC}
     #   at: when an hourly, daily or weekly run fires (`:15`, `02:00`, `Mon 02:00`); the batch job's schedule uses it
@@ -235,6 +236,7 @@ training:                             # owner: train (the training agent); budge
     - {run_id: train-accept-1, commit: e04c7d2, bundle: runs/train-accept-1, execution: 1109, state: finished,
        model: {name: telco_churn_model, version: 1}, pr_auc_validation: 0.66, pr_auc_test: 0.65, met: true}
   model: {name: telco_churn_model, version: 1, framework: xgboost, commit: e04c7d2}   # the approved version inference reads; research versions never live under this name
+  #     files: [model.json]; note: free text. No other key: set.py refuses one it does not know
   retraining: {job: telco-churn-train, mode: retrain, schedule: {cron: "0 0 3 1 * ?"}, alert: ml-oncall,
                promote: register a new telco_churn_model version only when pr_auc_test >= 0.65 on the new split; else keep serving version 1 and alert}
   tests:

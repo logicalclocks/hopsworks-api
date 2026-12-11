@@ -29,6 +29,8 @@ Already known, no need to look again:
   ```
 
   Values are YAML: quote strings that contain `:` or `#`. `key+=value` appends to a list.
+  Write free text as one dotted key, `'training.model.note=fast, cheap'`, never inside a `{...}`
+  value, where YAML splits it at the comma. Use only the schema's keys: `set.py` refuses another.
 - Say one short line per recorded answer, nothing more.
 - Never ask for a password, token or key.
 

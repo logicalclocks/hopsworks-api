@@ -216,7 +216,7 @@ following "The requirements conversation" in `hops-reqs/SKILL.md`:
   `prediction_time`, `horizon`, `label_maturity`, `generalises_to`, and the business baseline;
 - the features to compute and where (`feature_pipeline`, `streaming`, `on_demand`), preferring
   features that already exist;
-- the target: a metric, a number and a direction, and how it is measured;
+- the target: a metric, a number and a direction, and how it is measured. A goal relative to a baseline ("5% below the current mean delay") becomes a number only from a measured baseline: record `targets.metric`, `targets.direction`, `targets.baseline` and the user's words in `targets.note`, keep an open question and `status: pending` until the baseline is measured, then write `targets.target` as that number. `set.py` refuses `met` while `targets` or `budget` lacks a field the template reads;
 - the rest of the SLA for the type (`window` and `must_finish_by` for batch, `error_rate_max` and
   `timeout_ms` for real-time);
 - `operations` (scheduled with cadence and window, or continuous; the alert receiver), the sizing
@@ -378,7 +378,7 @@ feature group for batch, which has no deployment, so a what-if score embeds the 
 the deployment for realtime; the entity, the consumers), and spawn **hops-dashboard-builder** (`action: create`,
 `program: <slug>/dashboards/<slug>.py`) or **hops-app-builder** (`action: create`, the source under
 `<slug>/app/`) with the prompt `/hops` gives them, so the program or source is committed with the
-system. Record `app`. On no, `app: {wanted: false, status: skipped}`.
+system. Record the top-level `app` block of `system.yaml` (never under `requirements`). On no, `app: {wanted: false, status: skipped}`.
 
 When `app.wanted` is recorded and `training` is satisfied, spawn the builder in the same turn as the
 **hops-infer-agent**, not after it: the app takes as long as an inference round's jobs, and the
