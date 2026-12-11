@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import re
 import sys
 from pathlib import Path
@@ -168,11 +169,16 @@ def _predict(llm=None):
         encode=lambda text, normalize_embeddings: [0.3, 0.4]
     )
     predict.llm = llm
+    # The lookups as the tools would run them, without LangChain.
+    predict.tools = {
+        "user_events": SimpleNamespace(invoke=lambda args: predict.read_events(**args)),
+        "retrieve": SimpleNamespace(invoke=lambda args: predict.search(**args)),
+    }
     return predict
 
 
 def _run(predict, **request):
-    state = {"trace": [], **request}
+    state = dict(request)
     for step in (predict.lookup_events, predict.retrieve, predict.answer):
         state.update(step(state))
     return state
@@ -208,7 +214,44 @@ def test_the_agent_reads_events_then_the_nearest_chunks_then_answers():
     assert system[0] == "system" and "Cite every document" in system[1]
     assert "returned headphones" in user[1] and "[returns.md p.1 ¶2]" in user[1]
     assert user[1].endswith("Question: Where is my refund?")
-    assert [t["step"] for t in state["trace"]] == ["events", "retrieve", "answer"]
+
+
+def test_the_answer_reads_the_conversation_and_the_memory_the_sdk_keeps():
+    captured = {}
+
+    class Llm:
+        def invoke(self, messages):
+            captured["messages"] = messages
+            return SimpleNamespace(content="Five days.")
+
+    _run(
+        _predict(Llm()),
+        user_id=7,
+        query="And how long does it take?",
+        k=1,
+        history=[
+            {"role": "user", "content": "I returned my headphones."},
+            {"role": "assistant", "content": "I see the return."},
+        ],
+        memory="\n\nWhat you know: prefers email.",
+    )
+    system, *history, user = captured["messages"]
+    assert system[1].endswith("What you know: prefers email.")
+    assert history == [
+        ("user", "I returned my headphones."),
+        ("assistant", "I see the return."),
+    ]
+    assert user[1].endswith("Question: And how long does it take?")
+
+
+def test_a_question_without_a_user_is_answered_from_the_documents_alone():
+    predict = _predict()
+    predict.tools["user_events"] = SimpleNamespace(
+        invoke=lambda args: pytest.fail("no events are read for an anonymous question")
+    )
+    state = _run(predict, user_id=None, query="How long is delivery?", k=2)
+    assert state["events"] == [] and len(state["sources"]) == 2
+    assert "not identified" in agent.context_prompt(state)
 
 
 def test_without_an_llm_the_agent_says_so_and_still_returns_the_context():
@@ -251,38 +294,171 @@ def test_a_small_corpus_answers_at_the_default_k():
     assert len(state["sources"]) == 1
 
 
-def test_a_request_needs_a_user_and_a_question():
-    predict = _predict()
-    assert predict.predict({"user_id": 7, "query": " "}) == {
-        "error": "send user_id and query"
+def test_a_turn_is_the_question_with_the_user_and_k_from_the_request_context():
+    pytest.importorskip("fastapi")
+    from hopsworks_agents.protocol import AgentError
+
+    assert agent.turn_inputs(" Where is my refund? ", {"user_id": 7, "k": "3"}) == {
+        "user_id": 7,
+        "query": "Where is my refund?",
+        "k": 3,
     }
-    ran = {}
-    predict.graph = SimpleNamespace(
-        invoke=lambda state: (
-            ran.setdefault("state", state)
-            | {"answer": "a", "sources": [], "events": []}
-        )
-    )
-    reply = predict.predict({"instances": [{"user_id": 7, "query": "hi"}]})
-    assert ran["state"]["k"] == agent.DEFAULT_K and reply["answer"] == "a"
+    # The chat panel sends no context: no user, the default k.
+    assert agent.turn_inputs("hi", {}) == {
+        "user_id": None,
+        "query": "hi",
+        "k": agent.DEFAULT_K,
+    }
+    assert agent.turn_inputs("hi", {"k": 5000})["k"] == agent.MAX_K
+    for text, context in ((" ", {}), ("hi", {"k": "many"})):
+        with pytest.raises(AgentError) as refused:
+            agent.turn_inputs(text, context)
+        assert refused.value.status_code == 400
 
 
-def test_the_agent_serves_the_predict_route_and_query(monkeypatch):
+class _Graph:
+    """What the handler reads of a compiled LangGraph: its event stream."""
+
+    def __init__(self, final, deltas=()):
+        self.final, self.deltas, self.inputs = final, deltas, None
+
+    async def astream_events(self, inputs, version):
+        assert version == "v2"
+        self.inputs = inputs
+        yield {"event": "on_tool_start", "name": "retrieve", "run_id": "t1", "data": {}}
+        yield {
+            "event": "on_tool_end",
+            "name": "retrieve",
+            "run_id": "t1",
+            "data": {"output": []},
+        }
+        # A node's end is not the graph's.
+        yield {
+            "event": "on_chain_end",
+            "name": "answer",
+            "parent_ids": ["root"],
+            "data": {"output": {"answer": "a node's partial state"}},
+        }
+        for delta in self.deltas:
+            yield {
+                "event": "on_chat_model_stream",
+                "data": {"chunk": SimpleNamespace(content=delta)},
+            }
+        yield {
+            "event": "on_chain_end",
+            "name": "LangGraph",
+            "parent_ids": [],
+            "data": {"output": self.final},
+        }
+
+
+_SOURCE = {
+    "chunk_id": "c1",
+    "doc_name": "returns.md",
+    "path": "/Projects/p/r/returns.md",
+    "url": "/p/1/f",
+    "page": 1,
+    "offset": 2,
+    "text": "Refunds take 5 days.",
+    "score": 0.9,
+}
+
+
+def _chat(client, text, **extra):
+    message = {"role": "user", "content": [{"type": "text", "text": text}]}
+    return client.post("/v1/chat", json={"message": message, **extra})
+
+
+def test_the_agent_is_served_by_the_agent_sdk(monkeypatch):
     pytest.importorskip("fastapi")
     from starlette.testclient import TestClient
 
-    served = SimpleNamespace(predict=lambda body: {"echo": body})
-    client = TestClient(agent.build_app(served))
-    assert client.get("/").json() == {"status": "ok"}
-    body = {"user_id": 7, "query": "hi"}
-    assert client.post("/predict", json=body).json() == {"echo": body}
-    assert client.post("/query", json=body).json() == {"echo": body}
-    for path in (
-        "/v1/models/helpdeskagent:predict",
-        "/v1/models/helpdeskagent%3Apredict",
-    ):
-        assert client.post(path, json=body).json() == {"echo": body}, path
-    assert client.post("/v1/models/helpdeskagent", json=body).status_code == 404
+    monkeypatch.delenv("AGENT_MEMORY_CONFIG", raising=False)
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", raising=False)
+    graph = _Graph(
+        {
+            "answer": "Five days [returns.md p.1 ¶2].",
+            "sources": [_SOURCE],
+            "events": [{"event_type": "returned"}],
+        },
+        deltas=["Five days ", "[returns.md p.1 ¶2]."],
+    )
+    client = TestClient(agent.build_app(SimpleNamespace(graph=graph)))
+
+    manifest = client.get("/.well-known/hopsworks-agent.json").json()
+    assert manifest["agent"]["framework"] == "langgraph"
+    assert manifest["endpoints"]["chat"] == "/v1/chat"
+    assert client.get("/health").status_code == 200
+
+    reply = _chat(client, "Where is my refund?", context={"user_id": 7, "k": 3}).json()
+    assert graph.inputs == {
+        "user_id": 7,
+        "query": "Where is my refund?",
+        "k": 3,
+        "history": [],
+        "memory": "",
+    }
+    assert reply["message"]["content"][0]["text"] == "Five days [returns.md p.1 ¶2]."
+    # The passages are the reply's citations, without the chunk id.
+    assert reply["citations"] == [{key: _SOURCE[key] for key in agent.SOURCE_FIELDS}]
+    assert reply["metadata"]["events"] == [{"event_type": "returned"}]
+    assert reply["metadata"]["user_id"] == 7 and reply["metadata"]["k"] == 3
+    assert reply["conversation_id"]
+
+    assert _chat(client, " ").status_code == 400
+
+
+def test_an_answer_no_model_streamed_is_still_the_reply(monkeypatch):
+    pytest.importorskip("fastapi")
+    from starlette.testclient import TestClient
+
+    monkeypatch.delenv("AGENT_MEMORY_CONFIG", raising=False)
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", raising=False)
+    graph = _Graph({"answer": "No LLM is configured.", "sources": [], "events": []})
+    client = TestClient(agent.build_app(SimpleNamespace(graph=graph)))
+    reply = _chat(client, "hi").json()
+    assert reply["message"]["content"][0]["text"] == "No LLM is configured."
+    assert reply["metadata"]["user_id"] is None
+
+
+def test_the_real_graph_runs_the_three_steps_and_streams_the_answer(monkeypatch):
+    pytest.importorskip("fastapi")
+    pytest.importorskip("langgraph")
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import AIMessage
+    from starlette.testclient import TestClient
+
+    monkeypatch.delenv("AGENT_MEMORY_CONFIG", raising=False)
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", raising=False)
+    predict = _predict(
+        GenericFakeChatModel(messages=iter([AIMessage(content="Five days, by email.")]))
+    )
+    predict.tools = predict._tools()
+    predict.graph = predict._graph()
+    app = agent.build_app(predict)
+    client = TestClient(app)
+
+    nodes = {node["id"] for node in client.get("/v1/graph").json()["nodes"]}
+    assert {"events", "retrieve", "answer"} <= nodes
+
+    reply = _chat(client, "Where is my refund?", context={"user_id": 7, "k": 1}).json()
+    assert reply["message"]["content"][0]["text"] == "Five days, by email."
+    assert [c["doc_name"] for c in reply["citations"]] == ["returns.md"]
+    assert [e["event_type"] for e in reply["metadata"]["events"]] == [
+        "returned",
+        "bought",
+    ]
+    # Each lookup is a tool call, so it is traced and shown as a chip.
+    assert {e["name"] for e in reply["metadata"]["tool_events"]} == {
+        "user_events",
+        "retrieve",
+    }
+
+
+def test_the_deployment_sdk_reads_the_framework_and_the_chat_contract_from_the_source():
+    from hsml import model_serving
+
+    assert model_serving._detect_agent_app(str(RAG / "agent.py")) == (True, "langgraph")
 
 
 # endregion
@@ -290,18 +466,10 @@ def test_the_agent_serves_the_predict_route_and_query(monkeypatch):
 # region The app
 
 
-def test_the_app_lists_users_and_forwards_a_question_to_the_agent(monkeypatch):
-    pytest.importorskip("fastapi")
+def _app_client(monkeypatch, agent_serving):
     from starlette.testclient import TestClient
 
     app = _load(RAG / "app" / "app.py", "rag_app_under_test")
-    sent = {}
-
-    class Deployment:
-        def predict(self, data):
-            sent["data"] = data
-            return {"predictions": {"answer": "ok", "sources": [], "events": []}}
-
     fg = SimpleNamespace(
         select=lambda cols: SimpleNamespace(
             read=lambda dataframe_type: pd.DataFrame({"user_id": [3, 1, 3]})
@@ -311,25 +479,114 @@ def test_the_app_lists_users_and_forwards_a_question_to_the_agent(monkeypatch):
         get_feature_store=lambda: SimpleNamespace(
             get_feature_group=lambda n, version: fg
         ),
-        get_model_serving=lambda: SimpleNamespace(
-            get_deployment=lambda n: Deployment()
-        ),
+        get_agent_serving=lambda: agent_serving,
     )
     monkeypatch.setattr(app, "_project", lambda: project)
-    client = TestClient(app.app)
+    return TestClient(app.app)
+
+
+def _sse_events(body: str) -> list[dict]:
+    return [
+        json.loads(block.removeprefix("data: "))
+        for block in body.split("\n\n")
+        if block.startswith("data: ")
+    ]
+
+
+_RUN = [
+    {"type": "TOOL_CALL_START", "toolCallId": "t1", "toolCallName": "retrieve"},
+    {"type": "TEXT_MESSAGE_CONTENT", "messageId": "m1", "delta": "Five days."},
+    {
+        "type": "RUN_FINISHED",
+        "threadId": "thread_1",
+        "runId": "run_1",
+        "result": {
+            "hopsworks": {
+                "citations": [{"doc_name": "returns.md"}],
+                "metadata": {"events": [{"event_type": "returned"}]},
+            }
+        },
+    },
+]
+
+
+def test_the_app_lists_users_and_runs_a_question_on_the_agent_over_ag_ui(monkeypatch):
+    pytest.importorskip("fastapi")
+    sent = {}
+
+    class Agent:
+        def chat_stream(self, text, **kwargs):
+            sent["text"], sent["kwargs"] = text, kwargs
+            return SimpleNamespace(
+                events=lambda: iter(SimpleNamespace(raw=event) for event in _RUN)
+            )
+
+    client = _app_client(monkeypatch, SimpleNamespace(get_agent=lambda n: Agent()))
     assert client.get("/api/users").json() == [1, 3]
-    reply = client.post("/api/ask", json={"user_id": 3, "query": "refund?"})
-    assert reply.json()["answer"] == "ok"
-    assert sent["data"] == {"instances": [{"user_id": 3, "query": "refund?", "k": 25}]}
-    assert client.post("/api/ask", json={"user_id": 3, "query": ""}).status_code == 422
+    reply = client.post("/api/run", json={"user_id": 3, "query": "refund?"})
+    assert reply.headers["content-type"].startswith("text/event-stream")
+    # The agent's AG-UI events reach the page as they are.
+    assert _sse_events(reply.text) == _RUN
+    # A run of that customer: the subject keys the agent's memory, the context its lookups.
+    assert sent["text"] == "refund?"
+    assert sent["kwargs"] == {
+        "conversation_id": None,
+        "subject": "3",
+        "context": {"user_id": 3, "k": 25},
+    }
+    client.post(
+        "/api/run", json={"user_id": 3, "query": "and?", "thread_id": "thread_1"}
+    )
+    assert sent["kwargs"]["conversation_id"] == "thread_1"
+    assert client.post("/api/run", json={"user_id": 3, "query": ""}).status_code == 422
     page = client.get("/")
     assert page.status_code == 200 and "static/app.js" in page.text
+
+
+def test_the_app_reports_a_failed_run_as_an_ag_ui_error(monkeypatch):
+    pytest.importorskip("fastapi")
+
+    class Agent:
+        def chat_stream(self, text, **kwargs):
+            def events():
+                yield SimpleNamespace(raw=_RUN[1])
+                raise RuntimeError("the model refused")
+
+            return SimpleNamespace(events=events)
+
+    client = _app_client(monkeypatch, SimpleNamespace(get_agent=lambda n: Agent()))
+    events = _sse_events(
+        client.post("/api/run", json={"user_id": 3, "query": "refund?"}).text
+    )
+    assert events[0] == _RUN[1]
+    assert events[-1]["type"] == "RUN_ERROR"
+    assert "the model refused" in events[-1]["message"]
+
+    absent = _app_client(monkeypatch, SimpleNamespace(get_agent=lambda n: None))
+    refused = absent.post("/api/run", json={"user_id": 3, "query": "refund?"})
+    assert refused.status_code == 503 and "not deployed" in refused.json()["detail"]
+
+
+def test_the_page_reads_the_ag_ui_events_the_app_relays():
+    script = (RAG / "app" / "static" / "app.js").read_text(encoding="utf-8")
+    for event in (
+        "TOOL_CALL_START",
+        "TEXT_MESSAGE_CONTENT",
+        "RUN_FINISHED",
+        "RUN_ERROR",
+    ):
+        assert f'"{event}"' in script, event
+    # The lookups the page names are the agent's tools.
+    for tool in re.findall(r"^  (\w+): \"", script, flags=re.MULTILINE):
+        assert f'name="{tool}"' in (RAG / "agent.py").read_text(encoding="utf-8")
 
 
 def test_the_app_uses_only_relative_urls():
     script = (RAG / "app" / "static" / "app.js").read_text(encoding="utf-8")
     page = (RAG / "app" / "static" / "index.html").read_text(encoding="utf-8")
-    for url in re.findall(r"request\(\s*[`\"']([^`\"']+)", script):
+    urls = re.findall(r"(?:request|stream)\(\s*[`\"']([^`\"']+)", script)
+    assert set(urls) == {"api/users", "api/run"}
+    for url in urls:
         assert not url.startswith(("/", "http")), url
     for url in re.findall(r'(?:src|href)="([^"]+)"', page):
         assert not url.startswith(("/", "http")), url

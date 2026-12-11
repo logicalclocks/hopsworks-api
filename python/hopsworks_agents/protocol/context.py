@@ -163,6 +163,12 @@ class HandlerContext:
         #: Spans the automatic emitter opened and then found to be the handler's
         #: after all, so its closing event is dropped with its opening one.
         self._auto_suppressed: set[str] = set()
+        #: Set by a framework stream helper (`stream_langchain`, `stream_llamaindex`),
+        #: which reports every tool call of the turn from the framework's own events.
+        #: The automatic emitter then leaves tool spans alone from the first call on:
+        #: a tool's span opens before the helper has read the call's start event, so
+        #: the tool's name is not yet among the handler's when its first span opens.
+        self._handler_reports_tools = False
         # set by the LLM-span detector when a model call is traced during this
         # turn: what says whether the turn's own usage figure is the only one
         # a reader of these spans will find
@@ -980,6 +986,7 @@ class HandlerContext:
         running / done / failed events keyed by the tool's ``run_id`` so start
         and end collapse into one chip.
         """
+        self._handler_reports_tools = True
         async for event in events:
             kind = event.get("event")
             if kind == "on_chat_model_stream":
@@ -1032,6 +1039,7 @@ class HandlerContext:
         deltas, ``ToolCall`` / ``ToolCallResult`` → running / done, keyed by
         ``tool_id``) so it works across LlamaIndex versions.
         """
+        self._handler_reports_tools = True
         async for event in handler.stream_events():
             cls = type(event).__name__
             if cls == "AgentStream":

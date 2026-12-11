@@ -172,8 +172,12 @@ def install_auto_tool_events(tracer_provider: Any) -> bool:
                 return
             span_id = format(span.get_span_context().span_id, "016x")
             name = _tool_name(span, kind)
-            if name in ctx._handler_emitted:
-                # The handler reports this tool itself. Emitting here as well gave
+            if name in ctx._handler_emitted or (
+                kind == "TOOL" and ctx._handler_reports_tools
+            ):
+                # The handler reports this tool itself: by name, or because a framework
+                # stream helper reports every tool call of the turn, including the
+                # first, whose span opens before the helper reads the call's start. Emitting here as well gave
                 # two chips for one call under two id spaces -- the framework's call
                 # id and this span id -- one of them closing under the event's name
                 # rather than the tool's.

@@ -2,10 +2,19 @@
 """Help desk.
 
 A support chat over the help desk agent. A person picks a user id from the ones
-that have events, writes a question and presses Send; the app sends the user id
-and the question to the agent deployment and shows its answer, the document
-passages it cited (name, page, paragraph, a link to the document) and the
-user's recent events it read.
+that have events, writes a question and presses Send; the app runs the question
+on the agent deployment as an AG-UI run of that user and shows the answer as it
+is written, the document passages it cited (name, page, paragraph, a link to the
+document) and the user's recent events it read.
+Questions asked for the same user continue one conversation (an AG-UI thread),
+so the agent's memory holds what was said before.
+
+The app speaks AG-UI, the protocol the agent serves: `POST api/run` starts a run
+(`agent.chat_stream`, the agent's `/v1/run`) and relays the agent's AG-UI events
+to the page as server-sent events, unchanged: `TEXT_MESSAGE_CONTENT` carries the
+answer's text, `TOOL_CALL_START` each lookup the agent makes, and `RUN_FINISHED`
+the thread id, the citations and the events read. The agent's credential stays
+in the app; the page never sees it.
 
 A custom Hopsworks app: one process serving a JSON API under /api and a static
 JavaScript UI, bound to 0.0.0.0:$APP_PORT, with /health for the readiness probe.
@@ -15,12 +24,14 @@ The UI calls the API with relative URLs, so the Hopsworks proxy mount
 
 from __future__ import annotations
 
+import json
 import os
+import threading
 from functools import lru_cache
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -32,12 +43,22 @@ app = FastAPI(title="Help desk", docs_url=None, redoc_url=None)
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
 
+_login = threading.Lock()
+
+
 @lru_cache(maxsize=1)
-def _project():
-    # Deferred so the app starts and answers /health before the SDK connects.
+def _connect():
     import hopsworks
 
     return hopsworks.login()
+
+
+def _project():
+    # Deferred so the app starts and answers /health before the SDK connects.
+    # One login at a time: two first requests arriving together would each log in,
+    # and the second login closes the connection the first is still using.
+    with _login:
+        return _connect()
 
 
 class Question(BaseModel):
@@ -46,11 +67,13 @@ class Question(BaseModel):
     user_id: int
     query: str = Field(min_length=1, max_length=2000)
     k: int = Field(default=25, ge=1, le=100)
+    # The AG-UI thread an earlier run for this user belongs to; a new one when absent.
+    thread_id: str | None = Field(default=None, max_length=200)
 
 
 @app.get("/health")
 def health() -> dict:
-    """Readiness: the process serves; the agent is checked by /api/ask."""
+    """Readiness: the process serves; the agent is checked by /api/run."""
     return {"status": "ok"}
 
 
@@ -69,19 +92,41 @@ def users() -> list[int]:
     return sorted(int(i) for i in ids.unique())
 
 
-@app.post("/api/ask")
-def ask(question: Question) -> dict:
-    """The agent's answer to one question from one user."""
-    deployment = _project().get_model_serving().get_deployment(AGENT)
-    if deployment is None:
-        raise HTTPException(status_code=503, detail=f"the agent {AGENT} is not deployed")
+def _sse(event: dict) -> str:
+    """One AG-UI event as a server-sent event."""
+    return f"data: {json.dumps(event, default=str)}\n\n"
+
+
+def _run(agent, question: Question):
+    """The AG-UI events of one run on the agent, as server-sent events."""
     try:
-        # The SDK sends KServe's v1 shape; the agent takes the first instance.
-        reply = deployment.predict(data={"instances": [question.model_dump()]})
+        stream = agent.chat_stream(
+            question.query,
+            conversation_id=question.thread_id,
+            # Who the customer is: keys the agent's per-user memory and labels its traces.
+            subject=str(question.user_id),
+            # What the agent reads beside the message: whose events, and how many passages.
+            context={"user_id": question.user_id, "k": question.k},
+        )
+        for frame in stream.events():
+            yield _sse(frame.raw)  # the agent's own AG-UI event
     except Exception as exc:  # noqa: BLE001 - shown to the user as the agent's error
-        raise HTTPException(status_code=502, detail=f"the agent failed: {exc}") from exc
-    # A KServe v1 reply wraps the result in `predictions`.
-    return reply.get("predictions", reply) if isinstance(reply, dict) else reply
+        # The agent's RUN_ERROR, or a failure to reach it, in the same AG-UI shape.
+        yield _sse({"type": "RUN_ERROR", "message": f"the agent failed: {exc}"})
+
+
+@app.post("/api/run")
+def run(question: Question) -> StreamingResponse:
+    """One question from one user as an AG-UI run on the agent, streamed."""
+    agent = _project().get_agent_serving().get_agent(AGENT)
+    if agent is None:
+        raise HTTPException(status_code=503, detail=f"the agent {AGENT} is not deployed")
+    return StreamingResponse(
+        _run(agent, question),
+        media_type="text/event-stream",
+        # Not cached and not buffered on the way, so the answer arrives as it is written.
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 if __name__ == "__main__":

@@ -5188,6 +5188,52 @@ class TestOneChipPerToolCall:
             ("call_1", "identify", "done"),
         ]
 
+    def test_a_stream_helper_reports_a_tools_first_call_once(self):
+        # A framework opens a tool's span when the call starts, and the stream
+        # helper reads the call's start event only afterwards. Suppressed by the
+        # tool's name alone, the first call of each tool in a turn was reported
+        # twice: once from its span, once from the helper.
+        app = self._traced_app()
+
+        async def chat(request):
+            from hopsworks_agents.protocol.autoevents import current_context
+
+            handler_ctx = current_context.get(None)
+            tracer = app.tracer_provider.get_tracer("framework")
+
+            async def framework_events():
+                for kind in ("TOOL", "RETRIEVER"):
+                    with tracer.start_as_current_span(
+                        "lookup" if kind == "TOOL" else "index",
+                        attributes={"openinference.span.kind": kind},
+                    ):
+                        if kind == "TOOL":
+                            yield {
+                                "event": "on_tool_start",
+                                "name": "lookup",
+                                "run_id": "call_1",
+                            }
+                            yield {
+                                "event": "on_tool_end",
+                                "name": "lookup",
+                                "run_id": "call_1",
+                                "data": {"output": "found"},
+                            }
+
+            async for _ in handler_ctx.stream_langchain(framework_events()):
+                pass
+            return AgentResponse.text(text="ok")
+
+        events = self._events(app, chat)
+        tool_span, retriever_span = (
+            [(e.get("id") == "call_1", e["status"]) for e in events[:2]],
+            [(e.get("id") == "call_1", e["status"]) for e in events[2:]],
+        )
+        # The tool call once, under the framework's call id.
+        assert tool_span == [(True, "running"), (True, "done")]
+        # A retriever span is not a tool call the helper reports, so it still is.
+        assert retriever_span == [(False, "running"), (False, "done")]
+
     def test_a_tool_the_handler_never_claims_is_still_reported(self):
         app = self._traced_app()
 

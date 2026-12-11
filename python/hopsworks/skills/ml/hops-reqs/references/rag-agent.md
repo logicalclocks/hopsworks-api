@@ -11,7 +11,7 @@ phases, from the reference implementation in [rag_agent/](rag_agent/):
 | `data` | the events feature group, online | hops-synthetic-data |
 | `features` | the chunk embedding feature group with its vector index, and the ingestion job | `rag_agent/ingest_docs.py` |
 | `train` | the embedding model, downloaded from Hugging Face into the Model Registry; nothing is trained | `rag_agent/register_embedder.py` |
-| `infer` | the LangGraph agent deployment | `rag_agent/agent.py` |
+| `infer` | the agent deployment: a LangGraph workflow served with the Hopsworks agent SDK (`AgentApp`) | `rag_agent/agent.py` |
 | `app` | the JavaScript chat UI | `rag_agent/app/` |
 
 Names come from `system.yaml`; the reference files carry the help desk
@@ -58,19 +58,23 @@ materialized and an online read for one user returns rows.
 ## The environments
 
 Two, because Hopsworks runs jobs only in an environment built from a feature or
-training pipeline base, and serves deployments from an inference base. Both
-install the same `requirements.txt`, so documents and questions are embedded by
-the same library versions:
+training pipeline base, and an agent built on the Hopsworks agent SDK is served
+from `python-agent-pipeline`, the one base that ships the SDK
+(`hopsworks_agents.protocol` with its extras), LangGraph and the tracing
+instrumentation. Never clone the agent's environment from an inference base
+(`torch-inference-pipeline`): `AgentApp` does not import there. Both requirements
+files pin the same sentence-transformers, so documents and questions are embedded
+by the same library version:
 
 ```bash
 hops env clone <slug>-jobs-env --from torch-training-pipeline     # ingestion and registration jobs
 hops env install <slug>-jobs-env -f requirements.txt
-hops env clone <slug>-agent-env --from torch-inference-pipeline   # the agent deployment
-hops env install <slug>-agent-env -f requirements.txt
+hops env clone <slug>-agent-env --from python-agent-pipeline      # the agent deployment
+hops env install <slug>-agent-env -f agent-requirements.txt
 ```
 
-`requirements.txt` is `rag_agent/requirements.txt`, copied into the system. The
-app runs in `python-agent-pipeline`, which ships FastAPI.
+They are `rag_agent/requirements.txt` and `rag_agent/agent-requirements.txt`,
+copied into the system. The app runs in `python-agent-pipeline` itself.
 
 ## train: the embedding model
 
@@ -103,32 +107,74 @@ question.
 
 ## infer: the agent
 
-`agent.py` is a LangGraph workflow with three nodes in a fixed order: `events`
+`agent.py` is built on the Hopsworks agent SDK, as **hops-agent-deployment** says
+every agent is: load that skill before changing it. `AgentApp`
+(`hopsworks_agents.protocol`) is the server, so the deployment is chat-ready in
+the Hopsworks UI, speaks AG-UI (`/v1/run`, `/v1/chat`) and A2A, is traced without
+tracing code, has managed memory, and can be evaluated (**hops-agent-evals**).
+Never replace it with a hand-written FastAPI server or `/predict` routes, and
+keep `AgentApp(framework="langgraph")` a string literal: the deployment reads it.
+
+The agent is a LangGraph workflow with three nodes in a fixed order: `events`
 (the user's 20 most recent events, online), `retrieve` (the query embedded and
 the `k` nearest chunks from the vector index, `k` 25 by default and per request),
 and `answer` (both in the LLM's context window, with the passages cited as
-`[doc_name p.page ¶offset]`). The file is the server: it serves `POST /predict`
-and KServe's `POST /v1/models/<name>:predict` on port 8080, and builds the graph
-before listening, so the deployment is ready only when it can answer. torch and
-the embedder need 3 GB; the 1 GB default is OOM-killed. Deploy it as an agent:
+`[doc_name p.page ¶offset]`). The two lookups are LangChain tools the workflow
+calls itself, so each is a TOOL span in the trace and a progress chip in the
+chat. The `answer` step also reads the conversation from the SDK's memory
+(`ctx.ahistory()`, `ctx.asystem_context()`), so a follow-up question is
+understood; the code builds no store and no checkpointer. The graph is built
+before the server listens, so the deployment is ready only when it can answer.
+torch and the embedder need 3 GB; the 1 GB default is OOM-killed. Deploy it as an agent:
 
 ```bash
-hops agent create src/<slug_pkg>/agent.py --name <inference.agent.deployment> --environment <slug>-agent-env --memory 3072
+hops agent create src/<slug_pkg>/agent.py --name <inference.agent.deployment> --environment <slug>-agent-env \
+  --framework langgraph --chat-contract hopsworks --memory 3072
 hops agent start <inference.agent.deployment>
-hops agent query <inference.agent.deployment> --data '{"instances": [{"user_id": 17, "query": "Where is my refund?"}]}'
+hops agent info <inference.agent.deployment>     # Framework: langgraph, Chat contract: hopsworks
+hops agent query <inference.agent.deployment> --data '{"prompt": "Where is my refund?", "subject": "17", "context": {"user_id": 17}}'
 ```
 
-The request is `{user_id, query, k}`, wrapped in `instances` as KServe's predict route takes it; the reply is `{answer, sources: [{doc_name,
-url, path, page, offset, score, text}], events, trace}`, where `trace` holds
-every step's inputs and outputs. `measured` gets one line per benchmark run: the
-p99 over 50 questions of the sample set against `requirements.sla.agent`.
-`met` when the query returns sources and events, and an answer when the LLM is
-configured.
+`--memory` is the pod's memory limit. The agent's memory policy is the default
+one `hops agent create` gives an `AgentApp` agent: the conversation and long-term
+memory on, and no summarizer, because the agent's LLM is at an endpoint of its
+own (`LLM_URL`). To fold older turns into a summary with that same LLM, deploy
+from Python with `deploy_agent(..., memory=DeploymentMemoryConfig(summarize={"provider": "openai", "base_url": ..., "model": ...}))`.
+Tracing is on for a new agent; set the token prices of `LLM_MODEL` when they are
+known, or cost reads zero (**hops-agent-deployment**, "Price the turns").
+
+A request is a chat turn: the message is the question, and the request context
+carries `user_id` (whose events are read) and optionally `k`. `subject` is who
+the customer is, which keys the agent's per-user memory and labels its traces;
+the app sends the user id. Without `user_id`, as from the Hopsworks chat panel,
+the agent answers from the documents alone. The reply is the answer, with the
+passages as `citations` (`doc_name, url, path, page, offset, score, text`) and
+the events read in `metadata.events`. From Python:
+
+```python
+agent = project.get_agent_serving().get_agent("<inference.agent.deployment>")
+reply = agent.chat("Where is my refund?", subject="17", context={"user_id": 17, "k": 25})
+reply.text, reply.citations, reply.metadata["events"], reply.trace_id
+agent.chat("And how long does it take?", conversation_id=reply.conversation_id, subject="17", context={"user_id": 17})
+```
+
+`measured` gets one line per benchmark run: the p99 over 50 questions of the
+sample set, each sent with `agent.chat`, against `requirements.sla.agent`.
+`met` when `agent.manifest()` answers (the agent is served by the SDK), a chat
+turn returns citations and events, and an answer when the LLM is configured.
 
 ## app: the chat
 
 Copy `rag_agent/app/` to `<slug>/app/` and deploy it as **hops-app** says, in
 `python-agent-pipeline`: a user id picker (the users with events), the question
-and Send, which posts `{user_id, query}` to `/api/ask`; the app calls the agent
-deployment and shows the answer, the cited passages with a link to each
-document, and the events the agent read.
+and Send. The app speaks AG-UI, the protocol the agent serves: Send posts
+`{user_id, query, thread_id}` to `api/run`, the app starts a run on the agent
+with `agent.chat_stream` (the agent's `/v1/run`; the user id as the subject and in
+the context, one thread per user) and relays the agent's AG-UI events to the page
+as server-sent events, unchanged. The page writes the answer as its
+`TEXT_MESSAGE_CONTENT` deltas arrive, names each lookup from `TOOL_CALL_START`,
+and reads the cited passages (with a link to each document), the events the agent
+read and the thread id from `RUN_FINISHED`; a `RUN_ERROR` is shown as the error.
+Keep it on AG-UI: never call the agent through `predict` or a route of its own.
+For a plain chat page with no user picker, write nothing:
+`agent.create_chat_app()` (**hops-agent-chat**).
