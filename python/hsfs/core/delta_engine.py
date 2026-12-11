@@ -2254,11 +2254,10 @@ class DeltaEngine:
                     "Delta Lake (deltalake) is required to read commit metadata. "
                     "Install 'hops-deltalake' to enable Delta RS features."
                 ) from e
-            # delta-rs DeltaTable (returns list[dict])
             fg_source_table = DeltaRsTable(
                 base_path, storage_options=storage_options or {}
             )
-            history_records = fg_source_table.history()
+            history_records = list(fg_source_table.history())
             _logger.debug(f"history_records for {base_path}: {history_records}")
             table_size = DeltaEngine._table_size(
                 lambda: sum(
