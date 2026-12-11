@@ -380,6 +380,7 @@ helpdesk-example:
       sdk: hopsworks_agents
       chat_contract: hopsworks
       environment_base: python-agent-pipeline
+      memory: {working: true, short_term: true, semantic: true, episodic: true}
       request: {message: the question, context: {user_id: int, k: 25}}
       steps: [events, retrieve, answer]
     status: pending

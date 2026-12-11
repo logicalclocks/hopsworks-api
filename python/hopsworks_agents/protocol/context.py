@@ -34,6 +34,106 @@ if TYPE_CHECKING:
     from .models import ChatRequest, ResumeAnswer
 
 
+log = logging.getLogger(__name__)
+
+
+class _HelperCalls:
+    """Pairs what a framework stream helper reports with what the tracing spans show.
+
+    A helper (`stream_langchain`, `stream_llamaindex`) reports the tool calls the
+    framework announces in its event stream. With tracing on, the framework's
+    instrumentation opens a span for the same calls, which the automatic emitter
+    would report a second time, as another chip under the span's id.
+
+    The two cannot be paired when either happens. A span opens, and often closes,
+    before the helper has read the call's start from the stream, and an
+    instrumentation may say that a span is a tool only when it closes. So while a
+    helper is reading, a tool span is held until it closes, and paired then with a
+    call of the same name the helper reported, in whichever order the two arrive.
+    A paired span is dropped. A span no call claimed is another tool, traced on its
+    own, and is reported when the helper stops reading.
+
+    Outside a helper nothing is held: a tool traced before the helper starts or
+    after it ends is reported as its span opens and closes.
+    """
+
+    def __init__(self, ctx: HandlerContext):
+        self._ctx = ctx
+        self._lock = threading.Lock()
+        self._reading = 0
+        #: Calls the helper reported whose span has not closed yet, by tool name.
+        self._unpaired_calls: dict[str, int] = {}
+        #: Closed spans no reported call has claimed yet: what to emit for each.
+        self._unpaired_spans: list[dict[str, Any]] = []
+
+    def __enter__(self) -> None:
+        with self._lock:
+            self._reading += 1
+
+    def __exit__(self, *_exc: object) -> None:
+        with self._lock:
+            self._reading -= 1
+            if self._reading:
+                return
+            spans, self._unpaired_spans = self._unpaired_spans, []
+            self._unpaired_calls.clear()
+        for span in spans:
+            self._emit(span)
+
+    @property
+    def _active(self) -> bool:
+        """Whether a helper is reading, so tool spans are held."""
+        return self._reading > 0
+
+    def _reported(self, name: str) -> None:
+        """The helper reported a call of this tool: claim its span, closed or not."""
+        with self._lock:
+            if not self._reading:
+                return
+            for index, span in enumerate(self._unpaired_spans):
+                if span["name"] == name:
+                    del self._unpaired_spans[index]
+                    return
+            self._unpaired_calls[name] = self._unpaired_calls.get(name, 0) + 1
+
+    def _closed(self, span: dict[str, Any]) -> bool:
+        """A tool span closed while a helper may be reading; False when it is not, and the caller reports it."""
+        with self._lock:
+            if not self._reading:
+                return False
+            claimed = self._unpaired_calls.get(span["name"], 0)
+            if claimed:
+                self._unpaired_calls[span["name"]] = claimed - 1
+            else:
+                self._unpaired_spans.append(span)
+            return True
+
+    def _emit(self, span: dict[str, Any]) -> None:
+        """Report a span nobody claimed, whole: it ran and ended while it was held."""
+        try:
+            self._ctx._emit_sync(
+                span["name"],
+                "running",
+                None,
+                None,
+                span["id"],
+                kind="tool",
+                args=span.get("args"),
+            )
+            self._ctx._emit_sync(
+                span["name"],
+                span["status"],
+                span.get("message"),
+                None,
+                span["id"],
+                kind="tool",
+                args=span.get("args"),
+                result=span.get("result"),
+            )
+        except Exception:  # noqa: BLE001 -- progress events never fail a turn
+            log.debug("could not report a held tool span", exc_info=True)
+
+
 class HandlerContext:
     def __init__(
         self,
@@ -163,12 +263,11 @@ class HandlerContext:
         #: Spans the automatic emitter opened and then found to be the handler's
         #: after all, so its closing event is dropped with its opening one.
         self._auto_suppressed: set[str] = set()
-        #: Set by a framework stream helper (`stream_langchain`, `stream_llamaindex`),
-        #: which reports every tool call of the turn from the framework's own events.
-        #: The automatic emitter then leaves tool spans alone from the first call on:
-        #: a tool's span opens before the helper has read the call's start event, so
-        #: the tool's name is not yet among the handler's when its first span opens.
-        self._handler_reports_tools = False
+        #: Spans the automatic emitter sent a "running" event for, whose close it owes.
+        self._auto_opened: set[str] = set()
+        #: Pairs the tool calls a framework stream helper reports with the tool spans
+        #: the automatic emitter sees, while a helper is reading; see _HelperCalls.
+        self._helper_calls = _HelperCalls(self)
         # set by the LLM-span detector when a model call is traced during this
         # turn: what says whether the turn's own usage figure is the only one
         # a reader of these spans will find
@@ -930,10 +1029,12 @@ class HandlerContext:
     ) -> None:
         """Report a tool call the handler's framework made, as an AG-UI tool call.
 
-        For the framework stream helpers, which see the call itself. Like
-        ``emit_event`` it keeps the automatic emitter off the tool.
+        For the framework stream helpers, which see the call itself. The call's
+        own span is kept from the automatic emitter, which would report it a
+        second time; see _HelperCalls.
         """
-        self._handler_emitted.add(name)
+        if status == "running":
+            self._helper_calls._reported(name)
         self._emit_sync(
             name, status, message, None, event_id, kind="tool", args=args, result=result
         )
@@ -986,44 +1087,44 @@ class HandlerContext:
         running / done / failed events keyed by the tool's ``run_id`` so start
         and end collapse into one chip.
         """
-        self._handler_reports_tools = True
-        async for event in events:
-            kind = event.get("event")
-            if kind == "on_chat_model_stream":
-                chunk = (event.get("data") or {}).get("chunk")
-                content = getattr(chunk, "content", None)
-                if isinstance(content, str):
-                    if content:
-                        yield content
-                elif isinstance(content, list):
-                    for block in content:
-                        if isinstance(block, dict) and block.get("type") == "text":
-                            text = block.get("text", "")
-                            if text:
-                                yield text
-            elif kind == "on_tool_start":
-                await self._emit_tool_call(
-                    event.get("name", "tool"),
-                    "running",
-                    event.get("run_id"),
-                    args=(event.get("data") or {}).get("input") or None,
-                )
-            elif kind == "on_tool_end":
-                output = (event.get("data") or {}).get("output")
-                await self._emit_tool_call(
-                    event.get("name", "tool"),
-                    "done",
-                    event.get("run_id"),
-                    result=getattr(output, "content", output),
-                )
-            elif kind == "on_tool_error":
-                err = (event.get("data") or {}).get("error")
-                await self._emit_tool_call(
-                    event.get("name", "tool"),
-                    "failed",
-                    event.get("run_id"),
-                    message=str(err) if err else None,
-                )
+        with self._helper_calls:
+            async for event in events:
+                kind = event.get("event")
+                if kind == "on_chat_model_stream":
+                    chunk = (event.get("data") or {}).get("chunk")
+                    content = getattr(chunk, "content", None)
+                    if isinstance(content, str):
+                        if content:
+                            yield content
+                    elif isinstance(content, list):
+                        for block in content:
+                            if isinstance(block, dict) and block.get("type") == "text":
+                                text = block.get("text", "")
+                                if text:
+                                    yield text
+                elif kind == "on_tool_start":
+                    await self._emit_tool_call(
+                        event.get("name", "tool"),
+                        "running",
+                        event.get("run_id"),
+                        args=(event.get("data") or {}).get("input") or None,
+                    )
+                elif kind == "on_tool_end":
+                    output = (event.get("data") or {}).get("output")
+                    await self._emit_tool_call(
+                        event.get("name", "tool"),
+                        "done",
+                        event.get("run_id"),
+                        result=getattr(output, "content", output),
+                    )
+                elif kind == "on_tool_error":
+                    err = (event.get("data") or {}).get("error")
+                    await self._emit_tool_call(
+                        event.get("name", "tool"),
+                        "failed",
+                        event.get("run_id"),
+                        message=str(err) if err else None,
+                    )
 
     @public
     async def stream_llamaindex(self, handler: Any) -> AsyncIterator[str]:
@@ -1039,28 +1140,28 @@ class HandlerContext:
         deltas, ``ToolCall`` / ``ToolCallResult`` → running / done, keyed by
         ``tool_id``) so it works across LlamaIndex versions.
         """
-        self._handler_reports_tools = True
-        async for event in handler.stream_events():
-            cls = type(event).__name__
-            if cls == "AgentStream":
-                delta = getattr(event, "delta", None)
-                if isinstance(delta, str) and delta:
-                    yield delta
-            elif cls == "ToolCall":
-                await self._emit_tool_call(
-                    getattr(event, "tool_name", "tool"),
-                    "running",
-                    getattr(event, "tool_id", None),
-                    args=getattr(event, "tool_kwargs", None) or None,
-                )
-            elif cls == "ToolCallResult":
-                output = getattr(event, "tool_output", None)
-                await self._emit_tool_call(
-                    getattr(event, "tool_name", "tool"),
-                    "done",
-                    getattr(event, "tool_id", None),
-                    result=getattr(output, "content", output),
-                )
+        with self._helper_calls:
+            async for event in handler.stream_events():
+                cls = type(event).__name__
+                if cls == "AgentStream":
+                    delta = getattr(event, "delta", None)
+                    if isinstance(delta, str) and delta:
+                        yield delta
+                elif cls == "ToolCall":
+                    await self._emit_tool_call(
+                        getattr(event, "tool_name", "tool"),
+                        "running",
+                        getattr(event, "tool_id", None),
+                        args=getattr(event, "tool_kwargs", None) or None,
+                    )
+                elif cls == "ToolCallResult":
+                    output = getattr(event, "tool_output", None)
+                    await self._emit_tool_call(
+                        getattr(event, "tool_name", "tool"),
+                        "done",
+                        getattr(event, "tool_id", None),
+                        result=getattr(output, "content", output),
+                    )
 
     def _dispatch(self, payload: dict[str, Any]) -> None:
         artifact = payload.get("kind") == "artifact"

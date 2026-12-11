@@ -5188,11 +5188,18 @@ class TestOneChipPerToolCall:
             ("call_1", "identify", "done"),
         ]
 
-    def test_a_stream_helper_reports_a_tools_first_call_once(self):
-        # A framework opens a tool's span when the call starts, and the stream
-        # helper reads the call's start event only afterwards. Suppressed by the
-        # tool's name alone, the first call of each tool in a turn was reported
-        # twice: once from its span, once from the helper.
+    @staticmethod
+    def _tool_events(name, call_id):
+        yield {"event": "on_tool_start", "name": name, "run_id": call_id}
+        yield {
+            "event": "on_tool_end",
+            "name": name,
+            "run_id": call_id,
+            "data": {"output": "found"},
+        }
+
+    def _helper_run(self, framework):
+        """The tool events of a turn whose handler reads `framework(tracer)` with a stream helper."""
         app = self._traced_app()
 
         async def chat(request):
@@ -5200,39 +5207,165 @@ class TestOneChipPerToolCall:
 
             handler_ctx = current_context.get(None)
             tracer = app.tracer_provider.get_tracer("framework")
-
-            async def framework_events():
-                for kind in ("TOOL", "RETRIEVER"):
-                    with tracer.start_as_current_span(
-                        "lookup" if kind == "TOOL" else "index",
-                        attributes={"openinference.span.kind": kind},
-                    ):
-                        if kind == "TOOL":
-                            yield {
-                                "event": "on_tool_start",
-                                "name": "lookup",
-                                "run_id": "call_1",
-                            }
-                            yield {
-                                "event": "on_tool_end",
-                                "name": "lookup",
-                                "run_id": "call_1",
-                                "data": {"output": "found"},
-                            }
-
-            async for _ in handler_ctx.stream_langchain(framework_events()):
+            async for _ in handler_ctx.stream_langchain(framework(tracer)):
                 pass
             return AgentResponse.text(text="ok")
 
+        return self._events(app, chat)
+
+    def test_a_stream_helper_reports_a_tools_first_call_once(self):
+        # A framework opens a tool's span when the call starts, and the stream
+        # helper reads the call's start event only afterwards. Suppressed by the
+        # tool's name alone, the first call of each tool in a turn was reported
+        # twice: once from its span, once from the helper.
+        async def framework(tracer):
+            with tracer.start_as_current_span(
+                "lookup", attributes={"openinference.span.kind": "TOOL"}
+            ):
+                for event in self._tool_events("lookup", "call_1"):
+                    yield event
+            # A retriever span is not a tool call the helper reports.
+            with tracer.start_as_current_span(
+                "index", attributes={"openinference.span.kind": "RETRIEVER"}
+            ):
+                pass
+
+        events = self._helper_run(framework)
+        assert [(e.get("id") == "call_1", e["name"], e["status"]) for e in events] == [
+            (True, "lookup", "running"),
+            (True, "lookup", "done"),
+            (False, "index", "running"),
+            (False, "index", "done"),
+        ]
+
+    @pytest.mark.parametrize("span_closes", ["before", "after"])
+    def test_a_span_called_a_tool_only_when_it_closes_is_not_a_second_call(
+        self, span_closes
+    ):
+        # OpenInference's LangChain tracer sets the span kind when the span closes,
+        # so nothing marks the span as the helper's when it opens. Its close was
+        # then reported under the span id: a second chip for the one call. The span
+        # closes before or after the helper reads the call's start, either way.
+        async def framework(tracer):
+            span = tracer.start_span("lookup")
+            if span_closes == "before":
+                span.set_attribute("openinference.span.kind", "TOOL")
+                span.end()
+            for event in self._tool_events("lookup", "call_1"):
+                yield event
+            if span_closes == "after":
+                span.set_attribute("openinference.span.kind", "TOOL")
+                span.end()
+
+        events = self._helper_run(framework)
+        assert [(e.get("id"), e["name"], e["status"]) for e in events] == [
+            ("call_1", "lookup", "running"),
+            ("call_1", "lookup", "done"),
+        ]
+
+    def test_each_call_of_one_tool_is_paired_with_its_own_span(self):
+        async def framework(tracer):
+            for call_id in ("call_1", "call_2"):
+                span = tracer.start_span("lookup")
+                span.set_attribute("openinference.span.kind", "TOOL")
+                span.end()
+                for event in self._tool_events("lookup", call_id):
+                    yield event
+
+        events = self._helper_run(framework)
+        assert [(e.get("id"), e["status"]) for e in events] == [
+            ("call_1", "running"),
+            ("call_1", "done"),
+            ("call_2", "running"),
+            ("call_2", "done"),
+        ]
+
+    def test_a_tool_the_stream_helper_does_not_report_stays_visible(self):
+        # A tool traced on its own, before, while or after a helper reads, is not
+        # the helper's call: using a helper must not hide it.
+        app = self._traced_app()
+
+        def traced(tracer, name):
+            with tracer.start_as_current_span(
+                name, attributes={"openinference.span.kind": "TOOL"}
+            ):
+                pass
+
+        async def chat(request):
+            from hopsworks_agents.protocol.autoevents import current_context
+
+            handler_ctx = current_context.get(None)
+            tracer = app.tracer_provider.get_tracer("framework")
+
+            async def framework():
+                traced(tracer, "during")
+                for event in self._tool_events("lookup", "call_1"):
+                    yield event
+
+            traced(tracer, "before")
+            async for _ in handler_ctx.stream_langchain(framework()):
+                pass
+            traced(tracer, "after")
+            return AgentResponse.text(text="ok")
+
         events = self._events(app, chat)
-        tool_span, retriever_span = (
-            [(e.get("id") == "call_1", e["status"]) for e in events[:2]],
-            [(e.get("id") == "call_1", e["status"]) for e in events[2:]],
-        )
-        # The tool call once, under the framework's call id.
-        assert tool_span == [(True, "running"), (True, "done")]
-        # A retriever span is not a tool call the helper reports, so it still is.
-        assert retriever_span == [(False, "running"), (False, "done")]
+        assert [(e["name"], e["status"]) for e in events] == [
+            ("before", "running"),
+            ("before", "done"),
+            ("lookup", "running"),
+            ("lookup", "done"),
+            # Held while the helper read, since it could have been the helper's.
+            ("during", "running"),
+            ("during", "done"),
+            ("after", "running"),
+            ("after", "done"),
+        ]
+
+    def test_the_langchain_instrumentation_and_the_stream_helper_report_a_tool_once(
+        self,
+    ):
+        pytest.importorskip("openinference.instrumentation.langchain")
+        pytest.importorskip("langchain_core")
+        from langchain_core.runnables import RunnableLambda
+        from langchain_core.tools import StructuredTool
+        from openinference.instrumentation.langchain import LangChainInstrumentor
+
+        app = self._traced_app()
+        instrumentor = LangChainInstrumentor()
+        instrumentor.instrument(tracer_provider=app.tracer_provider)
+        try:
+
+            def lookup(key: str) -> str:
+                """Look a key up."""
+                return f"value of {key}"
+
+            def index(key: str) -> str:
+                """Read the index."""
+                return key
+
+            tools = [StructuredTool.from_function(f) for f in (lookup, index)]
+            chain = RunnableLambda(
+                lambda key: [tool.invoke({"key": key}) for tool in tools]
+            )
+
+            async def chat(request):
+                from hopsworks_agents.protocol.autoevents import current_context
+
+                handler_ctx = current_context.get(None)
+                events = chain.astream_events("a", version="v2")
+                async for _ in handler_ctx.stream_langchain(events):
+                    pass
+                return AgentResponse.text(text="ok")
+
+            events = self._events(app, chat)
+        finally:
+            instrumentor.uninstrument()
+        assert [(e["name"], e["status"]) for e in events] == [
+            ("lookup", "running"),
+            ("lookup", "done"),
+            ("index", "running"),
+            ("index", "done"),
+        ]
 
     def test_a_tool_the_handler_never_claims_is_still_reported(self):
         app = self._traced_app()

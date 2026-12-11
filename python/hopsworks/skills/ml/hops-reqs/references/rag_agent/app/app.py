@@ -10,11 +10,11 @@ Questions asked for the same user continue one conversation (an AG-UI thread),
 so the agent's memory holds what was said before.
 
 The app speaks AG-UI, the protocol the agent serves: `POST api/run` starts a run
-(`agent.chat_stream`, the agent's `/v1/run`) and relays the agent's AG-UI events
-to the page as server-sent events, unchanged: `TEXT_MESSAGE_CONTENT` carries the
-answer's text, `TOOL_CALL_START` each lookup the agent makes, and `RUN_FINISHED`
-the thread id, the citations and the events read. The agent's credential stays
-in the app; the page never sees it.
+(`agent.chat_stream`, the agent's `/v1/run`) and passes the agent's event stream
+on to the page as it is, every AG-UI event and keep-alive line of it:
+`TEXT_MESSAGE_CONTENT` carries the answer's text, `TOOL_CALL_START` each lookup
+the agent makes, and `RUN_FINISHED` the thread id, the citations and the events
+read. The agent's credential stays in the app; the page never sees it.
 
 A custom Hopsworks app: one process serving a JSON API under /api and a static
 JavaScript UI, bound to 0.0.0.0:$APP_PORT, with /health for the readiness probe.
@@ -98,7 +98,7 @@ def _sse(event: dict) -> str:
 
 
 def _run(agent, question: Question):
-    """The AG-UI events of one run on the agent, as server-sent events."""
+    """The server-sent events of one run on the agent, as the agent sends them."""
     try:
         stream = agent.chat_stream(
             question.query,
@@ -108,11 +108,13 @@ def _run(agent, question: Question):
             # What the agent reads beside the message: whose events, and how many passages.
             context={"user_id": question.user_id, "k": question.k},
         )
-        for frame in stream.events():
-            yield _sse(frame.raw)  # the agent's own AG-UI event
+        # The agent's own stream, not read here: its lifecycle events, its RUN_ERROR
+        # and the comment lines that keep the connection open all reach the page.
+        yield from stream.sse()
     except Exception as exc:  # noqa: BLE001 - shown to the user as the agent's error
-        # The agent's RUN_ERROR, or a failure to reach it, in the same AG-UI shape.
-        yield _sse({"type": "RUN_ERROR", "message": f"the agent failed: {exc}"})
+        # The agent could not be reached, or the stream broke: said in AG-UI's shape,
+        # after a blank line that ends whatever event was cut short.
+        yield "\n" + _sse({"type": "RUN_ERROR", "message": f"the agent failed: {exc}"})
 
 
 @app.post("/api/run")

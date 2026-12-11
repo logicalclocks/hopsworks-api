@@ -34,9 +34,15 @@ Nothing here sets up tracing or stores the conversation; the SDK does both.
 With tracing enabled on the deployment, `framework="langgraph"` instruments the
 graph: the LLM call is an LLM span, and the event lookup and the retrieval,
 which are LangChain tools, are TOOL spans and progress chips in the chat.
-Memory is the deployment's policy: the SDK records every turn, and the `answer`
-step reads the earlier turns (`ctx.ahistory()`) and the rolling summary and
-stored facts (`ctx.asystem_context()`) into the prompt.
+Memory is the deployment's policy (`deploy_agent.py` switches every tier on), and
+this file reads all of it. Working memory: the SDK records every turn, and the
+`answer` step puts the earlier turns (`ctx.ahistory()`) in the messages.
+Short-term memory: the rolling summary of older turns, and the facts stored about
+the customer, go in the system prompt (`ctx.asystem_context()`). Long-term memory:
+the answering model has the SDK's memory tools (`memory_tools("langgraph")`), so it
+remembers what a customer says about themselves, recalls it in a later
+conversation and searches their earlier conversations. The memory belongs to the
+request's `subject`, the customer.
 """
 
 from __future__ import annotations
@@ -68,7 +74,12 @@ SUGGESTED_PROMPTS = [
 SYSTEM_PROMPT = """You are a help desk assistant for an online shop.
 Answer the customer's question using only the documents and the customer's recent
 events below. Cite every document you use as [doc_name p.page ¶offset]. If the
-documents do not answer the question, say so and suggest contacting support."""
+documents do not answer the question, say so and suggest contacting support.
+
+You have memory tools. When the customer tells you something about themselves that
+stays true (a preference, how to reach them, a standing problem), store it with
+remember. When a question refers to something from an earlier conversation, use
+recall or search before answering. Never store what the documents say."""
 
 
 class State(TypedDict, total=False):
@@ -133,6 +144,7 @@ class Agent:
         model = max(registry.get_models(EMBEDDER), key=lambda m: m.version)
         self.encoder = SentenceTransformer(model.download())
         self.llm = self._llm()
+        self.answerer = self._answerer()
         self.tools = self._tools()
         self.graph = self._graph()
 
@@ -144,6 +156,21 @@ class Agent:
 
         model = os.environ.get("LLM_MODEL", "gpt-6-luna")
         return ChatOpenAI(base_url=url, api_key=key, model=model, **_temperature(model))
+
+    def _answerer(self):
+        """The answering model with the SDK's memory tools, or None without an LLM.
+
+        A tool-calling loop over `remember`, `recall`, `forget` and `search`: the
+        model decides what is worth keeping about a customer and when to look
+        back, and the SDK stores it under the request's subject. No checkpointer:
+        the conversation is read from the SDK's memory each turn.
+        """
+        if self.llm is None:
+            return None
+        from hopsworks_agents.protocol import memory_tools
+        from langgraph.prebuilt import create_react_agent
+
+        return create_react_agent(self.llm, memory_tools("langgraph"))
 
     def _tools(self) -> dict[str, Any]:
         """The two lookups as LangChain tools.
@@ -234,7 +261,7 @@ class Agent:
 
     def answer(self, state: State) -> State:
         """The LLM's answer over the context and the conversation, or why there is none."""
-        if self.llm is None:
+        if self.answerer is None:
             return {
                 "answer": "No LLM is configured: set LLM_URL and LLM_API_KEY in your "
                 "account settings (Environment variables) and restart the agent. The "
@@ -245,7 +272,8 @@ class Agent:
             *((turn["role"], turn["content"]) for turn in state.get("history", [])),
             ("user", context_prompt(state)),
         ]
-        return {"answer": self.llm.invoke(messages).content}
+        reply = self.answerer.invoke({"messages": messages})
+        return {"answer": reply["messages"][-1].content}
 
     # endregion
 
@@ -273,6 +301,11 @@ def turn_inputs(text: str, context: dict) -> State:
 def build_app(agent: Agent):
     """The `AgentApp` that serves `agent`."""
     from hopsworks_agents.protocol import AgentApp, AgentResponse
+
+    # Short-term memory is summarized by the same LLM (the deployment's memory policy
+    # names its URL and model), and an OpenAI-compatible summarizer reads its key here.
+    if os.environ.get("LLM_API_KEY"):
+        os.environ.setdefault("OPENAI_API_KEY", os.environ["LLM_API_KEY"])
 
     agent_app = AgentApp(
         name=NAME,

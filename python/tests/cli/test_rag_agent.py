@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -169,6 +170,10 @@ def _predict(llm=None):
         encode=lambda text, normalize_embeddings: [0.3, 0.4]
     )
     predict.llm = llm
+    # The answering loop without LangGraph: one call of the model, no memory tools.
+    predict.answerer = llm and SimpleNamespace(
+        invoke=lambda inputs: {"messages": [llm.invoke(inputs["messages"])]}
+    )
     # The lookups as the tools would run them, without LangChain.
     predict.tools = {
         "user_events": SimpleNamespace(invoke=lambda args: predict.read_events(**args)),
@@ -424,15 +429,49 @@ def test_an_answer_no_model_streamed_is_still_the_reply(monkeypatch):
 def test_the_real_graph_runs_the_three_steps_and_streams_the_answer(monkeypatch):
     pytest.importorskip("fastapi")
     pytest.importorskip("langgraph")
-    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.language_models.chat_models import BaseChatModel
     from langchain_core.messages import AIMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
     from starlette.testclient import TestClient
 
     monkeypatch.delenv("AGENT_MEMORY_CONFIG", raising=False)
     monkeypatch.delenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", raising=False)
-    predict = _predict(
-        GenericFakeChatModel(messages=iter([AIMessage(content="Five days, by email.")]))
+
+    replies = iter(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "remember",
+                        "args": {"key": "contact", "value": "prefers email"},
+                        "id": "call_1",
+                    }
+                ],
+            ),
+            AIMessage(content="Five days, by email."),
+        ]
     )
+
+    class Model(BaseChatModel):
+        """Calls `remember`, then answers."""
+
+        @property
+        def _llm_type(self):
+            return "fake"
+
+        def bind_tools(self, tools, **kwargs):
+            self.__dict__["offered"] = [tool.name for tool in tools]
+            return self
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            return ChatResult(generations=[ChatGeneration(message=next(replies))])
+
+    model = Model()
+    predict = _predict(model)
+    predict.answerer = predict._answerer()
+    # Every memory tool of the SDK is the model's to call.
+    assert {"remember", "recall", "forget", "search"} <= set(model.offered)
     predict.tools = predict._tools()
     predict.graph = predict._graph()
     app = agent.build_app(predict)
@@ -449,9 +488,11 @@ def test_the_real_graph_runs_the_three_steps_and_streams_the_answer(monkeypatch)
         "bought",
     ]
     # Each lookup is a tool call, so it is traced and shown as a chip.
+    # So is what the model does with its memory.
     assert {e["name"] for e in reply["metadata"]["tool_events"]} == {
         "user_events",
         "retrieve",
+        "remember",
     }
 
 
@@ -487,46 +528,70 @@ def _app_client(monkeypatch, agent_serving):
 
 def _sse_events(body: str) -> list[dict]:
     return [
-        json.loads(block.removeprefix("data: "))
-        for block in body.split("\n\n")
-        if block.startswith("data: ")
+        json.loads(block.strip().removeprefix("data: "))
+        for block in re.split(r"\n\n+", body)
+        if block.strip().startswith("data: ")
     ]
 
 
-_RUN = [
-    {"type": "TOOL_CALL_START", "toolCallId": "t1", "toolCallName": "retrieve"},
-    {"type": "TEXT_MESSAGE_CONTENT", "messageId": "m1", "delta": "Five days."},
-    {
-        "type": "RUN_FINISHED",
-        "threadId": "thread_1",
-        "runId": "run_1",
-        "result": {
-            "hopsworks": {
-                "citations": [{"doc_name": "returns.md"}],
-                "metadata": {"events": [{"event_type": "returned"}]},
-            }
+def _wire_lines(text, **hopsworks):
+    """The lines the reference agent sends for one run, read off its real `/v1/run`."""
+    from hopsworks_agents.eval.sdk.agent import _run_payload
+    from starlette.testclient import TestClient
+
+    graph = _Graph(
+        {
+            "answer": "Five days.",
+            "sources": [_SOURCE],
+            "events": [{"event_type": "returned"}],
         },
-    },
-]
+        deltas=["Five ", "days."],
+    )
+    client = TestClient(agent.build_app(SimpleNamespace(graph=graph)))
+    payload = _run_payload(
+        text, None, hopsworks.get("subject"), hopsworks.get("context"), None
+    )
+    with client.stream("POST", "/v1/run", json=payload) as response:
+        assert response.status_code == 200
+        return list(response.iter_lines())
 
 
-def test_the_app_lists_users_and_runs_a_question_on_the_agent_over_ag_ui(monkeypatch):
+def test_the_app_lists_users_and_passes_the_agents_ag_ui_run_through(monkeypatch):
     pytest.importorskip("fastapi")
+    from hopsworks_agents.eval.sdk.agent import ChatStream
+
+    monkeypatch.delenv("AGENT_MEMORY_CONFIG", raising=False)
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", raising=False)
+    wire = _wire_lines("refund?", subject="3", context={"user_id": 3})
+    # What the agent sends while a slow lookup says nothing.
+    wire = [wire[0], "", ": keep-alive", "", *wire[1:]]
     sent = {}
 
     class Agent:
         def chat_stream(self, text, **kwargs):
             sent["text"], sent["kwargs"] = text, kwargs
-            return SimpleNamespace(
-                events=lambda: iter(SimpleNamespace(raw=event) for event in _RUN)
-            )
+            return ChatStream(iter(wire))  # the SDK's own stream over those lines
 
     client = _app_client(monkeypatch, SimpleNamespace(get_agent=lambda n: Agent()))
     assert client.get("/api/users").json() == [1, 3]
     reply = client.post("/api/run", json={"user_id": 3, "query": "refund?"})
     assert reply.headers["content-type"].startswith("text/event-stream")
-    # The agent's AG-UI events reach the page as they are.
-    assert _sse_events(reply.text) == _RUN
+    # The page gets the agent's stream as it is: every event, and the keep-alive.
+    assert reply.text.splitlines() == wire
+    kinds = [event["type"] for event in _sse_events(reply.text)]
+    assert kinds[0] == "RUN_STARTED" and kinds[-1] == "RUN_FINISHED"
+    for kind in (
+        "TEXT_MESSAGE_START",
+        "TEXT_MESSAGE_CONTENT",
+        "TEXT_MESSAGE_END",
+        "TOOL_CALL_START",
+        "TOOL_CALL_END",
+        "TOOL_CALL_RESULT",
+    ):
+        assert kind in kinds, kind
+    finished = _sse_events(reply.text)[-1]["result"]["hopsworks"]
+    assert [c["doc_name"] for c in finished["citations"]] == ["returns.md"]
+    assert finished["metadata"]["events"] == [{"event_type": "returned"}]
     # A run of that customer: the subject keys the agent's memory, the context its lookups.
     assert sent["text"] == "refund?"
     assert sent["kwargs"] == {
@@ -543,28 +608,41 @@ def test_the_app_lists_users_and_runs_a_question_on_the_agent_over_ag_ui(monkeyp
     assert page.status_code == 200 and "static/app.js" in page.text
 
 
-def test_the_app_reports_a_failed_run_as_an_ag_ui_error(monkeypatch):
+def test_the_app_reports_a_broken_run_as_an_ag_ui_error(monkeypatch):
     pytest.importorskip("fastapi")
+    from hopsworks_agents.eval.sdk.agent import ChatStream
+
+    def broken():
+        yield 'data: {"type": "TEXT_MESSAGE_CONTENT", "messageId": "m1", "delta": "Fi"}'
+        raise RuntimeError("connection reset")
 
     class Agent:
         def chat_stream(self, text, **kwargs):
-            def events():
-                yield SimpleNamespace(raw=_RUN[1])
-                raise RuntimeError("the model refused")
-
-            return SimpleNamespace(events=events)
+            return ChatStream(broken())
 
     client = _app_client(monkeypatch, SimpleNamespace(get_agent=lambda n: Agent()))
     events = _sse_events(
         client.post("/api/run", json={"user_id": 3, "query": "refund?"}).text
     )
-    assert events[0] == _RUN[1]
+    assert [event["type"] for event in events] == ["TEXT_MESSAGE_CONTENT", "RUN_ERROR"]
+    assert "connection reset" in events[-1]["message"]
+
+    class Unreachable:
+        def chat_stream(self, text, **kwargs):
+            raise RuntimeError("the gateway refused")
+
+    refused = _app_client(
+        monkeypatch, SimpleNamespace(get_agent=lambda n: Unreachable())
+    )
+    events = _sse_events(
+        refused.post("/api/run", json={"user_id": 3, "query": "refund?"}).text
+    )
     assert events[-1]["type"] == "RUN_ERROR"
-    assert "the model refused" in events[-1]["message"]
+    assert "the gateway refused" in events[-1]["message"]
 
     absent = _app_client(monkeypatch, SimpleNamespace(get_agent=lambda n: None))
-    refused = absent.post("/api/run", json={"user_id": 3, "query": "refund?"})
-    assert refused.status_code == 503 and "not deployed" in refused.json()["detail"]
+    gone = absent.post("/api/run", json={"user_id": 3, "query": "refund?"})
+    assert gone.status_code == 503 and "not deployed" in gone.json()["detail"]
 
 
 def test_the_page_reads_the_ag_ui_events_the_app_relays():
@@ -594,3 +672,93 @@ def test_the_app_uses_only_relative_urls():
 
 
 # endregion
+
+
+# region Deploying the agent with every memory tier
+
+
+def test_the_summarizer_is_the_agents_own_llm_named_by_its_secret(monkeypatch):
+    deploy = _load(RAG / "deploy_agent.py", "rag_deploy_under_test")
+    monkeypatch.delenv("LLM_URL", raising=False)
+    monkeypatch.delenv("LLM_MODEL", raising=False)
+
+    def var(value):
+        return SimpleNamespace(value=value)
+
+    env_vars = {
+        "LLM_URL": var("https://llm.example/v1"),
+        "LLM_MODEL": var("llama-3.1-8b"),
+        "LLM_API_KEY": var("not-for-the-policy"),
+    }
+    summarize = deploy.summarizer(env_vars)
+    assert summarize == {
+        "provider": "openai",
+        "base_url": "https://llm.example/v1",
+        "model": "llama-3.1-8b",
+    }
+    # The key's value is never part of the policy.
+    assert "not-for-the-policy" not in json.dumps(summarize)
+    # Without an LLM there is no summarizer, and the other tiers still deploy.
+    assert deploy.summarizer({}) is None
+    assert deploy.summarizer({k: env_vars[k] for k in ("LLM_URL", "LLM_MODEL")}) is None
+
+
+@pytest.mark.parametrize("has_llm", [True, False])
+def test_the_agent_is_deployed_with_every_memory_tier(monkeypatch, has_llm):
+    import hopsworks
+
+    deploy = _load(RAG / "deploy_agent.py", "rag_deploy_under_test")
+    monkeypatch.delenv("LLM_URL", raising=False)
+    monkeypatch.delenv("LLM_MODEL", raising=False)
+    env_vars = (
+        [
+            SimpleNamespace(name="LLM_URL", value="https://llm.example/v1"),
+            SimpleNamespace(name="LLM_MODEL", value="llama-3.1-8b"),
+            SimpleNamespace(name="LLM_API_KEY", value=None),
+        ]
+        if has_llm
+        else []
+    )
+    sent, calls = {}, []
+
+    class Serving:
+        def deploy_agent(self, entry, **kwargs):
+            sent.update(kwargs, entry=entry)
+            return SimpleNamespace(
+                is_running=lambda: False,
+                start=lambda await_running: calls.append("start"),
+            )
+
+    monkeypatch.setattr(
+        hopsworks,
+        "login",
+        lambda: SimpleNamespace(get_agent_serving=lambda: Serving()),
+    )
+    monkeypatch.setattr(
+        hopsworks,
+        "get_env_vars_api",
+        lambda: SimpleNamespace(get_env_vars=lambda: env_vars),
+    )
+    deploy.deploy("agent.py", "helpdeskagent", "helpdesk-agent-env")
+    policy = sent["memory"].to_dict()
+    assert policy["enabled"] is True and policy["long_term"] is True
+    assert policy["search"] not in (None, False)
+    assert (policy.get("summarize") is not None) is has_llm
+    assert "api_key" not in json.dumps(policy)
+    assert sent["framework"] == "langgraph" and sent["chat_config"] == "hopsworks"
+    assert sent["tracing"] == {"enabled": True}
+    assert sent["resources"].limits.memory == deploy.MEMORY_MB
+    assert calls == ["start"]
+
+
+# endregion
+
+
+def test_the_summarizer_reads_the_agents_llm_key_in_the_deployment(monkeypatch):
+    pytest.importorskip("fastapi")
+    monkeypatch.delenv("AGENT_MEMORY_CONFIG", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("LLM_API_KEY", "the-llm-key")
+    agent.build_app(SimpleNamespace(graph=_Graph({})))
+    assert os.environ["OPENAI_API_KEY"] == "the-llm-key"
+    monkeypatch.delenv("OPENAI_API_KEY")

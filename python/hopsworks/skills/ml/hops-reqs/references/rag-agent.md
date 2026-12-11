@@ -11,7 +11,7 @@ phases, from the reference implementation in [rag_agent/](rag_agent/):
 | `data` | the events feature group, online | hops-synthetic-data |
 | `features` | the chunk embedding feature group with its vector index, and the ingestion job | `rag_agent/ingest_docs.py` |
 | `train` | the embedding model, downloaded from Hugging Face into the Model Registry; nothing is trained | `rag_agent/register_embedder.py` |
-| `infer` | the agent deployment: a LangGraph workflow served with the Hopsworks agent SDK (`AgentApp`) | `rag_agent/agent.py` |
+| `infer` | the agent deployment: a LangGraph workflow served with the Hopsworks agent SDK (`AgentApp`) | `rag_agent/agent.py`, `rag_agent/deploy_agent.py` |
 | `app` | the JavaScript chat UI | `rag_agent/app/` |
 
 Names come from `system.yaml`; the reference files carry the help desk
@@ -121,25 +121,42 @@ the `k` nearest chunks from the vector index, `k` 25 by default and per request)
 and `answer` (both in the LLM's context window, with the passages cited as
 `[doc_name p.page ¶offset]`). The two lookups are LangChain tools the workflow
 calls itself, so each is a TOOL span in the trace and a progress chip in the
-chat. The `answer` step also reads the conversation from the SDK's memory
-(`ctx.ahistory()`, `ctx.asystem_context()`), so a follow-up question is
-understood; the code builds no store and no checkpointer. The graph is built
-before the server listens, so the deployment is ready only when it can answer.
-torch and the embedder need 3 GB; the 1 GB default is OOM-killed. Deploy it as an agent:
+chat. The graph is built before the server listens, so the deployment is ready
+only when it can answer.
+
+The agent has every tier of the agent SDK's memory, and keeps all of them when
+the code is adapted (**hops-agent-deployment**, "Every agent has memory"):
+
+| Tier | What the agent does with it | Where |
+| --- | --- | --- |
+| Working memory | the earlier turns of the conversation go in the messages, so a follow-up question is understood | `ctx.ahistory()` in `agent.py` |
+| Short-term memory | older turns are folded into a rolling summary, which goes in the system prompt | `ctx.asystem_context()` in `agent.py`; the summarizer in `deploy_agent.py` |
+| Semantic memory | the answering model stores what a customer says about themselves and recalls it in a later conversation | `memory_tools("langgraph")` in `agent.py` |
+| Episodic memory | the answering model searches the customer's earlier conversations | the `search` memory tool; on in the policy |
+
+Memory is the deployment's policy; the code builds no store and no checkpointer.
+The summarizer is the one tier that is off until a model is named, and
+`hops agent create` cannot name one, so the agent is deployed with
+`deploy_agent.py`, which names the agent's own LLM: the `LLM_URL` and `LLM_MODEL`
+account variables; the key is never in the policy, since `agent.py` hands the
+deployment's `LLM_API_KEY` to the summarizer.
+Without those variables it deploys the other three tiers and says so; run it
+again once they are set. It also sets the framework, the chat contract, tracing
+and the pod's 3 GB (torch and the embedder; the 1 GB default is OOM-killed), and
+starts the agent:
 
 ```bash
-hops agent create src/<slug_pkg>/agent.py --name <inference.agent.deployment> --environment <slug>-agent-env \
-  --framework langgraph --chat-contract hopsworks --memory 3072
-hops agent start <inference.agent.deployment>
+python src/<slug_pkg>/deploy_agent.py --entry src/<slug_pkg>/agent.py \
+  --name <inference.agent.deployment> --environment <slug>-agent-env
 hops agent info <inference.agent.deployment>     # Framework: langgraph, Chat contract: hopsworks
 hops agent query <inference.agent.deployment> --data '{"prompt": "Where is my refund?", "subject": "17", "context": {"user_id": 17}}'
 ```
 
-`--memory` is the pod's memory limit. The agent's memory policy is the default
-one `hops agent create` gives an `AgentApp` agent: the conversation and long-term
-memory on, and no summarizer, because the agent's LLM is at an endpoint of its
-own (`LLM_URL`). To fold older turns into a summary with that same LLM, deploy
-from Python with `deploy_agent(..., memory=DeploymentMemoryConfig(summarize={"provider": "openai", "base_url": ..., "model": ...}))`.
+It prints the memory the running agent reports (`conversation_history`,
+`summary`, `state`, `search`); record it in `inference.agent.memory`, and a tier
+that reads false is a finding to fix or report, never to leave silent.
+Memory belongs to the request's `subject`, the customer, so two customers never
+read each other's.
 Tracing is on for a new agent; set the token prices of `LLM_MODEL` when they are
 known, or cost reads zero (**hops-agent-deployment**, "Price the turns").
 
