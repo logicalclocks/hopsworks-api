@@ -40,6 +40,9 @@ Python versions: 3.10, 3.11, 3.12, 3.13, 3.14.
 Full dev install.
 `PYSPARK_SUBMIT_ARGS` set to include the Avro package.
 Timezone set to `UTC`.
+Every unit-test job and the coverage job run `pytest -n logical --dist worksteal`: one pytest-xdist worker per vCPU of the runner (4 on Linux and Windows, 3 on macOS), and an idle worker takes half of the unstarted tests of the busiest one.
+`-n auto` would count physical cores, 2 on a 4-vCPU runner, in the jobs that install psutil.
+Local runs stay serial unless you pass `-n` yourself.
 
 ### Native Kafka Encoder
 
@@ -82,6 +85,7 @@ A spark-avro bump changes the version in every cache key, in every `PYSPARK_SUBM
 - Lint rule violation → run `ruff check --fix`, fix remaining manually
 - Docstring/signature mismatch → align `Parameters:` with signature
 - Test assertion fails → fix the logic or update the test
+- A test fails in CI but passes on its own → another test on the same xdist worker left global state behind (an engine, a client, an environment variable); find the tests that ran before it on that worker with `pytest -n logical --dist worksteal -v`, replay them in one process, and make the leaking test restore what it changes
 - `Install uv` fails with `Error: fetch failed` → setup-uv could not fetch the uv version manifest from the Astral mirror or from GitHub after its retries; re-run the job.
   setup-uv publishes no major tags since v8, so a bump changes the exact release (`@v10.4.0`) in every workflow.
 - Every Spark test fails with `JAVA_GATEWAY_EXITED` after `unresolved dependency: org.apache.spark#spark-avro_2.13;4.1.1: not found` → the spark-avro download failed (see Spark Ivy Cache); re-run the job

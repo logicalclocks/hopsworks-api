@@ -69,9 +69,11 @@ def _set_instance(
     engine_type: str,
     engine: spark.Engine | spark_no_metastore.Engine | TypeVar("python.Engine"),
 ) -> None:
-    global _engine
+    global _engine, _engine_type
     hopsworks_common.connection._hsfs_engine_type = engine_type
     _engine = engine
+    # Otherwise _init keeps an engine of another type that a later call asks for by the old type.
+    _engine_type = engine_type
 
 
 def _get_type() -> str:

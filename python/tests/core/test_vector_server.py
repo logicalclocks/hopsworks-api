@@ -1178,10 +1178,12 @@ class TestSqlClientLifecycle:
 
         server = self._server()
         self._setup(server, mocker)
+        client = server.sql_client
         server._close()
         close = mocker.spy(online_store_sql_engine.OnlineStoreSqlClient, "_close")
 
         del server
         gc.collect()
 
-        close.assert_not_called()
+        # The collection may also finalize clients that earlier tests left behind.
+        assert [call for call in close.call_args_list if call.args[0] is client] == []
