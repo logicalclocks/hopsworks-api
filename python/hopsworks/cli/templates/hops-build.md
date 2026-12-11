@@ -9,7 +9,7 @@ Already known, no need to look again before the first question:
 - ML systems here (`system.yaml` alone: this directory is the system): !`ls -d system.yaml */system.yaml 2>/dev/null | head -5 || true`
 - Repository: !`git remote get-url origin 2>/dev/null || echo "not a git repository with an origin"`
 - GitHub CLI: !`gh auth status 2>&1 | grep -m1 -E "Logged in|not logged" || echo "gh is not installed"`
-- GitHub token from Hopsworks Account Settings: !`hops factory github-token >/dev/null 2>&1 && echo "present for ${GH_HOST:-github.com} in ~/.git-credentials" || echo "none"`
+- GitHub token from Hopsworks Account Settings: !`held=$(hops factory github-token 2>&1 >/dev/null) && echo "present for ${GH_HOST:-github.com}; git pushes with it" || echo "${held:-none}"`
 - GitHub SSH key: !`timeout 10 ssh -o BatchMode=yes -T "git@${GH_HOST:-github.com}" 2>&1 | grep -oE "Hi [A-Za-z0-9-]+" || echo "none GitHub accepts"`
 - UTC now: !`date -u +%FT%H:%MZ`
 - Feature groups: !`hops fg list 2>&1 | head -40`
@@ -184,7 +184,8 @@ of the `gh` login, a GitHub token from Hopsworks Account Settings (as `GH_TOKEN`
 key GitHub accepts. With only the SSH key there is no GitHub API: the user picks between adding
 a login or token and pushing to an existing repository they name (push-only: no pull request, a
 compare link instead); stop and say how to fix it only when none works. For `new`, create the
-repository with `gh repo create` (owner from `gh api user`, name `hops-<slug>`, or
+repository with `gh repo create` (owner from `gh api user`, which must be the account in
+`system.repo.account` when one is recorded: **The account the Factory showed** in that file; name `hops-<slug>`, or
 `hops-<slug>-<project>` when the owner already has a repository of that name, private) and record
 its URL; cut `hops/<slug>` from the default branch, or `hops/<slug>-<project>` when `hops/<slug>`
 holds another project's build, and record `system.repo`. An example in a repository of its own

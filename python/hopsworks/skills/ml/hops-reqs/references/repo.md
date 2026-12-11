@@ -28,6 +28,8 @@ gh auth status
 #    never print it.
 export GH_TOKEN="$(hops factory github-token 2>/dev/null)"
 [ -n "$GH_TOKEN" ] && gh api user --jq .login || unset GH_TOKEN
+#    The command says on stderr what holds a token back: git here would push with another
+#    credential, or (with --account, below) the Terminal still holds another account's.
 
 # 3. An SSH key GitHub accepts: <project home>/.ssh/id_rsa, which is ~/.ssh in a terminal.
 ssh -o BatchMode=yes -T "git@${GH_HOST:-github.com}" 2>&1 | grep -oE "Hi [A-Za-z0-9-]+"   # "Hi <login>" when it works
@@ -47,10 +49,58 @@ replace the pull request step with its compare link,
 open. Never ask the user to paste a token into the session.
 
 None of the three: stop and tell the user any one fixes it: `gh auth login`, a GitHub
-token in Hopsworks Account Settings (Git providers) and a new terminal, or an SSH key
+token in Hopsworks Account Settings (Git providers), which reaches a running terminal
+within a few minutes (a new terminal has it at once), or an SSH key
 at `<project home>/.ssh/id_rsa` added to their GitHub account. Hopsworks terminals keep
 `~/.config/gh` and `~/.ssh` in the project's HopsFS home, so each project needs one of
 them once.
+
+**The account the Factory showed.** `system.repo.account`, when recorded, is the GitHub
+account the Factory showed the user who asked for the new repository. The repository is
+created under that account and no other: the login GitHub gives for the access in use must
+be it. The user name a token is saved under in Account Settings is a label, not the
+token's owner, so GitHub is asked on both paths. Before `gh repo create`:
+
+```bash
+account="<system.repo.account>"
+# One of the two, by the access in use.
+# With the gh login: the login is the account.
+[ "$(gh api user --jq .login | tr '[:upper:]' '[:lower:]')" = "$(printf %s "$account" | tr '[:upper:]' '[:lower:]')" ]
+# With the Account Settings token: github-token asks GitHub whose the token is, and prints
+# it only when it is the account's.
+export GH_TOKEN="$(hops factory github-token --account "$account")" && [ -n "$GH_TOKEN" ]
+```
+
+The token is checked and captured in that one command, and every later shell that runs
+`gh` exports it the same way, with `--account`. Never check the account in one command
+and export the token in another: the Terminal's token can change in between, and `gh`
+would create the repository as the account that was not checked. Never run
+`hops factory github-token` without capturing its output: it prints the token.
+
+A token saved or replaced in Account Settings reaches a running terminal within a few
+minutes, so a check that fails is tried again for up to five minutes. Still failing, stop
+and tell the user what the command said on stderr: which account the terminal acts as and
+which the Factory showed. They restart the terminal, correct the token in Account
+Settings, or create the system again. Never create the repository, or push, as another
+account. Without `system.repo.account` (a system recorded in a shell, or by an earlier
+Factory) there is nothing to compare.
+
+**The credential git pushes with.** With the Account Settings token, git must send that
+same token to every URL a push to `origin` goes to. A push URL can differ from the fetch
+URL (`pushurl`, `pushInsteadOf`), a user name in the URL or a credential helper set for
+one owner or repository can select another credential, and over SSH or on another host
+the token is not what git sends at all. From the work tree, once `origin` is set and
+before the first push:
+
+```bash
+hops factory github-token ${account:+--account "$account"} --remote origin >/dev/null
+```
+
+It reads the push URLs itself (`git remote get-url --push --all origin`) and fails unless
+each is an HTTPS URL on the cluster's GitHub host that git sends the token to, with no
+`Authorization` header of git's own (`http.extraHeader`) in the way; with
+`--account`, the token is also the recorded account's. When it fails, do not push: tell
+the user what it said on stderr, which never shows a password a URL carries.
 
 ```bash
 git rev-parse --show-toplevel        # inside a work tree?
@@ -96,7 +146,9 @@ gh api user --jq .login              # the owner for a new repository (CLI login
 ```bash
 cd <slug>
 git init -b main && git add .gitignore AGENTS.md && git commit -m "[<slug>] init"
-gh repo create <owner>/hops-<slug> --private --source . --push   # push-only: git remote add origin <url> && git push -u origin main
+gh repo create <owner>/hops-<slug> --private --source . --remote origin   # push-only: git remote add origin <url>
+# With the Account Settings token: the push-URL check above, here.
+git push -u origin main
 git switch -c hops/<slug>            # or hops/<slug>-<project>, above; an example stays on main
 ```
 
