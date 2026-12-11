@@ -256,7 +256,9 @@ inference:                            # owner: infer (the inference agent); budg
              latency_breakdown: {online_lookup_ms: 5, model_ms: 8, overhead_ms: 4}}
   agent:    {deployment: helpdeskagent, framework: langgraph, steps: [events, retrieve, answer],
              llm: {endpoint_env: LLM_URL, api_key_env: LLM_API_KEY, model_env: LLM_MODEL},   # account env var names, never values
-             request: {user_id: int, query: string, k: 25}, trace_logging: every step}   # a rag system: rag-agent.md
+             sdk: hopsworks_agents, chat_contract: hopsworks, environment_base: python-agent-pipeline,   # always: an agent is an AgentApp
+             request: {message: the question, context: {user_id: int, k: 25}}, tracing: true,   # a rag system: rag-agent.md
+             memory: {working: true, short_term: true, semantic: true, episodic: true}}   # every tier of the agent SDK's memory, as the running agent reports it; short_term is false only with no LLM to summarize with
   benchmark:                          # the program that produces `measured`
     file: benchmarks/benchmark_inference.py
     job: telco-churn-benchmark

@@ -2316,6 +2316,36 @@ MANIFEST = Reply({"endpoints": {"chat": "/v1/chat", "run": "/v1/run"}})
 
 
 class TestChatStream:
+    def test_sse_is_the_run_as_the_agent_sent_it(self):
+        # For a server that relays the run: every line, the lifecycle events and
+        # the keep-alive comments included, whatever the transport handed over.
+        lines = [
+            'data: {"type": "RUN_STARTED", "threadId": "t1", "runId": "r1"}',
+            "",
+            b": keep-alive",
+            b"",
+            'data: {"type": "TEXT_MESSAGE_CONTENT", "messageId": "m1", "delta": "Hi"}\r\n',
+            "\r\n",
+            'data: {"type": "RUN_ERROR", "message": "the model refused"}\n',
+            "",
+        ]
+        stream = ChatStream(iter(lines))
+        assert not stream._exhausted
+        assert list(stream.sse()) == [
+            'data: {"type": "RUN_STARTED", "threadId": "t1", "runId": "r1"}\n',
+            "\n",
+            ": keep-alive\n",
+            "\n",
+            'data: {"type": "TEXT_MESSAGE_CONTENT", "messageId": "m1", "delta": "Hi"}\n',
+            "\n",
+            # An event like the others, not an exception.
+            'data: {"type": "RUN_ERROR", "message": "the model refused"}\n',
+            "\n",
+        ]
+        assert stream._exhausted
+        # Relayed, not read.
+        assert stream.text == ""
+
     def test_the_stream_yields_text_and_keeps_tools_and_the_completed_reply(self):
         _, agent7, session = agent(
             MANIFEST,

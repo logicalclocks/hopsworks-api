@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import re
 import sys
 from pathlib import Path
@@ -168,11 +169,20 @@ def _predict(llm=None):
         encode=lambda text, normalize_embeddings: [0.3, 0.4]
     )
     predict.llm = llm
+    # The answering loop without LangGraph: one call of the model, no memory tools.
+    predict.answerer = llm and SimpleNamespace(
+        invoke=lambda inputs: {"messages": [llm.invoke(inputs["messages"])]}
+    )
+    # The lookups as the tools would run them, without LangChain.
+    predict.tools = {
+        "user_events": SimpleNamespace(invoke=lambda args: predict.read_events(**args)),
+        "retrieve": SimpleNamespace(invoke=lambda args: predict.search(**args)),
+    }
     return predict
 
 
 def _run(predict, **request):
-    state = {"trace": [], **request}
+    state = dict(request)
     for step in (predict.lookup_events, predict.retrieve, predict.answer):
         state.update(step(state))
     return state
@@ -208,7 +218,44 @@ def test_the_agent_reads_events_then_the_nearest_chunks_then_answers():
     assert system[0] == "system" and "Cite every document" in system[1]
     assert "returned headphones" in user[1] and "[returns.md p.1 ¶2]" in user[1]
     assert user[1].endswith("Question: Where is my refund?")
-    assert [t["step"] for t in state["trace"]] == ["events", "retrieve", "answer"]
+
+
+def test_the_answer_reads_the_conversation_and_the_memory_the_sdk_keeps():
+    captured = {}
+
+    class Llm:
+        def invoke(self, messages):
+            captured["messages"] = messages
+            return SimpleNamespace(content="Five days.")
+
+    _run(
+        _predict(Llm()),
+        user_id=7,
+        query="And how long does it take?",
+        k=1,
+        history=[
+            {"role": "user", "content": "I returned my headphones."},
+            {"role": "assistant", "content": "I see the return."},
+        ],
+        memory="\n\nWhat you know: prefers email.",
+    )
+    system, *history, user = captured["messages"]
+    assert system[1].endswith("What you know: prefers email.")
+    assert history == [
+        ("user", "I returned my headphones."),
+        ("assistant", "I see the return."),
+    ]
+    assert user[1].endswith("Question: And how long does it take?")
+
+
+def test_a_question_without_a_user_is_answered_from_the_documents_alone():
+    predict = _predict()
+    predict.tools["user_events"] = SimpleNamespace(
+        invoke=lambda args: pytest.fail("no events are read for an anonymous question")
+    )
+    state = _run(predict, user_id=None, query="How long is delivery?", k=2)
+    assert state["events"] == [] and len(state["sources"]) == 2
+    assert "not identified" in agent.context_prompt(state)
 
 
 def test_without_an_llm_the_agent_says_so_and_still_returns_the_context():
@@ -251,38 +298,313 @@ def test_a_small_corpus_answers_at_the_default_k():
     assert len(state["sources"]) == 1
 
 
-def test_a_request_needs_a_user_and_a_question():
-    predict = _predict()
-    assert predict.predict({"user_id": 7, "query": " "}) == {
-        "error": "send user_id and query"
+def test_a_turn_is_the_question_with_the_user_and_k_from_the_request_context():
+    pytest.importorskip("fastapi")
+    from hopsworks_agents.protocol import AgentError
+
+    assert agent.turn_inputs(" Where is my refund? ", {"user_id": 7, "k": "3"}) == {
+        "user_id": 7,
+        "query": "Where is my refund?",
+        "k": 3,
     }
-    ran = {}
-    predict.graph = SimpleNamespace(
-        invoke=lambda state: (
-            ran.setdefault("state", state)
-            | {"answer": "a", "sources": [], "events": []}
-        )
+    # The chat panel sends no context: no user, the default k.
+    assert agent.turn_inputs("hi", {}) == {
+        "user_id": None,
+        "query": "hi",
+        "k": agent.DEFAULT_K,
+    }
+    assert agent.turn_inputs("hi", {"k": 5000})["k"] == agent.MAX_K
+    for text, context in (
+        (" ", {}),
+        ("hi", {"k": "many"}),
+        ("hi", {"user_id": "seventeen"}),
+        ("hi", {"user_id": 17.5}),
+        ("hi", {"user_id": True}),
+    ):
+        with pytest.raises(AgentError) as refused:
+            agent.turn_inputs(text, context)
+        assert refused.value.status_code == 400
+
+
+def test_a_turn_reads_one_customers_events_and_memory_never_two():
+    pytest.importorskip("fastapi")
+    from hopsworks_agents.protocol import AgentError
+
+    # The subject keys the memory, the user id the events: one customer.
+    assert agent.turn_inputs("hi", {"user_id": "17"}, "17")["user_id"] == 17
+    with pytest.raises(AgentError) as refused:
+        agent.turn_inputs("hi", {"user_id": 17}, "18")
+    assert refused.value.status_code == 403
+    # The chat panel: a signed-in subject and no user id, so no events are read.
+    assert agent.turn_inputs("hi", {}, "dana@example.com")["user_id"] is None
+    # No subject: the agent's own conversation-scoped memory.
+    assert agent.turn_inputs("hi", {"user_id": 17}, None)["user_id"] == 17
+
+
+def test_a_follow_up_without_a_subject_is_still_the_conversations_customer(
+    monkeypatch,
+):
+    pytest.importorskip("fastapi")
+    from hopsworks_agents.protocol import AgentApp
+    from starlette.testclient import TestClient
+
+    monkeypatch.delenv("AGENT_MEMORY_CONFIG", raising=False)
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", raising=False)
+
+    async def bound_to_17(self, ctx):
+        # What the SDK does for a turn that sends no subject on a conversation
+        # already filed under customer 17.
+        assert ctx.request.subject is None
+        ctx.subject, ctx.has_subject = "17", True
+
+    monkeypatch.setattr(AgentApp, "_resolve_subject", bound_to_17)
+    graph = _Graph({"answer": "ok", "sources": [], "events": []})
+    client = TestClient(agent.build_app(SimpleNamespace(graph=graph)))
+    # Another customer's events against 17's memory: refused.
+    refused = _chat(client, "hi", conversation_id="c1", context={"user_id": 18})
+    assert refused.status_code == 403
+    assert graph.inputs is None
+    assert (
+        _chat(client, "hi", conversation_id="c1", context={"user_id": 17}).status_code
+        == 200
     )
-    reply = predict.predict({"instances": [{"user_id": 7, "query": "hi"}]})
-    assert ran["state"]["k"] == agent.DEFAULT_K and reply["answer"] == "a"
+    assert graph.inputs["user_id"] == 17
 
 
-def test_the_agent_serves_the_predict_route_and_query(monkeypatch):
+def test_the_summarizer_at_the_agents_llm_gets_that_endpoints_key():
+    policy = {"summarize": {"provider": "openai", "base_url": "https://llm.example/v1"}}
+    env = {
+        "AGENT_MEMORY_CONFIG": json.dumps(policy),
+        "LLM_URL": "https://llm.example/v1",
+        "LLM_API_KEY": "the-endpoint-key",
+        # An account that also uses OpenAI: a key for another host.
+        "OPENAI_API_KEY": "the-account-openai-key",
+    }
+    agent.bind_summarizer_key(env)
+    assert env["OPENAI_API_KEY"] == "the-endpoint-key"
+
+    def untouched(**changes):
+        other = {**env, "OPENAI_API_KEY": "the-account-openai-key", **changes}
+        agent.bind_summarizer_key(other)
+        return other.get("OPENAI_API_KEY") == "the-account-openai-key"
+
+    # A summarizer somewhere else, one with its own secret, or none: not this key.
+    elsewhere = {
+        "summarize": {"provider": "openai", "base_url": "https://api.openai.com/v1"}
+    }
+    assert untouched(AGENT_MEMORY_CONFIG=json.dumps(elsewhere))
+    secret = {"summarize": {**policy["summarize"], "api_key_secret": "llm_key"}}
+    assert untouched(AGENT_MEMORY_CONFIG=json.dumps(secret))
+    assert untouched(AGENT_MEMORY_CONFIG=json.dumps({"enabled": True}))
+    assert untouched(AGENT_MEMORY_CONFIG="true")
+    assert untouched(AGENT_MEMORY_CONFIG="not json")
+
+
+class _Graph:
+    """What the handler reads of a compiled LangGraph: its event stream."""
+
+    def __init__(self, final, deltas=()):
+        self.final, self.deltas, self.inputs = final, deltas, None
+
+    async def astream_events(self, inputs, version):
+        assert version == "v2"
+        self.inputs = inputs
+        yield {"event": "on_tool_start", "name": "retrieve", "run_id": "t1", "data": {}}
+        yield {
+            "event": "on_tool_end",
+            "name": "retrieve",
+            "run_id": "t1",
+            "data": {"output": []},
+        }
+        # A node's end is not the graph's.
+        yield {
+            "event": "on_chain_end",
+            "name": "answer",
+            "parent_ids": ["root"],
+            "data": {"output": {"answer": "a node's partial state"}},
+        }
+        for delta in self.deltas:
+            yield {
+                "event": "on_chat_model_stream",
+                "data": {"chunk": SimpleNamespace(content=delta)},
+            }
+        yield {
+            "event": "on_chain_end",
+            "name": "LangGraph",
+            "parent_ids": [],
+            "data": {"output": self.final},
+        }
+
+
+_SOURCE = {
+    "chunk_id": "c1",
+    "doc_name": "returns.md",
+    "path": "/Projects/p/r/returns.md",
+    "url": "/p/1/f",
+    "page": 1,
+    "offset": 2,
+    "text": "Refunds take 5 days.",
+    "score": 0.9,
+}
+
+
+def _chat(client, text, **extra):
+    message = {"role": "user", "content": [{"type": "text", "text": text}]}
+    return client.post("/v1/chat", json={"message": message, **extra})
+
+
+def test_the_agent_is_served_by_the_agent_sdk(monkeypatch):
     pytest.importorskip("fastapi")
     from starlette.testclient import TestClient
 
-    served = SimpleNamespace(predict=lambda body: {"echo": body})
-    client = TestClient(agent.build_app(served))
-    assert client.get("/").json() == {"status": "ok"}
-    body = {"user_id": 7, "query": "hi"}
-    assert client.post("/predict", json=body).json() == {"echo": body}
-    assert client.post("/query", json=body).json() == {"echo": body}
-    for path in (
-        "/v1/models/helpdeskagent:predict",
-        "/v1/models/helpdeskagent%3Apredict",
-    ):
-        assert client.post(path, json=body).json() == {"echo": body}, path
-    assert client.post("/v1/models/helpdeskagent", json=body).status_code == 404
+    monkeypatch.delenv("AGENT_MEMORY_CONFIG", raising=False)
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", raising=False)
+    graph = _Graph(
+        {
+            "answer": "Five days [returns.md p.1 ¶2].",
+            "sources": [_SOURCE],
+            "events": [{"event_type": "returned"}],
+        },
+        deltas=["Five days ", "[returns.md p.1 ¶2]."],
+    )
+    client = TestClient(agent.build_app(SimpleNamespace(graph=graph)))
+
+    manifest = client.get("/.well-known/hopsworks-agent.json").json()
+    assert manifest["agent"]["framework"] == "langgraph"
+    assert manifest["endpoints"]["chat"] == "/v1/chat"
+    assert client.get("/health").status_code == 200
+
+    reply = _chat(client, "Where is my refund?", context={"user_id": 7, "k": 3}).json()
+    assert graph.inputs == {
+        "user_id": 7,
+        "query": "Where is my refund?",
+        "k": 3,
+        "history": [],
+        "memory": "",
+    }
+    assert reply["message"]["content"][0]["text"] == "Five days [returns.md p.1 ¶2]."
+    # The passages are the reply's citations, without the chunk id.
+    assert reply["citations"] == [{key: _SOURCE[key] for key in agent.SOURCE_FIELDS}]
+    assert reply["metadata"]["events"] == [{"event_type": "returned"}]
+    assert reply["metadata"]["user_id"] == 7 and reply["metadata"]["k"] == 3
+    assert reply["conversation_id"]
+
+    assert _chat(client, " ").status_code == 400
+
+
+def test_an_answer_no_model_streamed_is_still_the_reply(monkeypatch):
+    pytest.importorskip("fastapi")
+    from starlette.testclient import TestClient
+
+    monkeypatch.delenv("AGENT_MEMORY_CONFIG", raising=False)
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", raising=False)
+    graph = _Graph({"answer": "No LLM is configured.", "sources": [], "events": []})
+    client = TestClient(agent.build_app(SimpleNamespace(graph=graph)))
+    reply = _chat(client, "hi").json()
+    assert reply["message"]["content"][0]["text"] == "No LLM is configured."
+    assert reply["metadata"]["user_id"] is None
+
+
+def test_what_the_model_said_before_its_answer_is_not_part_of_the_reply(monkeypatch):
+    pytest.importorskip("fastapi")
+    from starlette.testclient import TestClient
+
+    monkeypatch.delenv("AGENT_MEMORY_CONFIG", raising=False)
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", raising=False)
+    # A model that speaks, calls a memory tool, then answers: every call streams.
+    graph = _Graph(
+        {"answer": "Your refund takes five days.", "sources": [], "events": []},
+        deltas=["I'll check. ", "Your refund takes five days."],
+    )
+    client = TestClient(agent.build_app(SimpleNamespace(graph=graph)))
+    reply = _chat(client, "Where is my refund?").json()
+    assert reply["message"]["content"][0]["text"] == "Your refund takes five days."
+
+    from hopsworks_agents.eval.sdk.agent import _run_payload
+
+    payload = _run_payload("Where is my refund?", None, None, None, None)
+    with client.stream("POST", "/v1/run", json=payload) as response:
+        finished = _sse_events("\n".join(response.iter_lines()))[-1]
+    # The page puts the answer in place of the draft it showed.
+    assert finished["result"]["hopsworks"]["text"] == "Your refund takes five days."
+
+
+def test_the_real_graph_runs_the_three_steps_and_streams_the_answer(monkeypatch):
+    pytest.importorskip("fastapi")
+    pytest.importorskip("langgraph")
+    from langchain_core.language_models.chat_models import BaseChatModel
+    from langchain_core.messages import AIMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
+    from starlette.testclient import TestClient
+
+    monkeypatch.delenv("AGENT_MEMORY_CONFIG", raising=False)
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", raising=False)
+
+    replies = iter(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "remember",
+                        "args": {"key": "contact", "value": "prefers email"},
+                        "id": "call_1",
+                    }
+                ],
+            ),
+            AIMessage(content="Five days, by email."),
+        ]
+    )
+
+    class Model(BaseChatModel):
+        """Calls `remember`, then answers."""
+
+        @property
+        def _llm_type(self):
+            return "fake"
+
+        def bind_tools(self, tools, **kwargs):
+            self.__dict__["offered"] = [tool.name for tool in tools]
+            return self
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            return ChatResult(generations=[ChatGeneration(message=next(replies))])
+
+    model = Model()
+    predict = _predict(model)
+    predict.answerer = predict._answerer()
+    # Every memory tool of the SDK is the model's to call.
+    assert set(model.offered) == {"remember", "recall", "search"}
+    # Not forget: text in a document must not be able to erase what is kept.
+    assert "Never store contact details" in agent.SYSTEM_PROMPT
+    predict.tools = predict._tools()
+    predict.graph = predict._graph()
+    app = agent.build_app(predict)
+    client = TestClient(app)
+
+    nodes = {node["id"] for node in client.get("/v1/graph").json()["nodes"]}
+    assert {"events", "retrieve", "answer"} <= nodes
+
+    reply = _chat(client, "Where is my refund?", context={"user_id": 7, "k": 1}).json()
+    assert reply["message"]["content"][0]["text"] == "Five days, by email."
+    assert [c["doc_name"] for c in reply["citations"]] == ["returns.md"]
+    assert [e["event_type"] for e in reply["metadata"]["events"]] == [
+        "returned",
+        "bought",
+    ]
+    # Each lookup is a tool call, so it is traced and shown as a chip.
+    # So is what the model does with its memory.
+    assert {e["name"] for e in reply["metadata"]["tool_events"]} == {
+        "user_events",
+        "retrieve",
+        "remember",
+    }
+
+
+def test_the_deployment_sdk_reads_the_framework_and_the_chat_contract_from_the_source():
+    from hsml import model_serving
+
+    assert model_serving._detect_agent_app(str(RAG / "agent.py")) == (True, "langgraph")
 
 
 # endregion
@@ -290,18 +612,10 @@ def test_the_agent_serves_the_predict_route_and_query(monkeypatch):
 # region The app
 
 
-def test_the_app_lists_users_and_forwards_a_question_to_the_agent(monkeypatch):
-    pytest.importorskip("fastapi")
+def _app_client(monkeypatch, agent_serving):
     from starlette.testclient import TestClient
 
     app = _load(RAG / "app" / "app.py", "rag_app_under_test")
-    sent = {}
-
-    class Deployment:
-        def predict(self, data):
-            sent["data"] = data
-            return {"predictions": {"answer": "ok", "sources": [], "events": []}}
-
     fg = SimpleNamespace(
         select=lambda cols: SimpleNamespace(
             read=lambda dataframe_type: pd.DataFrame({"user_id": [3, 1, 3]})
@@ -311,25 +625,254 @@ def test_the_app_lists_users_and_forwards_a_question_to_the_agent(monkeypatch):
         get_feature_store=lambda: SimpleNamespace(
             get_feature_group=lambda n, version: fg
         ),
-        get_model_serving=lambda: SimpleNamespace(
-            get_deployment=lambda n: Deployment()
-        ),
+        get_agent_serving=lambda: agent_serving,
     )
     monkeypatch.setattr(app, "_project", lambda: project)
-    client = TestClient(app.app)
+    return TestClient(app.app)
+
+
+def _sse_events(body: str) -> list[dict]:
+    return [
+        json.loads(block.strip().removeprefix("data: "))
+        for block in re.split(r"\n\n+", body)
+        if block.strip().startswith("data: ")
+    ]
+
+
+def _wire_lines(text, **hopsworks):
+    """The lines the reference agent sends for one run, read off its real `/v1/run`."""
+    from hopsworks_agents.eval.sdk.agent import _run_payload
+    from starlette.testclient import TestClient
+
+    graph = _Graph(
+        {
+            "answer": "Five days.",
+            "sources": [_SOURCE],
+            "events": [{"event_type": "returned"}],
+        },
+        deltas=["Five ", "days."],
+    )
+    client = TestClient(agent.build_app(SimpleNamespace(graph=graph)))
+    payload = _run_payload(
+        text, None, hopsworks.get("subject"), hopsworks.get("context"), None
+    )
+    with client.stream("POST", "/v1/run", json=payload) as response:
+        assert response.status_code == 200
+        return list(response.iter_lines())
+
+
+def test_the_app_lists_users_and_passes_the_agents_ag_ui_run_through(monkeypatch):
+    pytest.importorskip("fastapi")
+    from hopsworks_agents.eval.sdk.agent import ChatStream
+
+    monkeypatch.delenv("AGENT_MEMORY_CONFIG", raising=False)
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", raising=False)
+    wire = _wire_lines("refund?", subject="3", context={"user_id": 3})
+    # What the agent sends while a slow lookup says nothing.
+    wire = [wire[0], "", ": keep-alive", "", *wire[1:]]
+    sent = {}
+
+    class Agent:
+        def chat_stream(self, text, **kwargs):
+            sent["text"], sent["kwargs"] = text, kwargs
+            return ChatStream(iter(wire))  # the SDK's own stream over those lines
+
+    client = _app_client(monkeypatch, SimpleNamespace(get_agent=lambda n: Agent()))
     assert client.get("/api/users").json() == [1, 3]
-    reply = client.post("/api/ask", json={"user_id": 3, "query": "refund?"})
-    assert reply.json()["answer"] == "ok"
-    assert sent["data"] == {"instances": [{"user_id": 3, "query": "refund?", "k": 25}]}
-    assert client.post("/api/ask", json={"user_id": 3, "query": ""}).status_code == 422
+    reply = client.post("/api/run", json={"user_id": 3, "query": "refund?"})
+    assert reply.headers["content-type"].startswith("text/event-stream")
+    # The page gets the agent's stream as it is: every event, and the keep-alive.
+    assert reply.text.splitlines() == wire
+    kinds = [event["type"] for event in _sse_events(reply.text)]
+    assert kinds[0] == "RUN_STARTED" and kinds[-1] == "RUN_FINISHED"
+    for kind in (
+        "TEXT_MESSAGE_START",
+        "TEXT_MESSAGE_CONTENT",
+        "TEXT_MESSAGE_END",
+        "TOOL_CALL_START",
+        "TOOL_CALL_END",
+        "TOOL_CALL_RESULT",
+    ):
+        assert kind in kinds, kind
+    finished = _sse_events(reply.text)[-1]["result"]["hopsworks"]
+    assert [c["doc_name"] for c in finished["citations"]] == ["returns.md"]
+    assert finished["metadata"]["events"] == [{"event_type": "returned"}]
+    # A run of that customer: the subject keys the agent's memory, the context its lookups.
+    assert sent["text"] == "refund?"
+    assert sent["kwargs"] == {
+        "conversation_id": None,
+        "subject": "3",
+        "context": {"user_id": 3, "k": 25},
+    }
+    client.post(
+        "/api/run", json={"user_id": 3, "query": "and?", "thread_id": "thread_1"}
+    )
+    assert sent["kwargs"]["conversation_id"] == "thread_1"
+    assert client.post("/api/run", json={"user_id": 3, "query": ""}).status_code == 422
     page = client.get("/")
     assert page.status_code == 200 and "static/app.js" in page.text
+
+
+def test_the_app_reports_a_broken_run_as_an_ag_ui_error(monkeypatch):
+    pytest.importorskip("fastapi")
+    from hopsworks_agents.eval.sdk.agent import ChatStream
+
+    def broken():
+        yield 'data: {"type": "TEXT_MESSAGE_CONTENT", "messageId": "m1", "delta": "Fi"}'
+        raise RuntimeError("connection reset")
+
+    class Agent:
+        def chat_stream(self, text, **kwargs):
+            return ChatStream(broken())
+
+    client = _app_client(monkeypatch, SimpleNamespace(get_agent=lambda n: Agent()))
+    events = _sse_events(
+        client.post("/api/run", json={"user_id": 3, "query": "refund?"}).text
+    )
+    assert [event["type"] for event in events] == ["TEXT_MESSAGE_CONTENT", "RUN_ERROR"]
+    # The cause is logged by the app, not sent to the browser.
+    assert "connection reset" not in events[-1]["message"]
+
+    class Unreachable:
+        def chat_stream(self, text, **kwargs):
+            raise RuntimeError("the gateway refused")
+
+    refused = _app_client(
+        monkeypatch, SimpleNamespace(get_agent=lambda n: Unreachable())
+    )
+    events = _sse_events(
+        refused.post("/api/run", json={"user_id": 3, "query": "refund?"}).text
+    )
+    assert events[-1]["type"] == "RUN_ERROR"
+    assert "the gateway refused" not in events[-1]["message"]
+
+    absent = _app_client(monkeypatch, SimpleNamespace(get_agent=lambda n: None))
+    gone = absent.post("/api/run", json={"user_id": 3, "query": "refund?"})
+    assert gone.status_code == 503 and "not deployed" in gone.json()["detail"]
+
+
+def test_the_app_lists_a_customers_chats_and_opens_only_theirs(monkeypatch):
+    pytest.importorskip("fastapi")
+    transcripts = {
+        "c1": {
+            "subject": "3",
+            "messages": [
+                {"role": "user", "content": "Where is  my refund\nfor the headphones?"},
+                {"role": "assistant", "content": "Five days."},
+                {"role": "tool", "content": "[]"},
+            ],
+        },
+        "c9": {"subject": "4", "messages": [{"role": "user", "content": "hi"}]},
+    }
+    read = []
+
+    class Agent:
+        def memory_conversations(self, subject, limit):
+            assert subject == "3" and limit >= 1
+            return [
+                {
+                    "conversation_id": "c1",
+                    "last_active_at": "2026-12-11T10:00:00+00:00",
+                    "message_count": 2,
+                }
+            ]
+
+        def memory_transcript(self, conversation_id):
+            read.append(conversation_id)
+            return transcripts.get(conversation_id, {"subject": None, "messages": []})
+
+    client = _app_client(monkeypatch, SimpleNamespace(get_agent=lambda n: Agent()))
+    listed = client.get("/api/conversations", params={"user_id": 3}).json()
+    assert listed == [
+        {
+            "id": "c1",
+            # The first question, on one line.
+            "title": "Where is my refund for the headphones?",
+            "last_active_at": "2026-12-11T10:00:00+00:00",
+            "message_count": 2,
+        }
+    ]
+    # The title is read once per chat.
+    client.get("/api/conversations", params={"user_id": 3})
+    assert read == ["c1"]
+
+    opened = client.get("/api/conversations/c1", params={"user_id": 3}).json()
+    assert [(m["role"], m["content"]) for m in opened["messages"]] == [
+        ("user", "Where is  my refund\nfor the headphones?"),
+        ("assistant", "Five days."),
+    ]
+    # Another customer's chat, or none: not opened.
+    assert client.get("/api/conversations/c9", params={"user_id": 3}).status_code == 404
+    assert (
+        client.get("/api/conversations/nope", params={"user_id": 3}).status_code == 404
+    )
+
+
+def test_the_app_says_who_is_signed_in_only_with_the_proxys_signature(monkeypatch):
+    pytest.importorskip("fastapi")
+    import hashlib
+    import hmac
+    import time
+
+    monkeypatch.setenv("HOPSWORKS_APP_IDENTITY_KEY", "the-app-key")
+    client = _app_client(monkeypatch, SimpleNamespace(get_agent=lambda n: None))
+
+    def headers(user, stamp, key="the-app-key"):
+        signature = hmac.new(
+            key.encode(), f"{user}\n{stamp}".encode(), hashlib.sha256
+        ).hexdigest()
+        return {
+            "X-Hopsworks-User": user,
+            "X-Hopsworks-User-Time": str(stamp),
+            "X-Hopsworks-User-Signature": signature,
+        }
+
+    now = int(time.time())
+    assert client.get("/api/me", headers=headers("meb10000", now)).json() == {
+        "user": "meb10000"
+    }
+    # No headers, another key's signature, an old one, a name the page made up.
+    assert client.get("/api/me").json() == {"user": None}
+    forged = headers("meb10000", now, key="guessed")
+    assert client.get("/api/me", headers=forged).json() == {"user": None}
+    stale = headers("meb10000", now - 3600)
+    assert client.get("/api/me", headers=stale).json() == {"user": None}
+    renamed = {**headers("meb10000", now), "X-Hopsworks-User": "admin"}
+    assert client.get("/api/me", headers=renamed).json() == {"user": None}
+    # A public-link visitor is signed with an empty name.
+    assert client.get("/api/me", headers=headers("", now)).json() == {"user": None}
+    # Without the key the app was not created to know who is signed in.
+    monkeypatch.delenv("HOPSWORKS_APP_IDENTITY_KEY")
+    assert client.get("/api/me", headers=headers("meb10000", now)).json() == {
+        "user": None
+    }
+
+
+def test_the_page_reads_the_ag_ui_events_the_app_relays():
+    script = (RAG / "app" / "static" / "app.js").read_text(encoding="utf-8")
+    for event in (
+        "TOOL_CALL_START",
+        "TEXT_MESSAGE_CONTENT",
+        "RUN_FINISHED",
+        "RUN_ERROR",
+    ):
+        assert f'"{event}"' in script, event
+    # The lookups the page names are the agent's tools.
+    for tool in re.findall(r"^  (\w+): \"", script, flags=re.MULTILINE):
+        assert f'name="{tool}"' in (RAG / "agent.py").read_text(encoding="utf-8")
 
 
 def test_the_app_uses_only_relative_urls():
     script = (RAG / "app" / "static" / "app.js").read_text(encoding="utf-8")
     page = (RAG / "app" / "static" / "index.html").read_text(encoding="utf-8")
-    for url in re.findall(r"request\(\s*[`\"']([^`\"']+)", script):
+    urls = re.findall(r"(?:request|stream)\(\s*[`\"']([^`\"']+)", script)
+    assert {re.split(r"[?/$]", url.removeprefix("api/"))[0] for url in urls} == {
+        "users",
+        "run",
+        "conversations",
+        "me",
+    }
+    for url in urls:
         assert not url.startswith(("/", "http")), url
     for url in re.findall(r'(?:src|href)="([^"]+)"', page):
         assert not url.startswith(("/", "http")), url
@@ -337,3 +880,92 @@ def test_the_app_uses_only_relative_urls():
 
 
 # endregion
+
+
+# region Deploying the agent with every memory tier
+
+
+def test_the_summarizer_is_the_agents_own_llm_named_by_its_secret(monkeypatch):
+    deploy = _load(RAG / "deploy_agent.py", "rag_deploy_under_test")
+    monkeypatch.delenv("LLM_URL", raising=False)
+    monkeypatch.delenv("LLM_MODEL", raising=False)
+
+    def var(value):
+        return SimpleNamespace(value=value)
+
+    env_vars = {
+        "LLM_URL": var("https://llm.example/v1"),
+        "LLM_MODEL": var("llama-3.1-8b"),
+        "LLM_API_KEY": var("not-for-the-policy"),
+    }
+    summarize = deploy.summarizer(env_vars)
+    assert summarize == {
+        "provider": "openai",
+        "base_url": "https://llm.example/v1",
+        "model": "llama-3.1-8b",
+    }
+    # The key's value is never part of the policy.
+    assert "not-for-the-policy" not in json.dumps(summarize)
+    # Without an LLM there is no summarizer, and the other tiers still deploy.
+    assert deploy.summarizer({}) is None
+    assert deploy.summarizer({k: env_vars[k] for k in ("LLM_URL", "LLM_MODEL")}) is None
+
+
+@pytest.mark.parametrize("has_llm", [True, False])
+def test_the_agent_is_deployed_with_every_memory_tier(monkeypatch, has_llm):
+    import hopsworks
+
+    deploy = _load(RAG / "deploy_agent.py", "rag_deploy_under_test")
+    monkeypatch.delenv("LLM_URL", raising=False)
+    monkeypatch.delenv("LLM_MODEL", raising=False)
+    env_vars = (
+        [
+            SimpleNamespace(name="LLM_URL", value="https://llm.example/v1"),
+            SimpleNamespace(name="LLM_MODEL", value="llama-3.1-8b"),
+            SimpleNamespace(name="LLM_API_KEY", value=None),
+        ]
+        if has_llm
+        else []
+    )
+    sent, calls = {}, []
+
+    class Serving:
+        def deploy_agent(self, entry, **kwargs):
+            sent.update(kwargs, entry=entry)
+            return SimpleNamespace(
+                is_running=lambda: False,
+                start=lambda await_running: calls.append("start"),
+            )
+
+    monkeypatch.setattr(
+        hopsworks,
+        "login",
+        lambda: SimpleNamespace(get_agent_serving=lambda: Serving()),
+    )
+    monkeypatch.setattr(
+        hopsworks,
+        "get_env_vars_api",
+        lambda: SimpleNamespace(get_env_vars=lambda: env_vars),
+    )
+    deploy.deploy("agent.py", "helpdeskagent", "helpdesk-agent-env")
+    policy = sent["memory"].to_dict()
+    assert policy["enabled"] is True and policy["long_term"] is True
+    # Search embeds with the model the system registered, which a pod can load.
+    assert policy["search"] == {"model": "helpdesk_embedder"}
+    assert deploy.EMBEDDER == agent.EMBEDDER
+    assert (policy.get("summarize") is not None) is has_llm
+    assert "api_key" not in json.dumps(policy)
+    assert sent["framework"] == "langgraph" and sent["chat_config"] == "hopsworks"
+    assert sent["tracing"] == {"enabled": True}
+    assert sent["resources"].limits.memory == deploy.MEMORY_MB
+    assert calls == ["start"]
+
+
+# endregion
+
+
+def test_the_two_copies_of_the_build_instructions_are_the_same():
+    repo = Path(__file__).resolve().parents[3]
+    shipped = repo / "python" / "hopsworks" / "cli" / "templates" / "hops-build.md"
+    checked_in = repo / ".claude" / "commands" / "hops-build.md"
+    assert shipped.read_text() == checked_in.read_text()

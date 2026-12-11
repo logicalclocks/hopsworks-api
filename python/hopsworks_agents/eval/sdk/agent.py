@@ -1422,10 +1422,12 @@ class ChatStream:
     """A reply as the agent produces it.
 
     Iterate it for the text deltas; `events()` for every frame; `reply` for the
-    completed `ChatReply`. Whichever is used, the stream is read once.
+    completed `ChatReply`; `sse()` for the run as the agent sent it. Whichever is
+    used, the stream is read once.
     """
 
     def __init__(self, lines: Iterable[str]):
+        self._lines = lines
         self._frames = self._parse(lines)
         self._chunks: list[str] = []
         self._tool_events: list[ToolEvent] = []
@@ -1441,6 +1443,35 @@ class ChatStream:
     def events(self) -> Iterator[StreamFrame]:
         """Every frame in order: deltas, tool events and the completed reply."""
         yield from self._frames
+        self._exhausted = True
+
+    @public
+    def sse(self) -> Iterator[str]:
+        """The run's server-sent events as the agent sent them, a line at a time.
+
+        For a server that relays the run to an AG-UI client of its own, such as
+        an app's page: every AG-UI event the agent sent reaches that client
+        unchanged, the lifecycle events included, and so do the comment lines
+        the agent sends to keep a quiet connection open.
+        Each item is one line with its line ending, and an empty line ends an event.
+
+        Nothing is interpreted, so `text`, `tool_events` and `reply` stay empty,
+        and an agent's `RUN_ERROR` is an event like the others rather than an
+        exception.
+        Use `events()` to read the run instead of relaying it.
+
+        Example:
+            ```python
+            stream = agent.chat_stream("Where is order 42?")
+            return StreamingResponse(stream.sse(), media_type="text/event-stream")
+            ```
+
+        Returns:
+            The lines of the event stream.
+        """
+        for raw in self._lines:
+            line = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
+            yield str(line).rstrip("\r\n") + "\n"
         self._exhausted = True
 
     @property

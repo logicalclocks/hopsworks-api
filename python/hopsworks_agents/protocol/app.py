@@ -1070,6 +1070,9 @@ class AgentApp(FastAPI):
                     # a tool of the turn has a question for a person, asked
                     # where raising would not have reached this handler
                     raise Interrupted(list(ctx._deferred_interrupts))
+                # The handler returned: tool spans a stream helper it left open
+                # still holds belong in this turn's events.
+                ctx._helper_calls._stop()
                 return self._finalize(result, ctx)
             # collect the stream into a single response
             chunks: list[str] = []
@@ -1079,6 +1082,7 @@ class AgentApp(FastAPI):
                     final = item
                 else:
                     chunks.append(item)
+            ctx._helper_calls._stop()
             return self._merge_stream_result(chunks, final, ctx)
         finally:
             current_context.reset(token)
@@ -2140,6 +2144,9 @@ class _TurnRun:
             else:
                 async for item in app._invoke_stream(ctx):
                     if isinstance(item, ChatResponse):
+                        # Before the final goes out: tool spans a stream helper
+                        # the handler left open still holds belong in this turn.
+                        ctx._helper_calls._stop()
                         outcome["final"] = item
                         await queue.put(("stream_final", item))
                     else:
@@ -2161,6 +2168,8 @@ class _TurnRun:
                 )
             )
         finally:
+            # A handler that failed or was cut short: nothing stays held.
+            ctx._helper_calls._stop()
             self._current_context.reset(token)
             await queue.put(("done", None))
 
