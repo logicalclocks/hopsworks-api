@@ -47,7 +47,7 @@ replace the pull request step with its compare link,
 open. Never ask the user to paste a token into the session.
 
 None of the three: stop and tell the user any one fixes it: `gh auth login`, a GitHub
-token in Hopsworks Account Settings (Git providers) and a new terminal, or an SSH key
+token in Hopsworks Account Settings (Git providers), or an SSH key
 at `<project home>/.ssh/id_rsa` added to their GitHub account. Hopsworks terminals keep
 `~/.config/gh` and `~/.ssh` in the project's HopsFS home, so each project needs one of
 them once.

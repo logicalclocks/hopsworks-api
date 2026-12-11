@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import os
 import re
+import subprocess
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 
 DEFAULT = "github.com"
@@ -86,3 +87,72 @@ def credential_for(name: str, path: Path | None = None) -> str | None:
         ):
             return unquote(parts.password)
     return None
+
+
+def saved_credential(name: str) -> tuple[str, str] | None:
+    """The GitHub credential saved under Account settings > Git providers for exactly the host `name`.
+
+    Needs a live client. The Terminal writes these to ~/.git-credentials when it
+    starts, so this is for a token saved since.
+
+    Args:
+        name: The host.
+
+    Returns:
+        The user name and the token, None when the account has no complete credential for the host.
+    """
+    from hopsworks_common import client
+
+    reply = client._get_instance()._send_request("GET", ["users", "git", "provider"])
+    for item in (reply or {}).get("items") or []:
+        if (
+            str(item.get("gitProvider") or "").lower() == "github"
+            and (item.get("host") or DEFAULT).lower() == name.lower()
+            and item.get("username")
+            and item.get("token")
+        ):
+            return item["username"], item["token"]
+    return None
+
+
+def remember(name: str, username: str, token: str, path: Path | None = None) -> None:
+    """Record a credential for the host `name` in ~/.git-credentials, as the Terminal does when it starts.
+
+    git over HTTPS then uses it too: the credential store is made git's helper
+    when git has none; a helper the user chose is left alone.
+
+    Args:
+        name: The host.
+        username: The account the token belongs to.
+        token: The token.
+        path: The credentials file, ~/.git-credentials by default.
+    """
+    path = path or Path.home() / ".git-credentials"
+    line = (
+        f"https://{quote(username, safe='')}:{quote(token, safe='')}@{name.lower()}\n"
+    )
+    try:
+        before = path.read_text(encoding="utf-8")
+    except OSError:
+        before = ""
+    if before and not before.endswith("\n"):
+        before += "\n"
+    path.touch(mode=0o600, exist_ok=True)
+    path.chmod(0o600)
+    path.write_text(before + line, encoding="utf-8")
+    try:
+        helper = subprocess.run(
+            ["git", "config", "--global", "--get", "credential.helper"],
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+        if helper.returncode == 1 and not helper.stdout.strip():
+            subprocess.run(
+                ["git", "config", "--global", "credential.helper", "store"],
+                capture_output=True,
+                timeout=15,
+                check=False,
+            )
+    except (OSError, subprocess.TimeoutExpired):
+        pass

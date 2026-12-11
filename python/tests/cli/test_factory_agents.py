@@ -305,6 +305,51 @@ def test_github_token_prints_the_token_for_the_cluster_host(tmp_path, monkeypatc
     assert CliRunner().invoke(cli, ["factory", "github-token"]).exit_code == 1
 
 
+def test_github_token_reads_a_token_saved_after_the_terminal_started(
+    tmp_path, monkeypatch
+):
+    from hopsworks.cli import github_host, session
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.delenv("GH_HOST", raising=False)
+    monkeypatch.setattr(session, "get_project", lambda ctx: None)
+    saved = {"github.com": ("me", "saved-token")}
+    monkeypatch.setattr(github_host, "saved_credential", lambda host: saved.get(host))
+    monkeypatch.setattr(
+        github_host.subprocess,
+        "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, b"store\n", b""),
+    )
+    done = CliRunner().invoke(cli, ["factory", "github-token"])
+    assert done.exit_code == 0, done.output
+    assert done.output.strip() == "saved-token"
+    # Recorded as the Terminal does at start, for git over HTTPS and the next call.
+    assert (tmp_path / ".git-credentials").read_text(encoding="utf-8") == (
+        "https://me:saved-token@github.com\n"
+    )
+    saved.clear()
+    assert CliRunner().invoke(cli, ["factory", "github-token"]).output.strip() == (
+        "saved-token"
+    )
+
+
+def test_github_token_has_none_when_the_cluster_cannot_be_asked(tmp_path, monkeypatch):
+    import click
+    from hopsworks.cli import session
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+
+    def refuse(ctx):
+        raise click.ClickException("Not authenticated.")
+
+    monkeypatch.setattr(session, "get_project", refuse)
+    done = CliRunner().invoke(cli, ["factory", "github-token"])
+    assert done.exit_code == 1
+    assert done.output == ""
+
+
 @pytest.mark.usefixtures("quiet")
 def test_a_copilot_system_refuses_a_change_outside_the_lease(tmp_path, monkeypatch):
     assert _example(tmp_path, monkeypatch, ["1"], "churn-example").exit_code == 0

@@ -63,3 +63,69 @@ def test_credential_for_takes_only_the_exact_host(tmp_path):
     assert github_host.credential_for("corp.example", credentials) is None
     assert github_host.credential_for("other.ghe.com", credentials) is None
     assert github_host.credential_for("github.com", tmp_path / "missing") is None
+
+
+def test_saved_credential_takes_only_the_github_credential_of_the_host(mocker):
+    send = mocker.patch("hopsworks_common.client._get_instance")
+    send.return_value._send_request.return_value = {
+        "items": [
+            {
+                "gitProvider": "GitLab",
+                "host": "github.com",
+                "username": "x",
+                "token": "no",
+            },
+            {
+                "gitProvider": "GitHub",
+                "host": "octo.ghe.com",
+                "username": "t",
+                "token": "tenant",
+            },
+            {"gitProvider": "GitHub", "username": "me", "token": "public"},
+            {
+                "gitProvider": "GitHub",
+                "host": "half.ghe.com",
+                "username": "me",
+                "token": "",
+            },
+        ]
+    }
+    assert github_host.saved_credential("github.com") == ("me", "public")
+    assert github_host.saved_credential("OCTO.ghe.com") == ("t", "tenant")
+    assert github_host.saved_credential("half.ghe.com") is None
+    assert github_host.saved_credential("other.ghe.com") is None
+    send.return_value._send_request.return_value = None
+    assert github_host.saved_credential("github.com") is None
+
+
+def test_remember_records_the_credential_for_git(tmp_path, monkeypatch):
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        return github_host.subprocess.CompletedProcess(cmd, 1, b"", b"")
+
+    monkeypatch.setattr(github_host.subprocess, "run", run)
+    credentials = tmp_path / ".git-credentials"
+    credentials.write_text("https://me:lab@gitlab.com", encoding="utf-8")
+    github_host.remember("GitHub.com", "me@corp", "to/ken", credentials)
+    assert credentials.read_text(encoding="utf-8") == (
+        "https://me:lab@gitlab.com\nhttps://me%40corp:to%2Fken@github.com\n"
+    )
+    assert credentials.stat().st_mode & 0o777 == 0o600
+    assert github_host.credential_for("github.com", credentials) == "to/ken"
+    # git had no credential helper, so the store becomes it.
+    assert calls[-1] == ["git", "config", "--global", "credential.helper", "store"]
+
+
+def test_remember_leaves_a_credential_helper_the_user_chose(tmp_path, monkeypatch):
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        return github_host.subprocess.CompletedProcess(cmd, 0, b"osxkeychain\n", b"")
+
+    monkeypatch.setattr(github_host.subprocess, "run", run)
+    github_host.remember("github.com", "me", "token", tmp_path / "new")
+    assert len(calls) == 1
+    assert github_host.credential_for("github.com", tmp_path / "new") == "token"
