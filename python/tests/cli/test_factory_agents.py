@@ -297,6 +297,7 @@ def test_github_token_prints_the_token_for_the_cluster_host(tmp_path, monkeypatc
     (tmp_path / ".git-credentials").write_text(
         "https://me:public@github.com\nhttps://me:tenant@octo.ghe.com\n",
         encoding="utf-8",
+        newline="\n",
     )
     done = CliRunner().invoke(cli, ["factory", "github-token"])
     assert done.exit_code == 0, done.output
@@ -320,7 +321,9 @@ def test_github_token_in_a_terminal_follows_the_account(tmp_path, monkeypatch):
     monkeypatch.setattr(github_host, "gh_login", lambda name: False)
     monkeypatch.chdir(home)
     # The Terminal started with account A; the user has since switched the provider to B.
-    (home / ".git-credentials").write_text("https://a:token-a@github.com\n", "utf-8")
+    (home / ".git-credentials").write_text(
+        "https://a:token-a@github.com\n", encoding="utf-8", newline="\n"
+    )
     (mount / "github").write_text("https://b:token-b@github.com", "utf-8")
     done = CliRunner().invoke(cli, ["factory", "github-token"])
     assert done.exit_code == 0, done.output
@@ -399,7 +402,7 @@ def test_github_token_checks_the_credential_git_sends_to_the_push_url(
     home = _terminal(tmp_path, monkeypatch, "https://b:token-b@github.com")
     # A helper for one owner's repositories alone answers as A there.
     other = tmp_path / "other-credentials"
-    other.write_text("https://a:token-a@github.com\n", "utf-8")
+    other.write_text("https://a:token-a@github.com\n", encoding="utf-8", newline="\n")
     key = "credential.https://github.com/acme.helper"
     for args in (
         ["credential.helper", "store"],
@@ -477,7 +480,7 @@ def test_github_token_is_held_back_when_git_would_push_as_another(
     _terminal(tmp_path, monkeypatch, "https://b:token-b@github.com")
     # gh has a login of its own, whose helper git keeps: git answers as A.
     other = tmp_path / "other-credentials"
-    other.write_text("https://a:token-a@github.com\n", "utf-8")
+    other.write_text("https://a:token-a@github.com\n", encoding="utf-8", newline="\n")
     subprocess.run(
         [
             "git",

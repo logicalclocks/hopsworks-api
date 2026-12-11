@@ -59,6 +59,7 @@ def test_credential_for_takes_only_the_exact_host(tmp_path):
         "https://me:lookalike@octo.ghe.com.evil.io\n"
         "http://me:plain@corp.example\n",
         encoding="utf-8",
+        newline="\n",
     )
     assert github_host.credential_for("github.com", credentials) == "public-token"
     assert github_host.credential_for("OCTO.ghe.com", credentials) == "tenant/token"
@@ -115,6 +116,7 @@ def test_sync_replaces_the_credential_of_the_host_and_keeps_the_others(
     credentials.write_text(
         "https://old:old-token@github.com\nhttps://me:lab@gitlab.com\n",
         encoding="utf-8",
+        newline="\n",
     )
     assert github_host.sync("github.com", ("me@corp", "to/ken"), credentials)
     text = credentials.read_text(encoding="utf-8")
@@ -133,6 +135,7 @@ def test_sync_removes_a_credential_the_account_no_longer_holds(tmp_path, monkeyp
     credentials.write_text(
         "https://old:old-token@github.com\nhttps://me:lab@gitlab.com\n",
         encoding="utf-8",
+        newline="\n",
     )
     github_host.sync("github.com", None, credentials)
     assert github_host.credential_for("github.com", credentials) is None
@@ -148,7 +151,9 @@ def test_sync_writes_nothing_when_in_step_and_keeps_a_chosen_helper(
         ["git", "config", "--global", "credential.helper", "cache"], check=True
     )
     credentials = tmp_path / ".git-credentials"
-    credentials.write_text("https://me:token@github.com\n", encoding="utf-8")
+    credentials.write_text(
+        "https://me:token@github.com\n", encoding="utf-8", newline="\n"
+    )
     before = credentials.stat().st_mtime_ns
     github_host.sync("github.com", ("me", "token"), credentials)
     assert credentials.stat().st_mtime_ns == before
@@ -172,7 +177,7 @@ def test_sync_keeps_every_entry_when_hosts_are_saved_at_once(tmp_path, monkeypat
 def _other_helper(tmp_path, entry):
     """Make another credential store, holding `entry`, git's global helper."""
     other = tmp_path / "other-credentials"
-    other.write_text(entry + "\n", encoding="utf-8")
+    other.write_text(entry + "\n", encoding="utf-8", newline="\n")
     subprocess.run(
         [
             "git",
@@ -195,7 +200,9 @@ def test_sync_makes_git_send_the_account_when_another_helper_answers(
     )
     credentials = tmp_path / ".git-credentials"
     # In step with the account already: the file alone does not say what git sends.
-    credentials.write_text("https://b:token-b@github.com\n", encoding="utf-8")
+    credentials.write_text(
+        "https://b:token-b@github.com\n", encoding="utf-8", newline="\n"
+    )
     assert github_host.git_credential("github.com") == ("a", "token-a")
 
     assert github_host.sync("github.com", ("b", "token-b"), credentials)
