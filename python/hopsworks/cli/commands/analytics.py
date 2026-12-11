@@ -301,6 +301,10 @@ def _layer_repo(repo: Path, answers: dict) -> dict:
         "create", True
     ):
         record.update(repo_record(answers["repo"]))
+    elif isinstance(answers.get("repo"), dict) and (
+        account := repo_record(answers["repo"]).get("account")
+    ):
+        record["account"] = account
     elif answers.get("repo") is None:
         for sibling in sorted(repo.glob("*/system.yaml")):
             try:
@@ -655,7 +659,9 @@ def _launch(target: Path, launch: bool, request: str | None = None) -> None:
     agent = agents.of(target)
     request = request or f"/hops-silver {target.name}"
     if meta.get(agents.NEW_REPO):
-        request = agents.with_repo_go_ahead(request, target.name)
+        request = agents.with_repo_go_ahead(
+            request, target.name, meta.get(agents.REPO_ACCOUNT)
+        )
     command = agents.argv(agent, request)
     if not launch or not shutil.which(command[0]):
         click.echo(

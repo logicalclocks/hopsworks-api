@@ -604,6 +604,10 @@ class EvalJob(ApiModel):
     judge_base_url: str = ""
     #: The environment variable holding the judge's key, when not the provider's own.
     judge_api_key_env: str = ""
+    #: The model of the project's LLM gateway the job is given, as ``{"source", "id"}``:
+    #: what the ``hopsworks`` judge provider grades with. None follows the project's
+    #: default model.
+    llm: dict[str, str] | None = None
     created: bool = False
     exists: bool = False
     environments: list[str] = field(default_factory=list)
@@ -637,6 +641,9 @@ class ReviewJob(ApiModel):
     sources: str = "feedback,errors,judge"
     read_source_code: bool = True
     source_location: str = ""
+    #: The model of the project's LLM gateway the job is given, which the ``hopsworks``
+    #: provider reads with. None follows the project's default model.
+    llm: dict[str, str] | None = None
     created: bool = False
     exists: bool = False
     environments: list[str] = field(default_factory=list)

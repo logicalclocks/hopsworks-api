@@ -854,6 +854,33 @@ class TestRuns:
         evals.jobs.update_eval_job("nightly", judge_base_url="", judge_api_key_env="")
         assert session.sent[1][3] == {"judgeBaseUrl": "", "judgeApiKeyEnv": ""}
 
+    def test_the_evaluation_job_can_grade_with_the_projects_llm_gateway(self):
+        # hopsworks needs no key or address: the model is the job's llm pick
+        evals, session = client(
+            Reply({"name": "nightly", "llm": {"source": "EXTERNAL", "id": "gpt"}}),
+            Reply({"name": "nightly"}),
+            Reply({"name": "review"}),
+        )
+        job = evals.jobs.ensure_eval_job(
+            7, judge_provider="hopsworks", llm={"source": "EXTERNAL", "id": "gpt"}
+        )
+        sent = session.sent[0][3]
+        assert sent["judgeProvider"] == "hopsworks"
+        assert sent["llm"] == {"source": "EXTERNAL", "id": "gpt"}
+        assert job.llm == {"source": "EXTERNAL", "id": "gpt"}
+
+        # DEFAULT is how the job goes back to the project's default model
+        evals.jobs.update_eval_job("nightly", llm={"source": "DEFAULT"})
+        assert session.sent[1][3] == {"llm": {"source": "DEFAULT"}}
+
+        evals.jobs.update_review_job(
+            "review", provider="hopsworks", llm={"source": "PROJECT", "id": "qwen"}
+        )
+        assert session.sent[2][3] == {
+            "provider": "hopsworks",
+            "llm": {"source": "PROJECT", "id": "qwen"},
+        }
+
     def test_a_manual_job_run_can_name_the_window_it_samples(self):
         # A scheduled fire grades what arrived since the last one. Trying an
         # evaluator out means naming a window -- yesterday afternoon, twenty
