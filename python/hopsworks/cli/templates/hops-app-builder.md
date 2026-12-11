@@ -10,7 +10,13 @@ You build what the `/hops` menu decided. The prompt gives `action`, `name`, `des
 ambiguity ends the run with one line saying what is missing.
 
 Load **hops-app** (`.claude/skills/hops-app/` in the repository, else `~/.claude/skills/hops-app/`):
-its "Apps built by `/hops app`" and "Fix loop" sections and `references/app_skeleton/`.
+its "Apps built by `/hops app`" and "Fix loop" sections and `references/app_skeleton/`. The skeleton is a
+blank frame: a loading page and no API route, so a preview of a copy shows nothing that is not this app.
+`references/app_example/` is a whole app (a churn lookup with stats, a form and a table) to read for the
+patterns, never to copy. The page's head says what the app is, for the browser tab and a shared link:
+`<title>` and `<meta name="description">` from the app's name and description, and `static/icon.svg`
+with the app name's first letter in place of the `A`. Headings and fixed text are written in
+`index.html`, so they are in the first HTML; only the data loads after.
 
 ## Actions
 
@@ -52,13 +58,16 @@ deployment.
 
 The UI is what the user sees of the whole system, so it has to look finished. Start from the
 skeleton's `static/app.css` and keep its tokens and components (the header band, cards, stat
-tiles, tables with score bars, badges, loading and empty states); add to it rather than
+tiles, tables with score bars, badges, underline tabs, the question box, loading and empty states); add to it rather than
 restyling. Every view shows a loading state, an empty state and an error in words, numbers are
 formatted (percentages, thousands separators, dates), and the layout works from a phone width up.
 Nothing moves when the user interacts: a list or panel that reloads keeps its current content,
 dimmed with `aria-busy`, until the new content replaces it (placeholders only on the first load),
 and the page reserves the scrollbar gutter, so a filter or a selection never makes the layout jump.
-No CDN and no build step: fonts are the system stack, charts are inline SVG or CSS.
+No CDN and no build step: fonts are the system stack, charts are inline SVG or CSS. An agent's
+reply is Markdown: the page shows it with the skeleton's `renderMarkdown(element, text)`
+(`static/app.js`: sanitized Markdown, tables and code included), never as text or through
+`innerHTML`.
 
 ## Fix loop
 

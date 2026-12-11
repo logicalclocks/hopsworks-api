@@ -1,21 +1,35 @@
-// The page asks the app's own server, which queries Trino; a relative URL keeps
-// the Hopsworks proxy mount.
-const response = await fetch("api/rows?limit=100", { headers: { Accept: "application/json" } });
-const body = await response.json();
-const table = document.getElementById("rows");
-
-if (!response.ok) {
-  table.tBodies[0].replaceChildren();
-  document.getElementById("error").textContent = body.detail || response.statusText;
-} else {
-  const head = document.createElement("tr");
-  for (const name of body.columns) head.append(Object.assign(document.createElement("th"), { textContent: name }));
-  table.tHead.replaceChildren(head);
-  table.tBodies[0].replaceChildren(
-    ...body.rows.map((row) => {
-      const tr = document.createElement("tr");
-      for (const value of row) tr.append(Object.assign(document.createElement("td"), { textContent: value ?? "" }));
-      return tr;
-    }),
-  );
+// The page asks the app's own server, which queries Trino (api/rows reads APP_TABLE); a
+// relative URL keeps the Hopsworks proxy mount.
+export async function getJSON(path) {
+  const response = await fetch(path, { headers: { Accept: "application/json" } });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(body.detail || `${response.status} ${response.statusText}`);
+  return body;
 }
+
+// Tabs (hops-app SKILL.md, "Tabs and the question box"): a click selects a tab and
+// shows the panel its aria-controls names; the arrow keys, Home and End move along the
+// list. Listening on the document covers tabs written into the page later.
+document.addEventListener("click", (event) => {
+  const tab = event.target.closest?.('.tabs [role="tab"]');
+  if (!tab) return;
+  for (const other of tab.closest(".tabs").querySelectorAll('[role="tab"]')) {
+    const selected = other === tab;
+    other.setAttribute("aria-selected", String(selected));
+    other.tabIndex = selected ? 0 : -1;
+    const panel = document.getElementById(other.getAttribute("aria-controls"));
+    if (panel) panel.hidden = !selected;
+  }
+});
+document.addEventListener("keydown", (event) => {
+  const tab = event.target.closest?.('.tabs [role="tab"]');
+  if (!tab) return;
+  const tabs = [...tab.closest(".tabs").querySelectorAll('[role="tab"]')];
+  const last = tabs.length - 1;
+  const at = tabs.indexOf(tab);
+  const to = { ArrowRight: at === last ? 0 : at + 1, ArrowLeft: at === 0 ? last : at - 1, Home: 0, End: last }[event.key];
+  if (to === undefined) return;
+  event.preventDefault();
+  tabs[to].focus();
+  tabs[to].click();
+});
