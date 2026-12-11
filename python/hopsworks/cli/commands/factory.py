@@ -789,6 +789,13 @@ def factory_github_token(account: str | None, remote: str | None) -> None:
                     f"A push to {shown} cannot be checked: it is not an HTTPS URL on {host}, "
                     "so git does not send it the token saved in Hopsworks, and which account it pushes as is not known."
                 )
+            if github_host.sends_authorization(url):
+                # The header authenticates the push, whatever a helper answers; its value is never shown.
+                held(
+                    f"git sends an Authorization header of its own to {shown} from this directory (http.extraHeader), "
+                    "so the push is not made with the token saved in Hopsworks, and which account it pushes as is not known. "
+                    "See `git config --show-origin --name-only --get-regexp 'http\\..*extraheader'`."
+                )
             # The whole URL: a user name in it, or a helper for its owner, selects the credential.
             sent = github_host.git_credential(host, url)
             if sent is None or sent[1] != credential[1]:

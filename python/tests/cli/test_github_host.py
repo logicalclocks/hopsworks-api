@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 
 import pytest
@@ -124,7 +125,8 @@ def test_sync_replaces_the_credential_of_the_host_and_keeps_the_others(
     assert "old-token" not in text
     assert "https://me:lab@gitlab.com" in text
     assert github_host.credential_for("github.com", credentials) == "to/ken"
-    assert credentials.stat().st_mode & 0o777 == 0o600
+    if os.name == "posix":
+        assert credentials.stat().st_mode & 0o777 == 0o600
     # git had no credential helper, so the store becomes it.
     assert _helper(tmp_path) == "store"
 
@@ -318,6 +320,37 @@ def test_on_host(url, expected):
 )
 def test_redacted_shows_no_user_or_password(url, shown):
     assert github_host.redacted(url) == shown
+
+
+def test_sends_authorization_finds_a_header_git_adds_itself(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.chdir(tmp_path)
+    subprocess.run(["git", "init", "-q"], check=True)
+    url = "https://github.com/octo/hops-x.git"
+
+    def header(key, value, where="--local"):
+        subprocess.run(["git", "config", where, "--add", key, value], check=True)
+
+    assert not github_host.sends_authorization(url)
+    # Another header, and an authorization for another host, do not authenticate this push.
+    header("http.extraheader", "X-Trace: 1")
+    header("http.https://gitlab.com/.extraheader", "AUTHORIZATION: basic eA==")
+    assert not github_host.sends_authorization(url)
+    # As actions/checkout sets it, in the repository.
+    header("http.https://github.com/.extraheader", "AUTHORIZATION: basic eA==")
+    assert github_host.sends_authorization(url)
+    subprocess.run(
+        ["git", "config", "--unset-all", "http.https://github.com/.extraheader"],
+        check=True,
+    )
+    assert not github_host.sends_authorization(url)
+    # For every URL, in the user's configuration.
+    header("http.extraHeader", "Authorization: Bearer x", "--global")
+    assert github_host.sends_authorization(url)
+    # Unreadable configuration is not a clean one.
+    monkeypatch.setattr(github_host, "_run", lambda *a, **k: None)
+    assert github_host.sends_authorization(url)
 
 
 def test_push_urls_are_the_ones_git_pushes_to(tmp_path, monkeypatch):

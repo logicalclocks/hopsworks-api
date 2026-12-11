@@ -469,6 +469,22 @@ def test_github_token_checks_the_credential_git_sends_to_the_push_url(
         assert "cannot be checked" in done.output
         assert "s3cret" not in done.output
         assert "token-b" not in done.output
+    # A header git adds itself authenticates the push, whatever the helper answers.
+    assert push_to(mine).exit_code == 0
+    subprocess.run(
+        [
+            "git",
+            "config",
+            "http.https://github.com/.extraheader",
+            "AUTHORIZATION: basic s3cret",
+        ],
+        check=True,
+    )
+    done = push_to(mine)
+    assert done.exit_code == 1
+    assert "Authorization header of its own" in done.output
+    assert "s3cret" not in done.output
+    assert "token-b" not in done.output
     assert home.is_dir()
 
 

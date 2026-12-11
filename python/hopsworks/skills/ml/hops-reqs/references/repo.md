@@ -97,7 +97,8 @@ hops factory github-token ${account:+--account "$account"} --remote origin >/dev
 ```
 
 It reads the push URLs itself (`git remote get-url --push --all origin`) and fails unless
-each is an HTTPS URL on the cluster's GitHub host that git sends the token to; with
+each is an HTTPS URL on the cluster's GitHub host that git sends the token to, with no
+`Authorization` header of git's own (`http.extraHeader`) in the way; with
 `--account`, the token is also the recorded account's. When it fails, do not push: tell
 the user what it said on stderr, which never shows a password a URL carries.
 

@@ -239,6 +239,43 @@ def on_host(url: str, name: str) -> bool:
     )
 
 
+def sends_authorization(url: str) -> bool:
+    """Whether git, run in this directory, sends `url` an `Authorization` header of its own (`http.extraHeader`).
+
+    Such a header, as `actions/checkout` configures one, authenticates the push whatever a credential helper answers,
+    so the helper's credential does not say who pushes.
+    Every configuration git reads here counts: the repository's, the user's, the system's, and the environment's.
+    A header set for a URL counts when that URL is on the same host, or cannot be told apart; the path is not compared.
+
+    Args:
+        url: The HTTPS URL git pushes to.
+
+    Returns:
+        True when one is configured, and when git's configuration could not be read.
+    """
+    done = _run(["git", "config", "--get-regexp", r"^http\.(.*\.)?extraheader$"])
+    if done is None or done.returncode not in (0, 1):
+        return True
+    try:
+        target = (urlsplit(url.strip()).hostname or "").lower()
+    except ValueError:
+        return True
+    for line in done.stdout.splitlines():
+        key, _, value = line.partition(" ")
+        if not value.strip().lower().startswith("authorization:"):
+            continue
+        scope = key[len("http.") : -len("extraheader")].rstrip(".")
+        if not scope:
+            return True
+        try:
+            scoped = (urlsplit(scope).hostname or "").lower()
+        except ValueError:
+            return True
+        if not scoped or "*" in scoped or scoped == target:
+            return True
+    return False
+
+
 def push_urls(remote: str) -> list[str] | None:
     """Every URL a push to `remote` from this directory goes to, as git resolves them (`pushurl`, `pushInsteadOf`).
 
