@@ -70,17 +70,27 @@ async function stream(path, body, onEvent) {
 // What each of the agent's lookups is called while it runs.
 const STEPS = {
   user_events: "Reading the customer's recent events…",
+  find_events: "Searching all customers' events…",
   retrieve: "Searching the help desk documents…",
 };
 
-const PROMPTS = [
-  "Where is my refund?",
-  "How long does standard delivery take?",
-  "Can I return something I bought last month?",
-];
+// What to ask: in general, and of the customer the chat is narrowed to.
+const PROMPTS = {
+  general: [
+    "How long does standard delivery take?",
+    "Which customers bought a standing desk?",
+    "Can something bought last month be returned?",
+  ],
+  customer: [
+    "Where is this customer's refund?",
+    "What did this customer buy most recently?",
+    "Can this customer still return their last order?",
+  ],
+};
 
-// The customer picked, the customers there are, the chat open (an AG-UI thread;
-// null for a new one), and whether a run is in flight.
+// The customer the chat is narrowed to (null: all customers), the customers there
+// are, the chat open (an AG-UI thread; null for a new one), and whether a run is
+// in flight.
 const state = { userId: null, users: [], threadId: null, busy: false };
 
 // region The customer's recent events, above the conversation
@@ -103,9 +113,10 @@ function showEvents(events, note) {
   all.hidden = !events || !events.length;
   all.textContent = events ? `All ${events.length} events` : "";
   $("#panel-title").textContent = `Customer ${state.userId} · events`;
+  showPanel(panelKept());
   const body = $("#events tbody");
   if (!events || !events.length) {
-    $("#recent").replaceChildren(el("span", "muted", note ?? "none"));
+    $("#recent").replaceChildren(el("span", "muted", note ?? "no events"));
     const cell = el("td", "muted", note ?? "No events");
     cell.colSpan = 3;
     const tr = el("tr");
@@ -131,28 +142,55 @@ function showEvents(events, note) {
   );
 }
 
-// The events panel opens and closes, and stays as it was left.
+// The events panel opens and closes, and stays as it was left. It is one
+// customer's events, so it is only there while a customer is picked.
 const PANEL = "helpdesk.events";
+function panelKept() {
+  try {
+    return localStorage.getItem(PANEL) === "open";
+  } catch {
+    return false; // storage is off
+  }
+}
 function showPanel(open) {
-  $("#panel").hidden = !open;
-  $(".shell").classList.toggle("with-events", open);
-  $("#all").setAttribute("aria-expanded", String(open));
+  const shown = open && state.userId !== null;
+  $("#panel").hidden = !shown;
+  $(".shell").classList.toggle("with-events", shown);
+  $("#all").setAttribute("aria-expanded", String(shown));
+}
+function keepPanel(open) {
   try {
     localStorage.setItem(PANEL, open ? "open" : "closed");
   } catch {
     // storage is off: the panel still opens and closes
   }
+  showPanel(open);
 }
 
 async function loadEvents() {
   const userId = state.userId;
-  showEvents(null, "loading…");
+  if (userId === null) {
+    showEvents(null, "All customers. Type an id to narrow the chat to one customer.");
+    return;
+  }
+  showEvents(null, "reading their events…");
   try {
     const events = await request(`api/events?user_id=${userId}`);
     if (state.userId === userId) showEvents(events);
   } catch (error) {
-    if (state.userId === userId) showEvents(null, `could not be read: ${error.message}`);
+    if (state.userId === userId) showEvents(null, `events could not be read: ${error.message}`);
   }
+}
+
+function showPrompts() {
+  $("#prompts").replaceChildren(
+    ...PROMPTS[state.userId === null ? "general" : "customer"].map((text) => {
+      const pick = el("button", "", text);
+      pick.type = "button";
+      pick.addEventListener("click", () => ask(text));
+      return pick;
+    }),
+  );
 }
 
 // endregion
@@ -290,7 +328,7 @@ async function openChat(id) {
   conversing();
   box.replaceChildren(el("div", "loading"), el("div", "loading"));
   try {
-    const chat = await request(`api/conversations/${encodeURIComponent(id)}?user_id=${state.userId}`);
+    const chat = await request(`api/conversations/${encodeURIComponent(id)}`);
     if (state.threadId !== id) return; // another chat was opened meanwhile
     box.replaceChildren();
     chat.messages.forEach((m) => bubble(m.role, m.content));
@@ -336,11 +374,9 @@ function markChat() {
 
 async function loadChats() {
   const list = $("#chats");
-  const userId = state.userId;
   list.setAttribute("aria-busy", "true");
   try {
-    const chats = await request(`api/conversations?user_id=${userId}`);
-    if (state.userId !== userId) return; // another customer was picked meanwhile
+    const chats = await request("api/conversations");
     if (chats.length) list.replaceChildren(...chats.map(chatItem));
     else list.replaceChildren(el("li", "muted", "No chats yet."));
     markChat();
@@ -359,8 +395,9 @@ function listNewChat(id, title) {
   list.prepend(chatItem({ id, title, last_active_at: new Date().toISOString() }));
 }
 
-// The customer is picked in a box that searches as it is typed in: the ids with
-// events are its suggestions, and only one of them is ever picked.
+// A chat is about all customers until one is picked, in a box that searches as it
+// is typed in: the ids with events are its suggestions, and only one of them is
+// ever picked. Picking narrows the questions that follow; the chat stays open.
 async function loadUsers() {
   const box = $("#user");
   try {
@@ -372,12 +409,8 @@ async function loadUsers() {
         return option;
       }),
     );
-    if (!state.users.length) {
-      box.placeholder = "No customers with events";
-      return;
-    }
-    box.disabled = false;
-    pickUser(state.users[0]);
+    box.placeholder = state.users.length ? "All customers" : "No customers with events";
+    box.disabled = !state.users.length;
   } catch (error) {
     box.placeholder = "Could not load customers";
     box.title = error.message;
@@ -386,13 +419,12 @@ async function loadUsers() {
 
 function pickUser(id) {
   const box = $("#user");
-  box.value = String(id);
-  box.placeholder = `${state.users.length} customers`;
+  box.value = id === null ? "" : String(id);
+  $("#everyone").hidden = id === null;
   if (id === state.userId) return;
   state.userId = id;
-  newChat();
   loadEvents();
-  loadChats();
+  showPrompts();
 }
 
 // What is typed picks a customer once it is one of them, and not during a run.
@@ -408,7 +440,7 @@ function typedUser() {
 
 async function ask(query) {
   const text = query.trim();
-  if (!text || state.busy || state.userId === null) return;
+  if (!text || state.busy) return;
   const send = $("#send");
   const started = state.threadId === null;
   state.busy = true;
@@ -489,25 +521,12 @@ query.addEventListener("input", () => {
   }),
 );
 
-PROMPTS.forEach((text) => {
-  const pick = el("button", "", text);
-  pick.type = "button";
-  pick.addEventListener("click", () => ask(text));
-  $("#prompts").append(pick);
-});
 
-$("#all").addEventListener("click", () => showPanel($("#panel").hidden));
+$("#all").addEventListener("click", () => keepPanel($("#panel").hidden));
 $("#hide").addEventListener("click", () => {
-  showPanel(false);
+  keepPanel(false);
   $("#all").focus();
 });
-let kept = null;
-try {
-  kept = localStorage.getItem(PANEL);
-} catch {
-  // storage is off
-}
-showPanel(kept === "open");
 const user = $("#user");
 // Emptied on focus so every customer is suggested, not only the one shown.
 user.addEventListener("focus", () => {
@@ -535,11 +554,14 @@ user.addEventListener("keydown", (event) => {
   event.preventDefault();
   user.blur();
 });
-// Left without a customer picked: the one that was picked is shown again.
+// Left without a customer picked: the one that was picked, if any, is shown again.
 user.addEventListener("blur", () => {
   const id = typedUser();
   if (id !== null) pickUser(id);
-  else if (state.userId !== null) user.value = String(state.userId);
+  else user.value = state.userId === null ? "" : String(state.userId);
+});
+$("#everyone").addEventListener("click", () => {
+  if (!state.busy) pickUser(null);
 });
 
 // endregion
@@ -558,5 +580,8 @@ async function loadMe() {
 }
 
 welcome();
+showPrompts();
+loadEvents();
 loadMe();
 loadUsers();
+loadChats();

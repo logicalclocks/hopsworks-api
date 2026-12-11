@@ -1,15 +1,18 @@
 # ruff: noqa: INP001
 """Help desk.
 
-A support chat over the help desk agent. A person picks a customer (a user id
-that has events) and chats: each question is an AG-UI run of that customer on the
-agent deployment, and the page shows the answer as it is written, with each
-citation numbered and the passages it cited under it (name, page, paragraph, a
-link to the document). The customer's recent events (`api/events`) are in a strip
-above the conversation.
+A support chat over the help desk agent, for the support team. A question is
+general by default (what the documents say, or something across customers); picking
+a customer (a user id that has events) narrows the questions that follow to that
+customer, whose recent events (`api/events`) are then shown above the conversation.
+Each question is an AG-UI run on the agent deployment, and the page shows the answer
+as it is written, with each citation numbered and the passages it cited under it
+(name, page, paragraph, a link to the document).
 A chat is one conversation (an AG-UI thread), so the agent's memory holds what
-was said before. The sidebar lists the customer's earlier chats, read from the
-agent's memory (`api/conversations`), and opens any of them to continue it.
+was said before. The chats belong to the person using the app, the signed-in
+Hopsworks member (`signed_user`), not to a customer: the sidebar lists that
+person's earlier chats, read from the agent's memory (`api/conversations`), and
+opens any of them to continue it.
 
 The app speaks AG-UI, the protocol the agent serves: `POST api/run` starts a run
 (`agent.chat_stream`, the agent's `/v1/run`) and passes the agent's event stream
@@ -49,6 +52,9 @@ AGENT = "helpdeskagent"
 MAX_CHATS = 20  # chats listed in the sidebar
 RECENT_EVENTS = 20  # the customer's events shown above the conversation
 TITLE_CHARS = 60
+# Whose memory a chat is kept under when the app is not told who is signed in
+# (created without `sign_identity=True`): everyone using the app shares the chats.
+SHARED_SUBJECT = "helpdesk"
 IDENTITY_MAX_AGE_S = 300  # how old a signed user header may be
 
 app = FastAPI(title="Help desk", docs_url=None, redoc_url=None)
@@ -82,10 +88,11 @@ def _project():
 class Question(BaseModel):
     """What the UI sends."""
 
-    user_id: int
+    # The customer the question is narrowed to; none for a general question.
+    user_id: int | None = None
     query: str = Field(min_length=1, max_length=2000)
     k: int = Field(default=25, ge=1, le=100)
-    # The AG-UI thread an earlier run for this user belongs to; a new one when absent.
+    # The AG-UI thread an earlier run of this chat belongs to; a new one when absent.
     thread_id: str | None = Field(default=None, max_length=200)
 
 
@@ -149,6 +156,11 @@ def events(user_id: int) -> list[dict]:
     return json.loads(rows.to_json(orient="records", date_format="iso"))
 
 
+def _subject(request: Request) -> str:
+    """Whose chats these are: the signed-in member's, else the ones everyone shares."""
+    return signed_user(request.headers) or SHARED_SUBJECT
+
+
 def _agent():
     agent = _project().get_agent_serving().get_agent(AGENT)
     if agent is None:
@@ -171,10 +183,10 @@ def _title(agent, conversation_id: str) -> str:
 
 
 @app.get("/api/conversations")
-def conversations(user_id: int) -> list[dict]:
-    """The customer's chats, most recent first, from the agent's memory."""
+def conversations(request: Request) -> list[dict]:
+    """The chats of the person using the app, most recent first, from the agent's memory."""
     agent = _agent()
-    listed = agent.memory_conversations(subject=str(user_id), limit=MAX_CHATS)
+    listed = agent.memory_conversations(subject=_subject(request), limit=MAX_CHATS)
     return [
         {
             "id": c["conversation_id"],
@@ -187,12 +199,12 @@ def conversations(user_id: int) -> list[dict]:
 
 
 @app.get("/api/conversations/{conversation_id}")
-def conversation(conversation_id: str, user_id: int) -> dict:
-    """One of the customer's chats: what was asked and answered, in order."""
+def conversation(conversation_id: str, request: Request) -> dict:
+    """One of the person's chats: what was asked and answered, in order."""
     stored = _agent().memory_transcript(conversation_id)
-    # Only the picked customer's: a chat id alone does not open another customer's chat.
-    if not stored["messages"] or stored.get("subject") != str(user_id):
-        raise HTTPException(status_code=404, detail="no such chat for this customer")
+    # Only their own: a chat id alone does not open another person's chat.
+    if not stored["messages"] or stored.get("subject") != _subject(request):
+        raise HTTPException(status_code=404, detail="no such chat")
     return {
         "id": conversation_id,
         "messages": [
@@ -208,16 +220,20 @@ def _sse(event: dict) -> str:
     return f"data: {json.dumps(event, default=str)}\n\n"
 
 
-def _run(agent, question: Question):
+def _run(agent, question: Question, subject: str):
     """The server-sent events of one run on the agent, as the agent sends them."""
     try:
         stream = agent.chat_stream(
             question.query,
             conversation_id=question.thread_id,
-            # Who the customer is: keys the agent's per-user memory and labels its traces.
-            subject=str(question.user_id),
-            # What the agent reads beside the message: whose events, and how many passages.
-            context={"user_id": question.user_id, "k": question.k},
+            # Who is asking: keys the agent's per-user memory and labels its traces.
+            subject=subject,
+            # What the agent reads beside the message: how many passages and, when the
+            # question is narrowed to a customer, whose events.
+            context={
+                "k": question.k,
+                **({} if question.user_id is None else {"user_id": question.user_id}),
+            },
         )
         # The agent's own stream, not read here: its lifecycle events, its RUN_ERROR
         # and the comment lines that keep the connection open all reach the page.
@@ -233,10 +249,10 @@ def _run(agent, question: Question):
 
 
 @app.post("/api/run")
-def run(question: Question) -> StreamingResponse:
-    """One question from one user as an AG-UI run on the agent, streamed."""
+def run(question: Question, request: Request) -> StreamingResponse:
+    """One question as an AG-UI run on the agent, streamed."""
     return StreamingResponse(
-        _run(_agent(), question),
+        _run(_agent(), question, _subject(request)),
         media_type="text/event-stream",
         # Not cached and not buffered on the way, so the answer arrives as it is written.
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},

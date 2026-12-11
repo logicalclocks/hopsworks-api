@@ -215,7 +215,7 @@ def test_the_agent_reads_events_then_the_nearest_chunks_then_answers():
         }
     ]
     system, user = captured["messages"]
-    assert system[0] == "system" and "Cite every document" in system[1]
+    assert system[0] == "system" and "Cite every document passage" in system[1]
     assert "returned headphones" in user[1] and "[returns.md p.1 ¶2]" in user[1]
     assert user[1].endswith("Question: Where is my refund?")
 
@@ -255,7 +255,46 @@ def test_a_question_without_a_user_is_answered_from_the_documents_alone():
     )
     state = _run(predict, user_id=None, query="How long is delivery?", k=2)
     assert state["events"] == [] and len(state["sources"]) == 2
-    assert "not identified" in agent.context_prompt(state)
+    assert "No customer is selected" in agent.context_prompt(state)
+
+
+def test_events_are_found_across_customers_by_product_kind_or_customer():
+    predict = _predict()
+    predict.events.rows = pd.DataFrame(
+        {
+            "user_id": [7, 9, 9, 12],
+            "event_id": [1, 2, 3, 4],
+            "event_type": ["purchase", "purchase", "return", "purchase"],
+            "product_name": [
+                "Office Chair",
+                "Standing Desk",
+                "Office Chair",
+                "office chair",
+            ],
+            "amount": [120.0, 399.0, 120.0, 120.0],
+            "event_time": pd.to_datetime(
+                ["2026-09-01", "2026-09-02", "2026-09-03", "2026-09-04"]
+            ),
+        }
+    )
+
+    bought = predict.find_events(product="office chair", event_type="Purchase")
+
+    assert bought["matched"] == 2 and bought["customers"] == 2
+    # Newest first, without the columns the model has no use for.
+    assert [e["user_id"] for e in bought["events"]] == [12, 7]
+    assert set(bought["events"][0]) == set(agent.FOUND_FIELDS)
+    assert predict.find_events(user_id=9)["matched"] == 2
+    assert predict.find_events()["matched"] == 4
+    assert predict.find_events(product="kettle") == {
+        "matched": 0,
+        "customers": 0,
+        "events": [],
+    }
+    # More than the model is handed: counted in full, listed up to the cap.
+    predict.events.rows = pd.concat([predict.events.rows] * 60, ignore_index=True)
+    many = predict.find_events()
+    assert many["matched"] == 240 and len(many["events"]) == agent.MAX_FOUND
 
 
 def test_without_an_llm_the_agent_says_so_and_still_returns_the_context():
@@ -326,49 +365,23 @@ def test_a_turn_is_the_question_with_the_user_and_k_from_the_request_context():
         assert refused.value.status_code == 400
 
 
-def test_a_turn_reads_one_customers_events_and_memory_never_two():
+def test_one_conversation_moves_from_a_general_question_to_any_customer(monkeypatch):
     pytest.importorskip("fastapi")
-    from hopsworks_agents.protocol import AgentError
-
-    # The subject keys the memory, the user id the events: one customer.
-    assert agent.turn_inputs("hi", {"user_id": "17"}, "17")["user_id"] == 17
-    with pytest.raises(AgentError) as refused:
-        agent.turn_inputs("hi", {"user_id": 17}, "18")
-    assert refused.value.status_code == 403
-    # The chat panel: a signed-in subject and no user id, so no events are read.
-    assert agent.turn_inputs("hi", {}, "dana@example.com")["user_id"] is None
-    # No subject: the agent's own conversation-scoped memory.
-    assert agent.turn_inputs("hi", {"user_id": 17}, None)["user_id"] == 17
-
-
-def test_a_follow_up_without_a_subject_is_still_the_conversations_customer(
-    monkeypatch,
-):
-    pytest.importorskip("fastapi")
-    from hopsworks_agents.protocol import AgentApp
     from starlette.testclient import TestClient
 
     monkeypatch.delenv("AGENT_MEMORY_CONFIG", raising=False)
     monkeypatch.delenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", raising=False)
-
-    async def bound_to_17(self, ctx):
-        # What the SDK does for a turn that sends no subject on a conversation
-        # already filed under customer 17.
-        assert ctx.request.subject is None
-        ctx.subject, ctx.has_subject = "17", True
-
-    monkeypatch.setattr(AgentApp, "_resolve_subject", bound_to_17)
     graph = _Graph({"answer": "ok", "sources": [], "events": []})
     client = TestClient(agent.build_app(SimpleNamespace(graph=graph)))
-    # Another customer's events against 17's memory: refused.
-    refused = _chat(client, "hi", conversation_id="c1", context={"user_id": 18})
-    assert refused.status_code == 403
-    assert graph.inputs is None
-    assert (
-        _chat(client, "hi", conversation_id="c1", context={"user_id": 17}).status_code
-        == 200
-    )
-    assert graph.inputs["user_id"] == 17
+    # The subject is who asks, a support person; the customer is only a narrowing.
+    asked = {"conversation_id": "c1", "subject": "dana"}
+
+    assert _chat(client, "delivery times?", **asked).status_code == 200
+    assert graph.inputs["user_id"] is None
+    for customer in (17, 18):
+        reply = _chat(client, "their refund?", context={"user_id": customer}, **asked)
+        assert reply.status_code == 200
+        assert graph.inputs["user_id"] == customer
 
 
 def test_the_summarizer_at_the_agents_llm_gets_that_endpoints_key():
@@ -572,12 +585,13 @@ def test_the_real_graph_runs_the_three_steps_and_streams_the_answer(monkeypatch)
 
     model = Model()
     predict = _predict(model)
+    predict.tools = predict._tools()
     predict.answerer = predict._answerer()
-    # Every memory tool of the SDK is the model's to call.
-    assert set(model.offered) == {"remember", "recall", "search"}
+    # The lookup across customers and every memory tool of the SDK are the model's
+    # to call; the two lookups the workflow runs itself are not.
+    assert set(model.offered) == {"find_events", "remember", "recall", "search"}
     # Not forget: text in a document must not be able to erase what is kept.
     assert "Never store contact details" in agent.SYSTEM_PROMPT
-    predict.tools = predict._tools()
     predict.graph = predict._graph()
     app = agent.build_app(predict)
     client = TestClient(app)
@@ -678,7 +692,7 @@ def test_the_app_lists_users_and_passes_the_agents_ag_ui_run_through(monkeypatch
 
     monkeypatch.delenv("AGENT_MEMORY_CONFIG", raising=False)
     monkeypatch.delenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", raising=False)
-    wire = _wire_lines("refund?", subject="3", context={"user_id": 3})
+    wire = _wire_lines("refund?", subject="helpdesk", context={"user_id": 3})
     # What the agent sends while a slow lookup says nothing.
     wire = [wire[0], "", ": keep-alive", "", *wire[1:]]
     sent = {}
@@ -708,13 +722,17 @@ def test_the_app_lists_users_and_passes_the_agents_ag_ui_run_through(monkeypatch
     finished = _sse_events(reply.text)[-1]["result"]["hopsworks"]
     assert [c["doc_name"] for c in finished["citations"]] == ["returns.md"]
     assert finished["metadata"]["events"] == [{"event_type": "returned"}]
-    # A run of that customer: the subject keys the agent's memory, the context its lookups.
+    # Narrowed to that customer in the context; the subject, which keys the agent's
+    # memory, is whoever uses the app: nobody is signed in here, so the shared one.
     assert sent["text"] == "refund?"
     assert sent["kwargs"] == {
         "conversation_id": None,
-        "subject": "3",
+        "subject": "helpdesk",
         "context": {"user_id": 3, "k": 25},
     }
+    # A general question names no customer.
+    client.post("/api/run", json={"query": "delivery times?"})
+    assert sent["kwargs"]["context"] == {"k": 25}
     client.post(
         "/api/run", json={"user_id": 3, "query": "and?", "thread_id": "thread_1"}
     )
@@ -762,11 +780,11 @@ def test_the_app_reports_a_broken_run_as_an_ag_ui_error(monkeypatch):
     assert gone.status_code == 503 and "not deployed" in gone.json()["detail"]
 
 
-def test_the_app_lists_a_customers_chats_and_opens_only_theirs(monkeypatch):
+def test_the_app_lists_a_persons_chats_and_opens_only_theirs(monkeypatch):
     pytest.importorskip("fastapi")
     transcripts = {
         "c1": {
-            "subject": "3",
+            "subject": "helpdesk",
             "messages": [
                 {"role": "user", "content": "Where is  my refund\nfor the headphones?"},
                 {"role": "assistant", "content": "Five days."},
@@ -779,7 +797,7 @@ def test_the_app_lists_a_customers_chats_and_opens_only_theirs(monkeypatch):
 
     class Agent:
         def memory_conversations(self, subject, limit):
-            assert subject == "3" and limit >= 1
+            assert subject == "helpdesk" and limit >= 1
             return [
                 {
                     "conversation_id": "c1",
@@ -793,7 +811,7 @@ def test_the_app_lists_a_customers_chats_and_opens_only_theirs(monkeypatch):
             return transcripts.get(conversation_id, {"subject": None, "messages": []})
 
     client = _app_client(monkeypatch, SimpleNamespace(get_agent=lambda n: Agent()))
-    listed = client.get("/api/conversations", params={"user_id": 3}).json()
+    listed = client.get("/api/conversations").json()
     assert listed == [
         {
             "id": "c1",
@@ -804,19 +822,17 @@ def test_the_app_lists_a_customers_chats_and_opens_only_theirs(monkeypatch):
         }
     ]
     # The title is read once per chat.
-    client.get("/api/conversations", params={"user_id": 3})
+    client.get("/api/conversations")
     assert read == ["c1"]
 
-    opened = client.get("/api/conversations/c1", params={"user_id": 3}).json()
+    opened = client.get("/api/conversations/c1").json()
     assert [(m["role"], m["content"]) for m in opened["messages"]] == [
         ("user", "Where is  my refund\nfor the headphones?"),
         ("assistant", "Five days."),
     ]
-    # Another customer's chat, or none: not opened.
-    assert client.get("/api/conversations/c9", params={"user_id": 3}).status_code == 404
-    assert (
-        client.get("/api/conversations/nope", params={"user_id": 3}).status_code == 404
-    )
+    # Another person's chat, or none: not opened.
+    assert client.get("/api/conversations/c9").status_code == 404
+    assert client.get("/api/conversations/nope").status_code == 404
 
 
 def test_the_app_says_who_is_signed_in_only_with_the_proxys_signature(monkeypatch):
@@ -826,7 +842,18 @@ def test_the_app_says_who_is_signed_in_only_with_the_proxys_signature(monkeypatc
     import time
 
     monkeypatch.setenv("HOPSWORKS_APP_IDENTITY_KEY", "the-app-key")
-    client = _app_client(monkeypatch, SimpleNamespace(get_agent=lambda n: None))
+    sent = {}
+
+    class Agent:
+        def chat_stream(self, text, **kwargs):
+            sent.update(kwargs)
+            return SimpleNamespace(sse=lambda: iter(()))
+
+        def memory_conversations(self, subject, limit):
+            sent["listed_for"] = subject
+            return []
+
+    client = _app_client(monkeypatch, SimpleNamespace(get_agent=lambda n: Agent()))
 
     def headers(user, stamp, key="the-app-key"):
         signature = hmac.new(
@@ -837,6 +864,15 @@ def test_the_app_says_who_is_signed_in_only_with_the_proxys_signature(monkeypatc
             "X-Hopsworks-User-Time": str(stamp),
             "X-Hopsworks-User-Signature": signature,
         }
+
+    # The signed-in member's chats are their own: their name is the subject.
+    signed = headers("meb10000", int(time.time()))
+    client.post("/api/run", json={"query": "hi"}, headers=signed)
+    client.get("/api/conversations", headers=signed)
+    assert sent["subject"] == "meb10000" and sent["listed_for"] == "meb10000"
+    forged = {**signed, "X-Hopsworks-User": "admin"}
+    client.get("/api/conversations", headers=forged)
+    assert sent["listed_for"] == "helpdesk"
 
     now = int(time.time())
     assert client.get("/api/me", headers=headers("meb10000", now)).json() == {
@@ -880,7 +916,8 @@ def test_the_page_numbers_the_citations_the_agent_writes():
     # JavaScript's pattern, read as Python's: the two agree on this one.
     cited = re.compile(source)
     agent = (RAG / "agent.py").read_text(encoding="utf-8")
-    assert "[doc_name p.page ¶offset]" in agent  # what the agent is told to write
+    # What the agent labels each passage with, and is told to copy.
+    assert "[{s['doc_name']} p.{s['page']} ¶{s['offset']}]" in agent
 
     found = cited.findall("In 3 to 5 days [refunds.pdf p.1 ¶0], or [a b.pdf p.12 ¶3].")
 
