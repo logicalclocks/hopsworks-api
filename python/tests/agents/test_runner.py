@@ -501,6 +501,58 @@ class TestGuardrails:
         assert _judge_for("custom", "qwen15b", "http://qwen.svc/v1") is not None
         assert not used["key"]
 
+    def test_a_gateway_judge_calls_the_projects_gateway_as_the_job(self, monkeypatch):
+        # hopsworks is the project's LLM gateway: the address, the model and the
+        # key are the job's own, so nothing the job names for another provider,
+        # and no key of the account's, reaches it.
+        from hopsworks_agents.eval import judge_config
+        from hopsworks_agents.eval.run_job import _judge_for
+
+        used = {}
+
+        def completer_for(config, key):
+            used["key"] = key
+            return lambda prompt: ""
+
+        monkeypatch.setattr(judge_config, "_completer_for", completer_for)
+        monkeypatch.setenv("HOPSWORKS_LLM_OPENAI_BASE_URL", "http://ingress/v1/ns/v1")
+        monkeypatch.setenv("HOPSWORKS_LLM_MODEL", "qwen15b")
+        monkeypatch.setenv("SERVING_API_KEY", "the-jobs-own")
+        monkeypatch.setenv("EVAL_JUDGE_API_KEY", "for-evaluation")
+        monkeypatch.setenv("EVAL_JUDGE_MODEL", "from-the-account")
+
+        judge = _judge_for("Hopsworks", "gpt-5.6-terra", "http://old.svc/v1", "OLD")
+
+        assert judge is not None
+        assert used["key"] == "the-jobs-own"
+        assert judge.config.model == "qwen15b"
+        assert (judge.config.base_url, judge.config.api_key_env) == ("", "")
+
+        # with no pick the job is told `default`, the project's default model
+        monkeypatch.delenv("HOPSWORKS_LLM_MODEL")
+        assert _judge_for("hopsworks").config.model == "default"
+
+    def test_a_gateway_judge_without_a_gateway_is_no_judge_and_says_why(
+        self, monkeypatch, caplog
+    ):
+        import logging
+
+        from hopsworks_agents.eval.run_job import _judge_for
+
+        monkeypatch.delenv("HOPSWORKS_LLM_OPENAI_BASE_URL", raising=False)
+        monkeypatch.setenv("SERVING_API_KEY", "the-jobs-own")
+        # a key for another provider is not a reason to grade somewhere else
+        monkeypatch.setenv("EVAL_JUDGE_API_KEY", "for-evaluation")
+        with caplog.at_level(logging.WARNING):
+            assert _judge_for("hopsworks") is None
+        assert "switched off for the project" in caplog.text
+
+        monkeypatch.setenv("HOPSWORKS_LLM_OPENAI_BASE_URL", "http://ingress/v1/ns/v1")
+        monkeypatch.delenv("SERVING_API_KEY")
+        with caplog.at_level(logging.WARNING):
+            assert _judge_for("hopsworks") is None
+        assert "SERVING_API_KEY" in caplog.text
+
     def test_a_check_graded_by_the_jobs_judge_records_its_model(self):
         # It recorded the runner's built-in default, so a result graded by the
         # project's own model named one that never saw it.

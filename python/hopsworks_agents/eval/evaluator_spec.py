@@ -53,10 +53,13 @@ from .evaluators import (
     UnnecessaryToolEvaluator,
 )
 from .judge_config import (
+    HOPSWORKS,
     JudgeConfigError,
     _api_key_for,
     _api_key_source,
     _completer_for,
+    _gateway_unusable,
+    _judge_provider_of,
     _parse_judge_config,
 )
 
@@ -254,7 +257,9 @@ def _one(
             raise SpecError(str(err)) from err
 
         completer = judge_completer
-        if config.model or entry.get("provider"):
+        # A check of its own when it names a model or a provider; whitespace names
+        # neither, as the backend reads it too, and grades with the job's judge.
+        if config.model or _judge_provider_of(entry):
             api_key = _api_key_for(config)
             if api_key:
                 completer = _completer_for(config, api_key)
@@ -266,6 +271,14 @@ def _one(
                     config.provider,
                     _api_key_source(config),
                 )
+                if config.provider == HOPSWORKS and _gateway_unusable(config):
+                    # Said as it is: a model the gateway does not route is not a key problem.
+                    return SkippedEvaluator(
+                        name,
+                        kind,
+                        "the project's LLM gateway cannot grade this check: "
+                        + _gateway_unusable(config),
+                    )
                 return SkippedEvaluator(
                     name,
                     kind,

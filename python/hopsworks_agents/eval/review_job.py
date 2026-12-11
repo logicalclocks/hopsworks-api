@@ -42,10 +42,14 @@ from .clusters import (
     _merge_decisions,
 )
 from .judge_config import (
+    GATEWAY_JUDGE_ENV,
+    HOPSWORKS,
     JudgeConfig,
     _api_key_for,
     _api_key_source,
     _completer_for,
+    _gateway_model,
+    _gateway_unusable,
     _tool_calls_text,
 )
 from .online_tables import _write_online
@@ -91,6 +95,63 @@ def _serving(host: str, project_id: int, deployment_id: int) -> str:
 DEFAULT_SOURCES = ("feedback", "errors", "judge")
 
 
+def _read_job(
+    session: Any, host: str, project_id: int, job_name: str | None
+) -> tuple[dict[str, Any], str]:
+    """The run's job, or why it could not be read.
+
+    Its configuration says which provider reads the feedback, so a review does
+    not go ahead without it: an error answer, an exception or a body that is not
+    a job is a reason, not an empty configuration to fill with defaults.
+    """
+    if not job_name:
+        return {}, "the run names no job, so the review's settings are unknown"
+    try:
+        answer = session.get(f"{_jobs(host, project_id)}/{job_name}", timeout=60)
+    except Exception as err:  # noqa: BLE001 -- the reason goes on the run
+        return {}, f"could not read job {job_name}: {err}"
+    status = getattr(answer, "status_code", 200)
+    if status >= 400:
+        return {}, (
+            f"could not read job {job_name}: {status} "
+            f"{(getattr(answer, 'text', '') or '')[:200]}"
+        )
+    try:
+        job = answer.json()
+    except ValueError:
+        return {}, f"could not read job {job_name}: the answer is not JSON"
+    if not isinstance(job, dict) or not isinstance(job.get("config"), dict):
+        return {}, f"could not read job {job_name}: the answer holds no configuration"
+    return job, ""
+
+
+#: The provider Hopsworks launched the review job with.
+REVIEW_PROVIDER_ENV = "HOPSWORKS_REVIEW_PROVIDER"
+
+
+def _launch_mismatch(settings: dict[str, Any]) -> str:
+    """Why the provider read off the job is not the one the job was launched with, or "".
+
+    The pod's environment is fixed at launch -- the gateway's model among it --
+    while the rest of the settings are read off the job now, so an edit in
+    between could pair one provider with the other's model. Hopsworks records the
+    launch provider in HOPSWORKS_REVIEW_PROVIDER, and HOPSWORKS_LLM_JUDGE=1 when
+    it is the gateway; a configuration that names another is not followed, in
+    either direction.
+    """
+    chosen = settings["provider"]
+    launched = (os.environ.get(REVIEW_PROVIDER_ENV) or "").strip().lower()
+    if not launched and os.environ.get(GATEWAY_JUDGE_ENV) == "1":
+        launched = HOPSWORKS
+    if launched and chosen != launched:
+        return (
+            f"the job was launched to review with the {launched} provider, but its "
+            f"configuration now names {chosen}: it was edited after the run was "
+            "queued. Run the review again"
+        )
+    return ""
+
+
 def _review_settings(job: dict[str, Any] | None) -> dict[str, Any]:
     """The model settings off the job's configuration, with the defaults the backend uses."""
     config = (job or {}).get("config") or {}
@@ -99,14 +160,20 @@ def _review_settings(job: dict[str, Any] | None) -> dict[str, Any]:
         tuple(s.strip() for s in raw_sources.split(",") if s.strip()) or DEFAULT_SOURCES
     )
     read_code = config.get("readSourceCode")
+    # Blank is the default, as the backend launches it (HOPSWORKS_REVIEW_PROVIDER).
+    provider = str(config.get("provider") or "").strip().lower() or "anthropic"
+    # The project's LLM gateway is reached at the address, with the model and the key Hopsworks
+    # gave the job: the model is the job's llm pick, not the one named for another provider.
+    on_gateway = provider == HOPSWORKS
     return {
-        "provider": str(config.get("provider") or "anthropic"),
-        "model": str(config.get("model") or ""),
+        "provider": provider,
+        "model": _gateway_model() if on_gateway else str(config.get("model") or ""),
         "reasoning_effort": str(config.get("reasoningEffort") or ""),
-        "api_key_env": str(config.get("apiKeyEnv") or ""),
+        "api_key_env": "" if on_gateway else str(config.get("apiKeyEnv") or ""),
         # where the model is when not the provider's own, and what a gateway in front of it wants
-        "base_url": str(config.get("baseUrl") or ""),
-        "headers": _headers_setting(config.get("headers")),
+        "base_url": "" if on_gateway else str(config.get("baseUrl") or ""),
+        # the gateway takes the job's own key and no headers of another endpoint
+        "headers": {} if on_gateway else _headers_setting(config.get("headers")),
         # Zero is a choice -- "do not show the model the earlier turns" -- and `or`
         # read it as absent, so the one setting that turns the context off was the
         # one setting that could not be made. The backend keeps the same rule: only
@@ -197,6 +264,11 @@ def _completer_from(
         return (
             None,
             "an OpenAI-compatible provider needs a base URL; set one on the job",
+        )
+    if config.provider == HOPSWORKS and _gateway_unusable():
+        return (
+            None,
+            f"the project's LLM gateway cannot be used: {_gateway_unusable()}",
         )
     key = _api_key_for(config)
     if not key and config.api_key_env:
@@ -556,18 +628,17 @@ def _execute(run_id: str, session: Any, base: str, project: Any, host: str) -> b
                 f"run {run_id} is a {run.get('runType')} run, not a feedback review",
             )
             return False
-        job = {}
-        if run.get("jobName"):
-            try:
-                job = session.get(
-                    f"{_jobs(host, project.id)}/{run['jobName']}", timeout=60
-                ).json()
-            except Exception:  # noqa: BLE001 -- defaults are a worse answer than the job's, never a wrong one
-                log.exception(
-                    "could not read job %s; reviewing with default settings",
-                    run["jobName"],
-                )
+        job, unreadable = _read_job(session, host, project.id, run.get("jobName"))
+        if unreadable:
+            # The defaults are another provider's: reviewing with them would send
+            # the feedback, and the agent's code, somewhere the job was not told to.
+            report("FAILED", unreadable)
+            return False
         settings = _review_settings(job)
+        mismatch = _launch_mismatch(settings)
+        if mismatch:
+            report("FAILED", mismatch)
+            return False
         complete, reason = _completer_from(settings)
         if complete is None:
             # Not a review. Every row would be ungradable, and a SUCCEEDED run moves the

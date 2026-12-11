@@ -30,7 +30,7 @@ agents.suites.list(); agents.runs.list(agent.id)
 ## Ask the user (only when state is ambiguous)
 - **What "good" means.** Exact strings and tool calls (deterministic checks) or a rubric (LLM judge)? A judge needs a provider and a key; deterministic checks need expectations per task.
 - **Read-only or sandboxed.** A suite whose tasks make the agent write (refunds, tickets) must be `sandboxed`; the agent must skip real writes under evaluation.
-- **Provider for judges and analysis.** `anthropic`, `openai`, `google`, `mistral`, `fireworks`, `groq`, `deepseek`, `xai` or `custom` (any OpenAI-compatible endpoint with `base_url`, optional `headers`).
+- **Provider for judges and analysis.** `anthropic`, `openai`, `google`, `mistral`, `fireworks`, `groq`, `deepseek`, `xai` or `custom` (any OpenAI-compatible endpoint with `base_url`, optional `headers`). Or `hopsworks`, the project's LLM gateway, which needs no key: see below.
 - **Schedule.** Run suites on demand, on every deployment update (`run_on_update`, the canary), or from the per-agent evaluation job on a cron.
 
 ## 1. Suites: author, publish, run
@@ -191,7 +191,21 @@ agents.jobs.update_eval_job(
 )
 ```
 
-The analysis job follows with the same address, and with the same key variable when the address is named: with none, each job calls wherever its own environment points the SDK (`OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`), so the variable is not shared.
+**A judge on the project's LLM gateway needs no key.** `hopsworks` is the gateway a cluster admin or a Data Owner put models on (deployments in the project or shared with it, and external providers). The job gets its address and authenticates with its own API key, so there is no `judge_base_url`, `judge_api_key_env` or `judge_model`. The model is the job's `llm`, one entry of `project.get_model_serving().get_llm_models()`; left out, it is the project's default model:
+
+```python
+llms = project.get_model_serving().get_llm_models()
+chat = [m for m in llms["models"] if m["apis"]["chat"] and m["status"] == "RUNNING"]
+agents.jobs.update_eval_job(
+    job.name,
+    judge_provider="hopsworks",
+    llm={"source": chat[0]["source"], "id": chat[0]["id"]},   # {"source": "DEFAULT"} goes back to the project default
+)
+```
+
+The save is refused when the gateway is not published on the cluster or is switched off for the project. An evaluator that names its own judge can use `provider: hopsworks` too. It picks its model as `llm`, either `{"source": "SHARED", "id": "platform/llama"}` or the string `"SHARED:platform/llama"`. `agents.evaluators.judge_models("hopsworks")` lists the strings: the project's own deployments, the deployments shared with it and its granted external models that the gateway can route now. A shared deployment is called at its owner's endpoint. An evaluator with no `llm` uses the job's model. It takes no `model`, `base_url`, `api_key_env` or `headers`, because the gateway is called with the job's own key; a spec with any of them is refused. A pick the gateway no longer routes (a stopped deployment, or a grant that was withdrawn) leaves that check skipped with the reason, instead of grading with another model. The job's environment needs a `hopsworks` package that knows the gateway provider: an older one fails the run at the start and says to upgrade.
+
+The analysis job follows with the same address (on `hopsworks`, with the same `llm`), and with the same key variable when the address is named: with none, each job calls wherever its own environment points the SDK (`OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`), so the variable is not shared.
 Changing `judge_provider` drops the old provider's `judge_model`, `judge_base_url` and `judge_api_key_env` unless the same call sets them; pass `""` to clear one on its own.
 Changing `judge_base_url` to another host drops `judge_api_key_env` too, unless the same call sets it: the variable names the old host's credential.
 The analysis job follows the same rule on its own updates, for its key variable and its headers.
