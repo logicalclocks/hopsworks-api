@@ -206,6 +206,7 @@ def test_fv_list_reads_the_expanded_rest_listing(mock_project, monkeypatch, wrap
             "name": "churn",
             "version": 2,
             "description": "Churn view\nmore",
+            "created": "2026-11-24T21:12:38.000Z",
             "features": [{"name": "label", "label": True}, {"name": "x"}],
         },
         {"id": 4, "name": "plain", "version": 1},
@@ -220,9 +221,17 @@ def test_fv_list_reads_the_expanded_rest_listing(mock_project, monkeypatch, wrap
             "NAME": "churn",
             "VERSION": 2,
             "LABELS": "label",
+            "CREATED": "2026-11-24T21:12:38Z",
             "DESCRIPTION": "Churn view",
         },
-        {"ID": 4, "NAME": "plain", "VERSION": 1, "LABELS": "-", "DESCRIPTION": ""},
+        {
+            "ID": 4,
+            "NAME": "plain",
+            "VERSION": 1,
+            "LABELS": "-",
+            "CREATED": "-",
+            "DESCRIPTION": "",
+        },
     ]
     method, path = send.call_args.args
     assert (method, path) == (

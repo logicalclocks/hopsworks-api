@@ -14,6 +14,7 @@ from typing import Any
 
 import click
 from hopsworks.cli import lineage, output, session, versions
+from hopsworks.cli.commands.job import _ts_label, _ts_or_none
 
 
 @click.group("model")
@@ -40,9 +41,10 @@ def model_list(ctx: click.Context) -> None:
                 m.get("version", "?"),
                 m.get("framework", "-"),
                 _short_metrics(metrics),
+                _ts_label(m.get("created")),
             ]
         )
-    output.print_table(["NAME", "VERSION", "FRAMEWORK", "METRICS"], rows)
+    output.print_table(["NAME", "VERSION", "FRAMEWORK", "METRICS", "CREATED"], rows)
 
 
 @model_group.command("info")
@@ -76,7 +78,7 @@ def model_info(ctx: click.Context, name: str, version: int | None) -> None:
         ["Name", getattr(model, "name", "?")],
         ["Version", getattr(model, "version", "?")],
         ["Framework", getattr(model, "framework", "-")],
-        ["Created", getattr(model, "created", "-")],
+        ["Created", _ts_label(getattr(model, "created", None))],
         ["Metrics", _short_metrics(getattr(model, "training_metrics", {}) or {})],
         ["Description", output.first_line(getattr(model, "description", ""))],
         ["Tags", output.format_mapping(output.read_tags(model))],
@@ -116,7 +118,7 @@ def _model_to_dict(model: Any) -> dict[str, Any]:
         "name": getattr(model, "name", None),
         "version": getattr(model, "version", None),
         "framework": getattr(model, "framework", None),
-        "created": getattr(model, "created", None),
+        "created": _ts_or_none(getattr(model, "created", None)),
         "metrics": dict(getattr(model, "training_metrics", {}) or {}),
         "description": getattr(model, "description", None),
         "tags": output.read_tags(model),

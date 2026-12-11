@@ -12,7 +12,7 @@ import json
 import os
 import shutil
 import tempfile
-from datetime import timezone
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 import click
@@ -54,12 +54,25 @@ def _ts_label(value: Any) -> str:
         return "-"
     if isinstance(value, (int, float)):
         seconds = value / 1000 if value > 10**12 else value
-        from datetime import datetime as _dt  # noqa: PLC0415
-
-        return _dt.fromtimestamp(seconds, tz=timezone.utc).strftime(
-            "%Y-%m-%dT%H:%M:%SZ"
-        )
+        value = datetime.fromtimestamp(seconds, tz=timezone.utc)
+    elif isinstance(value, str):
+        try:
+            # fromisoformat reads a trailing Z only from Python 3.11.
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return value
+        if parsed.tzinfo is None:  # no zone given: shown as sent, never guessed
+            return value
+        value = parsed
+    if isinstance(value, datetime) and value.tzinfo is not None:
+        return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     return str(value)
+
+
+def _ts_or_none(value: Any) -> str | None:
+    """``_ts_label`` for JSON: the same ISO-8601 UTC string, or None when unknown."""
+    label = _ts_label(value)
+    return None if label == "-" else label
 
 
 @click.group("job")
