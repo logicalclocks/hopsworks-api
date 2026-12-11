@@ -191,22 +191,24 @@ def sync(
     return git_credential(name) == credential
 
 
-def git_credential(name: str) -> tuple[str, str] | None:
+def git_credential(name: str, path: str | None = None) -> tuple[str, str] | None:
     """The user name and token git, run in this directory, would send to the host `name` over HTTPS, as its credential helpers answer.
 
     Args:
         name: The host.
+        path: The repository's path on the host, `owner/name.git`: git may be configured with a helper for one repository or owner alone. None asks for the host.
 
     Returns:
         The user name and token; None when no helper has both, where git would ask the user.
     """
     # No prompt: a helper answers, or there is no answer.
     quiet = {"GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "", "SSH_ASKPASS": ""}
-    done = _run(
-        ["git", "credential", "fill"],
-        f"protocol=https\nhost={name.lower()}\n\n",
-        env={**os.environ, **quiet},
+    asked = (
+        f"url=https://{name.lower()}/{path.lstrip('/')}\n\n"
+        if path
+        else f"protocol=https\nhost={name.lower()}\n\n"
     )
+    done = _run(["git", "credential", "fill"], asked, env={**os.environ, **quiet})
     if done is None or done.returncode != 0:
         return None
     answer = dict(
@@ -215,6 +217,51 @@ def git_credential(name: str) -> tuple[str, str] | None:
     if not answer.get("username") or not answer.get("password"):
         return None
     return answer["username"], answer["password"]
+
+
+def https_path(url: str, name: str) -> str | None:
+    """The path of the repository `url` when git reaches it over HTTPS on the host `name`.
+
+    Args:
+        url: The remote's URL.
+        name: The host.
+
+    Returns:
+        The path, `owner/name.git`; None for a URL git does not send the host's HTTPS credential to (SSH, or another host).
+    """
+    parts = urlsplit(url.strip())
+    if parts.scheme != "https" or (parts.hostname or "").lower() != name.lower():
+        return None
+    return parts.path.strip("/") or None
+
+
+def token_login(name: str, token: str) -> str | None:
+    """The login of the account `token` authenticates as on the GitHub host `name`: whose repositories `gh` creates with it.
+
+    The user name a token is saved under does not say: GitHub takes any user name with a token.
+
+    Args:
+        name: The host.
+        token: The token.
+
+    Returns:
+        The login; None when the host did not say, because it refused the token or could not be reached.
+    """
+    import requests
+
+    try:
+        response = requests.get(
+            f"{api_base(name)}/user",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+            },
+            timeout=30,
+        )
+        login = response.json().get("login") if response.status_code == 200 else None
+    except (requests.RequestException, ValueError, AttributeError):
+        return None
+    return login if isinstance(login, str) and login else None
 
 
 def gh_login(name: str) -> bool:

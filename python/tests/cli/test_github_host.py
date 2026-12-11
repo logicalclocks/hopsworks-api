@@ -269,3 +269,46 @@ def test_gh_login_ignores_a_token_from_the_environment(monkeypatch):
         ),
     )
     assert github_host.gh_login("github.com")
+
+
+@pytest.mark.parametrize(
+    ("url", "path"),
+    [
+        ("https://github.com/octo/hops-x.git", "octo/hops-x.git"),
+        ("https://GitHub.com/octo/hops-x", "octo/hops-x"),
+        ("git@github.com:octo/hops-x.git", None),
+        ("ssh://git@github.com/octo/hops-x.git", None),
+        ("https://gitlab.com/octo/hops-x.git", None),
+        ("https://github.com", None),
+    ],
+)
+def test_https_path(url, path):
+    assert github_host.https_path(url, "github.com") == path
+
+
+def test_token_login_asks_the_host_whose_the_token_is(monkeypatch):
+    import requests
+
+    seen = {}
+
+    class Response:
+        status_code = 200
+
+        def json(self):
+            return {"login": "Octo-B"}
+
+    def get(url, headers, timeout):
+        seen["url"], seen["auth"] = url, headers["Authorization"]
+        return Response()
+
+    monkeypatch.setattr(requests, "get", get)
+    assert github_host.token_login("octo.ghe.com", "tok") == "Octo-B"
+    assert seen == {"url": "https://api.octo.ghe.com/user", "auth": "Bearer tok"}
+    Response.status_code = 401
+    assert github_host.token_login("github.com", "tok") is None
+
+    def down(url, headers, timeout):
+        raise requests.ConnectionError("no route")
+
+    monkeypatch.setattr(requests, "get", down)
+    assert github_host.token_login("github.com", "tok") is None

@@ -707,9 +707,14 @@ def _draft_session_exists(agent: str, session: str) -> bool:
 @click.option(
     "--account",
     default=None,
-    help="The user name the credential must be saved under: the account the Factory showed. With another, nothing is printed.",
+    help="The GitHub login the token must authenticate as: the account the Factory showed. With another, nothing is printed.",
 )
-def factory_github_token(account: str | None) -> None:
+@click.option(
+    "--url",
+    default=None,
+    help="The repository URL a push from this directory goes to. When git would send it another credential, nothing is printed.",
+)
+def factory_github_token(account: str | None, url: str | None) -> None:
     """Print the GitHub token the user saved in Hopsworks for the cluster's GitHub host, for `gh` (GH_TOKEN).
 
     In a Hopsworks Terminal it is the token the account holds now, which Hopsworks keeps mounted there.
@@ -717,6 +722,10 @@ def factory_github_token(account: str | None) -> None:
     when git would send another, the token is not printed.
     Elsewhere it is the token ~/.git-credentials holds for exactly that host, and nothing is written.
     Nothing is printed, and the exit status is 1, when there is none; what holds it back is said on stderr.
+
+    Args:
+        account: The login the token must authenticate as on the host, ignoring case; GitHub is asked. None accepts any.
+        url: The URL of the repository a push from this directory goes to; git must send it this credential. None checks the host alone.
     """
     from hopsworks.cli import github_host
 
@@ -730,13 +739,26 @@ def factory_github_token(account: str | None) -> None:
             with contextlib.suppress(OSError):
                 github_host.sync(host, None)
         raise SystemExit(1)
-    if account and credential[0].lower() != account.lower():
-        click.echo(
-            f"The credential here for {host} is {credential[0]}'s, not {account}'s. "
-            "A running Terminal follows the account's Git provider within a few minutes.",
-            err=True,
-        )
+
+    def held(why: str) -> None:
+        click.echo(why, err=True)
         raise SystemExit(1)
+
+    if account:
+        # The user name the token is saved under does not say whose it is.
+        login = github_host.token_login(host, credential[1])
+        if login is None:
+            held(
+                f"{host} did not say which account the token saved in Hopsworks is for: "
+                "it refused the token, or could not be reached."
+            )
+        if login.lower() != account.lower():
+            held(
+                f"The token here for {host} is {login}'s, not {account}'s. "
+                "A running Terminal follows the account's Git provider within a few minutes; "
+                f"a token saved in Account Settings under the name {account} that is {login}'s stays {login}'s."
+            )
+    look = f"See `git config --show-origin --get-all credential.helper` and `git config --show-origin --get-urlmatch credential.helper {url or f'https://{host}'}`."
     if mounted:
         try:
             follows = github_host.sync(host, credential)
@@ -744,13 +766,16 @@ def factory_github_token(account: str | None) -> None:
             follows = False
         if not follows:
             # gh would act as the account and git push as another user.
-            click.echo(
+            held(
                 f"git does not use the account's credential for {host} ({credential[0]}): "
-                "another credential helper answers for the host, or ~/.git-credentials could not be written. "
-                f"See `git config --show-origin --get-all credential.helper` and `git config --show-origin --get-urlmatch credential.helper https://{host}`.",
-                err=True,
+                f"another credential helper answers for the host, or ~/.git-credentials could not be written. {look}"
             )
-            raise SystemExit(1)
+    path = github_host.https_path(url, host) if url else None
+    if path and github_host.git_credential(host, path) != credential:
+        held(
+            f"git does not send the account's credential ({credential[0]}) to {url} from this directory: "
+            f"another credential helper answers for that repository. {look}"
+        )
     click.echo(credential[1])
 
 

@@ -357,19 +357,81 @@ def _terminal(tmp_path, monkeypatch, mounted):
 
 
 def test_github_token_holds_back_another_accounts_token(tmp_path, monkeypatch):
+    from hopsworks.cli import github_host
+
+    # GitHub says whose a token is; the user name it is saved under is only a label.
+    owners = {"token-a": "octo-a", "token-b": "Octo-B"}
+    monkeypatch.setattr(github_host, "token_login", lambda host, token: owners[token])
     # The Factory showed B; the Terminal's mount still has A, as it does until the kubelet syncs.
     home = _terminal(tmp_path, monkeypatch, "https://a:token-a@github.com")
-    done = CliRunner().invoke(cli, ["factory", "github-token", "--account", "B"])
+    done = CliRunner().invoke(cli, ["factory", "github-token", "--account", "octo-b"])
     assert done.exit_code == 1
     assert "token-a" not in done.output
-    assert "a's, not B's" in done.output
+    assert "octo-a's, not octo-b's" in done.output
     # Nothing was written for the account the build must not act as.
     assert not (home / ".git-credentials").exists()
-    # The mount follows: the same call now answers, whatever the case of the name.
-    (tmp_path / "mount" / "github").write_text("https://b:token-b@github.com", "utf-8")
-    done = CliRunner().invoke(cli, ["factory", "github-token", "--account", "B"])
+    # A provider labeled B whose token is A's is A's all the same.
+    (tmp_path / "mount" / "github").write_text(
+        "https://octo-b:token-a@github.com", "utf-8"
+    )
+    done = CliRunner().invoke(cli, ["factory", "github-token", "--account", "octo-b"])
+    assert done.exit_code == 1
+    assert "octo-a's, not octo-b's" in done.output
+    # The mount follows: the same call now answers, whatever the label or the case of the login.
+    (tmp_path / "mount" / "github").write_text(
+        "https://me@corp.example:token-b@github.com", "utf-8"
+    )
+    done = CliRunner().invoke(cli, ["factory", "github-token", "--account", "octo-b"])
     assert done.exit_code == 0, done.output
     assert done.output.strip() == "token-b"
+    # A host that does not say whose the token is leaves the account unverified.
+    monkeypatch.setattr(github_host, "token_login", lambda host, token: None)
+    done = CliRunner().invoke(cli, ["factory", "github-token", "--account", "octo-b"])
+    assert done.exit_code == 1
+    assert "did not say which account" in done.output
+
+
+def test_github_token_checks_the_credential_git_sends_to_the_push_url(
+    tmp_path, monkeypatch
+):
+    from hopsworks.cli import github_host
+
+    home = _terminal(tmp_path, monkeypatch, "https://b:token-b@github.com")
+    # A helper for one owner's repositories alone answers as A there.
+    other = tmp_path / "other-credentials"
+    other.write_text("https://a:token-a@github.com\n", "utf-8")
+    key = "credential.https://github.com/acme.helper"
+    for args in (
+        ["credential.helper", "store"],
+        [key, ""],
+        ["--add", key, f"store --file {other}"],
+    ):
+        subprocess.run(["git", "config", "--global", *args], check=True)
+    # For the host git answers as the account.
+    done = CliRunner().invoke(cli, ["factory", "github-token"])
+    assert done.exit_code == 0, done.output
+    assert github_host.git_credential("github.com") == ("b", "token-b")
+    assert github_host.git_credential("github.com", "acme/hops-x.git") == (
+        "a",
+        "token-a",
+    )
+    mine, theirs = (
+        "https://github.com/octo-b/hops-x.git",
+        "https://github.com/acme/hops-x.git",
+    )
+    done = CliRunner().invoke(cli, ["factory", "github-token", "--url", theirs])
+    assert done.exit_code == 1
+    assert "token-b" not in done.output
+    assert f"to {theirs} from this directory" in done.output
+    done = CliRunner().invoke(cli, ["factory", "github-token", "--url", mine])
+    assert done.exit_code == 0, done.output
+    assert done.output.strip() == "token-b"
+    # Over SSH git sends no HTTPS credential: nothing to compare.
+    done = CliRunner().invoke(
+        cli, ["factory", "github-token", "--url", "git@github.com:acme/hops-x.git"]
+    )
+    assert done.exit_code == 0, done.output
+    assert home.is_dir()
 
 
 def test_github_token_is_held_back_when_git_would_push_as_another(

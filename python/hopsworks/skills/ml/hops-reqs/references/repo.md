@@ -56,25 +56,39 @@ at `<project home>/.ssh/id_rsa` added to their GitHub account. Hopsworks termina
 them once.
 
 **The account the Factory showed.** `system.repo.account`, when recorded, is the GitHub
-account the Factory showed the user who asked for the new repository: the user name of the
-`gh` login, or the one the Account Settings token is saved under. The repository is created
-under that account and no other. Before `gh repo create`, and before the first push:
+account the Factory showed the user who asked for the new repository. The repository is
+created under that account and no other: the login GitHub gives for the access in use must
+be it. The user name a token is saved under in Account Settings is a label, not the
+token's owner, so GitHub is asked on both paths. Before `gh repo create`:
 
 ```bash
 account="<system.repo.account>"
 # One of the two, by the access in use.
 # With the gh login: the login is the account.
 [ "$(gh api user --jq .login | tr '[:upper:]' '[:lower:]')" = "$(printf %s "$account" | tr '[:upper:]' '[:lower:]')" ]
-# With the Account Settings token: the token is the one saved under the account.
+# With the Account Settings token: github-token asks GitHub whose the token is, and prints
+# it only when it is the account's.
 export GH_TOKEN="$(hops factory github-token --account "$account")" && [ -n "$GH_TOKEN" ]
 ```
 
 A token saved or replaced in Account Settings reaches a running terminal within a few
 minutes, so a check that fails is tried again for up to five minutes. Still failing, stop
-and tell the user which account the terminal acts as and which the Factory showed; they
-restart the terminal, or create the system again. Never create the repository, or push,
-as another account. Without `system.repo.account` (a system recorded in a shell, or by an
-earlier Factory) there is nothing to compare.
+and tell the user what the command said on stderr: which account the terminal acts as and
+which the Factory showed. They restart the terminal, correct the token in Account
+Settings, or create the system again. Never create the repository, or push, as another
+account. Without `system.repo.account` (a system recorded in a shell, or by an earlier
+Factory) there is nothing to compare.
+
+**The credential git pushes with.** With the Account Settings token, git must send that
+same credential to the repository's own URL, where a credential helper set for one owner
+or repository can answer differently than for the host. From the work tree, once `origin`
+is set and before the first push:
+
+```bash
+hops factory github-token ${account:+--account "$account"} --url "$(git remote get-url origin)" >/dev/null
+```
+
+When it fails, do not push: tell the user what it said on stderr.
 
 ```bash
 git rev-parse --show-toplevel        # inside a work tree?
@@ -120,7 +134,9 @@ gh api user --jq .login              # the owner for a new repository (CLI login
 ```bash
 cd <slug>
 git init -b main && git add .gitignore AGENTS.md && git commit -m "[<slug>] init"
-gh repo create <owner>/hops-<slug> --private --source . --push   # push-only: git remote add origin <url> && git push -u origin main
+gh repo create <owner>/hops-<slug> --private --source . --remote origin   # push-only: git remote add origin <url>
+# With the Account Settings token: the push-URL check above, here.
+git push -u origin main
 git switch -c hops/<slug>            # or hops/<slug>-<project>, above; an example stays on main
 ```
 
