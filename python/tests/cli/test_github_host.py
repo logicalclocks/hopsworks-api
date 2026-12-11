@@ -92,6 +92,10 @@ def _no_global_helper(monkeypatch, tmp_path):
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     (tmp_path / "gitconfig").write_text("", encoding="utf-8")
+    # No gh login of its own, whatever the developer's machine has.
+    monkeypatch.setattr(github_host, "gh_login", lambda name: False)
+    # git is asked from a directory with no repository configuration of its own.
+    monkeypatch.chdir(tmp_path)
 
 
 def _helper(tmp_path):
@@ -112,7 +116,7 @@ def test_sync_replaces_the_credential_of_the_host_and_keeps_the_others(
         "https://old:old-token@github.com\nhttps://me:lab@gitlab.com\n",
         encoding="utf-8",
     )
-    github_host.sync("github.com", ("me@corp", "to/ken"), credentials)
+    assert github_host.sync("github.com", ("me@corp", "to/ken"), credentials)
     text = credentials.read_text(encoding="utf-8")
     # The previous user of the host is gone: git would have pushed as it.
     assert "old-token" not in text
@@ -163,3 +167,105 @@ def test_sync_keeps_every_entry_when_hosts_are_saved_at_once(tmp_path, monkeypat
         list(pool.map(lambda h: github_host.sync(h, ("me", h), credentials), hosts))
     for h in hosts:
         assert github_host.credential_for(h, credentials) == h
+
+
+def _other_helper(tmp_path, entry):
+    """Make another credential store, holding `entry`, git's global helper."""
+    other = tmp_path / "other-credentials"
+    other.write_text(entry + "\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "config", "--global", "credential.helper", f"store --file {other}"],
+        check=True,
+    )
+    return other
+
+
+def test_sync_makes_git_send_the_account_when_another_helper_answers(
+    tmp_path, monkeypatch
+):
+    _no_global_helper(monkeypatch, tmp_path)
+    other = _other_helper(
+        tmp_path, "https://a:token-a@github.com\nhttps://me:lab@gitlab.com"
+    )
+    credentials = tmp_path / ".git-credentials"
+    # In step with the account already: the file alone does not say what git sends.
+    credentials.write_text("https://b:token-b@github.com\n", encoding="utf-8")
+    assert github_host.git_credential("github.com") == ("a", "token-a")
+
+    assert github_host.sync("github.com", ("b", "token-b"), credentials)
+
+    assert github_host.git_credential("github.com") == ("b", "token-b")
+    # Only this host: the user's helper still answers for every other, and keeps what it held.
+    assert github_host.git_credential("gitlab.com") == ("me", "lab")
+    assert "token-a" in other.read_text(encoding="utf-8")
+    assert _helper(tmp_path) == f"store --file {other}"
+    # Again, and nothing more is configured.
+    config = (tmp_path / "gitconfig").read_text(encoding="utf-8")
+    assert github_host.sync("github.com", ("b", "token-b"), credentials)
+    assert (tmp_path / "gitconfig").read_text(encoding="utf-8") == config
+
+
+def test_sync_leaves_git_to_a_gh_login_and_says_git_sends_another(
+    tmp_path, monkeypatch
+):
+    _no_global_helper(monkeypatch, tmp_path)
+    _other_helper(tmp_path, "https://a:token-a@github.com")
+    monkeypatch.setattr(github_host, "gh_login", lambda name: True)
+    config = (tmp_path / "gitconfig").read_text(encoding="utf-8")
+    credentials = tmp_path / ".git-credentials"
+
+    assert not github_host.sync("github.com", ("b", "token-b"), credentials)
+
+    assert (tmp_path / "gitconfig").read_text(encoding="utf-8") == config
+    assert github_host.git_credential("github.com") == ("a", "token-a")
+
+
+def test_sync_says_so_when_the_credentials_file_cannot_be_written(
+    tmp_path, monkeypatch
+):
+    _no_global_helper(monkeypatch, tmp_path)
+    # A directory where the file should be: git credential-store cannot write it.
+    credentials = tmp_path / "missing" / ".git-credentials"
+    credentials.mkdir(parents=True)
+
+    assert not github_host.sync("github.com", ("b", "token-b"), credentials)
+
+
+def test_sync_is_true_without_a_credential_whatever_git_holds(tmp_path, monkeypatch):
+    _no_global_helper(monkeypatch, tmp_path)
+    _other_helper(tmp_path, "https://a:token-a@github.com")
+    config = (tmp_path / "gitconfig").read_text(encoding="utf-8")
+
+    assert github_host.sync("github.com", None, tmp_path / ".git-credentials")
+
+    # A credential the user keeps in a helper of their own is theirs.
+    assert (tmp_path / "gitconfig").read_text(encoding="utf-8") == config
+
+
+def test_git_credential_is_none_when_no_helper_answers(tmp_path, monkeypatch):
+    _no_global_helper(monkeypatch, tmp_path)
+    assert github_host.git_credential("github.com") is None
+
+
+def test_gh_login_ignores_a_token_from_the_environment(monkeypatch):
+    seen = {}
+
+    def run(cmd, stdin=None, env=None):
+        seen["cmd"], seen["env"] = cmd, env
+        return subprocess.CompletedProcess(cmd, 1, "", "no oauth token")
+
+    monkeypatch.setenv("GH_TOKEN", "from-the-build")
+    monkeypatch.setenv("GITHUB_TOKEN", "from-the-build")
+    monkeypatch.setattr(github_host, "_run", run)
+    assert not github_host.gh_login("Octo.GHE.com")
+    assert seen["cmd"] == ["gh", "auth", "token", "--hostname", "octo.ghe.com"]
+    assert "GH_TOKEN" not in seen["env"]
+    assert "GITHUB_TOKEN" not in seen["env"]
+    monkeypatch.setattr(
+        github_host,
+        "_run",
+        lambda cmd, stdin=None, env=None: subprocess.CompletedProcess(
+            cmd, 0, "gho_x\n", ""
+        ),
+    )
+    assert github_host.gh_login("github.com")

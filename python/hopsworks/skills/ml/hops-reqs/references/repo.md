@@ -28,6 +28,8 @@ gh auth status
 #    never print it.
 export GH_TOKEN="$(hops factory github-token 2>/dev/null)"
 [ -n "$GH_TOKEN" ] && gh api user --jq .login || unset GH_TOKEN
+#    The command says on stderr what holds a token back: git here would push with another
+#    credential, or (with --account, below) the Terminal still holds another account's.
 
 # 3. An SSH key GitHub accepts: <project home>/.ssh/id_rsa, which is ~/.ssh in a terminal.
 ssh -o BatchMode=yes -T "git@${GH_HOST:-github.com}" 2>&1 | grep -oE "Hi [A-Za-z0-9-]+"   # "Hi <login>" when it works
@@ -52,6 +54,27 @@ within a few minutes (a new terminal has it at once), or an SSH key
 at `<project home>/.ssh/id_rsa` added to their GitHub account. Hopsworks terminals keep
 `~/.config/gh` and `~/.ssh` in the project's HopsFS home, so each project needs one of
 them once.
+
+**The account the Factory showed.** `system.repo.account`, when recorded, is the GitHub
+account the Factory showed the user who asked for the new repository: the user name of the
+`gh` login, or the one the Account Settings token is saved under. The repository is created
+under that account and no other. Before `gh repo create`, and before the first push:
+
+```bash
+account="<system.repo.account>"
+# One of the two, by the access in use.
+# With the gh login: the login is the account.
+[ "$(gh api user --jq .login | tr '[:upper:]' '[:lower:]')" = "$(printf %s "$account" | tr '[:upper:]' '[:lower:]')" ]
+# With the Account Settings token: the token is the one saved under the account.
+export GH_TOKEN="$(hops factory github-token --account "$account")" && [ -n "$GH_TOKEN" ]
+```
+
+A token saved or replaced in Account Settings reaches a running terminal within a few
+minutes, so a check that fails is tried again for up to five minutes. Still failing, stop
+and tell the user which account the terminal acts as and which the Factory showed; they
+restart the terminal, or create the system again. Never create the repository, or push,
+as another account. Without `system.repo.account` (a system recorded in a shell, or by an
+earlier Factory) there is nothing to compare.
 
 ```bash
 git rev-parse --show-toplevel        # inside a work tree?

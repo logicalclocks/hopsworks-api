@@ -21,27 +21,32 @@ LABELS = {"claude": "Claude Code", "copilot": "GitHub Copilot"}
 AGENT = "hops.agent"
 HERE = "hops.here"
 NEW_REPO = "hops.new_repo"
+# The GitHub account the Factory showed the user who asked for the new repository, when it said.
+REPO_ACCOUNT = "hops.repo_account"
 # Set on a create whose slug names no recorded system: only such a system takes the agent the create names.
 NEW_SYSTEM = "hops.new_system"
 # Set once a launch handed the build lease to an agent in another tmux window.
 HANDED = "hops.handed"
 
 
-def with_repo_go_ahead(request: str, slug: str) -> str:
+def with_repo_go_ahead(request: str, slug: str, account: str | None = None) -> str:
     """`request` with the user's go-ahead for the new GitHub repository the create form asked for.
 
     Claude Code's auto mode holds `gh repo create` under the user's account
     until the user confirms it; the form's answer is that confirmation.
+    It names the account the form showed, so the build creates the repository under no other.
 
     Args:
         request: The build command.
         slug: The new system's slug.
+        account: The GitHub account the Factory showed the user, when it said.
 
     Returns:
         The request.
     """
+    mine = f"my GitHub account {account}" if account else "my GitHub account"
     return (
-        f"{request} I confirm: create this system's new private GitHub repository under my GitHub account, "
+        f"{request} I confirm: create this system's new private GitHub repository under {mine}, "
         f"hops-{slug}, or the next free name the repository contract gives when that is taken."
     )
 

@@ -317,6 +317,8 @@ def test_github_token_in_a_terminal_follows_the_account(tmp_path, monkeypatch):
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.delenv("GH_HOST", raising=False)
     monkeypatch.setattr(github_host, "MOUNT", mount)
+    monkeypatch.setattr(github_host, "gh_login", lambda name: False)
+    monkeypatch.chdir(home)
     # The Terminal started with account A; the user has since switched the provider to B.
     (home / ".git-credentials").write_text("https://a:token-a@github.com\n", "utf-8")
     (mount / "github").write_text("https://b:token-b@github.com", "utf-8")
@@ -333,6 +335,67 @@ def test_github_token_in_a_terminal_follows_the_account(tmp_path, monkeypatch):
     assert done.exit_code == 1
     assert done.output == ""
     assert github_host.credential_for("github.com") is None
+
+
+def _terminal(tmp_path, monkeypatch, mounted):
+    """A Terminal's home and git credentials mount, with `mounted` as the account's GitHub credential."""
+    from hopsworks.cli import github_host
+
+    home, mount = tmp_path / "home", tmp_path / "mount"
+    home.mkdir()
+    mount.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(home / ".gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("GH_HOST", raising=False)
+    monkeypatch.setattr(github_host, "MOUNT", mount)
+    monkeypatch.setattr(github_host, "gh_login", lambda name: False)
+    monkeypatch.chdir(home)
+    (mount / "github").write_text(mounted, "utf-8")
+    return home
+
+
+def test_github_token_holds_back_another_accounts_token(tmp_path, monkeypatch):
+    # The Factory showed B; the Terminal's mount still has A, as it does until the kubelet syncs.
+    home = _terminal(tmp_path, monkeypatch, "https://a:token-a@github.com")
+    done = CliRunner().invoke(cli, ["factory", "github-token", "--account", "B"])
+    assert done.exit_code == 1
+    assert "token-a" not in done.output
+    assert "a's, not B's" in done.output
+    # Nothing was written for the account the build must not act as.
+    assert not (home / ".git-credentials").exists()
+    # The mount follows: the same call now answers, whatever the case of the name.
+    (tmp_path / "mount" / "github").write_text("https://b:token-b@github.com", "utf-8")
+    done = CliRunner().invoke(cli, ["factory", "github-token", "--account", "B"])
+    assert done.exit_code == 0, done.output
+    assert done.output.strip() == "token-b"
+
+
+def test_github_token_is_held_back_when_git_would_push_as_another(
+    tmp_path, monkeypatch
+):
+    from hopsworks.cli import github_host
+
+    _terminal(tmp_path, monkeypatch, "https://b:token-b@github.com")
+    # gh has a login of its own, whose helper git keeps: git answers as A.
+    other = tmp_path / "other-credentials"
+    other.write_text("https://a:token-a@github.com\n", "utf-8")
+    subprocess.run(
+        ["git", "config", "--global", "credential.helper", f"store --file {other}"],
+        check=True,
+    )
+    monkeypatch.setattr(github_host, "gh_login", lambda name: True)
+    done = CliRunner().invoke(cli, ["factory", "github-token"])
+    assert done.exit_code == 1
+    assert "token-b" not in done.output
+    assert "git does not use the account's credential for github.com (b)" in done.output
+    # Without that login the store answers for the host, and the token is given.
+    monkeypatch.setattr(github_host, "gh_login", lambda name: False)
+    done = CliRunner().invoke(cli, ["factory", "github-token"])
+    assert done.exit_code == 0, done.output
+    assert done.output.strip() == "token-b"
+    assert github_host.git_credential("github.com") == ("b", "token-b")
 
 
 def test_github_token_outside_a_terminal_writes_nothing(tmp_path, monkeypatch):
@@ -486,6 +549,7 @@ def test_another_agent_starts_a_new_draft_session(tmp_path, monkeypatch):
     "repo, confirmed",
     [
         ({"create": True}, True),
+        ({"create": True, "account": "octo-b"}, True),
         ({"create": False, "url": "https://gitlab.com/acme/churn.git"}, False),
         ({"create": False, "local": True}, False),
     ],
@@ -534,8 +598,44 @@ def test_a_new_repository_answer_is_the_go_ahead_to_create_it(
     monkeypatch.chdir(tmp_path)
     assert done.exit_code == 0, done.output
     [(argv, _, _)] = agents_started
-    go_ahead = agents.with_repo_go_ahead("/hops-build churn-example", "churn-example")
+    go_ahead = agents.with_repo_go_ahead(
+        "/hops-build churn-example", "churn-example", repo.get("account")
+    )
     assert argv == ["claude", go_ahead if confirmed else "/hops-build churn-example"]
+    recorded = yaml.safe_load(
+        (tmp_path / "churn-example" / "system.yaml").read_text(encoding="utf-8")
+    )["system"]["repo"]
+    assert recorded.get("account") == (repo.get("account") if confirmed else None)
+    if repo.get("account") and confirmed:
+        assert "under my GitHub account octo-b," in argv[1]
+
+
+@pytest.mark.parametrize(
+    ("answer", "account"),
+    [
+        ({"create": True, "account": "octo-b"}, "octo-b"),
+        ({"create": True, "account": "me@corp.example"}, "me@corp.example"),
+        ({"account": "octo-b"}, "octo-b"),
+        # Not a user name: nothing a build could compare, or safely quote.
+        ({"create": True, "account": "octo b; rm -rf ~"}, None),
+        ({"create": True, "account": 7}, None),
+        ({"create": True}, None),
+        # Only a repository the build creates has an account to create it under.
+        ({"create": False, "local": True, "account": "octo-b"}, None),
+        (
+            {
+                "create": False,
+                "url": "https://github.com/acme/churn.git",
+                "account": "octo-b",
+            },
+            None,
+        ),
+    ],
+)
+def test_a_new_repository_records_the_account_the_factory_showed(answer, account):
+    from hopsworks.cli import factory_spec
+
+    assert factory_spec.repo_record(answer).get("account") == account
 
 
 def test_a_create_that_finds_the_system_keeps_its_agent(tmp_path, monkeypatch, quiet):  # noqa: F811

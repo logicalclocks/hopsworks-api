@@ -600,6 +600,10 @@ def has_credential(url: str) -> bool:
     )
 
 
+# A GitHub login, or the user name a Git provider credential was saved under.
+ACCOUNT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@+-]{0,99}$")
+
+
 def repository_problems(value: Any, label: str) -> list[str]:
     """What is wrong with a repository answer, {create: true}, {create: false, url} or {create: false, local: true}.
 
@@ -633,6 +637,10 @@ def repository_problems(value: Any, label: str) -> list[str]:
 def repo_record(value: Any) -> dict:
     """What system.yaml records for a repository answer: url new for one the build creates, local for code kept in Hopsworks only, else url and provider.
 
+    A new repository's answer may name the GitHub `account` the Factory showed the user who asked for it:
+    the user name of the `gh` login or of the Account settings Git provider credential.
+    It is recorded, so the build creates the repository under that account alone; one that is no user name is dropped.
+
     Args:
         value: The answer.
 
@@ -642,7 +650,11 @@ def repo_record(value: Any) -> dict:
     if isinstance(value, str):
         return {"url": value}
     if not isinstance(value, dict) or value.get("create", True):
-        return {"url": "new", "provider": "github"}
+        record = {"url": "new", "provider": "github"}
+        account = value.get("account") if isinstance(value, dict) else None
+        if isinstance(account, str) and ACCOUNT.match(account):
+            record["account"] = account
+        return record
     if value.get("local") is True:
         return {"url": "local", "provider": "local"}
     url = str(value["url"]).strip()
