@@ -189,7 +189,7 @@ class TestFeatureGroupApi:
             "hopsworks_common.client._get_connection",
             return_value=mocker.Mock(backend_version=backend_version),
         )
-        fg = Mock(feature_store_id=67)
+        fg = Mock(feature_store_id=67, embedding_index=None)
         fg.name = "fg"
         fg.data_source.catalog = Mock()
         fg.update_from_response_json.return_value.data_source.catalog = response_catalog
@@ -290,7 +290,9 @@ class TestFeatureGroupApi:
             "hopsworks_common.client._get_connection",
             return_value=mocker.Mock(backend_version=backend_version),
         )
-        fg = Mock(feature_store_id=67, embedding_index=embedding_index)
+        fg = Mock(
+            feature_store_id=67, embedding_index=embedding_index, data_source=None
+        )
         feature_group_api.FeatureGroupApi()._save(fg)
         return client_mock._send_request
 
