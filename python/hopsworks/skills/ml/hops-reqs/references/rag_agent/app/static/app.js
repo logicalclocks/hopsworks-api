@@ -85,7 +85,7 @@ const state = { userId: null, users: [], threadId: null, busy: false };
 
 // region The customer's recent events, above the conversation
 
-const SHOWN = 3; // the latest events shown as chips; the rest are in the table
+const SHOWN = 3; // the latest events shown as chips; all of them are in the panel
 
 function words(name) {
   const text = String(name ?? "").replaceAll("_", " ").trim();
@@ -100,13 +100,17 @@ function day(iso) {
 
 function showEvents(events, note) {
   const all = $("#all");
-  const table = $("#events");
-  table.hidden = true;
-  all.setAttribute("aria-expanded", "false");
-  all.hidden = !events || events.length <= SHOWN;
+  all.hidden = !events || !events.length;
   all.textContent = events ? `All ${events.length} events` : "";
+  $("#panel-title").textContent = `Customer ${state.userId} · events`;
+  const body = $("#events tbody");
   if (!events || !events.length) {
     $("#recent").replaceChildren(el("span", "muted", note ?? "none"));
+    const cell = el("td", "muted", note ?? "No events");
+    cell.colSpan = 3;
+    const tr = el("tr");
+    tr.append(cell);
+    body.replaceChildren(tr);
     return;
   }
   $("#recent").replaceChildren(
@@ -120,11 +124,24 @@ function showEvents(events, note) {
         ),
       ),
   );
-  table.querySelector("tbody").replaceChildren(
+  body.replaceChildren(
     ...events.map((e) =>
       row(new Date(e.event_time).toLocaleString(), words(e.event_type), e.product_name ?? ""),
     ),
   );
+}
+
+// The events panel opens and closes, and stays as it was left.
+const PANEL = "helpdesk.events";
+function showPanel(open) {
+  $("#panel").hidden = !open;
+  $(".shell").classList.toggle("with-events", open);
+  $("#all").setAttribute("aria-expanded", String(open));
+  try {
+    localStorage.setItem(PANEL, open ? "open" : "closed");
+  } catch {
+    // storage is off: the panel still opens and closes
+  }
 }
 
 async function loadEvents() {
@@ -479,11 +496,18 @@ PROMPTS.forEach((text) => {
   $("#prompts").append(pick);
 });
 
-$("#all").addEventListener("click", () => {
-  const table = $("#events");
-  table.hidden = !table.hidden;
-  $("#all").setAttribute("aria-expanded", String(!table.hidden));
+$("#all").addEventListener("click", () => showPanel($("#panel").hidden));
+$("#hide").addEventListener("click", () => {
+  showPanel(false);
+  $("#all").focus();
 });
+let kept = null;
+try {
+  kept = localStorage.getItem(PANEL);
+} catch {
+  // storage is off
+}
+showPanel(kept === "open");
 const user = $("#user");
 // Emptied on focus so every customer is suggested, not only the one shown.
 user.addEventListener("focus", () => {

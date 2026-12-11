@@ -198,8 +198,9 @@ Copy `rag_agent/app/` to `<slug>/app/` and deploy it as **hops-app** says, in
 `python-agent-pipeline`. It is laid out as a chat: a sidebar with New chat, the
 customer's earlier chats and who is signed in; beside it a top bar with the
 customer picker (a box that searches the users with events as an id is typed) and
-the customer's recent events (`api/events`: the latest few as chips, all of them
-on demand), then the conversation and the input.
+the customer's recent events (`api/events`: the latest few as chips), then the
+conversation and the input; and a panel on the right with all of the customer's
+events, which the top bar's "All N events" button opens and closes.
 What an answer used sits under that answer, not in a side panel: each citation the
 agent wrote (`[doc_name p.page ¶offset]`) becomes a numbered button, the cited
 sources are numbered chips under the answer that open the passage in place, and

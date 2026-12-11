@@ -126,8 +126,9 @@ td.num { font-variant-numeric: tabular-nums; }
 }
 
 /* Help desk: a chat. The customer's chats on the left; beside them the
-   customer's recent events in a strip, the conversation, and the input. What an
-   answer used sits under that answer. */
+   customer's recent events in a strip, the conversation, and the input; all of
+   the customer's events in a panel on the right, on demand. What an answer used
+   sits under that answer. */
 body.chat { height: 100vh; }
 .hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .shell { display: grid; grid-template-columns: 16rem minmax(0, 1fr); height: 100%; min-height: 0; }
@@ -183,8 +184,29 @@ main.talk {
   font-size: 0.85rem; white-space: nowrap;
 }
 .strip #all { margin-left: auto; }
-.strip table { font-size: 0.9rem; margin-top: 0.6rem; display: block; max-height: 14rem; overflow-y: auto; }
-.strip table[hidden] { display: none; }
+
+/* All of the customer's events: a panel on the right that opens and closes. */
+.shell.with-events { grid-template-columns: 16rem minmax(0, 1fr) 22rem; }
+aside.events {
+  border-left: 1px solid var(--line); background: var(--panel); padding: 1rem;
+  overflow-y: auto; min-height: 0; display: flex; flex-direction: column; gap: 0.75rem;
+}
+aside.events[hidden] { display: none; }
+aside.events .head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+aside.events h2 {
+  font-size: 0.8rem; font-weight: 600; color: var(--muted);
+  text-transform: uppercase; letter-spacing: 0.04em;
+}
+aside.events table { font-size: 0.9rem; }
+aside.events .tool {
+  width: 2rem; height: 2rem; padding: 0; display: grid; place-items: center;
+  background: transparent; color: var(--muted); border-radius: 8px;
+}
+aside.events .tool:hover { background: var(--bg); filter: none; }
+aside.events .tool svg {
+  width: 1.1rem; height: 1.1rem; fill: none; stroke: currentColor; stroke-width: 2;
+  stroke-linecap: round; stroke-linejoin: round;
+}
 
 .messages {
   flex: 1; min-height: 0;
@@ -271,10 +293,11 @@ button.cite {
 .source .where span { font-size: 0.85rem; }
 .source .text { color: var(--muted); font-size: 0.9rem; max-height: 9rem; overflow-y: auto; }
 
-/* Narrow: the chats move above the conversation. */
+/* Narrow: the chats move above the conversation, the events panel below it. */
 @media (max-width: 900px) {
   body.chat { height: auto; }
-  .shell { grid-template-columns: 1fr; height: auto; }
+  .shell, .shell.with-events { grid-template-columns: 1fr; height: auto; }
+  aside.events { border: none; border-top: 1px solid var(--line); }
   .talk.empty { padding: 0 0 3rem; }
   .talk.empty .hero { margin-top: 3rem; }
   .side { border: none; border-bottom: 1px solid var(--line); }

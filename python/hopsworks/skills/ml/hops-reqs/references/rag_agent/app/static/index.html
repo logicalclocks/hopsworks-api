@@ -32,12 +32,8 @@
           <datalist id="users"></datalist>
           <span class="muted">recent events</span>
           <span class="chips" id="recent"></span>
-          <button type="button" id="all" class="link" aria-controls="events" aria-expanded="false" hidden>All events</button>
+          <button type="button" id="all" class="link" aria-controls="panel" aria-expanded="false" hidden>All events</button>
         </div>
-        <table id="events" hidden>
-          <thead><tr><th>When</th><th>Event</th><th>Product</th></tr></thead>
-          <tbody></tbody>
-        </table>
       </section>
       <div class="messages" id="messages" aria-live="polite"></div>
       <h2 class="hero">How can I help you today?</h2>
@@ -55,6 +51,18 @@
       <p class="disclaimer">AI can make mistakes. Please verify important information.</p>
       <div class="prompts" id="prompts"></div>
     </main>
+    <aside class="events" id="panel" aria-label="All of the customer's events" hidden>
+      <div class="head">
+        <h2 id="panel-title">Events</h2>
+        <button type="button" id="hide" class="tool" title="Hide events" aria-label="Hide events">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>
+        </button>
+      </div>
+      <table id="events">
+        <thead><tr><th>When</th><th>Event</th><th>Product</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </aside>
   </div>
 </body>
 </html>
