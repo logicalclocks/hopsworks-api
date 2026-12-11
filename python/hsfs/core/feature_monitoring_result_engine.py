@@ -16,7 +16,8 @@
 from __future__ import annotations
 
 import logging
-from datetime import date, datetime
+import os
+from datetime import date, datetime, timezone
 from typing import TYPE_CHECKING
 
 from hopsworks_common.client.exceptions import FeatureStoreException
@@ -34,7 +35,6 @@ from hsfs.core.feature_monitoring_config_api import FeatureMonitoringConfigApi
 from hsfs.core.feature_monitoring_result import FeatureMonitoringResult
 from hsfs.core.feature_monitoring_result_api import FeatureMonitoringResultApi
 from hsfs.core.feature_statistics_result import FeatureStatisticsResult
-from hsfs.core.job_api import JobApi
 from hsfs.core.statistics_comparison_result import StatisticsComparisonResult
 
 
@@ -85,7 +85,6 @@ class FeatureMonitoringResultEngine:
             feature_view_name=feature_view_name,
             feature_view_version=feature_view_version,
         )
-        self._job_api = JobApi()
         self._distribution_engine = DistributionEngine()
 
     # CRUD
@@ -124,7 +123,6 @@ class FeatureMonitoringResultEngine:
             result=self._build_feature_monitoring_result(
                 feature_monitoring_config_id=feature_monitoring_config_id,
                 feature_statistics_results=None,
-                job_name=job_name,
                 raised_exception=True,
             ),
         )
@@ -666,7 +664,6 @@ class FeatureMonitoringResultEngine:
         empty_reference_window: bool | None = False,
         raised_exception: bool = False,
         execution_id: int | None = None,
-        job_name: str | None = None,
         detection_window_commit_time: int | None = None,
     ) -> FeatureMonitoringResult:
         """Build feature monitoring result.
@@ -677,8 +674,7 @@ class FeatureMonitoringResultEngine:
             empty_detection_window: bool. Whether the detection window is empty.
             empty_reference_window: bool or None. Whether the reference window is empty.
             raised_exception: bool. Whether an exception was raised during monitoring.
-            execution_id: int or None. Id of the job execution.
-            job_name: str or None. Name of the monitoring job.
+            execution_id: int or None. Id of the job execution. Defaults to the execution this process runs in, or 0 outside a job.
             detection_window_commit_time: int or None.
                 Commit timestamp (ms) to which the detection window end was anchored.
                 Set only for model-monitoring configs on logging feature groups.
@@ -687,12 +683,12 @@ class FeatureMonitoringResultEngine:
             FeatureMonitoringResult. Saved Feature monitoring result.
         """
         monitoring_time = round(
-            util._convert_event_time_to_timestamp(datetime.now()), -3
+            util._convert_event_time_to_timestamp(datetime.now(timezone.utc)), -3
         )
-        if execution_id is None and job_name is not None:
-            execution_id = self._get_monitoring_job_execution_id(job_name)
-        else:
-            execution_id = 0
+        if execution_id is None:
+            # Hopsworks gives every job its own execution id; the job's last execution can already be the next run.
+            own_execution_id = os.environ.get("HOPSWORKS_JOB_EXECUTION_ID", "")
+            execution_id = int(own_execution_id) if own_execution_id.isdigit() else 0
 
         # get shifted features
         shifted_feature_names = set()
@@ -772,29 +768,6 @@ class FeatureMonitoringResultEngine:
             query_params["expand"] = "statistics"
 
         return query_params
-
-    def _get_monitoring_job_execution_id(
-        self,
-        job_name: str,
-    ) -> int:
-        """Get the execution id of the last execution of the monitoring job.
-
-        The last execution is assumed to be the current execution.
-        The id defaults to 0 if no execution is found.
-
-        Parameters:
-            job_name: Name of the monitoring job.
-
-        Returns:
-            Id of the last execution of the monitoring job.
-            It is assumed to be the current execution.
-        """
-        execution = self._job_api.last_execution(self._job_api.get(name=job_name))
-        return (
-            execution[0]._id
-            if isinstance(execution, list) and len(execution) > 0
-            else 0
-        )
 
     def _is_monitoring_window_empty(
         self,
