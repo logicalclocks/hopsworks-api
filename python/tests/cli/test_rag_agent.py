@@ -655,6 +655,7 @@ def _app_client(monkeypatch, tmp_path):
         {
             "doc_name": ["refunds.pdf", "refunds.pdf"],
             "url": ["/p/1/view/refunds.pdf"] * 2,
+            "path": ["/Projects/shop/Resources/docs/refunds.pdf"] * 2,
             "page": [1, 2],
             "offset": [0, 0],
             "text": ["Refunds take 5 days.", "Returns are free."],
@@ -750,6 +751,33 @@ def test_the_app_reads_the_passage_a_citation_points_at(monkeypatch, tmp_path):
     missing = {"doc": "warranty.pdf", "page": 1, "offset": 0}
     assert client.get("/api/passage", params=missing).status_code == 404
     assert client.get("/api/passage", params={"doc": "refunds.pdf"}).status_code == 422
+
+
+def test_the_app_serves_an_ingested_document_from_the_projects_files(
+    monkeypatch, tmp_path
+):
+    pytest.importorskip("fastapi")
+    app, client = _app_client(monkeypatch, tmp_path)
+    files = tmp_path / "hopsfs"
+    (files / "Resources" / "docs").mkdir(parents=True)
+    (files / "Resources" / "docs" / "refunds.pdf").write_bytes(b"%PDF-1.4 refunds")
+    (tmp_path / "secret.txt").write_text("not a project file")
+    monkeypatch.setattr(app, "PROJECT_FILES", files)
+
+    served = client.get("/api/document", params={"doc": "refunds.pdf"})
+
+    # Shown in the page, as a document and nothing that runs.
+    assert served.content == b"%PDF-1.4 refunds"
+    assert served.headers["content-type"] == "application/pdf"
+    assert served.headers["content-disposition"].startswith("inline")
+    assert served.headers["content-security-policy"] == "sandbox"
+    # Only what was ingested: a name is looked up, never used as a path.
+    for name in ("warranty.pdf", "../secret.txt", "/etc/passwd"):
+        assert client.get("/api/document", params={"doc": name}).status_code == 404
+    # A chunk whose path leaves the project's files is not followed.
+    escaped = tmp_path / "elsewhere"
+    monkeypatch.setattr(app, "PROJECT_FILES", escaped)
+    assert client.get("/api/document", params={"doc": "refunds.pdf"}).status_code == 404
 
 
 def test_the_app_serves_the_page_the_start_script_built(monkeypatch, tmp_path):
@@ -881,6 +909,8 @@ def test_the_page_is_the_platforms_chat_with_the_help_desk_around_it():
     # The app's own routes are called relative to the page, wherever it is served.
     urls = re.findall(r"read\(\s*[`\"']([^`\"'?$]+)", page)
     assert set(urls) == {"api/users", "api/events", "api/events/found", "api/passage"}
+    # The cited document is read in the page, from the app.
+    assert "const src = `api/document?" in page and "<iframe" in page
     # What the agent says is never put in the page as HTML.
     assert "dangerouslySetInnerHTML" not in page and "innerHTML" not in page
 

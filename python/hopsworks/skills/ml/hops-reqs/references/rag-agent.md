@@ -250,8 +250,10 @@ an AG-UI client rather than a protocol of its own:
   stream, so the page sends the call's arguments to `api/events/found`, which
   reads the same events the same way; keep the two filters the same.
 - **The sources**: a citation is a link in the answer, so it survives a reload. A
-  click on one (`onLinkClick`) shows the passage in the panel (`api/passage`), with
-  a link to the document; a Cmd/Ctrl-click opens the document.
+  click on one (`onLinkClick`) shows the passage in the panel (`api/passage`), and
+  "Open the document" shows the document itself there, at the cited page
+  (`api/document`, which serves only an ingested document, from the project's
+  files); a Cmd/Ctrl-click on the citation opens its folder in Hopsworks.
 
 Keep that split when the system's app shows other things beside the chat: data
 routes in `app.py`, called with relative URLs, and everything said to or by the

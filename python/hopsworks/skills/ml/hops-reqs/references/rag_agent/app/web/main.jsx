@@ -151,9 +151,14 @@ function CustomerBox() {
         onChange={(event) => {
           const text = event.target.value;
           setTyped(text);
-          // a suggestion that was clicked arrives whole, with nothing to extend it
+          // A suggestion that was picked arrives whole, not as typing: taken at
+          // once. So is a typed id that no other id starts with.
           const id = Number(text);
-          if (known.has(id) && !users.some((u) => u !== id && String(u).startsWith(text))) settle(text);
+          const picked = !String(event.nativeEvent.inputType ?? "").startsWith("insert") || event.nativeEvent.inputType === "insertReplacementText";
+          if (known.has(id) && (picked || !users.some((u) => u !== id && String(u).startsWith(text)))) {
+            settle(text);
+            event.target.blur();
+          }
         }}
         onKeyDown={(event) => {
           if (event.key !== "Enter") return;
@@ -161,7 +166,9 @@ function CustomerBox() {
           settle(event.currentTarget.value);
           event.currentTarget.blur();
         }}
-        onBlur={() => setTyped(null)}
+        // Leaving the box takes what was typed, if it is a customer; left empty,
+        // the customer stays as it was.
+        onBlur={(event) => (event.target.value.trim() ? settle(event.target.value) : setTyped(null))}
       />
       <datalist id="desk-users">
         {users.map((id) => (
@@ -286,12 +293,29 @@ function panelOf(desk) {
       ) : passage ? (
         <article className="desk-passage">
           <p>{passage.text}</p>
-          <a href={view.href} target="_blank" rel="noreferrer">
+          <button type="button" onClick={() => desk.setView({ kind: "document", cited })}>
             Open the document
-          </a>
+          </button>
         </article>
       ) : (
         <p className="desk-none">Reading…</p>
+      ),
+    };
+  }
+  if (view.kind === "document") {
+    // The document itself, from this app, at the cited page: read beside the chat.
+    const { cited } = view;
+    const src = `api/document?${new URLSearchParams({ doc: cited.doc })}#page=${cited.page}`;
+    return {
+      title: `${cited.doc} · page ${cited.page}`,
+      wide: true,
+      body: (
+        <div className="desk-document">
+          <iframe title={cited.doc} src={src} />
+          <a href={src} target="_blank" rel="noreferrer">
+            Open in a new tab
+          </a>
+        </div>
       ),
     };
   }
@@ -325,6 +349,11 @@ function Panel() {
   const desk = useDesk();
   const { open, toggle, view, setView, width, setWidth } = desk;
   const drag = useRef(null);
+  // A document needs more room than a list of events: half the window, once.
+  const reading = open && view.kind === "document";
+  useEffect(() => {
+    if (reading) setWidth((now) => Math.max(now, Math.round(Math.min(window.innerWidth / 2, window.innerWidth - 640))));
+  }, [reading, setWidth]);
   if (!open) return null;
 
   // No narrower than it reads, no wider than leaves the chat its room.
@@ -333,7 +362,7 @@ function Panel() {
     setWidth(fit(px));
     keep(KEPT_WIDTH, String(fit(px)));
   };
-  const { title, note, body } = panelOf(desk);
+  const { title, note, body, wide } = panelOf(desk);
   return (
     <aside className="desk-panel" style={{ width }} aria-label="Events and passages">
       <div
@@ -368,7 +397,7 @@ function Panel() {
           ✕
         </button>
       </header>
-      <div className="desk-scroll">{body}</div>
+      <div className={wide ? "desk-whole" : "desk-scroll"}>{body}</div>
     </aside>
   );
 }

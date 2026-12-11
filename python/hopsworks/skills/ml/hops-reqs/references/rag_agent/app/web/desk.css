@@ -168,8 +168,28 @@
   margin: 8px 0 16px;
 }
 
-.desk-passage a {
+.desk-whole {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+
+.desk-document {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+
+.desk-document iframe {
+  flex: 1;
+  border: none;
+  background: #fff;
+}
+
+.desk-document a {
+  padding: 8px 16px;
   color: var(--hw-accent);
+  border-top: 1px solid var(--hw-border);
 }
 
 /* A narrow window: the panel covers the chat instead of squeezing it. */

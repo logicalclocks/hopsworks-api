@@ -15,7 +15,8 @@ This process serves what the help desk adds:
 - `chat/*`, forwarded as it is to the chat server, streamed;
 - the data the page shows beside the chat: the customers to narrow a question to
   (`api/users`), the latest events (`api/events`), the events a question across
-  customers matched (`api/events/found`) and a cited passage (`api/passage`).
+  customers matched (`api/events/found`), a cited passage (`api/passage`) and the
+  document it is from (`api/document`), which the page shows beside the chat.
 
 The page tells the agent which customer a question is narrowed to as AG-UI context
 (`user_id`), and shows the agent's `find_events` tool call as a button that lists
@@ -50,6 +51,9 @@ LATEST_EVENTS = 50  # events of all customers shown when no customer is picked
 MAX_FOUND = 200  # events listed for a question across customers
 FOUND_FIELDS = ("user_id", "event_time", "event_type", "product_name", "amount")
 PASSAGE_FIELDS = ("doc_name", "url", "page", "offset", "text")
+# The project's files, as this app sees them: a chunk's `path` is
+# /Projects/<project>/<folder>/<document>, which is <folder>/<document> here.
+PROJECT_FILES = Path(os.environ.get("HOPSFS_MOUNT", "/hopsfs"))
 # Not passed on in either direction: they describe one connection, not the message.
 HOP_HEADERS = {
     "connection",
@@ -157,6 +161,32 @@ def passage(doc: str, page: int, offset: int) -> dict:
     if not len(rows):
         raise HTTPException(status_code=404, detail="no such passage")
     return _records(rows.head(1))[0]
+
+
+@app.get("/api/document")
+def document(doc: str) -> FileResponse:
+    """A document the agent answers from, to read in the page.
+
+    Only a document that was ingested: where it is comes from its chunks, never
+    from the request, and it is served only from the project's files.
+    """
+    fg = _feature_group(CHUNKS)
+    rows = fg.select(["doc_name", "path"]).filter(fg.doc_name == doc).read(dataframe_type="pandas")
+    if not len(rows):
+        raise HTTPException(status_code=404, detail="no such document")
+    # /Projects/<project>/<folder>/<document>, without its first two parts.
+    inside = Path(*Path(str(rows["path"].iloc[0])).parts[3:])
+    file = (PROJECT_FILES / inside).resolve()
+    if not file.is_relative_to(PROJECT_FILES.resolve()) or not file.is_file():
+        raise HTTPException(status_code=404, detail="the document is not in the project")
+    # Shown, not downloaded, and as nothing that runs: a page of the project's
+    # files is not a page of this app.
+    return FileResponse(
+        file,
+        content_disposition_type="inline",
+        filename=file.name,
+        headers={"X-Content-Type-Options": "nosniff", "Content-Security-Policy": "sandbox"},
+    )
 
 
 # endregion
