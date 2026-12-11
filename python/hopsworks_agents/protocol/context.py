@@ -49,20 +49,33 @@ class _HelperCalls:
     before the helper has read the call's start from the stream, and an
     instrumentation may say that a span is a tool only when it closes. So while a
     helper is reading, a tool span is held until it closes, and paired then with a
-    call of the same name the helper reported, in whichever order the two arrive.
+    call the helper reported as finished, in whichever order the two arrive.
     A paired span is dropped. A span no call claimed is another tool, traced on its
     own, and is reported when the helper stops reading.
 
+    A span and a call carry no shared id, so they are paired by the tool's name and
+    how the call ended. A span that failed is never taken for a call the helper
+    reported as done: with two calls of one tool, one the helper's and one traced
+    on its own, the failure of either stays in the transcript. Where the two cannot
+    be told apart at all, the cost is a call shown twice, never one left out.
+
     Outside a helper nothing is held: a tool traced before the helper starts or
     after it ends is reported as its span opens and closes.
+    A call the helper reported whose span is still open when the helper stops
+    stays claimed, so that span closing later is not a second chip.
+
+    A handler that abandons the helper's generator (a `break`, a client that hung
+    up) leaves it open until it is collected, so the turn calls `_stop` when the
+    handler returns: what was held is reported then, not lost.
     """
 
     def __init__(self, ctx: HandlerContext):
         self._ctx = ctx
         self._lock = threading.Lock()
         self._reading = 0
-        #: Calls the helper reported whose span has not closed yet, by tool name.
-        self._unpaired_calls: dict[str, int] = {}
+        #: Calls the helper reported as finished whose span has not closed yet,
+        #: by tool name and outcome.
+        self._unpaired_calls: dict[tuple[str, str], int] = {}
         #: Closed spans no reported call has claimed yet: what to emit for each.
         self._unpaired_spans: list[dict[str, Any]] = []
 
@@ -72,40 +85,58 @@ class _HelperCalls:
 
     def __exit__(self, *_exc: object) -> None:
         with self._lock:
-            self._reading -= 1
+            # Not below zero: the turn may have stopped a generator left open.
+            self._reading = max(0, self._reading - 1)
             if self._reading:
                 return
             spans, self._unpaired_spans = self._unpaired_spans, []
-            self._unpaired_calls.clear()
+        for span in spans:
+            self._emit(span)
+
+    def _stop(self) -> None:
+        """The handler returned: no helper is reading, whatever was left open."""
+        with self._lock:
+            self._reading = 0
+            spans, self._unpaired_spans = self._unpaired_spans, []
         for span in spans:
             self._emit(span)
 
     @property
     def _active(self) -> bool:
-        """Whether a helper is reading, so tool spans are held."""
+        """Whether a helper is reading, so tool spans are held.
+
+        Read without the lock, so it is a hint: `_closed` decides under the lock.
+        A span that opened just as a helper stopped is reported whole when it closes.
+        """
         return self._reading > 0
 
-    def _reported(self, name: str) -> None:
-        """The helper reported a call of this tool: claim its span, closed or not."""
+    def _finished(self, name: str, status: str) -> None:
+        """The helper reported how a call of this tool ended: claim its span, closed or not."""
         with self._lock:
             if not self._reading:
                 return
             for index, span in enumerate(self._unpaired_spans):
-                if span["name"] == name:
+                if (span["name"], span["status"]) == (name, status):
                     del self._unpaired_spans[index]
                     return
-            self._unpaired_calls[name] = self._unpaired_calls.get(name, 0) + 1
+            key = (name, status)
+            self._unpaired_calls[key] = self._unpaired_calls.get(key, 0) + 1
 
     def _closed(self, span: dict[str, Any]) -> bool:
-        """A tool span closed while a helper may be reading; False when it is not, and the caller reports it."""
+        """A tool span nothing was sent for has closed; False when it is the caller's to report.
+
+        The helper's when a call it reported claims the span, also after the helper
+        stopped. Held when a helper is still reading and may yet report it.
+        """
         with self._lock:
+            key = (span["name"], span["status"])
+            claimed = self._unpaired_calls.get(key, 0)
+            if claimed:
+                self._unpaired_calls[key] = claimed - 1
+                return True
             if not self._reading:
                 return False
-            claimed = self._unpaired_calls.get(span["name"], 0)
-            if claimed:
-                self._unpaired_calls[span["name"]] = claimed - 1
-            else:
-                self._unpaired_spans.append(span)
+            self._unpaired_spans.append(span)
             return True
 
     def _emit(self, span: dict[str, Any]) -> None:
@@ -1033,8 +1064,8 @@ class HandlerContext:
         own span is kept from the automatic emitter, which would report it a
         second time; see _HelperCalls.
         """
-        if status == "running":
-            self._helper_calls._reported(name)
+        if status != "running":
+            self._helper_calls._finished(name, status)
         self._emit_sync(
             name, status, message, None, event_id, kind="tool", args=args, result=result
         )

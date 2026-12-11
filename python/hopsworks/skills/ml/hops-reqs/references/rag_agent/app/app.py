@@ -25,6 +25,7 @@ The UI calls the API with relative URLs, so the Hopsworks proxy mount
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 from functools import lru_cache
@@ -37,6 +38,8 @@ from pydantic import BaseModel, Field
 
 STATIC = Path(__file__).resolve().parent / "static"
 EVENTS = {"name": "user_events", "version": 1}
+_logger = logging.getLogger("helpdesk_app")
+
 AGENT = "helpdeskagent"
 
 app = FastAPI(title="Help desk", docs_url=None, redoc_url=None)
@@ -111,10 +114,14 @@ def _run(agent, question: Question):
         # The agent's own stream, not read here: its lifecycle events, its RUN_ERROR
         # and the comment lines that keep the connection open all reach the page.
         yield from stream.sse()
-    except Exception as exc:  # noqa: BLE001 - shown to the user as the agent's error
+    except Exception:  # noqa: BLE001 - shown to the user as the agent's error
         # The agent could not be reached, or the stream broke: said in AG-UI's shape,
-        # after a blank line that ends whatever event was cut short.
-        yield "\n" + _sse({"type": "RUN_ERROR", "message": f"the agent failed: {exc}"})
+        # after a blank line that ends whatever event was cut short. The cause goes
+        # to the app's log, not to the browser.
+        _logger.exception("the run on %s failed", AGENT)
+        yield "\n" + _sse(
+            {"type": "RUN_ERROR", "message": "The agent could not answer. Try again."}
+        )
 
 
 @app.post("/api/run")

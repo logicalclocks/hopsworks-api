@@ -138,8 +138,11 @@ Memory is the deployment's policy; the code builds no store and no checkpointer.
 The summarizer is the one tier that is off until a model is named, and
 `hops agent create` cannot name one, so the agent is deployed with
 `deploy_agent.py`, which names the agent's own LLM: the `LLM_URL` and `LLM_MODEL`
-account variables; the key is never in the policy, since `agent.py` hands the
-deployment's `LLM_API_KEY` to the summarizer.
+account variables. No key is written in the policy: `agent.py` binds the
+deployment's `LLM_API_KEY` to the summarizer at `LLM_URL` (`bind_summarizer_key`),
+so that endpoint is never sent another provider's key. Search embeds with the
+registered `helpdesk_embedder` (`search: {model: ...}`), which a pod without
+internet can load, where the SDK's default model would fall back to keywords.
 Without those variables it deploys the other three tiers and says so; run it
 again once they are set. It also sets the framework, the chat contract, tracing
 and the pod's 3 GB (torch and the embedder; the 1 GB default is OOM-killed), and
@@ -157,6 +160,15 @@ It prints the memory the running agent reports (`conversation_history`,
 that reads false is a finding to fix or report, never to leave silent.
 Memory belongs to the request's `subject`, the customer, so two customers never
 read each other's.
+The model may call `remember`, `recall` and `search`, not `forget`: the documents
+and events are in its prompt, and text in them must not be able to erase what is
+kept. The prompt forbids storing contact or payment details; when the system's
+requirements say what personal data may be kept, change it to match and record
+that in `decisions`.
+`subject` and `context.user_id` are claims the agent believes: anyone who may
+call the agent can name any customer. A front end for real customers takes both
+from the user it authenticated. The agent checks only that `user_id` is a whole
+number and names the same customer as `subject` (403 otherwise).
 Tracing is on for a new agent; set the token prices of `LLM_MODEL` when they are
 known, or cost reads zero (**hops-agent-deployment**, "Price the turns").
 

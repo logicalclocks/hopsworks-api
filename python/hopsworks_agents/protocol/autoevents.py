@@ -239,6 +239,19 @@ def install_auto_tool_events(tracer_provider: Any) -> bool:
                 if kind == "TOOL" and ctx._helper_calls._closed(closing):
                     # The helper's to report, or reported when it stops reading.
                     return
+                # Nobody's but this span's: its start was never sent, so send it now.
+                try:
+                    ctx._emit_sync(
+                        name,
+                        "running",
+                        None,
+                        None,
+                        span_id,
+                        kind="tool",
+                        args=closing["args"],
+                    )
+                except Exception:  # noqa: BLE001
+                    log.debug("auto tool-event late start failed", exc_info=True)
             try:
                 ctx._emit_sync(
                     name,

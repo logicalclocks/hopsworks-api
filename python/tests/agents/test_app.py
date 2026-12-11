@@ -1,6 +1,7 @@
 import asyncio
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import hopsworks_agents.protocol.app as app_module
 import pytest
@@ -5278,6 +5279,114 @@ class TestOneChipPerToolCall:
             ("call_1", "done"),
             ("call_2", "running"),
             ("call_2", "done"),
+        ]
+
+    @pytest.mark.parametrize("failure_closes", ["first", "last"])
+    def test_a_failed_call_of_the_same_tool_is_not_taken_for_the_helpers(
+        self, failure_closes
+    ):
+        # Two calls of one tool while a helper reads: the helper's, which worked,
+        # and one traced on its own, which failed. Paired by name alone, the first
+        # span to close took the helper's match, and the failure was left out.
+        from opentelemetry.trace import Status, StatusCode
+
+        async def framework(tracer):
+            def span(failed):
+                opened = tracer.start_span(
+                    "lookup", attributes={"openinference.span.kind": "TOOL"}
+                )
+                if failed:
+                    opened.set_status(Status(StatusCode.ERROR, "no such order"))
+                opened.end()
+
+            yield {"event": "on_tool_start", "name": "lookup", "run_id": "call_1"}
+            span(failed=failure_closes == "first")
+            span(failed=failure_closes == "last")
+            yield {
+                "event": "on_tool_end",
+                "name": "lookup",
+                "run_id": "call_1",
+                "data": {"output": "found"},
+            }
+
+        events = self._helper_run(framework)
+        assert [(e.get("id") == "call_1", e["status"]) for e in events] == [
+            (True, "running"),
+            (True, "done"),
+            (False, "running"),
+            (False, "failed"),
+        ]
+        assert events[-1]["message"] == "no such order"
+
+    def test_a_span_that_closes_after_the_helper_stopped_is_not_a_second_call(self):
+        # The span of a call the helper reported is still open when the helper
+        # stops reading; closing later, it is that call, not another.
+        app = self._traced_app()
+
+        async def chat(request):
+            from hopsworks_agents.protocol.autoevents import current_context
+
+            handler_ctx = current_context.get(None)
+            tracer = app.tracer_provider.get_tracer("framework")
+            spans = {}
+
+            async def framework():
+                for name in ("lookup", "other"):
+                    spans[name] = tracer.start_span(
+                        name, attributes={"openinference.span.kind": "TOOL"}
+                    )
+                for event in self._tool_events("lookup", "call_1"):
+                    yield event
+
+            async for _ in handler_ctx.stream_langchain(framework()):
+                pass
+            for span in spans.values():
+                span.end()
+            return AgentResponse.text(text="ok")
+
+        events = self._events(app, chat)
+        assert [(e.get("id") == "call_1", e["name"], e["status"]) for e in events] == [
+            (True, "lookup", "running"),
+            (True, "lookup", "done"),
+            # Not the helper's: reported whole when it closes, start included.
+            (False, "other", "running"),
+            (False, "other", "done"),
+        ]
+
+    def test_a_helper_the_handler_abandons_does_not_lose_what_it_held(self):
+        # A handler that breaks out of the helper leaves its generator open until
+        # it is collected. The turn stops it when the handler returns.
+        app = self._traced_app()
+        kept = []
+
+        async def chat(request):
+            from hopsworks_agents.protocol.autoevents import current_context
+
+            handler_ctx = current_context.get(None)
+            tracer = app.tracer_provider.get_tracer("framework")
+
+            async def framework():
+                with tracer.start_as_current_span(
+                    "during", attributes={"openinference.span.kind": "TOOL"}
+                ):
+                    pass
+                yield {
+                    "event": "on_chat_model_stream",
+                    "data": {"chunk": SimpleNamespace(content="Hi")},
+                }
+                yield {"event": "on_tool_start", "name": "never", "run_id": "call_9"}
+
+            helper = handler_ctx.stream_langchain(framework())
+            kept.append(helper)  # not collected, so never closed
+            async for _ in helper:
+                break
+            assert handler_ctx._helper_calls._active
+            return AgentResponse.text(text="ok")
+
+        events = self._events(app, chat)
+        assert [(e["name"], e["status"]) for e in events] == [
+            ("during", "running"),
+            ("during", "done"),
         ]
 
     def test_a_tool_the_stream_helper_does_not_report_stays_visible(self):

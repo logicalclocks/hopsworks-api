@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import importlib.util
 import json
-import os
 import re
 import sys
 from pathlib import Path
@@ -315,10 +314,60 @@ def test_a_turn_is_the_question_with_the_user_and_k_from_the_request_context():
         "k": agent.DEFAULT_K,
     }
     assert agent.turn_inputs("hi", {"k": 5000})["k"] == agent.MAX_K
-    for text, context in ((" ", {}), ("hi", {"k": "many"})):
+    for text, context in (
+        (" ", {}),
+        ("hi", {"k": "many"}),
+        ("hi", {"user_id": "seventeen"}),
+        ("hi", {"user_id": 17.5}),
+        ("hi", {"user_id": True}),
+    ):
         with pytest.raises(AgentError) as refused:
             agent.turn_inputs(text, context)
         assert refused.value.status_code == 400
+
+
+def test_a_turn_reads_one_customers_events_and_memory_never_two():
+    pytest.importorskip("fastapi")
+    from hopsworks_agents.protocol import AgentError
+
+    # The subject keys the memory, the user id the events: one customer.
+    assert agent.turn_inputs("hi", {"user_id": "17"}, "17")["user_id"] == 17
+    with pytest.raises(AgentError) as refused:
+        agent.turn_inputs("hi", {"user_id": 17}, "18")
+    assert refused.value.status_code == 403
+    # The chat panel: a signed-in subject and no user id, so no events are read.
+    assert agent.turn_inputs("hi", {}, "dana@example.com")["user_id"] is None
+    # No subject: the agent's own conversation-scoped memory.
+    assert agent.turn_inputs("hi", {"user_id": 17}, None)["user_id"] == 17
+
+
+def test_the_summarizer_at_the_agents_llm_gets_that_endpoints_key():
+    policy = {"summarize": {"provider": "openai", "base_url": "https://llm.example/v1"}}
+    env = {
+        "AGENT_MEMORY_CONFIG": json.dumps(policy),
+        "LLM_URL": "https://llm.example/v1",
+        "LLM_API_KEY": "the-endpoint-key",
+        # An account that also uses OpenAI: a key for another host.
+        "OPENAI_API_KEY": "the-account-openai-key",
+    }
+    agent.bind_summarizer_key(env)
+    assert env["OPENAI_API_KEY"] == "the-endpoint-key"
+
+    def untouched(**changes):
+        other = {**env, "OPENAI_API_KEY": "the-account-openai-key", **changes}
+        agent.bind_summarizer_key(other)
+        return other.get("OPENAI_API_KEY") == "the-account-openai-key"
+
+    # A summarizer somewhere else, one with its own secret, or none: not this key.
+    elsewhere = {
+        "summarize": {"provider": "openai", "base_url": "https://api.openai.com/v1"}
+    }
+    assert untouched(AGENT_MEMORY_CONFIG=json.dumps(elsewhere))
+    secret = {"summarize": {**policy["summarize"], "api_key_secret": "llm_key"}}
+    assert untouched(AGENT_MEMORY_CONFIG=json.dumps(secret))
+    assert untouched(AGENT_MEMORY_CONFIG=json.dumps({"enabled": True}))
+    assert untouched(AGENT_MEMORY_CONFIG="true")
+    assert untouched(AGENT_MEMORY_CONFIG="not json")
 
 
 class _Graph:
@@ -426,6 +475,30 @@ def test_an_answer_no_model_streamed_is_still_the_reply(monkeypatch):
     assert reply["metadata"]["user_id"] is None
 
 
+def test_what_the_model_said_before_its_answer_is_not_part_of_the_reply(monkeypatch):
+    pytest.importorskip("fastapi")
+    from starlette.testclient import TestClient
+
+    monkeypatch.delenv("AGENT_MEMORY_CONFIG", raising=False)
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", raising=False)
+    # A model that speaks, calls a memory tool, then answers: every call streams.
+    graph = _Graph(
+        {"answer": "Your refund takes five days.", "sources": [], "events": []},
+        deltas=["I'll check. ", "Your refund takes five days."],
+    )
+    client = TestClient(agent.build_app(SimpleNamespace(graph=graph)))
+    reply = _chat(client, "Where is my refund?").json()
+    assert reply["message"]["content"][0]["text"] == "Your refund takes five days."
+
+    from hopsworks_agents.eval.sdk.agent import _run_payload
+
+    payload = _run_payload("Where is my refund?", None, None, None, None)
+    with client.stream("POST", "/v1/run", json=payload) as response:
+        finished = _sse_events("\n".join(response.iter_lines()))[-1]
+    # The page puts the answer in place of the draft it showed.
+    assert finished["result"]["hopsworks"]["text"] == "Your refund takes five days."
+
+
 def test_the_real_graph_runs_the_three_steps_and_streams_the_answer(monkeypatch):
     pytest.importorskip("fastapi")
     pytest.importorskip("langgraph")
@@ -471,7 +544,9 @@ def test_the_real_graph_runs_the_three_steps_and_streams_the_answer(monkeypatch)
     predict = _predict(model)
     predict.answerer = predict._answerer()
     # Every memory tool of the SDK is the model's to call.
-    assert {"remember", "recall", "forget", "search"} <= set(model.offered)
+    assert set(model.offered) == {"remember", "recall", "search"}
+    # Not forget: text in a document must not be able to erase what is kept.
+    assert "Never store contact details" in agent.SYSTEM_PROMPT
     predict.tools = predict._tools()
     predict.graph = predict._graph()
     app = agent.build_app(predict)
@@ -625,7 +700,8 @@ def test_the_app_reports_a_broken_run_as_an_ag_ui_error(monkeypatch):
         client.post("/api/run", json={"user_id": 3, "query": "refund?"}).text
     )
     assert [event["type"] for event in events] == ["TEXT_MESSAGE_CONTENT", "RUN_ERROR"]
-    assert "connection reset" in events[-1]["message"]
+    # The cause is logged by the app, not sent to the browser.
+    assert "connection reset" not in events[-1]["message"]
 
     class Unreachable:
         def chat_stream(self, text, **kwargs):
@@ -638,7 +714,7 @@ def test_the_app_reports_a_broken_run_as_an_ag_ui_error(monkeypatch):
         refused.post("/api/run", json={"user_id": 3, "query": "refund?"}).text
     )
     assert events[-1]["type"] == "RUN_ERROR"
-    assert "the gateway refused" in events[-1]["message"]
+    assert "the gateway refused" not in events[-1]["message"]
 
     absent = _app_client(monkeypatch, SimpleNamespace(get_agent=lambda n: None))
     gone = absent.post("/api/run", json={"user_id": 3, "query": "refund?"})
@@ -742,7 +818,9 @@ def test_the_agent_is_deployed_with_every_memory_tier(monkeypatch, has_llm):
     deploy.deploy("agent.py", "helpdeskagent", "helpdesk-agent-env")
     policy = sent["memory"].to_dict()
     assert policy["enabled"] is True and policy["long_term"] is True
-    assert policy["search"] not in (None, False)
+    # Search embeds with the model the system registered, which a pod can load.
+    assert policy["search"] == {"model": "helpdesk_embedder"}
+    assert deploy.EMBEDDER == agent.EMBEDDER
     assert (policy.get("summarize") is not None) is has_llm
     assert "api_key" not in json.dumps(policy)
     assert sent["framework"] == "langgraph" and sent["chat_config"] == "hopsworks"
@@ -754,11 +832,8 @@ def test_the_agent_is_deployed_with_every_memory_tier(monkeypatch, has_llm):
 # endregion
 
 
-def test_the_summarizer_reads_the_agents_llm_key_in_the_deployment(monkeypatch):
-    pytest.importorskip("fastapi")
-    monkeypatch.delenv("AGENT_MEMORY_CONFIG", raising=False)
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    monkeypatch.setenv("LLM_API_KEY", "the-llm-key")
-    agent.build_app(SimpleNamespace(graph=_Graph({})))
-    assert os.environ["OPENAI_API_KEY"] == "the-llm-key"
-    monkeypatch.delenv("OPENAI_API_KEY")
+def test_the_two_copies_of_the_build_instructions_are_the_same():
+    repo = Path(__file__).resolve().parents[3]
+    shipped = repo / "python" / "hopsworks" / "cli" / "templates" / "hops-build.md"
+    checked_in = repo / ".claude" / "commands" / "hops-build.md"
+    assert shipped.read_text() == checked_in.read_text()

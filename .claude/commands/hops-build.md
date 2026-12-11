@@ -251,9 +251,16 @@ another), and long-term memory, semantic and episodic (`memory_tools(<framework>
 tool list, long-term memory and search on in the policy). Deploy it with
 `deploy_agent(..., memory=DeploymentMemoryConfig(summarize=..., long_term=True, search=True))`,
 since `hops agent create` cannot name a summarizer; `rag_agent/deploy_agent.py` is the script to
-copy. Check the tiers on the running agent's manifest (`capabilities.custom.hopsworks.memory`) and
+copy. A summarizer at an endpoint of its own is given that endpoint's key and no other
+(`bind_summarizer_key` in `rag_agent/agent.py`), and search names an embedding model registered in the project
+(`search={"model": ...}`), since a pod downloads none. The handler returns the agent's final answer
+in its `AgentResponse`, not only the streamed text, which includes what a model says before it
+calls a tool. Check the tiers on the running agent's manifest (`capabilities.custom.hopsworks.memory`) and
 record them in `inference.agent.memory`. A tier is left out only when the requirements say so, and
-that is recorded in `decisions`.
+that is recorded in `decisions`. Long-term memory keeps what users say, so the interview confirms
+what personal data the agent may keep and for how long, and records it in `decisions`; the agent's
+system prompt says what must never be stored, and the model is not given the `forget` tool when
+text it reads (documents, events, web pages) could drive it.
 
 For a new connector the interview recorded as `connected`, the data phase mounts or ingests it. A
 RAG agent system (`system_type: agent`, `task: rag`, the help desk example) is built by
