@@ -146,6 +146,57 @@ def test_job_alert_create_passes_args(mock_project):
     )
 
 
+def test_job_alert_create_unknown_receiver_names_the_list(mock_project):
+    aa = mock_project.get_alerts_api.return_value
+    aa.create_job_alert.side_effect = Exception(
+        "Hopsworks refused the request (HTTP 400, error 130035): "
+        "Alert receiver not found 8ij6v8zixgrz__default"
+    )
+    result = CliRunner().invoke(
+        cli,
+        [
+            "alert",
+            "job",
+            "create",
+            "flaky42",
+            "--receiver",
+            "default",
+            "--status",
+            "failed",
+            "--severity",
+            "critical",
+        ],
+    )
+    assert result.exit_code != 0
+    assert "Could not create job alert: Hopsworks refused" in result.output
+    assert "No receiver named 'default' in this project" in result.output
+    assert "hops alert receiver list" in result.output
+    assert "hops alert receiver create" in result.output
+
+
+def test_job_alert_create_other_error_has_no_receiver_hint(mock_project):
+    aa = mock_project.get_alerts_api.return_value
+    aa.create_job_alert.side_effect = Exception("Job not found")
+    result = CliRunner().invoke(
+        cli,
+        [
+            "alert",
+            "job",
+            "create",
+            "nojob",
+            "--receiver",
+            "email",
+            "--status",
+            "failed",
+            "--severity",
+            "critical",
+        ],
+    )
+    assert result.exit_code != 0
+    assert "Could not create job alert: Job not found" in result.output
+    assert "No receiver named" not in result.output
+
+
 def test_job_alert_list(mock_project):
     aa = mock_project.get_alerts_api.return_value
     aa.get_job_alerts.return_value = [_alert(id=1, job_name="flaky42", status="FAILED")]
