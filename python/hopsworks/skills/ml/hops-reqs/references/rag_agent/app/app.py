@@ -25,14 +25,17 @@ The UI calls the API with relative URLs, so the Hopsworks proxy mount
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import logging
 import os
 import threading
+import time
 from functools import lru_cache
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -44,6 +47,7 @@ _logger = logging.getLogger("helpdesk_app")
 AGENT = "helpdeskagent"
 MAX_CHATS = 20  # chats listed in the sidebar
 TITLE_CHARS = 60
+IDENTITY_MAX_AGE_S = 300  # how old a signed user header may be
 
 app = FastAPI(title="Help desk", docs_url=None, redoc_url=None)
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
@@ -93,6 +97,34 @@ def health() -> dict:
 def index() -> FileResponse:
     """The UI."""
     return FileResponse(STATIC / "index.html")
+
+
+def signed_user(headers, key: str | None = None, now: float | None = None) -> str | None:
+    """The project member the Hopsworks proxy signed this request for, or None.
+
+    An app created with `sign_identity=True` gets every member's request with
+    `X-Hopsworks-User`, `X-Hopsworks-User-Time` (epoch seconds) and
+    `X-Hopsworks-User-Signature`: the hex HMAC-SHA256 of the name and the time
+    joined by a newline, under the key in `HOPSWORKS_APP_IDENTITY_KEY`. A name is
+    believed only with a signature that verifies and a time of the last minutes;
+    a public-link visitor is signed with an empty name.
+    """
+    key = key if key is not None else os.environ.get("HOPSWORKS_APP_IDENTITY_KEY", "")
+    user = headers.get("x-hopsworks-user")
+    stamp = headers.get("x-hopsworks-user-time")
+    signature = headers.get("x-hopsworks-user-signature")
+    if not key or not user or stamp is None or signature is None or not stamp.isdigit():
+        return None
+    if abs((time.time() if now is None else now) - int(stamp)) > IDENTITY_MAX_AGE_S:
+        return None
+    expected = hmac.new(key.encode(), f"{user}\n{stamp}".encode(), hashlib.sha256).hexdigest()
+    return user if hmac.compare_digest(expected, signature.lower()) else None
+
+
+@app.get("/api/me")
+def me(request: Request) -> dict:
+    """Who is signed in to Hopsworks, for the page's header; null when not known."""
+    return {"user": signed_user(request.headers)}
 
 
 @app.get("/api/users")

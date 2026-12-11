@@ -808,6 +808,46 @@ def test_the_app_lists_a_customers_chats_and_opens_only_theirs(monkeypatch):
     )
 
 
+def test_the_app_says_who_is_signed_in_only_with_the_proxys_signature(monkeypatch):
+    pytest.importorskip("fastapi")
+    import hashlib
+    import hmac
+    import time
+
+    monkeypatch.setenv("HOPSWORKS_APP_IDENTITY_KEY", "the-app-key")
+    client = _app_client(monkeypatch, SimpleNamespace(get_agent=lambda n: None))
+
+    def headers(user, stamp, key="the-app-key"):
+        signature = hmac.new(
+            key.encode(), f"{user}\n{stamp}".encode(), hashlib.sha256
+        ).hexdigest()
+        return {
+            "X-Hopsworks-User": user,
+            "X-Hopsworks-User-Time": str(stamp),
+            "X-Hopsworks-User-Signature": signature,
+        }
+
+    now = int(time.time())
+    assert client.get("/api/me", headers=headers("meb10000", now)).json() == {
+        "user": "meb10000"
+    }
+    # No headers, another key's signature, an old one, a name the page made up.
+    assert client.get("/api/me").json() == {"user": None}
+    forged = headers("meb10000", now, key="guessed")
+    assert client.get("/api/me", headers=forged).json() == {"user": None}
+    stale = headers("meb10000", now - 3600)
+    assert client.get("/api/me", headers=stale).json() == {"user": None}
+    renamed = {**headers("meb10000", now), "X-Hopsworks-User": "admin"}
+    assert client.get("/api/me", headers=renamed).json() == {"user": None}
+    # A public-link visitor is signed with an empty name.
+    assert client.get("/api/me", headers=headers("", now)).json() == {"user": None}
+    # Without the key the app was not created to know who is signed in.
+    monkeypatch.delenv("HOPSWORKS_APP_IDENTITY_KEY")
+    assert client.get("/api/me", headers=headers("meb10000", now)).json() == {
+        "user": None
+    }
+
+
 def test_the_page_reads_the_ag_ui_events_the_app_relays():
     script = (RAG / "app" / "static" / "app.js").read_text(encoding="utf-8")
     for event in (
@@ -830,6 +870,7 @@ def test_the_app_uses_only_relative_urls():
         "users",
         "run",
         "conversations",
+        "me",
     }
     for url in urls:
         assert not url.startswith(("/", "http")), url

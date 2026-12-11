@@ -205,7 +205,13 @@ suggested questions below it, and under the conversation once something is said.
 come from the agent's memory (`api/conversations`, from `agent.memory_conversations`
 and `agent.memory_transcript` for the customer as the subject), so they survive a
 reload, and opening one continues it. Keep that layout when the system's app shows
-other things beside the chat. The app speaks AG-UI, the protocol the agent serves:
+other things beside the chat. The header says who is signed in to Hopsworks, as the default
+chat app does: create the app from Python with
+`project.get_app_api().create_app(..., sign_identity=True)` (`hops app create` has
+no such option), and the app verifies the proxy's signed `X-Hopsworks-User`
+headers (`signed_user` in `app.py`); without it the header shows no name. The
+signed-in member is the support person, not the customer, so it never replaces the
+customer picker as the subject. The app speaks AG-UI, the protocol the agent serves:
 Send posts `{user_id, query, thread_id}` to `api/run`, the app starts a run on the
 agent with `agent.chat_stream` (the agent's `/v1/run`; the user id as the subject
 and in the context, one thread per chat) and relays the agent's AG-UI events to

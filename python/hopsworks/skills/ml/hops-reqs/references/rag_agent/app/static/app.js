@@ -424,5 +424,19 @@ $("#user").addEventListener("change", () => {
 
 // endregion
 
+// Who is signed in to Hopsworks, as the proxy told the app; nothing when it did not.
+async function loadMe() {
+  try {
+    const { user } = await request("api/me");
+    if (!user) return;
+    const me = $("#me");
+    me.textContent = `Signed in as ${user}`;
+    me.hidden = false;
+  } catch {
+    // the header stays without a name
+  }
+}
+
 welcome();
+loadMe();
 loadUsers();
