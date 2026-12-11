@@ -404,33 +404,68 @@ def test_github_token_checks_the_credential_git_sends_to_the_push_url(
     for args in (
         ["credential.helper", "store"],
         [key, ""],
-        ["--add", key, f"store --file {other}"],
+        ["--add", key, f"store --file {other.as_posix()}"],
     ):
         subprocess.run(["git", "config", "--global", *args], check=True)
     # For the host git answers as the account.
     done = CliRunner().invoke(cli, ["factory", "github-token"])
     assert done.exit_code == 0, done.output
     assert github_host.git_credential("github.com") == ("b", "token-b")
-    assert github_host.git_credential("github.com", "acme/hops-x.git") == (
-        "a",
-        "token-a",
-    )
     mine, theirs = (
         "https://github.com/octo-b/hops-x.git",
         "https://github.com/acme/hops-x.git",
     )
-    done = CliRunner().invoke(cli, ["factory", "github-token", "--url", theirs])
+    assert github_host.git_credential("github.com", theirs) == ("a", "token-a")
+    check = ["factory", "github-token", "--remote", "origin"]
+    # No repository here, so no remote to push to.
+    done = CliRunner().invoke(cli, check)
+    assert done.exit_code == 1
+    assert "no remote named origin" in done.output
+    subprocess.run(["git", "init", "-q"], check=True)
+    subprocess.run(["git", "remote", "add", "origin", mine], check=True)
+    done = CliRunner().invoke(cli, check)
+    assert done.exit_code == 0, done.output
+    assert done.output.strip() == "token-b"
+
+    def push_to(*urls):
+        subprocess.run(
+            ["git", "config", "--unset-all", "remote.origin.pushurl"], check=False
+        )
+        for url in urls:
+            subprocess.run(
+                ["git", "remote", "set-url", "--push", "--add", "origin", url],
+                check=True,
+            )
+        return CliRunner().invoke(cli, check)
+
+    # The fetch URL is the account's, and the push goes where another helper answers.
+    done = push_to(theirs)
     assert done.exit_code == 1
     assert "token-b" not in done.output
     assert f"to {theirs} from this directory" in done.output
-    done = CliRunner().invoke(cli, ["factory", "github-token", "--url", mine])
-    assert done.exit_code == 0, done.output
-    assert done.output.strip() == "token-b"
-    # Over SSH git sends no HTTPS credential: nothing to compare.
-    done = CliRunner().invoke(
-        cli, ["factory", "github-token", "--url", "git@github.com:acme/hops-x.git"]
-    )
-    assert done.exit_code == 0, done.output
+    # Every push URL is checked, not the first alone.
+    assert push_to(mine, theirs).exit_code == 1
+    assert push_to(mine, mine.replace("hops-x", "hops-y")).exit_code == 0
+    # A user name in the URL selects the credential: the account's own is found, another's is not,
+    # and a password in the URL is what git sends. Neither is shown.
+    assert push_to("https://b@github.com/octo-b/hops-x.git").exit_code == 0
+    done = push_to("https://someone:s3cret@github.com/octo-b/hops-x.git")
+    assert done.exit_code == 1
+    assert "s3cret" not in done.output
+    assert "someone" not in done.output
+    assert "to https://github.com/octo-b/hops-x.git from this directory" in done.output
+    assert push_to("https://someone@github.com/octo-b/hops-x.git").exit_code == 1
+    # Over SSH, or on another host, the token is not what git sends: the push is not approved.
+    for url in (
+        "git@github.com:octo-b/hops-x.git",
+        "ssh://git:s3cret@github.com/octo-b/hops-x.git",
+        "https://someone:s3cret@gitlab.com/octo-b/hops-x.git",
+    ):
+        done = push_to(url)
+        assert done.exit_code == 1, url
+        assert "cannot be checked" in done.output
+        assert "s3cret" not in done.output
+        assert "token-b" not in done.output
     assert home.is_dir()
 
 
@@ -444,7 +479,13 @@ def test_github_token_is_held_back_when_git_would_push_as_another(
     other = tmp_path / "other-credentials"
     other.write_text("https://a:token-a@github.com\n", "utf-8")
     subprocess.run(
-        ["git", "config", "--global", "credential.helper", f"store --file {other}"],
+        [
+            "git",
+            "config",
+            "--global",
+            "credential.helper",
+            f"store --file {other.as_posix()}",
+        ],
         check=True,
     )
     monkeypatch.setattr(github_host, "gh_login", lambda name: True)

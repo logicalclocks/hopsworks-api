@@ -185,29 +185,27 @@ def sync(
             "--global",
             "--add",
             key,
-            "store" if path == default else f"store --file {shlex.quote(str(path))}",
+            "store"
+            if path == default
+            else f"store --file {shlex.quote(path.as_posix())}",
         ]
     )
     return git_credential(name) == credential
 
 
-def git_credential(name: str, path: str | None = None) -> tuple[str, str] | None:
+def git_credential(name: str, url: str | None = None) -> tuple[str, str] | None:
     """The user name and token git, run in this directory, would send to the host `name` over HTTPS, as its credential helpers answer.
 
     Args:
         name: The host.
-        path: The repository's path on the host, `owner/name.git`: git may be configured with a helper for one repository or owner alone. None asks for the host.
+        url: The repository's whole HTTPS URL, as git pushes to it: git may be configured with a helper for one repository or owner alone, and a user name in the URL selects the credential. None asks for the host.
 
     Returns:
         The user name and token; None when no helper has both, where git would ask the user.
     """
     # No prompt: a helper answers, or there is no answer.
     quiet = {"GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "", "SSH_ASKPASS": ""}
-    asked = (
-        f"url=https://{name.lower()}/{path.lstrip('/')}\n\n"
-        if path
-        else f"protocol=https\nhost={name.lower()}\n\n"
-    )
+    asked = f"url={url}\n\n" if url else f"protocol=https\nhost={name.lower()}\n\n"
     done = _run(["git", "credential", "fill"], asked, env={**os.environ, **quiet})
     if done is None or done.returncode != 0:
         return None
@@ -219,20 +217,56 @@ def git_credential(name: str, path: str | None = None) -> tuple[str, str] | None
     return answer["username"], answer["password"]
 
 
-def https_path(url: str, name: str) -> str | None:
-    """The path of the repository `url` when git reaches it over HTTPS on the host `name`.
+def on_host(url: str, name: str) -> bool:
+    """Whether git reaches the repository `url` over HTTPS on the host `name`, so the host's credential is what it sends.
 
     Args:
         url: The remote's URL.
         name: The host.
 
     Returns:
-        The path, `owner/name.git`; None for a URL git does not send the host's HTTPS credential to (SSH, or another host).
+        False for SSH, another scheme, another host, or a URL with no repository path.
     """
-    parts = urlsplit(url.strip())
-    if parts.scheme != "https" or (parts.hostname or "").lower() != name.lower():
+    try:
+        parts = urlsplit(url.strip())
+        hostname = (parts.hostname or "").lower()
+    except ValueError:
+        return False
+    return (
+        parts.scheme == "https"
+        and hostname == name.lower()
+        and bool(parts.path.strip("/"))
+    )
+
+
+def push_urls(remote: str) -> list[str] | None:
+    """Every URL a push to `remote` from this directory goes to, as git resolves them (`pushurl`, `pushInsteadOf`).
+
+    Args:
+        remote: The remote's name.
+
+    Returns:
+        The URLs; None when git has no such remote here.
+    """
+    done = _run(["git", "remote", "get-url", "--push", "--all", remote])
+    if done is None or done.returncode != 0:
         return None
-    return parts.path.strip("/") or None
+    return [line.strip() for line in done.stdout.splitlines() if line.strip()] or None
+
+
+def redacted(url: str) -> str:
+    """The URL `url` without the user name and password it may carry, to show the user.
+
+    Args:
+        url: The URL.
+
+    Returns:
+        The URL with nothing before the last `@` of its address; over-cut rather than shown when in doubt.
+    """
+    scheme, sep, rest = url.strip().partition("://")
+    if not sep:
+        return url.strip()
+    return f"{scheme}://{rest.rsplit('@', 1)[-1]}"
 
 
 def token_login(name: str, token: str) -> str | None:
@@ -249,14 +283,20 @@ def token_login(name: str, token: str) -> str | None:
     """
     import requests
 
+    def bearer(request: requests.PreparedRequest) -> requests.PreparedRequest:
+        request.headers["Authorization"] = f"Bearer {token}"
+        return request
+
     try:
+        # Given as `auth`, the token is what Requests sends: with a header alone, a ~/.netrc
+        # entry for the host replaces it, and the answer is that entry's account.
+        # No redirect is followed, where Requests would drop the token and read ~/.netrc again.
         response = requests.get(
             f"{api_base(name)}/user",
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Accept": "application/vnd.github+json",
-            },
+            auth=bearer,
+            headers={"Accept": "application/vnd.github+json"},
             timeout=30,
+            allow_redirects=False,
         )
         login = response.json().get("login") if response.status_code == 200 else None
     except (requests.RequestException, ValueError, AttributeError):
@@ -289,15 +329,24 @@ def _run(
 ) -> subprocess.CompletedProcess | None:
     """Run a git or gh command quietly; None when it is missing or does not answer."""
     try:
-        return subprocess.run(
+        # Bytes in: in text mode Windows sends "\r\n", and git reads the "\r" as part of the value.
+        done = subprocess.run(
             cmd,
-            input=stdin,
+            **(
+                {"stdin": subprocess.DEVNULL}
+                if stdin is None
+                else {"input": stdin.encode("utf-8")}
+            ),
             capture_output=True,
-            text=True,
-            encoding="utf-8",
             timeout=15,
             check=False,
             env=env,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
+    return subprocess.CompletedProcess(
+        done.args,
+        done.returncode,
+        done.stdout.decode("utf-8", "replace"),
+        done.stderr.decode("utf-8", "replace"),
+    )

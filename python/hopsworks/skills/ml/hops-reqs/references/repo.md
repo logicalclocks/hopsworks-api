@@ -71,6 +71,12 @@ account="<system.repo.account>"
 export GH_TOKEN="$(hops factory github-token --account "$account")" && [ -n "$GH_TOKEN" ]
 ```
 
+The token is checked and captured in that one command, and every later shell that runs
+`gh` exports it the same way, with `--account`. Never check the account in one command
+and export the token in another: the Terminal's token can change in between, and `gh`
+would create the repository as the account that was not checked. Never run
+`hops factory github-token` without capturing its output: it prints the token.
+
 A token saved or replaced in Account Settings reaches a running terminal within a few
 minutes, so a check that fails is tried again for up to five minutes. Still failing, stop
 and tell the user what the command said on stderr: which account the terminal acts as and
@@ -80,15 +86,20 @@ account. Without `system.repo.account` (a system recorded in a shell, or by an e
 Factory) there is nothing to compare.
 
 **The credential git pushes with.** With the Account Settings token, git must send that
-same credential to the repository's own URL, where a credential helper set for one owner
-or repository can answer differently than for the host. From the work tree, once `origin`
-is set and before the first push:
+same token to every URL a push to `origin` goes to. A push URL can differ from the fetch
+URL (`pushurl`, `pushInsteadOf`), a user name in the URL or a credential helper set for
+one owner or repository can select another credential, and over SSH or on another host
+the token is not what git sends at all. From the work tree, once `origin` is set and
+before the first push:
 
 ```bash
-hops factory github-token ${account:+--account "$account"} --url "$(git remote get-url origin)" >/dev/null
+hops factory github-token ${account:+--account "$account"} --remote origin >/dev/null
 ```
 
-When it fails, do not push: tell the user what it said on stderr.
+It reads the push URLs itself (`git remote get-url --push --all origin`) and fails unless
+each is an HTTPS URL on the cluster's GitHub host that git sends the token to; with
+`--account`, the token is also the recorded account's. When it fails, do not push: tell
+the user what it said on stderr, which never shows a password a URL carries.
 
 ```bash
 git rev-parse --show-toplevel        # inside a work tree?
