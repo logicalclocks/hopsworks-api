@@ -209,3 +209,13 @@
     display: none;
   }
 }
+
+/* The agent's description under the title: one short line, so the customer box
+   and the buttons beside it keep their room. */
+.hw-identity h1 {
+  white-space: nowrap;
+}
+
+.hw-identity p {
+  max-width: min(22rem, 30vw);
+}
