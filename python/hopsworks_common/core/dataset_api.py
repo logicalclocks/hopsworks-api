@@ -707,7 +707,7 @@ class DatasetApi:
     @public
     @usage._method_logger
     def mkdir(self, path: str) -> str:
-        """Create a directory in the Hopsworks Filesystem.
+        """Create a directory in the Hopsworks Filesystem, and any missing parent directories.
 
         ```python
         import hopsworks
@@ -737,9 +737,24 @@ class DatasetApi:
             "type": "DATASET",
         }
         headers = {"content-type": "application/json"}
-        response = _client._send_request(
-            "POST", path_params, headers=headers, query_params=query_params
-        )
+        try:
+            response = _client._send_request(
+                "POST", path_params, headers=headers, query_params=query_params
+            )
+        except RestAPIError as e:
+            # The backend creates one level only and answers 120001 when the parent is missing.
+            parent = path.rstrip("/").rpartition("/")[0]
+            if e.error_code != 120001 or not parent or self.exists(parent):
+                raise
+            try:
+                self.mkdir(parent)
+            except RestAPIError as race:
+                # 110047: another writer created the parent meanwhile.
+                if race.error_code != 110047:
+                    raise
+            response = _client._send_request(
+                "POST", path_params, headers=headers, query_params=query_params
+            )
         # A subdirectory comes back as an inode, whose attributes carry its path.
         # A top-level dataset comes back as a dataset, whose attributes the backend leaves empty.
         created_path = response.get("attributes", {}).get("path")
