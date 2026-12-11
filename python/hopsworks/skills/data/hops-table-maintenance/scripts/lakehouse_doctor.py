@@ -139,7 +139,7 @@ def analyze_delta(table: Path) -> dict:
         c: [(a.get(f"min.{c}"), a.get(f"max.{c}")) for a in adds] for c in stat_cols
     }
 
-    history = dt.history()
+    history = list(dt.history())
     return {
         "file_organization": file_organization(sizes),
         "partition_statistics": partition_statistics(per_partition),
