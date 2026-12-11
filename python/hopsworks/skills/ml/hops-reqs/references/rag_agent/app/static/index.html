@@ -19,10 +19,6 @@
         <h1>Help desk</h1>
       </div>
       <button type="button" id="new" class="ghost">+ New chat</button>
-      <div class="who">
-        <label for="user">Customer</label>
-        <select id="user" name="user_id" required><option value="">Loading…</option></select>
-      </div>
       <h2>Chats</h2>
       <ul class="chats" id="chats"><li class="muted">Pick a customer to see their chats.</li></ul>
       <div class="me muted" id="me" hidden></div>
@@ -30,7 +26,10 @@
     <main class="talk empty" id="talk">
       <section class="strip" aria-label="The customer's recent events">
         <div class="recent">
-          <strong id="who">Customer</strong>
+          <label for="user">Customer</label>
+          <input id="user" name="user_id" list="users" inputmode="numeric" autocomplete="off"
+            placeholder="Loading…" title="Type a customer id to find a customer" disabled>
+          <datalist id="users"></datalist>
           <span class="muted">recent events</span>
           <span class="chips" id="recent"></span>
           <button type="button" id="all" class="link" aria-controls="events" aria-expanded="false" hidden>All events</button>

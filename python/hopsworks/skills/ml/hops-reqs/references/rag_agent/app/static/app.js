@@ -79,9 +79,9 @@ const PROMPTS = [
   "Can I return something I bought last month?",
 ];
 
-// The customer picked, the chat open (an AG-UI thread; null for a new one), and
-// whether a run is in flight.
-const state = { userId: null, threadId: null, busy: false };
+// The customer picked, the customers there are, the chat open (an AG-UI thread;
+// null for a new one), and whether a run is in flight.
+const state = { userId: null, users: [], threadId: null, busy: false };
 
 // region The customer's recent events, above the conversation
 
@@ -129,7 +129,6 @@ function showEvents(events, note) {
 
 async function loadEvents() {
   const userId = state.userId;
-  $("#who").textContent = `Customer ${userId}`;
   showEvents(null, "loading…");
   try {
     const events = await request(`api/events?user_id=${userId}`);
@@ -343,32 +342,47 @@ function listNewChat(id, title) {
   list.prepend(chatItem({ id, title, last_active_at: new Date().toISOString() }));
 }
 
+// The customer is picked in a box that searches as it is typed in: the ids with
+// events are its suggestions, and only one of them is ever picked.
 async function loadUsers() {
-  const select = $("#user");
+  const box = $("#user");
   try {
-    const users = await request("api/users");
-    select.replaceChildren(
-      ...users.map((id) => {
-        const option = el("option", "", String(id));
+    state.users = await request("api/users");
+    $("#users").replaceChildren(
+      ...state.users.map((id) => {
+        const option = el("option");
         option.value = String(id);
         return option;
       }),
     );
-    if (!users.length) {
-      select.replaceChildren(el("option", "", "No customers with events"));
+    if (!state.users.length) {
+      box.placeholder = "No customers with events";
       return;
     }
-    pickUser();
+    box.disabled = false;
+    pickUser(state.users[0]);
   } catch (error) {
-    select.replaceChildren(el("option", "", `Could not load customers: ${error.message}`));
+    box.placeholder = "Could not load customers";
+    box.title = error.message;
   }
 }
 
-function pickUser() {
-  state.userId = Number($("#user").value);
+function pickUser(id) {
+  const box = $("#user");
+  box.value = String(id);
+  box.placeholder = `${state.users.length} customers`;
+  if (id === state.userId) return;
+  state.userId = id;
   newChat();
   loadEvents();
   loadChats();
+}
+
+// What is typed picks a customer once it is one of them, and not during a run.
+function typedUser() {
+  const text = $("#user").value.trim();
+  const id = /^\d+$/.test(text) ? Number(text) : null;
+  return id !== null && state.users.includes(id) && !state.busy ? id : null;
 }
 
 // endregion
@@ -470,8 +484,38 @@ $("#all").addEventListener("click", () => {
   table.hidden = !table.hidden;
   $("#all").setAttribute("aria-expanded", String(!table.hidden));
 });
-$("#user").addEventListener("change", () => {
-  if (!state.busy) pickUser();
+const user = $("#user");
+// Emptied on focus so every customer is suggested, not only the one shown.
+user.addEventListener("focus", () => {
+  user.value = "";
+});
+// Picking a suggestion is an `input` that is not typing, and picks at once. A typed
+// id picks once no longer id starts with it (1 does not pick while 12 could follow);
+// Enter or leaving the box picks what is typed.
+user.addEventListener("input", (event) => {
+  const id = typedUser();
+  if (id === null) return;
+  const typing = typeof event.inputType === "string" && event.inputType.startsWith("insertText");
+  const longer = state.users.some((other) => other !== id && String(other).startsWith(String(id)));
+  if (typing && longer) return;
+  pickUser(id);
+  user.blur();
+});
+user.addEventListener("change", () => {
+  const id = typedUser();
+  if (id !== null) pickUser(id);
+});
+user.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter") return;
+  // Not passed on: picking moves the focus to the message box, where it would add a line.
+  event.preventDefault();
+  user.blur();
+});
+// Left without a customer picked: the one that was picked is shown again.
+user.addEventListener("blur", () => {
+  const id = typedUser();
+  if (id !== null) pickUser(id);
+  else if (state.userId !== null) user.value = String(state.userId);
 });
 
 // endregion

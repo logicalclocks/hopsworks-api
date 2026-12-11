@@ -141,14 +141,12 @@ body.chat { height: 100vh; }
   background: var(--accent); color: #fff; font-weight: 700;
 }
 .brand h1 { font-size: 1.05rem; }
-.side select, .side button.ghost { background: var(--panel); }
+.side button.ghost { background: var(--panel); }
 .side h2 {
   font-size: 0.8rem; font-weight: 600; color: var(--muted);
   text-transform: uppercase; letter-spacing: 0.04em; margin: 0.5rem 0 0;
 }
 .side .me { margin-top: auto; padding-top: 0.75rem; font-size: 0.85rem; }
-.who { display: grid; gap: 0.25rem; }
-.who select { width: 100%; min-width: 0; }
 button.ghost {
   background: transparent; color: var(--text); border: 1px solid var(--line); width: 100%;
   text-align: left; font-weight: 500;
@@ -176,6 +174,9 @@ main.talk {
 /* The customer's recent events: the latest few as chips, all of them on demand. */
 .strip { border-bottom: 1px solid var(--line); padding: 0.6rem 1.5rem; }
 .strip .recent { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.strip label { font-weight: 600; }
+/* The customer: type an id to find one among those with events. */
+.strip #user { width: 9rem; min-width: 0; flex: none; padding: 0.3rem 0.6rem; margin-right: 0.25rem; }
 .strip .chips { display: contents; }
 .strip .chip {
   border: 1px solid var(--line); border-radius: 999px; padding: 0.15rem 0.65rem;
