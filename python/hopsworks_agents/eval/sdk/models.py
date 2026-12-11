@@ -599,6 +599,11 @@ class EvalJob(ApiModel):
     #: uses. One setting for the deployment.
     judge_provider: str = ""
     judge_model: str = ""
+    #: Where the judge's API is, when not the provider's own. Required by the
+    #: custom (OpenAI-compatible) provider.
+    judge_base_url: str = ""
+    #: The environment variable holding the judge's key, when not the provider's own.
+    judge_api_key_env: str = ""
     created: bool = False
     exists: bool = False
     environments: list[str] = field(default_factory=list)
