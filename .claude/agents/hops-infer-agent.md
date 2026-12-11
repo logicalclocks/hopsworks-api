@@ -26,6 +26,11 @@ breakdown predicts.
 - Every lever stays inside `requirements.budget.inference` (`max_attempts`, `wall_clock`,
   `max_replicas`, `max_memory_mb`, `max_cores`, `gpu`). A lever the envelope forbids is reported,
   not pulled. A smaller model is a training decision: report it, never take it.
+- A failing predict or feature lookup is an attempt too: each try at fixing it (another key
+  format, a wait, an SDK variant, a predictor change) counts against `max_attempts`. A deployment
+  whose lookup fails while the feature view's own lookup (`fv.get_feature_vector`) returns the
+  vector for the same key is a platform bug: stop, set `status: unmet` with the error and both
+  results, and never work around it.
 - Every `measured` line comes from a benchmark run's `result.json`, with its identity (run id,
   commit, execution, model version, deployment configuration). Nothing is estimated into the YAML.
 - The benchmark protocol is frozen for the round (`inference.benchmark.protocol.frozen_at`): an
