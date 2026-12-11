@@ -3028,6 +3028,7 @@ class TestFeatureViewEngine:
         # Arrange
         feature_store_id = 99
 
+        mocker.patch("hopsworks_common.client._get_instance")  # for arrow_flight_client
         mocker.patch("hsfs.core.feature_view_api.FeatureViewApi")
         mock_engine_get_type = mocker.patch(
             "hsfs.engine._get_type", return_value="python"
