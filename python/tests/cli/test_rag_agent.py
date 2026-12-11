@@ -341,6 +341,36 @@ def test_a_turn_reads_one_customers_events_and_memory_never_two():
     assert agent.turn_inputs("hi", {"user_id": 17}, None)["user_id"] == 17
 
 
+def test_a_follow_up_without_a_subject_is_still_the_conversations_customer(
+    monkeypatch,
+):
+    pytest.importorskip("fastapi")
+    from hopsworks_agents.protocol import AgentApp
+    from starlette.testclient import TestClient
+
+    monkeypatch.delenv("AGENT_MEMORY_CONFIG", raising=False)
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", raising=False)
+
+    async def bound_to_17(self, ctx):
+        # What the SDK does for a turn that sends no subject on a conversation
+        # already filed under customer 17.
+        assert ctx.request.subject is None
+        ctx.subject, ctx.has_subject = "17", True
+
+    monkeypatch.setattr(AgentApp, "_resolve_subject", bound_to_17)
+    graph = _Graph({"answer": "ok", "sources": [], "events": []})
+    client = TestClient(agent.build_app(SimpleNamespace(graph=graph)))
+    # Another customer's events against 17's memory: refused.
+    refused = _chat(client, "hi", conversation_id="c1", context={"user_id": 18})
+    assert refused.status_code == 403
+    assert graph.inputs is None
+    assert (
+        _chat(client, "hi", conversation_id="c1", context={"user_id": 17}).status_code
+        == 200
+    )
+    assert graph.inputs["user_id"] == 17
+
+
 def test_the_summarizer_at_the_agents_llm_gets_that_endpoints_key():
     policy = {"summarize": {"provider": "openai", "base_url": "https://llm.example/v1"}}
     env = {

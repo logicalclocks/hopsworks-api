@@ -371,7 +371,11 @@ def build_app(agent: Agent):
 
     @agent_app.stream  # one handler serves /v1/run, /v1/chat and A2A
     async def stream(request, ctx):
-        inputs = turn_inputs(request.text, request.context, request.subject)
+        # The subject the SDK bound, not only the one this request sent: a follow-up
+        # that sends none is still the conversation's customer.
+        inputs = turn_inputs(
+            request.text, request.context, ctx.subject if ctx.has_subject else None
+        )
         inputs["history"] = await ctx.ahistory()  # the turns since the last fold
         inputs["memory"] = await ctx.asystem_context()  # summary + stored facts
         final: State = {}

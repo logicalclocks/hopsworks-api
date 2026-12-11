@@ -63,6 +63,10 @@ class _HelperCalls:
     after it ends is reported as its span opens and closes.
     A call the helper reported whose span is still open when the helper stops
     stays claimed, so that span closing later is not a second chip.
+    The cost: a call that never had a span (a tool the tracing does not
+    instrument) keeps its claim until the handler returns, and a tool of the same
+    name and outcome traced on its own later in the turn is taken for it and not
+    shown.
 
     A handler that abandons the helper's generator (a `break`, a client that hung
     up) leaves it open until it is collected, so the turn calls `_stop` when the
@@ -98,6 +102,7 @@ class _HelperCalls:
         with self._lock:
             self._reading = 0
             spans, self._unpaired_spans = self._unpaired_spans, []
+            self._unpaired_calls.clear()  # the turn is over: nothing left to claim
         for span in spans:
             self._emit(span)
 
