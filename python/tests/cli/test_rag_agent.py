@@ -751,6 +751,63 @@ def test_the_app_reports_a_broken_run_as_an_ag_ui_error(monkeypatch):
     assert gone.status_code == 503 and "not deployed" in gone.json()["detail"]
 
 
+def test_the_app_lists_a_customers_chats_and_opens_only_theirs(monkeypatch):
+    pytest.importorskip("fastapi")
+    transcripts = {
+        "c1": {
+            "subject": "3",
+            "messages": [
+                {"role": "user", "content": "Where is  my refund\nfor the headphones?"},
+                {"role": "assistant", "content": "Five days."},
+                {"role": "tool", "content": "[]"},
+            ],
+        },
+        "c9": {"subject": "4", "messages": [{"role": "user", "content": "hi"}]},
+    }
+    read = []
+
+    class Agent:
+        def memory_conversations(self, subject, limit):
+            assert subject == "3" and limit >= 1
+            return [
+                {
+                    "conversation_id": "c1",
+                    "last_active_at": "2026-12-11T10:00:00+00:00",
+                    "message_count": 2,
+                }
+            ]
+
+        def memory_transcript(self, conversation_id):
+            read.append(conversation_id)
+            return transcripts.get(conversation_id, {"subject": None, "messages": []})
+
+    client = _app_client(monkeypatch, SimpleNamespace(get_agent=lambda n: Agent()))
+    listed = client.get("/api/conversations", params={"user_id": 3}).json()
+    assert listed == [
+        {
+            "id": "c1",
+            # The first question, on one line.
+            "title": "Where is my refund for the headphones?",
+            "last_active_at": "2026-12-11T10:00:00+00:00",
+            "message_count": 2,
+        }
+    ]
+    # The title is read once per chat.
+    client.get("/api/conversations", params={"user_id": 3})
+    assert read == ["c1"]
+
+    opened = client.get("/api/conversations/c1", params={"user_id": 3}).json()
+    assert [(m["role"], m["content"]) for m in opened["messages"]] == [
+        ("user", "Where is  my refund\nfor the headphones?"),
+        ("assistant", "Five days."),
+    ]
+    # Another customer's chat, or none: not opened.
+    assert client.get("/api/conversations/c9", params={"user_id": 3}).status_code == 404
+    assert (
+        client.get("/api/conversations/nope", params={"user_id": 3}).status_code == 404
+    )
+
+
 def test_the_page_reads_the_ag_ui_events_the_app_relays():
     script = (RAG / "app" / "static" / "app.js").read_text(encoding="utf-8")
     for event in (
@@ -769,7 +826,11 @@ def test_the_app_uses_only_relative_urls():
     script = (RAG / "app" / "static" / "app.js").read_text(encoding="utf-8")
     page = (RAG / "app" / "static" / "index.html").read_text(encoding="utf-8")
     urls = re.findall(r"(?:request|stream)\(\s*[`\"']([^`\"']+)", script)
-    assert set(urls) == {"api/users", "api/run"}
+    assert {re.split(r"[?/$]", url.removeprefix("api/"))[0] for url in urls} == {
+        "users",
+        "run",
+        "conversations",
+    }
     for url in urls:
         assert not url.startswith(("/", "http")), url
     for url in re.findall(r'(?:src|href)="([^"]+)"', page):

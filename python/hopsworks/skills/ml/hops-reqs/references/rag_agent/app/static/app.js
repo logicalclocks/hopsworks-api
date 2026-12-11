@@ -27,60 +27,7 @@ function row(...cells) {
   return tr;
 }
 
-async function loadUsers() {
-  const select = document.querySelector("#user");
-  try {
-    const users = await request("api/users");
-    select.replaceChildren(
-      ...users.map((id) => {
-        const option = el("option", "", String(id));
-        option.value = String(id);
-        return option;
-      }),
-    );
-    if (!users.length) select.replaceChildren(el("option", "", "No users with events"));
-  } catch (error) {
-    select.replaceChildren(el("option", "", `Could not load users: ${error.message}`));
-  }
-}
-
-function showSources(sources) {
-  const list = document.querySelector("#sources");
-  if (!sources.length) {
-    list.replaceChildren(el("li", "muted", "No passages matched the question."));
-    return;
-  }
-  list.replaceChildren(
-    ...sources.map((s) => {
-      const item = el("li");
-      const where = el("div", "where");
-      const link = el("a", "", s.doc_name);
-      link.href = new URL(s.url, location.origin).href;
-      link.target = "_blank";
-      link.rel = "noreferrer";
-      where.append(
-        link,
-        el("span", "muted", `page ${s.page} · paragraph ${s.offset + 1}`),
-        el("span", "badge", s.score.toFixed(3)),
-      );
-      item.append(where);
-      return item;
-    }),
-  );
-}
-
-function showEvents(events) {
-  const body = document.querySelector("#events tbody");
-  if (!events.length) {
-    body.replaceChildren(row("No recent events", "", ""));
-    return;
-  }
-  body.replaceChildren(
-    ...events.map((e) =>
-      row(new Date(e.event_time).toLocaleString(), e.event_type, e.product_name ?? ""),
-    ),
-  );
-}
+const $ = (selector) => document.querySelector(selector);
 
 // The app relays the agent's AG-UI events as server-sent events: one `data:` line
 // of JSON per event, a blank line between events.
@@ -126,38 +73,277 @@ const STEPS = {
   retrieve: "Searching the help desk documents…",
 };
 
-// One AG-UI thread per user id, so a follow-up question reaches the agent with what
-// was said before; reloading the page starts new ones.
-const threads = new Map();
+const PROMPTS = [
+  "Where is my refund?",
+  "How long does standard delivery take?",
+  "Can I return something I bought last month?",
+];
 
-document.querySelector("#ask").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const form = new FormData(event.target);
-  const button = document.querySelector("#send");
-  const answer = document.querySelector("#answer");
-  const userId = Number(form.get("user_id"));
-  const text = el("p", "answer", "");
+// The customer picked, the chat open (an AG-UI thread; null for a new one), and
+// whether a run is in flight.
+const state = { userId: null, threadId: null, busy: false };
+
+// region The right-hand panels: what an answer used
+
+function showSources(sources) {
+  const list = $("#sources");
+  if (sources === null) {
+    list.replaceChildren(el("li", "muted", "The passages an answer drew on appear here."));
+    return;
+  }
+  if (!sources.length) {
+    list.replaceChildren(el("li", "muted", "No passages matched the question."));
+    return;
+  }
+  list.replaceChildren(
+    ...sources.map((s) => {
+      const item = el("li");
+      const where = el("div", "where");
+      const link = el("a", "", s.doc_name);
+      link.href = new URL(s.url, location.origin).href;
+      link.target = "_blank";
+      link.rel = "noreferrer";
+      where.append(
+        link,
+        el("span", "muted", `page ${s.page} · paragraph ${s.offset + 1}`),
+        el("span", "badge", s.score.toFixed(3)),
+      );
+      item.append(where);
+      if (s.text) item.append(el("div", "text", s.text));
+      return item;
+    }),
+  );
+}
+
+function showEvents(events) {
+  const body = $("#events tbody");
+  if (events === null) {
+    const cell = el("td", "muted", "The customer's events the agent read appear here.");
+    cell.colSpan = 3;
+    const tr = el("tr");
+    tr.append(cell);
+    body.replaceChildren(tr);
+    return;
+  }
+  if (!events.length) {
+    body.replaceChildren(row("No recent events", "", ""));
+    return;
+  }
+  body.replaceChildren(
+    ...events.map((e) =>
+      row(new Date(e.event_time).toLocaleString(), e.event_type, e.product_name ?? ""),
+    ),
+  );
+}
+
+// endregion
+
+// region The conversation
+
+function scrollDown() {
+  const box = $("#messages");
+  box.scrollTop = box.scrollHeight;
+}
+
+function bubble(role, text) {
+  const message = el("div", `msg ${role}`);
+  const body = el("div", "bubble", text);
+  message.append(body);
+  $("#messages").append(message);
+  scrollDown();
+  return body;
+}
+
+// An answer given in this session keeps what it used: click it to see them again.
+function keep(body, sources, events) {
+  body.classList.add("pick");
+  body.tabIndex = 0;
+  body.title = "Show this answer's sources";
+  const show = () => {
+    document
+      .querySelectorAll(".bubble[aria-current]")
+      .forEach((b) => b.removeAttribute("aria-current"));
+    body.setAttribute("aria-current", "true");
+    showSources(sources);
+    showEvents(events);
+  };
+  body.addEventListener("click", show);
+  body.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") show();
+  });
+  show();
+}
+
+function welcome() {
+  const box = el("div", "welcome");
+  const prompts = el("div", "prompts");
+  PROMPTS.forEach((text) => {
+    const pick = el("button", "", text);
+    pick.type = "button";
+    pick.addEventListener("click", () => ask(text));
+    prompts.append(pick);
+  });
+  box.append(
+    el("h2", "", "Ask a help desk question"),
+    el("p", "muted", "Answers use the help desk documents and the picked customer's recent events."),
+    prompts,
+  );
+  $("#messages").replaceChildren(box);
+}
+
+function newChat() {
+  state.threadId = null;
+  markChat();
+  welcome();
+  showSources(null);
+  showEvents(null);
+  $("#query").focus();
+}
+
+async function openChat(id) {
+  if (state.busy) return;
+  state.threadId = id;
+  markChat();
+  const box = $("#messages");
+  box.replaceChildren(el("div", "loading"), el("div", "loading"));
+  showSources(null);
+  showEvents(null);
+  try {
+    const chat = await request(`api/conversations/${encodeURIComponent(id)}?user_id=${state.userId}`);
+    if (state.threadId !== id) return; // another chat was opened meanwhile
+    box.replaceChildren();
+    chat.messages.forEach((m) => bubble(m.role, m.content));
+    box.append(
+      el("div", "older", "Sources are listed for answers given since this page was opened."),
+    );
+    scrollDown();
+  } catch (error) {
+    box.replaceChildren(el("div", "error", `Could not open the chat: ${error.message}`));
+  }
+}
+
+// endregion
+
+// region The sidebar: the customer and their chats
+
+function when(iso) {
+  const at = iso ? new Date(iso) : null;
+  if (!at || Number.isNaN(at.getTime())) return "";
+  const today = new Date().toDateString() === at.toDateString();
+  return today
+    ? at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+    : at.toLocaleDateString([], { month: "short", day: "numeric" });
+}
+
+function chatItem(chat) {
+  const item = el("li");
+  const open = el("button");
+  open.type = "button";
+  open.dataset.id = chat.id;
+  open.append(el("span", "title", chat.title || "Chat"), el("span", "when", when(chat.last_active_at)));
+  open.addEventListener("click", () => openChat(chat.id));
+  item.append(open);
+  return item;
+}
+
+function markChat() {
+  document.querySelectorAll("#chats button").forEach((b) => {
+    if (b.dataset.id === state.threadId) b.setAttribute("aria-current", "true");
+    else b.removeAttribute("aria-current");
+  });
+}
+
+async function loadChats() {
+  const list = $("#chats");
+  const userId = state.userId;
+  list.setAttribute("aria-busy", "true");
+  try {
+    const chats = await request(`api/conversations?user_id=${userId}`);
+    if (state.userId !== userId) return; // another customer was picked meanwhile
+    if (chats.length) list.replaceChildren(...chats.map(chatItem));
+    else list.replaceChildren(el("li", "muted", "No chats yet."));
+    markChat();
+  } catch (error) {
+    list.replaceChildren(el("li", "muted", `Could not load the chats: ${error.message}`));
+  } finally {
+    list.removeAttribute("aria-busy");
+  }
+}
+
+// A chat started here is listed at once, without waiting for the agent's memory.
+function listNewChat(id, title) {
+  const list = $("#chats");
+  if (list.querySelector(`button[data-id="${CSS.escape(id)}"]`)) return;
+  if (!list.querySelector("button")) list.replaceChildren();
+  list.prepend(chatItem({ id, title, last_active_at: new Date().toISOString() }));
+}
+
+async function loadUsers() {
+  const select = $("#user");
+  try {
+    const users = await request("api/users");
+    select.replaceChildren(
+      ...users.map((id) => {
+        const option = el("option", "", String(id));
+        option.value = String(id);
+        return option;
+      }),
+    );
+    if (!users.length) {
+      select.replaceChildren(el("option", "", "No customers with events"));
+      return;
+    }
+    pickUser();
+  } catch (error) {
+    select.replaceChildren(el("option", "", `Could not load customers: ${error.message}`));
+  }
+}
+
+function pickUser() {
+  state.userId = Number($("#user").value);
+  newChat();
+  loadChats();
+}
+
+// endregion
+
+// region Asking
+
+async function ask(query) {
+  const text = query.trim();
+  if (!text || state.busy || state.userId === null) return;
+  const send = $("#send");
+  const started = state.threadId === null;
+  state.busy = true;
+  send.disabled = true;
+  $("#messages .welcome")?.remove();
+  bubble("user", text);
+  const answer = bubble("assistant", "");
+  const step = el("span", "step", "Thinking…");
+  answer.append(step);
   let finished = false;
-  button.disabled = true;
-  answer.setAttribute("aria-busy", "true");
-  answer.replaceChildren(el("div", "loading"), el("div", "loading"));
 
   // The AG-UI events of the run, as the agent sends them.
   const onEvent = (e) => {
-    if (e.type === "TOOL_CALL_START" && STEPS[e.toolCallName] && !text.textContent) {
-      answer.replaceChildren(el("p", "muted", STEPS[e.toolCallName]));
+    if (e.type === "TOOL_CALL_START" && STEPS[e.toolCallName] && step.isConnected) {
+      step.textContent = STEPS[e.toolCallName];
     } else if (e.type === "TEXT_MESSAGE_CONTENT") {
-      if (!text.isConnected) answer.replaceChildren(text);
-      text.textContent += e.delta ?? "";
+      if (step.isConnected) answer.textContent = "";
+      answer.textContent += e.delta ?? "";
+      scrollDown();
     } else if (e.type === "RUN_FINISHED") {
       finished = true;
       const result = e.result?.hopsworks ?? {};
       // Set when the agent's final text replaces what it streamed.
-      if (typeof result.text === "string") text.textContent = result.text;
-      if (!text.isConnected) answer.replaceChildren(text);
-      if (e.threadId) threads.set(userId, e.threadId);
-      showSources(result.citations ?? []);
-      showEvents(result.metadata?.events ?? []);
+      if (typeof result.text === "string") answer.textContent = result.text;
+      else if (step.isConnected) answer.textContent = "";
+      if (e.threadId) {
+        state.threadId = e.threadId;
+        if (started) listNewChat(e.threadId, text);
+        markChat();
+      }
+      keep(answer, result.citations ?? [], result.metadata?.events ?? []);
+      scrollDown();
     } else if (e.type === "RUN_ERROR") {
       throw new Error(e.message || "the agent failed");
     }
@@ -166,16 +352,47 @@ document.querySelector("#ask").addEventListener("submit", async (event) => {
   try {
     await stream(
       "api/run",
-      { user_id: userId, query: form.get("query"), thread_id: threads.get(userId) ?? null },
+      { user_id: state.userId, query: text, thread_id: state.threadId },
       onEvent,
     );
     if (!finished) throw new Error("the agent's answer ended early");
   } catch (error) {
-    answer.replaceChildren(el("p", "error", error.message));
+    answer.classList.add("error");
+    answer.textContent = error.message;
   } finally {
-    button.disabled = false;
-    answer.removeAttribute("aria-busy");
+    state.busy = false;
+    send.disabled = false;
+    $("#query").focus();
+  }
+}
+
+const query = $("#query");
+$("#ask").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const text = query.value;
+  query.value = "";
+  query.style.height = "";
+  ask(text);
+});
+// Enter sends, Shift+Enter starts a new line; the box grows with what is typed.
+query.addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    $("#ask").requestSubmit();
   }
 });
+query.addEventListener("input", () => {
+  query.style.height = "";
+  query.style.height = `${query.scrollHeight}px`;
+});
+$("#new").addEventListener("click", () => {
+  if (!state.busy) newChat();
+});
+$("#user").addEventListener("change", () => {
+  if (!state.busy) pickUser();
+});
 
+// endregion
+
+welcome();
 loadUsers();

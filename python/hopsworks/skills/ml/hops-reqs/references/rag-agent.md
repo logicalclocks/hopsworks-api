@@ -195,12 +195,18 @@ turn returns citations and events, and an answer when the LLM is configured.
 ## app: the chat
 
 Copy `rag_agent/app/` to `<slug>/app/` and deploy it as **hops-app** says, in
-`python-agent-pipeline`: a user id picker (the users with events), the question
-and Send. The app speaks AG-UI, the protocol the agent serves: Send posts
-`{user_id, query, thread_id}` to `api/run`, the app starts a run on the agent
-with `agent.chat_stream` (the agent's `/v1/run`; the user id as the subject and in
-the context, one thread per user) and relays the agent's AG-UI events to the page
-as server-sent events, unchanged. The page writes the answer as its
+`python-agent-pipeline`. It is laid out as a chat: a sidebar with the customer
+picker (the users with events), New chat and the customer's earlier chats; the
+conversation in the middle with the composer under it; and the sources and the
+customer's recent events of the selected answer on the right. The earlier chats
+come from the agent's memory (`api/conversations`, from `agent.memory_conversations`
+and `agent.memory_transcript` for the customer as the subject), so they survive a
+reload, and opening one continues it. Keep that layout when the system's app shows
+other things beside the chat. The app speaks AG-UI, the protocol the agent serves:
+Send posts `{user_id, query, thread_id}` to `api/run`, the app starts a run on the
+agent with `agent.chat_stream` (the agent's `/v1/run`; the user id as the subject
+and in the context, one thread per chat) and relays the agent's AG-UI events to
+the page as server-sent events, unchanged. The page writes the answer as its
 `TEXT_MESSAGE_CONTENT` deltas arrive, names each lookup from `TOOL_CALL_START`,
 and reads the cited passages (with a link to each document), the events the agent
 read and the thread id from `RUN_FINISHED`; a `RUN_ERROR` is shown as the error.

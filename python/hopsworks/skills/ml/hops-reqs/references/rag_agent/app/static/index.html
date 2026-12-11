@@ -11,7 +11,7 @@
   <link rel="stylesheet" href="static/app.css">
   <script type="module" src="static/app.js"></script>
 </head>
-<body>
+<body class="chat">
   <header class="band">
     <div class="mark" aria-hidden="true">H</div>
     <div>
@@ -19,39 +19,38 @@
       <div class="sub">Answers from the help desk documents and the customer's recent events</div>
     </div>
   </header>
-  <main>
-    <section class="card">
-      <h2>Ask</h2>
-      <form class="ask" id="ask">
-        <div>
-          <label for="user">User id</label>
-          <select id="user" name="user_id" required><option value="">Loading…</option></select>
-        </div>
-        <div>
-          <label for="query">Question</label>
-          <textarea id="query" name="query" required maxlength="2000"
-            placeholder="Where is my refund for the headphones I returned?"></textarea>
-        </div>
+  <div class="shell">
+    <nav class="side" aria-label="Chats">
+      <div class="who">
+        <label for="user">Customer</label>
+        <select id="user" name="user_id" required><option value="">Loading…</option></select>
+      </div>
+      <button type="button" id="new" class="ghost">New chat</button>
+      <h2>Chats</h2>
+      <ul class="chats" id="chats"><li class="muted">Pick a customer to see their chats.</li></ul>
+    </nav>
+    <main class="talk">
+      <div class="messages" id="messages" aria-live="polite"></div>
+      <form class="composer" id="ask">
+        <label class="hidden" for="query">Question</label>
+        <textarea id="query" name="query" required maxlength="2000" rows="1"
+          placeholder="Ask a help desk question"></textarea>
         <button type="submit" id="send">Send</button>
       </form>
-    </section>
-    <div class="split">
-      <section class="card">
-        <h2>Answer</h2>
-        <div id="answer" aria-live="polite"><p class="muted">Pick a user, ask a question and press Send.</p></div>
+    </main>
+    <aside class="context" aria-label="What the answer used">
+      <section>
+        <h2>Sources</h2>
+        <ol class="sources" id="sources"><li class="muted">The passages an answer drew on appear here.</li></ol>
       </section>
-      <section class="card">
+      <section>
         <h2>Recent events</h2>
         <table id="events">
           <thead><tr><th>When</th><th>Event</th><th>Product</th></tr></thead>
-          <tbody><tr><td colspan="3" class="muted">The events the agent read appear here.</td></tr></tbody>
+          <tbody><tr><td colspan="3" class="muted">The customer's events the agent read appear here.</td></tr></tbody>
         </table>
       </section>
-      <section class="card">
-        <h2>Sources</h2>
-        <ol class="sources" id="sources"><li class="muted">The passages the answer drew on appear here.</li></ol>
-      </section>
-    </div>
-  </main>
+    </aside>
+  </div>
 </body>
 </html>

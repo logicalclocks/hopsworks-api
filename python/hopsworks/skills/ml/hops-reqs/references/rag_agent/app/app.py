@@ -1,13 +1,14 @@
 # ruff: noqa: INP001
 """Help desk.
 
-A support chat over the help desk agent. A person picks a user id from the ones
-that have events, writes a question and presses Send; the app runs the question
-on the agent deployment as an AG-UI run of that user and shows the answer as it
-is written, the document passages it cited (name, page, paragraph, a link to the
-document) and the user's recent events it read.
-Questions asked for the same user continue one conversation (an AG-UI thread),
-so the agent's memory holds what was said before.
+A support chat over the help desk agent. A person picks a customer (a user id
+that has events) and chats: each question is an AG-UI run of that customer on the
+agent deployment, and the page shows the answer as it is written, with the
+document passages it cited (name, page, paragraph, a link to the document) and
+the customer's recent events it read beside it.
+A chat is one conversation (an AG-UI thread), so the agent's memory holds what
+was said before. The sidebar lists the customer's earlier chats, read from the
+agent's memory (`api/conversations`), and opens any of them to continue it.
 
 The app speaks AG-UI, the protocol the agent serves: `POST api/run` starts a run
 (`agent.chat_stream`, the agent's `/v1/run`) and passes the agent's event stream
@@ -41,6 +42,8 @@ EVENTS = {"name": "user_events", "version": 1}
 _logger = logging.getLogger("helpdesk_app")
 
 AGENT = "helpdeskagent"
+MAX_CHATS = 20  # chats listed in the sidebar
+TITLE_CHARS = 60
 
 app = FastAPI(title="Help desk", docs_url=None, redoc_url=None)
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
@@ -53,7 +56,13 @@ _login = threading.Lock()
 def _connect():
     import hopsworks
 
-    return hopsworks.login()
+    project = hopsworks.login()
+    # The feature store and serving clients import their packages on first use.
+    # Here, under the lock: two requests importing them at once deadlock on the
+    # import, and the one that loses leaves the package half imported.
+    project.get_feature_store()
+    project.get_agent_serving()
+    return project
 
 
 def _project():
@@ -95,6 +104,60 @@ def users() -> list[int]:
     return sorted(int(i) for i in ids.unique())
 
 
+def _agent():
+    agent = _project().get_agent_serving().get_agent(AGENT)
+    if agent is None:
+        raise HTTPException(status_code=503, detail=f"the agent {AGENT} is not deployed")
+    return agent
+
+
+# A chat is titled by its first question, which never changes: read once per chat.
+_titles: dict[str, str] = {}
+
+
+def _title(agent, conversation_id: str) -> str:
+    if conversation_id not in _titles:
+        messages = agent.memory_transcript(conversation_id)["messages"]
+        first = next((str(m["content"]) for m in messages if m.get("role") == "user"), "")
+        if not first:
+            return "Chat"  # not stored yet: asked again next time
+        _titles[conversation_id] = " ".join(first.split())[:TITLE_CHARS]
+    return _titles[conversation_id]
+
+
+@app.get("/api/conversations")
+def conversations(user_id: int) -> list[dict]:
+    """The customer's chats, most recent first, from the agent's memory."""
+    agent = _agent()
+    listed = agent.memory_conversations(subject=str(user_id), limit=MAX_CHATS)
+    return [
+        {
+            "id": c["conversation_id"],
+            "title": _title(agent, c["conversation_id"]),
+            "last_active_at": c.get("last_active_at"),
+            "message_count": c.get("message_count"),
+        }
+        for c in listed
+    ]
+
+
+@app.get("/api/conversations/{conversation_id}")
+def conversation(conversation_id: str, user_id: int) -> dict:
+    """One of the customer's chats: what was asked and answered, in order."""
+    stored = _agent().memory_transcript(conversation_id)
+    # Only the picked customer's: a chat id alone does not open another customer's chat.
+    if not stored["messages"] or stored.get("subject") != str(user_id):
+        raise HTTPException(status_code=404, detail="no such chat for this customer")
+    return {
+        "id": conversation_id,
+        "messages": [
+            {"role": m["role"], "content": str(m["content"]), "created_at": m.get("created_at")}
+            for m in stored["messages"]
+            if m.get("role") in ("user", "assistant") and m.get("content")
+        ],
+    }
+
+
 def _sse(event: dict) -> str:
     """One AG-UI event as a server-sent event."""
     return f"data: {json.dumps(event, default=str)}\n\n"
@@ -127,11 +190,8 @@ def _run(agent, question: Question):
 @app.post("/api/run")
 def run(question: Question) -> StreamingResponse:
     """One question from one user as an AG-UI run on the agent, streamed."""
-    agent = _project().get_agent_serving().get_agent(AGENT)
-    if agent is None:
-        raise HTTPException(status_code=503, detail=f"the agent {AGENT} is not deployed")
     return StreamingResponse(
-        _run(agent, question),
+        _run(_agent(), question),
         media_type="text/event-stream",
         # Not cached and not buffered on the way, so the answer arrives as it is written.
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
