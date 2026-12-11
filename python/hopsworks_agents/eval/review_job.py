@@ -160,7 +160,8 @@ def _review_settings(job: dict[str, Any] | None) -> dict[str, Any]:
         tuple(s.strip() for s in raw_sources.split(",") if s.strip()) or DEFAULT_SOURCES
     )
     read_code = config.get("readSourceCode")
-    provider = str(config.get("provider") or "anthropic").strip().lower()
+    # Blank is the default, as the backend launches it (HOPSWORKS_REVIEW_PROVIDER).
+    provider = str(config.get("provider") or "").strip().lower() or "anthropic"
     # The project's LLM gateway is reached at the address, with the model and the key Hopsworks
     # gave the job: the model is the job's llm pick, not the one named for another provider.
     on_gateway = provider == HOPSWORKS

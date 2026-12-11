@@ -141,6 +141,21 @@ class TestParsing:
         with pytest.raises(JudgeConfigError, match="provider must be"):
             _parse_judge_config(entry(provider="mystery"))
 
+    def test_a_provider_is_read_trimmed_and_in_any_case(self):
+        assert _parse_judge_config(entry(provider=" OpenAI ")).provider == "openai"
+
+    @pytest.mark.parametrize("blank", [None, "", "   ", "\t\n"])
+    def test_a_blank_provider_names_none(self, blank):
+        # the backend saves such a check as one on the job's judge, so the
+        # runner has to build it as one, not refuse it as provider ''
+        assert _parse_judge_config(entry(provider=blank)).provider == "anthropic"
+
+    @pytest.mark.parametrize("bad", [["openai"], {"name": "openai"}, 1, True])
+    def test_a_provider_that_is_not_a_string_is_refused(self, bad):
+        # refused when saved too: read as text, ["openai"] was the provider "['openai']"
+        with pytest.raises(JudgeConfigError, match="provider must be a string"):
+            _parse_judge_config(entry(provider=bad))
+
     def test_an_unknown_input_is_refused(self):
         with pytest.raises(JudgeConfigError, match="unknown input"):
             _parse_judge_config(entry(inputs=["user_request", "the_weather"]))
@@ -390,6 +405,27 @@ class TestSpecIntegration:
                 assert evaluators[0].model == "gpt-4o", kind
         finally:
             del os.environ["OPENAI_API_KEY"]
+
+    def test_a_whitespace_provider_grades_with_the_jobs_judge(self, monkeypatch):
+        # it read as a provider of its own: no key looked up for "", and the
+        # check skipped instead of grading with the job's judge
+        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+
+        def jobs(_prompt):
+            return "{}"
+
+        for kind in (
+            "llm_judge",
+            "pairwise",
+            "tool_arguments_judge",
+            "tool_result_used",
+        ):
+            evaluators = _evaluators_from_spec(
+                [{"type": kind, "provider": "   ", "model": " "}],
+                judge_completer=jobs,
+                judge_model="jobs-model",
+            )
+            assert evaluators[0].model == "jobs-model", kind
 
     def test_a_bad_judge_config_is_a_spec_error(self):
         # so it is refused at authoring time like every other malformed entry

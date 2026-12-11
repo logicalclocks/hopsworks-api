@@ -379,17 +379,34 @@ def _as_float(value: Any, where: str) -> float:
         raise JudgeConfigError(f"{where} must be a number") from None
 
 
+def _judge_provider_of(entry: dict[str, Any]) -> str:
+    """The provider a spec entry names, trimmed and in lower case; empty when it names none.
+
+    Absent, null and only whitespace all name none, which leaves the check on the job's judge.
+    Anything but a string is refused: read as text, ``["openai"]`` became the provider ``['openai']``.
+    The backend reads it the same way when the check is saved (AgentEvalController.judgeProviderOf).
+    """
+    raw = entry.get("provider")
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise JudgeConfigError(
+            f"provider must be a string, the name of a judge provider, not {raw!r}"
+        )
+    return raw.strip().lower()
+
+
 def _parse_judge_config(entry: dict[str, Any]) -> JudgeConfig:
     """Read a judge configuration out of a spec entry, or explain why not."""
     config = JudgeConfig()
 
-    provider = str(entry.get("provider") or config.provider).strip().lower()
+    provider = _judge_provider_of(entry) or config.provider
     if provider not in PROVIDERS:
         raise JudgeConfigError(
             f"provider must be one of {', '.join(PROVIDERS)}, got {provider!r}"
         )
     config.provider = provider
-    config.model = str(entry.get("model") or "")
+    config.model = str(entry.get("model") or "").strip()
     config.base_url = str(entry.get("base_url") or entry.get("baseUrl") or "")
     if provider == "custom" and not config.base_url:
         raise JudgeConfigError(

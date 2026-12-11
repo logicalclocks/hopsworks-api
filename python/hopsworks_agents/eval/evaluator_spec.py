@@ -59,6 +59,7 @@ from .judge_config import (
     _api_key_source,
     _completer_for,
     _gateway_unusable,
+    _judge_provider_of,
     _parse_judge_config,
 )
 
@@ -256,7 +257,9 @@ def _one(
             raise SpecError(str(err)) from err
 
         completer = judge_completer
-        if config.model or entry.get("provider"):
+        # A check of its own when it names a model or a provider; whitespace names
+        # neither, as the backend reads it too, and grades with the job's judge.
+        if config.model or _judge_provider_of(entry):
             api_key = _api_key_for(config)
             if api_key:
                 completer = _completer_for(config, api_key)
