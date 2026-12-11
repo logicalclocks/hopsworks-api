@@ -10,7 +10,7 @@ an existing table's layout.
 
 - `"DELTA"` (default) — Delta Lake. Direct offline write from the Python client.
 - `"ICEBERG"` — Apache Iceberg. Direct offline write from the Python client. Requires the `pyiceberg` library (`pip install pyiceberg`, or install Hopsworks with the `python` extra); a missing library fails fast with a clear error.
-- `"HUDI"` — Apache Hudi. Used by online-enabled (`stream=True`) feature groups, and also valid for offline direct write.
+- `"HUDI"` — Apache Hudi. Valid for `stream=True` and offline direct writes; a `stream=True` online group without a format is Delta.
 - `None` — no time travel.
 
 ```python
