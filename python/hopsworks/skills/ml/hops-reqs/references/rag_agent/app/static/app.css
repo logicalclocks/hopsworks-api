@@ -186,12 +186,21 @@ main.talk {
 .strip #all { margin-left: auto; }
 
 /* All of the customer's events: a panel on the right that opens and closes. */
-.shell.with-events { grid-template-columns: 16rem minmax(0, 1fr) 26rem; }
+.shell.with-events { grid-template-columns: 16rem minmax(0, 1fr) var(--events-width, 26rem); }
 aside.events {
   border-left: 1px solid var(--line); background: var(--panel); padding: 1rem;
   overflow-y: auto; min-height: 0; display: flex; flex-direction: column; gap: 0.75rem;
 }
 aside.events[hidden] { display: none; }
+/* The panel's left edge: dragged, or moved with the arrow keys, to resize it. */
+aside.events { position: relative; }
+aside.events .grip {
+  position: absolute; top: 0; bottom: 0; left: -3px; width: 7px; cursor: col-resize; z-index: 1;
+}
+aside.events .grip:hover, aside.events .grip:focus-visible, .resizing aside.events .grip {
+  background: var(--accent-soft); outline: none;
+}
+.resizing { cursor: col-resize; user-select: none; }
 aside.events .head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
 aside.events h2 {
   font-size: 0.8rem; font-weight: 600; color: var(--muted);
@@ -301,6 +310,7 @@ aside.events h2 { overflow-wrap: anywhere; }
   body.chat { height: auto; }
   .shell, .shell.with-events { grid-template-columns: 1fr; height: auto; }
   aside.events { border: none; border-top: 1px solid var(--line); }
+  aside.events .grip { display: none; }
   .talk.empty { padding: 0 0 3rem; }
   .talk.empty .hero { margin-top: 3rem; }
   .side { border: none; border-bottom: 1px solid var(--line); }

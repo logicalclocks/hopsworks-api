@@ -572,6 +572,50 @@ query.addEventListener("input", () => {
 );
 
 
+// The events panel is resized by its left edge, and keeps the width it was given:
+// no narrower than the table reads at, no wider than leaves room for the chat.
+const WIDTH = "helpdesk.events.width";
+function panelWidth(px) {
+  const width = Math.round(Math.max(280, Math.min(px, window.innerWidth - 256 - 360)));
+  $(".shell").style.setProperty("--events-width", `${width}px`);
+  $("#grip").setAttribute("aria-valuenow", String(width));
+  return width;
+}
+function keepWidth(px) {
+  const width = panelWidth(px);
+  try {
+    localStorage.setItem(WIDTH, String(width));
+  } catch {
+    // storage is off: the panel still resizes
+  }
+}
+const grip = $("#grip");
+grip.addEventListener("pointerdown", (down) => {
+  down.preventDefault();
+  grip.setPointerCapture(down.pointerId);
+  document.body.classList.add("resizing");
+  const move = (at) => panelWidth(window.innerWidth - at.clientX);
+  const done = (at) => {
+    grip.removeEventListener("pointermove", move);
+    document.body.classList.remove("resizing");
+    keepWidth(window.innerWidth - at.clientX);
+  };
+  grip.addEventListener("pointermove", move);
+  grip.addEventListener("pointerup", done, { once: true });
+});
+grip.addEventListener("keydown", (event) => {
+  const step = { ArrowLeft: 32, ArrowRight: -32 }[event.key];
+  if (!step) return;
+  event.preventDefault();
+  keepWidth($("#panel").getBoundingClientRect().width + step);
+});
+try {
+  const width = Number(localStorage.getItem(WIDTH));
+  if (width) panelWidth(width);
+} catch {
+  // storage is off
+}
+
 // The top bar's button shows the latest events again when an answer's are shown.
 $("#all").addEventListener("click", () => {
   const latest = $("#panel-title").textContent.startsWith("Found");

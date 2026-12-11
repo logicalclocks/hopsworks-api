@@ -217,7 +217,8 @@ button opens and closes a panel on the right with more of them: the picked
 customer's, or the latest of all customers, each with its customer's id, which
 narrows the chat to that customer when clicked. An answer that looked events up
 across customers (`find_events`, in the reply's `metadata.found`) shows the events
-it found in that panel, and keeps a "N events found" button under it.
+it found in that panel, and keeps a "N events found" button under it. The panel
+is resized by dragging its left edge, and keeps its width.
 What an answer used sits under that answer, not in a side panel: each citation the
 agent wrote (`[doc_name p.page ¶offset]`) becomes a numbered button, the cited
 sources are numbered chips under the answer that open the passage in place, and
