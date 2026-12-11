@@ -18,6 +18,7 @@
       <h1>Help desk</h1>
       <div class="sub">Answers from the help desk documents and the customer's recent events</div>
     </div>
+    <button type="button" id="details" class="ghost" aria-controls="context" aria-expanded="true">Hide details</button>
   </header>
   <div class="shell">
     <nav class="side" aria-label="Chats">
@@ -29,16 +30,24 @@
       <h2>Chats</h2>
       <ul class="chats" id="chats"><li class="muted">Pick a customer to see their chats.</li></ul>
     </nav>
-    <main class="talk">
+    <main class="talk empty" id="talk">
       <div class="messages" id="messages" aria-live="polite"></div>
+      <h2 class="hero">How can I help you today?</h2>
       <form class="composer" id="ask">
-        <label class="hidden" for="query">Question</label>
+        <button type="button" id="plus" class="tool" title="New chat" aria-label="New chat">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+        </button>
+        <label class="hidden" for="query">Message</label>
         <textarea id="query" name="query" required maxlength="2000" rows="1"
-          placeholder="Ask a help desk question"></textarea>
-        <button type="submit" id="send">Send</button>
+          placeholder="Message the help desk"></textarea>
+        <button type="submit" id="send" class="tool" title="Send" aria-label="Send" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+        </button>
       </form>
+      <p class="disclaimer">AI can make mistakes. Please verify important information.</p>
+      <div class="prompts" id="prompts"></div>
     </main>
-    <aside class="context" aria-label="What the answer used">
+    <aside class="context" id="context" aria-label="What the answer used">
       <section>
         <h2>Sources</h2>
         <ol class="sources" id="sources"><li class="muted">The passages an answer drew on appear here.</li></ol>

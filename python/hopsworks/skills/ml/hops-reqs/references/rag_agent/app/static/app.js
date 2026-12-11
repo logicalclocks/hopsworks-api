@@ -146,6 +146,7 @@ function scrollDown() {
 }
 
 function bubble(role, text) {
+  conversing();
   const message = el("div", `msg ${role}`);
   const body = el("div", "bubble", text);
   message.append(body);
@@ -174,21 +175,15 @@ function keep(body, sources, events) {
   show();
 }
 
+// A new chat shows the heading, the input and the suggested questions in the
+// middle of the page; with something said, the input sits under the conversation.
 function welcome() {
-  const box = el("div", "welcome");
-  const prompts = el("div", "prompts");
-  PROMPTS.forEach((text) => {
-    const pick = el("button", "", text);
-    pick.type = "button";
-    pick.addEventListener("click", () => ask(text));
-    prompts.append(pick);
-  });
-  box.append(
-    el("h2", "", "Ask a help desk question"),
-    el("p", "muted", "Answers use the help desk documents and the picked customer's recent events."),
-    prompts,
-  );
-  $("#messages").replaceChildren(box);
+  $("#messages").replaceChildren();
+  $("#talk").classList.add("empty");
+}
+
+function conversing() {
+  $("#talk").classList.remove("empty");
 }
 
 function newChat() {
@@ -205,6 +200,7 @@ async function openChat(id) {
   state.threadId = id;
   markChat();
   const box = $("#messages");
+  conversing();
   box.replaceChildren(el("div", "loading"), el("div", "loading"));
   showSources(null);
   showEvents(null);
@@ -316,7 +312,6 @@ async function ask(query) {
   const started = state.threadId === null;
   state.busy = true;
   send.disabled = true;
-  $("#messages .welcome")?.remove();
   bubble("user", text);
   const answer = bubble("assistant", "");
   const step = el("span", "step", "Thinking…");
@@ -361,7 +356,7 @@ async function ask(query) {
     answer.textContent = error.message;
   } finally {
     state.busy = false;
-    send.disabled = false;
+    send.disabled = !$("#query").value.trim();
     $("#query").focus();
   }
 }
@@ -372,6 +367,7 @@ $("#ask").addEventListener("submit", (event) => {
   const text = query.value;
   query.value = "";
   query.style.height = "";
+  $("#send").disabled = true;
   ask(text);
 });
 // Enter sends, Shift+Enter starts a new line; the box grows with what is typed.
@@ -384,10 +380,44 @@ query.addEventListener("keydown", (event) => {
 query.addEventListener("input", () => {
   query.style.height = "";
   query.style.height = `${query.scrollHeight}px`;
+  $("#send").disabled = state.busy || !query.value.trim();
 });
-$("#new").addEventListener("click", () => {
-  if (!state.busy) newChat();
+[$("#new"), $("#plus")].forEach((button) =>
+  button.addEventListener("click", () => {
+    if (!state.busy) newChat();
+  }),
+);
+
+PROMPTS.forEach((text) => {
+  const pick = el("button", "", text);
+  pick.type = "button";
+  pick.addEventListener("click", () => ask(text));
+  $("#prompts").append(pick);
 });
+
+// The details panel (sources and events) opens and closes, and stays as it was left.
+const DETAILS = "helpdesk.details";
+function showDetails(open) {
+  $(".shell").classList.toggle("no-context", !open);
+  const toggle = $("#details");
+  toggle.setAttribute("aria-expanded", String(open));
+  toggle.textContent = open ? "Hide details" : "Show details";
+  try {
+    localStorage.setItem(DETAILS, open ? "open" : "closed");
+  } catch {
+    // storage is off: the panel still opens and closes
+  }
+}
+$("#details").addEventListener("click", () =>
+  showDetails($(".shell").classList.contains("no-context")),
+);
+let kept = null;
+try {
+  kept = localStorage.getItem(DETAILS);
+} catch {
+  // storage is off
+}
+showDetails(kept !== "closed");
 $("#user").addEventListener("change", () => {
   if (!state.busy) pickUser();
 });

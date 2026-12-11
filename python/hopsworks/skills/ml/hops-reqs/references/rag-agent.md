@@ -197,8 +197,11 @@ turn returns citations and events, and an answer when the LLM is configured.
 Copy `rag_agent/app/` to `<slug>/app/` and deploy it as **hops-app** says, in
 `python-agent-pipeline`. It is laid out as a chat: a sidebar with the customer
 picker (the users with events), New chat and the customer's earlier chats; the
-conversation in the middle with the composer under it; and the sources and the
-customer's recent events of the selected answer on the right. The earlier chats
+conversation in the middle; and the sources and the customer's recent events of
+the selected answer in a panel on the right that the header's button hides and
+shows. The input is one rounded bar, as in the default agent chat app: in the
+middle of the page under "How can I help you today?" for a new chat, with the
+suggested questions below it, and under the conversation once something is said. The earlier chats
 come from the agent's memory (`api/conversations`, from `agent.memory_conversations`
 and `agent.memory_transcript` for the customer as the subject), so they survive a
 reload, and opening one continues it. Keep that layout when the system's app shows
