@@ -852,17 +852,26 @@ class Deleter:
         sweep = asset.kind == "feature group" and asset.version is None
         if found and not mine and not sweep:
             return f"kept {asset}: not created by {asset.owned_by}"
-        stop = {"app": "stop", "job": "unschedule"}.get(asset.kind)
         for item in mine:
-            # A job with no schedule, or an app that is not running, cannot be stopped.
-            if stop:
-                with contextlib.suppress(Exception):
-                    getattr(item, stop)()
-            if asset.kind == "deployment":
-                item.delete(force=True)
-            else:
-                item.delete()
+            self.delete_one(asset.kind, item)
         return "deleted" if mine else "gone"
+
+    def delete_one(self, kind: str, item: Any) -> None:
+        """Delete one asset already read from Hopsworks: an app is stopped and a job unscheduled first, and a running deployment is stopped by its delete.
+
+        Args:
+            kind: The asset's kind.
+            item: The asset.
+        """
+        stop = {"app": "stop", "job": "unschedule"}.get(kind)
+        # A job with no schedule, or an app that is not running, cannot be stopped.
+        if stop:
+            with contextlib.suppress(Exception):
+                getattr(item, stop)()
+        if kind == "deployment":
+            item.delete(force=True)
+        else:
+            item.delete()
 
     def _app(self, asset: Asset) -> str:
         return self._each(asset, [self.project.get_app_api().get_app(asset.name)])
