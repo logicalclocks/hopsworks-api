@@ -83,57 +83,150 @@ const PROMPTS = [
 // whether a run is in flight.
 const state = { userId: null, threadId: null, busy: false };
 
-// region The right-hand panels: what an answer used
+// region The customer's recent events, above the conversation
 
-function showSources(sources) {
-  const list = $("#sources");
-  if (sources === null) {
-    list.replaceChildren(el("li", "muted", "The passages an answer drew on appear here."));
+const SHOWN = 3; // the latest events shown as chips; the rest are in the table
+
+function words(name) {
+  const text = String(name ?? "").replaceAll("_", " ").trim();
+  return text ? text[0].toUpperCase() + text.slice(1) : "";
+}
+
+function day(iso) {
+  const at = new Date(iso);
+  if (Number.isNaN(at.getTime())) return "";
+  return at.toLocaleDateString([], { month: "short", day: "numeric" });
+}
+
+function showEvents(events, note) {
+  const all = $("#all");
+  const table = $("#events");
+  table.hidden = true;
+  all.setAttribute("aria-expanded", "false");
+  all.hidden = !events || events.length <= SHOWN;
+  all.textContent = events ? `All ${events.length} events` : "";
+  if (!events || !events.length) {
+    $("#recent").replaceChildren(el("span", "muted", note ?? "none"));
     return;
   }
-  if (!sources.length) {
-    list.replaceChildren(el("li", "muted", "No passages matched the question."));
-    return;
-  }
-  list.replaceChildren(
-    ...sources.map((s) => {
-      const item = el("li");
-      const where = el("div", "where");
-      const link = el("a", "", s.doc_name);
-      link.href = new URL(s.url, location.origin).href;
-      link.target = "_blank";
-      link.rel = "noreferrer";
-      where.append(
-        link,
-        el("span", "muted", `page ${s.page} · paragraph ${s.offset + 1}`),
-        el("span", "badge", s.score.toFixed(3)),
-      );
-      item.append(where);
-      if (s.text) item.append(el("div", "text", s.text));
-      return item;
-    }),
+  $("#recent").replaceChildren(
+    ...events
+      .slice(0, SHOWN)
+      .map((e) =>
+        el(
+          "span",
+          "chip",
+          [words(e.event_type), e.product_name, day(e.event_time)].filter(Boolean).join(" · "),
+        ),
+      ),
+  );
+  table.querySelector("tbody").replaceChildren(
+    ...events.map((e) =>
+      row(new Date(e.event_time).toLocaleString(), words(e.event_type), e.product_name ?? ""),
+    ),
   );
 }
 
-function showEvents(events) {
-  const body = $("#events tbody");
-  if (events === null) {
-    const cell = el("td", "muted", "The customer's events the agent read appear here.");
-    cell.colSpan = 3;
-    const tr = el("tr");
-    tr.append(cell);
-    body.replaceChildren(tr);
-    return;
+async function loadEvents() {
+  const userId = state.userId;
+  $("#who").textContent = `Customer ${userId}`;
+  showEvents(null, "loading…");
+  try {
+    const events = await request(`api/events?user_id=${userId}`);
+    if (state.userId === userId) showEvents(events);
+  } catch (error) {
+    if (state.userId === userId) showEvents(null, `could not be read: ${error.message}`);
   }
-  if (!events.length) {
-    body.replaceChildren(row("No recent events", "", ""));
-    return;
-  }
-  body.replaceChildren(
-    ...events.map((e) =>
-      row(new Date(e.event_time).toLocaleString(), e.event_type, e.product_name ?? ""),
-    ),
+}
+
+// endregion
+
+// region What an answer used: citations in its text, numbered sources under it
+
+// The agent cites a passage as [doc_name p.page ¶offset].
+const CITED = /\[([^[\]]+?) p\.(\d+) ¶(\d+)\]/g;
+const sourceKey = (name, page, offset) => `${name}|${page}|${offset}`;
+
+function sourceCard(source, number) {
+  const card = el("div", "source");
+  const where = el("div", "where");
+  const link = el("a", "", `${number}. ${source.doc_name}`);
+  link.href = new URL(source.url, location.origin).href;
+  link.target = "_blank";
+  link.rel = "noreferrer";
+  const score = typeof source.score === "number" ? ` · distance ${source.score.toFixed(2)}` : "";
+  where.append(
+    link,
+    el("span", "muted", `page ${source.page} · paragraph ${source.offset + 1}${score}`),
   );
+  card.append(where);
+  if (source.text) card.append(el("div", "text", source.text));
+  return card;
+}
+
+// Writes the answer with each citation as a numbered button, and under it the
+// sources it cited, the other passages the agent read, and how many events.
+function showAnswer(body, text, sources, events) {
+  const message = body.parentElement;
+  const byKey = new Map(sources.map((s) => [sourceKey(s.doc_name, s.page, s.offset), s]));
+  const cited = []; // in the order the answer cites them
+  const buttons = new Map(); // source -> the buttons that open it
+  const card = el("div");
+  let open = null;
+
+  const toggle = (source) => {
+    open = open === source ? null : source;
+    buttons.forEach((list, s) =>
+      list.forEach((b) => b.setAttribute("aria-expanded", String(s === open))),
+    );
+    card.replaceChildren(...(open ? [sourceCard(open, numberOf(open))] : []));
+  };
+  const others = () => sources.filter((s) => !cited.includes(s));
+  const numberOf = (source) => {
+    const at = cited.indexOf(source);
+    return at >= 0 ? at + 1 : cited.length + others().indexOf(source) + 1;
+  };
+  const opener = (source, node) => {
+    node.type = "button";
+    node.setAttribute("aria-expanded", "false");
+    node.addEventListener("click", () => toggle(source));
+    buttons.set(source, [...(buttons.get(source) ?? []), node]);
+    return node;
+  };
+
+  body.replaceChildren();
+  let at = 0;
+  for (const match of text.matchAll(CITED)) {
+    const source = byKey.get(sourceKey(match[1], Number(match[2]), Number(match[3])));
+    if (!source) continue; // not a passage the agent read: left as written
+    if (!cited.includes(source)) cited.push(source);
+    body.append(text.slice(at, match.index).replace(/ $/, ""));
+    const mark = opener(source, el("button", "cite", String(cited.indexOf(source) + 1)));
+    mark.title = `${source.doc_name}, page ${source.page}`;
+    body.append(mark);
+    at = match.index + match[0].length;
+  }
+  body.append(text.slice(at));
+
+  const used = el("div", "used");
+  const chip = (source) => {
+    const node = opener(source, el("button", "src"));
+    node.append(el("b", "", String(numberOf(source))), `${source.doc_name} · p.${source.page}`);
+    return node;
+  };
+  used.append(...cited.map(chip));
+  const rest = others();
+  if (rest.length) {
+    const label = `${rest.length} ${cited.length ? "more " : ""}passage${rest.length > 1 ? "s" : ""} read`;
+    const more = el("button", "link more", label);
+    more.type = "button";
+    more.addEventListener("click", () => more.replaceWith(...rest.map(chip)));
+    used.append(more);
+  }
+  if (events.length) {
+    used.append(el("span", "note", `${events.length} event${events.length > 1 ? "s" : ""} read`));
+  }
+  if (used.childElementCount) message.append(used, card);
 }
 
 // endregion
@@ -155,26 +248,6 @@ function bubble(role, text) {
   return body;
 }
 
-// An answer given in this session keeps what it used: click it to see them again.
-function keep(body, sources, events) {
-  body.classList.add("pick");
-  body.tabIndex = 0;
-  body.title = "Show this answer's sources";
-  const show = () => {
-    document
-      .querySelectorAll(".bubble[aria-current]")
-      .forEach((b) => b.removeAttribute("aria-current"));
-    body.setAttribute("aria-current", "true");
-    showSources(sources);
-    showEvents(events);
-  };
-  body.addEventListener("click", show);
-  body.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") show();
-  });
-  show();
-}
-
 // A new chat shows the heading, the input and the suggested questions in the
 // middle of the page; with something said, the input sits under the conversation.
 function welcome() {
@@ -190,8 +263,6 @@ function newChat() {
   state.threadId = null;
   markChat();
   welcome();
-  showSources(null);
-  showEvents(null);
   $("#query").focus();
 }
 
@@ -202,8 +273,6 @@ async function openChat(id) {
   const box = $("#messages");
   conversing();
   box.replaceChildren(el("div", "loading"), el("div", "loading"));
-  showSources(null);
-  showEvents(null);
   try {
     const chat = await request(`api/conversations/${encodeURIComponent(id)}?user_id=${state.userId}`);
     if (state.threadId !== id) return; // another chat was opened meanwhile
@@ -298,6 +367,7 @@ async function loadUsers() {
 function pickUser() {
   state.userId = Number($("#user").value);
   newChat();
+  loadEvents();
   loadChats();
 }
 
@@ -330,14 +400,14 @@ async function ask(query) {
       finished = true;
       const result = e.result?.hopsworks ?? {};
       // Set when the agent's final text replaces what it streamed.
-      if (typeof result.text === "string") answer.textContent = result.text;
-      else if (step.isConnected) answer.textContent = "";
+      const said =
+        typeof result.text === "string" ? result.text : step.isConnected ? "" : answer.textContent;
       if (e.threadId) {
         state.threadId = e.threadId;
         if (started) listNewChat(e.threadId, text);
         markChat();
       }
-      keep(answer, result.citations ?? [], result.metadata?.events ?? []);
+      showAnswer(answer, said, result.citations ?? [], result.metadata?.events ?? []);
       scrollDown();
     } else if (e.type === "RUN_ERROR") {
       throw new Error(e.message || "the agent failed");
@@ -395,29 +465,11 @@ PROMPTS.forEach((text) => {
   $("#prompts").append(pick);
 });
 
-// The details panel (sources and events) opens and closes, and stays as it was left.
-const DETAILS = "helpdesk.details";
-function showDetails(open) {
-  $(".shell").classList.toggle("no-context", !open);
-  const toggle = $("#details");
-  toggle.setAttribute("aria-expanded", String(open));
-  toggle.textContent = open ? "Hide details" : "Show details";
-  try {
-    localStorage.setItem(DETAILS, open ? "open" : "closed");
-  } catch {
-    // storage is off: the panel still opens and closes
-  }
-}
-$("#details").addEventListener("click", () =>
-  showDetails($(".shell").classList.contains("no-context")),
-);
-let kept = null;
-try {
-  kept = localStorage.getItem(DETAILS);
-} catch {
-  // storage is off
-}
-showDetails(kept !== "closed");
+$("#all").addEventListener("click", () => {
+  const table = $("#events");
+  table.hidden = !table.hidden;
+  $("#all").setAttribute("aria-expanded", String(!table.hidden));
+});
 $("#user").addEventListener("change", () => {
   if (!state.busy) pickUser();
 });
@@ -433,7 +485,7 @@ async function loadMe() {
     me.textContent = `Signed in as ${user}`;
     me.hidden = false;
   } catch {
-    // the header stays without a name
+    // the sidebar stays without a name
   }
 }
 

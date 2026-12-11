@@ -195,23 +195,27 @@ turn returns citations and events, and an answer when the LLM is configured.
 ## app: the chat
 
 Copy `rag_agent/app/` to `<slug>/app/` and deploy it as **hops-app** says, in
-`python-agent-pipeline`. It is laid out as a chat: a sidebar with the customer
-picker (the users with events), New chat and the customer's earlier chats; the
-conversation in the middle; and the sources and the customer's recent events of
-the selected answer in a panel on the right that the header's button hides and
-shows. The input is one rounded bar, as in the default agent chat app: in the
-middle of the page under "How can I help you today?" for a new chat, with the
-suggested questions below it, and under the conversation once something is said. The earlier chats
-come from the agent's memory (`api/conversations`, from `agent.memory_conversations`
-and `agent.memory_transcript` for the customer as the subject), so they survive a
+`python-agent-pipeline`. It is laid out as a chat: a sidebar with New chat, the
+customer picker (the users with events), the customer's earlier chats and who is
+signed in; beside it the customer's recent events in a strip (`api/events`: the
+latest few as chips, all of them on demand), the conversation, and the input.
+What an answer used sits under that answer, not in a side panel: each citation the
+agent wrote (`[doc_name p.page ¶offset]`) becomes a numbered button, the cited
+sources are numbered chips under the answer that open the passage in place, and
+the other passages the agent read are listed on demand. The input is one rounded
+bar, as in the default agent chat app: in the middle of the page under "How can I
+help you today?" for a new chat, with the suggested questions below it, and under
+the conversation once something is said. The earlier chats come from the agent's
+memory (`api/conversations`, from `agent.memory_conversations` and
+`agent.memory_transcript` for the customer as the subject), so they survive a
 reload, and opening one continues it. Keep that layout when the system's app shows
-other things beside the chat. The header says who is signed in to Hopsworks, as the default
-chat app does: create the app from Python with
+other things beside the chat. The sidebar says who is signed in to Hopsworks, as
+the default chat app does: create the app from Python with
 `project.get_app_api().create_app(..., sign_identity=True)` (`hops app create` has
 no such option), and the app verifies the proxy's signed `X-Hopsworks-User`
-headers (`signed_user` in `app.py`); without it the header shows no name. The
-signed-in member is the support person, not the customer, so it never replaces the
-customer picker as the subject. The app speaks AG-UI, the protocol the agent serves:
+headers (`signed_user` in `app.py`); without it no name is shown. The signed-in
+member is the support person, not the customer, so it never replaces the customer
+picker as the subject. The app speaks AG-UI, the protocol the agent serves:
 Send posts `{user_id, query, thread_id}` to `api/run`, the app starts a run on the
 agent with `agent.chat_stream` (the agent's `/v1/run`; the user id as the subject
 and in the context, one thread per chat) and relays the agent's AG-UI events to

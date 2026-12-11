@@ -12,26 +12,34 @@
   <script type="module" src="static/app.js"></script>
 </head>
 <body class="chat">
-  <header class="band">
-    <div class="mark" aria-hidden="true">H</div>
-    <div>
-      <h1>Help desk</h1>
-      <div class="sub">Answers from the help desk documents and the customer's recent events</div>
-    </div>
-    <span class="me muted" id="me" hidden></span>
-    <button type="button" id="details" class="ghost" aria-controls="context" aria-expanded="true">Hide details</button>
-  </header>
   <div class="shell">
     <nav class="side" aria-label="Chats">
+      <div class="brand">
+        <div class="mark" aria-hidden="true">H</div>
+        <h1>Help desk</h1>
+      </div>
+      <button type="button" id="new" class="ghost">+ New chat</button>
       <div class="who">
         <label for="user">Customer</label>
         <select id="user" name="user_id" required><option value="">Loading…</option></select>
       </div>
-      <button type="button" id="new" class="ghost">New chat</button>
       <h2>Chats</h2>
       <ul class="chats" id="chats"><li class="muted">Pick a customer to see their chats.</li></ul>
+      <div class="me muted" id="me" hidden></div>
     </nav>
     <main class="talk empty" id="talk">
+      <section class="strip" aria-label="The customer's recent events">
+        <div class="recent">
+          <strong id="who">Customer</strong>
+          <span class="muted">recent events</span>
+          <span class="chips" id="recent"></span>
+          <button type="button" id="all" class="link" aria-controls="events" aria-expanded="false" hidden>All events</button>
+        </div>
+        <table id="events" hidden>
+          <thead><tr><th>When</th><th>Event</th><th>Product</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </section>
       <div class="messages" id="messages" aria-live="polite"></div>
       <h2 class="hero">How can I help you today?</h2>
       <form class="composer" id="ask">
@@ -48,19 +56,6 @@
       <p class="disclaimer">AI can make mistakes. Please verify important information.</p>
       <div class="prompts" id="prompts"></div>
     </main>
-    <aside class="context" id="context" aria-label="What the answer used">
-      <section>
-        <h2>Sources</h2>
-        <ol class="sources" id="sources"><li class="muted">The passages an answer drew on appear here.</li></ol>
-      </section>
-      <section>
-        <h2>Recent events</h2>
-        <table id="events">
-          <thead><tr><th>When</th><th>Event</th><th>Product</th></tr></thead>
-          <tbody><tr><td colspan="3" class="muted">The customer's events the agent read appear here.</td></tr></tbody>
-        </table>
-      </section>
-    </aside>
   </div>
 </body>
 </html>

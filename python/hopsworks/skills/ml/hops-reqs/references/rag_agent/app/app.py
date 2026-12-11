@@ -3,9 +3,10 @@
 
 A support chat over the help desk agent. A person picks a customer (a user id
 that has events) and chats: each question is an AG-UI run of that customer on the
-agent deployment, and the page shows the answer as it is written, with the
-document passages it cited (name, page, paragraph, a link to the document) and
-the customer's recent events it read beside it.
+agent deployment, and the page shows the answer as it is written, with each
+citation numbered and the passages it cited under it (name, page, paragraph, a
+link to the document). The customer's recent events (`api/events`) are in a strip
+above the conversation.
 A chat is one conversation (an AG-UI thread), so the agent's memory holds what
 was said before. The sidebar lists the customer's earlier chats, read from the
 agent's memory (`api/conversations`), and opens any of them to continue it.
@@ -46,6 +47,7 @@ _logger = logging.getLogger("helpdesk_app")
 
 AGENT = "helpdeskagent"
 MAX_CHATS = 20  # chats listed in the sidebar
+RECENT_EVENTS = 20  # the customer's events shown above the conversation
 TITLE_CHARS = 60
 IDENTITY_MAX_AGE_S = 300  # how old a signed user header may be
 
@@ -123,7 +125,7 @@ def signed_user(headers, key: str | None = None, now: float | None = None) -> st
 
 @app.get("/api/me")
 def me(request: Request) -> dict:
-    """Who is signed in to Hopsworks, for the page's header; null when not known."""
+    """Who is signed in to Hopsworks, for the page's sidebar; null when not known."""
     return {"user": signed_user(request.headers)}
 
 
@@ -134,6 +136,17 @@ def users() -> list[int]:
     fg = fs.get_feature_group(EVENTS["name"], version=EVENTS["version"])
     ids = fg.select(["user_id"]).read(dataframe_type="pandas")["user_id"]
     return sorted(int(i) for i in ids.unique())
+
+
+@app.get("/api/events")
+def events(user_id: int) -> list[dict]:
+    """The customer's most recent events, latest first, for the strip above the chat."""
+    fs = _project().get_feature_store()
+    fg = fs.get_feature_group(EVENTS["name"], version=EVENTS["version"])
+    rows = fg.filter(fg.user_id == user_id).read(online=True, dataframe_type="pandas")
+    if len(rows):
+        rows = rows.sort_values("event_time", ascending=False).head(RECENT_EVENTS)
+    return json.loads(rows.to_json(orient="records", date_format="iso"))
 
 
 def _agent():

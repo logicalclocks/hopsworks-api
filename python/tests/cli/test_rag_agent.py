@@ -616,10 +616,21 @@ def _app_client(monkeypatch, agent_serving):
     from starlette.testclient import TestClient
 
     app = _load(RAG / "app" / "app.py", "rag_app_under_test")
+    events = pd.DataFrame(
+        {
+            "user_id": [3, 1, 3],
+            "event_time": pd.to_datetime(["2026-12-01", "2026-12-02", "2026-12-05"]),
+            "event_type": ["return_requested", "order_placed", "refund_confirmed"],
+            "product_name": ["Headphones", "Kettle", "Headphones"],
+        }
+    )
     fg = SimpleNamespace(
-        select=lambda cols: SimpleNamespace(
-            read=lambda dataframe_type: pd.DataFrame({"user_id": [3, 1, 3]})
-        )
+        user_id=events["user_id"],
+        select=lambda cols: SimpleNamespace(read=lambda dataframe_type: events[cols]),
+        # `fg.user_id == 3` is the row mask here, as it is the filter in the SDK.
+        filter=lambda mask: SimpleNamespace(
+            read=lambda online, dataframe_type: events[mask]
+        ),
     )
     project = SimpleNamespace(
         get_feature_store=lambda: SimpleNamespace(
@@ -848,6 +859,35 @@ def test_the_app_says_who_is_signed_in_only_with_the_proxys_signature(monkeypatc
     }
 
 
+def test_the_app_lists_the_picked_customers_events_latest_first(monkeypatch):
+    pytest.importorskip("fastapi")
+    client = _app_client(monkeypatch, SimpleNamespace(get_agent=lambda n: None))
+
+    listed = client.get("/api/events", params={"user_id": 3}).json()
+
+    assert [(e["event_type"], e["product_name"]) for e in listed] == [
+        ("refund_confirmed", "Headphones"),
+        ("return_requested", "Headphones"),
+    ]
+    assert listed[0]["event_time"].startswith("2026-12-05")
+    assert client.get("/api/events", params={"user_id": 99}).json() == []
+    assert client.get("/api/events").status_code == 422
+
+
+def test_the_page_numbers_the_citations_the_agent_writes():
+    script = (RAG / "app" / "static" / "app.js").read_text(encoding="utf-8")
+    source = re.search(r"const CITED = /(.+)/g;", script).group(1)
+    # JavaScript's pattern, read as Python's: the two agree on this one.
+    cited = re.compile(source)
+    agent = (RAG / "agent.py").read_text(encoding="utf-8")
+    assert "[doc_name p.page ¶offset]" in agent  # what the agent is told to write
+
+    found = cited.findall("In 3 to 5 days [refunds.pdf p.1 ¶0], or [a b.pdf p.12 ¶3].")
+
+    assert found == [("refunds.pdf", "1", "0"), ("a b.pdf", "12", "3")]
+    assert not cited.findall("See [the policy] on page p.1 ¶0")
+
+
 def test_the_page_reads_the_ag_ui_events_the_app_relays():
     script = (RAG / "app" / "static" / "app.js").read_text(encoding="utf-8")
     for event in (
@@ -871,6 +911,7 @@ def test_the_app_uses_only_relative_urls():
         "run",
         "conversations",
         "me",
+        "events",
     }
     for url in urls:
         assert not url.startswith(("/", "http")), url
