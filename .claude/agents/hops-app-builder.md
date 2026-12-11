@@ -63,10 +63,14 @@ No CDN and no build step: fonts are the system stack, charts are inline SVG or C
 ## Fix loop
 
 On a failed start, a stop in serving, or a failed smoke test: `hops app logs <name>`, name the cause
-in one line, change the source, upload, then `hops app redeploy <name>` for a running app or
-`hops app start <name>` for one that failed, and smoke-test again. A missing library is a pin in
-the clone, never a workaround in the code; running out of memory raises `--memory` once. At most
-five attempts, then stop with the last lines of the logs and what was tried.
+in one line. A cause that one change fixes and the next deploy checks (a typo, an import, a route,
+one missing pin in `app-requirements.txt`; out of memory raises `--memory` once): change the source,
+upload, then `hops app redeploy <name>` for a running app or `hops app start <name>` for one that
+failed, and smoke-test again, one fix per cause, at most three fixes in a run; never a workaround in the code. A
+cause that needs more (another environment, an install into an environment beyond the app's
+`app-requirements.txt`, a library stack such as torch, a probe job, a second deploy path), a
+deploy that fails again for the same cause, or a fourth cause ends the run: stop the app and return the cause, the last lines of
+the logs, the next step and what it costs (minutes, new assets).
 
 ## Return
 
