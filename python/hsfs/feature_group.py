@@ -3730,7 +3730,9 @@ class FeatureGroup(FeatureGroupBase):
             self._offline_backfill_every_hr = None
 
         else:
-            self._resolve_sink_enabled()
+            # A sink asked for on a source that cannot be one is refused here, by name: resolved
+            # silently, the request is gone before save() validates it.
+            self._resolve_sink_enabled(validate_requested_sink=True)
             # Set time travel format and streaming based on engine type and sink configuration
             self._init_time_travel_and_stream(
                 stream,
