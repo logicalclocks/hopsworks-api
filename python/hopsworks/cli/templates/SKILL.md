@@ -85,6 +85,7 @@ Flags:
 - `--embedding "col:dim[:metric]"` — vector column, auto-enables online (metrics: cosine, l2, dot_product)
 - `--description <text>` — free-form description
 - `--version <n>` — explicit version (backend auto-assigns when omitted)
+- `--data-source <name>`: store the offline data on this S3, GCS or ADLS data source, in a new folder `hopsable/<name>_<8 hex>/` that `hops fg info` shows as Location. The only way to make a managed group on a data source. `hops fg delete` deletes every object under that Location: ask the user first, naming it
 
 ### External Feature Groups
 
