@@ -347,6 +347,7 @@ def _judge_for(
     in a variable, so that provider alone runs without a key.
     """
     from .judge_config import (
+        GATEWAY_JUDGE_ENV,
         HOPSWORKS,
         PROVIDERS,
         JudgeConfig,
@@ -358,6 +359,20 @@ def _judge_for(
     )
 
     chosen = (provider or os.environ.get("EVAL_JUDGE_PROVIDER") or "anthropic").lower()
+    if os.environ.get(GATEWAY_JUDGE_ENV) == "1" and chosen != HOPSWORKS:
+        # Hopsworks sets this from the saved job, and no run can: the job's
+        # judge is the project's LLM gateway. The arguments are the run's. An
+        # execution started through the plain jobs API with its own --run-id
+        # carries no --judge-provider, and graded with Anthropic's default on
+        # whatever key the account had. What the job was saved with decides.
+        log.warning(
+            "the evaluation job's judge is the project's LLM gateway, so it is "
+            "used rather than %s, which this execution %s",
+            chosen,
+            "was started with" if provider else "would default to",
+        )
+        chosen = HOPSWORKS
+        model = base_url = api_key_env = None
     registry = PROVIDERS.get(chosen)
     if registry is None:
         log.warning("unknown judge provider %s; falling back to anthropic", chosen)

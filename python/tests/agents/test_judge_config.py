@@ -604,6 +604,38 @@ class TestWhereAJudgesKeyComesFrom:
         assert _api_key_for(config) is None
         assert "switched off for the project" in _api_key_source(config)
 
+    def test_a_job_saved_on_the_gateway_grades_there_whatever_the_run_was_started_with(
+        self, monkeypatch
+    ):
+        # Job.run() with its own --run-id carries no --judge-provider, and the
+        # default judge was Anthropic's on whatever key the account had.
+        from hopsworks_agents.eval.run_job import _judge_for
+
+        monkeypatch.setenv("HOPSWORKS_LLM_JUDGE", "1")
+        monkeypatch.setenv("HOPSWORKS_LLM_OPENAI_BASE_URL", "http://ingress/v1/ns/v1")
+        monkeypatch.setenv("HOPSWORKS_LLM_MODEL", "qwen15b")
+        monkeypatch.setenv("SERVING_API_KEY", "the-jobs-own")
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-mine")
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-mine")
+
+        for started_with in (
+            (),
+            ("openai", "gpt-5.6-terra", "https://elsewhere.example/v1", "OTHER_KEY"),
+        ):
+            judge = _judge_for(*started_with)
+            assert judge.config.provider == "hopsworks"
+            assert judge.config.model == "qwen15b"
+            assert judge.config.base_url == ""
+            assert judge.config.api_key_env == ""
+
+        # and never another provider when the gateway cannot be reached
+        monkeypatch.delenv("HOPSWORKS_LLM_OPENAI_BASE_URL")
+        assert _judge_for() is None
+
+        # without the marker the run's own choice stands
+        monkeypatch.delenv("HOPSWORKS_LLM_JUDGE")
+        assert _judge_for().config.provider == "anthropic"
+
     def test_a_gateway_judge_in_a_spec_grades_with_the_jobs_model_and_drops_the_rest(
         self, monkeypatch
     ):
