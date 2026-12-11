@@ -20,7 +20,9 @@ the agent answers from the documents, and looks events up across customers with
 its `find_events` tool when the question needs them.
 The reply is the answer, with the passages as `citations`
 (`doc_name, url, path, page, offset, score, text`) and the events read in
-`metadata["events"]`, and what `find_events` returned in `metadata["found"]`.
+`metadata["events"]`.
+In the answer each citation the model wrote is a link to its document
+(`cite_links`), so a chat page shows it as one and can open the passage.
 
 Three steps, always in this order: `events` reads the user's recent events from
 the online `user_events` feature group, `retrieve` embeds the query with the
@@ -53,7 +55,6 @@ from __future__ import annotations
 import json
 import os
 import re
-from contextvars import ContextVar
 from typing import Any, TypedDict
 
 CHUNKS = {"name": "helpdesk_doc_chunks", "version": 1}
@@ -64,9 +65,8 @@ MAX_K = 100
 RECENT_EVENTS = 20
 MAX_FOUND = 200  # events a search across customers hands the model
 FOUND_FIELDS = ("user_id", "event_time", "event_type", "product_name", "amount")
-# What the `find_events` calls of the turn being answered returned, for the reply's
-# metadata. Per turn, not on the agent: turns run at the same time.
-_FOUND: ContextVar[list | None] = ContextVar("helpdesk_found_events", default=None)
+# A citation as the model writes it: the label a passage is listed under.
+CITED = re.compile(r"\[([^\[\]]+?) p\.(\d+) ¶(\d+)\](?!\()")
 SOURCE_FIELDS = ("doc_name", "url", "path", "page", "offset", "score", "text")
 
 NAME = "Help desk agent"
@@ -92,9 +92,11 @@ question, say so.
 For a question across customers (who bought a product, how many returns, what a
 customer other than the selected one did), call find_events before you answer, and
 name customers by their id. Do not say the events are unknown until you have looked.
+It says how many events matched and how many customers they belong to: do not give
+one for the other.
 Write the answer in Markdown. Several events or customers are a table (customer,
 date, event, product, as the question needs), of at most 20 rows, with the total
-said when there are more; the page shows all of the events found beside the answer.
+said when there are more; the page lists all of the events found beside the answer.
 
 You have memory tools, and you use them:
 - When the person you are helping says how they want answers (short, a language,
@@ -123,8 +125,6 @@ class State(TypedDict, total=False):
     memory: str
     events: list[dict]
     sources: list[dict]
-    # What each find_events call of the turn returned.
-    found: list[dict]
     answer: str
 
 
@@ -281,15 +281,11 @@ class Agent:
             rows = rows[rows["user_id"] == user_id]
         found = rows.sort_values("event_time", ascending=False).head(MAX_FOUND)
         found = found[[c for c in FOUND_FIELDS if c in found.columns]]
-        result = {
+        return {
             "matched": len(rows),
             "customers": int(rows["user_id"].nunique()),
             "events": json.loads(found.to_json(orient="records", date_format="iso")),
         }
-        kept = _FOUND.get()
-        if kept is not None:
-            kept.append({"product": product, "event_type": event_type, **result})
-        return result
 
     def search(self, query: str, k: int) -> list[dict]:
         """The k chunks nearest the query in the vector index, without their vectors."""
@@ -346,15 +342,31 @@ class Agent:
             *((turn["role"], turn["content"]) for turn in state.get("history", [])),
             ("user", context_prompt(state)),
         ]
-        found: list[dict] = []
-        token = _FOUND.set(found)  # the tool's calls run in a copy of this context
-        try:
-            reply = self.answerer.invoke({"messages": messages})
-        finally:
-            _FOUND.reset(token)
-        return {"answer": reply["messages"][-1].content, "found": found}
+        reply = self.answerer.invoke({"messages": messages})
+        return {"answer": cite_links(reply["messages"][-1].content, state.get("sources", []))}
 
     # endregion
+
+
+def cite_links(answer: str, sources: list[dict]) -> str:
+    """The answer with each citation of a passage that was read as a link to its document.
+
+    `[returns.pdf p.2 ¶0]` becomes `[returns.pdf p.2 ¶0](<the document's url>)`:
+    Markdown any chat page shows as a link, with the label still saying which
+    passage. A label that names no passage of this turn is left as the model wrote
+    it, so a citation it made up does not become a link.
+    """
+    urls = {
+        (str(s.get("doc_name")), str(s.get("page")), str(s.get("offset"))): s.get("url")
+        for s in sources
+    }
+
+    def link(match: re.Match) -> str:
+        url = urls.get(match.groups())
+        # Angle brackets: the path of a document may hold spaces or parentheses.
+        return f"{match[0]}(<{url}>)" if url and not set("<>\n") & set(url) else match[0]
+
+    return CITED.sub(link, answer or "")
 
 
 def turn_inputs(text: str, context: dict) -> State:
@@ -464,7 +476,6 @@ def build_app(agent: Agent):
                 "user_id": inputs["user_id"],
                 "k": inputs["k"],
                 "events": final.get("events", []),
-                "found": final.get("found", []),
             },
         )
 

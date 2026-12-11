@@ -285,12 +285,7 @@ def test_events_are_found_across_customers_by_product_kind_or_customer():
     assert [e["user_id"] for e in bought["events"]] == [12, 7]
     assert set(bought["events"][0]) == set(agent.FOUND_FIELDS)
     assert predict.find_events(user_id=9)["matched"] == 2
-    # Within a turn, what the lookup returned is kept for the reply's metadata.
-    kept = []
-    token = agent._FOUND.set(kept)
-    predict.find_events(product="desk")
-    agent._FOUND.reset(token)
-    assert [(k["product"], k["matched"]) for k in kept] == [("desk", 1)]
+    assert predict.find_events(product="desk")["matched"] == 1
     assert predict.find_events()["matched"] == 4
     assert predict.find_events(product="kettle") == {
         "matched": 0,
@@ -632,37 +627,6 @@ def test_the_deployment_sdk_reads_the_framework_and_the_chat_contract_from_the_s
 # region The app
 
 
-def _app_client(monkeypatch, agent_serving):
-    from starlette.testclient import TestClient
-
-    app = _load(RAG / "app" / "app.py", "rag_app_under_test")
-    events = pd.DataFrame(
-        {
-            "user_id": [3, 1, 3],
-            "event_time": pd.to_datetime(["2026-12-01", "2026-12-02", "2026-12-05"]),
-            "event_type": ["return_requested", "order_placed", "refund_confirmed"],
-            "product_name": ["Headphones", "Kettle", "Headphones"],
-        }
-    )
-    fg = SimpleNamespace(
-        user_id=events["user_id"],
-        select=lambda cols: SimpleNamespace(read=lambda dataframe_type: events[cols]),
-        # `fg.user_id == 3` is the row mask here, as it is the filter in the SDK.
-        filter=lambda mask: SimpleNamespace(
-            read=lambda online, dataframe_type: events[mask]
-        ),
-        read=lambda online, dataframe_type: events,
-    )
-    project = SimpleNamespace(
-        get_feature_store=lambda: SimpleNamespace(
-            get_feature_group=lambda n, version: fg
-        ),
-        get_agent_serving=lambda: agent_serving,
-    )
-    monkeypatch.setattr(app, "_project", lambda: project)
-    return TestClient(app.app)
-
-
 def _sse_events(body: str) -> list[dict]:
     return [
         json.loads(block.strip().removeprefix("data: "))
@@ -671,241 +635,65 @@ def _sse_events(body: str) -> list[dict]:
     ]
 
 
-def _wire_lines(text, **hopsworks):
-    """The lines the reference agent sends for one run, read off its real `/v1/run`."""
-    from hopsworks_agents.eval.sdk.agent import _run_payload
+_EVENTS = {
+    "user_id": [3, 1, 3],
+    "event_time": pd.to_datetime(["2026-12-01", "2026-12-02", "2026-12-05"]),
+    "event_type": ["return_requested", "order_placed", "refund_confirmed"],
+    "product_name": ["Headphones", "Kettle", "Headphones"],
+    "amount": [59.0, 25.0, 59.0],
+}
+
+
+def _app_client(monkeypatch, tmp_path):
+    """The app over two fake feature groups, with its page folder in `tmp_path`."""
     from starlette.testclient import TestClient
 
-    graph = _Graph(
+    monkeypatch.setenv("HELPDESK_PAGE_DIR", str(tmp_path / "page"))
+    app = _load(RAG / "app" / "app.py", "rag_app_under_test")
+    events = pd.DataFrame(_EVENTS)
+    chunks = pd.DataFrame(
         {
-            "answer": "Five days.",
-            "sources": [_SOURCE],
-            "events": [{"event_type": "returned"}],
-        },
-        deltas=["Five ", "days."],
+            "doc_name": ["refunds.pdf", "refunds.pdf"],
+            "url": ["/p/1/view/refunds.pdf"] * 2,
+            "page": [1, 2],
+            "offset": [0, 0],
+            "text": ["Refunds take 5 days.", "Returns are free."],
+            "embedding": [[0.1], [0.2]],
+        }
     )
-    client = TestClient(agent.build_app(SimpleNamespace(graph=graph)))
-    payload = _run_payload(
-        text, None, hopsworks.get("subject"), hopsworks.get("context"), None
-    )
-    with client.stream("POST", "/v1/run", json=payload) as response:
-        assert response.status_code == 200
-        return list(response.iter_lines())
+    groups = {
+        app.EVENTS["name"]: SimpleNamespace(
+            user_id=events["user_id"],
+            select=lambda cols: SimpleNamespace(
+                read=lambda dataframe_type: events[cols]
+            ),
+            # `fg.user_id == 3` is the row mask here, as it is the filter in the SDK.
+            filter=lambda mask: SimpleNamespace(
+                read=lambda online, dataframe_type: events[mask]
+            ),
+            read=lambda online, dataframe_type: events,
+        ),
+        app.CHUNKS["name"]: SimpleNamespace(
+            doc_name=chunks["doc_name"],
+            page=chunks["page"],
+            offset=chunks["offset"],
+            select=lambda cols: SimpleNamespace(
+                filter=lambda mask: SimpleNamespace(
+                    read=lambda dataframe_type: chunks[mask][cols]
+                )
+            ),
+        ),
+    }
+    monkeypatch.setattr(app, "_feature_group", lambda named: groups[named["name"]])
+    return app, TestClient(app.app)
 
 
-def test_the_app_lists_users_and_passes_the_agents_ag_ui_run_through(monkeypatch):
+def test_the_app_lists_the_customers_and_their_latest_events(monkeypatch, tmp_path):
     pytest.importorskip("fastapi")
-    from hopsworks_agents.eval.sdk.agent import ChatStream
+    _, client = _app_client(monkeypatch, tmp_path)
 
-    monkeypatch.delenv("AGENT_MEMORY_CONFIG", raising=False)
-    monkeypatch.delenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", raising=False)
-    wire = _wire_lines("refund?", subject="helpdesk", context={"user_id": 3})
-    # What the agent sends while a slow lookup says nothing.
-    wire = [wire[0], "", ": keep-alive", "", *wire[1:]]
-    sent = {}
-
-    class Agent:
-        def chat_stream(self, text, **kwargs):
-            sent["text"], sent["kwargs"] = text, kwargs
-            return ChatStream(iter(wire))  # the SDK's own stream over those lines
-
-    client = _app_client(monkeypatch, SimpleNamespace(get_agent=lambda n: Agent()))
+    assert client.get("/health").json() == {"status": "ok"}
     assert client.get("/api/users").json() == [1, 3]
-    reply = client.post("/api/run", json={"user_id": 3, "query": "refund?"})
-    assert reply.headers["content-type"].startswith("text/event-stream")
-    # The page gets the agent's stream as it is: every event, and the keep-alive.
-    assert reply.text.splitlines() == wire
-    kinds = [event["type"] for event in _sse_events(reply.text)]
-    assert kinds[0] == "RUN_STARTED" and kinds[-1] == "RUN_FINISHED"
-    for kind in (
-        "TEXT_MESSAGE_START",
-        "TEXT_MESSAGE_CONTENT",
-        "TEXT_MESSAGE_END",
-        "TOOL_CALL_START",
-        "TOOL_CALL_END",
-        "TOOL_CALL_RESULT",
-    ):
-        assert kind in kinds, kind
-    finished = _sse_events(reply.text)[-1]["result"]["hopsworks"]
-    assert [c["doc_name"] for c in finished["citations"]] == ["returns.md"]
-    assert finished["metadata"]["events"] == [{"event_type": "returned"}]
-    # Narrowed to that customer in the context; the subject, which keys the agent's
-    # memory, is whoever uses the app: nobody is signed in here, so the shared one.
-    assert sent["text"] == "refund?"
-    assert sent["kwargs"] == {
-        "conversation_id": None,
-        "subject": "helpdesk",
-        "context": {"user_id": 3, "k": 25},
-    }
-    # A general question names no customer.
-    client.post("/api/run", json={"query": "delivery times?"})
-    assert sent["kwargs"]["context"] == {"k": 25}
-    client.post(
-        "/api/run", json={"user_id": 3, "query": "and?", "thread_id": "thread_1"}
-    )
-    assert sent["kwargs"]["conversation_id"] == "thread_1"
-    assert client.post("/api/run", json={"user_id": 3, "query": ""}).status_code == 422
-    page = client.get("/")
-    assert page.status_code == 200 and "static/app.js" in page.text
-
-
-def test_the_app_reports_a_broken_run_as_an_ag_ui_error(monkeypatch):
-    pytest.importorskip("fastapi")
-    from hopsworks_agents.eval.sdk.agent import ChatStream
-
-    def broken():
-        yield 'data: {"type": "TEXT_MESSAGE_CONTENT", "messageId": "m1", "delta": "Fi"}'
-        raise RuntimeError("connection reset")
-
-    class Agent:
-        def chat_stream(self, text, **kwargs):
-            return ChatStream(broken())
-
-    client = _app_client(monkeypatch, SimpleNamespace(get_agent=lambda n: Agent()))
-    events = _sse_events(
-        client.post("/api/run", json={"user_id": 3, "query": "refund?"}).text
-    )
-    assert [event["type"] for event in events] == ["TEXT_MESSAGE_CONTENT", "RUN_ERROR"]
-    # The cause is logged by the app, not sent to the browser.
-    assert "connection reset" not in events[-1]["message"]
-
-    class Unreachable:
-        def chat_stream(self, text, **kwargs):
-            raise RuntimeError("the gateway refused")
-
-    refused = _app_client(
-        monkeypatch, SimpleNamespace(get_agent=lambda n: Unreachable())
-    )
-    events = _sse_events(
-        refused.post("/api/run", json={"user_id": 3, "query": "refund?"}).text
-    )
-    assert events[-1]["type"] == "RUN_ERROR"
-    assert "the gateway refused" not in events[-1]["message"]
-
-    absent = _app_client(monkeypatch, SimpleNamespace(get_agent=lambda n: None))
-    gone = absent.post("/api/run", json={"user_id": 3, "query": "refund?"})
-    assert gone.status_code == 503 and "not deployed" in gone.json()["detail"]
-
-
-def test_the_app_lists_a_persons_chats_and_opens_only_theirs(monkeypatch):
-    pytest.importorskip("fastapi")
-    transcripts = {
-        "c1": {
-            "subject": "helpdesk",
-            "messages": [
-                {"role": "user", "content": "Where is  my refund\nfor the headphones?"},
-                {"role": "assistant", "content": "Five days."},
-                {"role": "tool", "content": "[]"},
-            ],
-        },
-        "c9": {"subject": "4", "messages": [{"role": "user", "content": "hi"}]},
-    }
-    read = []
-
-    class Agent:
-        def memory_conversations(self, subject, limit):
-            assert subject == "helpdesk" and limit >= 1
-            return [
-                {
-                    "conversation_id": "c1",
-                    "last_active_at": "2026-12-11T10:00:00+00:00",
-                    "message_count": 2,
-                }
-            ]
-
-        def memory_transcript(self, conversation_id):
-            read.append(conversation_id)
-            return transcripts.get(conversation_id, {"subject": None, "messages": []})
-
-    client = _app_client(monkeypatch, SimpleNamespace(get_agent=lambda n: Agent()))
-    listed = client.get("/api/conversations").json()
-    assert listed == [
-        {
-            "id": "c1",
-            # The first question, on one line.
-            "title": "Where is my refund for the headphones?",
-            "last_active_at": "2026-12-11T10:00:00+00:00",
-            "message_count": 2,
-        }
-    ]
-    # The title is read once per chat.
-    client.get("/api/conversations")
-    assert read == ["c1"]
-
-    opened = client.get("/api/conversations/c1").json()
-    assert [(m["role"], m["content"]) for m in opened["messages"]] == [
-        ("user", "Where is  my refund\nfor the headphones?"),
-        ("assistant", "Five days."),
-    ]
-    # Another person's chat, or none: not opened.
-    assert client.get("/api/conversations/c9").status_code == 404
-    assert client.get("/api/conversations/nope").status_code == 404
-
-
-def test_the_app_says_who_is_signed_in_only_with_the_proxys_signature(monkeypatch):
-    pytest.importorskip("fastapi")
-    import hashlib
-    import hmac
-    import time
-
-    monkeypatch.setenv("HOPSWORKS_APP_IDENTITY_KEY", "the-app-key")
-    sent = {}
-
-    class Agent:
-        def chat_stream(self, text, **kwargs):
-            sent.update(kwargs)
-            return SimpleNamespace(sse=lambda: iter(()))
-
-        def memory_conversations(self, subject, limit):
-            sent["listed_for"] = subject
-            return []
-
-    client = _app_client(monkeypatch, SimpleNamespace(get_agent=lambda n: Agent()))
-
-    def headers(user, stamp, key="the-app-key"):
-        signature = hmac.new(
-            key.encode(), f"{user}\n{stamp}".encode(), hashlib.sha256
-        ).hexdigest()
-        return {
-            "X-Hopsworks-User": user,
-            "X-Hopsworks-User-Time": str(stamp),
-            "X-Hopsworks-User-Signature": signature,
-        }
-
-    # The signed-in member's chats are their own: their name is the subject.
-    signed = headers("meb10000", int(time.time()))
-    client.post("/api/run", json={"query": "hi"}, headers=signed)
-    client.get("/api/conversations", headers=signed)
-    assert sent["subject"] == "meb10000" and sent["listed_for"] == "meb10000"
-    forged = {**signed, "X-Hopsworks-User": "admin"}
-    client.get("/api/conversations", headers=forged)
-    assert sent["listed_for"] == "helpdesk"
-
-    now = int(time.time())
-    assert client.get("/api/me", headers=headers("meb10000", now)).json() == {
-        "user": "meb10000"
-    }
-    # No headers, another key's signature, an old one, a name the page made up.
-    assert client.get("/api/me").json() == {"user": None}
-    forged = headers("meb10000", now, key="guessed")
-    assert client.get("/api/me", headers=forged).json() == {"user": None}
-    stale = headers("meb10000", now - 3600)
-    assert client.get("/api/me", headers=stale).json() == {"user": None}
-    renamed = {**headers("meb10000", now), "X-Hopsworks-User": "admin"}
-    assert client.get("/api/me", headers=renamed).json() == {"user": None}
-    # A public-link visitor is signed with an empty name.
-    assert client.get("/api/me", headers=headers("", now)).json() == {"user": None}
-    # Without the key the app was not created to know who is signed in.
-    monkeypatch.delenv("HOPSWORKS_APP_IDENTITY_KEY")
-    assert client.get("/api/me", headers=headers("meb10000", now)).json() == {
-        "user": None
-    }
-
-
-def test_the_app_lists_the_latest_events_of_one_customer_or_all(monkeypatch):
-    pytest.importorskip("fastapi")
-    client = _app_client(monkeypatch, SimpleNamespace(get_agent=lambda n: None))
-
     listed = client.get("/api/events", params={"user_id": 3}).json()
 
     assert [(e["event_type"], e["product_name"]) for e in listed] == [
@@ -923,51 +711,262 @@ def test_the_app_lists_the_latest_events_of_one_customer_or_all(monkeypatch):
     ]
 
 
-def test_the_page_numbers_the_citations_the_agent_writes():
-    script = (RAG / "app" / "static" / "app.js").read_text(encoding="utf-8")
-    source = re.search(r"const CITED = /(.+)/g;", script).group(1)
-    # JavaScript's pattern, read as Python's: the two agree on this one.
-    cited = re.compile(source)
-    agent = (RAG / "agent.py").read_text(encoding="utf-8")
-    # What the agent labels each passage with, and is told to copy.
-    assert "[{s['doc_name']} p.{s['page']} ¶{s['offset']}]" in agent
+def test_the_app_lists_what_the_agents_lookup_matched(monkeypatch, tmp_path):
+    pytest.importorskip("fastapi")
+    app, client = _app_client(monkeypatch, tmp_path)
+    predict = _predict()
+    predict.events.rows = pd.DataFrame({**_EVENTS, "event_id": [1, 2, 3]})
 
-    found = cited.findall("In 3 to 5 days [refunds.pdf p.1 ¶0], or [a b.pdf p.12 ¶3].")
-
-    assert found == [("refunds.pdf", "1", "0"), ("a b.pdf", "12", "3")]
-    assert not cited.findall("See [the policy] on page p.1 ¶0")
-
-
-def test_the_page_reads_the_ag_ui_events_the_app_relays():
-    script = (RAG / "app" / "static" / "app.js").read_text(encoding="utf-8")
-    for event in (
-        "TOOL_CALL_START",
-        "TEXT_MESSAGE_CONTENT",
-        "RUN_FINISHED",
-        "RUN_ERROR",
+    # The page sends the arguments of the agent's find_events call, as it made it.
+    for args in (
+        {"product": "headphones"},
+        {"product": "HEAD", "event_type": "Refund_Confirmed"},
+        {"user_id": 1},
+        {"product": "sofa"},
+        {},
     ):
-        assert f'"{event}"' in script, event
-    # The lookups the page names are the agent's tools.
-    for tool in re.findall(r"^  (\w+): \"", script, flags=re.MULTILINE):
-        assert f'name="{tool}"' in (RAG / "agent.py").read_text(encoding="utf-8")
+        listed = client.get("/api/events/found", params=args).json()
+        # The same answer the agent got: one list, read the same way in both.
+        assert listed == predict.find_events(**args), args
+    assert app.MAX_FOUND == agent.MAX_FOUND
+    assert app.FOUND_FIELDS == agent.FOUND_FIELDS
 
 
-def test_the_app_uses_only_relative_urls():
-    script = (RAG / "app" / "static" / "app.js").read_text(encoding="utf-8")
-    page = (RAG / "app" / "static" / "index.html").read_text(encoding="utf-8")
-    urls = re.findall(r"(?:request|stream)\(\s*[`\"']([^`\"']+)", script)
-    assert {re.split(r"[?/$]", url.removeprefix("api/"))[0] for url in urls} == {
-        "users",
-        "run",
-        "conversations",
-        "me",
-        "events",
+def test_the_app_reads_the_passage_a_citation_points_at(monkeypatch, tmp_path):
+    pytest.importorskip("fastapi")
+    _, client = _app_client(monkeypatch, tmp_path)
+
+    read = client.get(
+        "/api/passage", params={"doc": "refunds.pdf", "page": 2, "offset": 0}
+    )
+
+    assert read.json() == {
+        "doc_name": "refunds.pdf",
+        "url": "/p/1/view/refunds.pdf",
+        "page": 2,
+        "offset": 0,
+        "text": "Returns are free.",
     }
-    for url in urls:
-        assert not url.startswith(("/", "http")), url
-    for url in re.findall(r'(?:src|href)="([^"]+)"', page):
-        assert not url.startswith(("/", "http")), url
-    assert "cdn" not in page.lower() and "https://" not in page
+    missing = {"doc": "warranty.pdf", "page": 1, "offset": 0}
+    assert client.get("/api/passage", params=missing).status_code == 404
+    assert client.get("/api/passage", params={"doc": "refunds.pdf"}).status_code == 422
+
+
+def test_the_app_serves_the_page_the_start_script_built(monkeypatch, tmp_path):
+    pytest.importorskip("fastapi")
+    _, client = _app_client(monkeypatch, tmp_path)
+
+    # Asked for before the build is done: said so, not a broken page.
+    assert client.get("/").status_code == 503
+    page = tmp_path / "page"
+    (page / "chunks").mkdir(parents=True)
+    (page / "index.html").write_text('<script src="app.js"></script>')
+    (page / "app.js").write_text("// built")
+    (page / "chunks" / "a-1.js").write_text("// chunk")
+
+    assert "app.js" in client.get("/").text
+    assert client.get("/app.js").text == "// built"
+    assert client.get("/chunks/a-1.js").text == "// chunk"
+    # The app's own routes are not shadowed by the page's files.
+    assert client.get("/api/users").json() == [1, 3]
+    script = (RAG / "app" / "start.sh").read_text(encoding="utf-8")
+    assert "buildPage(process.cwd(), process.env.HELPDESK_PAGE_DIR)" in script
+    assert "exec uvicorn app:app" in script
+
+
+def test_the_app_forwards_the_chat_to_the_chat_server_as_it_is(monkeypatch, tmp_path):
+    pytest.importorskip("fastapi")
+    import httpx
+
+    app, client = _app_client(monkeypatch, tmp_path)
+    seen = []
+
+    async def streamed(*chunks):
+        # A body that arrives over time, as the chat server's replies do.
+        for chunk in chunks:
+            yield chunk
+
+    def chat_server(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path == "/api/config":
+            return httpx.Response(401, content=streamed(b'{"error": "who are you"}'))
+        return httpx.Response(
+            200,
+            headers=[
+                ("content-type", "text/event-stream"),
+                ("set-cookie", "hw_chat_visitor=abc; HttpOnly"),
+                ("set-cookie", "other=1"),
+            ],
+            content=streamed(
+                b'data: {"type": "RUN_STARTED"}\n\n',
+                b'data: {"type": "RUN_FINISHED"}\n\n',
+            ),
+        )
+
+    served = httpx.AsyncClient(
+        transport=httpx.MockTransport(chat_server), base_url="http://chat"
+    )
+    monkeypatch.setattr(app, "_chat_client", lambda: served)
+    signed = {
+        "X-Hopsworks-User": "meb10000",
+        "X-Hopsworks-User-Time": "1765400000",
+        "X-Hopsworks-User-Signature": "ab12",
+        "X-Forwarded-For": "10.0.0.7",
+        "Cookie": "hw_chat_visitor=abc",
+    }
+
+    reply = client.post(
+        "/chat/api/copilotkit/agent/agent/run",
+        params={"a": "1"},
+        json={"threadId": "t-1", "messages": []},
+        headers=signed,
+    )
+
+    # The AG-UI stream comes back as the chat server sent it, with both cookies.
+    assert reply.status_code == 200
+    assert [e["type"] for e in _sse_events(reply.text)] == [
+        "RUN_STARTED",
+        "RUN_FINISHED",
+    ]
+    assert reply.headers["content-type"] == "text/event-stream"
+    assert reply.headers.get_list("set-cookie") == [
+        "hw_chat_visitor=abc; HttpOnly",
+        "other=1",
+    ]
+    sent = seen[0]
+    assert (sent.method, sent.url.path, sent.url.query) == (
+        "POST",
+        "/api/copilotkit/agent/agent/run",
+        b"a=1",
+    )
+    assert json.loads(sent.content) == {"threadId": "t-1", "messages": []}
+    # Who is asking goes with it, for the chat server to verify: the app does not
+    # decide it, and does not pass its own host on.
+    for name, value in signed.items():
+        assert sent.headers[name] == value
+    assert sent.headers["host"] == "chat"
+    # A refusal is passed back as it is.
+    assert client.get("/chat/api/config").status_code == 401
+
+    def down(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused")
+
+    broken = httpx.AsyncClient(
+        transport=httpx.MockTransport(down), base_url="http://chat"
+    )
+    monkeypatch.setattr(app, "_chat_client", lambda: broken)
+    assert client.get("/chat/api/config").status_code == 502
+
+
+def test_the_page_is_the_platforms_chat_with_the_help_desk_around_it():
+    page = (RAG / "app" / "web" / "main.jsx").read_text(encoding="utf-8")
+    source = (RAG / "agent.py").read_text(encoding="utf-8")
+    start = (RAG / "app" / "start.sh").read_text(encoding="utf-8")
+
+    # The chat is the package's AG-UI client, reached where the app forwards it.
+    assert 'from "@hopsworks/agent-chat/react"' in page
+    assert '<HopsworksChat\n        apiBase="chat/"' in page
+    assert "hopsworks-agent-chat --port" in start and "--base-path chat/" in start
+    # No chat of its own: no run is started and no AG-UI event is read here.
+    for own in ("RUN_FINISHED", "TEXT_MESSAGE_CONTENT", "api/run", "EventSource"):
+        assert own not in page, own
+    # The customer goes to the agent as AG-UI context, under the name it reads.
+    assert (
+        'useAgentContext({ description: "user_id", value: String(customer) })' in page
+    )
+    assert 'context.get("user_id")' in source
+    # The tool the page renders is one the agent has.
+    (tool,) = re.findall(r'useRenderTool\(\{ name: "(\w+)"', page)
+    assert f'name="{tool}"' in source
+    # The app's own routes are called relative to the page, wherever it is served.
+    urls = re.findall(r"read\(\s*[`\"']([^`\"'?$]+)", page)
+    assert set(urls) == {"api/users", "api/events", "api/events/found", "api/passage"}
+    # What the agent says is never put in the page as HTML.
+    assert "dangerouslySetInnerHTML" not in page and "innerHTML" not in page
+
+
+def test_a_citation_is_a_link_the_page_reads_as_its_passage():
+    page = (RAG / "app" / "web" / "main.jsx").read_text(encoding="utf-8")
+    # JavaScript's pattern, read as Python's: the two agree on this one.
+    label = re.compile(re.search(r"const CITED = /(.+)/;", page).group(1))
+    sources = [
+        {
+            "doc_name": "refunds.pdf",
+            "page": 1,
+            "offset": 0,
+            "url": "/p/1/a b/refunds.pdf",
+        },
+        {"doc_name": "odd.pdf", "page": 2, "offset": 3, "url": "/p/1/<odd>.pdf"},
+    ]
+
+    linked = agent.cite_links(
+        "In 5 days [refunds.pdf p.1 ¶0]. Free [returns.pdf p.9 ¶9], see [the policy] "
+        "and [odd.pdf p.2 ¶3]. Again [refunds.pdf p.1 ¶0](<x>).",
+        sources,
+    )
+
+    # A passage that was read is a link to its document; a made-up one, a path that
+    # cannot be written as a link and one that is a link already stay as written.
+    assert linked == (
+        "In 5 days [refunds.pdf p.1 ¶0](</p/1/a b/refunds.pdf>). Free [returns.pdf p.9 ¶9], "
+        "see [the policy] and [odd.pdf p.2 ¶3]. Again [refunds.pdf p.1 ¶0](<x>)."
+    )
+    assert agent.cite_links("", sources) == "" and agent.cite_links(None, []) == ""
+    # The link's text, as the page gets it from a click, names the passage.
+    assert label.match("refunds.pdf p.1 ¶0").groups() == ("refunds.pdf", "1", "0")
+    assert label.match("[a b.pdf p.12 ¶3]").groups() == ("a b.pdf", "12", "3")
+    assert not label.match("the returns policy")
+    # What the agent labels each passage with, and is told to copy.
+    source = (RAG / "agent.py").read_text(encoding="utf-8")
+    assert "[{s['doc_name']} p.{s['page']} ¶{s['offset']}]" in source
+
+
+def test_the_app_is_created_for_its_agent_and_started():
+    deploy = _load(RAG / "app" / "deploy_app.py", "rag_deploy_app_under_test")
+    calls = []
+    created = SimpleNamespace(run=lambda: calls.append("run"))
+    helpdesk = SimpleNamespace(name="helpdeskagent")
+
+    def create_app(name, **options):
+        calls.append((name, options))
+        return created
+
+    def project(existing=None, found=helpdesk):
+        return SimpleNamespace(
+            get_app_api=lambda: SimpleNamespace(
+                get_app=lambda name: existing, create_app=create_app
+            ),
+            get_agent_serving=lambda: SimpleNamespace(get_agent=lambda name: found),
+        )
+
+    args = (
+        "helpdesk",
+        "helpdeskagent",
+        "Resources/helpdesk/app/",
+        "python-app-pipeline",
+    )
+    assert deploy.deploy(project(), *args) is created
+
+    (name, options), started = calls
+    assert name == "helpdesk" and started == "run"
+    # Named on the app, the agent is what Hopsworks tells the chat server about.
+    assert options["agent"] is helpdesk
+    assert options["app_path"] == "Resources/helpdesk/app/app.py"
+    assert options["app_kind"] == "CUSTOM"
+    assert options["entrypoint_command"] == "bash $APP_DIR/start.sh"
+    assert options["environment"] == "python-app-pipeline"
+    # An app that is there is restarted with what its folder holds now.
+    for serving, expected in ((True, "redeploy"), (False, "run")):
+        did = []
+        existing = SimpleNamespace(
+            serving=serving,
+            redeploy=lambda did=did: did.append("redeploy"),
+            run=lambda did=did: did.append("run"),
+        )
+        assert deploy.deploy(project(existing), *args) is existing
+        assert did == [expected]
+    with pytest.raises(SystemExit, match="not deployed"):
+        deploy.deploy(project(found=None), *args)
 
 
 # endregion

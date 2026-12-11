@@ -284,6 +284,8 @@ include = [
     "skills/**/*.txt",
     "skills/**/*.html",
     "skills/**/*.js",
+    "skills/**/*.jsx",
+    "skills/**/*.sh",
     "skills/**/*.json",
     "skills/**/*.css",
     "skills/**/*.template",
