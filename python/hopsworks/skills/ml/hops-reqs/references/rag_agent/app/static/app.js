@@ -239,6 +239,98 @@ function showPrompts() {
 const CITED = /\[([^[\]]+?) p\.(\d+) ¶(\d+)\]/g;
 const sourceKey = (name, page, offset) => `${name}|${page}|${offset}`;
 
+// region Markdown: the answer's paragraphs, lists, tables, bold and code
+// Built as elements, never as HTML: what the agent wrote is text.
+
+// Bold, code and links in a line; `cite` turns a citation into its button, or
+// returns nothing for a citation of no passage the agent read.
+function inlineNodes(text, cite) {
+  const marks = new RegExp(
+    `(\\*\\*[^*]+\\*\\*|\`[^\`]+\`|\\[[^\\[\\]]+\\]\\(https?://[^)\\s]+\\)|${CITED.source})`,
+    "g",
+  );
+  const nodes = [];
+  let at = 0;
+  for (const match of text.matchAll(marks)) {
+    const mark = match[0];
+    let node = null;
+    if (mark.startsWith("**")) node = el("strong", "", mark.slice(2, -2));
+    else if (mark.startsWith("`")) node = el("code", "", mark.slice(1, -1));
+    else if (match[2] !== undefined) node = cite?.(match[2], Number(match[3]), Number(match[4]));
+    else {
+      const [, label, href] = /^\[(.+)\]\((.+)\)$/.exec(mark);
+      node = el("a", "", label);
+      node.href = href;
+      node.target = "_blank";
+      node.rel = "noreferrer";
+    }
+    if (!node) continue; // left as written
+    nodes.push(text.slice(at, match.index), node);
+    at = match.index + mark.length;
+  }
+  nodes.push(text.slice(at));
+  return nodes.filter((node) => node !== "");
+}
+
+const ITEM = /^\s*(?:[-*•]|(\d+)[.)])\s+(.*)$/;
+const cells = (line) =>
+  line
+    .trim()
+    .replace(/^\||\|$/g, "")
+    .split("|")
+    .map((cell) => cell.trim());
+
+function markdown(text, cite) {
+  const lines = text.replace(/\r/g, "").split("\n");
+  const blocks = [];
+  const fill = (node, content) => {
+    node.append(...inlineNodes(content, cite));
+    return node;
+  };
+  for (let i = 0; i < lines.length; ) {
+    const line = lines[i];
+    const heading = /^(#{1,6})\s+(.*)$/.exec(line);
+    if (!line.trim()) {
+      i += 1;
+    } else if (heading) {
+      blocks.push(fill(el("h4"), heading[2]));
+      i += 1;
+    } else if (line.includes("|") && /^\s*\|?\s*:?-{2,}/.test(lines[i + 1] ?? "")) {
+      const table = el("table");
+      const head = el("tr");
+      cells(line).forEach((cell) => head.append(fill(el("th"), cell)));
+      const body = el("tbody");
+      for (i += 2; i < lines.length && lines[i].includes("|"); i += 1) {
+        const tr = el("tr");
+        cells(lines[i]).forEach((cell) => tr.append(fill(el("td"), cell)));
+        body.append(tr);
+      }
+      const thead = el("thead");
+      thead.append(head);
+      table.append(thead, body);
+      const scroll = el("div", "table");
+      scroll.append(table);
+      blocks.push(scroll);
+    } else if (ITEM.test(line)) {
+      const list = el(ITEM.exec(line)[1] ? "ol" : "ul");
+      for (; i < lines.length && ITEM.test(lines[i]); i += 1) {
+        list.append(fill(el("li"), ITEM.exec(lines[i])[2]));
+      }
+      blocks.push(list);
+    } else {
+      const paragraph = [];
+      for (; i < lines.length && lines[i].trim() && !ITEM.test(lines[i]); i += 1) {
+        if (/^#{1,6}\s/.test(lines[i]) || (lines[i].includes("|") && /^\s*\|?\s*:?-{2,}/.test(lines[i + 1] ?? ""))) break;
+        paragraph.push(lines[i]);
+      }
+      blocks.push(fill(el("p"), paragraph.join("\n")));
+    }
+  }
+  return blocks;
+}
+
+// endregion
+
 function sourceCard(source, number) {
   const card = el("div", "source");
   const where = el("div", "where");
@@ -287,19 +379,17 @@ function showAnswer(body, text, sources, events, found) {
     return node;
   };
 
-  body.replaceChildren();
-  let at = 0;
-  for (const match of text.matchAll(CITED)) {
-    const source = byKey.get(sourceKey(match[1], Number(match[2]), Number(match[3])));
-    if (!source) continue; // not a passage the agent read: left as written
-    if (!cited.includes(source)) cited.push(source);
-    body.append(text.slice(at, match.index).replace(/ $/, ""));
-    const mark = opener(source, el("button", "cite", String(cited.indexOf(source) + 1)));
-    mark.title = `${source.doc_name}, page ${source.page}`;
-    body.append(mark);
-    at = match.index + match[0].length;
-  }
-  body.append(text.slice(at));
+  body.classList.add("md");
+  body.replaceChildren(
+    ...markdown(text, (name, page, offset) => {
+      const source = byKey.get(sourceKey(name, page, offset));
+      if (!source) return null; // not a passage the agent read: left as written
+      if (!cited.includes(source)) cited.push(source);
+      const mark = opener(source, el("button", "cite", String(cited.indexOf(source) + 1)));
+      mark.title = `${source.doc_name}, page ${source.page}`;
+      return mark;
+    }),
+  );
 
   const used = el("div", "used");
   const chip = (source) => {
@@ -380,7 +470,12 @@ async function openChat(id) {
     const chat = await request(`api/conversations/${encodeURIComponent(id)}`);
     if (state.threadId !== id) return; // another chat was opened meanwhile
     box.replaceChildren();
-    chat.messages.forEach((m) => bubble(m.role, m.content));
+    chat.messages.forEach((m) => {
+      const body = bubble(m.role, m.role === "assistant" ? "" : m.content);
+      if (m.role !== "assistant") return;
+      body.classList.add("md");
+      body.append(...markdown(m.content));
+    });
     box.append(
       el("div", "older", "Sources are listed for answers given since this page was opened."),
     );

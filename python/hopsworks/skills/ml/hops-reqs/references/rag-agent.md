@@ -219,7 +219,10 @@ narrows the chat to that customer when clicked. An answer that looked events up
 across customers (`find_events`, in the reply's `metadata.found`) shows the events
 it found in that panel, and keeps a "N events found" button under it. The panel
 is resized by dragging its left edge, and keeps its width.
-What an answer used sits under that answer, not in a side panel: each citation the
+The page renders the answer's Markdown itself (paragraphs, lists, tables, bold,
+code, links), as elements and never as HTML, and the agent is told to list several
+events or customers as a table. What an answer used sits under that answer, not in
+a side panel: each citation the
 agent wrote (`[doc_name p.page ¶offset]`) becomes a numbered button, the cited
 sources are numbered chips under the answer that open the passage in place, and
 the other passages the agent read are listed on demand. The input is one rounded
