@@ -6,7 +6,7 @@ import os
 import re
 import subprocess
 from pathlib import Path
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import unquote, urlsplit
 
 
 DEFAULT = "github.com"
@@ -16,6 +16,8 @@ HOSTNAME = re.compile(
     r"^(?=.{1,160}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
 )
 TENANT_SUFFIX = ".ghe.com"
+# Where a Hopsworks Terminal has the account's git credentials mounted, one file per provider.
+MOUNT = Path("/srv/hops/git-credentials")
 
 
 def host() -> str:
@@ -60,6 +62,19 @@ def api_base(name: str) -> str:
     return f"https://{name}/api/v3"
 
 
+def _credential_in(text: str, name: str) -> tuple[str, str] | None:
+    """The user name and token of the first `https://<user>:<token>@<host>` entry for exactly the host `name` in `text`."""
+    for entry in text.split():
+        parts = urlsplit(entry)
+        if (
+            parts.scheme == "https"
+            and (parts.hostname or "").lower() == name.lower()
+            and parts.password
+        ):
+            return unquote(parts.username or ""), unquote(parts.password)
+    return None
+
+
 def credential_for(name: str, path: Path | None = None) -> str | None:
     """The token ~/.git-credentials holds for exactly the host `name`, decoded; None when it holds none.
 
@@ -75,84 +90,78 @@ def credential_for(name: str, path: Path | None = None) -> str | None:
     """
     path = path or Path.home() / ".git-credentials"
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        found = _credential_in(path.read_text(encoding="utf-8"), name)
     except OSError:
         return None
-    for line in lines:
-        parts = urlsplit(line.strip())
-        if (
-            parts.scheme == "https"
-            and (parts.hostname or "").lower() == name.lower()
-            and parts.password
-        ):
-            return unquote(parts.password)
-    return None
+    return found[1] if found else None
 
 
-def saved_credential(name: str) -> tuple[str, str] | None:
-    """The GitHub credential saved under Account settings > Git providers for exactly the host `name`.
+def account_credential(
+    name: str, mount: Path | None = None
+) -> tuple[bool, tuple[str, str] | None]:
+    """The GitHub credential the account holds now for exactly the host `name`, as a Hopsworks Terminal has it mounted.
 
-    Needs a live client. The Terminal writes these to ~/.git-credentials when it
-    starts, so this is for a token saved since.
+    Hopsworks keeps the mounted file current: it follows a credential saved, replaced or removed
+    under Account settings > Git providers while the Terminal runs, which ~/.git-credentials,
+    written when the Terminal started, does not.
 
     Args:
         name: The host.
+        mount: The directory Hopsworks mounts the account's git credentials at, `MOUNT` by default.
 
     Returns:
-        The user name and the token, None when the account has no complete credential for the host.
+        Whether the mount is there, so the answer is the account's; and the user name and token, None when the account has none for the host.
     """
-    from hopsworks_common import client
-
-    reply = client._get_instance()._send_request("GET", ["users", "git", "provider"])
-    for item in (reply or {}).get("items") or []:
-        if (
-            str(item.get("gitProvider") or "").lower() == "github"
-            and (item.get("host") or DEFAULT).lower() == name.lower()
-            and item.get("username")
-            and item.get("token")
-        ):
-            return item["username"], item["token"]
-    return None
+    try:
+        text = ((mount or MOUNT) / "github").read_text(encoding="utf-8")
+    except OSError:
+        return False, None
+    return True, _credential_in(text, name)
 
 
-def remember(name: str, username: str, token: str, path: Path | None = None) -> None:
-    """Record a credential for the host `name` in ~/.git-credentials, as the Terminal does when it starts.
+def sync(
+    name: str, credential: tuple[str, str] | None, path: Path | None = None
+) -> None:
+    """Make ~/.git-credentials hold `credential`, and no other, for the host `name`, so git over HTTPS uses the account that `gh` is given.
 
-    git over HTTPS then uses it too: the credential store is made git's helper
-    when git has none; a helper the user chose is left alone.
+    Only for a Hopsworks Terminal, whose ~/.git-credentials is the platform's to write.
+    The file is changed through `git credential-store`, which locks it as git does, and only when it differs.
+    The credential store is made git's helper when git has none, as the Terminal does when it starts with a credential; a helper the user chose is left alone.
 
     Args:
         name: The host.
-        username: The account the token belongs to.
-        token: The token.
+        credential: The user name and token the account holds, None when it holds none.
         path: The credentials file, ~/.git-credentials by default.
     """
     path = path or Path.home() / ".git-credentials"
-    line = (
-        f"https://{quote(username, safe='')}:{quote(token, safe='')}@{name.lower()}\n"
-    )
     try:
-        before = path.read_text(encoding="utf-8")
+        current = _credential_in(path.read_text(encoding="utf-8"), name)
     except OSError:
-        before = ""
-    if before and not before.endswith("\n"):
-        before += "\n"
-    path.touch(mode=0o600, exist_ok=True)
-    path.chmod(0o600)
-    path.write_text(before + line, encoding="utf-8")
+        current = None
+    if current == credential:
+        return
+    target = f"protocol=https\nhost={name.lower()}\n"
+    store = ["git", "credential-store", "--file", str(path)]
+    # Every user name on the host: the account's previous user must not answer for it.
+    _git([*store, "erase"], target + "\n")
+    if credential is None:
+        return
+    _git(
+        [*store, "store"],
+        f"{target}username={credential[0]}\npassword={credential[1]}\n\n",
+    )
+    helper = _git(["git", "config", "--global", "--get", "credential.helper"])
+    if helper is not None and helper.returncode == 1 and not helper.stdout.strip():
+        _git(["git", "config", "--global", "credential.helper", "store"])
+
+
+def _git(
+    cmd: list[str], stdin: str | None = None
+) -> subprocess.CompletedProcess | None:
+    """Run a git command quietly; None when git is missing or does not answer."""
     try:
-        helper = subprocess.run(
-            ["git", "config", "--global", "--get", "credential.helper"],
-            capture_output=True,
-            timeout=15,
-            check=False,
+        return subprocess.run(
+            cmd, input=stdin, capture_output=True, text=True, timeout=15, check=False
         )
-        if helper.returncode == 1 and not helper.stdout.strip():
-            subprocess.run(
-                ["git", "config", "--global", "credential.helper", "store"],
-                capture_output=True,
-                timeout=15,
-                check=False,
-            )
     except (OSError, subprocess.TimeoutExpired):
-        pass
+        return None

@@ -35,8 +35,7 @@ from hopsworks.cli.commands import analytics, build, mlsystem
 
 
 TEMPLATE = Path(__file__).resolve().parent.parent / "templates" / "hops-factory.md"
-# Subcommands that run without the factory_enabled check: they read local files, and
-# github-token asks the cluster only when the files hold no token.
+# Subcommands that read only local files, so they run without a cluster.
 CLUSTER_FREE = {"validate", "launch", "github-token", "draft"}
 
 
@@ -699,44 +698,28 @@ def _draft_session_exists(agent: str, session: str) -> bool:
 
 
 @factory_group.command("github-token")
-@click.pass_context
-def factory_github_token(ctx: click.Context) -> None:
+def factory_github_token() -> None:
     """Print the GitHub token the user saved in Hopsworks for the cluster's GitHub host, for `gh` (GH_TOKEN).
 
-    The token is the one the Terminal wrote to ~/.git-credentials for exactly that
-    host when it started. A token saved since is read from the account and
-    recorded there for git, so it needs no new Terminal. Nothing is printed, and
-    the exit status is 1, when there is none.
-
-    Args:
-        ctx: Click context.
+    In a Hopsworks Terminal it is the token the account holds now, which Hopsworks keeps mounted there.
+    ~/.git-credentials is made to hold the same credential, so git over HTTPS pushes as the account `gh` acts as.
+    Elsewhere it is the token ~/.git-credentials holds for exactly that host, and nothing is written.
+    Nothing is printed, and the exit status is 1, when there is none.
     """
     from hopsworks.cli import github_host
 
     host = github_host.host()
-    token = github_host.credential_for(host)
-    if not token:
-        token = _saved_github_token(ctx, host)
+    mounted, credential = github_host.account_credential(host)
+    if mounted:
+        # Out of step, git may push as another user than gh; the token is still the account's.
+        with contextlib.suppress(OSError):
+            github_host.sync(host, credential)
+        token = credential[1] if credential else None
+    else:
+        token = github_host.credential_for(host)
     if not token:
         raise SystemExit(1)
     click.echo(token)
-
-
-def _saved_github_token(ctx: click.Context, host: str) -> str | None:
-    """The token the account holds for the GitHub host, recorded for git; None when there is none or the cluster cannot be asked."""
-    from hopsworks.cli import github_host
-
-    try:
-        session.get_project(ctx)
-        saved = github_host.saved_credential(host)
-    except Exception:  # noqa: BLE001 - no login or no cluster means no token
-        return None
-    if not saved:
-        return None
-    # Unrecorded, the token still serves gh in this shell.
-    with contextlib.suppress(OSError):
-        github_host.remember(host, *saved)
-    return saved[1]
 
 
 def _recorded(slug: str | None) -> Path | None:

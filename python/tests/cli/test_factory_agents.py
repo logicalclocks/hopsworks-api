@@ -305,49 +305,48 @@ def test_github_token_prints_the_token_for_the_cluster_host(tmp_path, monkeypatc
     assert CliRunner().invoke(cli, ["factory", "github-token"]).exit_code == 1
 
 
-def test_github_token_reads_a_token_saved_after_the_terminal_started(
-    tmp_path, monkeypatch
-):
-    from hopsworks.cli import github_host, session
+def test_github_token_in_a_terminal_follows_the_account(tmp_path, monkeypatch):
+    from hopsworks.cli import github_host
+
+    home, mount = tmp_path / "home", tmp_path / "mount"
+    home.mkdir()
+    mount.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(home / ".gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("GH_HOST", raising=False)
+    monkeypatch.setattr(github_host, "MOUNT", mount)
+    # The Terminal started with account A; the user has since switched the provider to B.
+    (home / ".git-credentials").write_text("https://a:token-a@github.com\n", "utf-8")
+    (mount / "github").write_text("https://b:token-b@github.com", "utf-8")
+    done = CliRunner().invoke(cli, ["factory", "github-token"])
+    assert done.exit_code == 0, done.output
+    assert done.output.strip() == "token-b"
+    # git over HTTPS pushes as B too.
+    assert (home / ".git-credentials").read_text("utf-8") == (
+        "https://b:token-b@github.com\n"
+    )
+    # The provider is removed: neither gh nor git keeps A or B.
+    (mount / "github").write_text("", "utf-8")
+    done = CliRunner().invoke(cli, ["factory", "github-token"])
+    assert done.exit_code == 1
+    assert done.output == ""
+    assert github_host.credential_for("github.com") is None
+
+
+def test_github_token_outside_a_terminal_writes_nothing(tmp_path, monkeypatch):
+    from hopsworks.cli import github_host
 
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.delenv("GH_HOST", raising=False)
-    monkeypatch.setattr(session, "get_project", lambda ctx: None)
-    saved = {"github.com": ("me", "saved-token")}
-    monkeypatch.setattr(github_host, "saved_credential", lambda host: saved.get(host))
+    monkeypatch.setattr(github_host, "MOUNT", tmp_path / "none")
     monkeypatch.setattr(
-        github_host.subprocess,
-        "run",
-        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, b"store\n", b""),
+        github_host, "sync", lambda *a, **k: pytest.fail("wrote outside a Terminal")
     )
-    done = CliRunner().invoke(cli, ["factory", "github-token"])
-    assert done.exit_code == 0, done.output
-    assert done.output.strip() == "saved-token"
-    # Recorded as the Terminal does at start, for git over HTTPS and the next call.
-    assert (tmp_path / ".git-credentials").read_text(encoding="utf-8") == (
-        "https://me:saved-token@github.com\n"
-    )
-    saved.clear()
-    assert CliRunner().invoke(cli, ["factory", "github-token"]).output.strip() == (
-        "saved-token"
-    )
-
-
-def test_github_token_has_none_when_the_cluster_cannot_be_asked(tmp_path, monkeypatch):
-    import click
-    from hopsworks.cli import session
-
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("USERPROFILE", str(tmp_path))
-
-    def refuse(ctx):
-        raise click.ClickException("Not authenticated.")
-
-    monkeypatch.setattr(session, "get_project", refuse)
-    done = CliRunner().invoke(cli, ["factory", "github-token"])
-    assert done.exit_code == 1
-    assert done.output == ""
+    assert CliRunner().invoke(cli, ["factory", "github-token"]).exit_code == 1
+    assert not (tmp_path / ".git-credentials").exists()
 
 
 @pytest.mark.usefixtures("quiet")

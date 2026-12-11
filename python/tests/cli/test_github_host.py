@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+
 import pytest
 from hopsworks.cli import github_host
 
@@ -65,67 +67,99 @@ def test_credential_for_takes_only_the_exact_host(tmp_path):
     assert github_host.credential_for("github.com", tmp_path / "missing") is None
 
 
-def test_saved_credential_takes_only_the_github_credential_of_the_host(mocker):
-    send = mocker.patch("hopsworks_common.client._get_instance")
-    send.return_value._send_request.return_value = {
-        "items": [
-            {
-                "gitProvider": "GitLab",
-                "host": "github.com",
-                "username": "x",
-                "token": "no",
-            },
-            {
-                "gitProvider": "GitHub",
-                "host": "octo.ghe.com",
-                "username": "t",
-                "token": "tenant",
-            },
-            {"gitProvider": "GitHub", "username": "me", "token": "public"},
-            {
-                "gitProvider": "GitHub",
-                "host": "half.ghe.com",
-                "username": "me",
-                "token": "",
-            },
-        ]
-    }
-    assert github_host.saved_credential("github.com") == ("me", "public")
-    assert github_host.saved_credential("OCTO.ghe.com") == ("t", "tenant")
-    assert github_host.saved_credential("half.ghe.com") is None
-    assert github_host.saved_credential("other.ghe.com") is None
-    send.return_value._send_request.return_value = None
-    assert github_host.saved_credential("github.com") is None
-
-
-def test_remember_records_the_credential_for_git(tmp_path, monkeypatch):
-    calls = []
-
-    def run(cmd, **kwargs):
-        calls.append(cmd)
-        return github_host.subprocess.CompletedProcess(cmd, 1, b"", b"")
-
-    monkeypatch.setattr(github_host.subprocess, "run", run)
-    credentials = tmp_path / ".git-credentials"
-    credentials.write_text("https://me:lab@gitlab.com", encoding="utf-8")
-    github_host.remember("GitHub.com", "me@corp", "to/ken", credentials)
-    assert credentials.read_text(encoding="utf-8") == (
-        "https://me:lab@gitlab.com\nhttps://me%40corp:to%2Fken@github.com\n"
+def test_account_credential_reads_the_mount_for_the_exact_host(tmp_path):
+    assert github_host.account_credential("github.com", tmp_path) == (False, None)
+    (tmp_path / "github").write_text(
+        "https://me%40corp:to%2Fken@github.com https://t:tenant@octo.ghe.com",
+        encoding="utf-8",
     )
-    assert credentials.stat().st_mode & 0o777 == 0o600
+    assert github_host.account_credential("GitHub.com", tmp_path) == (
+        True,
+        ("me@corp", "to/ken"),
+    )
+    assert github_host.account_credential("octo.ghe.com", tmp_path) == (
+        True,
+        ("t", "tenant"),
+    )
+    # Mounted, and the account has none for the host: not the same as no mount.
+    assert github_host.account_credential("other.ghe.com", tmp_path) == (True, None)
+    (tmp_path / "github").write_text("", encoding="utf-8")
+    assert github_host.account_credential("github.com", tmp_path) == (True, None)
+
+
+def _no_global_helper(monkeypatch, tmp_path):
+    """Git with an empty global config of its own, so a test never touches the developer's."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    (tmp_path / "gitconfig").write_text("", encoding="utf-8")
+
+
+def _helper(tmp_path):
+    return subprocess.run(
+        ["git", "config", "--global", "--get", "credential.helper"],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
+
+
+def test_sync_replaces_the_credential_of_the_host_and_keeps_the_others(
+    tmp_path, monkeypatch
+):
+    _no_global_helper(monkeypatch, tmp_path)
+    credentials = tmp_path / ".git-credentials"
+    credentials.write_text(
+        "https://old:old-token@github.com\nhttps://me:lab@gitlab.com\n",
+        encoding="utf-8",
+    )
+    github_host.sync("github.com", ("me@corp", "to/ken"), credentials)
+    text = credentials.read_text(encoding="utf-8")
+    # The previous user of the host is gone: git would have pushed as it.
+    assert "old-token" not in text
+    assert "https://me:lab@gitlab.com" in text
     assert github_host.credential_for("github.com", credentials) == "to/ken"
+    assert credentials.stat().st_mode & 0o777 == 0o600
     # git had no credential helper, so the store becomes it.
-    assert calls[-1] == ["git", "config", "--global", "credential.helper", "store"]
+    assert _helper(tmp_path) == "store"
 
 
-def test_remember_leaves_a_credential_helper_the_user_chose(tmp_path, monkeypatch):
-    calls = []
+def test_sync_removes_a_credential_the_account_no_longer_holds(tmp_path, monkeypatch):
+    _no_global_helper(monkeypatch, tmp_path)
+    credentials = tmp_path / ".git-credentials"
+    credentials.write_text(
+        "https://old:old-token@github.com\nhttps://me:lab@gitlab.com\n",
+        encoding="utf-8",
+    )
+    github_host.sync("github.com", None, credentials)
+    assert github_host.credential_for("github.com", credentials) is None
+    assert github_host.credential_for("gitlab.com", credentials) == "lab"
+    assert _helper(tmp_path) == ""
 
-    def run(cmd, **kwargs):
-        calls.append(cmd)
-        return github_host.subprocess.CompletedProcess(cmd, 0, b"osxkeychain\n", b"")
 
-    monkeypatch.setattr(github_host.subprocess, "run", run)
-    github_host.remember("github.com", "me", "token", tmp_path / "new")
-    assert len(calls) == 1
-    assert github_host.credential_for("github.com", tmp_path / "new") == "token"
+def test_sync_writes_nothing_when_in_step_and_keeps_a_chosen_helper(
+    tmp_path, monkeypatch
+):
+    _no_global_helper(monkeypatch, tmp_path)
+    subprocess.run(
+        ["git", "config", "--global", "credential.helper", "cache"], check=True
+    )
+    credentials = tmp_path / ".git-credentials"
+    credentials.write_text("https://me:token@github.com\n", encoding="utf-8")
+    before = credentials.stat().st_mtime_ns
+    github_host.sync("github.com", ("me", "token"), credentials)
+    assert credentials.stat().st_mtime_ns == before
+    github_host.sync("github.com", ("me", "next"), credentials)
+    assert github_host.credential_for("github.com", credentials) == "next"
+    assert _helper(tmp_path) == "cache"
+
+
+def test_sync_keeps_every_entry_when_hosts_are_saved_at_once(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    _no_global_helper(monkeypatch, tmp_path)
+    credentials = tmp_path / ".git-credentials"
+    hosts = [f"t{i}.ghe.com" for i in range(8)]
+    with ThreadPoolExecutor(len(hosts)) as pool:
+        list(pool.map(lambda h: github_host.sync(h, ("me", h), credentials), hosts))
+    for h in hosts:
+        assert github_host.credential_for(h, credentials) == h
