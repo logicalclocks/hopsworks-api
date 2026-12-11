@@ -46,6 +46,8 @@ def _make_fg(
     fg.partitioned_by = partitioned_by
     fg.zorder_by = zorder_by
     fg.sort_order = sort_order
+    # A data source without a catalog, as most feature groups have.
+    fg.data_source.catalog = None
     return fg
 
 
@@ -2422,3 +2424,115 @@ class TestIcebergMetastoreSync:
         iceberg_engine._save_empty_table()
 
         sync.assert_called_once_with()
+
+
+class TestIcebergCatalogDataSource:
+    def test_catalog_table_ddl_places_the_table_at_its_location(self, mocker):
+        spark = mocker.MagicMock()
+        iceberg_engine = _make_engine(
+            mocker, fg=_make_fg(partitioned_by=["cat"]), spark_session=spark
+        )
+        field = mock.Mock()
+        field.name = "cat"
+        field.dataType.simpleString.return_value = "string"
+        dataset = mocker.MagicMock()
+        dataset.schema.fields = [field]
+
+        iceberg_engine._create_iceberg_table_catalog(
+            dataset, "glue.db.t", location="gs://bucket/db.db/t"
+        )
+
+        ddl = spark.sql.call_args.args[0]
+        assert ddl == (
+            "CREATE TABLE glue.db.t (cat string) USING iceberg PARTITIONED BY (cat)"
+            " LOCATION 'gs://bucket/db.db/t'"
+            " TBLPROPERTIES ('write.distribution-mode'='hash')"
+        )
+
+    def test_spark_write_creates_a_glue_table_at_the_feature_group_location(
+        self, mocker
+    ):
+        spark = mocker.MagicMock()
+        spark.catalog.tableExists.return_value = False
+        fg = _make_fg(location="gs://bucket/db.db/t")
+        iceberg_engine = _make_engine(mocker, fg=fg, spark_session=spark)
+        glue = mocker.MagicMock()
+        mocker.patch.object(iceberg_engine, "_glue_catalog", return_value=glue)
+        create = mocker.patch.object(iceberg_engine, "_create_iceberg_table_catalog")
+        mocker.patch.object(iceberg_engine, "_build_fg_commit")
+        dataset = mocker.MagicMock()
+
+        iceberg_engine._write_iceberg_dataset_catalog(
+            dataset, "glue_catalog_10_30", {}, "db.t", "upsert"
+        )
+
+        glue._prepare_spark.assert_called_once()
+        create.assert_called_once_with(
+            dataset, "glue_catalog_10_30.db.t", location="gs://bucket/db.db/t"
+        )
+
+    def test_pyiceberg_delete_commits_through_the_glue_catalog(self, mocker):
+        import pyarrow as pa
+
+        mocker.patch("hopsworks_common.decorators.HAS_PYICEBERG", True)
+        iceberg_engine = _make_engine(
+            mocker, fg=_make_fg(primary_key=["pk"]), spark_session=_NO_SPARK
+        )
+        glue = mocker.MagicMock()
+        glue.identifier = "db.t"
+        mocker.patch.object(iceberg_engine, "_glue_catalog", return_value=glue)
+        catalog = mocker.MagicMock()
+        mocker.patch.object(
+            iceberg_engine, "_load_glue_pyiceberg_catalog", return_value=catalog
+        )
+        table = catalog.load_table.return_value
+        table.scan.return_value.to_arrow.return_value = pa.table({"pk": [1, 2]})
+        mocker.patch.object(
+            iceberg_engine,
+            "_prepare_arrow_table",
+            return_value=pa.table({"pk": [1]}),
+        )
+        path_catalog = mocker.patch.object(iceberg_engine, "_make_pyiceberg_catalog")
+        publish = mocker.patch.object(iceberg_engine, "_publish_hadoop_metadata")
+        build = mocker.patch.object(iceberg_engine, "_build_fg_commit")
+        mocker.patch.object(iceberg_engine, "_pyiceberg_snapshots", return_value=[])
+
+        iceberg_engine._delete_pyiceberg_record(mocker.Mock())
+
+        catalog.load_table.assert_called_once_with("db.t")
+        assert table.overwrite.call_args.args[0].column("pk").to_pylist() == [2]
+        path_catalog.assert_not_called()
+        publish.assert_not_called()
+        assert build.call_args.kwargs["rows_deleted"] == 1
+
+    def test_glue_pyiceberg_properties_override_the_storage_file_io(self, mocker):
+        iceberg_engine = _make_engine(mocker, spark_session=_NO_SPARK)
+        mocker.patch.object(
+            iceberg_engine,
+            "_get_pyiceberg_properties",
+            return_value={"s3.endpoint": "https://s3.example.com", "s3.region": "a"},
+        )
+        glue = mocker.MagicMock()
+        glue._pyiceberg_catalog_properties.return_value = {
+            "type": "glue",
+            "s3.region": "b",
+        }
+
+        assert iceberg_engine._glue_pyiceberg_properties(glue) == {
+            "s3.endpoint": "https://s3.example.com",
+            "s3.region": "b",
+            "type": "glue",
+        }
+
+
+def test_catalog_table_location_literal_is_escaped(mocker):
+    spark = mocker.MagicMock()
+    iceberg_engine = _make_engine(mocker, spark_session=spark)
+    dataset = mocker.MagicMock()
+    dataset.schema.fields = []
+
+    iceberg_engine._create_iceberg_table_catalog(
+        dataset, "glue.db.t", location="s3://bucket/it's"
+    )
+
+    assert spark.sql.call_args.args[0].endswith(" LOCATION 's3://bucket/it\\'s'")

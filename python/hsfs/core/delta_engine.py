@@ -209,6 +209,7 @@ class DeltaEngine:
             fg_commit = self._write_delta_rs_dataset(
                 dataset, write_options=write_options, operation=operation
             )
+            self._sync_glue_catalog(self._feature_group.location)
         fg_commit.validation_id = validation_id
         return self._feature_group_api._commit(self._feature_group, fg_commit)
 
@@ -926,6 +927,13 @@ class DeltaEngine:
 
     def _write_delta_dataset(self, dataset, write_options, operation="upsert"):
         partition_transforms._require_writable(self._feature_group)
+        catalog = getattr(self._feature_group.data_source, "catalog", None)
+        if catalog is not None and self._spark_context is None:
+            # _sync_glue_catalog skips Spark Connect, so the files would land unregistered in the catalog.
+            raise FeatureStoreException(
+                f"Spark Connect does not register Delta tables in catalog {catalog.name}, "
+                f"so feature group {self._feature_group.name} needs a classic Spark session or the Python engine."
+            )
         location = self._feature_group.prepare_spark_location()
         if write_options is None:
             write_options = {}
@@ -990,14 +998,15 @@ class DeltaEngine:
         `DeltaCatalog` only works as the session catalog and registering through
         a named catalog raises a null-delegate `NullPointerException`.
 
-        Does nothing when the feature group has no Glue connector or runs under
-        Spark Connect (the schema sync requires JVM bridge access for the Glue
-        client credentials).
+        Does nothing when the feature group has no Glue catalog or runs under
+        Spark Connect.
         """
         from hsfs.core.glue_catalog import GlueCatalog
 
+        if self._spark_session is not None and self._spark_context is None:
+            return
         glue = GlueCatalog._for_feature_group(self._feature_group)
-        if glue is None or self._spark_context is None:
+        if glue is None:
             return
 
         glue._register_delta_table(location)
@@ -1095,6 +1104,10 @@ class DeltaEngine:
         connector = self._feature_group.storage_connector
         if connector is None or connector.type == sc.StorageConnector.HOPSFS:
             return {}
+        if getattr(self._feature_group.data_source, "catalog", None) is not None:
+            # The catalog binding refetches the storage data source only after the write, too late for credentials
+            # that expired since the feature group was fetched.
+            connector._refetch()
         if connector.type == sc.StorageConnector.S3:
             opts = {}
             if connector.access_key:
@@ -1667,6 +1680,7 @@ class DeltaEngine:
         empty_arrow_table = pyarrow_schema.empty_table()
 
         self._write_delta_rs_dataset(empty_arrow_table, write_options=write_options)
+        self._sync_glue_catalog(self._feature_group.location)
 
     def _save_empty_table(self, write_options=None):
         if self._spark_session is not None:

@@ -226,6 +226,55 @@ class TestDataSource:
         assert ds.to_dict()["spreadsheetId"] is None
 
 
+class TestDataSourceCatalog:
+    _REFERENCE = {
+        "id": 10,
+        "name": "glue",
+        "featurestoreId": 1,
+        "storageConnectorType": "GLUE",
+        "type": "featurestoreGlueConnectorDTO",
+    }
+
+    def test_catalog_reference_from_response_json(self):
+        ds = data_source.DataSource.from_response_json(
+            {"path": "t", "catalog": self._REFERENCE}
+        )
+
+        assert isinstance(ds.catalog, storage_connector.GlueConnector)
+        assert ds.catalog.id == 10
+        assert ds.catalog.name == "glue"
+
+    def test_to_dict_names_the_catalog_without_credentials(self):
+        catalog = storage_connector.GlueConnector(
+            id=10,
+            name="glue",
+            featurestore_id=1,
+            access_key="ak",
+            secret_key="sk",
+            region="eu-north-1",
+        )
+
+        payload = data_source.DataSource(catalog=catalog).to_dict()["catalog"]
+
+        assert payload == {**self._REFERENCE, "description": None}
+
+    def test_catalog_absent_by_default(self):
+        ds = data_source.DataSource(path="t")
+
+        assert ds.catalog is None
+        assert "catalog" not in ds.to_dict()
+        assert ds._hydrated_catalog() is None
+
+    def test_catalog_is_refetched_on_every_use(self):
+        catalog = MagicMock()
+        ds = data_source.DataSource(catalog=catalog)
+
+        ds._hydrated_catalog()
+        ds._hydrated_catalog()
+
+        assert catalog._refetch.call_count == 2
+
+
 class TestInferredMetadata:
     def test_from_response_json_decamelizes(self):
         # Arrange

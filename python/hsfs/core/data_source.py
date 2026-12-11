@@ -84,6 +84,7 @@ class DataSource:
         rest_endpoint: REST endpoint configuration for the data source.
         spreadsheet_id: Google Spreadsheet ID for Google Sheets data sources.
             Only required when the spreadsheet ID was not set on the connector itself; the connector-level value is used otherwise.
+        catalog: Glue data source whose Data Catalog holds the table, while `storage_connector` (S3 or GCS) holds its files.
     """
 
     def __init__(
@@ -99,6 +100,7 @@ class DataSource:
         dimensions: list[str] | None = None,
         rest_endpoint: RestEndpointConfig | dict | None = None,
         spreadsheet_id: str | None = None,
+        catalog: sc.StorageConnector | dict[str, Any] | None = None,
         **kwargs,
     ):
         """Initialize a DataSource object.
@@ -115,6 +117,7 @@ class DataSource:
             dimensions: List of dimension column names for the data source.
             rest_endpoint: REST endpoint configuration for the data source.
             spreadsheet_id: Google Spreadsheet ID for Google Sheets data sources.
+            catalog: Glue data source whose Data Catalog holds the table, while `storage_connector` holds its files.
             **kwargs: Additional keyword arguments.
         """
         self._query = query
@@ -137,6 +140,11 @@ class DataSource:
             else rest_endpoint
         )
         self._spreadsheet_id = spreadsheet_id
+        self._catalog: sc.StorageConnector | None = (
+            sc.StorageConnector.from_response_json(catalog)
+            if isinstance(catalog, dict)
+            else catalog
+        )
 
     @classmethod
     def from_response_json(
@@ -191,6 +199,9 @@ class DataSource:
         }
         if self._storage_connector:
             ds_meta_dict["storageConnector"] = self._storage_connector.to_dict()
+        if self._catalog:
+            # The base payload names the catalog without its credentials.
+            ds_meta_dict["catalog"] = sc.StorageConnector.to_dict(self._catalog)
         return ds_meta_dict
 
     def json(self) -> str:
@@ -273,6 +284,46 @@ class DataSource:
     @storage_connector.setter
     def storage_connector(self, storage_connector: sc.StorageConnector) -> None:
         self._storage_connector = storage_connector
+
+    @public
+    @property
+    def catalog(self) -> sc.StorageConnector | None:
+        """Get or set the Glue data source whose Data Catalog holds the table.
+
+        Without a catalog, a Glue data source as `storage_connector` serves as both the catalog and the storage.
+        With one, `storage_connector` is the S3 or GCS data source holding the table files and `path` is relative to it, while the catalog registers the table under `database` and `table` with its own credentials.
+        Catalog feature groups support the ICEBERG and DELTA formats for managed feature groups, and existing ICEBERG, DELTA and file tables for external ones.
+
+        Example:
+            ```python
+            fg = fs.create_feature_group(
+                name="transactions",
+                version=1,
+                primary_key=["id"],
+                time_travel_format="ICEBERG",
+                data_source=DataSource(
+                    storage_connector=fs.get_data_source("gcs").storage_connector,
+                    catalog=fs.get_data_source("glue").storage_connector,
+                    database="sales",
+                    path="transactions",
+                ),
+            )
+            ```
+        """
+        return self._catalog
+
+    @catalog.setter
+    def catalog(self, catalog: sc.StorageConnector | None) -> None:
+        self._catalog = catalog
+
+    def _hydrated_catalog(self) -> sc.StorageConnector | None:
+        """Return the catalog with current settings and credentials.
+
+        The backend returns the catalog as a reference without either, and temporary credentials expire, so each call fetches them.
+        """
+        if self._catalog is not None:
+            self._catalog._refetch()
+        return self._catalog
 
     @public
     def sync(self, **kwargs: Any) -> Job:
