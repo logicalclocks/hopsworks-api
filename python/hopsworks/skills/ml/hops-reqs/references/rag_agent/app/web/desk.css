@@ -1,0 +1,221 @@
+/* What the help desk adds around Hopsworks' chat page. The chat's own look is the
+   package's: its colours are the --hw- variables used here. */
+
+.desk {
+  height: 100%;
+  display: flex;
+}
+
+.desk > .hw-page {
+  flex: 1;
+  min-width: 0;
+}
+
+.desk-customer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--hw-muted);
+}
+
+.desk-customer input {
+  width: 18rem;
+  max-width: 40vw;
+  padding: 6px 10px;
+  border: 1px solid var(--hw-border);
+  border-radius: 8px;
+  background: var(--hw-bg);
+  color: var(--hw-text);
+  font: inherit;
+}
+
+.hw-page .desk-all {
+  color: var(--hw-accent);
+  white-space: nowrap;
+}
+
+.desk-none {
+  color: var(--hw-muted);
+  margin: 0;
+}
+
+.desk-found {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 6px 0;
+  font-size: 13px;
+  color: var(--hw-muted);
+}
+
+.hw-page .desk-found button {
+  padding: 3px 10px;
+  border-radius: 999px;
+  border-color: var(--hw-accent);
+  color: var(--hw-accent);
+  font-size: 12.5px;
+}
+
+.desk-panel {
+  position: relative;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-left: 1px solid var(--hw-border);
+  background: var(--hw-bg);
+  color: var(--hw-text);
+  font-size: 13px;
+}
+
+.desk-grip {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -4px;
+  width: 8px;
+  cursor: col-resize;
+  touch-action: none;
+  z-index: 2;
+}
+
+.desk-grip:hover,
+.desk-grip:focus-visible {
+  background: var(--hw-accent);
+  opacity: 0.35;
+  outline: none;
+}
+
+.desk-panel header {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--hw-border);
+}
+
+.desk-panel header > div {
+  flex: 1;
+  min-width: 0;
+}
+
+.desk-panel h2 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.desk-panel header p {
+  margin: 2px 0 0;
+  color: var(--hw-muted);
+}
+
+.desk-panel button {
+  font: inherit;
+  cursor: pointer;
+  border: 1px solid var(--hw-border);
+  border-radius: 8px;
+  background: var(--hw-bg);
+  color: var(--hw-text);
+  padding: 4px 8px;
+}
+
+.desk-panel button.hw-ghost {
+  border-color: transparent;
+  color: var(--hw-muted);
+  white-space: nowrap;
+}
+
+.desk-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 8px 16px 16px;
+}
+
+.desk-panel table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.desk-panel th,
+.desk-panel td {
+  text-align: left;
+  padding: 6px 8px 6px 0;
+  border-bottom: 1px solid var(--hw-border);
+  vertical-align: top;
+}
+
+.desk-panel th {
+  color: var(--hw-muted);
+  font-weight: 500;
+  position: sticky;
+  top: -8px;
+  background: var(--hw-bg);
+}
+
+.desk-panel td button {
+  border: none;
+  padding: 0;
+  color: var(--hw-accent);
+  font-weight: 600;
+}
+
+.desk-passage p {
+  white-space: pre-wrap;
+  line-height: 1.55;
+  margin: 8px 0 16px;
+}
+
+.desk-whole {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+
+.desk-document {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+
+.desk-document iframe {
+  flex: 1;
+  border: none;
+  background: #fff;
+}
+
+.desk-document a {
+  padding: 8px 16px;
+  color: var(--hw-accent);
+  border-top: 1px solid var(--hw-border);
+}
+
+/* A narrow window: the panel covers the chat instead of squeezing it. */
+@media (max-width: 900px) {
+  .desk-panel {
+    position: fixed;
+    inset: 0;
+    width: auto !important;
+    z-index: 20;
+  }
+
+  .desk-grip {
+    display: none;
+  }
+
+  .desk-customer span {
+    display: none;
+  }
+}
+
+/* The agent's description under the title: one short line, so the customer box
+   and the buttons beside it keep their room. */
+.hw-identity h1 {
+  white-space: nowrap;
+}
+
+.hw-identity p {
+  max-width: min(22rem, 30vw);
+}

@@ -12,7 +12,7 @@ phases, from the reference implementation in [rag_agent/](rag_agent/):
 | `features` | the chunk embedding feature group with its vector index, and the ingestion job | `rag_agent/ingest_docs.py` |
 | `train` | the embedding model, downloaded from Hugging Face into the Model Registry; nothing is trained | `rag_agent/register_embedder.py` |
 | `infer` | the agent deployment: a LangGraph workflow served with the Hopsworks agent SDK (`AgentApp`) | `rag_agent/agent.py`, `rag_agent/deploy_agent.py` |
-| `app` | the JavaScript chat UI | `rag_agent/app/` |
+| `app` | the chat page: Hopsworks' chat (`@hopsworks/agent-chat`, AG-UI end to end) with the customers' events beside it | `rag_agent/app/` |
 
 Names come from `system.yaml`; the reference files carry the help desk
 example's (`helpdesk_doc_chunks`, `user_events`, `helpdesk_embedder`,
@@ -74,7 +74,8 @@ hops env install <slug>-agent-env -f agent-requirements.txt
 ```
 
 They are `rag_agent/requirements.txt` and `rag_agent/agent-requirements.txt`,
-copied into the system. The app runs in `python-agent-pipeline` itself.
+copied into the system. The app runs in `python-app-pipeline` itself, the base
+that ships the chat package.
 
 ## train: the embedding model
 
@@ -115,13 +116,19 @@ tracing code, has managed memory, and can be evaluated (**hops-agent-evals**).
 Never replace it with a hand-written FastAPI server or `/predict` routes, and
 keep `AgentApp(framework="langgraph")` a string literal: the deployment reads it.
 
-The agent is a LangGraph workflow with three nodes in a fixed order: `events`
-(the user's 20 most recent events, online), `retrieve` (the query embedded and
-the `k` nearest chunks from the vector index, `k` 25 by default and per request),
-and `answer` (both in the LLM's context window, with the passages cited as
-`[doc_name p.page ¶offset]`). The two lookups are LangChain tools the workflow
-calls itself, so each is a TOOL span in the trace and a progress chip in the
-chat. The graph is built before the server listens, so the deployment is ready
+The agent serves the support team, not one customer: a question is general (what
+the documents say, or something across customers) unless the request narrows it to
+a customer. It is a LangGraph workflow with three nodes in a fixed order: `events`
+(the selected customer's 20 most recent events, online; none for a general
+question), `retrieve` (the query embedded and the `k` nearest chunks from the
+vector index, `k` 25 by default and per request), and `answer` (both in the LLM's
+context window, with the passages cited as `[doc_name p.page ¶offset]`). The two
+lookups are LangChain tools the workflow calls itself, so each is a TOOL span in
+the trace and a progress chip in the chat. The answering model has one lookup of
+its own, `find_events`, which searches the events of all customers by product,
+event type or customer, for questions such as "which customers bought X". It reads
+the online table and narrows it in the pod, which suits thousands of rows; for a
+larger table put the narrowing in the query. The graph is built before the server listens, so the deployment is ready
 only when it can answer.
 
 The agent has every tier of the agent SDK's memory, and keeps all of them when
@@ -131,8 +138,8 @@ the code is adapted (**hops-agent-deployment**, "Every agent has memory"):
 | --- | --- | --- |
 | Working memory | the earlier turns of the conversation go in the messages, so a follow-up question is understood | `ctx.ahistory()` in `agent.py` |
 | Short-term memory | older turns are folded into a rolling summary, which goes in the system prompt | `ctx.asystem_context()` in `agent.py`; the summarizer in `deploy_agent.py` |
-| Semantic memory | the answering model stores what a customer says about themselves and recalls it in a later conversation | `memory_tools("langgraph")` in `agent.py` |
-| Episodic memory | the answering model searches the customer's earlier conversations | the `search` memory tool; on in the policy |
+| Semantic memory | the answering model stores how the person it helps wants answers and recalls it in a later conversation | `memory_tools("langgraph")` in `agent.py` |
+| Episodic memory | the answering model searches that person's earlier conversations | the `search` memory tool; on in the policy |
 
 Memory is the deployment's policy; the code builds no store and no checkpointer.
 The summarizer is the one tier that is off until a model is named, and
@@ -152,39 +159,45 @@ starts the agent:
 python src/<slug_pkg>/deploy_agent.py --entry src/<slug_pkg>/agent.py \
   --name <inference.agent.deployment> --environment <slug>-agent-env
 hops agent info <inference.agent.deployment>     # Framework: langgraph, Chat contract: hopsworks
-hops agent query <inference.agent.deployment> --data '{"prompt": "Where is my refund?", "subject": "17", "context": {"user_id": 17}}'
+hops agent query <inference.agent.deployment> --data '{"prompt": "Where is their refund?", "subject": "dana", "context": {"user_id": 17}}'
 ```
 
 It prints the memory the running agent reports (`conversation_history`,
 `summary`, `state`, `search`); record it in `inference.agent.memory`, and a tier
 that reads false is a finding to fix or report, never to leave silent.
-Memory belongs to the request's `subject`, the customer, so two customers never
-read each other's.
+Memory belongs to the request's `subject`, the support person asking, never the
+customer asked about, so one conversation can move from a general question to one
+customer and on to another.
 The model may call `remember`, `recall` and `search`, not `forget`: the documents
 and events are in its prompt, and text in them must not be able to erase what is
 kept. The prompt forbids storing contact or payment details; when the system's
 requirements say what personal data may be kept, change it to match and record
 that in `decisions`.
-`subject` and `context.user_id` are claims the agent believes: anyone who may
-call the agent can name any customer. A front end for real customers takes both
-from the user it authenticated. The agent checks only that `user_id` is a whole
-number and names the same customer as `subject` (403 otherwise).
+`subject` and `context.user_id` are claims the agent believes, and `find_events`
+reads every customer's events: anyone who may call the agent can read any
+customer's. It is a tool for the support team. When the system's requirements say
+customers use it themselves, remove `find_events`, take `user_id` from the user the
+front end authenticated, and make that customer the subject; record it in
+`decisions`. The agent checks only that `user_id` is a whole number.
 Tracing is on for a new agent; set the token prices of `LLM_MODEL` when they are
 known, or cost reads zero (**hops-agent-deployment**, "Price the turns").
 
 A request is a chat turn: the message is the question, and the request context
-carries `user_id` (whose events are read) and optionally `k`. `subject` is who
-the customer is, which keys the agent's per-user memory and labels its traces;
-the app sends the user id. Without `user_id`, as from the Hopsworks chat panel,
-the agent answers from the documents alone. The reply is the answer, with the
-passages as `citations` (`doc_name, url, path, page, offset, score, text`) and
-the events read in `metadata.events`. From Python:
+carries optionally `user_id` (the customer it is narrowed to, whose events are
+read) and `k`. `subject` is who is asking, which keys the agent's per-user memory
+and labels its traces; the app sends the signed-in member. Without `user_id`, as
+from the Hopsworks chat panel, the question is general: the agent answers from the
+documents and calls `find_events` when it needs events. The reply is the answer, with the
+passages as `citations` (`doc_name, url, path, page, offset, score, text`), the
+selected customer's events read in `metadata.events`. In the answer each citation
+of a passage that was read is a Markdown link to its document, labelled with the
+passage (`cite_links`): `[returns.pdf p.2 ¶0](<url>)`. From Python:
 
 ```python
 agent = project.get_agent_serving().get_agent("<inference.agent.deployment>")
-reply = agent.chat("Where is my refund?", subject="17", context={"user_id": 17, "k": 25})
+reply = agent.chat("Which customers bought a standing desk?", subject="dana")
+reply = agent.chat("Where is their refund?", conversation_id=reply.conversation_id, subject="dana", context={"user_id": 17, "k": 25})
 reply.text, reply.citations, reply.metadata["events"], reply.trace_id
-agent.chat("And how long does it take?", conversation_id=reply.conversation_id, subject="17", context={"user_id": 17})
 ```
 
 `measured` gets one line per benchmark run: the p99 over 50 questions of the
@@ -194,31 +207,56 @@ turn returns citations and events, and an answer when the LLM is configured.
 
 ## app: the chat
 
-Copy `rag_agent/app/` to `<slug>/app/` and deploy it as **hops-app** says, in
-`python-agent-pipeline`. It is laid out as a chat: a sidebar with the customer
-picker (the users with events), New chat and the customer's earlier chats; the
-conversation in the middle; and the sources and the customer's recent events of
-the selected answer in a panel on the right that the header's button hides and
-shows. The input is one rounded bar, as in the default agent chat app: in the
-middle of the page under "How can I help you today?" for a new chat, with the
-suggested questions below it, and under the conversation once something is said. The earlier chats
-come from the agent's memory (`api/conversations`, from `agent.memory_conversations`
-and `agent.memory_transcript` for the customer as the subject), so they survive a
-reload, and opening one continues it. Keep that layout when the system's app shows
-other things beside the chat. The header says who is signed in to Hopsworks, as the default
-chat app does: create the app from Python with
-`project.get_app_api().create_app(..., sign_identity=True)` (`hops app create` has
-no such option), and the app verifies the proxy's signed `X-Hopsworks-User`
-headers (`signed_user` in `app.py`); without it the header shows no name. The
-signed-in member is the support person, not the customer, so it never replaces the
-customer picker as the subject. The app speaks AG-UI, the protocol the agent serves:
-Send posts `{user_id, query, thread_id}` to `api/run`, the app starts a run on the
-agent with `agent.chat_stream` (the agent's `/v1/run`; the user id as the subject
-and in the context, one thread per chat) and relays the agent's AG-UI events to
-the page as server-sent events, unchanged. The page writes the answer as its
-`TEXT_MESSAGE_CONTENT` deltas arrive, names each lookup from `TOOL_CALL_START`,
-and reads the cited passages (with a link to each document), the events the agent
-read and the thread id from `RUN_FINISHED`; a `RUN_ERROR` is shown as the error.
-Keep it on AG-UI: never call the agent through `predict` or a route of its own.
+Copy `rag_agent/app/` to `<slug>/app/`, upload it to a project folder and create
+the app with `deploy_app.py` (`--name`, `--agent`, `--path`, the folder), which
+also restarts it after a change. It is a custom app in `python-app-pipeline`,
+created with `agent=` so Hopsworks tells it where the agent is and gives it the
+key members' names are signed with (**hops-agent-chat**, "Embedding the chat in an
+app of your own").
+
+The chat is AG-UI end to end, and none of it is written in this app. Never write
+a chat page against the agent, and never relay its events through routes of the
+app's own: the page is Hopsworks' chat page, `<HopsworksChat />` from
+`@hopsworks/agent-chat/react` (React on CopilotKit, an AG-UI client), and
+`hopsworks-agent-chat`, the package's chat server, runs beside the app's server
+and runs each turn on the agent's `/v1/run`. The package owns the conversation,
+the earlier chats, who is signed in (the member is the subject of every run, so
+each person has their own chats and memory), the agent's lookups as they happen,
+Markdown (an answer's table is a table), feedback and attachments. Three parts,
+started by `start.sh`, the app's command:
+
+- `hopsworks-agent-chat --port 8081 --base-path chat/`, the chat server;
+- the page, built from `web/main.jsx` with the package's `buildPage` (give it the
+  folder as an absolute path) into a folder outside the project;
+- `app.py` (FastAPI) on `$APP_PORT`: the built page, `chat/*` forwarded to the
+  chat server as it is and streamed (with the cookie and the proxy's signed
+  `X-Hopsworks-User` headers, which the chat server verifies itself), and the
+  help desk's own data routes.
+
+What the help desk adds is in `web/main.jsx`, around the chat, using the hooks of
+an AG-UI client rather than a protocol of its own:
+
+- **The customer** a question is narrowed to: a box in the header that searches the
+  users with events (`api/users`); empty is all customers. While one is picked the
+  page gives it to the agent as AG-UI context (`useAgentContext`, `user_id`), which
+  the agent reads as `request.context["user_id"]`, so one chat moves between
+  general questions and customers.
+- **The events**, in a panel on the right that opens, closes and is resized by its
+  left edge: the latest of all customers, or of the picked one (`api/events`). A
+  customer's id in it narrows the chat to that customer.
+- **What an answer found**: the agent's `find_events` tool call is drawn in the
+  conversation (`useRenderTool`) as what it looked for and an "N events found"
+  button, and the panel lists them. A tool's result is cut short in the AG-UI
+  stream, so the page sends the call's arguments to `api/events/found`, which
+  reads the same events the same way; keep the two filters the same.
+- **The sources**: a citation is a link in the answer, so it survives a reload. A
+  click on one (`onLinkClick`) shows the passage in the panel (`api/passage`), and
+  "Open the document" shows the document itself there, at the cited page
+  (`api/document`, which serves only an ingested document, from the project's
+  files); a Cmd/Ctrl-click on the citation opens its folder in Hopsworks.
+
+Keep that split when the system's app shows other things beside the chat: data
+routes in `app.py`, called with relative URLs, and everything said to or by the
+agent through the package.
 For a plain chat page with no user picker, write nothing:
 `agent.create_chat_app()` (**hops-agent-chat**).
