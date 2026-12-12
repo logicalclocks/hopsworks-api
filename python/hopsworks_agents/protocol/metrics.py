@@ -8,6 +8,8 @@ Nothing is recorded or served when `prometheus_client` is not installed.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import sys
 import threading
 import time
@@ -48,7 +50,7 @@ def _is_turn(scope: dict) -> bool:
     """True for the HTTP requests that ask the agent for a turn: a chat turn or an AG-UI run.
 
     The probes, the manifest and the conversation routes are not counted: they would drown the turns in the rate and pull the latency quantiles down.
-    A2A is not timed here but where a message is handled, since a path cannot tell a message from a task read on its JSON-RPC route and gRPC has no path at all.
+    An A2A message is not told by its path, which it shares with a task read on the JSON-RPC route: the request handler says so, with `_mark_turn`.
     The path is read below where the app is mounted, so an agent mounted in another app counts its turns too.
     """
     if scope.get("method") != "POST":
@@ -60,10 +62,54 @@ def _is_turn(scope: dict) -> bool:
     return path in _TURN_PATHS
 
 
+class _HttpRequest:
+    """One HTTP request being served, which whatever handles it may declare a turn."""
+
+    __slots__ = ("turn",)
+
+    def __init__(self) -> None:
+        self.turn = False
+
+
+# The request the current task serves, set by _RequestTimer. An object rather than a flag: a streamed reply is
+# produced in a child task, whose changes to a context variable its parent never sees.
+_http_request: contextvars.ContextVar[_HttpRequest | None] = contextvars.ContextVar(
+    "hopsworks_agent_http_request", default=None
+)
+
+
+def _mark_turn() -> bool:
+    """Declare the HTTP request being served a turn, which its timer then counts when the reply has been sent.
+
+    Returns:
+        Whether there is such a request; `False` for a call that came another way, such as gRPC, which the caller times itself.
+    """
+    request = _http_request.get()
+    if request is None:
+        return False
+    request.turn = True
+    return True
+
+
 def _kserve_histogram() -> Any:
     """KServe's own `request_predict_seconds`, when the process has loaded it."""
     module = sys.modules.get("kserve.metrics")
     return getattr(module, "PREDICT_HIST_TIME", None)
+
+
+def _adopt_kserve() -> Any:
+    """Take KServe's histogram out of the default registry, to publish it from `_Collector`; `None` when it is not loaded.
+
+    Done before an exposition is generated rather than while one is: the registry has listed its collectors by then, and would still publish the one just removed.
+    """
+    histogram = _kserve_histogram()
+    if histogram is not None:
+        from prometheus_client import REGISTRY
+
+        # KeyError: adopted before
+        with contextlib.suppress(KeyError):
+            REGISTRY.unregister(histogram)
+    return histogram
 
 
 def _declare(model_name: str) -> None:
@@ -73,7 +119,7 @@ def _declare(model_name: str) -> None:
     """
     if _shared is None:
         return
-    (_kserve_histogram() or _shared).labels(model_name)
+    _shared.labels(model_name)
     _agent.labels(model_name)
 
 
@@ -81,7 +127,7 @@ def _observe(model_name: str, seconds: float) -> None:
     """Count one turn of a deployment that took `seconds`."""
     if _shared is None:
         return
-    (_kserve_histogram() or _shared).labels(model_name).observe(seconds)
+    _shared.labels(model_name).observe(seconds)
     _agent.labels(model_name).observe(seconds)
 
 
@@ -89,8 +135,9 @@ class _Collector:
     """Publishes the request times when Prometheus scrapes the agent.
 
     `request_predict_seconds` has one owner in a registry, or the exposition holds the family twice and Prometheus refuses the scrape.
-    An agent that imports `kserve` loads KServe's histogram of that name into the same registry, so from then on the turns are counted into KServe's and this collector leaves the family to it.
-    What was counted before that stays behind, which Prometheus reads as a counter reset.
+    An agent that imports `kserve` loads KServe's histogram of that name into the same registry, at any time.
+    This collector is the owner: it takes KServe's histogram out of the registry and publishes its series with the agent's own, as one family.
+    The agent's turns stay in the agent's histogram throughout, so their series is the same before and after the import.
     """
 
     def describe(self) -> list:
@@ -98,8 +145,13 @@ class _Collector:
         return []
 
     def collect(self):
-        if _kserve_histogram() is None:
-            yield from _shared.collect()
+        families = _shared.collect()
+        kserve = _adopt_kserve()
+        if kserve is not None:
+            for family in families:
+                for theirs in kserve.collect():
+                    family.samples.extend(theirs.samples)
+        yield from families
         yield from _agent.collect()
 
 
@@ -138,13 +190,15 @@ def _exposition() -> tuple[bytes, str]:
     """The default registry in the Prometheus text format, and its content type."""
     from prometheus_client import CONTENT_TYPE_LATEST, REGISTRY, generate_latest
 
+    _adopt_kserve()
     return generate_latest(REGISTRY), CONTENT_TYPE_LATEST
 
 
 class _RequestTimer:
-    """ASGI middleware that times every chat turn and AG-UI run, to the last byte of its reply.
+    """ASGI middleware that times every turn that arrives over HTTP, to the last byte of its reply.
 
-    ASGI rather than a route dependency so a streamed run is timed to the end of its stream, and so a turn refused before its route (too large, no caller) is still counted.
+    ASGI rather than a route dependency so a streamed reply is timed to the end of its stream, and so a turn refused before its route (too large, no caller) is still counted.
+    A chat turn and an AG-UI run are told by their path; an A2A message by the request handler, which marks the request while this still times it, so the time means the same over every HTTP route.
     """
 
     def __init__(self, app: Any, model_name: str):
@@ -153,11 +207,16 @@ class _RequestTimer:
         _declare(model_name)
 
     async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
-        if scope.get("type") != "http" or not _is_turn(scope):
+        if scope.get("type") != "http":
             await self._app(scope, receive, send)
             return
+        request = _HttpRequest()
+        request.turn = _is_turn(scope)
+        token = _http_request.set(request)
         started = time.perf_counter()
         try:
             await self._app(scope, receive, send)
         finally:
-            _observe(self._model_name, time.perf_counter() - started)
+            _http_request.reset(token)
+            if request.turn:
+                _observe(self._model_name, time.perf_counter() - started)

@@ -1,6 +1,7 @@
 """What an agent publishes for Prometheus: the histogram the deployment dashboard reads."""
 
 import asyncio
+import contextlib
 import sys
 import types
 import uuid
@@ -255,6 +256,31 @@ class TestA2A:
         asyncio.run(scenario())
         assert count(TestClient(app), name) == 1
 
+    def test_a_message_over_http_is_timed_to_the_last_byte_of_its_reply(self):
+        # the handler has returned long before the reply is serialized and
+        # sent: the time a caller waited ends with the reply
+        app, name = build(a2a=A2AConfig(task_store="memory"))
+        delay = 0.2
+
+        async def slow_to_deliver(scope, receive, send):
+            async def delayed(event):
+                if event["type"] == "http.response.body" and not event.get("more_body"):
+                    await asyncio.sleep(delay)
+                await send(event)
+
+            # only the message: the card the client reads first is not a turn
+            slow = scope["type"] == "http" and scope["method"] == "POST"
+            await app(scope, receive, delayed if slow else send)
+
+        async def scenario():
+            client = await a2a_client(slow_to_deliver, TransportProtocol.JSONRPC)
+            assert [e async for e in client.send_message(a2a_message("hi"))]
+
+        asyncio.run(scenario())
+        found = samples(TestClient(app), name)
+        assert found["_count"] == 1
+        assert found["_sum"] >= delay
+
     def test_the_agent_card_is_not_a_turn(self):
         app, name = build(a2a=A2AConfig(task_store="memory"))
         client = TestClient(app)
@@ -305,49 +331,105 @@ class TestBuckets:
 
 
 @pytest.fixture
-def kserve_histogram(monkeypatch):
-    """KServe's histogram as `import kserve` leaves it: in the default registry, by this name."""
-    histogram = prometheus_client.Histogram(
-        "request_predict_seconds", "predict request latency", ["model_name"]
-    )
-    module = types.ModuleType("kserve.metrics")
-    module.PREDICT_HIST_TIME = histogram
-    monkeypatch.setitem(sys.modules, "kserve.metrics", module)
-    yield histogram
-    prometheus_client.REGISTRY.unregister(histogram)
+def load_kserve(monkeypatch):
+    """Does what `import kserve` does to the registry, when the test calls it.
+
+    KServe's histogram is a prometheus_client one of this name, created in the
+    default registry as `kserve.metrics` is imported.
+    """
+    loaded = []
+
+    def load():
+        histogram = prometheus_client.Histogram(
+            "request_predict_seconds", "predict request latency", ["model_name"]
+        )
+        module = types.ModuleType("kserve.metrics")
+        module.PREDICT_HIST_TIME = histogram
+        monkeypatch.setitem(sys.modules, "kserve.metrics", module)
+        loaded.append(histogram)
+        return histogram
+
+    yield load
+    for histogram in loaded:
+        # the agent's collector may have taken it out, to publish it itself
+        with contextlib.suppress(KeyError):
+            prometheus_client.REGISTRY.unregister(histogram)
+
+
+def families(text):
+    """How often the exposition declares the shared family, and its samples without their values."""
+    declared = text.count("# TYPE request_predict_seconds histogram")
+    lines = [
+        line.rsplit(" ", 1)[0]
+        for line in text.splitlines()
+        if line.startswith("request_predict_seconds")
+    ]
+    return declared, lines
 
 
 class TestWithKServeLoaded:
     """One process, two publishers of `request_predict_seconds`: the family has one owner."""
 
-    def test_kserve_loads_after_the_agent_without_a_duplicate(self, kserve_histogram):
-        # the fixture registered KServe's histogram after this module's
-        # collector: a collector that claimed the name would have refused it
+    def test_kserve_loads_after_the_agent_without_a_duplicate(self, load_kserve):
         app, name = build()
+        # a collector that claimed the name would make this raise, as it would
+        # make `import kserve` raise in the agent's code
+        load_kserve()
         assert count(TestClient(app), name) == 0
 
-    def test_the_exposition_holds_the_family_once(self, kserve_histogram):
+    def test_the_exposition_holds_the_family_once(self, load_kserve):
+        kserve = load_kserve()
         app, name = build()
         client = TestClient(app)
-        kserve_histogram.labels("a-model").observe(0.1)
+        kserve.labels("a-model").observe(0.1)
         client.post("/v1/chat", json=message())
         client.post("/v1/chat", json=message())
 
         text = client.get("/metrics").text
-        assert text.count("# TYPE request_predict_seconds histogram") == 1
+        declared, lines = families(text)
+        assert declared == 1
         assert text.count("# HELP request_predict_seconds ") == 1
-        lines = [
-            line.rsplit(" ", 1)[0]
-            for line in text.splitlines()
-            if line.startswith("request_predict_seconds")
-        ]
         assert len(lines) == len(set(lines)), "a sample is published twice"
-        # both the model's and the agent's series, each counted where it belongs
+        # both the model's and the agent's series, each with its own count
         assert count(client, "a-model") == 1
         assert count(client, name) == 2
-        # and the agent's own histogram is untouched by who owns the shared one
         agent = samples(client, name, request_metrics.AGENT_REQUEST_SECONDS)
         assert agent["_count"] == 2
+
+    def test_turns_served_before_kserve_loads_stay_counted(self, load_kserve):
+        app, name = build()
+        client = TestClient(app)
+        client.post("/v1/chat", json=message())
+        client.post("/v1/chat", json=message())
+        assert count(client, name) == 2
+
+        kserve = load_kserve()
+        # the series neither disappears nor starts again
+        assert count(client, name) == 2
+        client.post("/v1/chat", json=message())
+        kserve.labels("a-model").observe(0.1)
+
+        text = client.get("/metrics").text
+        declared, lines = families(text)
+        assert declared == 1
+        assert len(lines) == len(set(lines)), "a sample is published twice"
+        assert count(client, name) == 3
+        assert count(client, "a-model") == 1
+        agent = samples(client, name, request_metrics.AGENT_REQUEST_SECONDS)
+        assert agent["_count"] == 3
+
+    def test_any_exposition_of_the_registry_holds_the_family_once(self, load_kserve):
+        # not only the agent's route: whatever else serves the registry
+        app, name = build()
+        TestClient(app).post("/v1/chat", json=message())
+        kserve = load_kserve()
+        kserve.labels("a-model").observe(0.1)
+        TestClient(app).get("/metrics")
+
+        text = prometheus_client.generate_latest(prometheus_client.REGISTRY).decode()
+        declared, lines = families(text)
+        assert declared == 1
+        assert len(lines) == len(set(lines))
 
     def test_without_kserve_the_agent_owns_the_family(self):
         app, name = build()

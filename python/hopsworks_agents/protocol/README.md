@@ -743,8 +743,9 @@ deployment the route answers `503 platform_unavailable`.
 - `GET /metrics` — the Prometheus registry of the process, served when
   `prometheus_client` is installed (the agent image has it).
   Every turn (`POST /v1/chat`, `POST /v1/run`, an A2A message over any binding,
-  gRPC included) is timed to the end of its reply or of its stream; reading or
-  cancelling an A2A task is not a turn.
+  gRPC included) is timed to the end of its reply or of its stream, which over
+  HTTP is the last byte sent; reading or cancelling an A2A task is not a turn,
+  and neither is a lost task run again on another replica.
   The time goes into two histograms, both labelled `model_name` with the
   deployment's name:
   - `request_predict_seconds`, the histogram a model deployment's predictor

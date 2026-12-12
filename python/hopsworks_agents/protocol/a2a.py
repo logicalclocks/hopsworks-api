@@ -419,17 +419,26 @@ class _BoundedTaskStore(TaskStore):
 
 
 class _TimedRequestHandler(DefaultRequestHandlerV2):
-    """The request handler, timing every message into the agent's request metrics.
+    """The request handler, counting every message into the agent's request metrics.
 
     Here rather than at the HTTP routes because this is the one place every binding passes: on the JSON-RPC route a message and a task read share a path, and gRPC is another server altogether.
-    A message is timed to its reply, or to the end of its stream; reading, cancelling or subscribing to a task is not a turn and is not counted.
+    A message that arrived over HTTP is marked for the request's own timer, which stops when the reply has been sent; one that arrived another way is timed here, to its reply or to the end of its stream.
+    Reading, cancelling or subscribing to a task is not a turn, and neither is running a lost task again: its caller sent one message, which the replica that lost it counted.
     """
 
     def __init__(self, model_name: str, **kwargs: Any):
         super().__init__(**kwargs)
         self._model_name = model_name
 
+    @staticmethod
+    def _timed_here(context: ServerCallContext) -> bool:
+        if RETRY_STATE_KEY in (context.state or {}):
+            return False
+        return not request_metrics._mark_turn()
+
     async def on_message_send(self, params: Any, context: ServerCallContext) -> Any:
+        if not self._timed_here(context):
+            return await super().on_message_send(params, context)
         started = time.perf_counter()
         try:
             return await super().on_message_send(params, context)
@@ -439,12 +448,16 @@ class _TimedRequestHandler(DefaultRequestHandlerV2):
     async def on_message_send_stream(
         self, params: Any, context: ServerCallContext
     ) -> AsyncIterator[Any]:
+        timed = self._timed_here(context)
         started = time.perf_counter()
         try:
             async for event in super().on_message_send_stream(params, context):
                 yield event
         finally:
-            request_metrics._observe(self._model_name, time.perf_counter() - started)
+            if timed:
+                request_metrics._observe(
+                    self._model_name, time.perf_counter() - started
+                )
 
 
 class A2AServer:
