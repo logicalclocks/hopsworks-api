@@ -560,7 +560,8 @@ def top_k_categorical_binner(
             return pd.NA
         return value if value in frequent_categories else other_label
 
-    return feature.map(map_category)
+    # as objects: a nullable integer column with a null hands `map` floats, which round above 2^53
+    return feature.astype(object).map(map_category)
 
 
 # region Imputation
@@ -662,7 +663,7 @@ def impute_mode(
         return feature.astype(str).where(feature.notna(), other=pd.NA)
     sorted_hist = sorted(histogram, key=lambda x: x["count"], reverse=True)
     mode_value = str(sorted_hist[0]["value"])
-    return feature.where(feature.notna(), other=mode_value)
+    return feature.astype(object).where(feature.notna(), other=mode_value)
 
 
 @public
@@ -694,4 +695,4 @@ def impute_category(
     """
     ctx = context or {}
     sentinel = str(ctx.get("value", constants.TRANSFORMATIONS.MISSING))
-    return feature.where(feature.notna(), other=sentinel)
+    return feature.astype(object).where(feature.notna(), other=sentinel)

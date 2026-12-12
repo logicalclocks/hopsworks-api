@@ -78,6 +78,10 @@ Hints:
   back from `hops td list <fv>` rather than hardcoding `1`.
 - `get_train_test_split` returns `(X_train, X_test, y_train, y_test)`; `y` is
   empty when the FV declares no label.
+- A bigint column that holds a null and a value above 2^53 comes back as nullable
+  `Int64` in the pandas frames, with a warning naming it, so that it stays exact.
+  Before numpy code on the frame, or instead of a `numpy` return type, cast the
+  column: `.astype("float64")` gives the rounded floats.
 - Model-dependent transformations (MDTs) declared on the FV are applied
   automatically to the returned frames, using statistics stored with the
   training dataset. The same MDTs run at inference time, so training and
