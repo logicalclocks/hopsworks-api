@@ -109,7 +109,7 @@ Shopify (`--crm-type SHOPIFY --shop-url https://<shop>.myshopify.com`) takes
 run then mints a token valid 24 h from issuance, so a run (queue time included)
 must finish within that.
 
-Zendesk (`--crm-type ZENDESK --subdomain <subdomain>`, the `<subdomain>` of `<subdomain>.zendesk.com`) takes an API token as `--api-key` with the `--email` of the agent it belongs to (`--auth-method API_TOKEN`, the default).
+Zendesk (`--crm-type ZENDESK --subdomain <subdomain>`, the `<subdomain>` of `<subdomain>.zendesk.com`) takes an API token as `--api-key` with the `--email` of the agent to authenticate as (`--auth-method API_TOKEN`, the default).
 With `--auth-method OAUTH_TOKEN`, `--api-key` is an OAuth access token and `--email` is refused.
 
 ServiceNow (`--crm-type SERVICENOW --instance dev12345`, or a host, or `https://` and the host without a path) takes `--auth-method BASIC` (the default: `--user`, `--password`), `OAUTH_CLIENT_CREDENTIALS` (`--client-id`, `--client-secret`), `OAUTH_PASSWORD` (all four) or `API_KEY` (`--api-key`).

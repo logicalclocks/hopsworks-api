@@ -1671,7 +1671,7 @@ _SPECS: dict[str, _Spec] = {
             _Opt(
                 "--email",
                 "email",
-                "Email of the agent the API token belongs to, for ZENDESK with --auth-method API_TOKEN.",
+                "Email of the agent to authenticate as, for ZENDESK with --auth-method API_TOKEN.",
             ),
             _Opt(
                 "--instance",

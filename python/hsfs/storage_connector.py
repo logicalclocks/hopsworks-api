@@ -6069,7 +6069,7 @@ class CRMAndAnalyticsConnector(StorageConnector):
 
     @property
     def email(self) -> str | None:
-        """Email of the agent the API token belongs to, for Zendesk's `API_TOKEN` auth method."""
+        """Email of the agent to authenticate as, for Zendesk's `API_TOKEN` auth method."""
         return self._email
 
     @property
