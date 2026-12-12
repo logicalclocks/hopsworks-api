@@ -474,9 +474,34 @@ class MonitoringWindowConfigEngine:
                 # The append replaces each feature's statistics whole, so the ones the
                 # row already has are computed again too, or another configuration
                 # sharing the row would lose them.
+                upgraded_statistics = reused_statistics
+                keeps_correlations = self._union_statistics(
+                    requested_statistics, reused_statistics
+                )["correlations"]
+                if feature_names and keeps_correlations:
+                    # The lookup returns the requested features only, but their
+                    # correlations reach the other features profiled with them.
+                    # Those are profiled again with them, or each requested feature
+                    # would be left correlated with the requested ones alone.
+                    whole_row = self._statistics_engine._get_by_time_window(
+                        metadata_instance=entity,
+                        row_percentage=monitoring_window_config.row_percentage,
+                        with_content="content",
+                        **window,
+                    )
+                    correlated_statistics = [
+                        fds
+                        for fds in whole_row.feature_descriptive_statistics or []
+                        if fds.feature_name not in feature_names
+                        and "correlations" in (fds.extended_statistics or {})
+                    ]
+                    upgraded_statistics = reused_statistics + correlated_statistics
+                    missing_feature_names = feature_names + [
+                        fds.feature_name for fds in correlated_statistics
+                    ]
                 upgrade_profile_flags = {
                     **(profile_flags or {}),
-                    **self._union_statistics(requested_statistics, reused_statistics),
+                    **self._union_statistics(requested_statistics, upgraded_statistics),
                 }
                 reused_statistics = []
                 registered_stats = None

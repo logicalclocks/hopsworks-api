@@ -1964,6 +1964,51 @@ class TestStatisticsUpgrade:
         assert compute_kwargs["histogram_bins"] == 30
         assert "mergeable_state" not in compute_kwargs
 
+    def test_the_features_correlated_with_the_requested_ones_are_profiled_with_them(
+        self, mocker
+    ):
+        mocker.patch("hsfs.engine._get_type", return_value="spark")
+        correlations = {"correlations": [{"column": "amount"}, {"column": "age"}]}
+        requested = self._row(
+            FeatureDescriptiveStatistics(
+                feature_name="amount",
+                feature_type="Integral",
+                extended_statistics=correlations,
+            ),
+        )
+        whole_row = self._row(
+            requested.feature_descriptive_statistics[0],
+            FeatureDescriptiveStatistics(
+                feature_name="age",
+                feature_type="Integral",
+                extended_statistics={**correlations, "kll": {}},
+            ),
+            FeatureDescriptiveStatistics(feature_name="city", feature_type="String"),
+        )
+        engine, stats_engine_mock, fetch, _ = self._engine(
+            mocker, None, self._profiled_row()
+        )
+        stats_engine_mock._get_by_time_window.side_effect = [requested, whole_row]
+
+        result = engine._run_single_window_monitoring(
+            entity=_make_hudi_fg(),
+            monitoring_window_config=_make_rolling_window_config(),
+            feature_names=["amount"],
+            profile_flags={"histograms": True},
+        )
+
+        whole_row_read = stats_engine_mock._get_by_time_window.call_args_list[1].kwargs
+        assert "feature_names" not in whole_row_read
+        assert whole_row_read["with_content"] == "content"
+        assert fetch.call_args.kwargs["feature_names"] == ["amount", "age"]
+        compute_kwargs = (
+            stats_engine_mock._compute_and_save_monitoring_statistics.call_args.kwargs
+        )
+        assert compute_kwargs["feature_name"] == ["amount", "age"]
+        assert compute_kwargs["correlations"] is True
+        assert compute_kwargs["kll"] is True
+        assert [fds.feature_name for fds in result] == ["amount"]
+
     def test_kll_is_not_merged_into_a_row_lacking_it(self, mocker):
         # The incremental path would otherwise apply: it is on for KLL alone.
         mocker.patch("hsfs.engine._get_type", return_value="spark")
