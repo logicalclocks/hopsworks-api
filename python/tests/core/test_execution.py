@@ -70,6 +70,7 @@ class TestExecution:
     def test_app_url_when_running_with_monitoring(self, mocker):
         mock_client = mocker.patch("hopsworks_common.client._get_instance")
         mock_client.return_value._base_url = "https://myhost:443"
+        mock_client.return_value._replace_public_host.side_effect = lambda url: url
 
         ex = Execution(
             state="RUNNING",
@@ -82,6 +83,7 @@ class TestExecution:
     def test_app_url_when_running_with_prefixed_monitoring_path(self, mocker):
         mock_client = mocker.patch("hopsworks_common.client._get_instance")
         mock_client.return_value._base_url = "https://myhost:443"
+        mock_client.return_value._replace_public_host.side_effect = lambda url: url
 
         ex = Execution(
             state="RUNNING",
@@ -121,6 +123,7 @@ class TestExecution:
     def test_app_url_strips_trailing_slash_from_base_url(self, mocker):
         mock_client = mocker.patch("hopsworks_common.client._get_instance")
         mock_client.return_value._base_url = "https://myhost:443/"
+        mock_client.return_value._replace_public_host.side_effect = lambda url: url
 
         ex = Execution(
             state="RUNNING",

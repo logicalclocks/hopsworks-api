@@ -293,14 +293,7 @@ class Execution:
             and isinstance(self._monitoring, dict)
             and self._monitoring.get("appUrl")
         ):
-            _client = client._get_instance()
-            base_url = _client._base_url.rstrip("/")
-            app_url = str(self._monitoring["appUrl"]).lstrip("/")
-            if app_url.startswith(("http://", "https://")):
-                return app_url
-            if app_url.startswith("hopsworks-api/"):
-                return base_url + "/" + app_url
-            return base_url + "/hopsworks-api/" + app_url
+            return util._get_app_proxy_url(str(self._monitoring["appUrl"]))
         return None
 
     @public

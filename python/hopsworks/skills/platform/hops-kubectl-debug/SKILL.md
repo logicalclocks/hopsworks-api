@@ -33,7 +33,7 @@ hops deployment logs <deployment> --tail 100
 hops agent logs <agent> --tail 100
 ```
 
-For a running app, `hops app logs` directs you to the live logs in the Hopsworks UI.
+For a running app, `hops app logs` prints the last 1000 lines of its pod's log.
 
 ## Smoke test
 

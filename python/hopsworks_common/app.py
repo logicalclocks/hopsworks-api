@@ -24,11 +24,14 @@ import urllib.parse
 import humps
 from hopsworks_apigen import public
 from hopsworks_common import client, usage, util
-from hopsworks_common.client.exceptions import JobExecutionException
+from hopsworks_common.client.exceptions import JobExecutionException, RestAPIError
 from hopsworks_common.core import app_api
 
 
 _logger = logging.getLogger(__name__)
+
+# The backend's refusal to read the archived log files of an execution that has not stopped.
+_EXECUTION_STILL_RUNNING_ERROR_CODE = 130010
 
 SERVING_POLL_INTERVAL = 3.0
 SERVING_TIMEOUT = 600.0
@@ -46,6 +49,9 @@ _FAILED_STATES = frozenset(
         "SUBMISSION_FAILED",
     }
 )
+
+# Every state an app's execution ends in (JobState.isFinalState()), and the app's own STOPPED.
+_FINAL_STATES = _FAILED_STATES | {"FINISHED", "COMPLETED", "SUCCEEDED", "STOPPED"}
 
 
 @public("hopsworks.app.App")
@@ -207,14 +213,7 @@ class App:
             ```
         """
         if (self._serving or self._state == "IDLE") and self._app_url:
-            _client = client._get_instance()
-            base_url = _client._base_url.rstrip("/")
-            app_url = self._app_url.lstrip("/")
-            if app_url.startswith(("http://", "https://")):
-                return app_url
-            if app_url.startswith("hopsworks-api/"):
-                return base_url + "/" + app_url
-            return base_url + "/hopsworks-api/" + app_url
+            return util._get_app_proxy_url(self._app_url)
         return None
 
     @public
@@ -702,23 +701,66 @@ class App:
     @public
     @usage._method_logger
     def get_logs(self) -> dict[str, str]:
-        """Get stdout and stderr logs for the latest app execution.
+        """Get the logs of the latest app execution.
+
+        While the app is running, this reads the log of its pod, as the live log view of the Hopsworks UI does: the last 1000 lines, with stdout and stderr interleaved as the container wrote them, returned under `stdout`.
+        Once the app has stopped, it returns the stdout and stderr files archived for the execution.
+        The app is read again from Hopsworks first, so the logs are those of its latest execution in its current state, whenever this object was fetched.
+
+        Example:
+            ```python
+            app = project.get_app_api().get_app("my_dashboard")
+            app.redeploy()
+            print(app.get_logs()["stdout"])
+            ```
 
         Returns:
-            Dictionary with ``stdout`` and ``stderr`` log content.
+            Dictionary with `stdout` and `stderr` log content.
+            Both are empty while the app has no pod yet, as when it is starting or scaled to zero.
 
         Raises:
-            hopsworks.client.exceptions.JobExecutionException: If the app has no execution.
+            hopsworks.client.exceptions.JobExecutionException: If the app no longer exists or has no execution, or it is running and the log of its pod cannot be read.
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when retrieving logs.
         """
-        if not self._execution_id:
+        # Whatever this object last saw: the app may have been started, stopped or restarted since.
+        # One reading of it serves the whole call, also when another call refreshes this object meanwhile.
+        current = self._read_again()
+        self._update_from(current)
+        state, execution_id = current._state, current._execution_id
+        if not execution_id:
             raise JobExecutionException(
                 f"Cannot get logs for app {self._name!r}: no execution is available."
             )
+        if state in _FINAL_STATES:
+            # Not the pod: it outlives the execution while it terminates, and holds one stream.
+            return self._get_archived_logs(execution_id)
 
-        stdout = self._app_api._get_log(self._name, self._execution_id, "out") or {}
-        stderr = self._app_api._get_log(self._name, self._execution_id, "err") or {}
+        pod_log = self._app_api._get_pod_log(self._name, execution_id)
+        if pod_log.available:
+            return {"stdout": pod_log.log or "", "stderr": ""}
+        if pod_log.status == "WAITING_FOR_POD":
+            _logger.info(
+                "No logs to read for app %s yet: %s",
+                self._name,
+                pod_log.message or "waiting for its pod to start.",
+            )
+            return {"stdout": "", "stderr": ""}
 
+        try:
+            # The execution may have ended since its state was read.
+            return self._get_archived_logs(execution_id)
+        except RestAPIError as e:
+            if str(e.error_code) != str(_EXECUTION_STILL_RUNNING_ERROR_CODE):
+                raise
+        raise JobExecutionException(
+            f"Cannot read the logs of running app {self._name!r} from its pod: "
+            f"{pod_log.message or pod_log.status}"
+        )
+
+    def _get_archived_logs(self, execution_id: int) -> dict[str, str]:
+        """The stdout and stderr files archived for one execution of the app, which exist once it has stopped."""
+        stdout = self._app_api._get_log(self._name, execution_id, "out") or {}
+        stderr = self._app_api._get_log(self._name, execution_id, "err") or {}
         return {
             "stdout": stdout.get("log") or "",
             "stderr": stderr.get("log") or "",
@@ -738,7 +780,19 @@ class App:
 
     def _refresh(self) -> App:
         """Re-fetch app state from the backend."""
+        return self._update_from(self._read_again())
+
+    def _read_again(self) -> App:
+        """The app as the backend has it now, read into a new object."""
         updated = self._app_api.get_app(self._name)
+        if updated is None:
+            raise JobExecutionException(
+                f"App {self._name!r} does not exist anymore; it was deleted."
+            )
+        return updated
+
+    def _update_from(self, updated: App) -> App:
+        """Take the state of `updated`, another reading of this app."""
         self._state = updated._state
         self._final_status = updated._final_status
         self._serving = updated._serving

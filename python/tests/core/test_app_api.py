@@ -21,7 +21,9 @@ from unittest.mock import Mock
 
 import pytest
 from hopsworks_common.app import App
+from hopsworks_common.client.exceptions import JobExecutionException, RestAPIError
 from hopsworks_common.core.app_api import AppApi
+from hopsworks_common.core.execution_pod_log import ExecutionPodLog
 
 
 class TestAppApiCreate:
@@ -35,6 +37,7 @@ class TestAppApiCreate:
         client_mock._project_id = 119
         client_mock._project_name = "demo"
         client_mock._send_request.return_value = {}
+        client_mock._replace_public_host.side_effect = lambda url: url
         mocker.patch(
             "hopsworks_common.core.app_api.client._get_instance",
             return_value=client_mock,
@@ -369,6 +372,25 @@ class TestAppApiCreate:
             == "https://hopsworks.example.com/hopsworks-api/pythonapp/demo/dash/"
         )
 
+    def test_app_url_is_on_the_public_host(self, mock_client):
+        # Inside the cluster the client reaches the backend at a service address.
+        mock_client._base_url = "https://hopsworks.glassfish.service.consul:8182"
+        mock_client._replace_public_host.side_effect = lambda url: url._replace(
+            netloc="hopsworks.example.com"
+        )
+        a = App.from_response_json(
+            {
+                "name": "dash",
+                "state": "RUNNING",
+                "serving": True,
+                "appUrl": "pythonapp/demo/dash/",
+            }
+        )
+        assert (
+            a.app_url
+            == "https://hopsworks.example.com/hopsworks-api/pythonapp/demo/dash/"
+        )
+
     def test_running_but_not_serving_app_has_no_url(self, mock_client):
         mock_client._base_url = "https://hopsworks.example.com"
         a = App.from_response_json(
@@ -630,3 +652,149 @@ class TestAppApiCreateKinds:
     def test_unknown_kind_is_refused(self, mock_client, api):
         with pytest.raises(ValueError, match="Unknown app_kind"):
             api.create_app("web", app_path="Resources/app.py", app_kind="DJANGO")
+
+
+class TestAppGetLogs:
+    @pytest.fixture
+    def app(self):
+        a = App(name="dash", state="RUNNING", execution_id=7)
+        a._app_api = Mock()
+        a._app_api.get_app.return_value = App(
+            name="dash", state="RUNNING", execution_id=7
+        )
+        a._app_api._get_log.side_effect = lambda name, execution_id, log_type: {
+            "log": log_type + " file"
+        }
+        return a
+
+    def _pod_log(self, status, log="", message=None):
+        return ExecutionPodLog(
+            status=status, available=status == "AVAILABLE", log=log, message=message
+        )
+
+    def test_running_app_reads_its_pod(self, app):
+        app._app_api._get_pod_log.return_value = self._pod_log(
+            "AVAILABLE", log="listening on 8080\n"
+        )
+
+        assert app.get_logs() == {"stdout": "listening on 8080\n", "stderr": ""}
+        app._app_api._get_pod_log.assert_called_once_with("dash", 7)
+        app._app_api._get_log.assert_not_called()
+
+    def _now(self, app, state, execution_id=7):
+        """What Hopsworks answers for the app when it is read again."""
+        app._app_api.get_app.return_value = (
+            None
+            if state is None
+            else App(name="dash", state=state, execution_id=execution_id)
+        )
+
+    @pytest.mark.parametrize("cached", ["RUNNING", "KILLED"])
+    def test_stopped_app_reads_the_archived_files_and_not_its_pod(self, app, cached):
+        # A pod outlives its execution while it terminates, and would still answer.
+        app._state = cached
+        self._now(app, "KILLED")
+        app._app_api._get_pod_log.return_value = self._pod_log("AVAILABLE", log="tail")
+
+        assert app.get_logs() == {"stdout": "out file", "stderr": "err file"}
+        app._app_api._get_pod_log.assert_not_called()
+        assert app.state == "KILLED"
+
+    def test_stopped_app_reads_its_archive_whatever_the_pod_endpoint_does(self, app):
+        self._now(app, "FAILED")
+        app._app_api._get_pod_log.side_effect = _rest_api_error(503)
+
+        assert app.get_logs() == {"stdout": "out file", "stderr": "err file"}
+
+    @pytest.mark.parametrize("cached", ["RUNNING", "KILLED"])
+    def test_restarted_app_reads_the_pod_of_its_new_execution(self, app, cached):
+        # Also from an object that saw the previous execution end.
+        app._state = cached
+        self._now(app, "RUNNING", execution_id=8)
+        app._app_api._get_pod_log.return_value = self._pod_log("AVAILABLE", log="new")
+
+        assert app.get_logs() == {"stdout": "new", "stderr": ""}
+        app._app_api._get_pod_log.assert_called_once_with("dash", 8)
+        app._app_api._get_log.assert_not_called()
+
+    def test_app_started_since_it_was_fetched_reads_its_pod(self, app):
+        app._state, app._execution_id = "STOPPED", None
+        self._now(app, "RUNNING", execution_id=8)
+        app._app_api._get_pod_log.return_value = self._pod_log("AVAILABLE", log="new")
+
+        assert app.get_logs() == {"stdout": "new", "stderr": ""}
+
+    def test_overlapping_reads_do_not_mix_two_executions(self, app):
+        # Another call refreshes the shared object between this call's two file reads.
+        self._now(app, "KILLED", execution_id=7)
+
+        def read(name, execution_id, log_type):
+            app._execution_id = 8
+            return {"log": f"{log_type} of {execution_id}"}
+
+        app._app_api._get_log.side_effect = read
+
+        assert app.get_logs() == {"stdout": "out of 7", "stderr": "err of 7"}
+
+    def test_app_deleted_since_it_was_fetched_is_named(self, app):
+        self._now(app, None)
+
+        with pytest.raises(JobExecutionException) as e_info:
+            app.get_logs()
+
+        assert "'dash' does not exist anymore" in str(e_info.value)
+
+    def test_app_without_a_pod_yet_has_empty_logs(self, app):
+        app._app_api._get_pod_log.return_value = self._pod_log(
+            "WAITING_FOR_POD", message="Waiting for pod to start."
+        )
+
+        assert app.get_logs() == {"stdout": "", "stderr": ""}
+        app._app_api._get_log.assert_not_called()
+
+    @pytest.mark.parametrize("status", ["LOGS_UNAVAILABLE", "MULTIPLE_ACTIVE_PODS"])
+    def test_running_app_with_an_unreadable_pod_says_why(self, app, status):
+        app._app_api._get_pod_log.return_value = self._pod_log(
+            status, message="Unable to read pod logs right now."
+        )
+        app._app_api._get_log.side_effect = _rest_api_error(130010)
+
+        with pytest.raises(JobExecutionException) as e_info:
+            app.get_logs()
+
+        assert "Unable to read pod logs right now." in str(e_info.value)
+
+    def test_app_that_ended_after_its_state_was_read_reads_the_archive(self, app):
+        app._app_api._get_pod_log.return_value = self._pod_log("LOGS_UNAVAILABLE")
+
+        assert app.get_logs() == {"stdout": "out file", "stderr": "err file"}
+
+    def test_a_refused_pod_read_of_a_running_app_is_raised(self, app):
+        app._app_api._get_pod_log.side_effect = _rest_api_error(403)
+
+        with pytest.raises(RestAPIError):
+            app.get_logs()
+
+    def test_other_errors_of_the_archived_files_are_raised(self, app):
+        app._app_api._get_pod_log.return_value = self._pod_log("LOGS_UNAVAILABLE")
+        app._app_api._get_log.side_effect = _rest_api_error(130009)
+
+        with pytest.raises(RestAPIError):
+            app.get_logs()
+
+    def test_app_without_an_execution_is_refused(self):
+        a = App(name="dash", state="STOPPED")
+        a._app_api = Mock()
+        a._app_api.get_app.return_value = App(name="dash", state="STOPPED")
+
+        with pytest.raises(JobExecutionException):
+            a.get_logs()
+
+
+def _rest_api_error(error_code):
+    response = Mock()
+    response.status_code = 400
+    response.reason = "Bad Request"
+    response.content = b""
+    response.json.return_value = {"errorCode": error_code, "errorMsg": "", "usrMsg": ""}
+    return RestAPIError("url", response)
