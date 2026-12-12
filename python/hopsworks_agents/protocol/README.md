@@ -8,6 +8,7 @@ Server helpers that make any Python agent chat-ready in the Hopsworks UI with a 
 | `POST /v1/run` | One AG-UI run: `RunAgentInput` in, AG-UI events out as server-sent events |
 | `POST /v1/chat` | The same turn as one JSON reply, for callers that do not stream |
 | `GET /health` | Liveness probe |
+| `GET /metrics` | Request rate and latency for Prometheus |
 | `GET /.well-known/agent-card.json`, `POST /a2a`, `/a2a/rest/...` | The A2A face of the same agent (see below) |
 | `POST /a2a/notifications` | Where an agent this one called posts that a task changed (see "Calling another agent") |
 
@@ -739,6 +740,15 @@ deployment the route answers `503 platform_unavailable`.
 - `GET /health` — liveness (process up).
 - `GET /ready` — readiness: a handler is registered and the memory backend (if
   configured) is reachable; `503` otherwise, with per-check detail.
+- `GET /metrics` — the Prometheus registry of the process, served when
+  `prometheus_client` is installed (the agent image has it).
+  Every turn request (`POST /v1/chat`, `POST /v1/run`, an A2A call or message)
+  is timed to the last byte of its reply into the histogram
+  `request_predict_seconds`, labelled `model_name` with the deployment's name.
+  It is the histogram a model deployment's predictor publishes, so the
+  "Requests" row of the deployment dashboard in Grafana shows an agent's
+  request rate and latency quantiles too.
+  The buckets run from 50 ms to 10 minutes.
 - With memory configured:
   - `GET /v1/conversations/{id}/messages` — the **human-facing transcript**,
     which is deliberately not what the model sees: once turns are folded they
