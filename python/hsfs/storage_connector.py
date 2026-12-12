@@ -6074,7 +6074,7 @@ class CRMAndAnalyticsConnector(StorageConnector):
 
     @property
     def instance(self) -> str | None:
-        """Instance name (`dev12345`), host or `https://` URL, for ServiceNow."""
+        """Instance name (`dev12345`), host, or `https://` and the host without a path, for ServiceNow."""
         return self._instance
 
     @property
@@ -6087,7 +6087,10 @@ class CRMAndAnalyticsConnector(StorageConnector):
 
     @property
     def channels(self) -> list[str] | None:
-        """Channel names or IDs to read, for Slack; none or empty reads every public channel the token can read."""
+        """Channel names or IDs whose messages are read, for Slack; none or empty reads every public channel the token can read.
+
+        The `channels` and `users` resources list every channel and user the token can see, whatever this selects.
+        """
         return self._channels
 
     def to_dict(self) -> dict[str, Any]:

@@ -1676,7 +1676,7 @@ _SPECS: dict[str, _Spec] = {
             _Opt(
                 "--instance",
                 "instance",
-                "Instance name (dev12345), host or https:// URL, for SERVICENOW.",
+                "Instance name (dev12345), host, or https:// and the host without a path, for SERVICENOW.",
             ),
             _Opt(
                 "--auth-method",
@@ -1693,7 +1693,7 @@ _SPECS: dict[str, _Spec] = {
             _Opt(
                 "--channels",
                 "channels",
-                "Comma-separated channel names or IDs, for SLACK. "
+                "Comma-separated channel names or IDs whose messages are read, for SLACK. "
                 "Left out, every public channel the token can read; "
                 "a bot token reads only the channels it was added to.",
                 kind="list",

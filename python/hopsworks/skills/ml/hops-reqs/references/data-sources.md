@@ -112,14 +112,14 @@ must finish within that.
 Zendesk (`--crm-type ZENDESK --subdomain <subdomain>`, the `<subdomain>` of `<subdomain>.zendesk.com`) takes an API token as `--api-key` with the `--email` of the agent it belongs to (`--auth-method API_TOKEN`, the default).
 With `--auth-method OAUTH_TOKEN`, `--api-key` is an OAuth access token and `--email` is refused.
 
-ServiceNow (`--crm-type SERVICENOW --instance dev12345`, or a host or an `https://` URL) takes `--auth-method BASIC` (the default: `--user`, `--password`), `OAUTH_CLIENT_CREDENTIALS` (`--client-id`, `--client-secret`), `OAUTH_PASSWORD` (all four) or `API_KEY` (`--api-key`).
+ServiceNow (`--crm-type SERVICENOW --instance dev12345`, or a host, or `https://` and the host without a path) takes `--auth-method BASIC` (the default: `--user`, `--password`), `OAUTH_CLIENT_CREDENTIALS` (`--client-id`, `--client-secret`), `OAUTH_PASSWORD` (all four) or `API_KEY` (`--api-key`).
 The options of the other methods are refused.
 Besides the tables it lists (`incident`, `change_request`, `sys_user` and others), it accepts a custom table by its name (lowercase letters, digits and underscores, such as `u_asset_audit`).
 
 Stripe (`--crm-type STRIPE`) takes a secret key, or a restricted key with read access, as `--api-key`.
 
-Slack (`--crm-type SLACK`) takes a token as `--api-key` and, optionally, `--channels general,C0123456789` (channel names or IDs).
-Left out, every public channel the token can read is loaded.
+Slack (`--crm-type SLACK`) takes a token as `--api-key` and, optionally, `--channels general,C0123456789` (channel names or IDs whose messages are loaded).
+Left out, the messages of every public channel the token can read are loaded; the `channels` and `users` resources always list everything the token can see.
 A bot token reads only the channels it was added to, so with a bot token name those channels.
 
 Zendesk, ServiceNow, Stripe and Slack load in full, like the other CRM sources: each run reads every selected resource from the start.
