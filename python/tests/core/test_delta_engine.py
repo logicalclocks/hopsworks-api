@@ -542,6 +542,41 @@ class TestDeltaEngine:
             "endingTimestamp": "y",
         }
 
+    def test_setup_delta_read_opts_cdf_user_end_keeps_the_start(self, mocker):
+        # the start is clamped to our end only, so a user end must not pull it back
+        _patch_client(mocker, is_external=False)
+        engine = DeltaEngine(1, "fs", _make_fg("hopsfs://nn:8020/p"), None, None)
+        mocker.patch.object(engine, "_delta_starting_version", return_value=3)
+
+        result = engine._setup_delta_read_opts(
+            self._cdf_alias(2050, 2100, end_version=2),
+            "hopsfs://nn:8020/p",
+            read_options={"endingVersion": 4},
+        )
+
+        assert result == {
+            "readChangeFeed": "true",
+            "startingVersion": 3,
+            "endingVersion": 4,
+        }
+
+    def test_setup_delta_read_opts_cdf_user_prefix_in_any_case(self, mocker):
+        _patch_client(mocker, is_external=False)
+        engine = DeltaEngine(1, "fs", _make_fg("hopsfs://nn:8020/p"), None, None)
+        mocker.patch.object(engine, "_delta_starting_version", return_value=1)
+
+        result = engine._setup_delta_read_opts(
+            self._cdf_alias(1000, 5000, end_version=4),
+            "hopsfs://nn:8020/p",
+            read_options={"DELTA.ENDINGTIMESTAMP": "y"},
+        )
+
+        assert result == {
+            "readChangeFeed": "true",
+            "startingVersion": 1,
+            "ENDINGTIMESTAMP": "y",
+        }
+
     def test_setup_delta_read_opts_cdf_user_bound_replaces_ours(self, mocker):
         _patch_client(mocker, is_external=False)
         engine = DeltaEngine(1, "fs", _make_fg("hopsfs://nn:8020/p"), None, None)

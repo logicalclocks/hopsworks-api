@@ -271,6 +271,23 @@ class DeltaEngine:
         read_options: dict[str, Any] | None = None,
     ):
         delta_options = {}
+        # delta read options do not have the "delta." prefix
+        user_options = {
+            (
+                key[len(self.DELTA_DOT_PREFIX) :]
+                if isinstance(key, str)
+                and key.lower().startswith(self.DELTA_DOT_PREFIX)
+                else key
+            ): value
+            for key, value in (read_options or {}).items()
+        }
+        # Spark option names are case-insensitive
+        user_names = {str(name).lower() for name in user_options}
+        user_bounds = [
+            bound
+            for bound in self._DELTA_CDF_BOUND_OPTIONS
+            if user_names & {option.lower() for option in bound}
+        ]
         pinned_version = getattr(delta_fg_alias, "left_feature_group_end_version", None)
         if (
             pinned_version is not None
@@ -324,8 +341,9 @@ class DeltaEngine:
                 start_version is not None
                 and end_version is not None
                 and start_version > end_version
+                and self._DELTA_CDF_BOUND_OPTIONS[1] not in user_bounds
             ):
-                # The start resolves past the end when the two clocks disagree on where it falls: a Spark commit's commitInfo timestamp can precede the start while its file time, the time recorded for it, follows it.
+                # The backend rejects a window without commits, so the start resolves past the end only when the two clocks disagree on where it falls: a Spark commit's commitInfo timestamp can precede the start while its file time, the time recorded for it, follows it.
                 # Delta rejects a start version past the end version; the end commit alone is the nearest range it accepts.
                 start_version = end_version
             delta_options = {"readChangeFeed": "true"}
@@ -342,23 +360,11 @@ class DeltaEngine:
                     util._get_delta_datestr_from_timestamp(end_ts)
                 )
 
-        if read_options:
-            # delta read options do not have the "delta." prefix
-            user_options = {
-                (
-                    key[len(self.DELTA_DOT_PREFIX) :]
-                    if isinstance(key, str) and key.startswith(self.DELTA_DOT_PREFIX)
-                    else key
-                ): value
-                for key, value in read_options.items()
-            }
-            # A bound the user sets replaces ours in either form, since Delta rejects a version and a timestamp for the same bound; Spark option names are case-insensitive.
-            user_names = {str(name).lower() for name in user_options}
-            for bound in self._DELTA_CDF_BOUND_OPTIONS:
-                if user_names & {option.lower() for option in bound}:
-                    for option in bound:
-                        delta_options.pop(option, None)
-            delta_options.update(user_options)
+        # A bound the user sets replaces ours in either form, since Delta rejects a version and a timestamp for the same bound.
+        for bound in user_bounds:
+            for option in bound:
+                delta_options.pop(option, None)
+        delta_options.update(user_options)
 
         _logger.debug(
             f"Delta read options for feature group {self._feature_group.name} v{self._feature_group.version}: {delta_options}"
