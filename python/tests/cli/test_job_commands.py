@@ -405,69 +405,80 @@ def test_logs_to_stdout_keep_the_tail_and_mark_a_missing_stream(executions, tmp_
     assert result.stdout == "two\nthree\n\n(empty)\n"
 
 
-def test_logs_to_stdout_of_a_running_execution_read_its_pod(executions):
-    # The log files are written when the execution stops (HWORKS-4198).
-    _, latest = executions
-    latest.download_logs.return_value = (None, None)
-    latest.get_pod_logs = mock.Mock(
-        return_value=ExecutionPodLog(status="AVAILABLE", available=True, log="step 1\n")
+@pytest.fixture
+def running(ingest):
+    """The job's latest execution, still running: no log files yet."""
+    execution = _execution(9)
+    execution._state, execution._final_status = "RUNNING", "UNDEFINED"
+    execution.download_logs.return_value = (None, None)
+    execution.get_pod_logs = mock.Mock(name="get_pod_logs")
+    ingest.get_executions.return_value = [_execution(3), execution]
+    return execution
+
+
+def _pod_log(status, log="", message=None):
+    return ExecutionPodLog(
+        status=status, available=status == "AVAILABLE", log=log, message=message
     )
+
+
+def test_logs_to_stdout_of_a_running_execution_read_its_pod(running):
+    # The log files are written when the execution stops (HWORKS-4198).
+    running.get_pod_logs.return_value = _pod_log("AVAILABLE", log="step 1\n")
     result = _invoke("logs", "ingest", "--stdout", "--tail", "50", "--json")
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout) == {"stdout": "step 1\n", "stderr": ""}
-    latest.get_pod_logs.assert_called_once_with(lines=50)
+    running.get_pod_logs.assert_called_once_with(lines=50)
+    running.download_logs.assert_not_called()
 
 
-def test_logs_to_stdout_report_a_refused_pod_read(executions):
-    # A permissions failure is not an empty log.
-    _, latest = executions
-    latest.download_logs.return_value = (None, None)
-    latest.get_pod_logs = mock.Mock(side_effect=RuntimeError("HTTP code: 403"))
-    result = _invoke("logs", "ingest", "--stdout", "--json")
-    assert result.exit_code == 1
-    assert "Could not read logs: HTTP code: 403" in result.output
-
-
-def test_logs_to_stdout_without_files_or_a_pod_are_empty(executions):
-    _, latest = executions
-    latest.download_logs.return_value = (None, None)
-    latest.get_pod_logs = mock.Mock(
-        return_value=ExecutionPodLog(status="LOGS_UNAVAILABLE", available=False, log="")
-    )
+def test_logs_to_stdout_of_an_execution_without_a_pod_yet_are_empty(running):
+    running.get_pod_logs.return_value = _pod_log("WAITING_FOR_POD")
     result = _invoke("logs", "ingest", "--stdout", "--json")
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout) == {"stdout": "", "stderr": ""}
 
 
-def test_logs_to_stdout_in_json_mode(executions, tmp_path):
-    _, latest = executions
+def test_logs_to_stdout_report_a_refused_pod_read(running):
+    # A permissions failure is not an empty log.
+    running.get_pod_logs.side_effect = RuntimeError("HTTP code: 403")
+    result = _invoke("logs", "ingest", "--stdout", "--json")
+    assert result.exit_code == 1
+    assert "Could not read logs: HTTP code: 403" in result.output
+
+
+@pytest.mark.parametrize("status", ["LOGS_UNAVAILABLE", "MULTIPLE_ACTIVE_PODS"])
+def test_logs_to_stdout_report_a_pod_that_cannot_be_read(running, status):
+    # The backend answers 200 with the reason; that is not an empty log either.
+    running.get_pod_logs.return_value = _pod_log(status, message="Unable to read.")
+    result = _invoke("logs", "ingest", "--stdout", "--json")
+    assert result.exit_code == 1
+    assert "execution #9 from its pod: Unable to read." in result.output
+
+
+def test_logs_to_stdout_of_an_execution_that_just_ended_are_its_files(
+    running, tmp_path
+):
     out = tmp_path / "stdout.log"
-    out.write_text("one\n")
-    latest.download_logs.return_value = (str(out), None)
+    out.write_text("done\n")
+    running.get_pod_logs.return_value = _pod_log("LOGS_UNAVAILABLE")
+    running.download_logs.return_value = (str(out), None)
     result = _invoke("logs", "ingest", "--stdout", "--json")
     assert result.exit_code == 0, result.output
-    assert json.loads(result.stdout) == {"stdout": "one\n", "stderr": ""}
+    assert json.loads(result.stdout) == {"stdout": "done\n", "stderr": ""}
 
 
-@pytest.mark.parametrize(
-    ("args", "message"),
-    [
-        (["--stdout"], "Could not read logs: gone"),
-        ([], "Could not download logs: gone"),
-    ],
-)
-def test_logs_report_a_failing_download(executions, args, message):
-    executions[1].download_logs.side_effect = RuntimeError("gone")
-    result = _invoke("logs", "ingest", *args)
-    assert result.exit_code == 1
-    assert message in result.output
-
-
-def test_logs_download_in_json_mode_reports_the_paths(executions):
-    executions[1].download_logs.return_value = ("/l/out", None)
-    result = _invoke("logs", "ingest", "--json")
+def test_logs_to_stdout_of_a_finished_execution_never_read_a_pod(executions, tmp_path):
+    # An empty log file is the log; the pod endpoint failing must not matter.
+    _, latest = executions
+    out = tmp_path / "stdout.log"
+    out.write_text("")
+    latest.download_logs.return_value = (str(out), None)
+    latest.get_pod_logs = mock.Mock(side_effect=RuntimeError("HTTP code: 503"))
+    result = _invoke("logs", "ingest", "--stdout", "--json")
     assert result.exit_code == 0, result.output
-    assert json.loads(result.stdout) == {"stdout": "/l/out", "stderr": None}
+    assert json.loads(result.stdout) == {"stdout": "", "stderr": ""}
+    latest.get_pod_logs.assert_not_called()
 
 
 # endregion

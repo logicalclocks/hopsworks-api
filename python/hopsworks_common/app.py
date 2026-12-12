@@ -50,8 +50,8 @@ _FAILED_STATES = frozenset(
     }
 )
 
-# Every state an execution ends in, the failures and the two clean ones.
-_FINAL_STATES = _FAILED_STATES | {"FINISHED", "STOPPED"}
+# Every state an app's execution ends in (JobState.isFinalState()), and the app's own STOPPED.
+_FINAL_STATES = _FAILED_STATES | {"FINISHED", "COMPLETED", "SUCCEEDED", "STOPPED"}
 
 
 @public("hopsworks.app.App")
@@ -705,7 +705,7 @@ class App:
 
         While the app is running, this reads the log of its pod, as the live log view of the Hopsworks UI does: the last 1000 lines, with stdout and stderr interleaved as the container wrote them, returned under `stdout`.
         Once the app has stopped, it returns the stdout and stderr files archived for the execution.
-        The state is read again from Hopsworks first, so an object fetched while the app was running gets the archived files once the app has stopped.
+        The app is read again from Hopsworks first, so the logs are those of its latest execution in its current state, whenever this object was fetched.
 
         Example:
             ```python
@@ -719,12 +719,11 @@ class App:
             Both are empty while the app has no pod yet, as when it is starting or scaled to zero.
 
         Raises:
-            hopsworks.client.exceptions.JobExecutionException: If the app has no execution, or it is running and the log of its pod cannot be read.
+            hopsworks.client.exceptions.JobExecutionException: If the app no longer exists or has no execution, or it is running and the log of its pod cannot be read.
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when retrieving logs.
         """
-        if self._state not in _FINAL_STATES:
-            # A final state stays final for its execution; any other may be out of date.
-            self._refresh()
+        # Whatever this object last saw: the app may have been started, stopped or restarted since.
+        self._refresh()
         if not self._execution_id:
             raise JobExecutionException(
                 f"Cannot get logs for app {self._name!r}: no execution is available."
@@ -779,6 +778,10 @@ class App:
     def _refresh(self) -> App:
         """Re-fetch app state from the backend."""
         updated = self._app_api.get_app(self._name)
+        if updated is None:
+            raise JobExecutionException(
+                f"App {self._name!r} does not exist anymore; it was deleted."
+            )
         self._state = updated._state
         self._final_status = updated._final_status
         self._serving = updated._serving

@@ -272,6 +272,9 @@ class TestApp:
 
         app = App(name="my_app", state="KILLED", execution_id=10)
         app._app_api = mock_api.return_value
+        mock_api.return_value.get_app.return_value = App(
+            name="my_app", state="KILLED", execution_id=10
+        )
 
         logs = app.get_logs()
 
@@ -293,6 +296,9 @@ class TestApp:
 
         app = App(name="my_app", state="KILLED", execution_id=10)
         app._app_api = mock_api.return_value
+        mock_api.return_value.get_app.return_value = App(
+            name="my_app", state="KILLED", execution_id=10
+        )
 
         assert app.get_logs() == {"stdout": "", "stderr": ""}
 
@@ -303,6 +309,9 @@ class TestApp:
 
         app = App(name="my_app", state="KILLED", execution_id=10)
         app._app_api = mock_api.return_value
+        mock_api.return_value.get_app.return_value = App(
+            name="my_app", state="KILLED", execution_id=10
+        )
 
         assert app.get_logs() == {"stdout": "", "stderr": ""}
 
@@ -313,6 +322,9 @@ class TestApp:
 
         app = App(name="my_app", state="KILLED", execution_id=10)
         app._app_api = mock_api.return_value
+        mock_api.return_value.get_app.return_value = App(
+            name="my_app", state="KILLED", execution_id=10
+        )
 
         assert app.get_logs() == {"stdout": "", "stderr": ""}
 
@@ -335,6 +347,8 @@ class TestApp:
         mocker.patch("hopsworks_common.client._get_instance")
 
         app = App(name="my_app", state="STOPPED", execution_id=None)
+        app._app_api = mocker.Mock()
+        app._app_api.get_app.return_value = App(name="my_app", state="STOPPED")
 
         with pytest.raises(exceptions.JobExecutionException) as e_info:
             app.get_logs()

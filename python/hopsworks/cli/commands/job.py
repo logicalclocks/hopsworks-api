@@ -646,7 +646,7 @@ def job_logs(
     ``--dir``, and prints the paths. Pass ``--stdout`` to print the content to the terminal
     instead, leaving no files behind. The files are written when the execution
     stops; for one that is still running, ``--stdout`` prints the log of its
-    pod, stdout and stderr interleaved.
+    pod, stdout and stderr interleaved, and fails when the pod cannot be read.
 
     Args:
         ctx: Click context.
@@ -667,19 +667,12 @@ def job_logs(
         target = matches[0]
 
     if to_stdout:
-        tmp = tempfile.mkdtemp(prefix="hops-joblogs-")
         try:
-            stdout_path, stderr_path = target.download_logs(path=tmp)
-            out, err = _read_log(stdout_path, tail), _read_log(stderr_path, tail)
+            out, err = _logs_to_print(target, tail)
+        except click.ClickException:
+            raise
         except Exception as exc:  # noqa: BLE001
             raise click.ClickException(f"Could not read logs: {exc}") from exc
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
-        if not out and not err:
-            try:
-                out = _running_pod_log(target, tail)
-            except Exception as exc:  # noqa: BLE001
-                raise click.ClickException(f"Could not read logs: {exc}") from exc
         if output.JSON_MODE:
             output.print_json({"stdout": out, "stderr": err})
             return
@@ -1015,18 +1008,64 @@ def job_describe(ctx: click.Context, name: str, description: str) -> None:
     output.success("✓ Updated description of %s", name)
 
 
-def _running_pod_log(execution: Any, tail: int | None) -> str:
-    """The log of a running execution's pod, or nothing when it has no pod to read.
+# The states an execution ends in (JobState.isFinalState()); its log files are written then.
+_FINAL_EXECUTION_STATES = frozenset(
+    {
+        "FINISHED",
+        "FAILED",
+        "KILLED",
+        "FRAMEWORK_FAILURE",
+        "APP_MASTER_START_FAILED",
+        "INITIALIZATION_FAILED",
+        "COMPLETED",
+        "SUBMISSION_FAILED",
+        "SUCCEEDED",
+    }
+)
 
-    The log files are written when the execution stops, so until then the pod
-    is the only place its output is: stdout and stderr interleaved, the last
-    1000 lines at most. A request the backend refuses is raised, not read as
-    an empty log.
+
+def _logs_to_print(execution: Any, tail: int | None) -> tuple[str, str]:
+    """The stdout and stderr of an execution: its log files once it has ended, its pod's log until then.
+
+    A running execution's output is only in its pod: stdout and stderr
+    interleaved, the last 1000 lines at most, given as stdout. An execution
+    whose pod has not started has no output yet. A pod that cannot be read is
+    an error with the backend's reason, not an empty log, unless the execution
+    ended meanwhile and left its files.
     """
+    state = (getattr(execution, "state", None) or "").upper()
+    if state in _FINAL_EXECUTION_STATES:
+        return _archived_logs(execution, tail)
+
     pod_log = execution.get_pod_logs(lines=tail if tail and tail > 0 else None)
-    if not getattr(pod_log, "available", False):
-        return ""
-    return getattr(pod_log, "log", None) or ""
+    if getattr(pod_log, "available", False):
+        return getattr(pod_log, "log", None) or "", ""
+    status = getattr(pod_log, "status", None)
+    if status == "WAITING_FOR_POD":
+        return "", ""
+    out, err = _archived_logs(execution, tail, missing_ok=False)
+    if out is None and err is None:
+        reason = getattr(pod_log, "message", None) or status
+        raise click.ClickException(
+            f"Could not read the logs of running execution "
+            f"#{getattr(execution, 'id', '?')} from its pod: {reason}"
+        )
+    return out or "", err or ""
+
+
+def _archived_logs(
+    execution: Any, tail: int | None, missing_ok: bool = True
+) -> tuple[str | None, str | None]:
+    """The content of an execution's log files; a missing file is empty, or `None` unless `missing_ok`."""
+    tmp = tempfile.mkdtemp(prefix="hops-joblogs-")
+    try:
+        paths = execution.download_logs(path=tmp)
+        return tuple(
+            None if not missing_ok and not path else _read_log(path, tail)
+            for path in paths
+        )
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def _read_log(path: str | None, tail: int | None) -> str:

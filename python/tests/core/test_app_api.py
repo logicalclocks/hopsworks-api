@@ -681,19 +681,19 @@ class TestAppGetLogs:
         app._app_api._get_pod_log.assert_called_once_with("dash", 7)
         app._app_api._get_log.assert_not_called()
 
-    def test_stopped_app_reads_the_archived_files_and_not_its_pod(self, app):
-        # A pod outlives its execution while it terminates, and would still answer.
-        app._state = "KILLED"
-        app._app_api._get_pod_log.return_value = self._pod_log("AVAILABLE", log="tail")
-
-        assert app.get_logs() == {"stdout": "out file", "stderr": "err file"}
-        app._app_api._get_pod_log.assert_not_called()
-        app._app_api.get_app.assert_not_called()
-
-    def test_app_stopped_since_it_was_fetched_reads_the_archived_files(self, app):
-        app._app_api.get_app.return_value = App(
-            name="dash", state="KILLED", execution_id=7
+    def _now(self, app, state, execution_id=7):
+        """What Hopsworks answers for the app when it is read again."""
+        app._app_api.get_app.return_value = (
+            None
+            if state is None
+            else App(name="dash", state=state, execution_id=execution_id)
         )
+
+    @pytest.mark.parametrize("cached", ["RUNNING", "KILLED"])
+    def test_stopped_app_reads_the_archived_files_and_not_its_pod(self, app, cached):
+        # A pod outlives its execution while it terminates, and would still answer.
+        app._state = cached
+        self._now(app, "KILLED")
         app._app_api._get_pod_log.return_value = self._pod_log("AVAILABLE", log="tail")
 
         assert app.get_logs() == {"stdout": "out file", "stderr": "err file"}
@@ -701,19 +701,36 @@ class TestAppGetLogs:
         assert app.state == "KILLED"
 
     def test_stopped_app_reads_its_archive_whatever_the_pod_endpoint_does(self, app):
-        app._state = "FAILED"
+        self._now(app, "FAILED")
         app._app_api._get_pod_log.side_effect = _rest_api_error(503)
 
         assert app.get_logs() == {"stdout": "out file", "stderr": "err file"}
 
-    def test_redeployed_app_reads_the_pod_of_its_new_execution(self, app):
-        app._app_api.get_app.return_value = App(
-            name="dash", state="RUNNING", execution_id=8
-        )
+    @pytest.mark.parametrize("cached", ["RUNNING", "KILLED"])
+    def test_restarted_app_reads_the_pod_of_its_new_execution(self, app, cached):
+        # Also from an object that saw the previous execution end.
+        app._state = cached
+        self._now(app, "RUNNING", execution_id=8)
         app._app_api._get_pod_log.return_value = self._pod_log("AVAILABLE", log="new")
 
         assert app.get_logs() == {"stdout": "new", "stderr": ""}
         app._app_api._get_pod_log.assert_called_once_with("dash", 8)
+        app._app_api._get_log.assert_not_called()
+
+    def test_app_started_since_it_was_fetched_reads_its_pod(self, app):
+        app._state, app._execution_id = "STOPPED", None
+        self._now(app, "RUNNING", execution_id=8)
+        app._app_api._get_pod_log.return_value = self._pod_log("AVAILABLE", log="new")
+
+        assert app.get_logs() == {"stdout": "new", "stderr": ""}
+
+    def test_app_deleted_since_it_was_fetched_is_named(self, app):
+        self._now(app, None)
+
+        with pytest.raises(JobExecutionException) as e_info:
+            app.get_logs()
+
+        assert "'dash' does not exist anymore" in str(e_info.value)
 
     def test_app_without_a_pod_yet_has_empty_logs(self, app):
         app._app_api._get_pod_log.return_value = self._pod_log(
@@ -755,6 +772,8 @@ class TestAppGetLogs:
 
     def test_app_without_an_execution_is_refused(self):
         a = App(name="dash", state="STOPPED")
+        a._app_api = Mock()
+        a._app_api.get_app.return_value = App(name="dash", state="STOPPED")
 
         with pytest.raises(JobExecutionException):
             a.get_logs()

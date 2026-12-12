@@ -374,7 +374,7 @@ def test_job_logs_stdout(mock_project):
         fd.write("warn: something\n")
     api = mock.MagicMock()
     job = mock.MagicMock()
-    execution = mock.MagicMock()
+    execution = mock.MagicMock(state="FINISHED")
     execution.download_logs.return_value = (out, err)
     job.get_executions.return_value = [execution]
     api.get_job.return_value = job
