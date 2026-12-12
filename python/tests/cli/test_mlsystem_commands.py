@@ -14,6 +14,7 @@ from click.testing import CliRunner
 from hopsworks.cli import health, session, system_doc, teardown
 from hopsworks.cli.commands import mlsystem
 from hopsworks.cli.main import cli
+from hopsworks_common import client
 from hopsworks_common.core import ml_system_api
 
 from tests.cli.helpers import invoke
@@ -245,6 +246,78 @@ def test_assets_another_system_names_are_listed_as_kept(
     assert done.exit_code == 0, done.output
     assert "kept app churn-app: churn-copy names it too" in done.output
     assert "app churn-app" not in deleted
+    assert removed == [7]
+
+
+def test_the_plan_says_when_a_data_source_is_kept(project, registry, home):
+    entries, removed = registry
+    doc = {"ingestion": {"sources": [{"name": "churn_crm", "reused": False}]}}
+    _system(home, "churn", doc, entries, 7)
+    asked = CliRunner().invoke(
+        cli, ["factory", "system", "delete", "7", "--assets"], input="n\n"
+    )
+    assert asked.exit_code == 1
+    assert "  data source churn_crm\n" in asked.output
+    assert "  a data source is kept if other feature groups use it\n" in asked.output
+    assert removed == []
+
+
+def test_a_data_source_stays_with_the_feature_group_the_same_delete_kept(
+    project, registry, home, monkeypatch
+):
+    entries, removed = registry
+    doc = {
+        "data": {"feature_group": "orders", "version": 1},
+        "ingestion": {"sources": [{"name": "churn_crm", "reused": False}]},
+    }
+    _system(home, "churn", doc, entries, 7)
+    group = mock.Mock(description="made by sales", version=1)
+    fs = project.get_feature_store.return_value
+    fs.id = 67
+    fs.get_feature_group.return_value = group
+    fs.get_feature_groups.return_value = [group]
+    answers = {
+        ("GET", "churn_crm"): {"id": 5},
+        ("GET", "featuregroups"): [
+            {
+                "name": "orders",
+                "version": 1,
+                "dataSource": {"storageConnector": {"id": 5}},
+            }
+        ],
+        ("DELETE", "churn_crm"): None,
+    }
+    sent = []
+
+    def send(method, path, **_):
+        sent.append((method, path[-1]))
+        return answers[(method, path[-1])]
+
+    monkeypatch.setattr(
+        client,
+        "_get_instance",
+        lambda: mock.Mock(_project_id=119, _send_request=send),
+    )
+    delete = teardown.Deleter.delete
+    checked = {"feature group", "data source"}
+    monkeypatch.setattr(
+        teardown.Deleter,
+        "delete",
+        lambda self, asset: delete(self, asset) if asset.kind in checked else "gone",
+    )
+    done = CliRunner().invoke(
+        cli, ["--json", "factory", "system", "delete", "7", "--assets", "--yes"]
+    )
+    assert ("DELETE", "churn_crm") not in sent
+    group.delete.assert_not_called()
+    assert done.exit_code == 0, done.output
+    outcomes = {s["step"]: s["outcome"] for s in json.loads(done.stdout)["steps"]}
+    assert (
+        "not created by churn" in outcomes["feature group orders v1 (if churn made it)"]
+    )
+    assert outcomes["data source churn_crm"] == (
+        "kept data source churn_crm: orders v1 uses it"
+    )
     assert removed == [7]
 
 

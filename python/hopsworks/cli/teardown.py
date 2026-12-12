@@ -1161,18 +1161,59 @@ class Deleter:
         return self._environment(asset)
 
     def _data_source(self, asset: Asset) -> str:
+        """Delete the data source unless a feature group is left on it, since Hopsworks deletes every feature group made from it with it."""
         from hopsworks_common.core import rest
 
         # A data source has no description to prove whose it is.
         if asset.owned_by:
             return f"kept {asset}: not created by {asset.owned_by}"
+        path = rest._project_path(
+            "featurestores", self.fs.id, "storageconnectors", asset.name
+        )
         try:
-            rest._send_request(
-                "DELETE",
-                rest._project_path(
-                    "featurestores", self.fs.id, "storageconnectors", asset.name
-                ),
+            connector_id = (rest._send_request("GET", path) or {}).get("id")
+        except Exception as exc:
+            if _missing(exc):
+                return "gone"
+            raise
+        try:
+            groups = rest._send_request(
+                "GET", rest._project_path("featurestores", self.fs.id, "featuregroups")
             )
+        except Exception as exc:  # noqa: BLE001 - an unread list keeps the source
+            return (
+                f"kept {asset}: could not list the feature groups made from it: {exc}"
+            )
+        if not isinstance(groups, list):
+            answer = groups or {}
+            groups = answer.get("items")
+            if groups is None:
+                if answer.get("count"):
+                    return f"kept {asset}: could not read the feature store's {answer['count']} feature groups"
+                groups = []
+        users, unread = [], []
+        for group in groups:
+            label = f"{group.get('name')} v{group.get('version')}"
+            source = group.get("dataSource")
+            # A feature group on no data source answers one without a connector.
+            connector = (
+                source.get("storageConnector") if isinstance(source, dict) else {}
+            )
+            if connector is None:
+                continue
+            used = connector.get("id") if isinstance(connector, dict) else None
+            if not isinstance(used, int) or not isinstance(connector_id, int):
+                unread.append(label)
+            elif used == connector_id:
+                users.append(label)
+        if users:
+            return f"kept {asset}: {', '.join(users)} use{'s' if len(users) == 1 else ''} it"
+        if unread:
+            return (
+                f"kept {asset}: could not read the data source of {', '.join(unread)}"
+            )
+        try:
+            rest._send_request("DELETE", path)
         except Exception as exc:
             if _missing(exc):
                 return "gone"

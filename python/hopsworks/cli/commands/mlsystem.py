@@ -895,6 +895,8 @@ def system_delete(
             deleter = teardown.Deleter(project, others)
             planned, kept = teardown.plan(doc, slug, others)
             notes = _authored(project, planned)
+            if any(a.kind == "data source" and not a.owned_by for a in planned):
+                notes.append("a data source is kept if other feature groups use it")
             if teardown.held_back(doc, slug, others):
                 waiting_on = teardown.unread(others)
             code_path = (entry.get("pathToCode") or "").rstrip("/")
