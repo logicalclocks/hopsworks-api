@@ -9,6 +9,8 @@ Registers automatically:
 - ``POST /v1/chat``                           — the same turn as one JSON reply,
   for callers that do not stream
 - ``GET  /health``                            — liveness probe
+- ``GET  /metrics``                           — request rate and latency for
+  Prometheus (see ``metrics``)
 
 Being a FastAPI subclass, it works anywhere a FastAPI app does (uvicorn,
 KServe/Knative on Hopsworks) and extra routes can be added the normal way.
@@ -21,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import os
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from datetime import datetime, timezone
@@ -34,6 +37,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from hopsworks_apigen import public
 
 from . import conventions
+from . import metrics as request_metrics
 from .agui import RunStream, _resume_answer, _to_chat_request
 from .context import HandlerContext, Interrupted, _question_fingerprint
 from .evaluation import RunVerifier, env_eval_mode, parse_baggage
@@ -338,6 +342,17 @@ class AgentApp(FastAPI):
                 allow_origins=["*"],
                 allow_methods=["*"],
                 allow_headers=["*"],
+            )
+
+        # Added last so it wraps the others: a turn is timed from its first
+        # byte to its last, refusals included.
+        self._serves_metrics = request_metrics._register()
+        # what the deployment is called, so the series of a model's predictor
+        # and an agent's are told apart the same way
+        self._metrics_name = os.environ.get("DEPLOYMENT_NAME") or name
+        if self._serves_metrics:
+            self.add_middleware(
+                request_metrics._RequestTimer, model_name=self._metrics_name
             )
 
         self._register_routes()
@@ -1416,6 +1431,13 @@ class AgentApp(FastAPI):
                 {"status": "ready" if ok else "not_ready", "checks": checks},
                 status_code=200 if ok else 503,
             )
+
+        if self._serves_metrics:
+            # Where the platform's Prometheus scrapes a deployment's pods.
+            @self.get("/metrics", include_in_schema=False)
+            async def prometheus_metrics() -> Response:
+                body, content_type = request_metrics._exposition()
+                return Response(body, media_type=content_type)
 
         @self.post("/v1/chat")
         async def chat_route(request: ChatRequest, raw: Request) -> JSONResponse:

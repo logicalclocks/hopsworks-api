@@ -132,6 +132,9 @@ POLYMORPHISM_FALLBACK_QUALNAMES: set[str] = {
     "_BoundedTaskStore.delete",
     # The request checks extend the SDK's ``SimpleRequestContextBuilder``.
     "_RequestChecks.build",
+    # The timed handler overrides two methods of the SDK's ``RequestHandler``.
+    "_TimedRequestHandler.on_message_send",
+    "_TimedRequestHandler.on_message_send_stream",
     # The spilling store implements the SDK's ``VersionedTaskStore``, and the
     # push sender its ``PushNotificationSender``.
     "_SpillingStore.save",
