@@ -644,7 +644,9 @@ def job_logs(
     By default this downloads ``stdout.log`` / ``stderr.log`` into a
     ``logs-job-<name>-exec-<id>_*`` directory in the working directory, or in
     ``--dir``, and prints the paths. Pass ``--stdout`` to print the content to the terminal
-    instead, leaving no files behind.
+    instead, leaving no files behind. The files are written when the execution
+    stops; for one that is still running, ``--stdout`` prints the log of its
+    pod, stdout and stderr interleaved.
 
     Args:
         ctx: Click context.
@@ -673,6 +675,8 @@ def job_logs(
             raise click.ClickException(f"Could not read logs: {exc}") from exc
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+        if not out and not err:
+            out = _running_pod_log(target, tail)
         if output.JSON_MODE:
             output.print_json({"stdout": out, "stderr": err})
             return
@@ -1006,6 +1010,22 @@ def job_describe(ctx: click.Context, name: str, description: str) -> None:
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Could not update description: {exc}") from exc
     output.success("✓ Updated description of %s", name)
+
+
+def _running_pod_log(execution: Any, tail: int | None) -> str:
+    """The log of a running execution's pod, or nothing when it cannot be read.
+
+    The log files are written when the execution stops, so until then the pod
+    is the only place its output is: stdout and stderr interleaved, the last
+    1000 lines at most.
+    """
+    try:
+        pod_log = execution.get_pod_logs(lines=tail if tail and tail > 0 else None)
+    except Exception:  # noqa: BLE001
+        return ""
+    if not getattr(pod_log, "available", False):
+        return ""
+    return getattr(pod_log, "log", None) or ""
 
 
 def _read_log(path: str | None, tail: int | None) -> str:

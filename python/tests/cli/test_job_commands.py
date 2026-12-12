@@ -11,6 +11,7 @@ from unittest import mock
 import pytest
 from click.testing import CliRunner
 from hopsworks.cli.main import cli
+from hopsworks_common.core.execution_pod_log import ExecutionPodLog
 from hopsworks_common.core.job_api import JobApi
 from hopsworks_common.execution import Execution
 from hopsworks_common.job import Job
@@ -402,6 +403,30 @@ def test_logs_to_stdout_keep_the_tail_and_mark_a_missing_stream(executions, tmp_
     result = _invoke("logs", "ingest", "--stdout", "--tail", "2")
     assert result.exit_code == 0, result.output
     assert result.stdout == "two\nthree\n\n(empty)\n"
+
+
+def test_logs_to_stdout_of_a_running_execution_read_its_pod(executions):
+    # The log files are written when the execution stops (HWORKS-4198).
+    _, latest = executions
+    latest.download_logs.return_value = (None, None)
+    latest.get_pod_logs = mock.Mock(
+        return_value=ExecutionPodLog(status="AVAILABLE", available=True, log="step 1\n")
+    )
+    result = _invoke("logs", "ingest", "--stdout", "--tail", "50", "--json")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {"stdout": "step 1\n", "stderr": ""}
+    latest.get_pod_logs.assert_called_once_with(lines=50)
+
+
+def test_logs_to_stdout_without_files_or_a_pod_are_empty(executions):
+    _, latest = executions
+    latest.download_logs.return_value = (None, None)
+    latest.get_pod_logs = mock.Mock(
+        return_value=ExecutionPodLog(status="LOGS_UNAVAILABLE", available=False, log="")
+    )
+    result = _invoke("logs", "ingest", "--stdout", "--json")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {"stdout": "", "stderr": ""}
 
 
 def test_logs_to_stdout_in_json_mode(executions, tmp_path):
