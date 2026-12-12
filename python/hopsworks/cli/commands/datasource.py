@@ -1600,7 +1600,7 @@ _SPECS: dict[str, _Spec] = {
                 "--api-key",
                 "apiKey",
                 "API key or token: for ZENDESK the API token or OAuth access token, "
-                "for STRIPE the secret key, for SLACK the bot token. "
+                "for STRIPE the secret key, for SLACK a bot or user token. "
                 "Required except for GOOGLE_ADS, GOOGLE_ANALYTICS and SHOPIFY, "
                 "and for SERVICENOW only with --auth-method API_KEY.",
                 secret=True,
