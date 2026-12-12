@@ -175,7 +175,8 @@ def test_custom_commands_wait_is_bounded(custom_env, mocker):
         env.run_custom_commands("Resources/setup.sh", timeout=7)
 
     assert clock[0] == 7
-    assert connection._send_request.call_count == 2
+    # The POST, then one poll after each sleep that leaves time: eleven of 0.5 s, then 0.55 and 0.605 s.
+    assert connection._send_request.call_count == 14
 
 
 def test_submission_time_is_deducted_from_polling_budget(custom_env, mocker):
