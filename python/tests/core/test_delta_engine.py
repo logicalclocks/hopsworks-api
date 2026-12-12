@@ -497,6 +497,51 @@ class TestDeltaEngine:
         }
         assert without_end == {"readChangeFeed": "true", "startingTimestamp": "t"}
 
+    def test_setup_delta_read_opts_cdf_resolves_each_bound_on_its_own(self, mocker):
+        _patch_client(mocker, is_external=False)
+        engine = DeltaEngine(1, "fs", _make_fg("hopsfs://nn:8020/p"), None, None)
+        mocker.patch("hsfs.util._get_delta_datestr_from_timestamp", return_value="t")
+        mocker.patch.object(engine, "_delta_resolve_version", return_value=None)
+        starting = mocker.patch.object(
+            engine, "_delta_starting_version", return_value=None
+        )
+
+        unresolved_start = engine._setup_delta_read_opts(
+            self._cdf_alias(1000, 5000, end_version=4), "hopsfs://nn:8020/p"
+        )
+        starting.return_value = 2
+        unresolved_end = engine._setup_delta_read_opts(
+            self._cdf_alias(1000, 5000), "hopsfs://nn:8020/p"
+        )
+
+        assert unresolved_start == {
+            "readChangeFeed": "true",
+            "startingTimestamp": "t",
+            "endingVersion": 4,
+        }
+        assert unresolved_end == {
+            "readChangeFeed": "true",
+            "startingVersion": 2,
+            "endingTimestamp": "t",
+        }
+
+    def test_setup_delta_read_opts_cdf_user_bounds_replace_both_of_ours(self, mocker):
+        _patch_client(mocker, is_external=False)
+        engine = DeltaEngine(1, "fs", _make_fg("hopsfs://nn:8020/p"), None, None)
+        mocker.patch.object(engine, "_delta_starting_version", return_value=1)
+
+        result = engine._setup_delta_read_opts(
+            self._cdf_alias(1000, 5000, end_version=4),
+            "hopsfs://nn:8020/p",
+            read_options={"startingVersion": 0, "delta.endingTimestamp": "y"},
+        )
+
+        assert result == {
+            "readChangeFeed": "true",
+            "startingVersion": 0,
+            "endingTimestamp": "y",
+        }
+
     def test_setup_delta_read_opts_cdf_user_bound_replaces_ours(self, mocker):
         _patch_client(mocker, is_external=False)
         engine = DeltaEngine(1, "fs", _make_fg("hopsfs://nn:8020/p"), None, None)

@@ -325,7 +325,7 @@ class DeltaEngine:
                 and end_version is not None
                 and start_version > end_version
             ):
-                # The backend found a commit in the window, so the clocks disagree on where the start falls: a Spark commit's commitInfo timestamp can precede the start while its file time, the time recorded for it, follows it.
+                # The start resolves past the end when the two clocks disagree on where it falls: a Spark commit's commitInfo timestamp can precede the start while its file time, the time recorded for it, follows it.
                 # Delta rejects a start version past the end version; the end commit alone is the nearest range it accepts.
                 start_version = end_version
             delta_options = {"readChangeFeed": "true"}
