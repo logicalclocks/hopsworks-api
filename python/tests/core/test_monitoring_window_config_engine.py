@@ -1810,13 +1810,19 @@ class TestIncrementalStatisticsHook:
     @pytest.mark.parametrize(
         ("profile_flags", "with_content"),
         [
-            ({"for_distribution_comparison": True}, "content"),
-            ({"for_distribution_comparison": False}, "descriptive"),
-            ({"kll": True}, "descriptive"),
+            (
+                {"histograms": True, "kll": True, "for_distribution_comparison": True},
+                "content",
+            ),
+            ({"histograms": True}, "content"),
+            ({"correlations": True}, "content"),
+            ({"kll": True}, "content"),
+            ({"exact_uniqueness": True}, "content"),
+            ({"histograms": False, "kll": False}, "descriptive"),
             (None, "descriptive"),
         ],
     )
-    def test_only_a_distribution_comparison_reads_the_extended_statistics(
+    def test_only_a_run_asking_for_more_than_descriptive_statistics_reads_the_extended_ones(
         self, mocker, profile_flags, with_content
     ):
         mocker.patch("hsfs.engine._get_type", return_value="spark")
@@ -1839,3 +1845,211 @@ class TestIncrementalStatisticsHook:
 
         lookup = stats_engine_mock._get_by_time_window.call_args.kwargs
         assert lookup["with_content"] == with_content
+
+
+class TestStatisticsUpgrade:
+    """A registered row computed without statistics the run asks for is profiled again."""
+
+    @staticmethod
+    def _engine(mocker, registered_row, computed_row=None):
+        engine = mwce.MonitoringWindowConfigEngine()
+        mocker.patch.object(engine, "_init_statistics_engine")
+        fetch = mocker.patch.object(engine, "_fetch_entity_data_in_monitoring_window")
+        incremental = MagicMock()
+        incremental._applies.return_value = True
+        mocker.patch.object(
+            engine, "_incremental_statistics_engine", return_value=incremental
+        )
+        stats_engine_mock = MagicMock()
+        stats_engine_mock._get_by_time_window.return_value = registered_row
+        stats_engine_mock._compute_and_save_monitoring_statistics.return_value = (
+            computed_row
+        )
+        engine._statistics_engine = stats_engine_mock
+        return engine, stats_engine_mock, fetch, incremental
+
+    @staticmethod
+    def _row(*fds):
+        row = MagicMock()
+        row.feature_descriptive_statistics = list(fds)
+        return row
+
+    @classmethod
+    def _profiled_row(cls):
+        return cls._row(
+            FeatureDescriptiveStatistics(feature_name="amount", count=10),
+            FeatureDescriptiveStatistics(feature_name="age", count=10),
+        )
+
+    @staticmethod
+    def _run(engine, entity, profile_flags):
+        return engine._run_single_window_monitoring(
+            entity=entity,
+            monitoring_window_config=_make_rolling_window_config(),
+            feature_names=["amount", "age"],
+            profile_flags=profile_flags,
+        )
+
+    @pytest.mark.parametrize("entity_factory", [_make_hudi_fg, _make_fv_entity])
+    def test_a_row_lacking_requested_histograms_is_profiled_again_for_every_feature(
+        self, mocker, entity_factory
+    ):
+        mocker.patch("hsfs.engine._get_type", return_value="spark")
+        registered = self._row(
+            FeatureDescriptiveStatistics(
+                feature_name="amount", feature_type="Integral"
+            ),
+            FeatureDescriptiveStatistics(
+                feature_name="age",
+                feature_type="Integral",
+                extended_statistics={"histogram": []},
+            ),
+        )
+        computed = self._row(
+            FeatureDescriptiveStatistics(
+                feature_name="amount",
+                feature_type="Integral",
+                count=10,
+                extended_statistics={"histogram": []},
+            ),
+            FeatureDescriptiveStatistics(
+                feature_name="age",
+                feature_type="Integral",
+                count=10,
+                extended_statistics={"histogram": []},
+            ),
+        )
+        engine, stats_engine_mock, fetch, incremental = self._engine(
+            mocker, registered, computed
+        )
+
+        result = self._run(engine, entity_factory(), {"histograms": True})
+
+        assert (
+            stats_engine_mock._get_by_time_window.call_args.kwargs["with_content"]
+            == "content"
+        )
+        assert fetch.call_args.kwargs["feature_names"] == ["amount", "age"]
+        compute_kwargs = (
+            stats_engine_mock._compute_and_save_monitoring_statistics.call_args.kwargs
+        )
+        assert compute_kwargs["feature_name"] == ["amount", "age"]
+        assert compute_kwargs["histograms"] is True
+        assert result == computed.feature_descriptive_statistics
+        incremental._compute.assert_not_called()
+
+    def test_the_profile_keeps_the_statistics_the_row_already_has(self, mocker):
+        mocker.patch("hsfs.engine._get_type", return_value="spark")
+        registered = self._row(
+            FeatureDescriptiveStatistics(
+                feature_name="amount",
+                feature_type="Integral",
+                uniqueness=0.5,
+                extended_statistics={"correlations": []},
+            ),
+        )
+        engine, stats_engine_mock, _, _ = self._engine(
+            mocker, registered, self._profiled_row()
+        )
+
+        self._run(engine, _make_hudi_fg(), {"histograms": True, "histogram_bins": 30})
+
+        compute_kwargs = (
+            stats_engine_mock._compute_and_save_monitoring_statistics.call_args.kwargs
+        )
+        assert compute_kwargs["histograms"] is True
+        assert compute_kwargs["correlations"] is True
+        assert compute_kwargs["exact_uniqueness"] is True
+        assert compute_kwargs["kll"] is False
+        assert compute_kwargs["histogram_bins"] == 30
+        assert "mergeable_state" not in compute_kwargs
+
+    def test_kll_is_not_merged_into_a_row_lacking_it(self, mocker):
+        # The incremental path would otherwise apply: it is on for KLL alone.
+        mocker.patch("hsfs.engine._get_type", return_value="spark")
+        registered = self._row(
+            FeatureDescriptiveStatistics(
+                feature_name="amount", feature_type="Integral", min=0, max=10
+            ),
+        )
+        engine, stats_engine_mock, _, incremental = self._engine(
+            mocker, registered, self._profiled_row()
+        )
+
+        self._run(engine, _make_hudi_fg(), {"kll": True})
+
+        incremental._compute.assert_not_called()
+        compute_kwargs = (
+            stats_engine_mock._compute_and_save_monitoring_statistics.call_args.kwargs
+        )
+        assert compute_kwargs["kll"] is True
+
+    def test_a_row_with_every_requested_statistic_is_reused(self, mocker):
+        mocker.patch("hsfs.engine._get_type", return_value="spark")
+        registered = self._row(
+            FeatureDescriptiveStatistics(
+                feature_name="amount",
+                feature_type="Integral",
+                extended_statistics={"histogram": []},
+            ),
+            FeatureDescriptiveStatistics(
+                feature_name="age",
+                feature_type="String",
+                extended_statistics={"histogram": []},
+            ),
+        )
+        engine, stats_engine_mock, fetch, _ = self._engine(mocker, registered)
+
+        result = self._run(engine, _make_hudi_fg(), {"histograms": True})
+
+        stats_engine_mock._compute_and_save_monitoring_statistics.assert_not_called()
+        fetch.assert_not_called()
+        assert result == registered.feature_descriptive_statistics
+
+    def test_kll_the_profiler_cannot_emit_does_not_profile_the_row_again(self, mocker):
+        # Both features hold no finite value, so a new profile would lack KLL too.
+        mocker.patch("hsfs.engine._get_type", return_value="spark")
+        registered = self._row(
+            FeatureDescriptiveStatistics(
+                feature_name="amount", feature_type="Integral"
+            ),
+            FeatureDescriptiveStatistics(
+                feature_name="age", feature_type="Fractional", min=1.0
+            ),
+        )
+        engine, stats_engine_mock, _, _ = self._engine(mocker, registered)
+
+        self._run(engine, _make_hudi_fg(), {"kll": True})
+
+        stats_engine_mock._compute_and_save_monitoring_statistics.assert_not_called()
+
+    def test_the_upgraded_row_is_reused_by_the_next_run(self, mocker):
+        mocker.patch("hsfs.engine._get_type", return_value="spark")
+        upgraded = self._row(
+            FeatureDescriptiveStatistics(
+                feature_name="amount",
+                feature_type="Integral",
+                extended_statistics={"histogram": []},
+            ),
+            FeatureDescriptiveStatistics(
+                feature_name="age",
+                feature_type="String",
+                extended_statistics={"histogram": []},
+            ),
+        )
+        engine, stats_engine_mock, _, _ = self._engine(
+            mocker,
+            self._row(
+                FeatureDescriptiveStatistics(
+                    feature_name="amount", feature_type="Integral"
+                ),
+                FeatureDescriptiveStatistics(feature_name="age", feature_type="String"),
+            ),
+            upgraded,
+        )
+
+        self._run(engine, _make_hudi_fg(), {"histograms": True})
+        stats_engine_mock._get_by_time_window.return_value = upgraded
+        self._run(engine, _make_hudi_fg(), {"histograms": True})
+
+        assert stats_engine_mock._compute_and_save_monitoring_statistics.call_count == 1
