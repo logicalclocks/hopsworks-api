@@ -341,20 +341,49 @@ def test_a_monitoring_lookup_that_fails_stops_the_delete(project, failing):
 
 @pytest.fixture
 def storage_connectors(monkeypatch):
+    """The backend with data source s3 of id 5 and no feature group on it: its answers by method and last path part in `answers`."""
     send = mock.Mock()
+    send.answers = {
+        ("GET", "s3"): {"id": 5, "name": "s3"},
+        ("GET", "featuregroups"): [],
+        ("DELETE", "s3"): None,
+    }
+
+    def answer(method, path, **_):
+        outcome = send.answers[(method, path[-1])]
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    send.side_effect = answer
     monkeypatch.setattr(rest, "_send_request", send)
     monkeypatch.setattr(rest, "_project_path", lambda *tail: ["project", 119, *tail])
     return send
 
 
+S3 = ["project", 119, "featurestores", 67, "storageconnectors", "s3"]
+GROUPS = ["project", 119, "featurestores", 67, "featuregroups"]
+
+
+def _group(name, connector):
+    return {"name": name, "version": 1, "dataSource": {"storageConnector": connector}}
+
+
+def _sent(send):
+    return [(call.args[0], call.args[1]) for call in send.call_args_list]
+
+
 def test_a_created_data_source_is_deleted(project, storage_connectors):
     _fs(project).id = 67
+    # A feature group on another data source, and one on none.
+    storage_connectors.answers["GET", "featuregroups"] = [
+        _group("other", {"id": 6}),
+        _group("plain", None),
+    ]
     assert teardown.Deleter(project).delete(teardown.Asset("data source", "s3")) == (
         "deleted"
     )
-    storage_connectors.assert_called_once_with(
-        "DELETE", ["project", 119, "featurestores", 67, "storageconnectors", "s3"]
-    )
+    assert _sent(storage_connectors) == [("GET", S3), ("GET", GROUPS), ("DELETE", S3)]
 
 
 def test_a_data_source_with_an_owner_to_prove_is_kept(project, storage_connectors):
@@ -363,13 +392,112 @@ def test_a_data_source_with_an_owner_to_prove_is_kept(project, storage_connector
     storage_connectors.assert_not_called()
 
 
-def test_a_data_source_delete_that_fails_raises_unless_it_is_gone(
+@pytest.mark.parametrize("items", [False, True], ids=["list", "items"])
+def test_a_data_source_feature_groups_still_use_is_kept(
+    project, storage_connectors, items
+):
+    """Hopsworks deletes every feature group made from a data source with it."""
+    _fs(project).id = 67
+    groups = [
+        _group("orders", {"id": 5}),
+        _group("other", {"id": 6}),
+        _group("visits", {"id": 5}),
+    ]
+    storage_connectors.answers["GET", "featuregroups"] = (
+        {"items": groups} if items else groups
+    )
+    assert teardown.Deleter(project).delete(teardown.Asset("data source", "s3")) == (
+        "kept data source s3: orders v1, visits v1 use it"
+    )
+    storage_connectors.answers["GET", "featuregroups"] = groups[:2]
+    assert teardown.Deleter(project).delete(teardown.Asset("data source", "s3")) == (
+        "kept data source s3: orders v1 uses it"
+    )
+    assert ("DELETE", S3) not in _sent(storage_connectors)
+
+
+def test_a_data_source_whose_feature_groups_cannot_be_listed_is_kept(
+    project, storage_connectors
+):
+    _fs(project).id = 67
+    storage_connectors.answers["GET", "featuregroups"] = BROKEN
+    outcome = teardown.Deleter(project).delete(teardown.Asset("data source", "s3"))
+    assert outcome.startswith(
+        "kept data source s3: could not list the feature groups made from it: "
+    )
+    assert ("DELETE", S3) not in _sent(storage_connectors)
+
+
+@pytest.mark.parametrize(
+    "group",
+    [
+        {"name": "orders", "version": 1},
+        {"name": "orders", "version": 1, "dataSource": None},
+        _group("orders", {"name": "s3"}),
+        _group("orders", {"id": "5"}),
+        _group("orders", "s3"),
+    ],
+    ids=["no-source", "null-source", "no-id", "text-id", "text-connector"],
+)
+def test_a_feature_group_whose_data_source_cannot_be_read_keeps_the_data_source(
+    project, storage_connectors, group
+):
+    """A feature group the answer does not place is not read as one on another data source."""
+    _fs(project).id = 67
+    storage_connectors.answers["GET", "featuregroups"] = [
+        _group("other", {"id": 6}),
+        group,
+    ]
+    assert teardown.Deleter(project).delete(teardown.Asset("data source", "s3")) == (
+        "kept data source s3: could not read the data source of orders v1"
+    )
+    assert ("DELETE", S3) not in _sent(storage_connectors)
+
+
+def test_a_counted_answer_without_its_feature_groups_keeps_the_data_source(
+    project, storage_connectors
+):
+    _fs(project).id = 67
+    storage_connectors.answers["GET", "featuregroups"] = {"count": 2}
+    assert teardown.Deleter(project).delete(teardown.Asset("data source", "s3")) == (
+        "kept data source s3: could not read the feature store's 2 feature groups"
+    )
+    assert ("DELETE", S3) not in _sent(storage_connectors)
+    storage_connectors.answers["GET", "featuregroups"] = {"count": 0}
+    assert teardown.Deleter(project).delete(teardown.Asset("data source", "s3")) == (
+        "deleted"
+    )
+
+
+def test_a_data_source_whose_own_id_cannot_be_read_is_kept(project, storage_connectors):
+    _fs(project).id = 67
+    storage_connectors.answers["GET", "s3"] = {"name": "s3"}
+    storage_connectors.answers["GET", "featuregroups"] = [_group("other", {"id": 6})]
+    assert teardown.Deleter(project).delete(teardown.Asset("data source", "s3")) == (
+        "kept data source s3: could not read the data source of other v1"
+    )
+    assert ("DELETE", S3) not in _sent(storage_connectors)
+
+
+def test_a_data_source_that_is_gone_is_not_deleted_again(project, storage_connectors):
+    _fs(project).id = 67
+    storage_connectors.answers["GET", "s3"] = NOT_FOUND
+    assert teardown.Deleter(project).delete(teardown.Asset("data source", "s3")) == (
+        "gone"
+    )
+    assert _sent(storage_connectors) == [("GET", S3)]
+
+
+def test_a_data_source_read_or_delete_that_fails_raises_unless_it_is_gone(
     project, storage_connectors
 ):
     asset = teardown.Asset("data source", "s3")
-    storage_connectors.side_effect = NOT_FOUND
+    storage_connectors.answers["DELETE", "s3"] = NOT_FOUND
     assert teardown.Deleter(project).delete(asset) == "gone"
-    storage_connectors.side_effect = BROKEN
+    storage_connectors.answers["DELETE", "s3"] = BROKEN
+    with pytest.raises(RestAPIError):
+        teardown.Deleter(project).delete(asset)
+    storage_connectors.answers["GET", "s3"] = BROKEN
     with pytest.raises(RestAPIError):
         teardown.Deleter(project).delete(asset)
 
