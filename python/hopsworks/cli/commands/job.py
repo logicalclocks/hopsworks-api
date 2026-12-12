@@ -676,7 +676,10 @@ def job_logs(
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
         if not out and not err:
-            out = _running_pod_log(target, tail)
+            try:
+                out = _running_pod_log(target, tail)
+            except Exception as exc:  # noqa: BLE001
+                raise click.ClickException(f"Could not read logs: {exc}") from exc
         if output.JSON_MODE:
             output.print_json({"stdout": out, "stderr": err})
             return
@@ -1013,16 +1016,14 @@ def job_describe(ctx: click.Context, name: str, description: str) -> None:
 
 
 def _running_pod_log(execution: Any, tail: int | None) -> str:
-    """The log of a running execution's pod, or nothing when it cannot be read.
+    """The log of a running execution's pod, or nothing when it has no pod to read.
 
     The log files are written when the execution stops, so until then the pod
     is the only place its output is: stdout and stderr interleaved, the last
-    1000 lines at most.
+    1000 lines at most. A request the backend refuses is raised, not read as
+    an empty log.
     """
-    try:
-        pod_log = execution.get_pod_logs(lines=tail if tail and tail > 0 else None)
-    except Exception:  # noqa: BLE001
-        return ""
+    pod_log = execution.get_pod_logs(lines=tail if tail and tail > 0 else None)
     if not getattr(pod_log, "available", False):
         return ""
     return getattr(pod_log, "log", None) or ""

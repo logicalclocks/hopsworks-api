@@ -10,6 +10,7 @@ from unittest import mock
 
 import pytest
 from hopsworks_common.app import App
+from hopsworks_common.client.exceptions import JobExecutionException
 from hopsworks_common.core.app_api import AppApi
 
 from tests.cli.helpers import invoke
@@ -108,7 +109,7 @@ def test_url_of_an_idle_app_in_json_mode(apps, monkeypatch):
     assert json.loads(result.stdout) == {"url": "https://apps.invalid/dash"}
 
 
-def test_logs_report_a_failure_other_than_still_running(dash):
+def test_logs_report_a_request_failure(dash):
     dash.get_logs.side_effect = RuntimeError("permission denied")
     result = _invoke("logs", "dash")
     assert result.exit_code == 1
@@ -137,15 +138,16 @@ def test_logs_of_stdout_only_mark_an_empty_stream(dash):
     assert result.output == "=== stdout ===\n(empty)\n"
 
 
-def test_logs_of_a_running_app_with_an_unreadable_pod_point_at_the_ui(apps):
+def test_logs_of_a_running_app_with_an_unreadable_pod_fail_in_json_mode(apps):
     app = _app(state="RUNNING", serving=True)
-    app.get_logs.side_effect = RuntimeError("errorCode 130010 Job still running.")
+    app.get_logs.side_effect = JobExecutionException(
+        "Cannot read the logs of running app 'dash' from its pod: no."
+    )
     apps.get_app.return_value = app
     result = _invoke("logs", "dash", "--json")
-    assert result.exit_code == 0, result.output
-    reply = json.loads(result.stdout)
-    assert reply["running"] is True
-    assert reply["url"] == "https://ui.invalid/apps/42"
+    assert result.exit_code == 1
+    assert "from its pod: no." in result.output
+    assert "https://ui.invalid/apps/42" in result.output
 
 
 # endregion

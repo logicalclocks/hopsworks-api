@@ -8,6 +8,7 @@ from unittest import mock
 from click.testing import CliRunner
 from hopsworks.cli.main import cli
 from hopsworks_common.app import App
+from hopsworks_common.client.exceptions import JobExecutionException
 
 
 def _fake_app(**overrides):
@@ -88,19 +89,20 @@ def test_app_logs_reads_a_running_app(mock_project):
     assert "still running" not in result.output
 
 
-def test_app_logs_handles_still_running_error(mock_project):
-    # A backend that cannot read the running app's pod rejects with 130010.
-    # Point at the live logs in the UI, not a raw error.
+def test_app_logs_of_an_unreadable_pod_fail_with_the_reason(mock_project):
+    # Not an empty log with exit code 0: a script must see the read failed.
     apps = mock_project.get_app_api.return_value
-    a = _fake_app(name="dash", state="CREATED", serving=False)
+    a = _fake_app(name="dash", state="RUNNING", serving=True)
     a.get_url.return_value = "https://hopsworks.ai.local/p/119/apps"
-    a.get_logs.side_effect = RuntimeError(
-        "errorCode 130010 Job still running. Execution state is invalid."
+    a.get_logs.side_effect = JobExecutionException(
+        "Cannot read the logs of running app 'dash' from its pod: "
+        "Unable to read pod logs right now."
     )
     apps.get_app.return_value = a
     result = CliRunner().invoke(cli, ["app", "logs", "dash"])
-    assert result.exit_code == 0, result.output
-    assert "still running" in result.output
+    assert result.exit_code == 1, result.output
+    assert "Unable to read pod logs right now." in result.output
+    assert "https://hopsworks.ai.local/p/119/apps" in result.output
 
 
 def test_app_create_drops_unsupported_kwargs(mock_project):

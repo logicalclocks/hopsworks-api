@@ -659,6 +659,12 @@ class TestAppGetLogs:
     def app(self):
         a = App(name="dash", state="RUNNING", execution_id=7)
         a._app_api = Mock()
+        a._app_api.get_app.return_value = App(
+            name="dash", state="RUNNING", execution_id=7
+        )
+        a._app_api._get_log.side_effect = lambda name, execution_id, log_type: {
+            "log": log_type + " file"
+        }
         return a
 
     def _pod_log(self, status, log="", message=None):
@@ -675,13 +681,39 @@ class TestAppGetLogs:
         app._app_api._get_pod_log.assert_called_once_with("dash", 7)
         app._app_api._get_log.assert_not_called()
 
-    def test_stopped_app_reads_the_archived_files(self, app):
-        app._app_api._get_pod_log.return_value = self._pod_log("LOGS_UNAVAILABLE")
-        app._app_api._get_log.side_effect = lambda name, execution_id, log_type: {
-            "log": log_type + " file"
-        }
+    def test_stopped_app_reads_the_archived_files_and_not_its_pod(self, app):
+        # A pod outlives its execution while it terminates, and would still answer.
+        app._state = "KILLED"
+        app._app_api._get_pod_log.return_value = self._pod_log("AVAILABLE", log="tail")
 
         assert app.get_logs() == {"stdout": "out file", "stderr": "err file"}
+        app._app_api._get_pod_log.assert_not_called()
+        app._app_api.get_app.assert_not_called()
+
+    def test_app_stopped_since_it_was_fetched_reads_the_archived_files(self, app):
+        app._app_api.get_app.return_value = App(
+            name="dash", state="KILLED", execution_id=7
+        )
+        app._app_api._get_pod_log.return_value = self._pod_log("AVAILABLE", log="tail")
+
+        assert app.get_logs() == {"stdout": "out file", "stderr": "err file"}
+        app._app_api._get_pod_log.assert_not_called()
+        assert app.state == "KILLED"
+
+    def test_stopped_app_reads_its_archive_whatever_the_pod_endpoint_does(self, app):
+        app._state = "FAILED"
+        app._app_api._get_pod_log.side_effect = _rest_api_error(503)
+
+        assert app.get_logs() == {"stdout": "out file", "stderr": "err file"}
+
+    def test_redeployed_app_reads_the_pod_of_its_new_execution(self, app):
+        app._app_api.get_app.return_value = App(
+            name="dash", state="RUNNING", execution_id=8
+        )
+        app._app_api._get_pod_log.return_value = self._pod_log("AVAILABLE", log="new")
+
+        assert app.get_logs() == {"stdout": "new", "stderr": ""}
+        app._app_api._get_pod_log.assert_called_once_with("dash", 8)
 
     def test_app_without_a_pod_yet_has_empty_logs(self, app):
         app._app_api._get_pod_log.return_value = self._pod_log(
@@ -691,13 +723,28 @@ class TestAppGetLogs:
         assert app.get_logs() == {"stdout": "", "stderr": ""}
         app._app_api._get_log.assert_not_called()
 
-    def test_running_app_with_an_unreadable_pod_has_empty_logs(self, app):
+    @pytest.mark.parametrize("status", ["LOGS_UNAVAILABLE", "MULTIPLE_ACTIVE_PODS"])
+    def test_running_app_with_an_unreadable_pod_says_why(self, app, status):
         app._app_api._get_pod_log.return_value = self._pod_log(
-            "LOGS_UNAVAILABLE", message="Unable to read pod logs right now."
+            status, message="Unable to read pod logs right now."
         )
         app._app_api._get_log.side_effect = _rest_api_error(130010)
 
-        assert app.get_logs() == {"stdout": "", "stderr": ""}
+        with pytest.raises(JobExecutionException) as e_info:
+            app.get_logs()
+
+        assert "Unable to read pod logs right now." in str(e_info.value)
+
+    def test_app_that_ended_after_its_state_was_read_reads_the_archive(self, app):
+        app._app_api._get_pod_log.return_value = self._pod_log("LOGS_UNAVAILABLE")
+
+        assert app.get_logs() == {"stdout": "out file", "stderr": "err file"}
+
+    def test_a_refused_pod_read_of_a_running_app_is_raised(self, app):
+        app._app_api._get_pod_log.side_effect = _rest_api_error(403)
+
+        with pytest.raises(RestAPIError):
+            app.get_logs()
 
     def test_other_errors_of_the_archived_files_are_raised(self, app):
         app._app_api._get_pod_log.return_value = self._pod_log("LOGS_UNAVAILABLE")
@@ -707,8 +754,10 @@ class TestAppGetLogs:
             app.get_logs()
 
     def test_app_without_an_execution_is_refused(self):
+        a = App(name="dash", state="STOPPED")
+
         with pytest.raises(JobExecutionException):
-            App(name="dash").get_logs()
+            a.get_logs()
 
 
 def _rest_api_error(error_code):

@@ -418,6 +418,16 @@ def test_logs_to_stdout_of_a_running_execution_read_its_pod(executions):
     latest.get_pod_logs.assert_called_once_with(lines=50)
 
 
+def test_logs_to_stdout_report_a_refused_pod_read(executions):
+    # A permissions failure is not an empty log.
+    _, latest = executions
+    latest.download_logs.return_value = (None, None)
+    latest.get_pod_logs = mock.Mock(side_effect=RuntimeError("HTTP code: 403"))
+    result = _invoke("logs", "ingest", "--stdout", "--json")
+    assert result.exit_code == 1
+    assert "Could not read logs: HTTP code: 403" in result.output
+
+
 def test_logs_to_stdout_without_files_or_a_pod_are_empty(executions):
     _, latest = executions
     latest.download_logs.return_value = (None, None)

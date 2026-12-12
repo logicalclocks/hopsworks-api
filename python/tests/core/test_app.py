@@ -117,6 +117,7 @@ class TestApp:
 
     def test_app_url_when_serving(self, mocker):
         mock_client = mocker.patch("hopsworks_common.client._get_instance")
+        mock_client.return_value._replace_public_host.side_effect = lambda url: url
         mock_client.return_value._base_url = "https://myhost:443"
 
         app = App(
@@ -130,6 +131,7 @@ class TestApp:
 
     def test_app_url_when_serving_with_prefixed_path(self, mocker):
         mock_client = mocker.patch("hopsworks_common.client._get_instance")
+        mock_client.return_value._replace_public_host.side_effect = lambda url: url
         mock_client.return_value._base_url = "https://myhost:443"
 
         app = App(
@@ -161,7 +163,9 @@ class TestApp:
         assert app.app_url is None
 
     def test_run_waits_for_serving(self, mocker):
-        mocker.patch("hopsworks_common.client._get_instance")
+        mock_client = mocker.patch("hopsworks_common.client._get_instance")
+        mock_client.return_value._base_url = "https://myhost:443"
+        mock_client.return_value._replace_public_host.side_effect = lambda url: url
         mocker.patch("hopsworks_common.app.time.sleep")
         mock_api = mocker.patch(
             "hopsworks_common.core.app_api.AppApi",
@@ -203,7 +207,9 @@ class TestApp:
         assert "App failed to start" in str(e_info.value)
 
     def test_redeploy_waits_for_serving(self, mocker):
-        mocker.patch("hopsworks_common.client._get_instance")
+        mock_client = mocker.patch("hopsworks_common.client._get_instance")
+        mock_client.return_value._base_url = "https://myhost:443"
+        mock_client.return_value._replace_public_host.side_effect = lambda url: url
         mocker.patch("hopsworks_common.app.time.sleep")
         mock_api = mocker.patch(
             "hopsworks_common.core.app_api.AppApi",
@@ -443,6 +449,7 @@ class TestApp:
 
     def test_public_url_built_from_client_and_token(self, mocker):
         mock_client = mocker.patch("hopsworks_common.client._get_instance")
+        mock_client.return_value._replace_public_host.side_effect = lambda url: url
         mock_client.return_value._base_url = "https://myhost:443"
         mock_client.return_value._project_name = "proj"
 
@@ -456,6 +463,7 @@ class TestApp:
 
     def test_make_public_sets_state_and_returns_url(self, mocker):
         mock_client = mocker.patch("hopsworks_common.client._get_instance")
+        mock_client.return_value._replace_public_host.side_effect = lambda url: url
         mock_client.return_value._base_url = "https://myhost:443"
         mock_client.return_value._project_name = "proj"
         mock_api = mocker.patch("hopsworks_common.core.app_api.AppApi")

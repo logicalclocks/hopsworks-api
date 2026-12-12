@@ -50,6 +50,9 @@ _FAILED_STATES = frozenset(
     }
 )
 
+# Every state an execution ends in, the failures and the two clean ones.
+_FINAL_STATES = _FAILED_STATES | {"FINISHED", "STOPPED"}
+
 
 @public("hopsworks.app.App")
 class App:
@@ -702,6 +705,7 @@ class App:
 
         While the app is running, this reads the log of its pod, as the live log view of the Hopsworks UI does: the last 1000 lines, with stdout and stderr interleaved as the container wrote them, returned under `stdout`.
         Once the app has stopped, it returns the stdout and stderr files archived for the execution.
+        The state is read again from Hopsworks first, so an object fetched while the app was running gets the archived files once the app has stopped.
 
         Example:
             ```python
@@ -712,45 +716,53 @@ class App:
 
         Returns:
             Dictionary with `stdout` and `stderr` log content.
-            Both are empty while the app has no pod to read, as when it is starting or scaled to zero.
+            Both are empty while the app has no pod yet, as when it is starting or scaled to zero.
 
         Raises:
-            hopsworks.client.exceptions.JobExecutionException: If the app has no execution.
+            hopsworks.client.exceptions.JobExecutionException: If the app has no execution, or it is running and the log of its pod cannot be read.
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when retrieving logs.
         """
+        if self._state not in _FINAL_STATES:
+            # A final state stays final for its execution; any other may be out of date.
+            self._refresh()
         if not self._execution_id:
             raise JobExecutionException(
                 f"Cannot get logs for app {self._name!r}: no execution is available."
             )
+        if self._state in _FINAL_STATES:
+            # Not the pod: it outlives the execution while it terminates, and holds one stream.
+            return self._get_archived_logs()
 
-        # The pod is asked first, whatever state this object last saw: the archived files exist only once the execution has stopped.
         pod_log = self._app_api._get_pod_log(self._name, self._execution_id)
         if pod_log.available:
             return {"stdout": pod_log.log or "", "stderr": ""}
+        if pod_log.status == "WAITING_FOR_POD":
+            _logger.info(
+                "No logs to read for app %s yet: %s",
+                self._name,
+                pod_log.message or "waiting for its pod to start.",
+            )
+            return {"stdout": "", "stderr": ""}
 
-        if pod_log.status != "WAITING_FOR_POD":
-            try:
-                stdout = (
-                    self._app_api._get_log(self._name, self._execution_id, "out") or {}
-                )
-                stderr = (
-                    self._app_api._get_log(self._name, self._execution_id, "err") or {}
-                )
-                return {
-                    "stdout": stdout.get("log") or "",
-                    "stderr": stderr.get("log") or "",
-                }
-            except RestAPIError as e:
-                # Still running, and its pod could not be read just now.
-                if str(e.error_code) != str(_EXECUTION_STILL_RUNNING_ERROR_CODE):
-                    raise
-
-        _logger.info(
-            "No logs to read for app %s yet: %s",
-            self._name,
-            pod_log.message or "its pod is not running.",
+        try:
+            # The execution may have ended since its state was read.
+            return self._get_archived_logs()
+        except RestAPIError as e:
+            if str(e.error_code) != str(_EXECUTION_STILL_RUNNING_ERROR_CODE):
+                raise
+        raise JobExecutionException(
+            f"Cannot read the logs of running app {self._name!r} from its pod: "
+            f"{pod_log.message or pod_log.status}"
         )
-        return {"stdout": "", "stderr": ""}
+
+    def _get_archived_logs(self) -> dict[str, str]:
+        """The stdout and stderr files archived for the app's execution, which exist once it has stopped."""
+        stdout = self._app_api._get_log(self._name, self._execution_id, "out") or {}
+        stderr = self._app_api._get_log(self._name, self._execution_id, "err") or {}
+        return {
+            "stdout": stdout.get("log") or "",
+            "stderr": stderr.get("log") or "",
+        }
 
     @public
     def get_url(self) -> str:

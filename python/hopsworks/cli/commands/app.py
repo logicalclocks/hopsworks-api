@@ -25,6 +25,7 @@ from typing import Any
 
 import click
 from hopsworks.cli import output, session
+from hopsworks_common.client.exceptions import JobExecutionException
 
 
 @click.group("app")
@@ -162,12 +163,12 @@ def app_logs(ctx: click.Context, name: str, stream: str) -> None:
 
     try:
         logs = a.get_logs()
+    except JobExecutionException as exc:
+        # No execution, or a running app whose pod could not be read.
+        raise click.ClickException(
+            f"{exc} The live logs are in the Hopsworks UI: {a.get_url()}"
+        ) from exc
     except Exception as exc:  # noqa: BLE001
-        # A backend that cannot read a running app's pod rejects the read of
-        # the archived files; point at the live logs, not a raw 400.
-        if _is_still_running_error(exc):
-            _report_running(name, a)
-            return
         raise click.ClickException(
             f"Could not read logs for app '{name}': {exc}"
         ) from exc
@@ -182,29 +183,6 @@ def app_logs(ctx: click.Context, name: str, stream: str) -> None:
     if stream in ("stderr", "both"):
         click.echo("=== stderr ===")
         click.echo(logs.get("stderr") or "(empty)")
-
-
-def _is_still_running_error(exc: Exception) -> bool:
-    """Whether ``exc`` is the backend's "execution still running" rejection."""
-    text = str(exc).lower()
-    return (
-        "130010" in text
-        or "still running" in text
-        or "execution state is invalid" in text
-    )
-
-
-def _report_running(name: str, a: Any) -> None:
-    """Say that the running app's logs could not be read, and link the UI live logs."""
-    url = a.get_url()
-    msg = (
-        f"App '{name}' is still running and its logs could not be read from "
-        f"its pod. View live logs in the Hopsworks UI: {url}"
-    )
-    if output.JSON_MODE:
-        output.print_json({"running": True, "message": msg, "url": url})
-        return
-    click.echo(msg)
 
 
 @app_group.command("create")
