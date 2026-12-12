@@ -256,63 +256,13 @@ class DeltaEngine:
 
             # CDC query - remove duplicates for upserts and do not include deleted rows
             # to match behavior of other engines.
-            #
-            # Why retry: Delta's CDF lower-bound check and DeltaTable.history()
-            # both report the commit-file modification time (without in-commit
-            # timestamps enabled), while the startingTimestamp we pass derives
-            # from the backend-recorded commit_time, which is ~200 ms earlier.
-            # A pre-flight comparison against history() therefore cannot reliably
-            # predict whether Delta will accept the startingTimestamp. Instead we
-            # attempt the read with startingTimestamp and, if Delta rejects it
-            # with the "before the earliest version" error, retry from the
-            # earliest commit version (startingVersion).
-            def _do_cdf_read(opts):
-                return (
-                    self._spark_session.read.format(self.DELTA_SPARK_FORMAT)
-                    .options(**opts)
-                    .load(location)
-                    .filter(col("_change_type").isin("update_postimage", "insert"))
-                )
-
-            try:
-                _do_cdf_read(delta_options).createOrReplaceTempView(
-                    delta_fg_alias.alias
-                )
-            except Exception as e:  # noqa: BLE001
-                if "before the earliest version" not in str(e):
-                    raise
-                # Both startingTimestamp and endingTimestamp can carry the same
-                # clock skew: the backend-recorded commit_time is ~200 ms before
-                # Delta's commit-file mtime, so on a freshly-created table both
-                # bounds can fall before Delta's "earliest available version"
-                # threshold. Remove both timestamp bounds and replace them with
-                # version bounds determined from the Delta log.
-                _logger.debug(
-                    f"CDF timestamp bound(s) rejected by Delta ('before the earliest "
-                    f"version'). Retrying with version bounds. Error: {e}"
-                )
-                earliest = self._get_delta_earliest_commit(location)
-                retry_opts = {
-                    k: v
-                    for k, v in delta_options.items()
-                    if k not in ("startingTimestamp", "endingTimestamp")
-                }
-                retry_opts["startingVersion"] = (
-                    earliest[0] if earliest is not None else 0
-                )
-                end_ts = delta_fg_alias.left_feature_group_end_timestamp
-                if end_ts is not None:
-                    if earliest is not None and end_ts <= earliest[1]:
-                        # End bound is also at/before the earliest commit — pin
-                        # the read to exactly the earliest version so CDF returns
-                        # the single commit that covers the monitoring window.
-                        retry_opts["endingVersion"] = earliest[0]
-                    else:
-                        # End bound is a genuine later timestamp; keep it as-is.
-                        retry_opts["endingTimestamp"] = (
-                            util._get_delta_datestr_from_timestamp(end_ts)
-                        )
-                _do_cdf_read(retry_opts).createOrReplaceTempView(delta_fg_alias.alias)
+            (
+                self._spark_session.read.format(self.DELTA_SPARK_FORMAT)
+                .options(**delta_options)
+                .load(location)
+                .filter(col("_change_type").isin("update_postimage", "insert"))
+                .createOrReplaceTempView(delta_fg_alias.alias)
+            )
 
     def _setup_delta_read_opts(
         self,
@@ -346,30 +296,10 @@ class DeltaEngine:
             # Snapshot query with end time: the version is resolved from the Delta log instead of passing timestampAsOf.
             # The clocks involved: _delta_version_at.
             end_ts = delta_fg_alias.left_feature_group_end_timestamp
-            version = self._delta_version_at(location, end_ts) if location else None
-            commits = None
-            if version is None and location:
-                commits = self._get_delta_commits(location)
+            version = (
+                self._delta_resolve_version(location, end_ts) if location else None
+            )
             if version is not None:
-                delta_options = {
-                    self.DELTA_QUERY_TIME_TRAVEL_AS_OF_VERSION: version,
-                }
-            elif commits:
-                # Highest version committed at or before end_ts.
-                # commitInfo timestamps are not guaranteed monotonic in version
-                # (concurrent writers / commit retries), so stop at the first
-                # commit past end_ts rather than letting a later out-of-order
-                # commit select too high a version.
-                # When end_ts predates every commit the earliest version is
-                # pinned; if the window genuinely ended before the first commit
-                # this reads post-window data instead of returning empty
-                # (indistinguishable here from clock skew, and mirrors the
-                # Iceberg earliest-snapshot fallback).
-                version = commits[0][0]
-                for commit_version, commit_ts in commits:
-                    if commit_ts > end_ts:
-                        break
-                    version = commit_version
                 delta_options = {
                     self.DELTA_QUERY_TIME_TRAVEL_AS_OF_VERSION: version,
                 }
@@ -379,27 +309,56 @@ class DeltaEngine:
                     self.DELTA_QUERY_TIME_TRAVEL_AS_OF_INSTANT: _delta_commit_end_time,
                 }
         elif delta_fg_alias.left_feature_group_start_timestamp is not None:
-            # change data feed query with start and optional end time
-            _delta_commit_start_time = util._get_delta_datestr_from_timestamp(
-                delta_fg_alias.left_feature_group_start_timestamp,
+            # Change data feed query with start and optional end time.
+            # The bounds are resolved to versions for the same clock reason as the snapshot query: a timestamp equal to a delta-rs commit's recorded time resolves to the version before it.
+            start_ts = delta_fg_alias.left_feature_group_start_timestamp
+            end_ts = delta_fg_alias.left_feature_group_end_timestamp
+            start_version = (
+                self._delta_starting_version(location, start_ts) if location else None
             )
-            delta_options = {
-                "readChangeFeed": "true",
-                "startingTimestamp": _delta_commit_start_time,
-            }
-            if delta_fg_alias.left_feature_group_end_timestamp is not None:
-                _delta_commit_end_time = util._get_delta_datestr_from_timestamp(
-                    delta_fg_alias.left_feature_group_end_timestamp,
+            # the backend sends the end commit's table version when it recorded one
+            end_version = pinned_version
+            if end_version is None and end_ts is not None and location:
+                end_version = self._delta_resolve_version(location, end_ts)
+            if (
+                start_version is not None
+                and end_version is not None
+                and start_version > end_version
+            ):
+                # The backend found a commit in the window, so the clocks disagree on where the start falls: a Spark commit's commitInfo timestamp can precede the start while its file time, the time recorded for it, follows it.
+                # Delta rejects a start version past the end version; the end commit alone is the nearest range it accepts.
+                start_version = end_version
+            delta_options = {"readChangeFeed": "true"}
+            if start_version is not None:
+                delta_options["startingVersion"] = start_version
+            else:
+                delta_options["startingTimestamp"] = (
+                    util._get_delta_datestr_from_timestamp(start_ts)
                 )
-                delta_options["endingTimestamp"] = _delta_commit_end_time
+            if end_version is not None:
+                delta_options["endingVersion"] = end_version
+            elif end_ts is not None:
+                delta_options["endingTimestamp"] = (
+                    util._get_delta_datestr_from_timestamp(end_ts)
+                )
 
         if read_options:
-            for key in read_options:
-                if isinstance(key, str) and key.startswith(self.DELTA_DOT_PREFIX):
-                    # delta read options do not have the "delta." prefix
-                    delta_options[key[len(self.DELTA_DOT_PREFIX) :]] = read_options[key]
-                else:
-                    delta_options[key] = read_options[key]
+            # delta read options do not have the "delta." prefix
+            user_options = {
+                (
+                    key[len(self.DELTA_DOT_PREFIX) :]
+                    if isinstance(key, str) and key.startswith(self.DELTA_DOT_PREFIX)
+                    else key
+                ): value
+                for key, value in read_options.items()
+            }
+            # A bound the user sets replaces ours in either form, since Delta rejects a version and a timestamp for the same bound; Spark option names are case-insensitive.
+            user_names = {str(name).lower() for name in user_options}
+            for bound in self._DELTA_CDF_BOUND_OPTIONS:
+                if user_names & {option.lower() for option in bound}:
+                    for option in bound:
+                        delta_options.pop(option, None)
+            delta_options.update(user_options)
 
         _logger.debug(
             f"Delta read options for feature group {self._feature_group.name} v{self._feature_group.version}: {delta_options}"
@@ -417,6 +376,11 @@ class DeltaEngine:
         "endingVersion",
         "endingTimestamp",
     }
+
+    _DELTA_CDF_BOUND_OPTIONS = (
+        ("startingVersion", "startingTimestamp"),
+        ("endingVersion", "endingTimestamp"),
+    )
 
     @staticmethod
     def _is_missing_version_error(error: Exception) -> bool:
@@ -675,14 +639,64 @@ class DeltaEngine:
             _logger.debug(f"Could not read Delta log at {location}: {e}")
             return None
 
-    def _get_delta_earliest_commit(self, location: str):
-        """Get earliest commit from the Delta log.
+    def _delta_scan_commit_at(self, location: str, ts: int) -> tuple[int, int] | None:
+        """The (version, commitInfo timestamp) of the highest version committed at or before `ts`, from the full scan, or None when the log cannot be read.
 
-        Return (version, timestamp_ms) of the earliest commit in the Delta
-        log at `location`, or None if the history cannot be read.
+        commitInfo timestamps are not guaranteed monotonic in version (concurrent writers, commit retries), so the scan stops at the first commit past `ts` rather than letting a later out-of-order commit select too high a version.
+        When `ts` predates every commit the earliest commit is returned, as `_delta_version_at` does, so its timestamp is after `ts`.
+        If a window genuinely ended before the first commit this reads post-window data instead of returning empty, indistinguishable here from clock skew, like the Iceberg earliest-snapshot fallback.
         """
         commits = self._get_delta_commits(location)
-        return commits[0] if commits else None
+        if not commits:
+            return None
+        found = commits[0]
+        for commit in commits:
+            if commit[1] > ts:
+                break
+            found = commit
+        return found
+
+    def _delta_resolve_version(self, location: str, ts: int) -> int | None:
+        """The Delta version `_delta_version_at` resolves for `ts`, from the full scan when the log tail cannot answer, or None when the log cannot be read."""
+        version = self._delta_version_at(location, ts)
+        if version is not None:
+            return version
+        commit = self._delta_scan_commit_at(location, ts)
+        return commit[0] if commit is not None else None
+
+    def _delta_starting_version(self, location: str, start_ts: int) -> int | None:
+        """The first Delta version committed after `start_ts`, or None when the log cannot be read.
+
+        The start of a change read is exclusive, as the backend counts the commits in a window (`committedOn > start`), so a version recorded at `start_ts` is left out.
+        A version is placed before or after `start_ts` by its commitInfo timestamp, the time the backend records for a delta-rs commit.
+        """
+        commit = None
+        version = self._delta_version_at(location, start_ts)
+        if version is not None:
+            # _delta_version_at only answers when the session has a JVM
+            try:
+                jvm = self._spark_session._jvm
+                log_path = jvm.org.apache.hadoop.fs.Path(
+                    location.rstrip("/") + "/_delta_log"
+                )
+                fs = log_path.getFileSystem(
+                    self._spark_session._jsc.hadoopConfiguration()
+                )
+                timestamp = self._delta_commit_timestamp(jvm, fs, log_path, version)
+            except Exception as e:
+                _logger.debug(
+                    "Could not read Delta commit %s at %s: %s", version, location, e
+                )
+                timestamp = None
+            if timestamp is not None:
+                commit = (version, timestamp)
+        if commit is None:
+            commit = self._delta_scan_commit_at(location, start_ts)
+        if commit is None:
+            return None
+        version, timestamp = commit
+        # only the earliest version, for a start before every commit, is stamped after the start
+        return version if timestamp > start_ts else version + 1
 
     def _delta_rs_table(self):
         """The table opened with delta-rs, or None when no commit has created it."""
