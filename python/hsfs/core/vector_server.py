@@ -1366,14 +1366,18 @@ class VectorServer:
         if return_type == "polars":
             # Older polars (0.20) takes a table but not a record batch.
             return pl.from_arrow(pa.Table.from_batches([batch]))
+        from hsfs.engine import _pandas_integers
+
         try:
-            frame = batch.to_pandas(coerce_temporal_nanoseconds=True)
+            frame = _pandas_integers._table_to_pandas(
+                pa.Table.from_batches([batch]), coerce_temporal_nanoseconds=True
+            )
         except pa.ArrowInvalid:
             # A timestamp beyond the nanosecond range, which a frame built from rows keeps.
             # By position, so that columns of the same name all stay.
             columns = [batch.column(i).to_pylist() for i in range(batch.num_columns)]
-            return pd.DataFrame(
-                list(zip(*columns, strict=True)), columns=batch.schema.names
+            return _pandas_integers._frame_from_rows(
+                list(zip(*columns, strict=True)), batch.schema.names
             )
         for i, field in enumerate(batch.schema):
             if pa.types.is_nested(field.type):
@@ -1892,12 +1896,16 @@ class VectorServer:
         elif return_type.lower() == "pandas":
             if _logger.isEnabledFor(logging.DEBUG):
                 _logger.debug("Returning feature vector as pandas dataframe")
+            from hsfs.engine import _pandas_integers
+
             if batch and inference_helper:
-                feature_vector = pd.DataFrame(feature_vectorz)
+                feature_vector = _pandas_integers._frame_from_rows(feature_vectorz)
             elif inference_helper:
-                feature_vector = pd.DataFrame([feature_vectorz])
+                feature_vector = _pandas_integers._frame_from_rows([feature_vectorz])
             elif batch:
-                feature_vector = pd.DataFrame(feature_vectorz, columns=column_names)
+                feature_vector = _pandas_integers._frame_from_rows(
+                    feature_vectorz, column_names
+                )
             else:
                 # An empty online lookup makes _assemble_feature_vector return None
                 # (the batch path filters those out before this point, the single
