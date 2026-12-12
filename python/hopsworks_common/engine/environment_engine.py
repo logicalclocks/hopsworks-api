@@ -36,6 +36,10 @@ class EnvironmentEngine:
     # A command whose installer is gone stays ONGOING for good, and without a deadline the caller polls it every POLL_INTERVAL seconds forever, silently.
     AWAIT_COMMAND_TIMEOUT = 30 * 60
     POLL_INTERVAL = 5
+    # A wait sleeps a tenth of the time it has already waited, between POLL_INTERVAL_MIN and POLL_INTERVAL.
+    # A command of a few seconds (an environment clone, a wait with nothing in flight) is seen within half a second, and a build of minutes is polled about as often as at a fixed POLL_INTERVAL.
+    POLL_INTERVAL_MIN = 0.5
+    POLL_ELAPSED_SHARE = 0.1
     # Each poll request is bounded as well, because the loop can only honour its deadline if the HTTP call it makes comes back.
     # A GET that stalls blocks inside the socket rather than in the loop, so an unbounded request would defeat the deadline entirely.
     POLL_REQUEST_TIMEOUT = 60
@@ -105,7 +109,14 @@ class EnvironmentEngine:
                 )
             if not commands or self._is_final_status(commands[0]):
                 return
-            time.sleep(min(self.POLL_INTERVAL, remaining))
+            interval = min(
+                self.POLL_INTERVAL,
+                max(
+                    self.POLL_INTERVAL_MIN,
+                    (timeout - remaining) * self.POLL_ELAPSED_SHARE,
+                ),
+            )
+            time.sleep(min(interval, remaining))
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 continue
