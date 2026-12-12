@@ -12,7 +12,7 @@ import json
 import os
 import shutil
 import tempfile
-from datetime import timezone
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 import click
@@ -20,7 +20,7 @@ from hopsworks.cli import output, session
 
 
 if TYPE_CHECKING:
-    from datetime import datetime
+    from collections.abc import Callable
 
 
 def _user_label(value: Any) -> str:
@@ -656,7 +656,8 @@ def job_logs(
         log_dir: Directory to download into instead of the working directory.
         tail: With ``--stdout``, keep only the last N lines of each stream.
     """
-    executions = _executions(_get_job(ctx, name))
+    job = _get_job(ctx, name)
+    executions = _executions(job)
     if not executions:
         raise click.ClickException(f"No executions for job '{name}'.")
     target = executions[0]
@@ -668,7 +669,9 @@ def job_logs(
 
     if to_stdout:
         try:
-            out, err = _logs_to_print(target, tail)
+            out, err = _logs_to_print(
+                target, tail, lambda: _execution_again(job, target)
+            )
         except click.ClickException:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -1024,46 +1027,63 @@ _FINAL_EXECUTION_STATES = frozenset(
 )
 
 
-def _logs_to_print(execution: Any, tail: int | None) -> tuple[str, str]:
+def _logs_to_print(
+    execution: Any, tail: int | None, refresh: Callable[[], Any]
+) -> tuple[str, str]:
     """The stdout and stderr of an execution: its log files once it has ended, its pod's log until then.
 
     A running execution's output is only in its pod: stdout and stderr
     interleaved, the last 1000 lines at most, given as stdout. An execution
-    whose pod has not started has no output yet. A pod that cannot be read is
-    an error with the backend's reason, not an empty log, unless the execution
-    ended meanwhile and left its files.
+    whose pod has not started has no output yet.
+
+    A pod that cannot be read is judged on the execution as `refresh` reads it
+    again: one that has ended meanwhile is read from its files, whose paths
+    only the fresh read carries; one still running is an error with the
+    backend's reason, never an empty log or the files of an earlier container.
     """
-    state = (getattr(execution, "state", None) or "").upper()
-    if state in _FINAL_EXECUTION_STATES:
+    if _has_ended(execution):
         return _archived_logs(execution, tail)
 
-    pod_log = execution.get_pod_logs(lines=tail if tail and tail > 0 else None)
+    # Zero lines are still asked of the pod, so a read that fails is reported; the backend takes 1 at least.
+    pod_log = execution.get_pod_logs(lines=max(tail, 1) if tail is not None else None)
     if getattr(pod_log, "available", False):
-        return getattr(pod_log, "log", None) or "", ""
+        log = getattr(pod_log, "log", None) or ""
+        return _last_lines(log.splitlines(keepends=True), tail), ""
     status = getattr(pod_log, "status", None)
     if status == "WAITING_FOR_POD":
         return "", ""
-    out, err = _archived_logs(execution, tail, missing_ok=False)
-    if out is None and err is None:
-        reason = getattr(pod_log, "message", None) or status
-        raise click.ClickException(
-            f"Could not read the logs of running execution "
-            f"#{getattr(execution, 'id', '?')} from its pod: {reason}"
-        )
-    return out or "", err or ""
+
+    current = refresh()
+    if _has_ended(current):
+        return _archived_logs(current, tail)
+    reason = getattr(pod_log, "message", None) or status
+    raise click.ClickException(
+        f"Could not read the logs of running execution "
+        f"#{getattr(execution, 'id', '?')} from its pod: {reason}"
+    )
 
 
-def _archived_logs(
-    execution: Any, tail: int | None, missing_ok: bool = True
-) -> tuple[str | None, str | None]:
-    """The content of an execution's log files; a missing file is empty, or `None` unless `missing_ok`."""
+def _execution_again(job: Any, execution: Any) -> Any:
+    """`execution` as Hopsworks has it now: its state, and the log paths set when it ends."""
+    for current in _executions(job):
+        if getattr(current, "id", None) == getattr(execution, "id", None):
+            return current
+    raise click.ClickException(
+        f"Execution #{getattr(execution, 'id', '?')} does not exist anymore."
+    )
+
+
+def _has_ended(execution: Any) -> bool:
+    state = str(getattr(execution, "state", None) or "").upper()
+    return state in _FINAL_EXECUTION_STATES
+
+
+def _archived_logs(execution: Any, tail: int | None) -> tuple[str, str]:
+    """The content of an execution's log files; a file that is missing is empty."""
     tmp = tempfile.mkdtemp(prefix="hops-joblogs-")
     try:
-        paths = execution.download_logs(path=tmp)
-        return tuple(
-            None if not missing_ok and not path else _read_log(path, tail)
-            for path in paths
-        )
+        stdout_path, stderr_path = execution.download_logs(path=tmp)
+        return _read_log(stdout_path, tail), _read_log(stderr_path, tail)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -1074,8 +1094,13 @@ def _read_log(path: str | None, tail: int | None) -> str:
         return ""
     with open(path, encoding="utf-8", errors="replace") as fd:
         lines = fd.readlines()
+    return _last_lines(lines, tail)
+
+
+def _last_lines(lines: list[str], tail: int | None) -> str:
+    """The last `tail` lines joined, all of them without a `tail`, and none for zero."""
     if tail is not None and tail >= 0:
-        lines = lines[-tail:]
+        lines = lines[-tail:] if tail else []
     return "".join(lines)
 
 
@@ -1095,8 +1120,24 @@ def _executions(job: Any) -> list[Any]:
         execs = list(job.get_executions() or [])
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Could not list executions: {exc}") from exc
-    execs.sort(key=lambda e: getattr(e, "id", 0), reverse=True)
-    return execs
+    return _newest_first(execs)
+
+
+def _newest_first(execs: list[Any]) -> list[Any]:
+    """Executions by submission time, latest first; by id where they carry no comparable time.
+
+    Not by id alone: ids are not monotonic across database nodes, so a newer
+    execution can have the lower one.
+    """
+    times = [getattr(e, "submission_time", None) for e in execs]
+    kinds = {type(t) for t in times}
+    if len(kinds) == 1 and kinds <= {datetime, str, int, float}:
+        return sorted(
+            execs,
+            key=lambda e: (e.submission_time, getattr(e, "id", 0)),
+            reverse=True,
+        )
+    return sorted(execs, key=lambda e: getattr(e, "id", 0), reverse=True)
 
 
 def _execution_to_dict(execution: Any) -> dict[str, Any]:

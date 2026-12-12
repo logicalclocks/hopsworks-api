@@ -723,16 +723,19 @@ class App:
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when retrieving logs.
         """
         # Whatever this object last saw: the app may have been started, stopped or restarted since.
-        self._refresh()
-        if not self._execution_id:
+        # One reading of it serves the whole call, also when another call refreshes this object meanwhile.
+        current = self._read_again()
+        self._update_from(current)
+        state, execution_id = current._state, current._execution_id
+        if not execution_id:
             raise JobExecutionException(
                 f"Cannot get logs for app {self._name!r}: no execution is available."
             )
-        if self._state in _FINAL_STATES:
+        if state in _FINAL_STATES:
             # Not the pod: it outlives the execution while it terminates, and holds one stream.
-            return self._get_archived_logs()
+            return self._get_archived_logs(execution_id)
 
-        pod_log = self._app_api._get_pod_log(self._name, self._execution_id)
+        pod_log = self._app_api._get_pod_log(self._name, execution_id)
         if pod_log.available:
             return {"stdout": pod_log.log or "", "stderr": ""}
         if pod_log.status == "WAITING_FOR_POD":
@@ -745,7 +748,7 @@ class App:
 
         try:
             # The execution may have ended since its state was read.
-            return self._get_archived_logs()
+            return self._get_archived_logs(execution_id)
         except RestAPIError as e:
             if str(e.error_code) != str(_EXECUTION_STILL_RUNNING_ERROR_CODE):
                 raise
@@ -754,10 +757,10 @@ class App:
             f"{pod_log.message or pod_log.status}"
         )
 
-    def _get_archived_logs(self) -> dict[str, str]:
-        """The stdout and stderr files archived for the app's execution, which exist once it has stopped."""
-        stdout = self._app_api._get_log(self._name, self._execution_id, "out") or {}
-        stderr = self._app_api._get_log(self._name, self._execution_id, "err") or {}
+    def _get_archived_logs(self, execution_id: int) -> dict[str, str]:
+        """The stdout and stderr files archived for one execution of the app, which exist once it has stopped."""
+        stdout = self._app_api._get_log(self._name, execution_id, "out") or {}
+        stderr = self._app_api._get_log(self._name, execution_id, "err") or {}
         return {
             "stdout": stdout.get("log") or "",
             "stderr": stderr.get("log") or "",
@@ -777,11 +780,19 @@ class App:
 
     def _refresh(self) -> App:
         """Re-fetch app state from the backend."""
+        return self._update_from(self._read_again())
+
+    def _read_again(self) -> App:
+        """The app as the backend has it now, read into a new object."""
         updated = self._app_api.get_app(self._name)
         if updated is None:
             raise JobExecutionException(
                 f"App {self._name!r} does not exist anymore; it was deleted."
             )
+        return updated
+
+    def _update_from(self, updated: App) -> App:
+        """Take the state of `updated`, another reading of this app."""
         self._state = updated._state
         self._final_status = updated._final_status
         self._serving = updated._serving

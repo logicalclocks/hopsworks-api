@@ -724,6 +724,18 @@ class TestAppGetLogs:
 
         assert app.get_logs() == {"stdout": "new", "stderr": ""}
 
+    def test_overlapping_reads_do_not_mix_two_executions(self, app):
+        # Another call refreshes the shared object between this call's two file reads.
+        self._now(app, "KILLED", execution_id=7)
+
+        def read(name, execution_id, log_type):
+            app._execution_id = 8
+            return {"log": f"{log_type} of {execution_id}"}
+
+        app._app_api._get_log.side_effect = read
+
+        assert app.get_logs() == {"stdout": "out of 7", "stderr": "err of 7"}
+
     def test_app_deleted_since_it_was_fetched_is_named(self, app):
         self._now(app, None)
 

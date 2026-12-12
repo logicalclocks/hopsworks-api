@@ -457,15 +457,69 @@ def test_logs_to_stdout_report_a_pod_that_cannot_be_read(running, status):
 
 
 def test_logs_to_stdout_of_an_execution_that_just_ended_are_its_files(
-    running, tmp_path
+    ingest, running, tmp_path
 ):
+    # The log paths are set when the execution ends: only a fresh read of it has them.
     out = tmp_path / "stdout.log"
     out.write_text("done\n")
+    ended = _execution(9)
+    ended.download_logs.return_value = (str(out), None)
+    ingest.get_executions.side_effect = [[_execution(3), running], [ended]]
     running.get_pod_logs.return_value = _pod_log("LOGS_UNAVAILABLE")
-    running.download_logs.return_value = (str(out), None)
     result = _invoke("logs", "ingest", "--stdout", "--json")
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout) == {"stdout": "done\n", "stderr": ""}
+    running.download_logs.assert_not_called()
+
+
+def test_logs_to_stdout_of_an_unreadable_pod_are_not_an_earlier_containers_files(
+    running, tmp_path
+):
+    # Still running when read again: what an earlier container left is not its log.
+    out = tmp_path / "stdout.log"
+    out.write_text("from the container before\n")
+    running.download_logs.return_value = (str(out), None)
+    running.get_pod_logs.return_value = _pod_log("LOGS_UNAVAILABLE", message="No.")
+    result = _invoke("logs", "ingest", "--stdout", "--json")
+    assert result.exit_code == 1
+    assert "execution #9 from its pod: No." in result.output
+    running.download_logs.assert_not_called()
+
+
+@pytest.mark.parametrize("tail", ["0", "1"])
+def test_logs_to_stdout_of_a_running_execution_keep_the_tail(running, tail):
+    running.get_pod_logs.return_value = _pod_log("AVAILABLE", log="one\ntwo\n")
+    result = _invoke("logs", "ingest", "--stdout", "--tail", tail, "--json")
+    assert result.exit_code == 0, result.output
+    expected = "two\n" if tail == "1" else ""
+    assert json.loads(result.stdout) == {"stdout": expected, "stderr": ""}
+    # The backend reads a line at least, so a failing read is still reported.
+    running.get_pod_logs.assert_called_once_with(lines=1)
+
+
+def test_logs_to_stdout_with_a_tail_of_zero_print_no_archived_line(
+    executions, tmp_path
+):
+    _, latest = executions
+    out = tmp_path / "stdout.log"
+    out.write_text("one\ntwo\n")
+    latest.download_logs.return_value = (str(out), None)
+    result = _invoke("logs", "ingest", "--stdout", "--tail", "0", "--json")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {"stdout": "", "stderr": ""}
+
+
+def test_logs_are_of_the_latest_submission_not_the_highest_id(ingest):
+    # Ids are not monotonic across database nodes.
+    older = _execution(101, submission_time="2026-12-01T10:00:00.000Z")
+    newer = _execution(77, submission_time="2026-12-01T11:00:00.000Z")
+    newer._state = "RUNNING"
+    newer.get_pod_logs = mock.Mock(return_value=_pod_log("AVAILABLE", log="live\n"))
+    ingest.get_executions.return_value = [newer, older]
+    result = _invoke("logs", "ingest", "--stdout", "--json")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {"stdout": "live\n", "stderr": ""}
+    older.download_logs.assert_not_called()
 
 
 def test_logs_to_stdout_of_a_finished_execution_never_read_a_pod(executions, tmp_path):
