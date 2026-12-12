@@ -696,7 +696,7 @@ class Project:
             receiver: The receiver of the alert.
             status: The status of the alert.
                 A validation status fires when a validation report is saved as ingested or rejected, whatever the expectation suite's validation ingestion policy: feature_validation_success when the report passes, feature_validation_failure when it fails.
-                A report saved by `validate` fires no alert.
+                A report saved with any other ingestion result, such as the default of `validate`, fires no alert.
                 feature_validation_warning is accepted, but no validation outcome fires it.
                 The names feature_monitor_shift_undetected and
                 feature_monitor_shift_detected are deprecated since ~=3.8.1 and will
