@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 from hopsworks_apigen import public
 from hopsworks_common import client, usage, util
 from hopsworks_common.client.exceptions import RestAPIError
+from hopsworks_common.core import execution_api, execution_pod_log
 
 
 if TYPE_CHECKING:
@@ -518,6 +519,12 @@ class AppApi:
         ]
         headers = {"content-type": "application/json"}
         return _client._send_request("GET", path_params, headers=headers) or {}
+
+    def _get_pod_log(
+        self, app_name: str, execution_id: int
+    ) -> execution_pod_log.ExecutionPodLog:
+        """Read the log of the pod a running app execution has."""
+        return execution_api.ExecutionApi()._get_pod_logs(app_name, execution_id)
 
     def _delete(self, app_name: str):
         """Delete an app."""

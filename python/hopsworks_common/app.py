@@ -24,11 +24,14 @@ import urllib.parse
 import humps
 from hopsworks_apigen import public
 from hopsworks_common import client, usage, util
-from hopsworks_common.client.exceptions import JobExecutionException
+from hopsworks_common.client.exceptions import JobExecutionException, RestAPIError
 from hopsworks_common.core import app_api
 
 
 _logger = logging.getLogger(__name__)
+
+# The backend's refusal to read the archived log files of an execution that has not stopped.
+_EXECUTION_STILL_RUNNING_ERROR_CODE = 130010
 
 SERVING_POLL_INTERVAL = 3.0
 SERVING_TIMEOUT = 600.0
@@ -207,14 +210,7 @@ class App:
             ```
         """
         if (self._serving or self._state == "IDLE") and self._app_url:
-            _client = client._get_instance()
-            base_url = _client._base_url.rstrip("/")
-            app_url = self._app_url.lstrip("/")
-            if app_url.startswith(("http://", "https://")):
-                return app_url
-            if app_url.startswith("hopsworks-api/"):
-                return base_url + "/" + app_url
-            return base_url + "/hopsworks-api/" + app_url
+            return util._get_app_proxy_url(self._app_url)
         return None
 
     @public
@@ -702,10 +698,21 @@ class App:
     @public
     @usage._method_logger
     def get_logs(self) -> dict[str, str]:
-        """Get stdout and stderr logs for the latest app execution.
+        """Get the logs of the latest app execution.
+
+        While the app is running, this reads the log of its pod, as the live log view of the Hopsworks UI does: the last 1000 lines, with stdout and stderr interleaved as the container wrote them, returned under `stdout`.
+        Once the app has stopped, it returns the stdout and stderr files archived for the execution.
+
+        Example:
+            ```python
+            app = project.get_app_api().get_app("my_dashboard")
+            app.redeploy()
+            print(app.get_logs()["stdout"])
+            ```
 
         Returns:
-            Dictionary with ``stdout`` and ``stderr`` log content.
+            Dictionary with `stdout` and `stderr` log content.
+            Both are empty while the app has no pod to read, as when it is starting or scaled to zero.
 
         Raises:
             hopsworks.client.exceptions.JobExecutionException: If the app has no execution.
@@ -716,13 +723,34 @@ class App:
                 f"Cannot get logs for app {self._name!r}: no execution is available."
             )
 
-        stdout = self._app_api._get_log(self._name, self._execution_id, "out") or {}
-        stderr = self._app_api._get_log(self._name, self._execution_id, "err") or {}
+        # The pod is asked first, whatever state this object last saw: the archived files exist only once the execution has stopped.
+        pod_log = self._app_api._get_pod_log(self._name, self._execution_id)
+        if pod_log.available:
+            return {"stdout": pod_log.log or "", "stderr": ""}
 
-        return {
-            "stdout": stdout.get("log") or "",
-            "stderr": stderr.get("log") or "",
-        }
+        if pod_log.status != "WAITING_FOR_POD":
+            try:
+                stdout = (
+                    self._app_api._get_log(self._name, self._execution_id, "out") or {}
+                )
+                stderr = (
+                    self._app_api._get_log(self._name, self._execution_id, "err") or {}
+                )
+                return {
+                    "stdout": stdout.get("log") or "",
+                    "stderr": stderr.get("log") or "",
+                }
+            except RestAPIError as e:
+                # Still running, and its pod could not be read just now.
+                if str(e.error_code) != str(_EXECUTION_STILL_RUNNING_ERROR_CODE):
+                    raise
+
+        _logger.info(
+            "No logs to read for app %s yet: %s",
+            self._name,
+            pod_log.message or "its pod is not running.",
+        )
+        return {"stdout": "", "stderr": ""}
 
     @public
     def get_url(self) -> str:

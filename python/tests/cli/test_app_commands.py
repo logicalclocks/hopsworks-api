@@ -137,8 +137,10 @@ def test_logs_of_stdout_only_mark_an_empty_stream(dash):
     assert result.output == "=== stdout ===\n(empty)\n"
 
 
-def test_logs_of_a_running_app_in_json_mode_point_at_the_ui(apps):
-    apps.get_app.return_value = _app(state="RUNNING", serving=True)
+def test_logs_of_a_running_app_with_an_unreadable_pod_point_at_the_ui(apps):
+    app = _app(state="RUNNING", serving=True)
+    app.get_logs.side_effect = RuntimeError("errorCode 130010 Job still running.")
+    apps.get_app.return_value = app
     result = _invoke("logs", "dash", "--json")
     assert result.exit_code == 0, result.output
     reply = json.loads(result.stdout)

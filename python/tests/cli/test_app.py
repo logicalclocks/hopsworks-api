@@ -76,23 +76,21 @@ def test_app_logs_stderr_only(mock_project):
     assert "hello out" not in result.output
 
 
-def test_app_logs_running_points_to_ui(mock_project):
-    # A running app has no execution log file yet; the CLI must point at the UI
-    # live logs instead of hitting the endpoint that 400s (#11).
+def test_app_logs_reads_a_running_app(mock_project):
+    # A running app's logs come from its pod, through get_logs (HWORKS-4198).
     apps = mock_project.get_app_api.return_value
     a = _fake_app(name="dash", state="RUNNING", serving=True)
-    a.get_url.return_value = "https://hopsworks.ai.local/p/119/apps"
+    a.get_logs.return_value = {"stdout": "listening on 8080", "stderr": ""}
     apps.get_app.return_value = a
     result = CliRunner().invoke(cli, ["app", "logs", "dash"])
     assert result.exit_code == 0, result.output
-    assert "still running" in result.output
-    assert "https://hopsworks.ai.local/p/119/apps" in result.output
-    a.get_logs.assert_not_called()
+    assert "listening on 8080" in result.output
+    assert "still running" not in result.output
 
 
 def test_app_logs_handles_still_running_error(mock_project):
-    # Race: state looked final but the backend still rejected with 130010.
-    # Fall back to the same live-logs guidance, not a raw error.
+    # A backend that cannot read the running app's pod rejects with 130010.
+    # Point at the live logs in the UI, not a raw error.
     apps = mock_project.get_app_api.return_value
     a = _fake_app(name="dash", state="CREATED", serving=False)
     a.get_url.return_value = "https://hopsworks.ai.local/p/119/apps"

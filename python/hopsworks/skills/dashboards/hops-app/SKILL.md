@@ -47,7 +47,7 @@ hops app info <name>          # detail (id, type, source, monitoring state and r
 hops app url <name>           # the app URL
 hops app start <name>         # start a stopped app
 hops app stop <name>          # stop a running app
-hops app logs <name>          # tail logs (a running app is directed to the live logs in the UI)
+hops app logs <name>          # logs: the pod's last 1000 lines while running, the archived files once stopped
 hops app delete <name> --yes  # non-interactive
 ```
 
