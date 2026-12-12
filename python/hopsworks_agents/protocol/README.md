@@ -742,13 +742,17 @@ deployment the route answers `503 platform_unavailable`.
   configured) is reachable; `503` otherwise, with per-check detail.
 - `GET /metrics` — the Prometheus registry of the process, served when
   `prometheus_client` is installed (the agent image has it).
-  Every turn request (`POST /v1/chat`, `POST /v1/run`, an A2A call or message)
-  is timed to the last byte of its reply into the histogram
-  `request_predict_seconds`, labelled `model_name` with the deployment's name.
-  It is the histogram a model deployment's predictor publishes, so the
-  "Requests" row of the deployment dashboard in Grafana shows an agent's
-  request rate and latency quantiles too.
-  The buckets run from 50 ms to 10 minutes.
+  Every turn (`POST /v1/chat`, `POST /v1/run`, an A2A message over any binding,
+  gRPC included) is timed to the end of its reply or of its stream; reading or
+  cancelling an A2A task is not a turn.
+  The time goes into two histograms, both labelled `model_name` with the
+  deployment's name:
+  - `request_predict_seconds`, the histogram a model deployment's predictor
+    publishes, with the same bucket bounds (up to 10 s), so the "Requests" row
+    of the deployment dashboard in Grafana shows an agent's request rate and
+    latency too, alone or summed with predictors;
+  - `hopsworks_agent_request_seconds`, the same turns over bounds from 50 ms
+    to 10 minutes, for the latency of turns longer than 10 s.
 - With memory configured:
   - `GET /v1/conversations/{id}/messages` — the **human-facing transcript**,
     which is deliberately not what the model sees: once turns are folded they

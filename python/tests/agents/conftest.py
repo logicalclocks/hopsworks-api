@@ -26,6 +26,7 @@ NEEDS_FASTAPI = [
     "test_harness_sessions_app.py",
     "test_identity.py",
     "test_memory_config.py",
+    "test_request_metrics.py",
 ]
 
 collect_ignore = []

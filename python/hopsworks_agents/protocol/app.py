@@ -347,12 +347,12 @@ class AgentApp(FastAPI):
         # Added last so it wraps the others: a turn is timed from its first
         # byte to its last, refusals included.
         self._serves_metrics = request_metrics._register()
+        # what the deployment is called, so the series of a model's predictor
+        # and an agent's are told apart the same way
+        self._metrics_name = os.environ.get("DEPLOYMENT_NAME") or name
         if self._serves_metrics:
             self.add_middleware(
-                request_metrics._RequestTimer,
-                # what the deployment is called, so the series of a model's
-                # predictor and an agent's are told apart the same way
-                model_name=os.environ.get("DEPLOYMENT_NAME") or name,
+                request_metrics._RequestTimer, model_name=self._metrics_name
             )
 
         self._register_routes()
