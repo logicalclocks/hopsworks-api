@@ -348,15 +348,18 @@ def token_login(name: str, token: str) -> str | None:
     return login if isinstance(login, str) and login else None
 
 
-def token_scopes(name: str, token: str) -> set[str] | None:
-    """The OAuth scopes `token` carries on the GitHub host `name`, as the host reports them (`X-OAuth-Scopes`).
+def token_check(name: str, token: str) -> tuple[str, str | None, set[str] | None]:
+    """What the GitHub host `name` says of `token`: whether it accepts it, whose it is, and what it may do.
+
+    The host is asked directly, so the answer is this token's alone, whatever logins `gh` holds.
 
     Args:
         name: The host.
         token: The token.
 
     Returns:
-        The scopes, empty for a token that has none or is not scoped this way (a fine-grained token); None when the host refused the token or could not be reached.
+        `"ok"` with the login the token authenticates as and its OAuth scopes; `"rejected"` when the host refused the token as a credential (401); `"unreachable"` when the host did not answer, or answered anything else.
+        The scopes are None when the host does not list them (no `X-OAuth-Scopes` header, as for a fine-grained token), so what the token may do cannot be told; an empty set is a token that lists none.
     """
     import requests
 
@@ -373,12 +376,20 @@ def token_scopes(name: str, token: str) -> set[str] | None:
             timeout=30,
             allow_redirects=False,
         )
-    except requests.RequestException:
-        return None
-    if response.status_code != 200:
-        return None
-    listed = response.headers.get("X-OAuth-Scopes", "")
-    return {scope.strip() for scope in listed.split(",") if scope.strip()}
+        if response.status_code == 401:
+            return "rejected", None, None
+        login = response.json().get("login") if response.status_code == 200 else None
+    except (requests.RequestException, ValueError, AttributeError):
+        return "unreachable", None, None
+    if not isinstance(login, str) or not login:
+        return "unreachable", None, None
+    listed = response.headers.get("X-OAuth-Scopes")
+    scopes = (
+        None
+        if listed is None
+        else {scope.strip() for scope in listed.split(",") if scope.strip()}
+    )
+    return "ok", login, scopes
 
 
 def gh_login(name: str) -> bool:
@@ -393,28 +404,6 @@ def gh_login(name: str) -> bool:
     env = {k: v for k, v in os.environ.items() if k not in GH_TOKEN_VARS}
     done = _run(["gh", "auth", "token", "--hostname", name.lower()], env=env)
     return done is not None and done.returncode == 0 and bool(done.stdout.strip())
-
-
-def gh_credential(name: str) -> tuple[str, str] | None:
-    """The login name and token of the login `gh` has of its own for the host `name`: the one `gh auth login` made.
-
-    A token `gh` is given in the environment is not its login, and is not used.
-
-    Args:
-        name: The host.
-
-    Returns:
-        The login name and token; None when `gh` has no login for the host, or the host did not say whose it is.
-    """
-    env = {k: v for k, v in os.environ.items() if k not in GH_TOKEN_VARS}
-    name = name.lower()
-    token = _run(["gh", "auth", "token", "--hostname", name], env=env)
-    if token is None or token.returncode != 0 or not token.stdout.strip():
-        return None
-    login = _run(["gh", "api", "--hostname", name, "user", "--jq", ".login"], env=env)
-    if login is None or login.returncode != 0 or not login.stdout.strip():
-        return None
-    return login.stdout.strip(), token.stdout.strip()
 
 
 def _run(

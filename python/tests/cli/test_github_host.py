@@ -415,71 +415,61 @@ def test_token_login_asks_the_host_whose_the_token_is(tmp_path, monkeypatch):
     assert github_host.token_login("github.com", "tok") is None
 
 
-def test_gh_credential_is_the_login_and_token_of_ghs_own_login(monkeypatch):
-    envs = []
-
-    def run(cmd, stdin=None, env=None):
-        envs.append(env)
-        if cmd[:3] == ["gh", "auth", "token"]:
-            return subprocess.CompletedProcess(cmd, 0, "gho_secret\n", "")
-        assert cmd == [
-            "gh",
-            "api",
-            "--hostname",
-            "github.com",
-            "user",
-            "--jq",
-            ".login",
-        ]
-        return subprocess.CompletedProcess(cmd, 0, "octo\n", "")
-
-    monkeypatch.setenv("GH_TOKEN", "from-the-build")
-    monkeypatch.setattr(github_host, "_run", run)
-    assert github_host.gh_credential("GitHub.com") == ("octo", "gho_secret")
-    assert all("GH_TOKEN" not in env for env in envs)
-
-
-def test_gh_credential_is_none_without_a_login_or_an_account(monkeypatch):
-    answers = {"token": (1, ""), "api": (0, "octo\n")}
-
-    def run(cmd, stdin=None, env=None):
-        code, out = answers["token" if cmd[1] == "auth" else "api"]
-        return subprocess.CompletedProcess(cmd, code, out, "")
-
-    monkeypatch.setattr(github_host, "_run", run)
-    assert github_host.gh_credential("github.com") is None
-    answers.update(token=(0, "gho_secret\n"), api=(1, ""))
-    assert github_host.gh_credential("github.com") is None
-
-
-@pytest.mark.parametrize(
-    ("status", "header", "scopes"),
-    [
-        (200, "repo, workflow, delete_repo", {"repo", "workflow", "delete_repo"}),
-        (200, "", set()),
-        (401, "repo", None),
-    ],
-)
-def test_token_scopes_are_what_the_host_reports(monkeypatch, status, header, scopes):
+def _answer(monkeypatch, status, headers=None, body=None):
     import requests
 
     seen = {}
 
     def get(url, **kwargs):
         seen["url"], seen["kwargs"] = url, kwargs
-        return SimpleNamespace(status_code=status, headers={"X-OAuth-Scopes": header})
+        return SimpleNamespace(
+            status_code=status, headers=headers or {}, json=lambda: body or {}
+        )
 
     monkeypatch.setattr(requests, "get", get)
-    assert github_host.token_scopes("github.com", "gho_secret") == scopes
+    return seen
+
+
+def test_token_check_says_whose_the_token_is_and_what_it_may_do(monkeypatch):
+    seen = _answer(
+        monkeypatch,
+        200,
+        {"X-OAuth-Scopes": "repo, workflow, delete_repo"},
+        {"login": "octo"},
+    )
+    assert github_host.token_check("github.com", "gho_secret") == (
+        "ok",
+        "octo",
+        {"repo", "workflow", "delete_repo"},
+    )
     assert seen["url"] == "https://api.github.com/user"
     assert seen["kwargs"]["allow_redirects"] is False
 
 
-def test_token_scopes_are_unknown_when_the_host_cannot_be_reached(monkeypatch):
+def test_token_check_tells_no_scopes_from_scopes_that_are_not_listed(monkeypatch):
+    _answer(monkeypatch, 200, {"X-OAuth-Scopes": ""}, {"login": "octo"})
+    assert github_host.token_check("github.com", "t") == ("ok", "octo", set())
+    # A fine-grained token: the host lists nothing, so what it may do is not known.
+    _answer(monkeypatch, 200, {}, {"login": "octo"})
+    assert github_host.token_check("github.com", "t") == ("ok", "octo", None)
+
+
+@pytest.mark.parametrize(
+    ("status", "state"),
+    [(401, "rejected"), (403, "unreachable"), (502, "unreachable")],
+)
+def test_token_check_tells_a_refused_token_from_a_host_that_did_not_answer(
+    monkeypatch, status, state
+):
+    _answer(monkeypatch, status)
+    assert github_host.token_check("github.com", "t") == (state, None, None)
+
+
+def test_token_check_is_unreachable_when_the_host_cannot_be_reached(monkeypatch):
     import requests
 
     def get(url, **kwargs):
         raise requests.ConnectionError("no route")
 
     monkeypatch.setattr(requests, "get", get)
-    assert github_host.token_scopes("github.com", "gho_secret") is None
+    assert github_host.token_check("github.com", "t") == ("unreachable", None, None)

@@ -331,7 +331,7 @@ hops session extend [--hours N]    # Give the pod terminal more time (CLI-starte
 hops session mirror [--write]      # Attach to the live pod terminal
 hops git provider list             # Git provider tokens registered with Hopsworks
 hops git provider set --provider github --username <you>   # Register a personal access token (prompted, hidden)
-hops git provider login            # Log in to GitHub with a browser and save the login as the account's GitHub provider
+hops git provider login            # Browser login saved as the account's GitHub provider (no delete_repo; gh's own login is untouched)
 ```
 
 Notes:

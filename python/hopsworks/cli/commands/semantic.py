@@ -448,6 +448,11 @@ Examples:
     help="With --repo new, create the repository and register your GitHub CLI "
     "token with Hopsworks without asking.",
 )
+@click.option(
+    "--account",
+    help="With --repo new, the GitHub account the repository must be created under: "
+    "a login of another account is not used.",
+)
 @click.pass_context
 def init_cmd(
     ctx: click.Context,
@@ -459,6 +464,7 @@ def init_cmd(
     mode: str,
     tags: dict[str, Any] | None,
     yes: bool,
+    account: str | None,
 ) -> None:
     """Scaffold a dbt project over feature groups, register it as a semantic project, and compile it.
 
@@ -472,7 +478,9 @@ def init_cmd(
     CLI's own login, or without one with the GitHub token saved in your account (Account settings >
     Git providers), on the cluster's GitHub host and pushed over HTTPS. Hopsworks clones with the
     token registered in your account; when there is none, init registers the GitHub CLI's
-    `gh auth token`, after asking.
+    `gh auth token`, after asking, unless that token can delete repositories or GitHub does not
+    say what it may do: then `hops git provider login` saves a login for the account first.
+    With --account, the repository is created under that GitHub account or not at all.
 
     Args:
         ctx: Click context.
@@ -484,7 +492,10 @@ def init_cmd(
         mode: Deployment mode.
         tags: Tags to attach to the semantic project.
         yes: Skip the confirmations of --repo new.
+        account: The GitHub account a new repository must be created under.
     """
+    if account is not None and (repo is None or repo.lower() != "new"):
+        raise click.UsageError("--account is for --repo new.")
     existing = repo is not None and repo.lower() != "new"
     if repo is not None and root_path is not None:
         raise click.UsageError(
@@ -550,7 +561,7 @@ def init_cmd(
         if repo is None:
             path = _write_scaffold(ctx, root_path or f"{_SEMANTIC_DIR}/{name}", files)
         else:
-            path, git_repository_id, url = _new_repo(ctx, name, files, yes)
+            path, git_repository_id, url = _new_repo(ctx, name, files, yes, account)
     try:
         sp = api.create_project(
             name,
@@ -2384,24 +2395,29 @@ def _held_credential(host: str) -> tuple[bool, tuple[str, str] | None]:
     return mounted, credential
 
 
-def _account_login(host: str) -> tuple[str, str]:
+def _same_account(a: str, b: str) -> bool:
+    """Whether two GitHub logins name one account: GitHub ignores their case."""
+    return a.strip().lower() == b.strip().lower()
+
+
+def _account_login(host: str, account: str | None) -> tuple[str, str]:
     """The GitHub login and token of the Git provider the account has now for ``host``.
 
     The token held here is used only while it is the account's current provider's.
     A Terminal follows a provider saved or replaced in Account settings after a minute or two, which is waited for.
     A provider removed there leaves a token here that is the account's no longer, and is not used.
+    GitHub is then asked whose the token is: it must be the account the provider is saved as, and ``account`` when one is given, so the repository is created under the account the user was shown.
 
     Returns:
         The login GitHub says the token authenticates as, and the token.
 
     Raises:
-        click.ClickException: When the account has no provider for the host, the token here is not its, or GitHub does not accept it.
+        click.ClickException: When the account has no provider for the host, the token here is not its, GitHub does not accept it, or it is another account's.
     """
     provider = git_cmd.find_provider("GitHub", host)
     if provider is None:
         raise click.ClickException(
-            "--repo new needs a GitHub login. The GitHub CLI has none, and your Hopsworks "
-            f"account has no GitHub token for {host}. {_LOG_IN}"
+            f"Your Hopsworks account has no GitHub token for {host}. {_LOG_IN}"
         )
     mounted, held = _held_credential(host)
 
@@ -2417,36 +2433,59 @@ def _account_login(host: str) -> tuple[str, str]:
         while not current() and time.monotonic() < deadline:
             time.sleep(5)
             _, held = _held_credential(host)
+    follows = (
+        "A running terminal follows Account settings > Git providers within a few minutes: run init again."
+        if mounted
+        else "Log in with `gh auth login` and run init again."
+    )
     if not current():
         where = "This terminal" if mounted else "~/.git-credentials"
         raise click.ClickException(
             f"{where} does not hold the GitHub token your Hopsworks account has now for {host} "
-            f"(username {provider.username}), so no repository is created. "
-            + (
-                "A running terminal follows Account settings > Git providers within a few minutes: run init again."
-                if mounted
-                else "Log in with `gh auth login` and run init again."
-            )
+            f"(username {provider.username}), so no repository is created. {follows}"
         )
-    owner = github_host.token_login(host, held[1])
-    if owner is None:
+    state, owner, _ = github_host.token_check(host, held[1])
+    if state == "unreachable":
+        raise click.ClickException(
+            f"{host} could not be reached to check the GitHub token saved in your Hopsworks "
+            "account, so no repository is created. Run init again."
+        )
+    if state != "ok":
         raise click.ClickException(
             f"{host} did not accept the GitHub token saved in your Hopsworks account (username "
-            f"{provider.username}), or could not be reached. Replace the token under Account "
-            "settings > Git providers, or log in with `gh auth login` (`github-login` in a "
-            "Hopsworks terminal), and run init again."
+            f"{provider.username}). Replace the token under Account settings > Git providers, or "
+            "log in with `gh auth login` (`github-login` in a Hopsworks terminal), and run init again."
+        )
+    if not _same_account(owner, provider.username):
+        # Also a token replaced by another account's under the same user name, which the terminal has yet to follow.
+        raise click.ClickException(
+            f"The GitHub token held here for {host} is {owner}'s, but your Hopsworks account's "
+            f"GitHub provider is saved as {provider.username}, so no repository is created. "
+            f"Save the token under the user name {owner} in Account settings > Git providers. "
+            + (follows if mounted else "")
+        )
+    if account and not _same_account(owner, account):
+        raise click.ClickException(
+            f"The GitHub token saved in your Hopsworks account for {host} is {owner}'s, not "
+            f"{account}'s, so no repository is created."
         )
     return owner, held[1]
 
 
-def _github_access(host: str) -> tuple[dict[str, str], str, str | None]:
-    """How ``--repo new`` acts on ``host``: the environment for ``gh`` and git, the account, and the token of ``gh``'s own login when that is the login used.
+def _github_access(
+    host: str, account: str | None
+) -> tuple[dict[str, str], str, str | None, set[str] | None]:
+    """How ``--repo new`` acts on ``host``: the environment for ``gh`` and git, and the account.
 
     The login ``gh`` has of its own for the host comes first: a token the shell exports is not one.
-    Without it, the account is the one of the GitHub token saved in the Hopsworks account.
+    It is used when GitHub accepts it and, with ``account``, when it is that account's.
+    Otherwise the account is the one of the GitHub token saved in the Hopsworks account: a login of ``gh`` that expired, or is another account's, does not stand in the way of it.
+
+    Returns:
+        The environment, the account's login, and, when ``gh``'s own login is the one used, its token and the scopes GitHub lists for it.
 
     Raises:
-        click.ClickException: When ``gh`` is missing, or there is no login to use.
+        click.ClickException: When ``gh`` is missing, GitHub cannot be reached, or there is no login to use.
     """
     env = _gh_env(host)
     own = _sh(["gh", "auth", "token", "--hostname", host], env=env)
@@ -2454,21 +2493,52 @@ def _github_access(host: str) -> tuple[dict[str, str], str, str | None]:
         raise click.ClickException(
             "--repo new needs the GitHub CLI (`gh`), which is not installed."
         )
+    skipped = "The GitHub CLI is not logged in"
     if own.returncode == 0 and own.stdout.strip():
-        owner = _checked(
-            ["gh", "api", "--hostname", host, "user", "--jq", ".login"], env=env
+        token = own.stdout.strip()
+        state, owner, scopes = github_host.token_check(host, token)
+        if state == "unreachable":
+            # Not taken for a login that expired: the account's token would be tried against a host that does not answer.
+            raise click.ClickException(
+                f"{host} could not be reached to check the GitHub CLI's login, so no repository "
+                "is created. Run init again."
+            )
+        if state == "ok" and (account is None or _same_account(owner, account)):
+            return env, owner, token, scopes
+        skipped = (
+            f"{host} no longer accepts the GitHub CLI's login"
+            if state != "ok"
+            else f"The GitHub CLI is logged in as {owner}, not {account}"
         )
-        return env, owner, own.stdout.strip()
-    owner, token = _account_login(host)
+    try:
+        owner, token = _account_login(host, account)
+    except click.ClickException as exc:
+        raise click.ClickException(
+            f"--repo new needs a GitHub login. {skipped}. {exc.message}"
+        ) from exc
     output.info(
-        "The GitHub CLI is not logged in: using the GitHub token saved in your Hopsworks account (%s).",
+        "%s: using the GitHub token saved in your Hopsworks account (%s).",
+        skipped,
         owner,
     )
-    return _gh_env(host, token), owner, None
+    return _gh_env(host, token), owner, None, None
+
+
+def _pushed(local: Path, env: dict[str, str]) -> bool | None:
+    """Whether ``origin`` has the commit of ``local`` on main: None when the remote did not say."""
+    head = _sh(["git", "rev-parse", "HEAD"], cwd=local)
+    remote = _sh(["git", "ls-remote", "origin", "refs/heads/main"], cwd=local, env=env)
+    if head.returncode != 0 or remote.returncode != 0:
+        return None
+    return remote.stdout.split()[:1] == [head.stdout.strip()]
 
 
 def _new_repo(
-    ctx: click.Context, name: str, files: dict[str, str], yes: bool
+    ctx: click.Context,
+    name: str,
+    files: dict[str, str],
+    yes: bool,
+    account: str | None = None,
 ) -> tuple[str, int, str]:
     """Push the scaffold to a new private GitHub repository and clone it through Hopsworks git.
 
@@ -2476,7 +2546,7 @@ def _new_repo(
         The clone's HopsFS path, its git repository id, and the repository URL.
     """
     host = github_host.host()
-    env, owner, cli_token = _github_access(host)
+    env, owner, cli_token, cli_scopes = _github_access(host, account)
     parent = _api(ctx)._absolute_path(_SEMANTIC_DIR)
     repo = _free_repo_name(
         host, owner, name, session.get_project(ctx).get_dataset_api(), parent, env
@@ -2484,6 +2554,17 @@ def _new_repo(
     url = f"https://{host}/{owner}/{repo}.git"
     # Only a login made with the GitHub CLI is registered: the account's token is the provider already.
     register = cli_token is not None and git_cmd.find_provider("GitHub", host) is None
+    if register:
+        # The rule of every login saved for the whole account, checked before anything is created.
+        refusal = git_cmd.account_wide_refusal(cli_scopes)
+        if refusal:
+            raise click.ClickException(
+                "Hopsworks clones a private repository with the GitHub token registered in your "
+                "account, and you have none. Your GitHub CLI login is not registered as it: "
+                f"{refusal}, and every project, job and terminal of yours would act with it. "
+                "Run `hops git provider login`, or save a token under Account settings > Git "
+                "providers, and run init again."
+            )
     if not yes and output.JSON_MODE:
         # JSON mode cannot ask, and creating a repository or storing a token needs consent.
         raise click.ClickException(
@@ -2500,14 +2581,19 @@ def _new_repo(
             click.confirm(
                 "Hopsworks clones a private repository with the GitHub token registered "
                 "in your account, and you have none. Register your GitHub CLI token "
-                "(`gh auth token`) as it?",
+                "(`gh auth token`) as it, for every project, job and terminal of yours?",
                 abort=True,
             )
     if register:
-        git_cmd.register_provider("GitHub", owner, cli_token, host)
-        output.info(
-            "Registered your GitHub CLI token for %s (username %s).", host, owner
-        )
+        if git_cmd.register_provider_if_absent(owner, cli_token, host):
+            output.info(
+                "Registered your GitHub CLI token for %s (username %s).", host, owner
+            )
+        else:
+            output.info(
+                "A GitHub token for %s was registered meanwhile: it is left as it is.",
+                host,
+            )
     with tempfile.TemporaryDirectory() as tmp:
         local = _write_local(Path(tmp) / repo, files)
         _checked(["git", "init", "--initial-branch=main"], cwd=local)
@@ -2524,18 +2610,51 @@ def _new_repo(
             ["git", *identity, "commit", "-m", f"Scaffold semantic project {name}"],
             cwd=local,
         )
+        # Pushed over HTTPS, whatever protocol `gh` is configured with: an SSH push would need a key, not this login.
+        _checked(["git", "remote", "add", "origin", url], cwd=local)
+        # Where git would really push, checked before the repository exists: a `pushInsteadOf` rule may rewrite the URL, to SSH or another host, and a header of git's own would authenticate as someone else.
+        target = _sh(
+            ["git", "remote", "get-url", "--push", "--all", "origin"],
+            cwd=local,
+            env=env,
+        )
+        targets = target.stdout.split() if target.returncode == 0 else []
+        if targets != [url]:
+            shown = ", ".join(github_host.redacted(t) for t in targets) or "nowhere"
+            raise click.ClickException(
+                f"git here would push {url} to {shown} (see `git config --show-origin "
+                "--get-regexp 'url\\..*'`), not over HTTPS with this GitHub login, so no "
+                "repository is created."
+            )
+        if github_host.sends_authorization(url):
+            raise click.ClickException(
+                f"git here sends an Authorization header of its own to {host} "
+                "(http.extraHeader), so the push would not be made with this GitHub login, "
+                "and no repository is created."
+            )
         _checked(
             ["gh", "repo", "create", f"{host}/{owner}/{repo}", "--private"], env=env
         )
-        # Pushed over HTTPS, whatever protocol `gh` is configured with: an SSH push would need a key, not this login.
-        _checked(["git", "remote", "add", "origin", url], cwd=local)
         push = _sh(["git", "push", "-u", "origin", "main"], cwd=local, env=env)
         if push.returncode != 0:
-            raise click.ClickException(
-                f"Created {url}, but the first push failed: "
-                f"{_URL_LOGIN.sub('', (push.stderr or push.stdout).strip())} "
-                "The repository is empty: delete it on GitHub before running init again, "
-                "or init takes the next free name."
+            # A push can fail here after GitHub took the commit, when its answer is lost.
+            arrived = _pushed(local, env)
+            if arrived is not True:
+                detail = _URL_LOGIN.sub("", (push.stderr or push.stdout).strip())
+                raise click.ClickException(
+                    f"Created {url}, but the first push failed: {detail} "
+                    + (
+                        "The repository is empty: delete it on GitHub before running init "
+                        "again, or init takes the next free name."
+                        if arrived is False
+                        else "Whether the scaffold arrived could not be checked: look at the "
+                        f"repository before deleting it. When it has the scaffold, register it "
+                        f"with `hops semantic init {name} --repo {url}`."
+                    )
+                )
+            output.info(
+                "The push reported a failure, but %s has the scaffold: carrying on.",
+                url,
             )
     output.info("Created %s.", url)
     clone = _clone(ctx, url, "GitHub", init_name=name)

@@ -66,9 +66,19 @@ class GitProviderApi:
             )
         return None
 
-    def _set_provider(self, provider: str, username: str, token: str, host: str):
+    def _set_provider(
+        self,
+        provider: str,
+        username: str,
+        token: str,
+        host: str,
+        create_only: bool = False,
+    ):
         _client = client._get_instance()
         path_params = ["users", "git", "provider"]
+        # With createOnly the backend saves the credential only when the user has none for the provider and host, and answers 409 otherwise.
+        # A backend from before the parameter ignores it and replaces the credential.
+        query_params = {"createOnly": "true"} if create_only else None
 
         provider_config = {
             "gitProvider": provider,
@@ -80,7 +90,11 @@ class GitProviderApi:
         headers = {"content-type": "application/json"}
         return git_provider.GitProvider.from_response_json(
             _client._send_request(
-                "POST", path_params, headers=headers, data=json.dumps(provider_config)
+                "POST",
+                path_params,
+                query_params=query_params,
+                headers=headers,
+                data=json.dumps(provider_config),
             )
         )
 

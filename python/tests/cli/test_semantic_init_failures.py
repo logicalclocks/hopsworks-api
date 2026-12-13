@@ -56,15 +56,32 @@ _OWN_LOGIN = ["gh", "auth", "token"]
 def _shell(monkeypatch, answers):
     """Answer each gh or git command by its first three words; anything else succeeds, and the GitHub CLI is logged in."""
     calls = []
+    remote = []
 
     def run(args, cwd=None, timeout=120, env=None):
         calls.append(list(args))
         default = (0, "gho_secret\n", "") if args[:3] == _OWN_LOGIN else (0, "", "")
+        if args[:3] == ["git", "remote", "add"]:
+            remote.append(args[4])
+        if args[:3] == ["git", "remote", "get-url"]:
+            # git pushes where the remote says.
+            default = (0, f"{remote[-1]}\n", "")
         code, out, err = answers.get(tuple(args[:3]), default)
         return subprocess.CompletedProcess(args, code, out, err)
 
     monkeypatch.setattr(semantic, "_sh", run)
     return calls
+
+
+@pytest.fixture(autouse=True)
+def github(monkeypatch):
+    """GitHub says the GitHub CLI's token is octo's, and git sends no header of its own."""
+    answer = {"check": ("ok", "octo", {"repo"})}
+    monkeypatch.setattr(
+        semantic.github_host, "token_check", lambda host, token: answer["check"]
+    )
+    monkeypatch.setattr(semantic.github_host, "sends_authorization", lambda url: False)
+    return answer
 
 
 def _init_new(*extra):
@@ -76,19 +93,24 @@ def _init_new(*extra):
 @pytest.fixture
 def no_provider(monkeypatch):
     monkeypatch.setattr(git_cmd, "find_provider", mock.Mock(return_value=None))
-    register = mock.Mock()
-    monkeypatch.setattr(git_cmd, "register_provider", register)
+    register = mock.Mock(return_value=True)
+    monkeypatch.setattr(git_cmd, "register_provider_if_absent", register)
     return register
 
 
-def test_a_failed_gh_command_names_it_with_its_error(sl, datasets, monkeypatch):
+def test_a_failed_gh_command_names_it_with_its_error(
+    sl, datasets, no_provider, monkeypatch
+):
     _shell(
         monkeypatch,
-        {("gh", "api", "--hostname"): (1, "", "HTTP 401: Bad credentials\n")},
+        {
+            ("gh", "repo", "view"): (1, "", ""),
+            ("gh", "repo", "create"): (1, "", "HTTP 401: Bad credentials\n"),
+        },
     )
     result = _init_new()
     assert result.exit_code == 1
-    assert "`gh api --hostname` failed: HTTP 401: Bad credentials" in result.output
+    assert "`gh repo create` failed: HTTP 401: Bad credentials" in result.output
     sl.create_project.assert_not_called()
 
 
@@ -99,7 +121,6 @@ def test_a_failed_gh_command_without_stderr_shows_its_stdout(sl, datasets, monke
     _shell(
         monkeypatch,
         {
-            ("gh", "api", "--hostname"): (0, "octo\n", ""),
             ("gh", "repo", "view"): (1, "", ""),
             ("gh", "repo", "create"): (1, "name already exists\n", ""),
         },
@@ -112,7 +133,7 @@ def test_a_failed_gh_command_without_stderr_shows_its_stdout(sl, datasets, monke
 def test_without_a_free_repository_name_nothing_is_created(
     sl, datasets, no_provider, monkeypatch
 ):
-    calls = _shell(monkeypatch, {("gh", "api", "--hostname"): (0, "octo\n", "")})
+    calls = _shell(monkeypatch, {})
     result = _init_new()
     assert result.exit_code == 1
     assert "No free repository name after hops-semantic-sales-99." in result.output
