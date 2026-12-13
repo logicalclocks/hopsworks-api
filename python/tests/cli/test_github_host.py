@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 from hopsworks.cli import github_host
@@ -449,3 +450,36 @@ def test_gh_credential_is_none_without_a_login_or_an_account(monkeypatch):
     assert github_host.gh_credential("github.com") is None
     answers.update(token=(0, "gho_secret\n"), api=(1, ""))
     assert github_host.gh_credential("github.com") is None
+
+
+@pytest.mark.parametrize(
+    ("status", "header", "scopes"),
+    [
+        (200, "repo, workflow, delete_repo", {"repo", "workflow", "delete_repo"}),
+        (200, "", set()),
+        (401, "repo", None),
+    ],
+)
+def test_token_scopes_are_what_the_host_reports(monkeypatch, status, header, scopes):
+    import requests
+
+    seen = {}
+
+    def get(url, **kwargs):
+        seen["url"], seen["kwargs"] = url, kwargs
+        return SimpleNamespace(status_code=status, headers={"X-OAuth-Scopes": header})
+
+    monkeypatch.setattr(requests, "get", get)
+    assert github_host.token_scopes("github.com", "gho_secret") == scopes
+    assert seen["url"] == "https://api.github.com/user"
+    assert seen["kwargs"]["allow_redirects"] is False
+
+
+def test_token_scopes_are_unknown_when_the_host_cannot_be_reached(monkeypatch):
+    import requests
+
+    def get(url, **kwargs):
+        raise requests.ConnectionError("no route")
+
+    monkeypatch.setattr(requests, "get", get)
+    assert github_host.token_scopes("github.com", "gho_secret") is None

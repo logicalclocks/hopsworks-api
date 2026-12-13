@@ -146,50 +146,119 @@ def test_delete_says_what_is_missing(registry):
     assert "No GitHub token registered for github.com." in result.output
 
 
-def test_set_from_gh_registers_the_github_clis_login(registry, monkeypatch):
+@pytest.fixture
+def gh(monkeypatch):
+    """The GitHub CLI: its own login, what its token may do, and the logins it is asked to make."""
     from hopsworks.cli import github_host
 
+    state = mock.Mock(credential=None, after_login=("octo", "gho_new"), runs=[], code=0)
+    state.scopes = {"repo", "read:org", "gist", "workflow"}
+
+    def run(cmd, env=None, check=False):
+        state.runs.append((cmd, env))
+        if cmd[:3] == ["gh", "auth", "login"] and state.code == 0:
+            state.credential = state.after_login
+        return mock.Mock(returncode=state.code)
+
+    monkeypatch.setattr("subprocess.run", run)
+    monkeypatch.setattr(github_host, "gh_credential", lambda host: state.credential)
+    monkeypatch.setattr(github_host, "token_scopes", lambda host, token: state.scopes)
+    return state
+
+
+def _login(*extra):
+    return CliRunner().invoke(cli, ["git", "provider", "login", *extra])
+
+
+def test_login_logs_gh_in_without_delete_repo_and_saves_it_for_the_account(
+    registry, gh, monkeypatch
+):
     _, writes, _ = registry
-    monkeypatch.setattr(
-        github_host, "gh_credential", lambda host: ("octo", "gho_secret")
-    )
-    result = CliRunner().invoke(cli, ["git", "provider", "set", "--from-gh"])
+    monkeypatch.setenv("GH_TOKEN", "exported")
+    result = _login()
     assert result.exit_code == 0, result.output
-    assert writes == [("GitHub", "octo", "gho_secret", "github.com")]
-    assert "gho_secret" not in result.output
-    assert "username octo" in result.output
+    cmd, env = gh.runs[0]
+    assert cmd == [
+        "gh",
+        "auth",
+        "login",
+        "--hostname",
+        "github.com",
+        "--git-protocol",
+        "https",
+        "--web",
+        "--scopes",
+        "workflow",
+    ]
+    assert env["GH_PROMPT_DISABLED"] == "1"
+    assert "GH_TOKEN" not in env
+    assert gh.runs[1][0] == ["gh", "auth", "setup-git", "--hostname", "github.com"]
+    assert writes == [("GitHub", "octo", "gho_new", "github.com")]
+    assert "gho_new" not in result.output
+    # Said before the login starts: the credential is the whole account's.
+    assert "every project, job and terminal of yours uses it" in result.output
 
 
-def test_set_from_gh_leaves_a_registered_provider_alone(registry, monkeypatch):
-    from hopsworks.cli import github_host
-
+def test_login_leaves_a_registered_provider_alone(registry, gh):
     providers, writes, _ = registry
     providers.append(_provider("GitHub", "jim", "github.com"))
-    asked = mock.Mock(return_value=("octo", "gho_secret"))
-    monkeypatch.setattr(github_host, "gh_credential", asked)
-    result = CliRunner().invoke(cli, ["git", "provider", "set", "--from-gh"])
+    result = _login()
     assert result.exit_code == 0, result.output
+    assert "already registered (username jim)" in result.output
+    assert gh.runs == []
     assert writes == []
-    asked.assert_not_called()
 
 
-def test_set_from_gh_without_a_gh_login_registers_nothing(registry, monkeypatch):
-    from hopsworks.cli import github_host
-
+def test_login_saves_an_existing_gh_login_that_cannot_delete_repositories(registry, gh):
     _, writes, _ = registry
-    monkeypatch.setattr(github_host, "gh_credential", lambda host: None)
-    result = CliRunner().invoke(cli, ["git", "provider", "set", "--from-gh"])
+    gh.credential = ("octo", "gho_have")
+    result = _login()
+    assert result.exit_code == 0, result.output
+    assert gh.runs == []
+    assert writes == [("GitHub", "octo", "gho_have", "github.com")]
+
+
+def test_login_does_not_save_a_gh_login_that_can_delete_repositories(registry, gh):
+    _, writes, _ = registry
+    gh.credential = ("octo", "gho_have")
+    gh.scopes = {"repo", "delete_repo"}
+    result = _login()
     assert result.exit_code == 1
-    assert "github-login" in result.output
+    assert "delete_repo" in result.output
+    assert "Account settings > Git providers" in result.output
     assert writes == []
 
 
-@pytest.mark.parametrize(
-    "extra",
-    [["--username", "jim"], ["--token", "t"], ["--provider", "gitlab"]],
-)
-def test_set_from_gh_takes_no_username_token_or_other_provider(registry, extra):
+def test_login_saves_nothing_when_the_scopes_are_not_known(registry, gh):
     _, writes, _ = registry
-    result = CliRunner().invoke(cli, ["git", "provider", "set", "--from-gh", *extra])
-    assert result.exit_code == 2
+    gh.credential = ("octo", "gho_have")
+    gh.scopes = None
+    result = _login()
+    assert result.exit_code == 1
+    assert writes == []
+
+
+def test_login_that_does_not_complete_saves_nothing(registry, gh):
+    _, writes, _ = registry
+    gh.code = 1
+    result = _login()
+    assert result.exit_code == 1
+    assert "did not complete" in result.output
+    assert writes == []
+
+
+def test_login_keeps_a_provider_saved_while_it_ran(registry, gh, monkeypatch):
+    providers, writes, _ = registry
+    saved_meanwhile = gh.after_login
+
+    def run(cmd, env=None, check=False):
+        if cmd[:3] == ["gh", "auth", "login"]:
+            gh.credential = saved_meanwhile
+            providers.append(_provider("GitHub", "jim", "github.com"))
+        return mock.Mock(returncode=0)
+
+    monkeypatch.setattr("subprocess.run", run)
+    result = _login()
+    assert result.exit_code == 0, result.output
+    assert "registered meanwhile (username jim)" in result.output
     assert writes == []

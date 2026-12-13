@@ -19,6 +19,13 @@ HOSTNAME = re.compile(
 TENANT_SUFFIX = ".ghe.com"
 # Where a Hopsworks Terminal has the account's git credentials mounted, one file per provider.
 MOUNT = Path("/srv/hops/git-credentials")
+# The variables `gh` takes a token from instead of the login it has of its own.
+GH_TOKEN_VARS = (
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+)
 
 
 def host() -> str:
@@ -341,6 +348,39 @@ def token_login(name: str, token: str) -> str | None:
     return login if isinstance(login, str) and login else None
 
 
+def token_scopes(name: str, token: str) -> set[str] | None:
+    """The OAuth scopes `token` carries on the GitHub host `name`, as the host reports them (`X-OAuth-Scopes`).
+
+    Args:
+        name: The host.
+        token: The token.
+
+    Returns:
+        The scopes, empty for a token that has none or is not scoped this way (a fine-grained token); None when the host refused the token or could not be reached.
+    """
+    import requests
+
+    def bearer(request: requests.PreparedRequest) -> requests.PreparedRequest:
+        request.headers["Authorization"] = f"Bearer {token}"
+        return request
+
+    try:
+        # As in `token_login`: the token is given as `auth` and no redirect is followed.
+        response = requests.get(
+            f"{api_base(name)}/user",
+            auth=bearer,
+            headers={"Accept": "application/vnd.github+json"},
+            timeout=30,
+            allow_redirects=False,
+        )
+    except requests.RequestException:
+        return None
+    if response.status_code != 200:
+        return None
+    listed = response.headers.get("X-OAuth-Scopes", "")
+    return {scope.strip() for scope in listed.split(",") if scope.strip()}
+
+
 def gh_login(name: str) -> bool:
     """Whether `gh` has a login of its own for the host `name`, one it does not take from the environment.
 
@@ -350,13 +390,7 @@ def gh_login(name: str) -> bool:
     Returns:
         True when `gh auth login` was run for the host.
     """
-    given = (
-        "GH_TOKEN",
-        "GITHUB_TOKEN",
-        "GH_ENTERPRISE_TOKEN",
-        "GITHUB_ENTERPRISE_TOKEN",
-    )
-    env = {k: v for k, v in os.environ.items() if k not in given}
+    env = {k: v for k, v in os.environ.items() if k not in GH_TOKEN_VARS}
     done = _run(["gh", "auth", "token", "--hostname", name.lower()], env=env)
     return done is not None and done.returncode == 0 and bool(done.stdout.strip())
 
@@ -372,13 +406,7 @@ def gh_credential(name: str) -> tuple[str, str] | None:
     Returns:
         The login name and token; None when `gh` has no login for the host, or the host did not say whose it is.
     """
-    given = (
-        "GH_TOKEN",
-        "GITHUB_TOKEN",
-        "GH_ENTERPRISE_TOKEN",
-        "GITHUB_ENTERPRISE_TOKEN",
-    )
-    env = {k: v for k, v in os.environ.items() if k not in given}
+    env = {k: v for k, v in os.environ.items() if k not in GH_TOKEN_VARS}
     name = name.lower()
     token = _run(["gh", "auth", "token", "--hostname", name], env=env)
     if token is None or token.returncode != 0 or not token.stdout.strip():

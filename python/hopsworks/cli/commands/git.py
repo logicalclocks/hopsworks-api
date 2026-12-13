@@ -13,6 +13,8 @@ teleport flow calls; the click commands are the user-facing surface.
 
 from __future__ import annotations
 
+import os
+
 import click
 from hopsworks.cli import output, session
 from hopsworks_common.core import git_provider_api
@@ -180,8 +182,7 @@ def list_cmd(ctx: click.Context) -> None:
     help="github, gitlab or bitbucket.",
 )
 @click.option(
-    "--username",
-    help="Your username on the provider; prompted for when not given.",
+    "--username", prompt="Git username", help="Your username on the provider."
 )
 @click.option(
     "--token",
@@ -197,21 +198,14 @@ def list_cmd(ctx: click.Context) -> None:
     is_flag=True,
     help="Replace a token already registered for this provider and host.",
 )
-@click.option(
-    "--from-gh",
-    is_flag=True,
-    help="Register the GitHub CLI's login (`gh auth login`) for the host: its "
-    "account and token, with no prompt. GitHub only.",
-)
 @click.pass_context
 def set_cmd(
     ctx: click.Context,
     provider: str,
-    username: str | None,
+    username: str,
     token: str | None,
     host: str | None,
     force: bool,
-    from_gh: bool,
 ) -> None:
     """Register a personal access token for a Git provider.
 
@@ -225,16 +219,9 @@ def set_cmd(
         token: The personal access token; prompted for when absent.
         host: Provider host, defaulting to the cluster's GitHub host for GitHub, else the provider's public host.
         force: Replace an existing registration.
-        from_gh: Register the GitHub CLI's own login for the host instead of a given username and token.
     """
     label = canonical_provider(provider)
     host = (host or cluster_host(label)).strip()
-    if from_gh and (label != "GitHub" or username or token):
-        raise click.UsageError(
-            "--from-gh registers the GitHub CLI's login: it is for GitHub, without --username or --token."
-        )
-    if not from_gh and not username:
-        username = click.prompt("Git username")
     session.get_project(ctx)
     existing = find_provider(label, host)
     if existing and not force:
@@ -257,16 +244,6 @@ def set_cmd(
             existing.username,
         )
         return
-    if from_gh:
-        from hopsworks.cli import github_host
-
-        login = github_host.gh_credential(host)
-        if login is None:
-            raise click.ClickException(
-                f"The GitHub CLI has no login for {host} to register: log in with "
-                "`gh auth login` (`github-login` in a Hopsworks terminal) first."
-            )
-        username, token = login
     if not token:
         token = click.prompt(f"{label} personal access token", hide_input=True)
     register_provider(label, username, token, host)
@@ -276,6 +253,115 @@ def set_cmd(
         )
         return
     output.success("✓ Registered %s token for %s (username %s)", label, host, username)
+
+
+# What a GitHub login saved for the whole account may do beyond `gh`'s own minimum: push workflow files, as the account's device login asks.
+_ACCOUNT_LOGIN_SCOPES = "workflow"
+# A scope the account's credential must not carry: every project, job and terminal of the user acts with it.
+_REFUSED_SCOPE = "delete_repo"
+
+
+@provider_group.command("login")
+@click.option(
+    "--host",
+    help="GitHub host (default: the cluster's GitHub host).",
+)
+@click.pass_context
+def login_cmd(ctx: click.Context, host: str | None) -> None:
+    """Log in to GitHub with a browser and save the login as your account's GitHub provider.
+
+    The saved login is used by every project, job and terminal of your account, as a token saved under Account settings > Git providers is.
+    A provider already registered for the host is left alone: nothing is logged in or saved.
+    The GitHub CLI is logged in when it has no login for the host, without the right to delete repositories.
+    A GitHub CLI login that can delete repositories (`github-login` asks for it) is not saved.
+
+    Args:
+        ctx: Click context.
+        host: The GitHub host, defaulting to the cluster's.
+    """
+    import subprocess
+
+    from hopsworks.cli import github_host
+
+    host = (host or cluster_host("GitHub")).strip().lower()
+    session.get_project(ctx)
+    existing = find_provider("GitHub", host)
+    if existing:
+        output.info(
+            "GitHub token for %s is already registered (username %s): left as it is.",
+            host,
+            existing.username,
+        )
+        return
+    output.info(
+        "The login is saved as your Hopsworks account's GitHub provider for %s: "
+        "every project, job and terminal of yours uses it.",
+        host,
+    )
+    login = github_host.gh_credential(host)
+    if login is None:
+        env = {
+            k: v for k, v in os.environ.items() if k not in github_host.GH_TOKEN_VARS
+        }
+        # Every question is answered: gh prints the one-time code and the device page, and waits.
+        env["GH_PROMPT_DISABLED"] = "1"
+        try:
+            done = subprocess.run(
+                [
+                    "gh",
+                    "auth",
+                    "login",
+                    "--hostname",
+                    host,
+                    "--git-protocol",
+                    "https",
+                    "--web",
+                    "--scopes",
+                    _ACCOUNT_LOGIN_SCOPES,
+                ],
+                env=env,
+                check=False,
+            )
+        except OSError as exc:
+            raise click.ClickException(
+                "The GitHub CLI (`gh`) could not be run to log in."
+            ) from exc
+        if done.returncode != 0:
+            raise click.ClickException(
+                f"The GitHub login for {host} did not complete: nothing is saved."
+            )
+        # Without prompts gh does not point git at the login; the login stands without it.
+        subprocess.run(
+            ["gh", "auth", "setup-git", "--hostname", host], env=env, check=False
+        )
+        login = github_host.gh_credential(host)
+        if login is None:
+            raise click.ClickException(
+                f"The GitHub CLI has no login for {host} after logging in: nothing is saved."
+            )
+    username, token = login
+    scopes = github_host.token_scopes(host, token)
+    if scopes is None:
+        raise click.ClickException(
+            f"{host} did not say what the GitHub CLI's login may do: nothing is saved."
+        )
+    if _REFUSED_SCOPE in scopes:
+        raise click.ClickException(
+            f"The GitHub CLI's login for {host} can delete repositories ({_REFUSED_SCOPE}), "
+            "which a credential every project and job of yours uses must not: it is not saved. "
+            "Save a token under Account settings > Git providers instead."
+        )
+    # Read again just before the write: a provider saved meanwhile, in Account settings or another project, is kept.
+    existing = find_provider("GitHub", host)
+    if existing:
+        output.info(
+            "GitHub token for %s was registered meanwhile (username %s): left as it is.",
+            host,
+            existing.username,
+        )
+        return
+    register_provider("GitHub", username, token, host)
+    output.success("✓ Saved the GitHub login for %s (username %s)", host, username)
 
 
 @provider_group.command("delete")
