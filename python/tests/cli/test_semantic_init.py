@@ -988,18 +988,23 @@ class TestInitFromAnExistingRepository:
 class FakeShell:
     """Answers the gh and git commands init runs, recording each with the files in its working directory."""
 
-    def __init__(self, taken=(), logged_in=True, email=False):
+    def __init__(self, taken=(), logged_in=True, email=False, token_accepted=True):
         self.calls = []
+        # The environment each command was given, None for the caller's own.
+        self.envs = []
         self.taken = set(taken)
         self.logged_in = logged_in
         self.email = email
+        self.token_accepted = token_accepted
         self.pushed_files = None
 
-    def __call__(self, args, cwd=None, timeout=120):
+    def __call__(self, args, cwd=None, timeout=120, env=None):
         self.calls.append(list(args))
+        self.envs.append(env)
         if args[:3] == ["gh", "auth", "status"]:
             assert args[3:] == ["--hostname", "github.com"]
-            return self._done(args, 0 if self.logged_in else 1, err="not logged in")
+            ok = self.logged_in if env is None else self.token_accepted
+            return self._done(args, 0 if ok else 1, err="not logged in")
         if args[:5] == ["gh", "api", "--hostname", "github.com", "user"]:
             return self._done(args, 0, out="octo\n")
         if args[:3] == ["gh", "repo", "view"]:
@@ -1039,6 +1044,20 @@ class TestInitInANewRepository:
         find = mocker.patch.object(git_cmd, "find_provider", return_value=None)
         register = mocker.patch.object(git_cmd, "register_provider")
         return SimpleNamespace(find=find, register=register)
+
+    @pytest.fixture(autouse=True)
+    def account(self, mocker):
+        """The GitHub credential the account holds, none unless a test sets one."""
+        held = SimpleNamespace(mounted=True, credential=None)
+        mocker.patch.object(
+            semantic.github_host,
+            "account_credential",
+            lambda host: (held.mounted, held.credential),
+        )
+        mocker.patch.object(
+            semantic.github_host, "stored_credential", return_value=None
+        )
+        return held
 
     def test_creates_pushes_registers_the_token_clones_and_registers(
         self, sl, datasets, feature_groups, git_api, providers, mocker
@@ -1097,10 +1116,10 @@ class TestInitInANewRepository:
         providers.register.side_effect = lambda *a: order.append("register")
         original = shell.__call__
 
-        def recording(args, cwd=None, timeout=120):
+        def recording(args, cwd=None, timeout=120, env=None):
             if args[:3] == ["gh", "repo", "create"]:
                 order.append("create")
-            return original(args, cwd=cwd, timeout=timeout)
+            return original(args, cwd=cwd, timeout=timeout, env=env)
 
         mocker.patch.object(semantic, "_sh", recording)
 
@@ -1202,8 +1221,105 @@ class TestInitInANewRepository:
 
         assert result.exit_code == 1
         assert "gh auth login" in result.output
+        assert "Account settings > Git providers" in result.output
         assert shell.calls == [["gh", "auth", "status", "--hostname", "github.com"]]
         providers.register.assert_not_called()
+        sl.create_project.assert_not_called()
+
+    def test_without_a_gh_login_the_accounts_token_creates_and_pushes(
+        self, sl, datasets, feature_groups, git_api, providers, account, mocker
+    ):
+        account.credential = ("octo", "ghp_saved")
+        providers.find.return_value = SimpleNamespace(username="octo")
+        shell = FakeShell(logged_in=False)
+        mocker.patch.object(semantic, "_sh", shell)
+        mocker.patch.dict("os.environ", {"GIT_CONFIG_COUNT": "1"})
+
+        result = _run("sales", "--from-fg", "orders", "--repo", "new", "--yes")
+
+        assert result.exit_code == 0, result.output
+        assert "ghp_saved" not in result.output
+        assert "token saved in your Hopsworks account" in result.output
+        assert shell.ran("gh", "repo", "create")[0][3] == "octo/hops-semantic-sales"
+        providers.register.assert_not_called()
+        sl.create_project.assert_called_once()
+        # The first check is of gh's own login; every gh command after it is given the token,
+        # and git pushes with it through gh, whatever helper is configured.
+        gh = [
+            (c, e) for c, e in zip(shell.calls, shell.envs, strict=True) if c[0] == "gh"
+        ]
+        assert gh[0][1] is None
+        assert len(gh) > 3
+        for _, env in gh[1:]:
+            assert env["GH_TOKEN"] == "ghp_saved"
+            assert env["GH_ENTERPRISE_TOKEN"] == "ghp_saved"
+            assert env["GIT_CONFIG_COUNT"] == "3"
+            assert env["GIT_CONFIG_KEY_1"] == "credential.https://github.com.helper"
+            assert env["GIT_CONFIG_VALUE_1"] == ""
+            assert env["GIT_CONFIG_KEY_2"] == "credential.https://github.com.helper"
+            assert env["GIT_CONFIG_VALUE_2"] == "!gh auth git-credential"
+
+    def test_a_token_saved_moments_ago_is_waited_for(
+        self, sl, datasets, feature_groups, git_api, providers, account, mocker
+    ):
+        providers.find.return_value = SimpleNamespace(username="octo")
+        shell = FakeShell(logged_in=False)
+        mocker.patch.object(semantic, "_sh", shell)
+
+        def mounted(seconds):
+            account.credential = ("octo", "ghp_saved")
+
+        sleep = mocker.patch.object(semantic.time, "sleep", side_effect=mounted)
+
+        result = _run("sales", "--from-fg", "orders", "--repo", "new", "--yes")
+
+        assert result.exit_code == 0, result.output
+        sleep.assert_called_once()
+        create = shell.calls.index(shell.ran("gh", "repo", "create")[0])
+        assert shell.envs[create]["GH_TOKEN"] == "ghp_saved"
+
+    def test_outside_a_terminal_the_stored_token_is_used(
+        self, sl, datasets, feature_groups, git_api, providers, account, mocker
+    ):
+        account.mounted = False
+        semantic.github_host.stored_credential.return_value = ("octo", "ghp_stored")
+        providers.find.return_value = SimpleNamespace(username="octo")
+        shell = FakeShell(logged_in=False)
+        mocker.patch.object(semantic, "_sh", shell)
+
+        result = _run("sales", "--from-fg", "orders", "--repo", "new", "--yes")
+
+        assert result.exit_code == 0, result.output
+        create = shell.calls.index(shell.ran("gh", "repo", "create")[0])
+        assert shell.envs[create]["GH_TOKEN"] == "ghp_stored"
+
+    def test_a_gh_login_is_used_before_the_accounts_token(
+        self, sl, datasets, feature_groups, git_api, providers, account, mocker
+    ):
+        account.credential = ("octo", "ghp_saved")
+        shell = FakeShell()
+        mocker.patch.object(semantic, "_sh", shell)
+
+        result = _run("sales", "--from-fg", "orders", "--repo", "new", "--yes")
+
+        assert result.exit_code == 0, result.output
+        assert all(env is None for env in shell.envs)
+
+    def test_an_accounts_token_github_refuses_stops_before_anything_is_created(
+        self, sl, datasets, feature_groups, git_api, providers, account, mocker
+    ):
+        account.credential = ("octo", "ghp_saved")
+        shell = FakeShell(logged_in=False, token_accepted=False)
+        mocker.patch.object(semantic, "_sh", shell)
+
+        result = _run("sales", "--from-fg", "orders", "--repo", "new", "--yes")
+
+        assert result.exit_code == 1
+        assert (
+            "refused the GitHub token saved in your Hopsworks account" in result.output
+        )
+        assert "ghp_saved" not in result.output
+        assert shell.calls == [["gh", "auth", "status", "--hostname", "github.com"]] * 2
         sl.create_project.assert_not_called()
 
     def test_a_failed_clone_says_how_to_register_the_repository(

@@ -53,7 +53,7 @@ def _shell(monkeypatch, answers):
     """Answer each gh or git command by its first three words; anything else succeeds."""
     calls = []
 
-    def run(args, cwd=None, timeout=120):
+    def run(args, cwd=None, timeout=120, env=None):
         calls.append(list(args))
         code, out, err = answers.get(tuple(args[:3]), (0, "", ""))
         return subprocess.CompletedProcess(args, code, out, err)
