@@ -710,6 +710,24 @@ class TestVectorDbClient:
         with pytest.raises(FeatureStoreException, match='fg\\["<name>"\\]'):
             self.target._check_filter(not_a_filter, self.fg)
 
+    def test_a_row_written_before_a_feature_was_appended_reads_none_for_it(
+        self, mocker
+    ):
+        # The document of the search holds f1 and f2 only: f3, f_bool and f_ts were appended later.
+        assert self.fg.find_neighbors([1.0, 2.0, 3.0], k=1) == [
+            (0.0, [4, [9, 4, 4], None, None, None])
+        ]
+
+        mocker.patch.object(
+            type(self.fg),
+            "primary_key",
+            new_callable=mock.PropertyMock,
+            return_value=["f1"],
+        )
+        assert vector_db_client.VectorDbClient._read_feature_group(self.fg, n=1) == [
+            [4, [9, 4, 4], None, None, None]
+        ]
+
     def test_find_neighbors_refuses_a_bool_filter(self):
         with pytest.raises(FeatureStoreException, match="not a `Filter` or `Logic`"):
             self.target._find_neighbors(

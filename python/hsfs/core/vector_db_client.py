@@ -1213,9 +1213,17 @@ class VectorDbClient:
                 filter=filter,
             )
             return [
-                [result[f.name] for f in feature_group.columns] for result in results
+                VectorDbClient._row(result, feature_group.columns) for result in results
             ]
         raise FeatureStoreException("Feature group does not have embedding.")
+
+    @staticmethod
+    def _row(result: dict, features) -> list:
+        """The values of a document in the order of the features, None where the document holds none.
+
+        A row written before a feature was appended holds no value for it.
+        """
+        return [result.get(feature.name) for feature in features]
 
     def _count(self, fg, options=None):
         query = {
