@@ -156,7 +156,7 @@
 | python/hopsworks/mcp/tools/jobs.py                                               |       25 |       11 |     56% |59-66, 81-89 |
 | python/hopsworks/mcp/tools/ontology.py                                           |       66 |       16 |     76% |44, 50-51, 119, 141, 196, 218-221, 260-261, 266-269 |
 | python/hopsworks/mcp/tools/project.py                                            |       59 |       30 |     49% |64, 77, 83, 115-135, 152-158, 180-184, 204-209 |
-| python/hopsworks/mcp/tools/semantic\_layer.py                                    |      155 |       17 |     89% |77-80, 204, 271, 314, 354, 389, 419, 454, 490, 527, 549, 568, 591, 618 |
+| python/hopsworks/mcp/tools/semantic\_layer.py                                    |      119 |       13 |     89% |161, 217, 260, 300, 322, 348, 385, 421, 458, 480, 499, 522, 549 |
 | python/hopsworks/mcp/tools/terminal.py                                           |       59 |       36 |     39% |36-38, 62-65, 81-111, 123-127, 141-147, 162-168 |
 | python/hopsworks/mcp/utils/\_\_init\_\_.py                                       |        0 |        0 |    100% |           |
 | python/hopsworks/mcp/utils/auth.py                                               |       11 |        0 |    100% |           |
@@ -243,6 +243,7 @@
 | python/hopsworks\_common/core/search\_api.py                                     |      133 |       62 |     53% |59-61, 67, 73, 79, 83, 86, 98-117, 124, 129, 133, 136, 148-152, 251, 313-322, 376-385, 439-448, 499-508, 528-539, 561-576, 602, 608, 624-626, 630-632 |
 | python/hopsworks\_common/core/secret\_api.py                                     |       61 |       16 |     74% |57-62, 92-93, 119-125, 161-163, 231-237 |
 | python/hopsworks\_common/core/semantic\_layer\_api.py                            |      588 |       12 |     98% |475, 679, 988-989, 991, 1203, 1362, 1446-1450 |
+| python/hopsworks\_common/core/semantic\_layer\_text.py                           |       48 |        4 |     92% |     59-62 |
 | python/hopsworks\_common/core/services\_api.py                                   |       10 |        3 |     70% |     30-35 |
 | python/hopsworks\_common/core/sink\_job\_configuration.py                        |      465 |       60 |     87% |69, 97-98, 101, 108-109, 117, 121, 126, 130, 154, 188-195, 197, 205, 259, 373, 480, 484, 489, 493, 504, 508, 521, 527-539, 548-556, 663-664, 680-681, 700-701, 710-711, 720-721, 755, 764, 773-774, 810, 949 |
 | python/hopsworks\_common/core/superset\_api.py                                   |      174 |       46 |     74% |111-112, 212, 242-254, 267, 277, 292, 305, 339-352, 365, 375, 390, 403, 435-449, 462, 472, 487, 502, 512 |
@@ -418,7 +419,7 @@
 | python/hsfs/core/training\_snapshot.py                                           |       36 |        0 |    100% |           |
 | python/hsfs/core/transformation\_execution\_dag.py                               |      179 |       25 |     86% |78, 200, 209-220, 262, 327-328, 346-360 |
 | python/hsfs/core/transformation\_function\_api.py                                |       26 |       16 |     38% |42-51, 80-95, 108-118 |
-| python/hsfs/core/transformation\_function\_engine.py                             |      557 |       82 |     85% |221-222, 230-240, 264, 295-299, 321, 326-339, 373-375, 396, 410, 848, 890-891, 900, 905-910, 917-923, 988, 990, 1045-1065, 1078-1094, 1174-1184, 1239, 1345, 1357, 1420-1429, 1543, 1662-1667, 1719, 1804-1809, 1842 |
+| python/hsfs/core/transformation\_function\_engine.py                             |      557 |       80 |     86% |221-222, 230-240, 264, 295-299, 321, 326-339, 373-375, 396, 410, 848, 890-891, 900, 905-910, 917-923, 1045-1065, 1078-1094, 1174-1184, 1239, 1345, 1357, 1420-1429, 1543, 1662-1667, 1719, 1804-1809, 1842 |
 | python/hsfs/core/transformation\_telemetry.py                                    |      141 |       10 |     93% |152, 217, 250-251, 254-256, 324-325, 333-334 |
 | python/hsfs/core/type\_systems.py                                                |        2 |        0 |    100% |           |
 | python/hsfs/core/util\_sql.py                                                    |       38 |       21 |     45% |37-74, 91-106 |
@@ -562,7 +563,7 @@
 | python/hsml/utils/schema/tensor.py                                               |        8 |        0 |    100% |           |
 | python/hsml/utils/schema/tensor\_schema.py                                       |       34 |        0 |    100% |           |
 | python/hsml/version.py                                                           |        2 |        2 |      0% |     17-22 |
-| **TOTAL**                                                                        | **71442** | **11267** | **84%** |           |
+| **TOTAL**                                                                        | **71454** | **11265** | **84%** |           |
 
 
 ## Setup coverage badge
