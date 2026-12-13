@@ -798,7 +798,14 @@ def _record_llm(system: _System, pick: dict) -> None:
 
 
 def llm_models(ctx: click.Context) -> dict:
-    """The models of the project's LLM gateway, as `ModelServing.get_llm_models` lists them; a failed listing stops the command."""
+    """List the models of the project's LLM gateway; a failed listing stops the command.
+
+    Args:
+        ctx: The command's context, which holds the session.
+
+    Returns:
+        The models, as `ModelServing.get_llm_models` lists them.
+    """
     try:
         return session.get_project(ctx).get_model_serving().get_llm_models()
     except Exception as exc:  # noqa: BLE001 - reported as the reason the build stops
