@@ -54,8 +54,8 @@
             </div>
         </aside>
         <h2>
-            <span class="text">789 statements &nbsp;</span>
-            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">789<span class="text"> run</span></button>
+            <span class="text">788 statements &nbsp;</span>
+            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">788<span class="text"> run</span></button>
             <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">0<span class="text"> missing</span></button>
             <button type="button" class="exc show_exc button_toggle_exc" value="exc" data-shortcut="x" title="Toggle lines excluded">0<span class="text"> excluded</span></button>
         </h2>
@@ -65,7 +65,7 @@
             <a id="nextFileLink" class="nav" href="z_a66cbfc5f0e52186_setup_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.17.5">coverage.py v7.17.5</a>,
-            created at 2026-12-13 09:53 +0000
+            created at 2026-12-13 10:19 +0000
         </p>
         <aside class="hidden">
             <button type="button" class="button_next_chunk" data-shortcut="j"></button>
@@ -137,7 +137,7 @@
     <p class="run"><span class="n"><a id="t55" href="#t55">55</a></span><span class="t"><span class="key">import</span> <span class="nam">click</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t56" href="#t56">56</a></span><span class="t"><span class="key">from</span> <span class="nam">hopsworks</span><span class="op">.</span><span class="nam">cli</span> <span class="key">import</span> <span class="nam">git_sync</span><span class="op">,</span> <span class="nam">output</span><span class="op">,</span> <span class="nam">terminal_api</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t57" href="#t57">57</a></span><span class="t"><span class="key">from</span> <span class="nam">hopsworks</span><span class="op">.</span><span class="nam">cli</span> <span class="key">import</span> <span class="nam">session</span> <span class="key">as</span> <span class="nam">conn</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t58" href="#t58">58</a></span><span class="t"><span class="key">from</span> <span class="nam">hopsworks_common</span> <span class="key">import</span> <span class="nam">client</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t58" href="#t58">58</a></span><span class="t"><span class="key">from</span> <span class="nam">hopsworks_common</span> <span class="key">import</span> <span class="nam">client</span><span class="op">,</span> <span class="nam">util</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t59" href="#t59">59</a></span><span class="t"><span class="key">from</span> <span class="nam">hopsworks_common</span><span class="op">.</span><span class="nam">client</span><span class="op">.</span><span class="nam">exceptions</span> <span class="key">import</span> <span class="nam">RestAPIError</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t60" href="#t60">60</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t61" href="#t61">61</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
@@ -568,8 +568,8 @@
     <p class="pln"><span class="n"><a id="t486" href="#t486">486</a></span><span class="t"><span class="str">    ``?terminal=open`` query param on load and opens it, so this is the URL</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t487" href="#t487">487</a></span><span class="t"><span class="str">    that lands a teleported session straight in the terminal.</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t488" href="#t488">488</a></span><span class="t"><span class="str">    &quot;&quot;&quot;</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t489" href="#t489">489</a></span><span class="t">    <span class="nam">base</span> <span class="op">=</span> <span class="nam">client</span><span class="op">.</span><span class="nam">_get_instance</span><span class="op">(</span><span class="op">)</span><span class="op">.</span><span class="nam">_base_url</span><span class="op">.</span><span class="nam">rstrip</span><span class="op">(</span><span class="str">&quot;/&quot;</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t490" href="#t490">490</a></span><span class="t">    <span class="key">return</span> <span class="fst">f&quot;</span><span class="op">{</span><span class="nam">base</span><span class="op">}</span><span class="fst">/p/</span><span class="op">{</span><span class="nam">project_id</span><span class="op">}</span><span class="fst">?terminal=open</span><span class="fst">&quot;</span>&nbsp;</span><span class="r"></span></p>
+    <p class="pln"><span class="n"><a id="t489" href="#t489">489</a></span><span class="t">    <span class="com"># On the public host: in a terminal pod the client&#x27;s own address is a service name no browser resolves.</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t490" href="#t490">490</a></span><span class="t">    <span class="key">return</span> <span class="nam">util</span><span class="op">.</span><span class="nam">_get_hostname_replaced_url</span><span class="op">(</span><span class="fst">f&quot;</span><span class="fst">/p/</span><span class="op">{</span><span class="nam">project_id</span><span class="op">}</span><span class="fst">?terminal=open</span><span class="fst">&quot;</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t491" href="#t491">491</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t492" href="#t492">492</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t493" href="#t493">493</a></span><span class="t"><span class="key">def</span> <span class="nam">_open_browser</span><span class="op">(</span><span class="nam">url</span><span class="op">:</span> <span class="nam">str</span><span class="op">)</span> <span class="op">-&gt;</span> <span class="nam">bool</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
@@ -2009,7 +2009,7 @@
             <a class="nav" href="z_a66cbfc5f0e52186_setup_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.17.5">coverage.py v7.17.5</a>,
-            created at 2026-12-13 09:53 +0000
+            created at 2026-12-13 10:19 +0000
         </p>
     </div>
 </footer>
