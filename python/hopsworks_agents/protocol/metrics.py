@@ -8,7 +8,6 @@ Nothing is recorded or served when `prometheus_client` is not installed.
 
 from __future__ import annotations
 
-import contextlib
 import contextvars
 import sys
 import threading
@@ -98,18 +97,42 @@ def _kserve_histogram() -> Any:
 
 
 def _adopt_kserve() -> Any:
-    """Take KServe's histogram out of the default registry, to publish it from `_Collector`; `None` when it is not loaded.
+    """Stop KServe's histogram publishing itself, so `_Collector` publishes it; `None` when it is not loaded.
 
-    Done before an exposition is generated rather than while one is: the registry has listed its collectors by then, and would still publish the one just removed.
+    The histogram stays in the default registry, where it holds its name, and collects nothing there from now on.
+    Taking it out of the registry instead would be late for an exposition already being generated: the registry has listed its collectors by then, and would publish the family twice that once.
+    Silenced, it publishes nothing later in that same exposition either, since this collector is registered when the app is built and so comes first.
     """
     histogram = _kserve_histogram()
-    if histogram is not None:
-        from prometheus_client import REGISTRY
-
-        # KeyError: adopted before
-        with contextlib.suppress(KeyError):
-            REGISTRY.unregister(histogram)
+    if histogram is not None and "collect" not in vars(histogram):
+        histogram.collect = list
     return histogram
+
+
+def _merge(family: Any, theirs: Any) -> None:
+    """Add the samples of `theirs` to `family`, both collected from a histogram of the same name.
+
+    A series both have, which is one deployment name used by the agent and by a model served in the same process, is published once: its buckets, count and sum are added up.
+    Published twice, Prometheus would refuse the whole scrape.
+    """
+    at = {
+        (sample.name, frozenset(sample.labels.items())): index
+        for index, sample in enumerate(family.samples)
+    }
+    for sample in theirs.samples:
+        key = (sample.name, frozenset(sample.labels.items()))
+        index = at.get(key)
+        if index is None:
+            at[key] = len(family.samples)
+            family.samples.append(sample)
+            continue
+        ours = family.samples[index]
+        if sample.name.endswith("_created"):
+            # when the series began, which is when the earlier of the two did
+            value = min(ours.value, sample.value)
+        else:
+            value = ours.value + sample.value
+        family.samples[index] = ours._replace(value=value)
 
 
 def _declare(model_name: str) -> None:
@@ -136,7 +159,7 @@ class _Collector:
 
     `request_predict_seconds` has one owner in a registry, or the exposition holds the family twice and Prometheus refuses the scrape.
     An agent that imports `kserve` loads KServe's histogram of that name into the same registry, at any time.
-    This collector is the owner: it takes KServe's histogram out of the registry and publishes its series with the agent's own, as one family.
+    This collector is the owner: it silences KServe's histogram and publishes its series with the agent's own, as one family, whoever generates the exposition.
     The agent's turns stay in the agent's histogram throughout, so their series is the same before and after the import.
     """
 
@@ -149,8 +172,9 @@ class _Collector:
         kserve = _adopt_kserve()
         if kserve is not None:
             for family in families:
-                for theirs in kserve.collect():
-                    family.samples.extend(theirs.samples)
+                # the class's own collect: the instance's is silenced
+                for theirs in type(kserve).collect(kserve):
+                    _merge(family, theirs)
         yield from families
         yield from _agent.collect()
 
@@ -183,6 +207,8 @@ def _register() -> bool:
                 registry=None,
             )
             REGISTRY.register(_Collector())
+            # Loaded before the agent: it is ahead of the collector in the registry, so silenced now.
+            _adopt_kserve()
     return True
 
 
@@ -190,7 +216,6 @@ def _exposition() -> tuple[bytes, str]:
     """The default registry in the Prometheus text format, and its content type."""
     from prometheus_client import CONTENT_TYPE_LATEST, REGISTRY, generate_latest
 
-    _adopt_kserve()
     return generate_latest(REGISTRY), CONTENT_TYPE_LATEST
 
 

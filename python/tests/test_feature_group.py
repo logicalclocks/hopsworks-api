@@ -765,8 +765,8 @@ class TestFeatureGroup:
             return_value=(None, None),
         )
         mock_engine = mocker.patch("hsfs.engine._get_instance")
-        mock_engine.return_value._convert_to_default_dataframe.side_effect = lambda df: (
-            df
+        mock_engine.return_value._convert_to_default_dataframe.side_effect = (
+            lambda df: (df)
         )
 
         fg = feature_group.FeatureGroup(

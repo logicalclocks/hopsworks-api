@@ -1,7 +1,6 @@
 """What an agent publishes for Prometheus: the histogram the deployment dashboard reads."""
 
 import asyncio
-import contextlib
 import sys
 import types
 import uuid
@@ -351,9 +350,7 @@ def load_kserve(monkeypatch):
 
     yield load
     for histogram in loaded:
-        # the agent's collector may have taken it out, to publish it itself
-        with contextlib.suppress(KeyError):
-            prometheus_client.REGISTRY.unregister(histogram)
+        prometheus_client.REGISTRY.unregister(histogram)
 
 
 def families(text):
@@ -424,12 +421,51 @@ class TestWithKServeLoaded:
         TestClient(app).post("/v1/chat", json=message())
         kserve = load_kserve()
         kserve.labels("a-model").observe(0.1)
-        TestClient(app).get("/metrics")
+
+        # the first exposition after KServe loads, and the one after it
+        for _ in range(2):
+            text = prometheus_client.generate_latest(
+                prometheus_client.REGISTRY
+            ).decode()
+            declared, lines = families(text)
+            assert declared == 1
+            assert len(lines) == len(set(lines)), "a sample is published twice"
+            assert 'request_predict_seconds_count{model_name="a-model"} 1.0' in text
+            assert f'request_predict_seconds_count{{model_name="{name}"}} 1.0' in text
+
+    @pytest.mark.parametrize("kserve_first", [True, False])
+    def test_a_model_named_as_the_agent_shares_one_series(
+        self, load_kserve, kserve_first
+    ):
+        # one deployment name, observed by the agent and by a model served in
+        # the same process: one series, or Prometheus refuses the scrape
+        name = f"agent-{uuid.uuid4().hex}"
+        kserve = load_kserve() if kserve_first else None
+        app, _ = build(name)
+        client = TestClient(app)
+        client.post("/v1/chat", json=message())
+        client.post("/v1/chat", json=message())
+        kserve = kserve or load_kserve()
+        kserve.labels(name).observe(0.3)
+        kserve.labels(name).observe(20)
+        kserve.labels("a-model").observe(0.1)
 
         text = prometheus_client.generate_latest(prometheus_client.REGISTRY).decode()
         declared, lines = families(text)
         assert declared == 1
-        assert len(lines) == len(set(lines))
+        assert len(lines) == len(set(lines)), "a sample is published twice"
+        both = samples(client, name)
+        assert both["_count"] == 4
+        assert both["_sum"] > 20.3
+        # the agent's two fast turns, then the model's 0.3 s, then its 20 s
+        assert both[("bucket", "0.25")] == 2
+        assert both[("bucket", "0.5")] == 3
+        assert both[("bucket", "10.0")] == 3
+        assert both[("bucket", "+Inf")] == 4
+        assert count(client, "a-model") == 1
+        # the agent's own histogram holds the agent's turns only
+        agent = samples(client, name, request_metrics.AGENT_REQUEST_SECONDS)
+        assert agent["_count"] == 2
 
     def test_without_kserve_the_agent_owns_the_family(self):
         app, name = build()
