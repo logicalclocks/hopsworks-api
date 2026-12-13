@@ -360,6 +360,10 @@ def test_analytics_ingestion_is_a_built_in():
     assert "analytics-ingestion" in factory_spec.BUILTINS
 
 
+def test_ml_autoresearch_is_a_built_in():
+    assert "ml-autoresearch" in factory_spec.BUILTINS
+
+
 ONTOLOGY = """\
 apiVersion: hopsworks.ai/factory/v1
 kind: Factory

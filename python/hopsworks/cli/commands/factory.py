@@ -1,8 +1,9 @@
 """``hops factory``: the software factories of this project, and the systems they build.
 
-Fourteen are built in, as YAML definitions the cluster ships: ``ml-batch``,
+Fifteen are built in, as YAML definitions the cluster ships: ``ml-batch``,
 ``ml-realtime``, ``ml-streaming`` and ``ml-agent`` build ML systems, ``ml-finetune``
-fine-tunes a foundation model with LoRA, ``ml-rag`` indexes documents and answers
+fine-tunes a foundation model with LoRA, ``ml-autoresearch`` runs an Auto Research
+campaign on a training pipeline, ``ml-rag`` indexes documents and answers
 questions over them, ``analytics-bronze``,
 ``analytics-silver``, ``analytics-gold`` and ``analytics-semantic`` build analytics layers,
 ``analytics-pipeline`` builds a data pipeline, ``analytics-ingestion`` the

@@ -27,6 +27,7 @@ BUILTINS = (
     "ml-streaming",
     "ml-agent",
     "ml-finetune",
+    "ml-autoresearch",
     "ml-rag",
     "analytics-bronze",
     "analytics-silver",
