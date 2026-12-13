@@ -276,7 +276,7 @@ The SDK's `create_dashboard` and `explore_url`, the charts, the errors that mean
 
 The Hopsworks MCP server (`hopsworks-mcp`) serves the semantic layer to agents with dbt-mcp's tool names, so an agent written for dbt finds them: [references/agent-tools.md](references/agent-tools.md).
 Answer metric questions with these tools rather than SQL over feature groups: the definitions hold the joins, filters and aggregations the metric owners agreed on.
-An agent deployment gets the read-only ones in its own tool list with `semantic_tools(framework, "<semantic project>")` from `hopsworks_agents.protocol`; its queries run as the user who started the deployment.
+An agent deployment gets the read-only ones in its own tool list with `semantic_tools(framework, "<semantic project>")` from `hopsworks_agents.protocol`; its queries run as the user who last started or updated the deployment.
 
 ## Errors
 

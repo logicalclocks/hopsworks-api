@@ -449,7 +449,8 @@ agent = create_react_agent(llm, [*my_tools, *semantic_tools("langgraph", "sales"
 - `list_metrics` takes `tag`, to list only the metrics whose definitions set those tags.
 
 > **Queries run as the deployment's user, not as the person in the conversation.**
-> They run on Trino as the `<project>__<user>` of whoever started the deployment, so every caller of the agent sees what that user can read.
+> They run on Trino as the `<project>__<user>` of whoever last started or updated the deployment, so every caller of the agent sees what that user can read.
+> An update, a rollback or a Git sync by another member moves the agent's queries to that member.
 > Do not give these tools to an agent whose callers may see less.
 
 ## A2A (Agent2Agent)

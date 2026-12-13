@@ -33,4 +33,4 @@ tools = [*my_tools, *semantic_tools("langgraph", "sales")]   # or llamaindex, op
 - It serves `list_metrics`, `get_dimensions`, `get_entities`, `get_dimension_values`, `list_saved_queries`, `query_metrics`, `query_saved_query` and `get_metrics_compiled_sql`; without a semantic project name, also `list_semantic_projects`.
 - `include=(...)` registers a subset by name.
 - A failure is a sentence in the tool result, not an exception.
-- Queries run on Trino as the user who started the deployment, whoever is in the conversation.
+- Queries run on Trino as the user who last started or updated the deployment, whoever is in the conversation. An update by another member moves them to that member.
