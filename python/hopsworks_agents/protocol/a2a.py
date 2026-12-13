@@ -77,6 +77,7 @@ from starlette.routing import Mount
 
 from . import a2a_delegations as _delegations
 from . import a2a_store as _store
+from . import metrics as request_metrics
 from .a2a_artifacts import (
     ARTIFACTS_PATH,
     _read_spilled,
@@ -110,7 +111,7 @@ from .scope import _principal, _principal_of
 
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable
 
     from a2a.server.events import EventQueue
 
@@ -417,6 +418,48 @@ class _BoundedTaskStore(TaskStore):
                 await self._on_drop(dropped)
 
 
+class _TimedRequestHandler(DefaultRequestHandlerV2):
+    """The request handler, counting every message into the agent's request metrics.
+
+    Here rather than at the HTTP routes because this is the one place every binding passes: on the JSON-RPC route a message and a task read share a path, and gRPC is another server altogether.
+    A message that arrived over HTTP is marked for the request's own timer, which stops when the reply has been sent; one that arrived another way is timed here, to its reply or to the end of its stream.
+    Reading, cancelling or subscribing to a task is not a turn, and neither is running a lost task again: its caller sent one message, which the replica that lost it counted.
+    """
+
+    def __init__(self, model_name: str, **kwargs: Any):
+        super().__init__(**kwargs)
+        self._model_name = model_name
+
+    @staticmethod
+    def _timed_here(context: ServerCallContext) -> bool:
+        if RETRY_STATE_KEY in (context.state or {}):
+            return False
+        return not request_metrics._mark_turn()
+
+    async def on_message_send(self, params: Any, context: ServerCallContext) -> Any:
+        if not self._timed_here(context):
+            return await super().on_message_send(params, context)
+        started = time.perf_counter()
+        try:
+            return await super().on_message_send(params, context)
+        finally:
+            request_metrics._observe(self._model_name, time.perf_counter() - started)
+
+    async def on_message_send_stream(
+        self, params: Any, context: ServerCallContext
+    ) -> AsyncIterator[Any]:
+        timed = self._timed_here(context)
+        started = time.perf_counter()
+        try:
+            async for event in super().on_message_send_stream(params, context):
+                yield event
+        finally:
+            if timed:
+                request_metrics._observe(
+                    self._model_name, time.perf_counter() - started
+                )
+
+
 class A2AServer:
     """The A2A face of one ``AgentApp``: its card, handler and routes.
 
@@ -538,7 +581,8 @@ class A2AServer:
             if self.push
             else None
         )
-        self.handler = DefaultRequestHandlerV2(
+        self.handler = _TimedRequestHandler(
+            app._metrics_name,
             agent_executor=self.executor,
             task_store=handler_store,
             agent_card=self._card(self._public_url() or "http://localhost"),

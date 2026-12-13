@@ -111,6 +111,7 @@ if TYPE_CHECKING:
     from hopsworks_common.alert import FeatureGroupAlert
     from hsfs.constructor.filter import Filter, Logic
     from hsfs.core.job import Job
+    from hsfs.core.multi_table_ingestion import MultiTableIngestionJob
     from hsfs.ge_validation_result import ValidationResult
     from hsfs.hopsworks_udf import HopsworksUdf
     from hsfs.statistics import Statistics
@@ -3617,7 +3618,7 @@ class FeatureGroup(FeatureGroupBase):
         online_disk: bool | None = None,
         sink_enabled: bool | None = False,
         sink_job_conf: SinkJobConfiguration | dict[str, Any] | None = None,
-        sink_job: job.Job | dict[str, Any] | None = None,
+        sink_job: job.Job | MultiTableIngestionJob | dict[str, Any] | None = None,
         missing_mandatory_tags: list[dict[str, Any]] | None = None,
         tags: list[tag.Tag] | None = None,
         partitioned_by: list[str] | None = None,
@@ -6455,8 +6456,12 @@ class FeatureGroup(FeatureGroupBase):
 
     @public
     @property
-    def sink_job(self) -> job.Job | None:
-        """Return the sink job created for this feature group, if any."""
+    def sink_job(self) -> job.Job | MultiTableIngestionJob | None:
+        """Return the sink job created for this feature group, if any.
+
+        A feature group attached to a shared multi-table ingestion job holds that job's builder here, a [`MultiTableIngestionJob`][hsfs.core.multi_table_ingestion.MultiTableIngestionJob], also after the group is saved.
+        The job on the server is what [`MultiTableIngestionJob.save`][hsfs.core.multi_table_ingestion.MultiTableIngestionJob.save] returns.
+        """
         return self._sink_job
 
     @public
