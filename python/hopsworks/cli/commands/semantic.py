@@ -2460,7 +2460,7 @@ def _account_login(host: str, account: str | None) -> tuple[str, str]:
                 f"(username {provider.username}), so no repository is created. {follows}"
             )
         else:
-            state, owner, _ = github_host.token_check(host, held[1])
+            state, owner, scopes = github_host.token_check(host, held[1])
             if state == "unreachable":
                 raise click.ClickException(
                     f"{host} could not be reached to check the GitHub token saved in your Hopsworks "
@@ -2472,6 +2472,15 @@ def _account_login(host: str, account: str | None) -> tuple[str, str]:
                     f"{host} did not accept the GitHub token saved in your Hopsworks account (username "
                     f"{provider.username}). Replace the token under Account settings > Git providers, or "
                     "log in with `gh auth login` (`github-login` in a Hopsworks terminal), and run init again."
+                )
+            elif scopes is not None and "repo" not in scopes:
+                # Where GitHub lists what the token may do: init creates a private repository, which takes `repo`.
+                problem = (
+                    f"The GitHub token saved in your Hopsworks account for {host} (username "
+                    f"{provider.username}) cannot create private repositories (it has "
+                    f"{', '.join(sorted(scopes)) or 'no scopes'}, not repo), so no repository is created. "
+                    "Replace the token under Account settings > Git providers, or with `hops git "
+                    "provider set --force`, and run init again."
                 )
             elif not _same_account(owner, provider.username):
                 problem = (

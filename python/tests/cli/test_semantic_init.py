@@ -2110,6 +2110,28 @@ class TestInitInANewRepository:
         account.sleep.assert_called_once()
         assert shell.env_of("gh", "repo", "create")["GH_TOKEN"] == "ghp_first"
 
+    def test_a_public_only_account_token_creates_nothing(
+        self, sl, datasets, feature_groups, git_api, providers, account, mocker
+    ):
+        # The GitHub CLI is logged out; the account's token is the owner's, for public repositories only.
+        account.credential = ("jim", "ghp_public")
+        account.checks["ghp_public"] = ("ok", "jim", {"public_repo"})
+        providers.find.return_value = SimpleNamespace(
+            username="jim", _token="ghp_public"
+        )
+        shell = FakeShell(logged_in=False)
+        mocker.patch.object(semantic, "_sh", shell)
+
+        result = _run("sales", "--from-fg", "orders", "--repo", "new", "--yes")
+
+        assert result.exit_code == 1
+        assert "cannot create private repositories (it has public_repo, not repo)" in (
+            result.output
+        )
+        assert "hops git provider set --force" in result.output
+        assert "ghp_" not in result.output
+        assert not shell.ran("gh", "repo", "create")
+
     def test_a_replaced_token_the_terminal_never_follows_is_not_used(
         self, sl, datasets, feature_groups, git_api, providers, account, mocker
     ):
