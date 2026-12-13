@@ -295,6 +295,36 @@ class TestVectorDbClient:
             {"terms": {"f_str": more}},
         ]
 
+    def test_a_list_held_in_two_places_costs_its_phrases_in_each(self):
+        """One `Filter` object in two branches is written out twice, as two equal ones are, so both spellings are one query with one warning."""
+        most = vector_db_client.VectorDbClient._MAX_PHRASES
+        values = [f"v{i}" for i in range(most // 2 + 1)]
+        shared = self.f_str.isin(values)
+
+        def in_two_branches(first, second):
+            return (first & (self.f1 >= 7)) | (second & (self.f1 <= 2))
+
+        with pytest.warns(UserWarning, match="more than 256 string values") as once:
+            reused = self.target._get_query_filter(in_two_branches(shared, shared))
+        with pytest.warns(UserWarning, match="more than 256 string values") as twice:
+            rebuilt = self.target._get_query_filter(
+                in_two_branches(self.f_str.isin(values), self.f_str.isin(values))
+            )
+
+        assert reused == rebuilt
+        assert [str(w.message) for w in once] == [str(w.message) for w in twice]
+        for branch in reused[0]["bool"]["should"]:
+            assert self._on_words(branch["bool"]["must"][0]) == {
+                "terms": {"f_str": values}
+            }
+
+        half = values[: most // 2]
+        fits = self.f_str.isin(half)
+        (within,) = self.target._get_query_filter(in_two_branches(fits, fits))
+        for branch in within["bool"]["should"]:
+            on_words = self._on_words(branch["bool"]["must"][0])
+            assert len(on_words["bool"]["should"]) == most // 2
+
     def test_a_string_is_not_compared_with_none(self):
         for filter in (
             self.f_str == None,  # noqa: E711

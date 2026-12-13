@@ -886,9 +886,11 @@ class VectorDbClient:
 
         OpenSearch counts the clauses of a query together, so one filter has `_MAX_PHRASES` phrases in all.
         They go to the shortest lists first, and to every list of a length or to none of that length, so that a filter is the same query however its parts are ordered.
+        A list that the filter holds in several places is written out in each of them, so it costs its phrases once per place, whether the places share one `Filter` object or hold equal ones.
         A list left without them compares such rows by single words, as it did before, which a warning says.
         """
         sizes: dict[int, int] = {}
+        places: dict[int, int] = {}
         pending = [filter]
         while pending:
             node = pending.pop()
@@ -905,14 +907,16 @@ class VectorDbClient:
                 values = self._convert_filter_value(node.value, "string", Filter.IN)
                 values = values if isinstance(values, list) else [values]
                 sizes[id(node)] = len({str(item) for item in values})
+                places[id(node)] = places.get(id(node), 0) + 1
         granted: set[int] = set()
         left = self._MAX_PHRASES
         for size in sorted(set(sizes.values())):
             same = [node for node, count in sizes.items() if count == size]
-            if size * len(same) > left:
+            cost = size * sum(places[node] for node in same)
+            if cost > left:
                 break
             granted.update(same)
-            left -= size * len(same)
+            left -= cost
         if len(granted) < len(sizes):
             warnings.warn(
                 f"The filter holds more than {self._MAX_PHRASES} string values in its `isin` lists. "
