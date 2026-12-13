@@ -80,7 +80,9 @@ def github(monkeypatch):
     monkeypatch.setattr(
         semantic.github_host, "token_check", lambda host, token: answer["check"]
     )
-    monkeypatch.setattr(semantic.github_host, "sends_authorization", lambda url: False)
+    monkeypatch.setattr(
+        semantic.github_host, "sends_authorization", lambda url, **where: False
+    )
     return answer
 
 

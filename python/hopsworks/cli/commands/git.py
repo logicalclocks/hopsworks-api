@@ -14,6 +14,7 @@ teleport flow calls; the click commands are the user-facing surface.
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 import click
 from hopsworks.cli import output, session
@@ -314,16 +315,71 @@ def set_cmd(
 _ACCOUNT_LOGIN_SCOPES = "workflow"
 
 
+def _gh_config_dir() -> Path:
+    """Where `gh` keeps its configuration, as `gh` itself resolves it."""
+    for var, sub in (("GH_CONFIG_DIR", ""), ("XDG_CONFIG_HOME", "gh")):
+        if os.environ.get(var):
+            return Path(os.environ[var]) / sub
+    if os.name == "nt" and os.environ.get("APPDATA"):
+        return Path(os.environ["APPDATA"]) / "GitHub CLI"
+    return Path.home() / ".config" / "gh"
+
+
+def _keyring_login(host: str) -> bool:
+    """Whether `gh` has a login for `host` that only the system keyring holds.
+
+    A second `gh auth login` for the host clears the host's keyring entry, even one made with another configuration directory, so such a login would be lost.
+    A login `gh` keeps in its `hosts.yml` is not in the keyring, and is safe.
+    When `gh` reports a login and the file cannot be read, it is taken to be in the keyring.
+    """
+    import subprocess
+
+    from hopsworks.cli import github_host
+
+    env = {k: v for k, v in os.environ.items() if k not in github_host.GH_TOKEN_VARS}
+    try:
+        own = subprocess.run(
+            ["gh", "auth", "token", "--hostname", host],
+            env=env,
+            check=False,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+        )
+    except OSError:
+        return False
+    token = own.stdout.strip()
+    if own.returncode != 0 or not token:
+        return False
+    try:
+        return token not in (_gh_config_dir() / "hosts.yml").read_text(
+            encoding="utf-8", errors="replace"
+        )
+    except OSError:
+        return True
+
+
 def _device_login(host: str) -> str:
     """Log in to GitHub with a browser, as `gh` does, and return the token, without touching the login `gh` has of its own.
 
     `gh` runs with a configuration directory of its own that is removed afterwards, and keeps the token in it, not in the system keyring.
+    It still clears the keyring entry of the host when it logs in, so no login is made while `gh`'s own login for the host is one only the keyring holds.
+
+    Raises:
+        click.ClickException: When the login would cost `gh` its own, `gh` cannot be run, or the login does not complete.
     """
     import subprocess
     import tempfile
 
     from hopsworks.cli import github_host
 
+    if _keyring_login(host):
+        raise click.ClickException(
+            f"The GitHub CLI keeps its login for {host} in the system keyring, and a second "
+            "login here would remove it, so none is made. Save a token as your account's "
+            "provider with `hops git provider set`, or under Account settings > Git providers."
+        )
     with tempfile.TemporaryDirectory() as config:
         env = {
             k: v for k, v in os.environ.items() if k not in github_host.GH_TOKEN_VARS

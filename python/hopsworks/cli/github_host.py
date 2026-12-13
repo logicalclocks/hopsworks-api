@@ -246,8 +246,12 @@ def on_host(url: str, name: str) -> bool:
     )
 
 
-def sends_authorization(url: str) -> bool:
-    """Whether git, run in this directory, sends `url` an `Authorization` header of its own (`http.extraHeader`).
+def sends_authorization(
+    url: str, cwd: Path | str | None = None, env: dict[str, str] | None = None
+) -> bool:
+    """Whether git, run in `cwd` with `env`, sends `url` an `Authorization` header of its own (`http.extraHeader`).
+
+    The directory and the environment are those of the push asked about: a header configured in another repository says nothing of it.
 
     Such a header, as `actions/checkout` configures one, authenticates the push whatever a credential helper answers,
     so the helper's credential does not say who pushes.
@@ -256,11 +260,17 @@ def sends_authorization(url: str) -> bool:
 
     Args:
         url: The HTTPS URL git pushes to.
+        cwd: The directory the push runs in, this one when not given.
+        env: The environment the push runs in, this process's when not given.
 
     Returns:
         True when one is configured, and when git's configuration could not be read.
     """
-    done = _run(["git", "config", "--get-regexp", r"^http\.(.*\.)?extraheader$"])
+    done = _run(
+        ["git", "config", "--get-regexp", r"^http\.(.*\.)?extraheader$"],
+        env=env,
+        cwd=cwd,
+    )
     if done is None or done.returncode not in (0, 1):
         return True
     try:
@@ -407,7 +417,10 @@ def gh_login(name: str) -> bool:
 
 
 def _run(
-    cmd: list[str], stdin: str | None = None, env: dict[str, str] | None = None
+    cmd: list[str],
+    stdin: str | None = None,
+    env: dict[str, str] | None = None,
+    cwd: Path | str | None = None,
 ) -> subprocess.CompletedProcess | None:
     """Run a git or gh command quietly; None when it is missing or does not answer."""
     try:
@@ -423,6 +436,7 @@ def _run(
             timeout=15,
             check=False,
             env=env,
+            cwd=cwd,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None

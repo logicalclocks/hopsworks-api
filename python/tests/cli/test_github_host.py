@@ -354,6 +354,36 @@ def test_sends_authorization_finds_a_header_git_adds_itself(tmp_path, monkeypatc
     assert github_host.sends_authorization(url)
 
 
+def test_sends_authorization_reads_the_configuration_of_the_push(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    here, scaffold = tmp_path / "here", tmp_path / "scaffold"
+    for repo in (here, scaffold):
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    url = "https://github.com/octo/hops-x.git"
+    key = "http.https://github.com/.extraheader"
+    # As actions/checkout leaves the repository the command is run from.
+    subprocess.run(
+        ["git", "config", "--local", key, "AUTHORIZATION: basic eA=="],
+        cwd=here,
+        check=True,
+    )
+    monkeypatch.chdir(here)
+
+    assert github_host.sends_authorization(url)
+    # The push runs in the scaffold, which has no such header.
+    assert not github_host.sends_authorization(url, cwd=scaffold)
+    # And a header the push's environment adds counts, wherever it runs.
+    env = {
+        **os.environ,
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "http.extraheader",
+        "GIT_CONFIG_VALUE_0": "Authorization: Bearer x",
+    }
+    assert github_host.sends_authorization(url, cwd=scaffold, env=env)
+
+
 def test_push_urls_are_the_ones_git_pushes_to(tmp_path, monkeypatch):
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")

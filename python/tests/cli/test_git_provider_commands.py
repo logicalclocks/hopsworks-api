@@ -9,6 +9,7 @@ from unittest import mock
 import pytest
 from click.testing import CliRunner
 from hopsworks.cli import session
+from hopsworks.cli.commands import git as git_cmd
 from hopsworks.cli.main import cli
 from hopsworks_common.core.git_provider_api import GitProviderApi
 from hopsworks_common.git_provider import GitProvider
@@ -151,20 +152,33 @@ def test_delete_says_what_is_missing(registry):
 
 
 @pytest.fixture
-def gh(monkeypatch, registry):
+def gh(monkeypatch, registry, tmp_path):
     """The browser login `gh` makes for the account, and what GitHub says of its token."""
     from hopsworks.cli import github_host
 
     state = SimpleNamespace(
-        runs=[], code=0, check=("ok", "octo", {"repo", "read:org", "gist", "workflow"})
+        runs=[],
+        code=0,
+        check=("ok", "octo", {"repo", "read:org", "gist", "workflow"}),
+        # The token of the login gh has of its own, and its configuration directory.
+        own="",
+        config=tmp_path / "gh",
     )
+    state.config.mkdir()
 
     def run(cmd, env=None, check=False, **kwargs):
         state.runs.append((cmd, env))
         if cmd[:3] == ["gh", "auth", "token"]:
+            if "GH_CONFIG_DIR" not in env:
+                # Asked of gh's own configuration, before any login is made.
+                return SimpleNamespace(
+                    returncode=0 if state.own else 1, stdout=state.own, stderr=""
+                )
             return SimpleNamespace(returncode=0, stdout="gho_new\n", stderr="")
         return SimpleNamespace(returncode=state.code)
 
+    monkeypatch.delenv("GH_CONFIG_DIR", raising=False)
+    monkeypatch.setattr(git_cmd, "_gh_config_dir", lambda: state.config)
     monkeypatch.setattr("subprocess.run", run)
     monkeypatch.setattr(github_host, "token_check", lambda host, token: state.check)
     return state
@@ -181,7 +195,7 @@ def test_login_makes_a_login_of_its_own_and_saves_it_only_if_absent(
     monkeypatch.setenv("GH_TOKEN", "exported")
     result = _login()
     assert result.exit_code == 0, result.output
-    cmd, env = gh.runs[0]
+    cmd, env = gh.runs[1]
     assert cmd == [
         "gh",
         "auth",
@@ -197,8 +211,8 @@ def test_login_makes_a_login_of_its_own_and_saves_it_only_if_absent(
     assert "GH_TOKEN" not in env
     # A configuration directory of its own: the login gh has is neither read nor changed.
     assert env["GH_CONFIG_DIR"]
-    assert gh.runs[1][1]["GH_CONFIG_DIR"] == env["GH_CONFIG_DIR"]
-    assert len(gh.runs) == 2
+    assert gh.runs[2][1]["GH_CONFIG_DIR"] == env["GH_CONFIG_DIR"]
+    assert len(gh.runs) == 3
     # createOnly: the backend refuses to replace a provider saved meanwhile.
     assert writes == [("GitHub", "octo", "gho_new", "github.com", True)]
     assert "gho_new" not in result.output
@@ -249,8 +263,41 @@ def test_login_that_does_not_complete_saves_nothing(registry, gh):
     result = _login()
     assert result.exit_code == 1
     assert "did not complete" in result.output
-    assert len(gh.runs) == 1
+    assert len(gh.runs) == 2
     assert writes == []
+
+
+def test_login_is_not_made_when_it_would_cost_gh_a_login_only_the_keyring_holds(
+    registry, gh
+):
+    # gh clears the host's keyring entry when it logs in, whatever its configuration directory.
+    _, writes, _ = registry
+    gh.own = "gho_keyring\n"
+    (gh.config / "hosts.yml").write_text("github.com:\n    user: mona\n")
+    result = _login()
+    assert result.exit_code == 1
+    assert "system keyring" in result.output
+    assert "hops git provider set" in result.output
+    assert [cmd[:3] for cmd, _ in gh.runs] == [["gh", "auth", "token"]]
+    assert writes == []
+
+
+def test_login_is_not_made_when_where_gh_keeps_its_login_cannot_be_read(registry, gh):
+    gh.own = "gho_keyring\n"
+    result = _login()
+    assert result.exit_code == 1
+    assert "system keyring" in result.output
+
+
+def test_login_is_made_beside_a_gh_login_kept_in_its_own_file(registry, gh):
+    _, writes, _ = registry
+    gh.own = "gho_file\n"
+    (gh.config / "hosts.yml").write_text(
+        "github.com:\n    user: mona\n    oauth_token: gho_file\n"
+    )
+    result = _login()
+    assert result.exit_code == 0, result.output
+    assert writes == [("GitHub", "octo", "gho_new", "github.com", True)]
 
 
 def test_login_keeps_a_provider_the_backend_says_was_saved_meanwhile(
