@@ -4416,7 +4416,8 @@ class FeatureGroup(FeatureGroupBase):
             exact=exact,
         )
         return [
-            (result[0], [result[1][f.name] for f in self.columns]) for result in results
+            (result[0], VectorDbClient._row(result[1], self.columns))
+            for result in results
         ]
 
     @public
@@ -7121,7 +7122,8 @@ class ExternalFeatureGroup(FeatureGroupBase):
             exact=exact,
         )
         return [
-            (result[0], [result[1][f.name] for f in self.columns]) for result in results
+            (result[0], VectorDbClient._row(result[1], self.columns))
+            for result in results
         ]
 
     @classmethod
