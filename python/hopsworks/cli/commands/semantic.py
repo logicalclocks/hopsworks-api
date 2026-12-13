@@ -2445,6 +2445,8 @@ def _account_login(host: str, account: str | None) -> tuple[str, str]:
     told = False
     # The token the account has now, where the backend says: a token replaced by another of the same GitHub account is told from it by nothing else.
     saved = getattr(provider, "_token", None)
+    if not isinstance(saved, str):
+        saved = None
     while True:
         # What stands in the way of the credential held here, which a Terminal may yet replace with the account's.
         if (
@@ -2569,6 +2571,49 @@ def _no_provider(host: str) -> str:
         "Run `hops git provider login`, or save a token under Account settings > Git "
         "providers, and run init again."
     )
+
+
+def _check_clone_token(
+    host: str, owner: str, provider, env: dict[str, str], cli_token: str | None
+) -> None:
+    """Stop before the repository exists when the token Hopsworks would clone it with is not one that can.
+
+    The user name of the account's provider says whose the token is supposed to be, not that it is the token init checked.
+    With the account's token, the one init acts with must still be the account's: replaced meanwhile, the repository would be created with the earlier one.
+    With the GitHub CLI's login, Hopsworks clones with the account's own token, which GitHub must accept as the owner's.
+    A backend that does not say the token leaves nothing to compare, and nothing is checked.
+
+    Raises:
+        click.ClickException: When the account's token was replaced, GitHub does not accept it, or it is another account's.
+    """
+    saved = getattr(provider, "_token", None)
+    if not isinstance(saved, str) or not saved:
+        return
+    acting = env.get("GH_TOKEN") or env.get("GH_ENTERPRISE_TOKEN") or ""
+    if cli_token is None:
+        if not hmac.compare_digest(acting, saved):
+            raise click.ClickException(
+                f"The GitHub token saved in your Hopsworks account for {host} was replaced "
+                "meanwhile, so no repository is created with the earlier one. Run init again."
+            )
+        return
+    if hmac.compare_digest(cli_token, saved):
+        return
+    state, who, _ = github_host.token_check(host, saved)
+    if state == "unreachable":
+        raise click.ClickException(
+            f"{host} could not be reached to check the GitHub token saved in your Hopsworks "
+            "account, which Hopsworks clones with, so no repository is created. Run init again."
+        )
+    if state != "ok":
+        raise click.ClickException(
+            f"{host} does not accept the GitHub token saved in your Hopsworks account (username "
+            f"{provider.username}), which Hopsworks clones with, so no repository is created. "
+            "Replace the token under Account settings > Git providers, or run `hops git provider "
+            "login`, and run init again."
+        )
+    if not _same_account(who, owner):
+        raise click.ClickException(_other_provider(host, who, owner))
 
 
 def _other_provider(host: str, saved_as: str | None, owner: str) -> str:
@@ -2732,6 +2777,7 @@ def _new_repo(
             raise click.ClickException(_no_provider(host))
         if not _same_account(last.username, owner):
             raise click.ClickException(_other_provider(host, last.username, owner))
+        _check_clone_token(host, owner, last, env, cli_token)
         _checked(
             ["gh", "repo", "create", f"{host}/{owner}/{repo}", "--private"], env=env
         )

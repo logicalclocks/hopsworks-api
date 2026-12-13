@@ -1872,6 +1872,80 @@ class TestInitInANewRepository:
         assert "as mona" in result.output
         assert not shell.ran("gh", "repo", "create")
 
+    def test_the_accounts_token_replaced_while_the_question_stood_open_creates_nothing(
+        self, sl, datasets, feature_groups, git_api, providers, account, mocker
+    ):
+        # Same user name throughout; by the answer the account's token is another one.
+        account.credential = ("jim", "ghp_first")
+        account.checks["ghp_first"] = ("ok", "jim", None)
+        first = SimpleNamespace(username="jim", _token="ghp_first")
+        providers.find.side_effect = [
+            first,
+            first,
+            SimpleNamespace(username="jim", _token="ghp_second"),
+        ]
+        shell = FakeShell(logged_in=False)
+        mocker.patch.object(semantic, "_sh", shell)
+
+        result = _run("sales", "--from-fg", "orders", "--repo", "new", input="y\n")
+
+        assert result.exit_code == 1
+        assert "was replaced meanwhile" in result.output
+        assert "ghp_" not in result.output
+        assert not shell.ran("gh", "repo", "create")
+
+    @pytest.mark.parametrize(
+        ("check", "says"),
+        [
+            (("rejected", None, None), "does not accept the GitHub token saved"),
+            (("unreachable", None, None), "could not be reached"),
+            (("ok", "mona", None), "as mona"),
+        ],
+    )
+    def test_a_cli_login_does_not_create_what_the_accounts_token_cannot_clone(
+        self,
+        sl,
+        datasets,
+        feature_groups,
+        git_api,
+        providers,
+        account,
+        mocker,
+        check,
+        says,
+    ):
+        # The GitHub CLI's login is octo's and valid; the account's provider is saved as octo, with a token of its own.
+        account.checks["ghp_saved"] = check
+        providers.find.return_value = SimpleNamespace(
+            username="octo", _token="ghp_saved"
+        )
+        shell = FakeShell()
+        mocker.patch.object(semantic, "_sh", shell)
+
+        result = _run("sales", "--from-fg", "orders", "--repo", "new", "--yes")
+
+        assert result.exit_code == 1
+        assert says in result.output
+        assert "ghp_saved" not in result.output
+        assert not shell.ran("gh", "repo", "create")
+        sl.create_project.assert_not_called()
+
+    def test_a_cli_login_creates_when_the_accounts_token_is_the_owners(
+        self, sl, datasets, feature_groups, git_api, providers, account, mocker
+    ):
+        account.checks["ghp_saved"] = ("ok", "Octo", None)
+        providers.find.return_value = SimpleNamespace(
+            username="octo", _token="ghp_saved"
+        )
+        shell = FakeShell()
+        mocker.patch.object(semantic, "_sh", shell)
+
+        result = _run("sales", "--from-fg", "orders", "--repo", "new", "--yes")
+
+        assert result.exit_code == 0, result.output
+        assert shell.ran("gh", "repo", "create")
+        providers.register.assert_not_called()
+
     def test_a_token_replaced_by_another_of_the_same_account_is_waited_for(
         self, sl, datasets, feature_groups, git_api, providers, account, mocker
     ):
