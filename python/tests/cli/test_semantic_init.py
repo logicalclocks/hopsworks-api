@@ -1087,12 +1087,20 @@ class TestInitInANewRepository:
     @pytest.fixture
     def providers(self, mocker):
         find = mocker.patch.object(git_cmd, "find_provider", return_value=None)
+
         # The only way init saves a provider: never over one the account has.
+        def saved(username, token, host):
+            # What was registered is the account's provider from then on.
+            find.return_value = SimpleNamespace(username=username)
+            return True
+
         register = mocker.patch.object(
-            git_cmd, "register_provider_if_absent", return_value=True
+            git_cmd, "register_provider_if_absent", side_effect=saved
         )
         replace = mocker.patch.object(git_cmd, "register_provider")
-        return SimpleNamespace(find=find, register=register, replace=replace)
+        return SimpleNamespace(
+            find=find, register=register, replace=replace, saved=saved
+        )
 
     @pytest.fixture(autouse=True)
     def account(self, mocker):
@@ -1178,7 +1186,9 @@ class TestInitInANewRepository:
         shell = FakeShell()
         mocker.patch.object(semantic, "_sh", shell)
         order = []
-        providers.register.side_effect = lambda *a: order.append("register") or True
+        providers.register.side_effect = lambda *a: (
+            order.append("register") or providers.saved(*a)
+        )
         original = shell.__call__
 
         def recording(args, cwd=None, timeout=120, env=None):
@@ -1323,7 +1333,8 @@ class TestInitInANewRepository:
     def test_the_same_accounts_provider_saved_while_a_name_was_looked_for_is_used(
         self, sl, datasets, feature_groups, git_api, providers, mocker
     ):
-        providers.find.side_effect = [None, SimpleNamespace(username="OCTO")]
+        octo = SimpleNamespace(username="OCTO")
+        providers.find.side_effect = [None, octo, octo]
         shell = FakeShell()
         mocker.patch.object(semantic, "_sh", shell)
 
@@ -1648,9 +1659,11 @@ class TestInitInANewRepository:
     def test_a_provider_registered_meanwhile_is_kept(
         self, sl, datasets, feature_groups, git_api, providers, mocker
     ):
+        providers.register.side_effect = None
         providers.register.return_value = False
         # None while init looks, then the provider another request saved, for the same account.
-        providers.find.side_effect = [None, None, SimpleNamespace(username="Octo")]
+        octo = SimpleNamespace(username="Octo")
+        providers.find.side_effect = [None, None, octo, octo]
         mocker.patch.object(semantic, "_sh", FakeShell())
 
         result = _run("sales", "--from-fg", "orders", "--repo", "new", "--yes")
@@ -1825,6 +1838,80 @@ class TestInitInANewRepository:
         assert "ghp_saved" not in result.output
         assert not shell.ran("gh", "repo")
         sl.create_project.assert_not_called()
+
+    def test_the_provider_removed_while_the_question_stood_open_creates_nothing(
+        self, sl, datasets, feature_groups, git_api, providers, account, mocker
+    ):
+        # There when the login was chosen and when the name was free; gone by the time the user answered.
+        account.credential = ("jim", "ghp_saved")
+        account.checks["ghp_saved"] = ("ok", "jim", None)
+        jim = SimpleNamespace(username="jim")
+        providers.find.side_effect = [jim, jim, None]
+        shell = FakeShell(logged_in=False)
+        mocker.patch.object(semantic, "_sh", shell)
+
+        result = _run("sales", "--from-fg", "orders", "--repo", "new", input="y\n")
+
+        assert result.exit_code == 1
+        assert "was removed from your Hopsworks account meanwhile" in result.output
+        assert not shell.ran("gh", "repo", "create")
+        sl.create_project.assert_not_called()
+
+    def test_the_provider_replaced_while_the_question_stood_open_creates_nothing(
+        self, sl, datasets, feature_groups, git_api, providers, mocker
+    ):
+        # The GitHub CLI's login, octo's, with octo's provider until the user answered.
+        octo = SimpleNamespace(username="octo")
+        providers.find.side_effect = [octo, octo, SimpleNamespace(username="mona")]
+        shell = FakeShell()
+        mocker.patch.object(semantic, "_sh", shell)
+
+        result = _run("sales", "--from-fg", "orders", "--repo", "new", input="y\n")
+
+        assert result.exit_code == 1
+        assert "as mona" in result.output
+        assert not shell.ran("gh", "repo", "create")
+
+    def test_a_token_replaced_by_another_of_the_same_account_is_waited_for(
+        self, sl, datasets, feature_groups, git_api, providers, account, mocker
+    ):
+        # GitHub accepts both, as jim: only the account's token says which one the terminal should hold.
+        account.credential = ("jim", "ghp_read_only")
+        account.checks["ghp_read_only"] = ("ok", "jim", None)
+        account.checks["ghp_new"] = ("ok", "jim", None)
+        providers.find.return_value = SimpleNamespace(username="jim", _token="ghp_new")
+        shell = FakeShell(logged_in=False)
+        mocker.patch.object(semantic, "_sh", shell)
+
+        def follow(seconds):
+            account.credential = ("jim", "ghp_new")
+
+        account.sleep.side_effect = follow
+
+        result = _run("sales", "--from-fg", "orders", "--repo", "new", "--yes")
+
+        assert result.exit_code == 0, result.output
+        account.sleep.assert_called_once()
+        assert shell.env_of("gh", "repo", "create")["GH_TOKEN"] == "ghp_new"
+        assert "ghp_new" not in result.output
+
+    def test_a_replaced_token_the_terminal_never_follows_is_not_used(
+        self, sl, datasets, feature_groups, git_api, providers, account, mocker
+    ):
+        account.credential = ("jim", "ghp_read_only")
+        account.checks["ghp_read_only"] = ("ok", "jim", None)
+        providers.find.return_value = SimpleNamespace(username="jim", _token="ghp_new")
+        shell = FakeShell(logged_in=False)
+        mocker.patch.object(semantic, "_sh", shell)
+
+        result = _run("sales", "--from-fg", "orders", "--repo", "new", "--yes")
+
+        assert result.exit_code == 1
+        assert "does not hold the GitHub token your Hopsworks account has now" in (
+            result.output
+        )
+        assert "ghp_" not in result.output
+        assert not shell.ran("gh", "repo")
 
     def test_a_token_rotated_under_the_same_user_name_is_waited_for(
         self, sl, datasets, feature_groups, git_api, providers, account, mocker

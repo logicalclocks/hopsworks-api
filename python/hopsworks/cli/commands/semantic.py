@@ -15,6 +15,7 @@ runs a saved query instead of ``--metrics``.
 from __future__ import annotations
 
 import contextlib
+import hmac
 import json
 import os
 import posixpath
@@ -2442,9 +2443,15 @@ def _account_login(host: str, account: str | None) -> tuple[str, str]:
     )
     deadline = time.monotonic() + _ACCOUNT_TOKEN_WAIT_SECONDS
     told = False
+    # The token the account has now, where the backend says: a token replaced by another of the same GitHub account is told from it by nothing else.
+    saved = getattr(provider, "_token", None)
     while True:
         # What stands in the way of the credential held here, which a Terminal may yet replace with the account's.
-        if held is None or held[0] != provider.username:
+        if (
+            held is None
+            or held[0] != provider.username
+            or (saved and not hmac.compare_digest(held[1], saved))
+        ):
             where = "This terminal" if mounted else "~/.git-credentials"
             problem = (
                 f"{where} does not hold the GitHub token your Hopsworks account has now for {host} "
@@ -2554,6 +2561,16 @@ def _github_access(
     return _gh_env(host, token), owner, None, None
 
 
+def _no_provider(host: str) -> str:
+    """Why nothing is created when the account's GitHub provider is gone by the time the repository would be."""
+    return (
+        f"The GitHub token for {host} was removed from your Hopsworks account meanwhile, and "
+        "Hopsworks clones a private repository with it, so no repository is created. "
+        "Run `hops git provider login`, or save a token under Account settings > Git "
+        "providers, and run init again."
+    )
+
+
 def _other_provider(host: str, saved_as: str | None, owner: str) -> str:
     """Why nothing is created when the account's GitHub provider became another account's than the repository's owner."""
     return (
@@ -2615,12 +2632,7 @@ def _new_repo(
         raise click.ClickException(_other_provider(host, provider.username, owner))
     if provider is None and cli_token is None:
         # The token init acts with was the account's, and is no longer: Hopsworks would have nothing to clone with.
-        raise click.ClickException(
-            f"The GitHub token for {host} was removed from your Hopsworks account meanwhile, and "
-            "Hopsworks clones a private repository with it, so no repository is created. "
-            "Run `hops git provider login`, or save a token under Account settings > Git "
-            "providers, and run init again."
-        )
+        raise click.ClickException(_no_provider(host))
     register = cli_token is not None and provider is None
     if register:
         # The rule of every login saved for the whole account, checked before anything is created.
@@ -2714,6 +2726,12 @@ def _new_repo(
                 "(http.extraHeader), so the push would not be made with this GitHub login, "
                 "and no repository is created."
             )
+        # The last thing before the repository exists: the question above may have stood open for long, and Hopsworks clones with the provider there is now.
+        last = git_cmd.find_provider("GitHub", host)
+        if last is None:
+            raise click.ClickException(_no_provider(host))
+        if not _same_account(last.username, owner):
+            raise click.ClickException(_other_provider(host, last.username, owner))
         _checked(
             ["gh", "repo", "create", f"{host}/{owner}/{repo}", "--private"], env=env
         )

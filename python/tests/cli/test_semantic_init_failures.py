@@ -94,8 +94,15 @@ def _init_new(*extra):
 
 @pytest.fixture
 def no_provider(monkeypatch):
-    monkeypatch.setattr(git_cmd, "find_provider", mock.Mock(return_value=None))
-    register = mock.Mock(return_value=True)
+    find = mock.Mock(return_value=None)
+    monkeypatch.setattr(git_cmd, "find_provider", find)
+
+    def saved(username, token, host):
+        # What was registered is the account's provider from then on.
+        find.return_value = mock.Mock(username=username)
+        return True
+
+    register = mock.Mock(side_effect=saved)
     monkeypatch.setattr(git_cmd, "register_provider_if_absent", register)
     return register
 

@@ -54,8 +54,9 @@ class GitProviderApi:
         )
         matching = []
         for p in providers:
+            # A host's case says nothing, and the backend returns it in lower case whatever was saved.
             if p.git_provider.lower() == provider.lower() and (
-                host is None or p.host == host
+                host is None or (p.host or "").lower() == host.strip().lower()
             ):
                 matching.append(p)
         if len(matching) == 1:

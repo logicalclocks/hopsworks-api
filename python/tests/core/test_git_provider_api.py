@@ -70,3 +70,48 @@ def test_a_delete_that_failed_is_not_tried_in_halves(instance):
         GitProviderApi()._delete_provider("GitHub", "github.com")
 
     assert instance._send_request.call_args_list == [_PAIR]
+
+
+class TestGetProvider:
+    @pytest.fixture
+    def listed(self, mocker):
+        # As the backend lists a provider saved for GitHub.com: the host in lower case.
+        send = mocker.Mock(
+            return_value={
+                "items": [
+                    {
+                        "gitProvider": "GitHub",
+                        "username": "jim",
+                        "token": "ghp_t",
+                        "host": "github.com",
+                    }
+                ]
+            }
+        )
+        mocker.patch(
+            "hopsworks_common.client._get_instance",
+            return_value=mocker.Mock(_send_request=send),
+        )
+        return send
+
+    @pytest.mark.parametrize("host", ["github.com", "GitHub.com", " GITHUB.COM ", None])
+    def test_a_host_is_found_whatever_its_case(self, listed, host):
+        found = GitProviderApi()._get_provider("GitHub", host=host)
+
+        assert found is not None
+        assert found.username == "jim"
+
+    def test_another_host_is_not_found(self, listed):
+        assert GitProviderApi()._get_provider("GitHub", host="ghe.corp") is None
+
+    def test_the_token_is_kept_out_of_sight(self, listed):
+        found = GitProviderApi()._get_provider("GitHub")
+
+        assert found._token == "ghp_t"
+        # No public attribute carries it.
+        public = [name for name in dir(found) if not name.startswith("_")]
+        assert "token" not in public
+        assert all(
+            getattr(found, name) != "ghp_t"
+            for name in ("username", "host", "git_provider")
+        )
