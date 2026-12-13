@@ -128,6 +128,66 @@ class TestLoadingConfig:
             "fullLoadConfig": None,
         }
 
+    @pytest.mark.parametrize(
+        "strategy, start",
+        [
+            ("INCREMENTAL_ID", {"initialValue": "100"}),
+            ("INCREMENTAL_TIMESTAMP", {"initialValue": "100"}),
+            ("INCREMENTAL_DATE", {"initialIngestionDate": 1704067200000}),
+        ],
+    )
+    def test_from_response_json_reads_the_start_of_its_strategy(self, strategy, start):
+        config = sink_job_configuration.LoadingConfig.from_response_json(
+            {
+                "loadingStrategy": strategy,
+                "incrementalLoadingConfig": {
+                    "sourceCursorField": "cursor",
+                    "initialValue": "100",
+                    "initialIngestionDate": 1704067200000,
+                },
+            }
+        )
+
+        assert config.to_dict()["incrementalLoadingConfig"] == {
+            "sourceCursorField": "cursor",
+            **start,
+        }
+
+    def test_from_response_json_keeps_a_null_start_beside_another_strategys(self):
+        """A dict changed from a date cursor to an id cursor still holds the date, which is not the id to start from."""
+        config = sink_job_configuration.LoadingConfig.from_response_json(
+            {
+                "loadingStrategy": "INCREMENTAL_ID",
+                "incrementalLoadingConfig": {
+                    "sourceCursorField": "id",
+                    "initialValue": None,
+                    "initialIngestionDate": 1704067200000,
+                },
+            }
+        )
+
+        assert config.to_dict()["incrementalLoadingConfig"] == {
+            "sourceCursorField": "id",
+            "initialValue": None,
+        }
+
+    def test_from_response_json_incremental_date_written_as_initial_value(self):
+        """The constructor names the date `initial_value`, so a dict without `initialIngestionDate` may too."""
+        config = sink_job_configuration.LoadingConfig.from_response_json(
+            {
+                "loadingStrategy": "INCREMENTAL_DATE",
+                "incrementalLoadingConfig": {
+                    "sourceCursorField": "event_date",
+                    "initialValue": 1704067200000,
+                },
+            }
+        )
+
+        assert config.to_dict()["incrementalLoadingConfig"] == {
+            "sourceCursorField": "event_date",
+            "initialIngestionDate": 1704067200000,
+        }
+
     def test_invalid_loading_strategy(self):
         with pytest.raises(ValueError, match="Invalid loading_strategy"):
             sink_job_configuration.LoadingConfig(loading_strategy="NOT_A_STRATEGY")

@@ -70,6 +70,7 @@ class TestExecution:
     def test_app_url_when_running_with_monitoring(self, mocker):
         mock_client = mocker.patch("hopsworks_common.client._get_instance")
         mock_client.return_value._base_url = "https://myhost:443"
+        mock_client.return_value._replace_public_host.side_effect = lambda url: url
 
         ex = Execution(
             state="RUNNING",
@@ -79,9 +80,34 @@ class TestExecution:
 
         assert ex.app_url == "https://myhost:443/hopsworks-api/pythonapp/proj/my_app/"
 
+    def test_app_url_of_an_execution_read_from_the_backend(self, mocker):
+        # `monitoring` keeps the backend's keys through from_response_json.
+        mock_client = mocker.patch("hopsworks_common.client._get_instance")
+        mock_client.return_value._base_url = (
+            "https://hopsworks.glassfish.service.consul:8182"
+        )
+        mock_client.return_value._replace_public_host.side_effect = lambda url: (
+            url._replace(netloc="hopsworks.example.com")
+        )
+
+        ex = Execution.from_response_json(
+            {
+                "id": 1,
+                "state": "RUNNING",
+                "monitoring": {"appUrl": "pythonapp/proj/my_app/"},
+            },
+            job=mock.Mock(),
+        )
+
+        assert (
+            ex.app_url
+            == "https://hopsworks.example.com/hopsworks-api/pythonapp/proj/my_app/"
+        )
+
     def test_app_url_when_running_with_prefixed_monitoring_path(self, mocker):
         mock_client = mocker.patch("hopsworks_common.client._get_instance")
         mock_client.return_value._base_url = "https://myhost:443"
+        mock_client.return_value._replace_public_host.side_effect = lambda url: url
 
         ex = Execution(
             state="RUNNING",
@@ -121,6 +147,7 @@ class TestExecution:
     def test_app_url_strips_trailing_slash_from_base_url(self, mocker):
         mock_client = mocker.patch("hopsworks_common.client._get_instance")
         mock_client.return_value._base_url = "https://myhost:443/"
+        mock_client.return_value._replace_public_host.side_effect = lambda url: url
 
         ex = Execution(
             state="RUNNING",
