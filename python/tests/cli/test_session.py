@@ -582,6 +582,9 @@ def _push_setup(tmp_path, monkeypatch, landed: bool):
     class _Client:
         _base_url = "https://hops:8182"
 
+        def _replace_public_host(self, url):
+            return url
+
     monkeypatch.setattr(session.client, "_get_instance", lambda: _Client())
     return CliRunner(), ds, slug
 
@@ -767,6 +770,9 @@ def _pull_setup(tmp_path, monkeypatch, alive: bool, landed: bool):
 
     class _Client:
         _base_url = "https://hops:8182"
+
+        def _replace_public_host(self, url):
+            return url
 
     monkeypatch.setattr(session.client, "_get_instance", lambda: _Client())
     return CliRunner(), ds, slug, claude_root

@@ -22,6 +22,10 @@ from hopsworks_common import client, execution
 from hopsworks_common.core import execution_pod_log
 
 
+# At most 1000 lines or the display size are read, in seconds when the kubelet answers.
+_POD_LOG_REQUEST_TIMEOUT_S = 60
+
+
 @also_available_as("hopsworks.core.execution_api.ExecutionApi")
 class ExecutionApi:
     def _start(
@@ -215,6 +219,8 @@ class ExecutionApi:
                 path_params=path_params,
                 query_params=query_params,
                 headers={"content-type": "application/json"},
+                # The backend reads the log from the kubelet; a read that hangs must not hang the caller.
+                timeout=_POD_LOG_REQUEST_TIMEOUT_S,
             )
         )
 

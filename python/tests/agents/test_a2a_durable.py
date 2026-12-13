@@ -598,6 +598,67 @@ class TestTheLease:
 
         run(scenario())
 
+    def test_a_lost_task_run_again_is_one_turn_in_the_request_metrics(
+        self, database, monkeypatch
+    ):
+        # the caller sent one message: the replica that lost the task counted
+        # it, and the run that recovers it is not a second request
+        parser = pytest.importorskip("prometheus_client.parser")
+        name = f"recovered-{id(database)}"
+        monkeypatch.setenv("DEPLOYMENT_NAME", name)
+        holder = {}
+
+        async def stuck(request, ctx):
+            await holder["never"].wait()
+            return "never"
+
+        async def works(request, ctx):
+            return f"did: {request.text}"
+
+        retries = A2AConfig(idempotent=True, retry_lost_tasks=1)
+        lost = replica(stuck, a2a=retries)
+        survivor = replica(works, a2a=retries)
+
+        async def scenario():
+            holder["never"] = asyncio.Event()
+            a, b = await connect(lost), await connect(survivor)
+            task = await send(a, user_message("report"), return_immediately=True)
+
+            async def leased():
+                return await lease_rows(lost)
+
+            await wait_for(leased)
+            await lose(lost)
+            assert await survivor._a2a._reap() == 1
+
+            async def finished():
+                current = await b.get_task(GetTaskRequest(id=task.id))
+                return (
+                    current if state_name(current) == "TASK_STATE_COMPLETED" else None
+                )
+
+            await wait_for(finished)
+
+            async def released():
+                return not await lease_rows(survivor)
+
+            await wait_for(released)
+
+        run(scenario())
+        counted = {
+            family.name: sample.value
+            for family in parser.text_string_to_metric_families(
+                TestClient(survivor).get("/metrics").text
+            )
+            for sample in family.samples
+            if sample.name.endswith("_count")
+            and sample.labels.get("model_name") == name
+        }
+        assert counted == {
+            "request_predict_seconds": 1,
+            "hopsworks_agent_request_seconds": 1,
+        }
+
     def test_a_task_lost_again_past_its_retries_is_failed(self, database):
         async def stuck(request, ctx):
             await asyncio.Event().wait()
