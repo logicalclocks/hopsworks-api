@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import inspect
+from types import SimpleNamespace
 from unittest import mock
 
 import pandas as pd
@@ -151,6 +152,7 @@ def test_an_answer_from_an_older_build_says_so(project, sales):
     text = semantic.query_metrics("sales", ["revenue"])
 
     assert text.startswith("revenue\n1.0\n")
+    assert text.splitlines()[-1].startswith(semantic.NOTE_PREFIX)
     assert "older build answered" in text
 
 
@@ -266,7 +268,11 @@ def test_the_project_is_logged_in_as_the_deployment_when_nothing_is_connected(
     login.assert_called_once_with()
 
 
-def test_a_query_is_recorded_on_the_tool_span(project, sales):
+@pytest.fixture
+def spans(monkeypatch):
+    """Finished spans of a tracer provider that is the global one for the test."""
+    pytest.importorskip("opentelemetry.sdk")
+    from opentelemetry import trace
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
@@ -276,24 +282,104 @@ def test_a_query_is_recorded_on_the_tool_span(project, sales):
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(trace, "get_tracer", lambda name: provider.get_tracer(name))
+    return SimpleNamespace(provider=provider, finished=exporter.get_finished_spans)
+
+
+def test_each_query_is_recorded_on_a_span_of_its_own(project, sales, spans):
+    """Two queries in one turn: neither's SQL or export source ends up on the other, or on the turn."""
+    sales.execute.side_effect = [
+        SemanticQueryResult(
+            rows=pd.DataFrame({"revenue": [1.0]}),
+            sql="SELECT 1",
+            build_id=13,
+            stale=False,
+            cache="bypass",
+            served_from="export:daily_revenue",
+        ),
+        SemanticQueryResult(
+            rows=pd.DataFrame({"orders": [2]}),
+            sql="SELECT 2",
+            build_id=13,
+            stale=False,
+            cache="hit",
+            served_from=None,
+        ),
+    ]
+
+    with spans.provider.get_tracer("test").start_as_current_span("turn"):
+        semantic.query_metrics("sales", ["revenue"])
+        semantic.query_metrics("sales", ["orders"])
+
+    first, second, turn = spans.finished()
+    assert first.name == second.name == conventions.SEMANTIC_QUERY_SPAN
+    assert first.parent.span_id == second.parent.span_id == turn.context.span_id
+    assert first.attributes[conventions.SEMANTIC_PROJECT] == "sales"
+    assert first.attributes[conventions.SEMANTIC_SQL] == "SELECT 1"
+    assert first.attributes[conventions.SEMANTIC_SERVED_FROM] == "export:daily_revenue"
+    assert first.attributes[conventions.SEMANTIC_BUILD_ID] == 13
+    assert second.attributes[conventions.SEMANTIC_SQL] == "SELECT 2"
+    assert second.attributes[conventions.SEMANTIC_CACHE] == "hit"
+    assert conventions.SEMANTIC_SERVED_FROM not in second.attributes
+    assert not [key for key in turn.attributes if key.startswith("hopsworks.semantic")]
+
+
+def test_queries_through_the_langgraph_wrapper_get_their_own_spans(
+    project, sales, spans
+):
+    pytest.importorskip("langchain_core")
+    sales.execute.side_effect = [
+        SemanticQueryResult(rows=pd.DataFrame({"revenue": [1.0]}), sql="SELECT 1"),
+        SemanticQueryResult(rows=pd.DataFrame({"orders": [2]}), sql="SELECT 2"),
+    ]
+    query = {t.name: t for t in semantic_tools("langgraph", "sales")}["query_metrics"]
+
+    with spans.provider.get_tracer("test").start_as_current_span("turn"):
+        query.invoke({"metrics": ["revenue"]})
+        query.invoke({"metrics": ["orders"]})
+
+    recorded = [
+        span.attributes[conventions.SEMANTIC_SQL]
+        for span in spans.finished()
+        if span.name == conventions.SEMANTIC_QUERY_SPAN
+    ]
+    assert recorded == ["SELECT 1", "SELECT 2"]
+
+
+def test_a_refused_query_ends_its_span_as_an_error(project, sales, spans):
+    sales.execute.side_effect = _refusal("SEMANTIC_LAYER_INVALID_QUERY")
+
+    text = semantic.query_metrics("sales", ["revenue"])
+
+    (span,) = spans.finished()
+    assert "refused" in text
+    assert span.status.status_code.name == "ERROR"
+
+
+def test_a_result_the_gateway_cut_says_rows_are_missing(project, sales):
     sales.execute.return_value = SemanticQueryResult(
-        rows=pd.DataFrame({"revenue": [1.0]}),
-        sql="SELECT 1",
-        build_id=13,
-        stale=False,
-        cache="hit",
-        served_from=None,
+        rows=pd.DataFrame({"revenue": [1.0]}), truncated=True
     )
 
-    with provider.get_tracer("test").start_as_current_span("query_metrics"):
-        semantic.query_metrics("sales", ["revenue"])
+    text = semantic.query_metrics("sales", ["revenue"])
 
-    attributes = exporter.get_finished_spans()[0].attributes
-    assert attributes[conventions.SEMANTIC_PROJECT] == "sales"
-    assert attributes[conventions.SEMANTIC_SQL] == "SELECT 1"
-    assert attributes[conventions.SEMANTIC_BUILD_ID] == 13
-    assert attributes[conventions.SEMANTIC_CACHE] == "hit"
-    assert conventions.SEMANTIC_SERVED_FROM not in attributes
+    assert text.startswith("revenue\n1.0\n")
+    note = text.splitlines()[-1]
+    assert note.startswith(semantic.NOTE_PREFIX)
+    assert "rows are missing" in note
+
+
+def test_list_metrics_filters_by_tag(project, sales):
+    sales.list_metrics.return_value = []
+
+    semantic.list_metrics("sales", tag=["certified"])
+    bound = {t.__name__: t for t in semantic_tools("plain", "sales")}["list_metrics"]
+    bound(tag=["certified"])
+
+    assert sales.list_metrics.call_args_list == [
+        mock.call(tag=["certified"]),
+        mock.call(tag=["certified"]),
+    ]
 
 
 def test_langgraph_tools_have_the_bound_schema():

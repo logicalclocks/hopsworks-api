@@ -443,7 +443,9 @@ agent = create_react_agent(llm, [*my_tools, *semantic_tools("langgraph", "sales"
 - `include=("list_saved_queries", "query_saved_query")` registers a subset, for an agent that may run only the saved queries.
 - An answer is CSV, 100 rows unless the model asks for another `limit`, and cut at 50,000 characters with a line saying so. Keep the semantic project small enough for a model to read: see the `hops-semantic-views` skill.
 - A refused query, a semantic project with no valid build, or a semantic layer that is off comes back as a sentence the model can act on, never an exception.
-- With tracing on, the span of a query's tool call carries `hopsworks.semantic.project`, `.sql`, `.build_id`, `.stale`, `.cache` and `.served_from`: the SQL behind a number, and whether it was computed, cached or read from an export.
+- With tracing on, each query a tool runs has a span of its own, `semantic_layer.query`, with `hopsworks.semantic.project`, `.sql`, `.build_id`, `.stale`, `.truncated`, `.cache` and `.served_from`: the SQL behind a number, and whether it was computed, cached or read from an export.
+- A line that starts with `Note: ` after the rows says what to know about them: that the semantic layer's row limit cut the result, or that an older build answered.
+- `list_metrics` takes `tag`, to list only the metrics whose definitions set those tags.
 
 > **Queries run as the deployment's user, not as the person in the conversation.**
 > They run on Trino as the `<project>__<user>` of whoever started the deployment, so every caller of the agent sees what that user can read.

@@ -23,6 +23,7 @@ A query runs on Trino as the user the deployment runs as, not as the person in t
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import logging
 import re
@@ -112,30 +113,46 @@ def _answer(call) -> str:
         return _sentence(err)
 
 
-def _record(semantic_project: str, result: Any) -> None:
-    """Put how a query was answered on the span of the tool call, so a trace shows the SQL behind a number.
+@contextlib.contextmanager
+def _query_span(semantic_project: str):
+    """A span for one query, so a trace shows the SQL behind each number.
 
-    Without a tool span, such as with tracing off or a framework that runs tools outside the request's context, this is the turn's span or none, and a later query replaces an earlier one's values.
+    A span of its own, not the span that is current when the tool runs: a framework that traces tool calls from its callbacks, as LangChain's instrumentation does, never makes the tool's span current, so the current one is the turn's, where a second query would overwrite the first and a value the second did not have would be left from the first.
+    Yields a function that records how the query was answered; with tracing off it records nothing.
     """
     try:
         from opentelemetry import trace  # noqa: PLC0415
 
-        span = trace.get_current_span()
-        if not span.is_recording():
-            return
-        values = {
-            conventions.SEMANTIC_PROJECT: semantic_project,
-            conventions.SEMANTIC_SQL: result.sql,
-            conventions.SEMANTIC_BUILD_ID: result.build_id,
-            conventions.SEMANTIC_STALE: result.stale,
-            conventions.SEMANTIC_CACHE: result.cache,
-            conventions.SEMANTIC_SERVED_FROM: result.served_from,
-        }
-        for key, value in values.items():
-            if value is not None:
-                span.set_attribute(key, value)
+        tracer = trace.get_tracer(__name__)
     except Exception:  # noqa: BLE001 -- provenance must never cost the answer
-        log.debug("Could not record the semantic query on the span", exc_info=True)
+        yield lambda result: None
+        return
+    with tracer.start_as_current_span(
+        conventions.SEMANTIC_QUERY_SPAN,
+        attributes={conventions.SEMANTIC_PROJECT: semantic_project},
+    ) as span:
+
+        def record(result: Any) -> None:
+            values = {
+                conventions.SEMANTIC_SQL: result.sql,
+                conventions.SEMANTIC_BUILD_ID: result.build_id,
+                conventions.SEMANTIC_STALE: result.stale,
+                conventions.SEMANTIC_TRUNCATED: result.truncated,
+                conventions.SEMANTIC_CACHE: result.cache,
+                conventions.SEMANTIC_SERVED_FROM: result.served_from,
+            }
+            try:
+                for key, value in values.items():
+                    if value is not None:
+                        span.set_attribute(key, value)
+            except Exception:  # noqa: BLE001
+                log.debug("Could not record the semantic query", exc_info=True)
+
+        yield record
+
+
+#: What a line added after the rows of an answer starts with, so a reader that parses the CSV can tell it from a row.
+NOTE_PREFIX = "Note: "
 
 
 def _run_query(semantic_project: str, **kwargs: Any) -> str:
@@ -143,15 +160,21 @@ def _run_query(semantic_project: str, **kwargs: Any) -> str:
         _frame_csv,
     )
 
-    result = _semantic_project(semantic_project).execute(
-        dataframe_type="pandas", **kwargs
-    )
-    _record(semantic_project, result)
+    sp = _semantic_project(semantic_project)
+    with _query_span(semantic_project) as record:
+        result = sp.execute(dataframe_type="pandas", **kwargs)
+        record(result)
     text = _frame_csv(result.rows)
+    if result.truncated:
+        text += (
+            f"{NOTE_PREFIX}the result was cut at the semantic layer's row limit, so rows "
+            "are missing. Narrow the query with filters, fewer group-bys or a limit "
+            "before drawing a conclusion from it.\n"
+        )
     if result.stale:
         text += (
-            "Note: the newest definitions of this semantic project have not compiled, "
-            "so an older build answered.\n"
+            f"{NOTE_PREFIX}the newest definitions of this semantic project have not "
+            "compiled, so an older build answered.\n"
         )
     return text
 
@@ -181,13 +204,14 @@ def list_semantic_projects() -> str:
 
 
 @public
-def list_metrics(semantic_project: str) -> str:
+def list_metrics(semantic_project: str, tag: list[str] | None = None) -> str:
     """List the metrics a semantic project serves, as CSV with the columns name, type, label, description and tags.
 
     Call this first: the other tools take metric names from it.
 
     Args:
         semantic_project: name of the semantic project.
+        tag: tag names; only the metrics whose definitions set all of them are listed.
     """
 
     def call() -> str:
@@ -195,7 +219,7 @@ def list_metrics(semantic_project: str) -> str:
             _metrics_csv,
         )
 
-        return _metrics_csv(_semantic_project(semantic_project))
+        return _metrics_csv(_semantic_project(semantic_project), tag=tag)
 
     return _answer(call)
 
