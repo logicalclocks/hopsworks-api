@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 from hopsworks.cli import github_host
@@ -353,6 +354,36 @@ def test_sends_authorization_finds_a_header_git_adds_itself(tmp_path, monkeypatc
     assert github_host.sends_authorization(url)
 
 
+def test_sends_authorization_reads_the_configuration_of_the_push(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    here, scaffold = tmp_path / "here", tmp_path / "scaffold"
+    for repo in (here, scaffold):
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    url = "https://github.com/octo/hops-x.git"
+    key = "http.https://github.com/.extraheader"
+    # As actions/checkout leaves the repository the command is run from.
+    subprocess.run(
+        ["git", "config", "--local", key, "AUTHORIZATION: basic eA=="],
+        cwd=here,
+        check=True,
+    )
+    monkeypatch.chdir(here)
+
+    assert github_host.sends_authorization(url)
+    # The push runs in the scaffold, which has no such header.
+    assert not github_host.sends_authorization(url, cwd=scaffold)
+    # And a header the push's environment adds counts, wherever it runs.
+    env = {
+        **os.environ,
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "http.extraheader",
+        "GIT_CONFIG_VALUE_0": "Authorization: Bearer x",
+    }
+    assert github_host.sends_authorization(url, cwd=scaffold, env=env)
+
+
 def test_push_urls_are_the_ones_git_pushes_to(tmp_path, monkeypatch):
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
@@ -412,3 +443,63 @@ def test_token_login_asks_the_host_whose_the_token_is(tmp_path, monkeypatch):
 
     monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", down)
     assert github_host.token_login("github.com", "tok") is None
+
+
+def _answer(monkeypatch, status, headers=None, body=None):
+    import requests
+
+    seen = {}
+
+    def get(url, **kwargs):
+        seen["url"], seen["kwargs"] = url, kwargs
+        return SimpleNamespace(
+            status_code=status, headers=headers or {}, json=lambda: body or {}
+        )
+
+    monkeypatch.setattr(requests, "get", get)
+    return seen
+
+
+def test_token_check_says_whose_the_token_is_and_what_it_may_do(monkeypatch):
+    seen = _answer(
+        monkeypatch,
+        200,
+        {"X-OAuth-Scopes": "repo, workflow, delete_repo"},
+        {"login": "octo"},
+    )
+    assert github_host.token_check("github.com", "gho_secret") == (
+        "ok",
+        "octo",
+        {"repo", "workflow", "delete_repo"},
+    )
+    assert seen["url"] == "https://api.github.com/user"
+    assert seen["kwargs"]["allow_redirects"] is False
+
+
+def test_token_check_tells_no_scopes_from_scopes_that_are_not_listed(monkeypatch):
+    _answer(monkeypatch, 200, {"X-OAuth-Scopes": ""}, {"login": "octo"})
+    assert github_host.token_check("github.com", "t") == ("ok", "octo", set())
+    # A fine-grained token: the host lists nothing, so what it may do is not known.
+    _answer(monkeypatch, 200, {}, {"login": "octo"})
+    assert github_host.token_check("github.com", "t") == ("ok", "octo", None)
+
+
+@pytest.mark.parametrize(
+    ("status", "state"),
+    [(401, "rejected"), (403, "unreachable"), (502, "unreachable")],
+)
+def test_token_check_tells_a_refused_token_from_a_host_that_did_not_answer(
+    monkeypatch, status, state
+):
+    _answer(monkeypatch, status)
+    assert github_host.token_check("github.com", "t") == (state, None, None)
+
+
+def test_token_check_is_unreachable_when_the_host_cannot_be_reached(monkeypatch):
+    import requests
+
+    def get(url, **kwargs):
+        raise requests.ConnectionError("no route")
+
+    monkeypatch.setattr(requests, "get", get)
+    assert github_host.token_check("github.com", "t") == ("unreachable", None, None)

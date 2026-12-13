@@ -361,8 +361,22 @@ def _description(fn) -> str:
     return inspect.getdoc(fn) or fn.__name__.replace("_", " ")
 
 
+def _json_schema(annotation) -> dict[str, object]:
+    try:
+        from pydantic import TypeAdapter  # noqa: PLC0415 -- with the agents extra
+
+        return TypeAdapter(annotation).json_schema()
+    except Exception:  # noqa: BLE001 -- a type pydantic cannot describe is passed as text
+        return {"type": "string"}
+
+
 def _claude_input_schema(fn) -> dict[str, object]:
-    schema: dict[str, object] = {}
+    """The JSON Schema of a tool's arguments, an argument with a default left out of ``required``.
+
+    A whole schema rather than the Claude Agent SDK's name-to-type shorthand: the shorthand makes every argument required and knows only the scalar types, so an optional argument had to be sent and a list of names was described as text.
+    """
+    properties: dict[str, object] = {}
+    required: list[str] = []
     try:
         type_hints = get_type_hints(fn)
     except Exception:  # noqa: BLE001
@@ -371,10 +385,12 @@ def _claude_input_schema(fn) -> dict[str, object]:
         if param.kind in (param.VAR_POSITIONAL, param.VAR_KEYWORD):
             continue
         annotation = type_hints.get(name, param.annotation)
-        if annotation is inspect.Signature.empty:
+        if annotation is inspect.Signature.empty or isinstance(annotation, str):
             annotation = str
-        schema[name] = annotation
-    return schema
+        properties[name] = _json_schema(annotation)
+        if param.default is inspect.Signature.empty:
+            required.append(name)
+    return {"type": "object", "properties": properties, "required": required}
 
 
 def _as_claude_agent_tool(fn, sdk_tool):

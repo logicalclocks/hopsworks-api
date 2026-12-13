@@ -29,6 +29,7 @@ from hopsworks_common.client.exceptions import (
     SemanticBuildException,
     SemanticLayerException,
 )
+from hopsworks_common.core import semantic_layer_text
 from hopsworks_common.semantic_layer import (
     SemanticBuild,
     SemanticExport,
@@ -42,7 +43,6 @@ from hopsworks_common.semantic_layer import (
 
 pytest.importorskip("fastmcp")
 
-from hopsworks.mcp.tools import semantic_layer  # noqa: E402
 from hopsworks.mcp.tools.semantic_layer import SemanticLayerTools  # noqa: E402
 
 
@@ -405,7 +405,7 @@ def test_an_unknown_saved_query_raises_the_gateway_error(tools, sl, sales):
 
 
 def test_a_long_answer_is_cut_at_a_line_and_says_so(tools, sl, sales, monkeypatch):
-    monkeypatch.setattr(semantic_layer, "MAX_RESPONSE_CHARS", 30)
+    monkeypatch.setattr(semantic_layer_text, "MAX_RESPONSE_CHARS", 30)
     sales.query.return_value = pd.DataFrame(
         {"country": [f"c{i:03}" for i in range(50)]}
     )
@@ -419,7 +419,7 @@ def test_a_long_answer_is_cut_at_a_line_and_says_so(tools, sl, sales, monkeypatc
 
 
 def test_a_cut_answer_with_multiline_cells_is_still_csv(tools, sl, sales, monkeypatch):
-    monkeypatch.setattr(semantic_layer, "MAX_RESPONSE_CHARS", 60)
+    monkeypatch.setattr(semantic_layer_text, "MAX_RESPONSE_CHARS", 60)
     sales.query.return_value = pd.DataFrame(
         {"note": [f"line one {i}\nline two" for i in range(20)], "n": range(20)}
     )
