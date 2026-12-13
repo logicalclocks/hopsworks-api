@@ -250,6 +250,8 @@ def _files(layer):
 def test_a_dbt_silver_layer_starts_with_a_runner_that_passes_its_tests(
     tmp_path, monkeypatch
 ):
+    # The layer's own tests run here, and its runner keeps microsecond timestamps, which pandas 1 cannot hold.
+    pytest.importorskip("pandas", minversion="2")
     assert _silver(tmp_path, monkeypatch, ANSWERS, []).exit_code == 0
     layer = tmp_path / "hops-customers" / "customers-silver"
     assert _files(layer) >= {
@@ -302,6 +304,8 @@ def _deploying(tmp_path, layer):
 def test_a_gold_layer_starts_with_the_runner_and_its_first_marts_dbt_project(
     tmp_path, monkeypatch
 ):
+    # The layer's own tests run here, and its runner keeps microsecond timestamps, which pandas 1 cannot hold.
+    pytest.importorskip("pandas", minversion="2")
     _created(tmp_path, monkeypatch, "gold", GOLD_ANSWERS)
     layer = tmp_path / "hops-sales" / "sales-gold"
     mart = _doc(layer)["marts"][0]["slug"]
@@ -325,6 +329,7 @@ def test_a_gold_layer_starts_with_the_runner_and_its_first_marts_dbt_project(
     assert done.returncode == 0, done.stdout + done.stderr
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="deploy.sh is a bash script")
 def test_the_gold_deploy_script_deploys_each_marts_jobs(tmp_path):
     layer = tmp_path / "shop-gold"
     shutil.copytree(analytics.DBT_LAYER, layer)
@@ -356,6 +361,7 @@ def test_the_gold_deploy_script_deploys_each_marts_jobs(tmp_path):
     } <= uploaded
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="deploy.sh is a bash script")
 def test_the_silver_deploy_script_deploys_the_jobs_the_record_lists(tmp_path):
     layer = tmp_path / "shop-silver"
     shutil.copytree(analytics.DBT_LAYER, layer)
@@ -2096,6 +2102,7 @@ def test_a_semantic_project_the_layer_reused_is_kept(monkeypatch, capsys, record
 @pytest.fixture
 def shop_app(monkeypatch):
     """The ecommerce blueprint's chat app, loaded as its own process would, with a project that serves an LLM."""
+    pytest.importorskip("fastapi")
     import importlib.util
     import sys
 
