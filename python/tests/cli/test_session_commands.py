@@ -91,6 +91,9 @@ class _Rest:
     _username = "lex"
     _verify = True
 
+    def _replace_public_host(self, url):
+        return url
+
     def __init__(self):
         self.running = False
         self.requests: list[tuple] = []
@@ -736,3 +739,18 @@ def test_reset_asks_about_only_the_staged_keys(env):
 
 
 # endregion
+
+
+def test_the_terminal_link_is_on_the_public_host(monkeypatch):
+    # HWORKS-4199: in a terminal pod the client's own address is a service name.
+    class _Internal(_Rest):
+        _base_url = "https://hopsworks.glassfish.service.consul:8182"
+
+        def _replace_public_host(self, url):
+            return url._replace(netloc="hopsworks.example.com")
+
+    monkeypatch.setattr(session.client, "_get_instance", lambda: _Internal())
+    assert (
+        session._terminal_ui_url(119)
+        == "https://hopsworks.example.com/p/119?terminal=open"
+    )
