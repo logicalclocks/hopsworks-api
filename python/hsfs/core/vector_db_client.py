@@ -22,6 +22,7 @@ import logging
 import math
 import threading
 import time
+import warnings
 import weakref
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
@@ -780,8 +781,7 @@ class VectorDbClient:
         if not filter:
             return []
         if phrases is None:
-            # OpenSearch counts the clauses of a query together, so the filter's parts share one allowance.
-            phrases = [self._MAX_PHRASES]
+            phrases = self._phrase_grants(filter)
         if isinstance(filter, Filter):
             return [self._convert_filter(filter, col_prefix, phrases)]
         if isinstance(filter, Logic):
@@ -851,7 +851,10 @@ class VectorDbClient:
 
         if feature_type == "string":
             text_query = self._convert_string_filter(
-                feature_name, condition, converted_value, phrases
+                feature_name,
+                condition,
+                converted_value,
+                by_phrase=phrases is None or id(filter) in phrases,
             )
             if text_query is not None:
                 return text_query
@@ -878,20 +881,60 @@ class VectorDbClient:
     # Each phrase is a clause of its own, and OpenSearch refuses a query of more than 1024 clauses.
     _MAX_PHRASES = 256
 
-    def _convert_string_filter(self, feature_name, condition, value, phrases=None):
+    def _phrase_grants(self, filter) -> frozenset[int]:
+        """The memberships on string features in `filter`, by `id`, that compare a row without the whole value by phrase.
+
+        OpenSearch counts the clauses of a query together, so one filter has `_MAX_PHRASES` phrases in all.
+        They go to the shortest lists first, and to every list of a length or to none of that length, so that a filter is the same query however its parts are ordered.
+        A list left without them compares such rows by single words, as it did before, which a warning says.
+        """
+        sizes: dict[int, int] = {}
+        pending = [filter]
+        while pending:
+            node = pending.pop()
+            if isinstance(node, Logic):
+                pending += [
+                    node.get_left_filter_or_logic(),
+                    node.get_right_filter_or_logic(),
+                ]
+            elif (
+                isinstance(node, Filter)
+                and node.condition == Filter.IN
+                and node.feature.type.lower() == "string"
+            ):
+                values = self._convert_filter_value(node.value, "string", Filter.IN)
+                values = values if isinstance(values, list) else [values]
+                sizes[id(node)] = len({str(item) for item in values})
+        granted: set[int] = set()
+        left = self._MAX_PHRASES
+        for size in sorted(set(sizes.values())):
+            same = [node for node, count in sizes.items() if count == size]
+            if size * len(same) > left:
+                break
+            granted.update(same)
+            left -= size * len(same)
+        if len(granted) < len(sizes):
+            warnings.warn(
+                f"The filter holds more than {self._MAX_PHRASES} string values in its `isin` lists. "
+                "Its longest lists compare a row that holds no whole value (a value longer than 256 characters, "
+                "or a string feature mapped before Hopsworks 5.3) by single words, so they do not find such a row "
+                "by a value of several words.",
+                stacklevel=2,
+            )
+        return frozenset(granted)
+
+    def _convert_string_filter(self, feature_name, condition, value, by_phrase=True):
         """The query for an equality, a membership or a `like` on a string feature; None for another condition.
 
         OpenSearch holds a string feature as lower-case words, and for rows indexed since the backend maps it, its whole value beside them in a `keyword` subfield.
         A row with the subfield is compared with the whole value.
         A row without it, indexed before the subfield existed or longer than the subfield takes, is compared with the words: every word of the value in order for an equality, as `term` on words found no value of several words, and one word for a `like`.
-        A membership compares such a row with a phrase per value while the filter as a whole holds no more than `_MAX_PHRASES` of them, counted in `phrases`, and with single words beyond that, as it did before.
+        A membership compares such a row with a phrase per value when `by_phrase` (`_phrase_grants`), and with single words otherwise, as it did before.
 
         Raises:
             hopsworks.client.exceptions.FeatureStoreException: If a value is None, which no string equals.
         """
         exact = f"{feature_name}.{self._EXACT_SUBFIELD}"
-        if phrases is None:
-            phrases = [self._MAX_PHRASES]
 
         def text(item):
             if item is None:
@@ -930,10 +973,9 @@ class VectorDbClient:
             if not values:
                 # An empty `should` matches every row, and no value is in an empty list.
                 return {"match_none": {}}
-            if len(values) > phrases[0]:
+            if not by_phrase:
                 on_words = {"terms": {feature_name: values}}
             else:
-                phrases[0] -= len(values)
                 on_words = {
                     "bool": {
                         "should": [

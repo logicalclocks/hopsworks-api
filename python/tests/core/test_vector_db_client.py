@@ -210,7 +210,8 @@ class TestVectorDbClient:
         values = [f"v{i}" for i in range(most + 1)]
 
         (short,) = self.target._get_query_filter(self.f_str.isin(values[:most]))
-        (long,) = self.target._get_query_filter(self.f_str.isin(values))
+        with pytest.warns(UserWarning, match="more than 256 string values"):
+            (long,) = self.target._get_query_filter(self.f_str.isin(values))
 
         on_words = short["bool"]["should"][1]["bool"]["must"][0]
         assert len(on_words["bool"]["should"]) == most
@@ -235,34 +236,64 @@ class TestVectorDbClient:
             "f_str",
         )
 
+    @staticmethod
+    def _on_words(part):
+        return part["bool"]["should"][1]["bool"]["must"][0]
+
     @pytest.mark.parametrize("join", [lambda a, b: a & b, lambda a, b: a | b])
-    def test_the_lists_of_one_filter_share_the_phrases(self, join):
-        """OpenSearch counts the clauses of the whole query, so a second long list cannot have as many again."""
+    def test_the_lists_of_one_filter_share_the_phrases_shortest_first(self, join):
+        """OpenSearch counts the clauses of the whole query, so the lists share the phrases, and the shortest have them whatever their place in the filter."""
         most = vector_db_client.VectorDbClient._MAX_PHRASES
-        first = [f"a{i}" for i in range(most - 1)]
-        second = ["b0", "b1"]
-        third = ["c0"]
+        many = [f"a{i}" for i in range(most - 1)]
+        long = self.f_str.isin(many)
+        two = self.f_str.isin(["b0", "b1"])
+        one = self.f_str.isin(["c0"])
 
-        (query,) = self.target._get_query_filter(
-            join(
-                join(self.f_str.isin(first), self.f_str.isin(second)),
-                self.f_str.isin(third),
-            )
-        )
+        def words(filter):
+            (query,) = self.target._get_query_filter(filter)
+            (inner, last) = next(iter(query["bool"].values()))[:2]
+            (left, right) = next(iter(inner["bool"].values()))[:2]
+            return [self._on_words(part) for part in (left, right, last)]
 
-        def on_words(part):
-            return part["bool"]["should"][1]["bool"]["must"][0]
+        with pytest.warns(UserWarning, match="more than 256 string values"):
+            first = words(join(join(long, two), one))
+        with pytest.warns(UserWarning):
+            second = words(join(join(one, two), long))
 
-        (inner, last) = next(iter(query["bool"].values()))[:2]
-        (left, right) = next(iter(inner["bool"].values()))[:2]
-        assert len(on_words(left)["bool"]["should"]) == most - 1
-        assert on_words(right) == {"terms": {"f_str": second}}
-        assert on_words(last) == {
+        phrase_of_one = {
             "bool": {
                 "should": [{"match_phrase": {"f_str": "c0"}}],
                 "minimum_should_match": 1,
             }
         }
+        assert first[0] == second[2] == {"terms": {"f_str": many}}
+        assert len(first[1]["bool"]["should"]) == len(second[1]["bool"]["should"]) == 2
+        assert first[2] == second[0] == phrase_of_one
+
+    def test_lists_of_one_length_have_phrases_together_or_not_at_all(self):
+        """Which of two lists of a length came first would otherwise decide the rows found."""
+        most = vector_db_client.VectorDbClient._MAX_PHRASES
+        half = [f"a{i}" for i in range(most // 2)]
+        other = [f"b{i}" for i in range(most // 2)]
+        over = [f"c{i}" for i in range(most // 2 + 1)]
+        more = [f"d{i}" for i in range(most // 2 + 1)]
+
+        (fits,) = self.target._get_query_filter(
+            self.f_str.isin(half) | self.f_str.isin(other)
+        )
+        with pytest.warns(UserWarning, match="more than 256 string values"):
+            (too_many,) = self.target._get_query_filter(
+                self.f_str.isin(over) | self.f_str.isin(more)
+            )
+
+        assert all(
+            "should" in self._on_words(part).get("bool", {})
+            for part in fits["bool"]["should"]
+        )
+        assert [self._on_words(part) for part in too_many["bool"]["should"]] == [
+            {"terms": {"f_str": over}},
+            {"terms": {"f_str": more}},
+        ]
 
     def test_a_string_is_not_compared_with_none(self):
         for filter in (
