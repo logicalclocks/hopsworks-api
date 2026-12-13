@@ -996,6 +996,7 @@ class FakeShell:
         push_fails=False,
         arrived=False,
         push_url=None,
+        fetch_url=None,
     ):
         self.calls = []
         # The environment each command was given, None for the caller's own.
@@ -1008,6 +1009,8 @@ class FakeShell:
         self.arrived = arrived
         # Where git would really push, the remote's own URL unless a rule rewrites it.
         self.push_url = push_url
+        # Where git reads the remote's refs from, the remote's own URL unless a rule or a mirror says otherwise.
+        self.fetch_url = fetch_url
         self.remote = None
         self.pushed_files = None
 
@@ -1030,6 +1033,8 @@ class FakeShell:
             return self._done(args, 0, out=f"{self.push_url or self.remote}\n")
         if args[:2] == ["git", "rev-parse"]:
             return self._done(args, 0, out="c0ffee\n")
+        if args[:3] == ["git", "ls-remote", "--get-url"]:
+            return self._done(args, 0, out=f"{self.fetch_url or self.remote}\n")
         if args[:2] == ["git", "ls-remote"]:
             if self.arrived is None:
                 return self._done(args, 128, err="fatal: unable to access")
@@ -1219,6 +1224,106 @@ class TestInitInANewRepository:
         assert result.exit_code == 0, result.output
         confirm.assert_not_called()
         providers.register.assert_called_once()
+
+    def test_no_save_login_never_registers_and_creates_nothing_without_a_provider(
+        self, sl, datasets, feature_groups, git_api, providers, mocker
+    ):
+        # What a caller that did not ask its user passes: --yes alone would register for every project.
+        shell = FakeShell()
+        mocker.patch.object(semantic, "_sh", shell)
+
+        result = _run(
+            "sales", "--from-fg", "orders", "--repo", "new", "--yes", "--no-save-login"
+        )
+
+        assert result.exit_code == 1
+        assert "--no-save-login" in result.output
+        assert "hops git provider login" in result.output
+        providers.register.assert_not_called()
+        assert not shell.ran("gh", "repo", "create")
+        sl.create_project.assert_not_called()
+
+    def test_no_save_login_changes_nothing_when_the_account_has_its_provider(
+        self, sl, datasets, feature_groups, git_api, providers, mocker
+    ):
+        providers.find.return_value = SimpleNamespace(username="octo")
+        shell = FakeShell()
+        mocker.patch.object(semantic, "_sh", shell)
+
+        result = _run(
+            "sales", "--from-fg", "orders", "--repo", "new", "--yes", "--no-save-login"
+        )
+
+        assert result.exit_code == 0, result.output
+        providers.register.assert_not_called()
+        assert shell.ran("gh", "repo", "create")
+
+    def test_save_login_is_the_consent_and_is_not_asked_again(
+        self, sl, datasets, feature_groups, git_api, providers, mocker
+    ):
+        mocker.patch.object(semantic, "_sh", FakeShell())
+        confirm = mocker.patch("click.confirm")
+
+        result = _run("sales", "--from-fg", "orders", "--repo", "new", "--save-login")
+
+        assert result.exit_code == 0, result.output
+        # The repository is still asked about.
+        assert confirm.call_count == 1
+        assert "Create the private GitHub repository" in confirm.call_args.args[0]
+        providers.register.assert_called_once()
+
+    def test_save_login_does_not_save_a_login_that_can_delete_repositories(
+        self, sl, datasets, feature_groups, git_api, providers, account, mocker
+    ):
+        account.checks["gho_secret"] = ("ok", "octo", {"repo", "delete_repo"})
+        shell = FakeShell()
+        mocker.patch.object(semantic, "_sh", shell)
+
+        result = _run(
+            "sales", "--from-fg", "orders", "--repo", "new", "--yes", "--save-login"
+        )
+
+        assert result.exit_code == 1
+        assert "hops git provider login" in result.output
+        providers.register.assert_not_called()
+        assert not shell.ran("gh", "repo", "create")
+
+    def test_save_login_is_for_a_new_repository(self, sl, datasets, feature_groups):
+        result = _run("sales", "--from-fg", "orders", "--no-save-login")
+
+        assert result.exit_code == 2
+        assert "--repo new" in result.output
+
+    def test_another_accounts_provider_saved_while_a_name_was_looked_for_creates_nothing(
+        self, sl, datasets, feature_groups, git_api, providers, mocker
+    ):
+        # None when the login was chosen; mona's by the time the name is free.
+        providers.find.side_effect = [None, SimpleNamespace(username="mona")]
+        shell = FakeShell()
+        mocker.patch.object(semantic, "_sh", shell)
+
+        result = _run("sales", "--from-fg", "orders", "--repo", "new", "--yes")
+
+        assert result.exit_code == 1
+        assert (
+            "registered in your Hopsworks account meanwhile, as mona" in result.output
+        )
+        providers.register.assert_not_called()
+        assert not shell.ran("gh", "repo", "create")
+        sl.create_project.assert_not_called()
+
+    def test_the_same_accounts_provider_saved_while_a_name_was_looked_for_is_used(
+        self, sl, datasets, feature_groups, git_api, providers, mocker
+    ):
+        providers.find.side_effect = [None, SimpleNamespace(username="OCTO")]
+        shell = FakeShell()
+        mocker.patch.object(semantic, "_sh", shell)
+
+        result = _run("sales", "--from-fg", "orders", "--repo", "new", "--yes")
+
+        assert result.exit_code == 0, result.output
+        providers.register.assert_not_called()
+        assert shell.ran("gh", "repo", "create")
 
     def test_json_mode_without_yes_creates_nothing(
         self, sl, datasets, feature_groups, git_api, providers, mocker
@@ -1776,6 +1881,27 @@ class TestInitInANewRepository:
         assert "look at it before deleting it" in result.output
         assert "delete it on GitHub" not in result.output
         git_api._clone.assert_not_called()
+
+    def test_a_failed_push_is_not_judged_by_the_refs_of_another_repository(
+        self, sl, datasets, feature_groups, git_api, providers, mocker
+    ):
+        # The push went to the repository; git reads refs from a mirror, which has none.
+        shell = FakeShell(
+            push_fails=True,
+            arrived=False,
+            fetch_url="https://mirror.example.com/octo/hops-semantic-sales.git",
+        )
+        mocker.patch.object(semantic, "_sh", shell)
+
+        result = _run("sales", "--from-fg", "orders", "--repo", "new", "--yes")
+
+        assert result.exit_code == 1
+        assert "could not be checked" in result.output
+        assert "delete it on GitHub" not in result.output
+        # The mirror is not even asked.
+        assert shell.ran("git", "ls-remote") == [
+            ["git", "ls-remote", "--get-url", "origin"]
+        ]
 
     def test_gits_own_header_is_looked_for_where_the_push_runs(
         self, sl, datasets, feature_groups, git_api, providers, mocker

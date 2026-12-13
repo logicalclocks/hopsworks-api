@@ -18,7 +18,7 @@ import json
 
 from hopsworks_apigen import also_available_as
 from hopsworks_common import client, git_provider
-from hopsworks_common.client.exceptions import GitException
+from hopsworks_common.client.exceptions import GitException, RestAPIError
 from hopsworks_common.engine import git_engine
 
 
@@ -100,6 +100,18 @@ class GitProviderApi:
 
     def _delete_provider(self, provider: str, host: str):
         _client = client._get_instance()
+        try:
+            # The token and the user name in one transaction: removed by two requests, a credential saved between them loses its user name.
+            _client._send_request(
+                "DELETE",
+                ["users", "git", "provider"],
+                query_params={"provider": provider, "host": host},
+            )
+            return
+        except RestAPIError as exc:
+            # A backend from before the route answers that the path has no such method, or is not there.
+            if getattr(exc.response, "status_code", None) not in (404, 405):
+                raise
         path_params = ["users", "secrets", f"{provider.lower()}_token_{host}"]
         _client._send_request("DELETE", path_params)
         path_params = [

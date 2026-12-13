@@ -1,0 +1,72 @@
+#
+#   Copyright 2026 Hopsworks AB
+#
+#   Licensed under the Apache License, Version 2.0 (the "License");
+#   you may not use this file except in compliance with the License.
+#   You may obtain a copy of the License at
+#
+#       http://www.apache.org/licenses/LICENSE-2.0
+#
+#   Unless required by applicable law or agreed to in writing, software
+#   distributed under the License is distributed on an "AS IS" BASIS,
+#   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#   See the License for the specific language governing permissions and
+#   limitations under the License.
+#
+from __future__ import annotations
+
+from types import SimpleNamespace
+from unittest.mock import MagicMock, call
+
+import pytest
+from hopsworks_common.client.exceptions import RestAPIError
+from hopsworks_common.core.git_provider_api import GitProviderApi
+
+
+@pytest.fixture
+def instance(mocker):
+    instance = MagicMock()
+    mocker.patch("hopsworks_common.client._get_instance", return_value=instance)
+    return instance
+
+
+def _refused(status):
+    error = RestAPIError.__new__(RestAPIError)
+    error.response = SimpleNamespace(status_code=status)
+    return error
+
+
+_PAIR = call(
+    "DELETE",
+    ["users", "git", "provider"],
+    query_params={"provider": "GitHub", "host": "github.com"},
+)
+_HALVES = [
+    call("DELETE", ["users", "secrets", "github_token_github.com"]),
+    call("DELETE", ["users", "secrets", "github_username_github.com"]),
+]
+
+
+def test_a_provider_is_deleted_in_one_request(instance):
+    GitProviderApi()._delete_provider("GitHub", "github.com")
+
+    # The token and the user name together: a credential saved between two deletes would lose its user name.
+    assert instance._send_request.call_args_list == [_PAIR]
+
+
+@pytest.mark.parametrize("status", [404, 405])
+def test_a_backend_without_the_route_gets_the_two_deletes(instance, status):
+    instance._send_request.side_effect = [_refused(status), None, None]
+
+    GitProviderApi()._delete_provider("GitHub", "github.com")
+
+    assert instance._send_request.call_args_list == [_PAIR, *_HALVES]
+
+
+def test_a_delete_that_failed_is_not_tried_in_halves(instance):
+    instance._send_request.side_effect = _refused(500)
+
+    with pytest.raises(RestAPIError):
+        GitProviderApi()._delete_provider("GitHub", "github.com")
+
+    assert instance._send_request.call_args_list == [_PAIR]

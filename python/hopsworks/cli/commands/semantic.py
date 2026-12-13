@@ -446,7 +446,15 @@ Examples:
     "--yes",
     is_flag=True,
     help="With --repo new, create the repository and register your GitHub CLI "
-    "token with Hopsworks without asking.",
+    "token with Hopsworks without asking. --no-save-login keeps the token from being registered.",
+)
+@click.option(
+    "--save-login/--no-save-login",
+    "save_login",
+    default=None,
+    help="With --repo new and no GitHub token in your Hopsworks account: register your GitHub CLI "
+    "token as it, for every project, job and terminal of yours, without asking; or never, and "
+    "create nothing instead. Asked when neither is given, unless --yes.",
 )
 @click.option(
     "--account",
@@ -464,6 +472,7 @@ def init_cmd(
     mode: str,
     tags: dict[str, Any] | None,
     yes: bool,
+    save_login: bool | None,
     account: str | None,
 ) -> None:
     """Scaffold a dbt project over feature groups, register it as a semantic project, and compile it.
@@ -481,6 +490,7 @@ def init_cmd(
     `gh auth token`, after asking, unless that token can delete repositories or GitHub does not
     say what it may do: then `hops git provider login` saves a login for the account first.
     With --account, the repository is created under that GitHub account or not at all.
+    With --no-save-login the GitHub CLI's token is never registered: without a token in your account nothing is created.
 
     Args:
         ctx: Click context.
@@ -492,10 +502,13 @@ def init_cmd(
         mode: Deployment mode.
         tags: Tags to attach to the semantic project.
         yes: Skip the confirmations of --repo new.
+        save_login: Whether the GitHub CLI's token may be registered as the account's, asked when not given.
         account: The GitHub account a new repository must be created under.
     """
     if account is not None and (repo is None or repo.lower() != "new"):
         raise click.UsageError("--account is for --repo new.")
+    if save_login is not None and (repo is None or repo.lower() != "new"):
+        raise click.UsageError("--save-login and --no-save-login are for --repo new.")
     existing = repo is not None and repo.lower() != "new"
     if repo is not None and root_path is not None:
         raise click.UsageError(
@@ -561,7 +574,9 @@ def init_cmd(
         if repo is None:
             path = _write_scaffold(ctx, root_path or f"{_SEMANTIC_DIR}/{name}", files)
         else:
-            path, git_repository_id, url = _new_repo(ctx, name, files, yes, account)
+            path, git_repository_id, url = _new_repo(
+                ctx, name, files, yes, account, save_login
+            )
     try:
         sp = api.create_project(
             name,
@@ -2530,13 +2545,28 @@ def _github_access(
     return _gh_env(host, token), owner, None, None
 
 
-def _remote_state(local: Path, env: dict[str, str]) -> str | None:
-    """What ``origin`` holds after a push from ``local`` that reported a failure.
+def _other_provider(host: str, saved_as: str | None, owner: str) -> str:
+    """Why nothing is created when the account's GitHub provider became another account's than the repository's owner."""
+    return (
+        f"A GitHub token for {host} was registered in your Hopsworks account meanwhile"
+        + (f", as {saved_as}" if saved_as else "")
+        + f". Hopsworks clones with it, not as {owner}, so no repository is created. "
+        "Run init again."
+    )
+
+
+def _remote_state(local: Path, env: dict[str, str], url: str) -> str | None:
+    """What the repository at ``url`` holds after a push to it from ``local`` that reported a failure.
+
+    The refs are read through ``origin``, whose fetch URL git may resolve to another repository than the one it pushes to (``pushurl``, ``insteadOf``): a mirror says nothing of the push destination, so its refs are not taken for it.
 
     Returns:
-        ``arrived`` when its main is the commit of ``local``, ``empty`` when it has no ref at all, ``other`` when it has refs but not that commit on main, and None when the remote did not say.
+        ``arrived`` when its main is the commit of ``local``, ``empty`` when it has no ref at all, ``other`` when it has refs but not that commit on main, and None when the remote did not say or is not read at ``url``.
     """
     head = _sh(["git", "rev-parse", "HEAD"], cwd=local)
+    read_at = _sh(["git", "ls-remote", "--get-url", "origin"], cwd=local, env=env)
+    if read_at.returncode != 0 or read_at.stdout.strip() != url:
+        return None
     remote = _sh(["git", "ls-remote", "origin"], cwd=local, env=env)
     if head.returncode != 0 or remote.returncode != 0:
         return None
@@ -2552,8 +2582,12 @@ def _new_repo(
     files: dict[str, str],
     yes: bool,
     account: str | None = None,
+    save_login: bool | None = None,
 ) -> tuple[str, int, str]:
     """Push the scaffold to a new private GitHub repository and clone it through Hopsworks git.
+
+    Hopsworks clones with the account's GitHub provider, so each time the provider is read it must be the account the repository is created under, or there must be none yet.
+    A GitHub CLI login is registered as the provider only with consent: ``save_login``, the answer to a question, or ``yes`` when ``save_login`` is not given.
 
     Returns:
         The clone's HopsFS path, its git repository id, and the repository URL.
@@ -2566,7 +2600,11 @@ def _new_repo(
     )
     url = f"https://{host}/{owner}/{repo}.git"
     # Only a login made with the GitHub CLI is registered: the account's token is the provider already.
-    register = cli_token is not None and git_cmd.find_provider("GitHub", host) is None
+    # Read again: looking for a free name takes a while, and a provider saved meanwhile is the one Hopsworks clones with.
+    provider = git_cmd.find_provider("GitHub", host) if cli_token is not None else None
+    if provider is not None and not _same_account(provider.username, owner):
+        raise click.ClickException(_other_provider(host, provider.username, owner))
+    register = cli_token is not None and provider is None
     if register:
         # The rule of every login saved for the whole account, checked before anything is created.
         refusal = git_cmd.account_wide_refusal(cli_scopes)
@@ -2577,6 +2615,13 @@ def _new_repo(
                 f"{refusal}, and every project, job and terminal of yours would act with it. "
                 "Run `hops git provider login`, or save a token under Account settings > Git "
                 "providers, and run init again."
+            )
+        if save_login is False:
+            raise click.ClickException(
+                "Hopsworks clones a private repository with the GitHub token registered in your "
+                "account, and you have none. With --no-save-login your GitHub CLI login is not "
+                "registered as it, so no repository is created. Run `hops git provider login`, "
+                "or save a token under Account settings > Git providers, and run init again."
             )
     if not yes and output.JSON_MODE:
         # JSON mode cannot ask, and creating a repository or storing a token needs consent.
@@ -2590,7 +2635,7 @@ def _new_repo(
             f"and clone it into {parent}/{repo}?",
             abort=True,
         )
-        if register:
+        if register and save_login is None:
             click.confirm(
                 "Hopsworks clones a private repository with the GitHub token registered "
                 "in your account, and you have none. Register your GitHub CLI token "
@@ -2607,11 +2652,7 @@ def _new_repo(
             winner = git_cmd.find_provider("GitHub", host)
             if winner is None or not _same_account(winner.username, owner):
                 raise click.ClickException(
-                    f"A GitHub token for {host} was registered in your Hopsworks account "
-                    "meanwhile"
-                    + (f", as {winner.username}" if winner else "")
-                    + f". Hopsworks clones with it, not as {owner}, so no repository is "
-                    "created. Run init again."
+                    _other_provider(host, winner.username if winner else None, owner)
                 )
             output.info(
                 "A GitHub token for %s (username %s) was registered meanwhile: it is left as it is.",
@@ -2662,7 +2703,7 @@ def _new_repo(
         push = _sh(["git", "push", "-u", "origin", "main"], cwd=local, env=env)
         if push.returncode != 0:
             # A push can fail here after GitHub took the commit, when its answer is lost.
-            remote = _remote_state(local, env)
+            remote = _remote_state(local, env, url)
             if remote != "arrived":
                 detail = _URL_LOGIN.sub("", (push.stderr or push.stdout).strip())
                 advice = {
