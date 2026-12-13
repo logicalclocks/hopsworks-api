@@ -738,7 +738,7 @@ def _check_rest(v: dict[str, Any]) -> str | None:
 _CRM_NEEDS = {
     "HUBSPOT": ("--api-key",),
     "PIPEDRIVE": ("--api-key",),
-    "SALESFORCE": ("--api-key", "--user", "--password"),
+    "SALESFORCE": (),
     "FRESHDESK": ("--api-key", "--domain"),
     "FACEBOOK_ADS": ("--api-key", "--account-id"),
     "GOOGLE_ANALYTICS": ("--key-path", "--property-id"),
@@ -761,6 +761,10 @@ _SHOPIFY_AUTH = ("--private-app-password", "--client-id", "--client-secret")
 # What each --auth-method needs; the first is the default the backend stores when
 # none is sent, and the flags of the type's other methods are refused.
 _CRM_AUTH_NEEDS = {
+    "SALESFORCE": {
+        "PASSWORD": ("--user", "--password", "--api-key"),
+        "OAUTH_CLIENT_CREDENTIALS": ("--domain", "--client-id", "--client-secret"),
+    },
     "ZENDESK": {
         "API_TOKEN": ("--email", "--api-key"),
         "OAUTH_TOKEN": ("--api-key",),
@@ -1612,26 +1616,34 @@ _SPECS: dict[str, _Spec] = {
             _Opt(
                 "--api-key",
                 "apiKey",
-                "API key or token: for ZENDESK the API token or OAuth access token, "
+                "API key or token: for SALESFORCE the security token, "
+                "for ZENDESK the API token or OAuth access token, "
                 "for STRIPE the secret key, for SLACK a bot or user token. "
                 "Required except for GOOGLE_ADS, GOOGLE_ANALYTICS and SHOPIFY, "
-                "for ZENDESK except with --auth-method OAUTH_CLIENT_CREDENTIALS, "
+                "for SALESFORCE and ZENDESK except with --auth-method OAUTH_CLIENT_CREDENTIALS, "
                 "and for SERVICENOW only with --auth-method API_KEY.",
                 secret=True,
             ),
             _Opt(
                 "--user",
                 "username",
-                "User name, for SALESFORCE, and SERVICENOW with --auth-method BASIC or OAUTH_PASSWORD.",
+                "User name, for SALESFORCE with --auth-method PASSWORD, "
+                "and SERVICENOW with --auth-method BASIC or OAUTH_PASSWORD.",
             ),
             _Opt(
                 "--password",
                 "password",
-                "Password, for SALESFORCE, and SERVICENOW with --auth-method BASIC or OAUTH_PASSWORD.",
+                "Password, for SALESFORCE with --auth-method PASSWORD, "
+                "and SERVICENOW with --auth-method BASIC or OAUTH_PASSWORD.",
                 secret=True,
             ),
             _Opt("--account-id", "accountId", "Ad account id, for FACEBOOK_ADS."),
-            _Opt("--domain", "domain", "Account domain, for FRESHDESK."),
+            _Opt(
+                "--domain",
+                "domain",
+                "Account domain, for FRESHDESK. For SALESFORCE with --auth-method "
+                "OAUTH_CLIENT_CREDENTIALS, the org's My Domain, such as acme.my.salesforce.com.",
+            ),
             _Opt(
                 "--key-path",
                 "keyPath",
@@ -1668,14 +1680,15 @@ _SPECS: dict[str, _Spec] = {
                 "clientId",
                 "App client ID, for SHOPIFY: each run mints a token valid 24 h from issuance. "
                 "The shop URL must then be https://<shop>.myshopify.com. "
-                "Also for ZENDESK with --auth-method OAUTH_CLIENT_CREDENTIALS, "
+                "Also for SALESFORCE (the connected app's consumer key) and ZENDESK "
+                "with --auth-method OAUTH_CLIENT_CREDENTIALS, "
                 "and SERVICENOW with --auth-method OAUTH_CLIENT_CREDENTIALS or OAUTH_PASSWORD.",
             ),
             _Opt(
                 "--client-secret",
                 "clientSecret",
                 "App client secret, for SHOPIFY with --client-id, "
-                "ZENDESK with --auth-method OAUTH_CLIENT_CREDENTIALS, "
+                "SALESFORCE and ZENDESK with --auth-method OAUTH_CLIENT_CREDENTIALS, "
                 "and SERVICENOW with --auth-method OAUTH_CLIENT_CREDENTIALS or OAUTH_PASSWORD.",
                 secret=True,
             ),
@@ -1698,6 +1711,9 @@ _SPECS: dict[str, _Spec] = {
                 "--auth-method",
                 "authMethod",
                 "How the source signs in. "
+                "SALESFORCE: PASSWORD (default, with --user, --password and --api-key) "
+                "or OAUTH_CLIENT_CREDENTIALS (--domain, --client-id, --client-secret; "
+                "each run mints a token valid for the connected app's session timeout). "
                 "ZENDESK: API_TOKEN (default, with --email and --api-key), "
                 "OAUTH_TOKEN (--api-key) or OAUTH_CLIENT_CREDENTIALS "
                 "(--client-id, --client-secret, optionally --scopes; "

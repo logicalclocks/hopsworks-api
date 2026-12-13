@@ -386,6 +386,7 @@ def test_crm_client_credentials_are_for_shopify_only():
     assert "--client-id" in output
 
 
+_SALESFORCE = ["crm", "n", "--crm-type", "SALESFORCE"]
 _ZENDESK = ["crm", "n", "--crm-type", "ZENDESK", "--subdomain", "acme"]
 _SERVICENOW = ["crm", "n", "--crm-type", "SERVICENOW", "--instance", "dev12345"]
 
@@ -393,6 +394,20 @@ _SERVICENOW = ["crm", "n", "--crm-type", "SERVICENOW", "--instance", "dev12345"]
 @pytest.mark.parametrize(
     ("argv", "sent"),
     [
+        (
+            [
+                *_SALESFORCE,
+                *["--auth-method", "OAUTH_CLIENT_CREDENTIALS"],
+                *["--domain", "acme.my.salesforce.com"],
+                *["--client-id", "c", "--client-secret", "s"],
+            ],
+            {
+                "authMethod": "OAUTH_CLIENT_CREDENTIALS",
+                "domain": "acme.my.salesforce.com",
+                "clientId": "c",
+                "clientSecret": "s",
+            },
+        ),
         (
             [*_ZENDESK, "--email", "a@acme.com", "--api-key", "t"],
             {"subdomain": "acme", "email": "a@acme.com", "apiKey": "t"},
@@ -479,6 +494,7 @@ def test_crm_auth_method_types_send_the_contract_fields(argv, sent):
         "apiKey",
         "channels",
         "scopes",
+        "domain",
     }
     assert body["crmType"] == argv[3]
     assert {k: v for k, v in body.items() if k in crm_fields} == sent
@@ -487,6 +503,23 @@ def test_crm_auth_method_types_send_the_contract_fields(argv, sent):
 @pytest.mark.parametrize(
     ("argv", "named"),
     [
+        ([*_SALESFORCE, "--user", "u", "--password", "p"], "--api-key"),
+        (
+            [*_SALESFORCE, "--user", "u", "--password", "p", "--api-key", "k"]
+            + ["--client-id", "c"],
+            "--client-id",
+        ),
+        (
+            [*_SALESFORCE, "--auth-method", "OAUTH_CLIENT_CREDENTIALS"]
+            + ["--client-id", "c", "--client-secret", "s"],
+            "--domain",
+        ),
+        (
+            [*_SALESFORCE, "--auth-method", "OAUTH_CLIENT_CREDENTIALS"]
+            + ["--domain", "acme.my.salesforce.com", "--client-id", "c"]
+            + ["--client-secret", "s", "--api-key", "k"],
+            "--api-key",
+        ),
         (["crm", "n", "--crm-type", "ZENDESK", "--api-key", "t"], "--subdomain"),
         ([*_ZENDESK, "--email", "a@acme.com"], "--api-key"),
         ([*_ZENDESK, "--api-key", "t"], "--email"),

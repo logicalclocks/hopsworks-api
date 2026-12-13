@@ -6004,6 +6004,10 @@ class CRMAndAnalyticsConnector(StorageConnector):
 
     @property
     def domain(self):
+        """Account domain, for Freshdesk.
+
+        For Salesforce's `OAUTH_CLIENT_CREDENTIALS` auth method, the org's My Domain host, such as `acme.my.salesforce.com`.
+        """
         return self._domain
 
     @property
@@ -6056,12 +6060,18 @@ class CRMAndAnalyticsConnector(StorageConnector):
 
     @property
     def client_id(self):
-        """App client ID, for Shopify's client-credentials grant and ServiceNow's OAuth auth methods."""
+        """App client ID, for Shopify's client-credentials grant and the OAuth auth methods of Salesforce, Zendesk and ServiceNow.
+
+        For Salesforce, the connected app's consumer key.
+        """
         return self._client_id
 
     @property
     def client_secret(self):
-        """App client secret, for Shopify's client-credentials grant and the OAuth auth methods of Zendesk and ServiceNow."""
+        """App client secret, for Shopify's client-credentials grant and the OAuth auth methods of Salesforce, Zendesk and ServiceNow.
+
+        For Salesforce, the connected app's consumer secret.
+        """
         return self._client_secret
 
     @property
@@ -6081,10 +6091,11 @@ class CRMAndAnalyticsConnector(StorageConnector):
 
     @property
     def auth_method(self) -> str | None:
-        """How the source signs in, for Zendesk (`API_TOKEN`, `OAUTH_TOKEN`, `OAUTH_CLIENT_CREDENTIALS`) and ServiceNow (`BASIC`, `OAUTH_CLIENT_CREDENTIALS`, `OAUTH_PASSWORD`, `API_KEY`).
+        """How the source signs in, for Salesforce (`PASSWORD`, `OAUTH_CLIENT_CREDENTIALS`), Zendesk (`API_TOKEN`, `OAUTH_TOKEN`, `OAUTH_CLIENT_CREDENTIALS`) and ServiceNow (`BASIC`, `OAUTH_CLIENT_CREDENTIALS`, `OAUTH_PASSWORD`, `API_KEY`).
 
-        Left out on create, the backend stores the type's default, `API_TOKEN` or `BASIC`.
+        Left out on create, the backend stores the type's default, `PASSWORD`, `API_TOKEN` or `BASIC`.
         With Zendesk's `OAUTH_CLIENT_CREDENTIALS`, each run mints a token valid 24 hours from the client ID and secret.
+        With Salesforce's `OAUTH_CLIENT_CREDENTIALS`, each run mints a token at the My Domain in `domain`, valid for the connected app's session timeout.
         """
         return self._auth_method
 
