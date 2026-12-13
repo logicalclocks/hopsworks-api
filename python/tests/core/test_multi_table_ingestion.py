@@ -217,6 +217,11 @@ class TestMultiTableIngestionJob:
         read_back = SinkJobConfiguration.from_response_json(cleared.to_dict())
         job._attach_feature_group(_feature_group(2), cleared)
         assert job.targets[1].to_dict() == {"featuregroupId": 2, "enabled": True}
+        # It stays cleared however often it is written out and read again.
+        assert read_back.to_dict()["loadingConfig"] is None
+        twice = SinkJobConfiguration.from_response_json(read_back.to_dict())
+        assert twice.to_dict()["loadingConfig"] is None
+        assert "loading_config" not in twice._named
 
         # A dict made by to_dict() states every setting, so each becomes the table's own.
         job._attach_feature_group(_feature_group(3), read_back)
@@ -226,6 +231,45 @@ class TestMultiTableIngestionJob:
 
         with pytest.raises(AttributeError):
             SinkJobConfiguration.from_response_json({"loadingConfig": []})
+
+    def test_an_incremental_date_given_as_a_dict_keeps_its_start(self):
+        """A dict holds `initialValue` null beside the date a date strategy starts from; without the date the backend starts from 1970."""
+        incremental = {
+            "sourceCursorField": "updated_at",
+            "initialValue": None,
+            "initialIngestionDate": 1704067200000,
+        }
+        given = {
+            "loadingStrategy": "INCREMENTAL_DATE",
+            "incrementalLoadingConfig": incremental,
+        }
+        assigned = SinkJobConfiguration()
+        assigned.loading_config = dict(given)
+        created = SinkJobConfiguration(loading_config=dict(given))
+        by_id = SinkJobConfiguration(
+            loading_config={
+                "loadingStrategy": "INCREMENTAL_ID",
+                "incrementalLoadingConfig": {
+                    "sourceCursorField": "id",
+                    "initialValue": "100",
+                    "initialIngestionDate": None,
+                },
+            }
+        )
+        job = _builder()
+        for number, conf in enumerate((assigned, created, by_id), 1):
+            job._attach_feature_group(_feature_group(number), conf)
+
+        first, second, third = (t.to_dict()["loadingConfig"] for t in job.targets)
+        assert first == second
+        assert first["incrementalLoadingConfig"] == {
+            "sourceCursorField": "updated_at",
+            "initialIngestionDate": 1704067200000,
+        }
+        assert third["incrementalLoadingConfig"] == {
+            "sourceCursorField": "id",
+            "initialValue": "100",
+        }
 
     def test_a_config_given_as_a_dict_names_only_its_keys(self):
         job = _builder()

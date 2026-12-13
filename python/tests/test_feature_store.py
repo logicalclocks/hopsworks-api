@@ -336,6 +336,60 @@ class TestFeatureStore:
         assert fg_res is existing
         assert [t._feature_group_id for t in shared_job.targets] == [55]
 
+    def test_the_factories_take_a_sink_configuration_with_a_shared_job(
+        self, backend_fixtures, mocker
+    ):
+        """The annotations admit what the guides pass.
+
+        The unit-test job runs with `HOPSWORKS_RUN_WITH_TYPECHECK`, under which a `SinkJobConfiguration` for `sink_job_conf`, or the shared job on the feature group, was refused.
+        """
+        from hopsworks_common.core.sink_job_configuration import SinkJobConfiguration
+        from hsfs import feature as feature_mod
+        from hsfs.core.data_source import DataSource
+        from hsfs.storage_connector import RedshiftConnector
+
+        mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch("hsfs.engine._get_type", return_value="python")
+        mocker.patch(
+            "hsfs.feature_group.FeatureGroup._has_deltalake", return_value=True
+        )
+        json = backend_fixtures["feature_store"]["get"]["response"]
+        fs = feature_store_mod.FeatureStore.from_response_json(json)
+        ds = DataSource(storage_connector=RedshiftConnector(9, "sc", fs.id))
+        shared_job = ds.new_ingestion_job("crm_ingestion", write_mode="MERGE")
+        existing = feature_group_mod.FeatureGroup(
+            name="accounts",
+            version=1,
+            featurestore_id=fs.id,
+            primary_key=[],
+            foreign_key=[],
+            partition_key=[],
+            features=[feature_mod.Feature("id", "int")],
+            sink_enabled=True,
+            data_source=ds,
+        )
+        existing._id = 55
+        mocker.patch.object(fs._feature_group_api, "_get", return_value=existing)
+        appends = SinkJobConfiguration(write_mode="APPEND")
+
+        fs.get_or_create_feature_group(
+            "accounts", version=1, sink_job=shared_job, sink_job_conf=appends
+        )
+        created = fs.create_feature_group(
+            "contacts",
+            version=1,
+            primary_key=["id"],
+            features=[feature_mod.Feature("id", "int")],
+            data_source=ds,
+            sink_enabled=True,
+            sink_job=shared_job,
+            sink_job_conf=appends,
+        )
+
+        assert [t.to_dict().get("writeMode") for t in shared_job.targets] == ["APPEND"]
+        assert created.sink_job is shared_job
+        assert created.sink_job_conf is appends
+
     def test_get_or_create_feature_view_forwards_tags_when_missing(
         self, backend_fixtures, mocker
     ):

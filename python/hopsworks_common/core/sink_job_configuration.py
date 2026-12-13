@@ -224,24 +224,33 @@ class LoadingConfig:
         incremental_config = json_decamelized.get("incremental_loading_config")
         full_load_config = json_decamelized.get("full_load_config")
 
+        loading_strategy = json_decamelized.get(
+            "loading_strategy", LoadingStrategy.FULL_LOAD.value
+        )
         source_cursor_field = None
         initial_value = None
         rest_filter_param = None
         if incremental_config:
             source_cursor_field = incremental_config.get("source_cursor_field")
             rest_filter_param = incremental_config.get("rest_filter_param")
-            if "initial_value" in incremental_config:
-                initial_value = incremental_config.get("initial_value")
-            elif "initial_ingestion_date" in incremental_config:
-                initial_value = incremental_config.get("initial_ingestion_date")
+            # A date strategy starts from the ingestion date, the others from the value.
+            # A dict holds both keys with the one it does not use null, so the key's presence says nothing.
+            starts = [
+                incremental_config.get("initial_value"),
+                incremental_config.get("initial_ingestion_date"),
+            ]
+            if loading_strategy in (
+                LoadingStrategy.INCREMENTAL_DATE,
+                LoadingStrategy.INCREMENTAL_DATE.value,
+            ):
+                starts.reverse()
+            initial_value = next((start for start in starts if start is not None), None)
         elif full_load_config:
             source_cursor_field = full_load_config.get("source_cursor_field")
             initial_value = full_load_config.get("initial_value")
 
         return cls(
-            loading_strategy=json_decamelized.get(
-                "loading_strategy", LoadingStrategy.FULL_LOAD.value
-            ),
+            loading_strategy=loading_strategy,
             source_cursor_field=source_cursor_field,
             initial_value=initial_value,
             rest_filter_param=rest_filter_param,
@@ -555,10 +564,10 @@ class SinkJobConfiguration:
     @classmethod
     def from_response_json(cls, json_dict):
         json_decamelized = humps.decamelize(json_dict)
-        loading_config = json_decamelized.get("loading_config")
+        loading_config_given = json_decamelized.get("loading_config")
         # A config whose loading config was cleared serializes it as null.
         loading_config = LoadingConfig.from_response_json(
-            {} if loading_config is None else loading_config
+            {} if loading_config_given is None else loading_config_given
         )
         column_mappings = [
             FeatureColumnMapping.from_response_json(mapping)
@@ -606,6 +615,9 @@ class SinkJobConfiguration:
         config._named = frozenset(
             name for name in config._named if json_decamelized.get(name) is not None
         )
+        if "loading_config" in json_decamelized and loading_config_given is None:
+            # Cleared, which the constructor reads as the default: it stays cleared, so that writing the config out and reading it again never states a loading strategy nobody chose.
+            config._loading_config = None
         return config
 
     def _note(self, setting: str, value) -> None:
