@@ -989,7 +989,7 @@ def test_answers_leaving_a_required_llm_out_take_the_project_default(
     assert doc["requirements"]["model"] == {"source": "DEFAULT"}
 
 
-def test_answers_leaving_a_required_llm_out_need_a_usable_default(
+def test_answers_leaving_a_required_llm_out_start_at_a_configured_model_without_a_default(
     tmp_path, monkeypatch, logged_in
 ):
     answers = tmp_path.parent / f"{tmp_path.name}-answers.json"
@@ -1001,9 +1001,54 @@ def test_answers_leaving_a_required_llm_out_need_a_usable_default(
         "--answers",
         str(answers),
     )
+    assert done.exit_code == 0, done.output
+    doc = yaml.safe_load((tmp_path / "bot" / "system.yaml").read_text())
+    # The running model, before the stopped one the list holds too.
+    assert doc["requirements"]["model"] == {
+        "source": "EXTERNAL",
+        "id": "openai/gpt-5.4",
+    }
+
+
+def test_answers_leaving_a_required_llm_out_need_a_default_or_a_model(
+    tmp_path, monkeypatch, logged_in
+):
+    answers = tmp_path.parent / f"{tmp_path.name}-answers.json"
+    answers.write_text(json.dumps({"slug": "bot"}))
+    done = _llm_pick_run(
+        tmp_path,
+        monkeypatch,
+        llm_models(default_model=None, models=[]),
+        "--answers",
+        str(answers),
+    )
     assert done.exit_code != 0
     assert "Model: " in done.output and "no default LLM" in done.output
     assert not (tmp_path / "bot").exists()
+
+
+def test_an_llm_field_starts_at_the_default_else_the_first_configured_model():
+    assert factory_spec.llm_start(llm_models()) == {"source": "DEFAULT"}
+    stopped_first = llm_models(default_model=None)
+    stopped_first["models"].reverse()
+    assert factory_spec.llm_start(stopped_first) == {
+        "source": "EXTERNAL",
+        "id": "openai/gpt-5.4",
+    }
+    only_stopped = llm_models(default_model=None)
+    only_stopped["models"] = [
+        m for m in only_stopped["models"] if m["status"] != "RUNNING"
+    ]
+    assert factory_spec.llm_start(only_stopped) == {"source": "PROJECT", "id": "qwen"}
+    unusable = llm_models(default_routable=False)
+    assert factory_spec.llm_start(unusable) == {
+        "source": "EXTERNAL",
+        "id": "openai/gpt-5.4",
+    }
+    assert factory_spec.llm_start(llm_models(default_model=None, models=[])) == {
+        "source": "DEFAULT"
+    }
+    assert factory_spec.llm_start(llm_models(available=False)) == {"source": "DEFAULT"}
 
 
 def test_a_routable_default_missing_from_the_list_is_accepted():

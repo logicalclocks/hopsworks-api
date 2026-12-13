@@ -1014,6 +1014,29 @@ def llm_choices(models: dict) -> list[dict]:
     return [m for m in models.get("models") or [] if (m.get("apis") or {}).get("chat")]
 
 
+def llm_start(models: dict) -> dict:
+    """The pick an llm field starts at, as the Factory page starts it.
+
+    That is the project default when the project can call it, and otherwise the first model the project's LLM gateway offers, a running one before one that is not.
+    With neither it stays the project default, whose check says where an LLM is configured.
+
+    Args:
+        models: What `ModelServing.get_llm_models` returned.
+
+    Returns:
+        The pick, as `llm_pick_problems` accepts it.
+    """
+    default = {"source": "DEFAULT"}
+    if not models.get("available") or llm_problem(default, models) is None:
+        return default
+    choices = llm_choices(models)
+    running = [m for m in choices if m.get("status") == "RUNNING"]
+    first = next(iter(running or choices), None)
+    if first is None:
+        return default
+    return {"source": first.get("source"), "id": first.get("id")}
+
+
 def _listed(models: dict, pick: dict) -> dict | None:
     return next(
         (
