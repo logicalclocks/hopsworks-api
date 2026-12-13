@@ -2491,19 +2491,21 @@ def _account_login(host: str, account: str | None) -> tuple[str, str]:
             )
             told = True
         # The user name alone does not say the token is current: one replaced under the same name arrives the same way.
-        was = held
-        while held == was and time.monotonic() < deadline:
+        # Until the credential held here changes, or the account's does: the account may also come back to the token already held, which no change here would ever show.
+        was = held, provider.username, saved
+        now = was
+        while now == was and time.monotonic() < deadline:
             time.sleep(5)
             _, held = _held_credential(host)
-        if held == was:
+            provider = git_cmd.find_provider("GitHub", host)
+            if provider is None:
+                raise click.ClickException(_no_provider(host))
+            saved = getattr(provider, "_token", None)
+            if not isinstance(saved, str):
+                saved = None
+            now = held, provider.username, saved
+        if now == was:
             raise click.ClickException(problem)
-        # What arrived is compared with the provider the account has now: replaced again during the wait, the token read before it would never match.
-        provider = git_cmd.find_provider("GitHub", host)
-        if provider is None:
-            raise click.ClickException(_no_provider(host))
-        saved = getattr(provider, "_token", None)
-        if not isinstance(saved, str):
-            saved = None
     if account and not _same_account(owner, account):
         raise click.ClickException(
             f"The GitHub token saved in your Hopsworks account for {host} is {owner}'s, not "

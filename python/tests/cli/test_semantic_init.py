@@ -2085,6 +2085,31 @@ class TestInitInANewRepository:
         providers.register.assert_not_called()
         assert not shell.ran("gh", "repo", "create")
 
+    def test_an_account_that_returns_to_the_token_held_here_is_not_waited_out(
+        self, sl, datasets, feature_groups, git_api, providers, account, mocker
+    ):
+        # The terminal holds the first token, the account the second: then the first is saved again.
+        account.credential = ("jim", "ghp_first")
+        account.checks["ghp_first"] = ("ok", "jim", None)
+        providers.find.return_value = SimpleNamespace(
+            username="jim", _token="ghp_second"
+        )
+        shell = FakeShell(logged_in=False)
+        mocker.patch.object(semantic, "_sh", shell)
+
+        def restore(seconds):
+            providers.find.return_value = SimpleNamespace(
+                username="jim", _token="ghp_first"
+            )
+
+        account.sleep.side_effect = restore
+
+        result = _run("sales", "--from-fg", "orders", "--repo", "new", "--yes")
+
+        assert result.exit_code == 0, result.output
+        account.sleep.assert_called_once()
+        assert shell.env_of("gh", "repo", "create")["GH_TOKEN"] == "ghp_first"
+
     def test_a_replaced_token_the_terminal_never_follows_is_not_used(
         self, sl, datasets, feature_groups, git_api, providers, account, mocker
     ):

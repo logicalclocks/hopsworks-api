@@ -94,13 +94,20 @@ def test_set_force_replaces(api):
     assert api.set_calls == [("GitHub", "jim", "new", "github.com")]
 
 
-def test_delete_requires_existing(api):
+def test_delete_is_sent_for_a_host_the_listing_leaves_out(api):
+    # A credential the backend cannot read is not listed, and still stands in the way of a login.
     result = CliRunner().invoke(git_cmd.git_group, ["provider", "delete"])
-    assert result.exit_code != 0
+    assert result.exit_code == 0, result.output
+    assert api.deleted == [("GitHub", "github.com")]
+    assert "No GitHub token was listed for github.com" in result.output
+
+
+def test_delete_removes_a_listed_provider(api):
     api.providers.append(_Provider("GitHub", "jim", "github.com"))
     result = CliRunner().invoke(git_cmd.git_group, ["provider", "delete"])
     assert result.exit_code == 0, result.output
     assert api.deleted == [("GitHub", "github.com")]
+    assert "Removed the GitHub token for github.com" in result.output
 
 
 def test_list_prints_registered_providers(api):

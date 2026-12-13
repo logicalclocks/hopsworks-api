@@ -18,6 +18,7 @@ from pathlib import Path
 
 import click
 from hopsworks.cli import output, session
+from hopsworks_common.client.exceptions import RestAPIError
 from hopsworks_common.core import git_provider_api
 
 
@@ -497,16 +498,34 @@ def delete_cmd(ctx: click.Context, provider: str, host: str | None) -> None:
     host = (host or cluster_host(label)).strip()
     session.get_project(ctx)
     found = find_provider(label, host)
-    if not found:
-        raise click.ClickException(f"No {label} token registered for {host}.")
+    # Also when none is listed: the listing leaves out a credential the backend cannot read, or holds half of, which still stands in the way of a login, and the removal is the same request whether or not anything is stored.
     # Under the host as it is registered: a backend that names the secrets after it may tell its case apart.
-    git_provider_api.GitProviderApi()._delete_provider(label, found.host or host)
+    try:
+        git_provider_api.GitProviderApi()._delete_provider(
+            label, (found.host if found else None) or host
+        )
+    except RestAPIError as exc:
+        # A backend from before the removal of a whole credential says so when there is nothing to remove.
+        if found or getattr(exc.response, "status_code", None) != 404:
+            raise
+        raise click.ClickException(f"No {label} token registered for {host}.") from exc
     if find_provider(label, host):
         raise click.ClickException(
             f"The {label} token for {host} is still registered: remove it under Account "
             "settings > Git providers."
         )
     if output.JSON_MODE:
-        output.print_json({"provider": label, "host": host, "deleted": True})
+        output.print_json(
+            {"provider": label, "host": host, "deleted": True}
+            if found
+            else {"provider": label, "host": host, "deleted": True, "listed": False}
+        )
+        return
+    if not found:
+        output.success(
+            "✓ No %s token was listed for %s; anything stored for it is removed",
+            label,
+            host,
+        )
         return
     output.success("✓ Removed the %s token for %s", label, host)

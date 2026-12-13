@@ -11,6 +11,7 @@ from click.testing import CliRunner
 from hopsworks.cli import session
 from hopsworks.cli.commands import git as git_cmd
 from hopsworks.cli.main import cli
+from hopsworks_common.client.exceptions import RestAPIError
 from hopsworks_common.core.git_provider_api import GitProviderApi
 from hopsworks_common.git_provider import GitProvider
 
@@ -151,7 +152,24 @@ def test_delete_json_reports_the_removal(registry):
     }
 
 
-def test_delete_says_what_is_missing(registry):
+def test_delete_of_a_host_that_is_not_listed_is_still_sent(registry):
+    _, _, deletes = registry
+    result = CliRunner().invoke(cli, ["--json", "git", "provider", "delete"])
+    assert result.exit_code == 0, result.output
+    assert deletes == [("GitHub", "github.com")]
+    assert json.loads(result.output) == {
+        "provider": "GitHub",
+        "host": "github.com",
+        "deleted": True,
+        "listed": False,
+    }
+
+
+def test_delete_says_what_is_missing_on_a_backend_that_does(registry, monkeypatch):
+    def gone(self, *args):
+        raise RestAPIError("url", mock.Mock(status_code=404, json=dict))
+
+    monkeypatch.setattr(GitProviderApi, "_delete_provider", gone)
     result = CliRunner().invoke(cli, ["git", "provider", "delete"])
     assert result.exit_code == 1
     assert "No GitHub token registered for github.com." in result.output
