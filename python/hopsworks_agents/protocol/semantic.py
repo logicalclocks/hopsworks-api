@@ -24,6 +24,7 @@ A query runs on Trino as the user the deployment runs as, not as the person in t
 from __future__ import annotations
 
 import contextlib
+import csv
 import inspect
 import logging
 import re
@@ -66,17 +67,54 @@ def _semantic_project(name: str) -> Any:
     return sp
 
 
+def _failure(err: Exception) -> tuple[Any, Any, str]:
+    """The HTTP status, the error code and what was wrong, of either client's error.
+
+    The gateway's client raises `SemanticLayerException`, which has them as attributes.
+    The REST client, which looks a semantic project up, raises `RestAPIError`: its status is on the response, and its message is a diagnostic with the URL and the raw body, not something to hand a model.
+    """
+    response = getattr(err, "response", None)
+    if response is None:
+        detail = " ".join(
+            part
+            for part in (
+                getattr(err, "error_msg", None),
+                getattr(err, "usr_msg", None),
+            )
+            if part
+        ) or str(err)
+        return (
+            getattr(err, "status_code", None),
+            getattr(err, "error_code", None),
+            detail,
+        )
+    try:
+        body = response.json()
+    except Exception:  # noqa: BLE001 -- not every refusal has a JSON body
+        body = None
+    if not isinstance(body, dict):
+        body = {}
+    detail = " ".join(
+        str(part) for part in (body.get("errorMsg"), body.get("usrMsg")) if part
+    ) or str(getattr(response, "reason", None) or "the request was refused")
+    return (
+        getattr(response, "status_code", None),
+        getattr(err, "error_code", None),
+        detail,
+    )
+
+
+def _full_stop(detail: str) -> str:
+    detail = detail.strip()
+    return detail if detail.endswith((".", "!", "?")) else detail + "."
+
+
 def _sentence(err: Exception) -> str:
     """What a failure reads as to the model: what was wrong, and whether trying again can help."""
     if isinstance(err, _Refused):
         return str(err)
-    code = getattr(err, "error_code", None)
-    status = getattr(err, "status_code", None)
-    detail = " ".join(
-        part
-        for part in (getattr(err, "error_msg", None), getattr(err, "usr_msg", None))
-        if part
-    ) or str(err)
+    status, code, detail = _failure(err)
+    detail = _full_stop(detail)
     if code == "SEMANTIC_LAYER_INVALID_QUERY":
         return (
             f"The query was refused: {detail} Call list_metrics for the metric names "
@@ -95,9 +133,80 @@ def _sentence(err: Exception) -> str:
             f"This agent is not allowed to read the semantic layer: {detail} "
             "Tell the user, and do not retry."
         )
+    if status == 404:
+        return (
+            f"The semantic layer is not available in this Hopsworks project: {detail} "
+            "It may be turned off. Tell the user, and do not retry."
+        )
     return (
         f"The semantic layer could not answer: {detail} "
         "Tell the user what failed rather than guessing a number."
+    )
+
+
+#: What a line about an answer's rows starts with.
+NOTE_PREFIX = "Note: "
+
+
+def _noted(text: str, notes: list[str] | None = None) -> str:
+    """An answer with its notes after a blank line, the formatter's cut notice among them.
+
+    A CSV row is never a blank line: a row of one empty cell is written `""`.
+    So the blank line tells the notes from the rows whatever the rows hold, a cell that starts with "Note: " included.
+    """
+    from hopsworks_common.core.semantic_layer_text import (  # noqa: PLC0415
+        MAX_RESPONSE_CHARS,
+        _cut_notice,
+    )
+
+    notes = list(notes or [])
+    cut = _cut_notice()
+    # The notice has a comma, so as a row's only cell it would be quoted: this is the formatter's line.
+    if text.endswith("\n" + cut):
+        text = text[: -len(cut)]
+        notes.insert(
+            0,
+            f"the answer was cut at {MAX_RESPONSE_CHARS} characters, so rows are missing. "
+            "Ask for fewer rows with a limit, filters or fewer group-bys.",
+        )
+    if not notes:
+        return text
+    return text + "\n" + "".join(f"{NOTE_PREFIX}{note}\n" for note in notes)
+
+
+@public
+def split_notes(answer: str) -> tuple[str, list[str]]:
+    """Split a tool's answer into its CSV and the notes after it.
+
+    A tool that has something to say about its rows adds a blank line after them and then one line per note, each starting with `Note: `: that the result reached the row limit, that an older build answered, or that the answer was cut.
+    Code that parses an answer as CSV calls this first, since a note is not a row.
+    An answer with no notes is returned whole.
+
+    Args:
+        answer: what a semantic layer tool returned.
+
+    Returns:
+        The CSV, and the notes without their prefix.
+    """
+    body = answer[:-1] if answer.endswith("\n") else answer
+    lines = body.split("\n")
+    reader = csv.reader(lines)
+    blank = None
+    try:
+        for record in reader:
+            # a blank line outside a quoted cell; one inside is part of a record
+            if not record:
+                blank = reader.line_num
+    except csv.Error:
+        return answer, []
+    if blank is None:
+        return answer, []
+    notes = lines[blank:]
+    if not notes or not all(note.startswith(NOTE_PREFIX) for note in notes):
+        return answer, []
+    return (
+        "\n".join(lines[: blank - 1]) + "\n",
+        [note[len(NOTE_PREFIX) :] for note in notes],
     )
 
 
@@ -107,7 +216,7 @@ def _answer(call) -> str:
     A tool that raises is read by the model as a broken tool and called again; a sentence that says what was wrong, such as an unknown group-by, is something it can act on.
     """
     try:
-        return call()
+        return _noted(call())
     except Exception as err:  # noqa: BLE001 -- every failure becomes a tool result
         log.warning("Semantic layer tool failed: %s", err)
         return _sentence(err)
@@ -151,10 +260,6 @@ def _query_span(semantic_project: str):
         yield record
 
 
-#: What a line added after the rows of an answer starts with, so a reader that parses the CSV can tell it from a row.
-NOTE_PREFIX = "Note: "
-
-
 def _run_query(semantic_project: str, **kwargs: Any) -> str:
     from hopsworks_common.core.semantic_layer_text import (  # noqa: PLC0415
         _frame_csv,
@@ -164,19 +269,20 @@ def _run_query(semantic_project: str, **kwargs: Any) -> str:
     with _query_span(semantic_project) as record:
         result = sp.execute(dataframe_type="pandas", **kwargs)
         record(result)
-    text = _frame_csv(result.rows)
+    notes = []
     if result.truncated:
-        text += (
-            f"{NOTE_PREFIX}the result was cut at the semantic layer's row limit, so rows "
-            "are missing. Narrow the query with filters, fewer group-bys or a limit "
-            "before drawing a conclusion from it.\n"
+        # A result that exactly fills the limit is flagged too, so the flag is not proof of more.
+        notes.append(
+            "the result reached the semantic layer's row limit, so there may be more "
+            "rows than these. Narrow the query with filters, fewer group-bys or a "
+            "limit before drawing a conclusion from it."
         )
     if result.stale:
-        text += (
-            f"{NOTE_PREFIX}the newest definitions of this semantic project have not "
-            "compiled, so an older build answered.\n"
+        notes.append(
+            "the newest definitions of this semantic project have not compiled, so an "
+            "older build answered."
         )
-    return text
+    return _noted(_frame_csv(result.rows), notes)
 
 
 @public
@@ -456,6 +562,8 @@ def _select(tools, include):
     if include is None:
         return list(tools)
     by_name = {fn.__name__: fn for fn in tools}
+    # once: an iterator would be spent by the check and select nothing
+    include = list(include)
     unknown = [name for name in include if name not in by_name]
     if unknown:
         raise ValueError(

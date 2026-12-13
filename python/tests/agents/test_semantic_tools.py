@@ -23,6 +23,7 @@ import pandas as pd
 import pytest
 from hopsworks_agents.protocol import conventions, semantic, semantic_tools
 from hopsworks_common.client.exceptions import SemanticLayerException
+from hopsworks_common.core import semantic_layer_text
 from hopsworks_common.semantic_layer import (
     SemanticGroupBy,
     SemanticMetric,
@@ -151,8 +152,7 @@ def test_an_answer_from_an_older_build_says_so(project, sales):
 
     text = semantic.query_metrics("sales", ["revenue"])
 
-    assert text.startswith("revenue\n1.0\n")
-    assert text.splitlines()[-1].startswith(semantic.NOTE_PREFIX)
+    assert text.startswith("revenue\n1.0\n\n" + semantic.NOTE_PREFIX)
     assert "older build answered" in text
 
 
@@ -356,17 +356,116 @@ def test_a_refused_query_ends_its_span_as_an_error(project, sales, spans):
     assert span.status.status_code.name == "ERROR"
 
 
-def test_a_result_the_gateway_cut_says_rows_are_missing(project, sales):
+def test_a_result_at_the_row_limit_says_there_may_be_more(project, sales):
+    """The gateway flags a result that exactly fills its limit too, so the note claims no missing rows."""
     sales.execute.return_value = SemanticQueryResult(
         rows=pd.DataFrame({"revenue": [1.0]}), truncated=True
     )
 
     text = semantic.query_metrics("sales", ["revenue"])
 
-    assert text.startswith("revenue\n1.0\n")
-    note = text.splitlines()[-1]
-    assert note.startswith(semantic.NOTE_PREFIX)
-    assert "rows are missing" in note
+    rows, notes = semantic.split_notes(text)
+    assert rows == "revenue\n1.0\n"
+    assert len(notes) == 1
+    assert "there may be more rows" in notes[0]
+    assert "missing" not in notes[0]
+
+
+def test_a_cell_that_starts_like_a_note_stays_a_row(project, sales):
+    sales.execute.return_value = SemanticQueryResult(
+        rows=pd.DataFrame({"country": ["SE", "Note: unknown"], "revenue": [2.0, 1.0]}),
+        stale=True,
+    )
+
+    rows, notes = semantic.split_notes(semantic.query_metrics("sales", ["revenue"]))
+
+    assert rows == "country,revenue\nSE,2.0\nNote: unknown,1.0\n"
+    assert len(notes) == 1 and "older build" in notes[0]
+
+
+def test_an_answer_without_notes_is_returned_whole(project, sales):
+    sales.execute.return_value = SemanticQueryResult(
+        rows=pd.DataFrame({"country": ["Note: unknown"], "revenue": [1.0]})
+    )
+
+    text = semantic.query_metrics("sales", ["revenue"])
+
+    assert semantic.split_notes(text) == (text, [])
+    # a blank line inside a quoted cell is part of a row, not the end of the rows
+    quoted = 'name,description\nrevenue,"first\n\nNote: second"\n'
+    assert semantic.split_notes(quoted) == (quoted, [])
+    # and so is a row of one empty cell
+    assert semantic.split_notes('revenue\n""\n1.0\n') == ('revenue\n""\n1.0\n', [])
+
+
+def test_an_answer_cut_before_its_first_row_says_it_was_cut(
+    project, sales, monkeypatch
+):
+    monkeypatch.setattr(semantic_layer_text, "MAX_RESPONSE_CHARS", 40)
+    sales.execute.return_value = SemanticQueryResult(
+        rows=pd.DataFrame({"country": ["x" * 100], "revenue": [1.0]})
+    )
+
+    rows, notes = semantic.split_notes(semantic.query_metrics("sales", ["revenue"]))
+
+    assert rows == "country,revenue\n"
+    assert len(notes) == 1 and notes[0].startswith("the answer was cut at 40")
+
+
+def test_a_list_that_was_cut_says_so_in_a_note(project, sales, monkeypatch):
+    monkeypatch.setattr(semantic_layer_text, "MAX_RESPONSE_CHARS", 60)
+    sales.list_metrics.return_value = [
+        SimpleNamespace(
+            name=f"metric_{i}", type="simple", label="", description="", tags=[]
+        )
+        for i in range(10)
+    ]
+
+    rows, notes = semantic.split_notes(semantic.list_metrics("sales"))
+
+    assert rows.startswith("name,type,label,description,tags\nmetric_0,")
+    assert "... cut at" not in rows
+    assert len(notes) == 1 and "was cut" in notes[0]
+
+
+def _rest_error(status, body):
+    from hopsworks_common.client.exceptions import RestAPIError
+
+    response = mock.Mock(status_code=status, reason="refused", content=b"raw body")
+    response.json.return_value = body
+    return RestAPIError("https://hopsworks.example/api/project/1/semantic", response)
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "expected"),
+    [
+        (
+            404,
+            {"errorCode": 120001, "errorMsg": "The semantic layer is disabled"},
+            "not available",
+        ),
+        (403, {"errorCode": 200003, "usrMsg": "No TRINO scope"}, "not allowed"),
+        (401, "not json", "not allowed"),
+    ],
+)
+def test_a_refused_project_lookup_is_a_sentence_not_a_diagnostic(
+    project, status, body, expected
+):
+    """The lookup goes through the REST client, whose error keeps its status on the response."""
+    api = project.get_semantic_layer_api.return_value
+    api.get_project.side_effect = _rest_error(status, body)
+
+    text = semantic.list_metrics("sales")
+
+    assert expected in text
+    assert "do not retry" in text
+    assert "https://" not in text and "raw body" not in text and "HTTP code" not in text
+
+
+def test_include_may_be_an_iterator(project):
+    tools = semantic_tools("plain", "sales", include=iter(["query_metrics"]))
+
+    assert [t.__name__ for t in tools] == ["query_metrics"]
 
 
 def test_list_metrics_filters_by_tag(project, sales):

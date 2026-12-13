@@ -444,7 +444,8 @@ agent = create_react_agent(llm, [*my_tools, *semantic_tools("langgraph", "sales"
 - An answer is CSV, 100 rows unless the model asks for another `limit`, and cut at 50,000 characters with a line saying so. Keep the semantic project small enough for a model to read: see the `hops-semantic-views` skill.
 - A refused query, a semantic project with no valid build, or a semantic layer that is off comes back as a sentence the model can act on, never an exception.
 - With tracing on, each query a tool runs has a span of its own, `semantic_layer.query`, with `hopsworks.semantic.project`, `.sql`, `.build_id`, `.stale`, `.truncated`, `.cache` and `.served_from`: the SQL behind a number, and whether it was computed, cached or read from an export.
-- A line that starts with `Note: ` after the rows says what to know about them: that the semantic layer's row limit cut the result, or that an older build answered.
+- After the rows, a blank line and then lines that start with `Note: ` say what to know about them: that the result reached the semantic layer's row limit, so there may be more rows; that an older build answered; or that the answer was cut at 50,000 characters.
+- Code that parses an answer as CSV calls `split_notes(answer)` from `hopsworks_agents.protocol.semantic` first: it returns the CSV and the notes. A row is never a blank line, so a cell that itself starts with `Note: ` stays a row.
 - `list_metrics` takes `tag`, to list only the metrics whose definitions set those tags.
 
 > **Queries run as the deployment's user, not as the person in the conversation.**
