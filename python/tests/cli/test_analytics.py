@@ -292,7 +292,10 @@ def _deploying(tmp_path, layer):
     hops.write_text(f'#!/bin/bash\necho "$@" >> {tmp_path}/calls\n')
     hops.chmod(0o755)
     # The script's python3 needs PyYAML, as the Terminal's has.
-    (bin_dir / "python3").symlink_to(sys.executable)
+    # A symlink to the interpreter would run it outside its virtual environment, without the packages.
+    python3 = bin_dir / "python3"
+    python3.write_text(f'#!/bin/bash\nexec "{sys.executable}" "$@"\n')
+    python3.chmod(0o755)
     return uploads, script, {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
 
 

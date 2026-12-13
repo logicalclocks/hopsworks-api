@@ -488,7 +488,7 @@ def factory_run(
     chosen = _preset(spec, preset)
     llm_models = _llm_models_once(ctx)
     data = (
-        _llm_defaults(spec["form"], _read_answers(answers))
+        _llm_defaults(spec["form"], _read_answers(answers), llm_models)
         if answers
         else _ask(
             spec["form"], (chosen or {}).get("answers") or {}, llm_models=llm_models
@@ -916,12 +916,19 @@ def _read_answers(path: Path) -> dict:
     return answers
 
 
-def _llm_defaults(form: dict, answers: dict) -> dict:
-    """The answers with each llm field they leave out at the project default, the pick the Factory page starts it at."""
+def _llm_defaults(form: dict, answers: dict, llm_models) -> dict:
+    """The answers with each llm field they leave out at the pick the Factory page starts it at.
+
+    A required field starts at the project default when the project can call it, else at the first model of the project's LLM gateway.
+    An optional field starts at the project default, which is not checked, so the models are not listed for it.
+    """
     for field in factory_spec.form_fields(form):
         key = field.get("key") or field["id"]
         if field["type"] == "llm" and factory_spec.value_at(answers, key) is None:
-            _put(answers, key, {"source": "DEFAULT"})
+            start = {"source": "DEFAULT"}
+            if field.get("required"):
+                start = factory_spec.llm_start(llm_models())
+            _put(answers, key, start)
     return answers
 
 
@@ -1373,7 +1380,7 @@ def _request_change(
         ) from None
     llm_models = _llm_models_once(ctx)
     answers = (
-        _llm_defaults(change["form"], _read_answers(answers_path))
+        _llm_defaults(change["form"], _read_answers(answers_path), llm_models)
         if answers_path
         else _ask(change["form"], {}, doc, llm_models=llm_models)
     )
