@@ -2497,6 +2497,13 @@ def _account_login(host: str, account: str | None) -> tuple[str, str]:
             _, held = _held_credential(host)
         if held == was:
             raise click.ClickException(problem)
+        # What arrived is compared with the provider the account has now: replaced again during the wait, the token read before it would never match.
+        provider = git_cmd.find_provider("GitHub", host)
+        if provider is None:
+            raise click.ClickException(_no_provider(host))
+        saved = getattr(provider, "_token", None)
+        if not isinstance(saved, str):
+            saved = None
     if account and not _same_account(owner, account):
         raise click.ClickException(
             f"The GitHub token saved in your Hopsworks account for {host} is {owner}'s, not "
@@ -2511,7 +2518,7 @@ def _github_access(
     """How ``--repo new`` acts on ``host``: the environment for ``gh`` and git, and the account.
 
     The login ``gh`` has of its own for the host comes first: a token the shell exports is not one.
-    It is used when GitHub accepts it, with ``account`` when it is that account's, and when the Hopsworks account's GitHub provider, if there is one, is that account too: Hopsworks clones the repository with the provider.
+    It is used when GitHub accepts it, with ``account`` when it is that account's, when the scopes GitHub lists for it, if it lists any, include ``repo``, which a private repository takes, and when the Hopsworks account's GitHub provider, if there is one, is that account too: Hopsworks clones the repository with the provider.
     Otherwise the account is the one of the GitHub token saved in the Hopsworks account: a login of ``gh`` that expired, or is another account's, does not stand in the way of it.
     Either way the environment carries the token that was checked, so ``gh`` and git act with it even when ``gh`` is logged in as someone else meanwhile.
 
@@ -2541,6 +2548,12 @@ def _github_access(
             skipped = f"{host} no longer accepts the GitHub CLI's login"
         elif account is not None and not _same_account(owner, account):
             skipped = f"The GitHub CLI is logged in as {owner}, not {account}"
+        elif scopes is not None and "repo" not in scopes:
+            # Before it is chosen, or registered in the account: it would fail at the repository, with a token of the account's that can create it left unused.
+            skipped = (
+                "The GitHub CLI's login cannot create private repositories (it has "
+                f"{', '.join(sorted(scopes)) or 'no scopes'}, not repo)"
+            )
         else:
             provider = git_cmd.find_provider("GitHub", host)
             if provider is None or _same_account(provider.username, owner):

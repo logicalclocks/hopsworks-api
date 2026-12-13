@@ -2022,6 +2022,69 @@ class TestInitInANewRepository:
         assert shell.env_of("gh", "repo", "create")["GH_TOKEN"] == "ghp_new"
         assert "ghp_new" not in result.output
 
+    def test_a_token_replaced_again_during_the_wait_is_the_one_waited_for(
+        self, sl, datasets, feature_groups, git_api, providers, account, mocker
+    ):
+        account.credential = ("jim", "ghp_first")
+        for token in ("ghp_first", "ghp_second", "ghp_third"):
+            account.checks[token] = ("ok", "jim", None)
+        providers.find.return_value = SimpleNamespace(
+            username="jim", _token="ghp_second"
+        )
+        shell = FakeShell(logged_in=False)
+        mocker.patch.object(semantic, "_sh", shell)
+
+        def follow(seconds):
+            # Replaced once more while init waits: the terminal receives the latest.
+            providers.find.return_value = SimpleNamespace(
+                username="jim", _token="ghp_third"
+            )
+            account.credential = ("jim", "ghp_third")
+
+        account.sleep.side_effect = follow
+
+        result = _run("sales", "--from-fg", "orders", "--repo", "new", "--yes")
+
+        assert result.exit_code == 0, result.output
+        account.sleep.assert_called_once()
+        assert shell.env_of("gh", "repo", "create")["GH_TOKEN"] == "ghp_third"
+        assert "ghp_" not in result.output
+
+    def test_a_public_only_cli_login_gives_way_to_the_accounts_token(
+        self, sl, datasets, feature_groups, git_api, providers, account, mocker
+    ):
+        account.checks["gho_secret"] = ("ok", "octo", {"public_repo"})
+        account.credential = ("octo", "ghp_saved")
+        account.checks["ghp_saved"] = ("ok", "octo", {"repo"})
+        providers.find.return_value = SimpleNamespace(
+            username="octo", _token="ghp_saved"
+        )
+        shell = FakeShell()
+        mocker.patch.object(semantic, "_sh", shell)
+
+        result = _run("sales", "--from-fg", "orders", "--repo", "new", "--yes")
+
+        assert result.exit_code == 0, result.output
+        assert "cannot create private repositories" in result.output
+        assert shell.env_of("gh", "repo", "create")["GH_TOKEN"] == "ghp_saved"
+        providers.register.assert_not_called()
+
+    def test_a_public_only_cli_login_is_not_registered_in_the_account(
+        self, sl, datasets, feature_groups, git_api, providers, account, mocker
+    ):
+        account.checks["gho_secret"] = ("ok", "octo", {"public_repo"})
+        shell = FakeShell()
+        mocker.patch.object(semantic, "_sh", shell)
+
+        result = _run("sales", "--from-fg", "orders", "--repo", "new", "--yes")
+
+        assert result.exit_code == 1
+        assert "cannot create private repositories (it has public_repo, not repo)" in (
+            result.output
+        )
+        providers.register.assert_not_called()
+        assert not shell.ran("gh", "repo", "create")
+
     def test_a_replaced_token_the_terminal_never_follows_is_not_used(
         self, sl, datasets, feature_groups, git_api, providers, account, mocker
     ):
