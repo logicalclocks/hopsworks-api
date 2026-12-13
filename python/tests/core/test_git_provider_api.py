@@ -56,11 +56,49 @@ def test_a_provider_is_deleted_in_one_request(instance):
 
 @pytest.mark.parametrize("status", [404, 405])
 def test_a_backend_without_the_route_gets_the_two_deletes(instance, status):
-    instance._send_request.side_effect = [_refused(status), None, None]
+    instance._send_request.side_effect = [_refused(status), None, None, None, None]
 
     GitProviderApi()._delete_provider("GitHub", "github.com")
 
-    assert instance._send_request.call_args_list == [_PAIR, *_HALVES]
+    assert instance._send_request.call_args_list[:3] == [_PAIR, *_HALVES]
+
+
+_LEGACY = [
+    call("DELETE", ["users", "secrets", "github_token"]),
+    call("DELETE", ["users", "secrets", "github_username"]),
+]
+
+
+def test_a_backend_without_the_route_also_loses_the_default_hosts_older_names(instance):
+    # Only the names from before hosts were part of them are stored: the two with the host are not there.
+    instance._send_request.side_effect = [
+        _refused(404),
+        _refused(404),
+        _refused(404),
+        None,
+        None,
+    ]
+
+    GitProviderApi()._delete_provider("GitHub", "GitHub.com")
+
+    assert instance._send_request.call_args_list[3:] == _LEGACY
+
+
+def test_another_host_keeps_the_default_hosts_older_names(instance):
+    instance._send_request.side_effect = [_refused(404), None, None]
+
+    GitProviderApi()._delete_provider("GitHub", "ghe.corp")
+
+    assert len(instance._send_request.call_args_list) == 3
+
+
+def test_a_backend_without_the_route_says_when_nothing_was_stored(instance):
+    instance._send_request.side_effect = _refused(404)
+
+    with pytest.raises(RestAPIError):
+        GitProviderApi()._delete_provider("GitHub", "github.com")
+
+    assert len(instance._send_request.call_args_list) == 5
 
 
 def test_a_delete_that_failed_is_not_tried_in_halves(instance):

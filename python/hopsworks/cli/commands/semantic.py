@@ -2624,8 +2624,8 @@ def _check_clone_token(
         raise click.ClickException(
             f"{host} does not accept the GitHub token saved in your Hopsworks account (username "
             f"{provider.username}), which Hopsworks clones with, so no repository is created. "
-            "Replace the token under Account settings > Git providers, or run `hops git provider "
-            "login`, and run init again."
+            "Replace the token under Account settings > Git providers, or with `hops git provider "
+            "set --force`, and run init again."
         )
     if not _same_account(who, owner):
         raise click.ClickException(_other_provider(host, who, owner))
@@ -2637,8 +2637,8 @@ def _check_clone_token(
             f"The GitHub token saved in your Hopsworks account for {host} (username "
             f"{provider.username}) cannot read private repositories (it has {has}, not repo), so "
             "Hopsworks could not clone the private repository init creates, and none is created. "
-            "Replace the token under Account settings > Git providers, or run `hops git provider "
-            "login`, and run init again."
+            "Replace the token under Account settings > Git providers, or with `hops git provider "
+            "set --force`, and run init again."
         )
 
 

@@ -22,6 +22,14 @@ from hopsworks_common.client.exceptions import GitException, RestAPIError
 from hopsworks_common.engine import git_engine
 
 
+# The host each provider's credential is for when its secrets are named without one.
+_DEFAULT_HOSTS = {
+    "github": "github.com",
+    "gitlab": "gitlab.com",
+    "bitbucket": "bitbucket.org",
+}
+
+
 @also_available_as("hopsworks.core.git_provider_api.GitProviderApi")
 class GitProviderApi:
     def __init__(self):
@@ -113,11 +121,20 @@ class GitProviderApi:
             # A backend from before the route answers that the path has no such method, or is not there.
             if getattr(exc.response, "status_code", None) not in (404, 405):
                 raise
-        path_params = ["users", "secrets", f"{provider.lower()}_token_{host}"]
-        _client._send_request("DELETE", path_params)
-        path_params = [
-            "users",
-            "secrets",
-            f"{provider.lower()}_username_{host}",
-        ]
-        _client._send_request("DELETE", path_params)
+        prefix = provider.lower()
+        names = [f"{prefix}_token_{host}", f"{prefix}_username_{host}"]
+        if host.strip().lower() == _DEFAULT_HOSTS.get(prefix):
+            # The provider's default host may hold its credential under the names from before hosts were part of them, which such a backend reads for it and does not remove with the others.
+            names += [f"{prefix}_token", f"{prefix}_username"]
+        removed, missing = 0, None
+        for name in names:
+            try:
+                _client._send_request("DELETE", ["users", "secrets", name])
+                removed += 1
+            except RestAPIError as exc:
+                # One name of several is expected not to be there; none of them is nothing to remove, which the caller is told.
+                if getattr(exc.response, "status_code", None) != 404:
+                    raise
+                missing = exc
+        if not removed and missing is not None:
+            raise missing
