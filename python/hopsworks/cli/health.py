@@ -70,6 +70,27 @@ def _tail(text: str | None, lines: int = LOG_TAIL_LINES) -> str:
     return "\n".join((text or "").strip().splitlines()[-lines:])
 
 
+def failing_jobs(jobs: list[dict]) -> list[str]:
+    """The jobs whose latest finished run failed; one that succeeded since has recovered.
+
+    Args:
+        jobs: Each job's runs, newest first, as `_job_runs` lists them.
+
+    Returns:
+        The names of the jobs.
+    """
+    failing = []
+    for job in jobs:
+        finished = [
+            r
+            for r in job.get("runs") or []
+            if r.get("final_status") in ("SUCCEEDED", "FAILED", "KILLED")
+        ]
+        if finished and finished[0]["final_status"] != "SUCCEEDED":
+            failing.append(job["name"])
+    return failing
+
+
 def _job_runs(project: Any, name: str, since: datetime) -> dict:
     job = project.get_job_api().get_job(name)
     if job is None:
@@ -241,6 +262,8 @@ def collect(project: Any, doc: dict, slug: str, hours: int = 24) -> dict:
         for r in j["runs"]
         if r.get("final_status") in ("FAILED", "KILLED")
     )
+    # A failure that a later run of the same job recovered from is listed, not counted against the system.
+    failing = failing_jobs(jobs)
     # A job that is gone or cannot be listed has no runs to fail.
     broken = [j["name"] for j in jobs if j.get("missing") or j.get("error")]
     unhealthy = [
@@ -263,14 +286,15 @@ def collect(project: Any, doc: dict, slug: str, hours: int = 24) -> dict:
         "generated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "hours": hours,
         "overall": "failing"
-        if (failed or broken) and (unhealthy or troubled)
+        if (failing or broken) and (unhealthy or troubled)
         else "degraded"
-        if failed or broken or unhealthy or troubled
+        if failing or broken or unhealthy or troubled
         else "healthy",
         "counts": {
             "jobs": len(jobs),
             "runs": sum(len(j["runs"]) for j in jobs),
             "failed_runs": failed,
+            "failing_jobs": len(failing),
             "broken_jobs": len(broken),
             "services": len(services),
             "unhealthy_services": len(unhealthy),

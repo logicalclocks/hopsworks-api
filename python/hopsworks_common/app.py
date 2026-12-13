@@ -691,9 +691,10 @@ class App:
         """Delete the app entirely.
 
         This stops the app if running and removes the job configuration.
+        Another app created under the same name since this one was read is kept, and the delete fails as not found.
         """
         _logger.info("Deleting app: %s", self._name)
-        self._app_api._delete(self._name)
+        self._app_api._delete(self._name, self._job_id)
 
     @public
     @usage._method_logger

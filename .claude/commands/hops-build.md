@@ -58,6 +58,14 @@ a question you are about to ask depends on.
   when a job is submitted, on every poll of a running job (elapsed against the budget), when a run
   or attempt completes (its row), and when a phase ends (what it did, the new remaining estimate).
   Nothing else. Update `system.progress` at each of these events.
+- **Start slow work first and go on.** What takes minutes and needs nothing you are about to write (an environment cloned and installed, a backfill, a model download) starts as soon as its inputs exist, and the build goes on with what does not need it.
+  A job is submitted with `--run` and no `--wait`, and `hops job history <job>` is its state.
+  Any other command runs in the background: as a shell call your harness runs in the background and reports the exit of, where it has one, or with `nohup sh -c '<command>; echo $? > <log>.exit' > <log> 2>&1 &` and its exit file.
+  A background `hops` command gets its own certificate folder (`export HOPSWORKS_CERT_FOLDER=$(mktemp -d)` before it): every `hops` login rewrites the client's certificate files, so two at once in the same folder can read a half-written one.
+- **Wait on an exit, never on a process search.** `pgrep -f`, `pkill -f` and `ps | grep` find the shell that runs them, whose command line holds the pattern, so a loop on one never ends.
+  The harness's report, the exit file (`0` is success) or the job's state says that background work is done.
+  To wait for a job with nothing else to do, follow the execution the run command printed (`execution #<id>`), since the history's first row is another run's once the job is started again: `timeout 540 sh -c 'until hops job history "$0" | awk -v id="$1" "\$1 == id" | grep -qE "FINISHED|FAIL|KILLED"; do sleep 10; done' <job> <id>`, then `hops job history <job>` for its state.
+  Wait only when nothing else is left to do, on one of those three, and never end a turn on a wait that cannot report back.
 - **The system runs as jobs; one-off programs run where they finish first.** Every program the
   system runs again (the data, feature, training and inference pipelines, the benchmark of a
   realtime deployment, the app) is a Hopsworks job, deployment or app, and runs as one at least
@@ -125,7 +133,12 @@ a question you are about to ask depends on.
   every other line.
 - **Every asset you create names `<slug>` in its description** (feature groups, feature views,
   models, deployments, jobs, apps): `hops factory system delete --assets` deletes an asset whose
-  name does not carry the slug only when its description names the system.
+  name does not carry the slug only when its description names the system. A job gets it as it is
+  deployed, `hops job deploy ... --description '<slug>: <what it does>'`, with no second call.
+- **Record every feature group you create where the delete looks**: as `{feature_group: <name>, version: <n>}`
+  under `data.<source>.writes` or a `features.pipelines` entry's `writes`, as **hops-reqs** `system-yaml.md`
+  shows, a stream feature group a job writes included. `hops factory system delete --assets` finds the system's
+  feature groups there and nowhere else: one recorded in another shape, such as a list of names, is left behind.
 - **Run onwards.** `/hops-build <phase>` runs that phase and then every later phase that is not
   `met` or that the rerun invalidated (a new model invalidates `inference` onwards; a new feature
   pipeline invalidates `training` onwards; see the transition table), through `verify`, without
@@ -251,8 +264,9 @@ another), and long-term memory, semantic and episodic (`memory_tools(<framework>
 tool list, long-term memory and search on in the policy). Deploy it with
 `deploy_agent(..., memory=DeploymentMemoryConfig(summarize=..., long_term=True, search=True))`,
 since `hops agent create` cannot name a summarizer; `rag_agent/deploy_agent.py` is the script to
-copy. A summarizer at an endpoint of its own is given that endpoint's key and no other
-(`bind_summarizer_key` in `rag_agent/agent.py`), and search names an embedding model registered in the project
+copy. The summarizer is the project's LLM gateway (`summarize={"provider": "gateway"}`, as `summarizer` and
+`memory_policy` in `rag_agent/deploy_agent.py` set it), which names no address, model or key since the pod is
+given all three, and search names an embedding model registered in the project
 (`search={"model": ...}`), since a pod downloads none. The handler returns the agent's final answer
 in its `AgentResponse`, not only the streamed text, which includes what a model says before it
 calls a tool. Check the tiers on the running agent's manifest (`capabilities.custom.hopsworks.memory`) and
@@ -415,7 +429,9 @@ the pushed head (a dirty tree or unpushed commits fail; with `system.repo.url: l
 bounded reads only. Run `pytest` in the system directory; `verify integration` also runs the
 `<slug>-tests` job per environment, `verify benchmark` reruns the benchmark at full length.
 Print a table, one row per claim, observed beside declared. Mark owning phases `stale` per the
-transition table. Write the `verify` block and commit it as `[<slug>] verify: <claims> claims,
+transition table. Write the `verify` block in one `set.py` call,
+`verify={last_run, commit, claims, failed, stale: [], expired: [], failures: [], tests: {unit, integration}, status: pass | fail}`
+(a block without `status` is refused), and commit it as `[<slug>] verify: <claims> claims,
 <failed> failed`. Never repair a failed claim here.
 
 ### stop

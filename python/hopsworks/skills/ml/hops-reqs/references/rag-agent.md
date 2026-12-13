@@ -16,14 +16,50 @@ phases, from the reference implementation in [rag_agent/](rag_agent/):
 
 Names come from `system.yaml`; the reference files carry the help desk
 example's (`helpdesk_doc_chunks`, `user_events`, `helpdesk_embedder`,
-`helpdeskagent`). Copy each file into the system and change only those names:
-the code is tested as it is.
+`helpdeskagent`, and `helpdesk-example` at the start of each description). Copy
+each file into the system and change only those names: the code is tested as it
+is, and it already names the system in every description and describes every
+feature.
+
+## Build order
+
+The two environments take the longest, several minutes each, and need only the slug and the two requirements files.
+They start first, and everything that does not need them is done while they install:
+
+1. As the build starts, before the documents question: remove the template's tabular files, copy `rag_agent/requirements.txt` and `rag_agent/agent-requirements.txt` into the system and start both environments in the background (**The environments**).
+2. `reqs`, then `data` up to the backfill job, submitted with `--run` and no `--wait`: it takes about five minutes, most of them its materialization job.
+3. While those run: copy the reference files into the system, write their tests, lint and commit.
+4. Once the backfill has finished (`hops job history <slug>-data-backfill`): count its rows, read one user online and start the live writer.
+5. Once `<slug>-jobs-env` is installed: `train`, then `features`.
+6. Once `<slug>-agent-env` is installed and `features` is met: `infer`, then `app`, which is created for the agent.
+
+A step whose environment or job is still running goes on with the next step that does not need it.
+With nothing else left, wait as **The environments** says.
+
+The system template is made for tabular systems, and its training, inference and parity files fail their tests in a RAG agent.
+Remove them in one command before the first commit:
+
+```bash
+rm -f src/<slug_pkg>/{training_pipeline,evaluate,charts,feature_pipeline,inference_pipeline,parity,predictor}.py \
+  tests/unit/{test_training,test_features,test_inference}.py tests/integration/test_parity.py benchmarks/benchmark_{features,inference}.py
+```
+
+## What `system.yaml` records
+
+Nothing is trained, so the training records of a tabular system are refused here:
+
+- `requirements.operations` has `features` (`run: scheduled`) and `data` (`run: continuous`), and no `training` entry.
+- `training` is `{required: false, embedding_model: {repo, revision, name, version, dimension}, job: {name, execution, commit, state}, status: met}`, with `runs` left empty: a `runs` row is a training run with a verdict and a `<ident>_research` model.
+- A `runs` row of a feature pipeline has `run_id`, `n`, `attempt` and `commit`, and a `tests.last_run` has `run_id`, `when` and `commit`.
+- `set.py` validates the whole file, so one refused field refuses every field of the call: write a phase's fields in one call and read the refusal, which names the field.
+- A cron expression inside a `{...}` value is quoted (`"0 0 2 * * ?"`): its `?` and `*` end the YAML mapping otherwise.
 
 ## reqs: the documents
 
 Create the docs directory without asking: `hops files mkdir <data.docs.path>`
 (`Resources/helpdesk-docs` for the example; creating an existing one is fine).
-Then ask with `AskUserQuestion` (`ask_user` in GitHub Copilot), printing where and what:
+An example system (`system.example` set) asks nothing here: with the folder empty, it copies the sample documents, and otherwise it ingests what is there.
+Any other system asks with `AskUserQuestion` (`ask_user` in GitHub Copilot), printing where and what:
 
 > Upload the help desk documents to `Resources/helpdesk-docs` (in the Hopsworks
 > file browser: Resources, then helpdesk-docs, then drag the files in). PDF, TXT,
@@ -35,14 +71,11 @@ with the options "Uploaded", "Use the sample documents" (copy
 after an upload). Count the files with `hops files list`; `data.docs.files` records
 the count and `data.docs.status: present` when there is at least one.
 
-The LLM is not asked here. The `ml-agent` factory's form asked for its URL and API key and saved
-them as the user's account environment variables `LLM_URL`, `LLM_API_KEY` and
-`LLM_MODEL`, which Hopsworks sets in every job, app and deployment the user
-starts; `inference.agent.llm` records their names, never their values. When
-they are missing (`python -c "import hopsworks; hopsworks.login(); print([v.name
-for v in hopsworks.get_env_vars_api().get_env_vars(include_value=False)])"`), the agent still
-deploys and answers with the retrieved passages only, and the report says how to
-add them (Account settings, Environment variables).
+The LLM is not asked here.
+The `ml-agent` factory's form picked a model of the project's LLM gateway, recorded as `inference.agent.llm`: `{source: DEFAULT}` for the project default model, or `{source: PROJECT | SHARED | EXTERNAL, id: <id>}` as `ModelServing.get_llm_models()` lists it.
+The agent deployment is created with that pick, and Hopsworks gives it the gateway's address and the model in `HOPSWORKS_LLM_OPENAI_BASE_URL` and `HOPSWORKS_LLM_MODEL`; the agent calls the gateway with its own serving key, so no provider key is asked for, saved or recorded.
+Without a usable model (the gateway off for the project, no default model) the agent still deploys and answers with the retrieved passages only, and the report says who sets the default model (a Data Owner, in the project settings under LLM Gateway).
+A system recorded before the pick has `inference.agent.llm: {endpoint_env, api_key_env, model_env}` and its own `agent.py` reading the account variables: leave both as they are.
 
 ## data: the user's events
 
@@ -54,6 +87,10 @@ events with an online read filtered on `user_id`
 (`fg.filter(fg.user_id == u).read(online=True)`), so the group is
 online-enabled and `user_id` is part of its key. `met` when the backfill is
 materialized and an online read for one user returns rows.
+
+Submit the backfill with `--run` and no `--wait`, and go on with step 3 of the build order.
+Commit before `bundle.py make`, which refuses a tree with uncommitted changes, and upload the bundle before the job that reads it is deployed.
+The live writer starts only after the backfill has finished, since both create the feature group when it is missing.
 
 ## The environments
 
@@ -67,11 +104,26 @@ files pin the same sentence-transformers, so documents and questions are embedde
 by the same library version:
 
 ```bash
-hops env clone <slug>-jobs-env --from torch-training-pipeline     # ingestion and registration jobs
-hops env install <slug>-jobs-env -f requirements.txt
-hops env clone <slug>-agent-env --from python-agent-pipeline      # the agent deployment
-hops env install <slug>-agent-env -f agent-requirements.txt
+L=${HOPSFS_USER_HOME_DIR:-$HOME}/Logs/factory/<slug>; mkdir -p "$L"
+# The ingestion and registration jobs.
+( export HOPSWORKS_CERT_FOLDER=$(mktemp -d); hops env clone <slug>-jobs-env --from torch-training-pipeline \
+    && hops env install <slug>-jobs-env -f requirements.txt; echo $? > "$L/env-jobs.exit" ) > "$L/env-jobs.log" 2>&1 &
+# The agent deployment.
+( export HOPSWORKS_CERT_FOLDER=$(mktemp -d); hops env clone <slug>-agent-env --from python-agent-pipeline \
+    && hops env install <slug>-agent-env -f agent-requirements.txt; echo $? > "$L/env-agent.exit" ) > "$L/env-agent.log" 2>&1 &
 ```
+
+Two background chains at once, each with its own `HOPSWORKS_CERT_FOLDER`: every `hops` login rewrites the client's certificate files, so two `hops` commands in the same folder can read a half-written one.
+An environment's `.exit` file is the only sign that it is ready: `0` is installed, another number failed and the log beside it says why, and no file means it is still installing.
+`cat "$L"/env-*.exit` reads them without waiting.
+To wait with nothing else to do, block on the file, for under ten minutes a call:
+
+```bash
+timeout 540 sh -c 'until [ -s "$0" ]; do sleep 5; done' "$L/env-jobs.exit"; cat "$L/env-jobs.exit"
+```
+
+Never wait on a search for the `hops env` process: the search finds the shell that runs it and never ends.
+On a resume, `hops env list` shows an environment an earlier build made: use it, since cloning it again fails.
 
 They are `rag_agent/requirements.txt` and `rag_agent/agent-requirements.txt`,
 copied into the system. The app runs in `python-app-pipeline` itself, the base
@@ -105,6 +157,9 @@ documents**: run it again (`hops job run <slug>-ingest-docs --wait`) after
 uploading more. Record the pipeline with its job; `met` when the group has rows
 for every readable document and `find_neighbors` returns hits for a sample
 question.
+
+Schedule it as `requirements.operations.features` says: `hops job schedule <slug>-ingest-docs "0 0 2 * * ?"`.
+Check `find_neighbors` from the Terminal with the embedding of a stored chunk, read back with `fg.read()`: the Terminal has no sentence-transformers to embed a question with, and the nearest hit to a chunk's own embedding is that chunk, at distance 0.
 
 ## infer: the agent
 
@@ -144,23 +199,25 @@ the code is adapted (**hops-agent-deployment**, "Every agent has memory"):
 Memory is the deployment's policy; the code builds no store and no checkpointer.
 The summarizer is the one tier that is off until a model is named, and
 `hops agent create` cannot name one, so the agent is deployed with
-`deploy_agent.py`, which names the agent's own LLM: the `LLM_URL` and `LLM_MODEL`
-account variables. No key is written in the policy: `agent.py` binds the
-deployment's `LLM_API_KEY` to the summarizer at `LLM_URL` (`bind_summarizer_key`),
-so that endpoint is never sent another provider's key. Search embeds with the
+`deploy_agent.py`, which names the project's LLM gateway (`summarize: {provider:
+gateway}`): the summary goes to the model the agent answers with, on the pod's
+own serving key, and the policy holds no address and no key. Search embeds with the
 registered `helpdesk_embedder` (`search: {model: ...}`), which a pod without
 internet can load, where the SDK's default model would fall back to keywords.
-Without those variables it deploys the other three tiers and says so; run it
-again once they are set. It also sets the framework, the chat contract, tracing
+In a project without an LLM gateway it deploys the other three tiers and says so; run it
+again once the gateway is published. It also sets the agent's model, the framework, the chat contract, tracing
 and the pod's 3 GB (torch and the embedder; the 1 GB default is OOM-killed), and
 starts the agent:
 
 ```bash
 python src/<slug_pkg>/deploy_agent.py --entry src/<slug_pkg>/agent.py \
-  --name <inference.agent.deployment> --environment <slug>-agent-env
+  --name <inference.agent.deployment> --environment <slug>-agent-env --llm <default | source:id>
 hops agent info <inference.agent.deployment>     # Framework: langgraph, Chat contract: hopsworks
 hops agent query <inference.agent.deployment> --data '{"prompt": "Where is their refund?", "subject": "dana", "context": {"user_id": 17}}'
 ```
+
+`--llm` is `inference.agent.llm`: `default` for `{source: DEFAULT}`, else `<source>:<id>`, such as `EXTERNAL:openai/gpt-5.4`.
+A pick of a stopped vLLM deployment (`hops deployment list`) is started before the benchmark.
 
 It prints the memory the running agent reports (`conversation_history`,
 `summary`, `state`, `search`); record it in `inference.agent.memory`, and a tier
@@ -179,7 +236,7 @@ customer's. It is a tool for the support team. When the system's requirements sa
 customers use it themselves, remove `find_events`, take `user_id` from the user the
 front end authenticated, and make that customer the subject; record it in
 `decisions`. The agent checks only that `user_id` is a whole number.
-Tracing is on for a new agent; set the token prices of `LLM_MODEL` when they are
+Tracing is on for a new agent; set the token prices of the agent's model when they are
 known, or cost reads zero (**hops-agent-deployment**, "Price the turns").
 
 A request is a chat turn: the message is the question, and the request context
@@ -200,10 +257,17 @@ reply = agent.chat("Where is their refund?", conversation_id=reply.conversation_
 reply.text, reply.citations, reply.metadata["events"], reply.trace_id
 ```
 
-`measured` gets one line per benchmark run: the p99 over 50 questions of the
-sample set, each sent with `agent.chat`, against `requirements.sla.agent`.
-`met` when `agent.manifest()` answers (the agent is served by the SDK), a chat
-turn returns citations and events, and an answer when the LLM is configured.
+The benchmark is shipped: copy `rag_agent/benchmark_agent.py` to `benchmarks/benchmark_agent.py` with the system's agent name as the default of `--agent`, and run it as a job once a chat turn has answered:
+
+```bash
+hops job deploy <slug>-benchmark benchmarks/benchmark_agent.py --env <slug>-agent-env \
+    --args "--agent <inference.agent.deployment> --n 50 --concurrency 4" --run --wait
+```
+
+Its last log line, `BENCHMARK {...}`, is one `measured` row, with `run_id`, `n`, `attempt`, `commit` and the job's `execution` added.
+It has p50 and p99 over every turn, a failed turn counting as the slowest, the throughput, the error rate, `doc_cited_rate` (of the questions the documents answer, the share whose answer links a passage that was read) and `events_rate` (of the questions about one customer, the share whose reply carries that customer's events).
+`requirements.sla.agent.eval` is `{metric: doc_cited_rate, target: 0.9, eval_set: benchmarks/benchmark_agent.py, scorer: benchmarks/benchmark_agent.py}`; the example measured 1.0 at p99 3.3 s and 2.5 qps.
+`met` when `agent.manifest()` answers (the agent is served by the SDK), p99 and throughput meet `requirements.sla.agent` with no errors, `events_rate` is 1, and, when the LLM is configured, `doc_cited_rate` meets its target.
 
 ## app: the chat
 

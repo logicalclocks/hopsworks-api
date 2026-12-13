@@ -66,6 +66,7 @@ def test_the_inventory_names_each_asset_once_and_reads_models_named_with_a_versi
         "job train",
         "jobs churn-* (any not named above)",
         "model churn_model",
+        "environments churn-*-env (any not named above)",
         "directory Resources/churn",
     ]
 
@@ -105,6 +106,7 @@ def test_a_system_whose_system_yaml_cannot_be_read_keeps_what_it_may_use():
     assert [str(a) for a in planned] == [
         "app sales-app",
         "jobs sales-* (any not named above)",
+        "environments sales-*-env (any not named above)",
         "directory Resources/sales",
     ]
     assert kept == [
@@ -202,7 +204,98 @@ def test_a_versionless_pipeline_output_or_unsafe_path_is_not_an_owned_asset():
         ],
     )
     plan, _ = teardown.plan(doc, "orders", {})
-    assert [a.name for a in plan] == ["orders-*", "Resources/orders"]
+    assert [a.name for a in plan] == ["orders-*", "orders-*-env", "Resources/orders"]
+
+
+RAG_OUTPUTS = [
+    {"kind": "job", "name": "rag-papers-register-embedder"},
+    {"kind": "model", "name": "rag_papers_embedder", "version": 1},
+    {"kind": "feature_group", "name": "rag_papers_chunks", "version": 1},
+    {"kind": "deployment", "name": "ragpapers"},
+    {"kind": "app", "name": "rag-papers-app"},
+    {"kind": "environment", "name": "rag-papers-jobs-env"},
+    {"kind": "environment", "name": "python-agent-pipeline"},
+    {"kind": "dashboard", "name": "Answers by week", "id": 7},
+    {"kind": "notebook", "name": "scratch"},
+    {"kind": "model"},
+]
+
+
+def _kinds(assets):
+    return [(a.kind, a.name, a.version, a.id) for a in assets]
+
+
+def test_the_inventory_reads_what_a_build_recorded_as_outputs():
+    """A factory's build records what it created as a list of entries, each with its kind."""
+    found = teardown.inventory({"outputs": RAG_OUTPUTS}, "rag-papers")
+
+    assert _kinds(found) == [
+        ("app", "rag-papers-app", None, None),
+        ("dashboard", "Answers by week", None, 7),
+        ("deployment", "ragpapers", None, None),
+        ("job", "rag-papers-register-embedder", None, None),
+        ("job", "rag-papers-*", None, None),
+        ("model", "rag_papers_embedder", None, None),
+        ("feature group", "rag_papers_chunks", 1, None),
+        # A shared base environment keeps its own name, so only the system's clone goes.
+        ("environment", "rag-papers-jobs-env", None, None),
+        ("environment", "rag-papers-*-env", None, None),
+        ("directory", "Resources/rag-papers", None, None),
+    ]
+
+
+def test_the_inventory_reads_outputs_recorded_by_kind():
+    """The other shape builds write: each kind with its entries, a name or a mapping."""
+    doc = {
+        "outputs": {
+            "jobs": [{"name": "tpch-pipeline"}, "tpch-dashboard"],
+            "feature_groups": [{"name": "tpch_share", "version": 1}],
+            "dashboards": [{"name": "TPC-H Q8", "id": 1}, {"name": "No id"}],
+        }
+    }
+
+    assert _kinds(teardown.inventory(doc, "tpch")) == [
+        ("dashboard", "TPC-H Q8", None, 1),
+        ("job", "tpch-pipeline", None, None),
+        ("job", "tpch-dashboard", None, None),
+        ("job", "tpch-*", None, None),
+        ("feature group", "tpch_share", 1, None),
+        ("environment", "tpch-*-env", None, None),
+        ("directory", "Resources/tpch", None, None),
+    ]
+
+
+def test_an_output_whose_name_does_not_carry_the_slug_goes_only_if_the_system_made_it():
+    planned, kept = teardown.plan(
+        {"outputs": [{"kind": "model", "name": "embedder"}]}, "rag-papers", {}
+    )
+
+    assert kept == []
+    assert [str(a) for a in planned if a.kind == "model"] == [
+        "model embedder (if rag-papers made it)"
+    ]
+
+
+def test_an_output_another_system_records_too_is_kept():
+    other = {
+        "outputs": [
+            {"kind": "feature_group", "name": "rag_papers_chunks", "version": 1}
+        ]
+    }
+
+    planned, kept = teardown.plan(
+        {"outputs": RAG_OUTPUTS}, "rag-papers", {"search": other}
+    )
+
+    assert "kept feature group rag_papers_chunks v1: search names it too" in kept
+    assert not [a for a in planned if a.kind == "feature group"]
+
+
+def test_a_layers_outputs_are_not_read_as_a_builds():
+    """An analytics layer records tables and jobs under `outputs` in its own form, which its own delete reads."""
+    doc = {"layer": {"kind": "bronze"}, "outputs": {"jobs": [{"name": "other-job"}]}}
+
+    assert "other-job" not in [a.name for a in teardown.inventory(doc, "orders")]
 
 
 # endregion
@@ -234,6 +327,185 @@ def test_a_deployment_is_deleted_by_force(project):
         "deleted"
     )
     deployment.delete.assert_called_once_with(force=True)
+
+
+FACTORY = teardown.Asset("factory", "churn-models")
+
+
+def test_the_inventory_names_the_factory_a_build_published():
+    doc = {"outputs": {"factories": [{"name": "churn-models", "version": 1}]}}
+
+    assert FACTORY in teardown.inventory(doc, "churn-models")
+
+
+@pytest.mark.parametrize(
+    ("found", "owned_by", "outcome", "deleted"),
+    [
+        ({"systems": 0}, None, "deleted", True),
+        (
+            {"systems": 2},
+            None,
+            "kept factory churn-models: 2 systems built with it are left",
+            False,
+        ),
+        ({"builtin": True}, None, "kept factory churn-models: it is built in", False),
+        (
+            {"systems": 0, "description": "Made by churn-kit."},
+            "churn-kit",
+            "deleted",
+            True,
+        ),
+        (
+            {"systems": 0, "description": "Another team's."},
+            "churn-kit",
+            "kept factory churn-models (if churn-kit made it): not created by churn-kit",
+            False,
+        ),
+    ],
+)
+def test_a_published_factory_goes_once_no_system_is_built_with_it(
+    project, monkeypatch, found, owned_by, outcome, deleted
+):
+    from hopsworks_common.core import factory_api
+
+    gone = []
+    monkeypatch.setattr(factory_api, "_get", lambda name: {"name": name, **found})
+    monkeypatch.setattr(factory_api, "_delete", gone.append)
+
+    asset = teardown.Asset("factory", "churn-models", owned_by=owned_by)
+    assert teardown.Deleter(project).delete(asset) == outcome
+    assert gone == (["churn-models"] if deleted else [])
+
+
+def test_a_published_factory_already_gone_is_gone(project, monkeypatch):
+    from hopsworks_common.core import factory_api
+
+    def missing(name):
+        raise NOT_FOUND
+
+    monkeypatch.setattr(factory_api, "_get", missing)
+    assert teardown.Deleter(project).delete(FACTORY) == "gone"
+
+
+DASHBOARD = teardown.Asset("dashboard", "Sales", id=7)
+
+
+# What a dashboard program names the datasets it creates for the dashboard titled Sales.
+MADE_FOR_SALES = teardown._dashboard_datasets("Sales")
+
+
+def _superset(project, title="Sales", charts=(), datasets=None):
+    """A Superset with the dashboard 7 titled `title`; `charts` maps a chart id to the dashboard ids it is on, `datasets` a dataset id to its name and the charts left on it."""
+    api = project.get_superset_api.return_value
+    api.get_dashboard.return_value = {"result": {"id": 7, "dashboard_title": title}}
+    charts, datasets = dict(charts), datasets or {}
+    api.get_chart.side_effect = lambda chart_id: {
+        "result": {"dashboards": [{"id": d} for d in charts[chart_id]]}
+    }
+
+    def request(method, path):
+        if path == "/api/v1/dashboard/7/charts":
+            return {"result": [{"id": chart_id} for chart_id in charts]}
+        if path.startswith("/api/v1/dataset/?q="):
+            listed = [{"id": i, "table_name": n} for i, (n, _) in datasets.items()]
+            page = int(path.split("page:")[1].split(",")[0])
+            return {"result": listed[page * 100 : (page + 1) * 100]}
+        return {"charts": {"count": datasets[int(path.split("/")[4])][1]}}
+
+    api._request.side_effect = request
+    return api
+
+
+def test_a_dashboard_goes_last_with_the_charts_only_it_shows_and_the_datasets_made_for_it(
+    project,
+):
+    api = _superset(
+        project,
+        charts={1: [7], 2: [7, 9], 3: [7]},
+        datasets={
+            11: (MADE_FOR_SALES + "revenue", 0),
+            12: (MADE_FOR_SALES + "orders", 1),
+            # The member's own: of their semantic connection, and of a feature group.
+            13: ("sales_metrics", 0),
+            14: ("customers_1", 0),
+            **{100 + i: (f"other_{i}", 0) for i in range(100)},
+            215: (MADE_FOR_SALES + "margin", 0),
+        },
+    )
+
+    assert teardown.Deleter(project).delete(DASHBOARD) == "deleted"
+
+    deletes = [c for c in api.method_calls if c[0].startswith("delete_")]
+    # Chart 2 is on another dashboard too, and dataset 12 still has a chart on it.
+    assert deletes == [
+        mock.call.delete_chart(1),
+        mock.call.delete_chart(3),
+        mock.call.delete_dataset(11),
+        mock.call.delete_dataset(215),
+        mock.call.delete_dashboard(7),
+    ]
+
+
+def test_the_datasets_made_for_a_dashboard_are_named_as_its_program_names_them():
+    import importlib.util
+
+    from hopsworks.cli.commands import analytics
+
+    path = analytics.REFERENCES / "clickstream_bronze" / "clickstream_dashboard.py"
+    spec = importlib.util.spec_from_file_location("clickstream_dashboard", path)
+    program = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(program)
+
+    for title in ("Sales", "L: traffic, conversion and sales"):
+        named = program.metric_dataset_name(title, {"name": "revenue_daily"})
+        assert named == teardown._dashboard_datasets(title) + "revenue_daily"
+
+
+def test_a_dashboard_whose_chart_cannot_be_deleted_stays_for_the_next_run(project):
+    api = _superset(project, charts={1: [7], 2: [7]})
+    api.delete_chart.side_effect = [None, BROKEN]
+
+    with pytest.raises(RestAPIError):
+        teardown.Deleter(project).delete(DASHBOARD)
+
+    api.delete_dashboard.assert_not_called()
+
+
+def test_a_dashboard_retitled_since_it_was_recorded_is_kept(project):
+    api = _superset(project, title="Finance")
+
+    outcome = teardown.Deleter(project).delete(DASHBOARD)
+
+    assert outcome == (
+        "kept dashboard Sales (id 7, with the charts only it shows and the datasets made for it): "
+        "the dashboard with that id is now titled 'Finance'"
+    )
+    api.delete_dashboard.assert_not_called()
+    api.delete_chart.assert_not_called()
+
+
+def test_a_dashboard_already_gone_is_gone(project):
+    project.get_superset_api.return_value.get_dashboard.side_effect = NOT_FOUND
+
+    assert teardown.Deleter(project).delete(DASHBOARD) == "gone"
+
+
+def test_a_superset_that_cannot_be_read_stops_the_delete(project):
+    """A step that returns counts as done, and the code and registry entry that record the dashboard's id go after it."""
+    api = project.get_superset_api.return_value
+    api.get_dashboard.side_effect = requests.ConnectionError("no route to superset")
+    outcomes = []
+
+    failed = teardown.run(
+        [
+            ("dashboard", lambda: teardown.Deleter(project).delete(DASHBOARD)),
+            ("registry entry", lambda: "deleted"),
+        ],
+        lambda label, outcome: outcomes.append((label, outcome)),
+    )
+
+    assert failed == "dashboard"
+    assert outcomes == [("dashboard", "failed: no route to superset")]
 
 
 @pytest.mark.parametrize(
@@ -341,20 +613,49 @@ def test_a_monitoring_lookup_that_fails_stops_the_delete(project, failing):
 
 @pytest.fixture
 def storage_connectors(monkeypatch):
+    """The backend with data source s3 of id 5 and no feature group on it: its answers by method and last path part in `answers`."""
     send = mock.Mock()
+    send.answers = {
+        ("GET", "s3"): {"id": 5, "name": "s3"},
+        ("GET", "featuregroups"): [],
+        ("DELETE", "s3"): None,
+    }
+
+    def answer(method, path, **_):
+        outcome = send.answers[(method, path[-1])]
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    send.side_effect = answer
     monkeypatch.setattr(rest, "_send_request", send)
     monkeypatch.setattr(rest, "_project_path", lambda *tail: ["project", 119, *tail])
     return send
 
 
+S3 = ["project", 119, "featurestores", 67, "storageconnectors", "s3"]
+GROUPS = ["project", 119, "featurestores", 67, "featuregroups"]
+
+
+def _group(name, connector):
+    return {"name": name, "version": 1, "dataSource": {"storageConnector": connector}}
+
+
+def _sent(send):
+    return [(call.args[0], call.args[1]) for call in send.call_args_list]
+
+
 def test_a_created_data_source_is_deleted(project, storage_connectors):
     _fs(project).id = 67
+    # A feature group on another data source, and one on none.
+    storage_connectors.answers["GET", "featuregroups"] = [
+        _group("other", {"id": 6}),
+        _group("plain", None),
+    ]
     assert teardown.Deleter(project).delete(teardown.Asset("data source", "s3")) == (
         "deleted"
     )
-    storage_connectors.assert_called_once_with(
-        "DELETE", ["project", 119, "featurestores", 67, "storageconnectors", "s3"]
-    )
+    assert _sent(storage_connectors) == [("GET", S3), ("GET", GROUPS), ("DELETE", S3)]
 
 
 def test_a_data_source_with_an_owner_to_prove_is_kept(project, storage_connectors):
@@ -363,13 +664,112 @@ def test_a_data_source_with_an_owner_to_prove_is_kept(project, storage_connector
     storage_connectors.assert_not_called()
 
 
-def test_a_data_source_delete_that_fails_raises_unless_it_is_gone(
+@pytest.mark.parametrize("items", [False, True], ids=["list", "items"])
+def test_a_data_source_feature_groups_still_use_is_kept(
+    project, storage_connectors, items
+):
+    """Hopsworks deletes every feature group made from a data source with it."""
+    _fs(project).id = 67
+    groups = [
+        _group("orders", {"id": 5}),
+        _group("other", {"id": 6}),
+        _group("visits", {"id": 5}),
+    ]
+    storage_connectors.answers["GET", "featuregroups"] = (
+        {"items": groups} if items else groups
+    )
+    assert teardown.Deleter(project).delete(teardown.Asset("data source", "s3")) == (
+        "kept data source s3: orders v1, visits v1 use it"
+    )
+    storage_connectors.answers["GET", "featuregroups"] = groups[:2]
+    assert teardown.Deleter(project).delete(teardown.Asset("data source", "s3")) == (
+        "kept data source s3: orders v1 uses it"
+    )
+    assert ("DELETE", S3) not in _sent(storage_connectors)
+
+
+def test_a_data_source_whose_feature_groups_cannot_be_listed_is_kept(
+    project, storage_connectors
+):
+    _fs(project).id = 67
+    storage_connectors.answers["GET", "featuregroups"] = BROKEN
+    outcome = teardown.Deleter(project).delete(teardown.Asset("data source", "s3"))
+    assert outcome.startswith(
+        "kept data source s3: could not list the feature groups made from it: "
+    )
+    assert ("DELETE", S3) not in _sent(storage_connectors)
+
+
+@pytest.mark.parametrize(
+    "group",
+    [
+        {"name": "orders", "version": 1},
+        {"name": "orders", "version": 1, "dataSource": None},
+        _group("orders", {"name": "s3"}),
+        _group("orders", {"id": "5"}),
+        _group("orders", "s3"),
+    ],
+    ids=["no-source", "null-source", "no-id", "text-id", "text-connector"],
+)
+def test_a_feature_group_whose_data_source_cannot_be_read_keeps_the_data_source(
+    project, storage_connectors, group
+):
+    """A feature group the answer does not place is not read as one on another data source."""
+    _fs(project).id = 67
+    storage_connectors.answers["GET", "featuregroups"] = [
+        _group("other", {"id": 6}),
+        group,
+    ]
+    assert teardown.Deleter(project).delete(teardown.Asset("data source", "s3")) == (
+        "kept data source s3: could not read the data source of orders v1"
+    )
+    assert ("DELETE", S3) not in _sent(storage_connectors)
+
+
+def test_a_counted_answer_without_its_feature_groups_keeps_the_data_source(
+    project, storage_connectors
+):
+    _fs(project).id = 67
+    storage_connectors.answers["GET", "featuregroups"] = {"count": 2}
+    assert teardown.Deleter(project).delete(teardown.Asset("data source", "s3")) == (
+        "kept data source s3: could not read the feature store's 2 feature groups"
+    )
+    assert ("DELETE", S3) not in _sent(storage_connectors)
+    storage_connectors.answers["GET", "featuregroups"] = {"count": 0}
+    assert teardown.Deleter(project).delete(teardown.Asset("data source", "s3")) == (
+        "deleted"
+    )
+
+
+def test_a_data_source_whose_own_id_cannot_be_read_is_kept(project, storage_connectors):
+    _fs(project).id = 67
+    storage_connectors.answers["GET", "s3"] = {"name": "s3"}
+    storage_connectors.answers["GET", "featuregroups"] = [_group("other", {"id": 6})]
+    assert teardown.Deleter(project).delete(teardown.Asset("data source", "s3")) == (
+        "kept data source s3: could not read the data source of other v1"
+    )
+    assert ("DELETE", S3) not in _sent(storage_connectors)
+
+
+def test_a_data_source_that_is_gone_is_not_deleted_again(project, storage_connectors):
+    _fs(project).id = 67
+    storage_connectors.answers["GET", "s3"] = NOT_FOUND
+    assert teardown.Deleter(project).delete(teardown.Asset("data source", "s3")) == (
+        "gone"
+    )
+    assert _sent(storage_connectors) == [("GET", S3)]
+
+
+def test_a_data_source_read_or_delete_that_fails_raises_unless_it_is_gone(
     project, storage_connectors
 ):
     asset = teardown.Asset("data source", "s3")
-    storage_connectors.side_effect = NOT_FOUND
+    storage_connectors.answers["DELETE", "s3"] = NOT_FOUND
     assert teardown.Deleter(project).delete(asset) == "gone"
-    storage_connectors.side_effect = BROKEN
+    storage_connectors.answers["DELETE", "s3"] = BROKEN
+    with pytest.raises(RestAPIError):
+        teardown.Deleter(project).delete(asset)
+    storage_connectors.answers["GET", "s3"] = BROKEN
     with pytest.raises(RestAPIError):
         teardown.Deleter(project).delete(asset)
 
@@ -384,6 +784,170 @@ def test_environments_and_directories_are_deleted_when_present(project, present)
     assert deleter.delete(teardown.Asset("environment", "churn-env")) == expected
     assert deleter.delete(teardown.Asset("directory", "Resources/churn")) == expected
     assert project.get_dataset_api.return_value.remove.called is present
+
+
+def test_the_inventory_reads_a_pretrained_model_and_the_environments_named_after_the_system():
+    doc = {
+        "training": {
+            "required": False,
+            "pretrained": {"repo": "o/r", "revision": "abc", "name": "detector"},
+        },
+        # a build may record an environment as a plain name, or not at all
+        "inference": {"environment": "gis-app-env"},
+    }
+    assert [str(a) for a in teardown.inventory(doc, "gis")] == [
+        "jobs gis-* (any not named above)",
+        "model detector",
+        "environments gis-*-env (any not named above)",
+        "directory Resources/gis",
+    ]
+    assets, _ = teardown.plan(doc, "gis", {})
+    # Its name does not carry the slug, so its description must name the system.
+    assert "model detector (if gis made it)" in [str(a) for a in assets]
+
+
+def _named(name, description=""):
+    item = mock.Mock()
+    item.name = name
+    item.description = description
+    return item
+
+
+# A build records the environment of a phase as a plain name, or in the command it ran.
+RECS = {
+    "training": {"environment": "recs-jobs-env"},
+    "inference": {
+        "environment": "recs-agent-env",
+        "deploy": "hops app create recs --environment recs-app-env --start",
+    },
+}
+
+
+def _environments(project, *envs):
+    """A project with these environments, where the deployment helpdeskagent runs in recs-agent-env and no job or app runs."""
+    by_name = {env.name: env for env in envs}
+    env_api = project.get_environment_api.return_value
+    env_api.get_environments.return_value = list(envs)
+    env_api.get_environment.side_effect = by_name.get
+    project.get_job_api.return_value.get_jobs.return_value = []
+    project.get_app_api.return_value.get_apps.return_value = []
+    kept = _named("helpdeskagent")
+    kept.predictor.environment = "recs-agent-env"
+    project.get_model_serving.return_value.get_deployments.return_value = [kept]
+    return by_name
+
+
+def _pattern(doc, slug, others, kind="environment"):
+    """The `*` asset of `kind` as the plan of the system's delete gives it to the deleter."""
+    assets, _ = teardown.plan(doc, slug, others)
+    return next(a for a in assets if a.kind == kind and "*" in a.name)
+
+
+def test_environments_named_after_the_system_go_only_when_shown_to_be_its_own(project):
+    envs = _environments(
+        project,
+        _named("recs-jobs-env"),
+        _named("recs-app-env"),
+        _named("recs-inference-env", "recs: the deployment's libraries"),
+        # A deployment the delete kept still runs in it.
+        _named("recs-agent-env"),
+        # A member's, for a job that is not the system's: nothing says recs made it.
+        _named("recs-scratch-env", "Notebook libraries"),
+        _named("recs-v2-jobs-env", "the system recs-v2's"),
+        _named("recs-pipeline"),
+        _named("python-feature-pipeline"),
+    )
+    others = {"recs-v2": {}}
+    deleter = teardown.Deleter(project, others)
+
+    outcome = deleter.delete(_pattern(RECS, "recs", others))
+
+    assert outcome == (
+        "kept environment recs-scratch-env: system.yaml does not name it, and its "
+        "description does not name recs; "
+        "kept environment recs-agent-env: deployment helpdeskagent runs in it"
+    )
+    assert [name for name, env in envs.items() if env.delete.called] == [
+        "recs-jobs-env",
+        "recs-app-env",
+        "recs-inference-env",
+    ]
+    project.get_environment_api.return_value.get_environments.return_value = []
+    assert deleter.delete(_pattern(RECS, "recs", others)) == "gone"
+
+
+def test_an_environment_pattern_without_a_system_deletes_nothing(project):
+    envs = _environments(project, _named("recs-jobs-env", "recs: jobs"))
+
+    outcome = teardown.Deleter(project).delete(
+        teardown.Asset("environment", "recs-*-env")
+    )
+
+    assert outcome == (
+        "kept environment recs-jobs-env: system.yaml does not name it, and its "
+        "description does not name a system"
+    )
+    envs["recs-jobs-env"].delete.assert_not_called()
+
+
+def test_a_pattern_has_no_match_that_has_a_step_of_its_own():
+    doc = {
+        "training": {
+            "pipeline": {"job": "recs-train"},
+            "environment": {"name": "recs-train-env"},
+        }
+    }
+
+    assets, _ = teardown.plan(doc, "recs", {"other": {"job": "recs-shared"}})
+
+    excluded = {a.kind: a.excluded for a in assets if "*" in a.name}
+    assert excluded == {
+        "job": frozenset({"recs-train", "recs-shared"}),
+        "environment": frozenset({"recs-train-env"}),
+    }
+
+
+def test_the_plan_reads_the_matches_of_a_pattern_and_the_delete_takes_only_those(
+    project,
+):
+    envs = _environments(project, _named("recs-jobs-env"), _named("recs-scratch-env"))
+    train, features = _named("recs-train"), _named("recs-features")
+    project.get_job_api.return_value.get_jobs.return_value = [train, features]
+    deleter = teardown.Deleter(project)
+    jobs = _pattern(RECS, "recs", {}, "job")
+    environments = _pattern(RECS, "recs", {})
+
+    assert deleter.matched(jobs) == (["recs-train", "recs-features"], [])
+    assert deleter.matched(environments) == (
+        ["recs-jobs-env"],
+        [
+            "kept environment recs-scratch-env: system.yaml does not name it, and "
+            "its description does not name recs"
+        ],
+    )
+
+    # Created while the member read the plan, so never confirmed.
+    late_job, late_env = _named("recs-late"), _named("recs-late-env", "recs")
+    project.get_job_api.return_value.get_jobs.return_value = [train, late_job]
+    envs["recs-late-env"] = late_env
+    # Deleted since, and replaced by a job of the same name, which has another id.
+    features.delete.side_effect = NOT_FOUND
+
+    assert deleter.delete(jobs) == "deleted"
+    assert deleter.delete(environments).startswith("kept environment recs-scratch-env")
+    train.delete.assert_called_once_with()
+    late_job.delete.assert_not_called()
+    envs["recs-jobs-env"].delete.assert_called_once_with()
+    late_env.delete.assert_not_called()
+
+
+def test_a_job_of_a_pattern_that_cannot_be_deleted_stops_the_delete(project):
+    train = _named("recs-train")
+    train.delete.side_effect = BROKEN
+    project.get_job_api.return_value.get_jobs.return_value = [train]
+
+    with pytest.raises(RestAPIError):
+        teardown.Deleter(project).delete(teardown.Asset("job", "recs-*"))
 
 
 # endregion

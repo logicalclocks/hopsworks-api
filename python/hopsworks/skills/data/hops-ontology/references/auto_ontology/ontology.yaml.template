@@ -6,23 +6,23 @@ name: <slug>
 app: <slug>
 feature_store: null
 embedding:
-  mode: <requirements.embedding_mode>        # cpu (the default) | gateway | external | local | deployment
-  model: multilingual_e5_base                # cpu: the row's registry name, or for registry requirements.embedding_registry_model; gateway: requirements.embedding_gateway_model; external: null; local: nvidia/Nemotron-3.5-Embed-1B-BF16; deployment: requirements.embedding_deployment_model, or for registry requirements.embedding_registry_model
+  mode: <requirements.embedding_mode>        # cpu (the default) | gateway | local | deployment
+  model: multilingual_e5_base                # cpu: the row's registry name, or for registry requirements.embedding_registry_model; gateway: requirements.embedding_gateway_model; local: nvidia/Nemotron-3.5-Embed-1B-BF16; deployment: requirements.embedding_deployment_model, or for registry requirements.embedding_registry_model
   model_version: <the version the models phase found>  # cpu only: the Model Registry version the app and the jobs load
   query_prefix: "query: "                    # cpu only: e5's, or for registry requirements.embedding_query_prefix, null when absent
   passage_prefix: "passage: "                # cpu only: e5's, or for registry requirements.embedding_passage_prefix, null when absent
   deployment: null                           # local: nemotronembed; deployment: e5baseembed, e5smallembed, or the registry model's, as the README names it
-  dimension: <the size the model answers>    # cpu and deployment: 768 for e5-base, 384 for e5-small, which the models phase writes; local: 2048; gateway and external: int(requirements.embedding_dim)
+  dimension: <the size the model answers>    # cpu and deployment: 768 for e5-base, 384 for e5-small, which the models phase writes; local: 2048; gateway: int(requirements.embedding_dim)
   request: v1-prefix                         # cpu and deployment: unused, the app or the predictor writes the prefixes
 llm:                                         # the strong role; the README lists each step's role
-  mode: <requirements.llm_mode>              # gateway | external | local
+  mode: <requirements.llm_mode>              # gateway | local
   deployment: nemotronllm
-  model: null                                # gateway: requirements.llm_gateway_model; external: LLM_MODEL is read
+  model: null                                # gateway: the name of requirements.llm_gateway_model, `default` for the project default
   vision_model: null                         # requirements.vision_model; null reads scanned pages with the model above
 # llm_fast:                                  # the cheap role; only when its mode or gateway model differs from llm's
 #   mode: <requirements.llm_fast_mode>       # without this block the cheap role takes llm's mode and model
 #   deployment: nemotronllm
-#   model: null                              # gateway: requirements.llm_fast_gateway_model; external: LLM_FAST_MODEL
+#   model: null                              # gateway: the name of requirements.llm_fast_gateway_model
 sources:
   - data_source: <data source name>          # one entry per requirements.data_sources item
     tables: all                              # or a list of table names: [sales_orders, sales_order_lines]
@@ -53,6 +53,7 @@ jobs:
   embed: <slug>-embed
   reset: <slug>-reset
   resolve: <slug>-resolve
+  # documents: <slug>-documents              # only with documents: the app finds the job by this name
   # translate: <slug>-translate              # only with ui
 semantic_compilation: true
 pii_detection: <requirements.pii_detection>

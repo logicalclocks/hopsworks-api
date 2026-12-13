@@ -77,6 +77,7 @@ Additional tasks the user writes in free text (for example "anonymize the email 
 ## The engine
 
 - **dbt on Trino** is the default, and is used whenever every task can be written in SQL, which all the tasks above can.
+  Such a layer starts with its runner, `run_layer.py`, its deploy script and its test harness (`references/dbt_layer/`), all driven by `system.yaml`; the build writes the models. A gold layer's data marts start with the same runner, run with `--mart <mart>`.
   dbt compiles ephemeral models; the runner executes the compiled SQL for the job's window on Trino and writes the rows to the silver feature group through the feature group API, so the table is materialized with its schema, statistics and lineage (**hops-dbt**).
 - **PySpark** when a task needs code SQL cannot express well: fuzzy entity matching, a Python library (address parsing, language detection), a model, or bronze volumes Trino cannot process in one window.
   The job reads the bronze feature groups with `fg.read()` (the window applies itself, below) and inserts into the silver feature group (**hops-spark**).
@@ -85,7 +86,7 @@ Additional tasks the user writes in free text (for example "anonymize the email 
 
 Bronze tables are not all updated at the same rate, so each source has its own `cadence` (hourly, daily or weekly) in `sources`, chosen per table in the Factory form and defaulting to the layer's `schedule.cadence`.
 A silver table refreshes as often as its most frequently updated source: a table built only from daily sources is daily, one that joins an hourly source is hourly.
-The build groups the silver tables by cadence and deploys one job per cadence, `<slug>-silver-<cadence>`, each writing only its tables from only their sources, with its own cron and catch-up limit from `schedule.cadences` and its own freshness target from `freshness.max_age_hours`.
+The build groups the silver tables by cadence and deploys one job per cadence, `<slug>-<cadence>`, each writing only its tables from only their sources, with its own cron and catch-up limit from `schedule.cadences` and its own freshness target from `freshness.max_age_hours`.
 One program serves every job: the runner takes `--cadence <cadence>` as the job's argument and builds that cadence's tables.
 `outputs.tables[].cadence` and `outputs.jobs` (`{name, cadence, cron, tables}`) record the split.
 A table that references one of a slower cadence (an hourly fact keyed on a daily entity) can see keys the entity has not loaded yet; `referential_checks` flags them as orphans until the slower job runs, never drops them.
@@ -100,12 +101,12 @@ The job processes only the bronze rows whose arrival column falls in `[HOPS_STAR
 - The arrival column is the bronze feature group's `event_time`, or a load timestamp the ingestion writes; the build records it per source in `system.yaml` `sources[].arrival_column`.
   A bronze table with neither cannot be processed incrementally: ask the user which column marks arrival, or whether the table is small enough to reprocess in full each run, and record the answer.
 - **PySpark:** `fg.read()` on a feature group with an `event_time` defaults its `start_time` and `end_time` to the two variables, so the read is already the window.
-- **dbt:** the model filters on the variables, which the runner passes as dbt vars:
-  `where {{ arrival }} >= from_iso8601_timestamp('{{ var("start_time") }}') and {{ arrival }} < from_iso8601_timestamp('{{ var("end_time") }}')`.
+- **dbt:** the model filters with `{{ window_filter('<arrival column>') }}`, a macro of the layer's `dbt/macros/analytics.sql`, on the window the runner passes as dbt vars, its lookback included.
   Without the variables (the build's first run, before the job is scheduled) the filter is left out and the whole bronze history is processed; after that, a backfill reprocesses it (`hops job run <job> --start-time 1970-01-01 --end-time <now> --wait` for each job).
 - The silver feature group's primary key is the business key; with `history: full` its `event_time` is the record's own time, and the merge is on both; with `history: latest` it has none, and the merge is on the key. Either way a replayed window is idempotent.
 
-Order: deploy the job, run it once without a window to backfill the whole bronze history, then schedule it (`hops job schedule <job> "<cron>"`) with a start time at the end of that backfill, so the first scheduled window starts where the backfill ended.
+Order: deploy the job, run it once without a window to backfill the whole bronze history, then schedule it (`hops job schedule <job> "<cron>"`) with the time that backfill started as `--start-time`, so the first scheduled window has the rows that arrived while it ran.
+The first run is the first time the cron fires after the start time, not at it.
 
 ## The layer's settings
 
@@ -113,10 +114,10 @@ The Factory form asks for these, with these defaults, and `system.yaml` records 
 
 | Setting | Values | What the job does |
 | --- | --- | --- |
-| `history` | `latest` (default), `full` | `latest`: one row per business key, the newest; the silver feature group has no `event_time`, so the merge is on the key alone and a newer row replaces the older. `full`: every version, `event_time` the record's time, merged on key plus time, which a feature view's point-in-time join reads. |
+| `history` | `full` (default), `latest` | `latest`: one row per business key, the newest; the silver feature group has no `event_time`, so the merge is on the key alone and a newer row replaces the older. `full`: every version, `event_time` the record's time, merged on key plus time, which a feature view's point-in-time join reads. |
 | `deletes` | `ignore` (default), `propagate` | `propagate`: a row deleted from bronze, or flagged deleted (a soft-delete column the profile finds), is deleted from silver with `fg.commit_delete_record(df)` for its keys; a source reprocessed in full deletes the keys no longer in it. |
 | `schema_changes` | `fail` (default), `evolve` | The job compares each bronze table's schema with the one `system.yaml` recorded at design. `fail`: it stops before writing, naming the change, for an apply to redesign. `evolve`: a new nullable column is added to the silver table it belongs to (`fg.append_features`) and recorded; a removed or retyped column still fails. |
-| `late_data.lookback` | `0` (default), `1d`, `7d` | Each run also re-reads that much before its window: the read starts at `HOPS_START_TIME` minus the lookback. The upsert makes the overlap harmless. The schedule's window is never moved with offsets; the program derives the read window. |
+| `late_data.lookback` | `interval` (default), `0`, `1d`, `7d` | Each run also re-reads that much before its window: the read starts at `HOPS_START_TIME` minus the lookback. `interval` is one refresh of the job's own cadence (1 hour, 1 day or 7 days): a bronze job on the same clock is often still writing a window when silver first reads it, so with `0` those rows reach silver only on a full backfill. The upsert makes the overlap harmless. The schedule's window is never moved with offsets; the program derives the read window. |
 | `quality.max_reject_pct` | 0 to 100, default 5 | A run whose rejected share of rows exceeds it fails after writing the rejects table and before writing silver, so bad data never reaches silver silently. |
 | `quality.alert_on_failure` | `true` (default) | A Hopsworks alert on the job's failure: `hops alert job create <job> --receiver <receiver> --status failed --severity critical`. |
 | `freshness.max_age_hours` | per cadence: 2 h hourly, 26 h daily, 170 h weekly | A silver table not written for longer than its cadence's target is stale; the layer's status report flags it. |
@@ -125,7 +126,7 @@ The Factory form asks for these, with these defaults, and `system.yaml` records 
 
 - **Lineage.** Every silver feature group is created with `parents=[<bronze feature groups it reads>]`, and every rejects feature group with its silver table's sources, so Hopsworks' lineage shows bronze to silver (`hops fg lineage <silver>`).
 - **Partitioning.** Decided per silver table at design with **hops-partitioning**, from the bronze table's files on the terminal's mount (`/hopsfs/featurestore/<project>_featurestore.db/<fg>_<version>`): none for small tables, else by hour, day or week, and recorded in `system.yaml` `partitioning` with the evidence.
-- **Schedule.** Each job: `hops job schedule <slug>-silver-<cadence> "<schedule.cadences.<cadence>.cron>" --catchup --max-catchup-runs <its max_catchup_runs>`, so windows missed while the scheduler was down are replayed, one execution each, instead of skipped.
+- **Schedule.** Each job: `hops job schedule <slug>-<cadence> "<schedule.cadences.<cadence>.cron>" --catchup --max-catchup-runs <its max_catchup_runs>`, so windows missed while the scheduler was down are replayed, one execution each, instead of skipped.
 - **Status.** `hops factory system status <layer>` writes `status/report.html` in the layer's directory: the job's runs, and for every silver and rejects table its rows, last write against the freshness target, rejected share against the gate, and file layout (the hops-table-maintenance scanner), with Claude's summary. The layer's page shows it with **Status**.
 - **Delete.** `hops factory system delete <layer> --assets` deletes a layer with its jobs, tables and directory, then its Factory entry; without `--assets` only the entry. If a semantic layer created an app, verify its recorded job ID, then remove that app with `hops app delete <name>` before retrying cleanup. Use `--force` to stop a running app. Keep an app the layer reused. Part of a layer (a job, or a data mart in gold) is deleted by a change request (**Delete job**, **Delete data mart**, the factory's `changes`), which the build carries out with `hops factory system delete-assets`; in silver the job's cadence and its sources leave the spec with it. A layer never deletes what it reads: a source, or a table tagged as a lower layer (bronze, and silver from gold), stops the delete before anything is deleted.
 - **Changes.** A change to a built layer is requested in the Factory, or with `hops factory run <factory> <slug> --change <id> [--answers FILE]`, as one of its factory's `changes` (silver: **Add tables**, **Delete job**; gold: **Add data mart**, **Edit data mart**, **Delete data mart**, **Delete job**). It is recorded in `system.yaml` under `changes` with `status: pending`, and the build carries it out when it resumes. **Add tables** adds bronze sources (each with its cadence) and a description of the tables wanted, recorded under `additions`, which `/hops-silver <slug> apply` builds.
@@ -162,11 +163,14 @@ The requirement questions every mart answers, the modeling rules and the standar
 ## Bronze layers of generated data
 
 A bronze layer built by the Factory is generated data, for trying silver and gold layers without a source system: `system.yaml` has `layer.kind: bronze`, and its `generator` names the program copied from a directory of these references (`reference_code`), with the jobs that run it per cadence in `schedule.cadences` and the tables it writes in `tables`.
-The clickstream example, [references/clickstream_bronze/](references/clickstream_bronze/clickstream.py), writes a web shop's `clickstream_customers`, `clickstream_products`, `clickstream_orders` and `clickstream_clicks`: a backfill of the 30 days up to the last midnight (10,000 customers, 1,000 products, 20,000 orders, 1,000,000 clicks), 10,000 clicks an hour, and each day's new and changed customers, products and orders.
+The clickstream example, [references/clickstream_bronze/](references/clickstream_bronze/clickstream.py), writes a web shop's `clickstream_customers`, `clickstream_products`, `clickstream_orders` and `clickstream_clicks`: a backfill of the 30 days up to the last midnight (10,000 customers, 1,000 products, 20,000 orders, 1,000,000 clicks), each hour's clicks at the history's rate (about 1,400 an hour, more in the evening), and each day's new and changed customers, products and orders.
 Its data is raw on purpose: about 0.001% of clicks arrive twice (the same `click_id` under a new `ingest_id`, the bronze primary key), customers, products and orders arrive again whole when they change (`updated_at` is the event time), and an order's lines are a JSON array in `items`, which a silver layer normalizes into an order lines table.
 Every job writes the window `[HOPS_START_TIME, HOPS_END_TIME)` from a generator seeded with the window's start, so a replayed window rewrites the same rows.
-`/hops-bronze <slug>` tests the generator, runs the backfill job, deploys and schedules a job per cadence from the backfill's end with catch-up, and verifies a run; the generator tags each table `{"layer": "bronze"}` when it creates it.
-Deleting a bronze layer deletes its jobs and the bronze tables it wrote, which no other layer ever deletes.
+It also keeps three fact tables current, one row per key and tagged `{"layer": "gold"}`: `clickstream_fct_sessions` (a session's events of each type), `clickstream_fct_product_activity` (a product's views and cart events per hour) and `clickstream_fct_order_lines` (each order line with its order's latest status).
+Its semantic layer, [references/clickstream_bronze/dbt/](references/clickstream_bronze/dbt/models/clickstream.yml), defines 31 metrics on them: traffic (sessions, clicks, session duration), the conversion funnel (sessions reaching a product view, a cart, a checkout and a purchase, and their rates), interest in products, and sales (revenue, orders, buyers, average order value, cancellation and return rates, a trailing 7-day revenue and week-over-week growth), sliced by device, referrer, country, visitor type, category, brand, product and customer segment.
+Its dashboard program, `clickstream_dashboard.py`, builds a Superset dashboard of those metrics.
+`/hops-bronze <slug>` tests the generator, runs the backfill job, registers and reconciles the semantic project, builds the dashboard, deploys and schedules a job per cadence from the backfill's end with catch-up, and verifies a run; the generator tags each table when it creates it.
+Deleting a bronze layer deletes its jobs, the tables it wrote, which no other layer ever deletes, and the semantic project and dashboard it built.
 
 ## Blueprints of the data pipeline factory
 
