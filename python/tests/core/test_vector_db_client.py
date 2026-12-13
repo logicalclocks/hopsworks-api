@@ -56,6 +56,8 @@ class TestVectorDbClient:
         f_bool = Feature("f_bool", feature_group=fg, type="boolean")
         f_ts = Feature("f_ts", feature_group=fg, type="timestamp")
         fg.columns = [f1, f2, f3, f_bool, f_ts]
+        # Only filtered on: not one of the columns the searches read back.
+        f_str = Feature("f_str", feature_group=fg, type="string")
         fg2 = FeatureGroup("test_fg", 1, 99, id=2)
         fg2.columns = [f1, f2]
 
@@ -138,6 +140,167 @@ class TestVectorDbClient:
         feature = getattr(self, feature_attr)
         filter = filter_expression(feature)
         assert self.target._get_query_filter(filter) == expected_result
+
+    @staticmethod
+    def _either(on_whole_value, on_words, field):
+        """A string comparison: the whole value where a row has it, else its words."""
+        return {
+            "bool": {
+                "should": [
+                    on_whole_value,
+                    {
+                        "bool": {
+                            "must": [on_words],
+                            "must_not": [{"exists": {"field": f"{field}.keyword"}}],
+                        }
+                    },
+                ],
+                "minimum_should_match": 1,
+            }
+        }
+
+    @pytest.mark.parametrize("col_prefix", [None, "46_"])
+    def test_a_string_is_compared_with_its_whole_value_where_a_row_has_it(
+        self, col_prefix
+    ):
+        """`term` on the analyzed words found no value of several words, and found every row holding a one-word value."""
+        field = f"{col_prefix or ''}f_str"
+        exact = f"{field}.keyword"
+        name = "2312.10997.pdf"
+        equal = self._either(
+            {"term": {exact: name}}, {"match_phrase": {field: name}}, field
+        )
+
+        def query(filter):
+            return self.target._get_query_filter(filter, col_prefix)
+
+        assert query(self.f_str == name) == [equal]
+        assert query(self.f_str != name) == [{"bool": {"must_not": [equal]}}]
+        assert query(self.f_str.isin([name, "a b"])) == [
+            self._either(
+                {"terms": {exact: [name, "a b"]}},
+                {
+                    "bool": {
+                        "should": [
+                            {"match_phrase": {field: name}},
+                            {"match_phrase": {field: "a b"}},
+                        ],
+                        "minimum_should_match": 1,
+                    }
+                },
+                field,
+            )
+        ]
+        pattern = {"value": "*10997.p*"}
+        assert query(self.f_str.like("10997.p")) == [
+            self._either(
+                {"wildcard": {exact: pattern}}, {"wildcard": {field: pattern}}, field
+            )
+        ]
+
+    def test_no_string_is_in_an_empty_list(self):
+        """An empty `should` would match every row without the subfield."""
+        assert self.target._get_query_filter(self.f_str.isin([])) == [
+            {"match_none": {}}
+        ]
+
+    def test_a_long_list_of_strings_stays_within_the_clause_limit(self):
+        """A phrase per value is a clause per value, and OpenSearch refuses more than 1024."""
+        most = vector_db_client.VectorDbClient._MAX_PHRASES
+        values = [f"v{i}" for i in range(most + 1)]
+
+        (short,) = self.target._get_query_filter(self.f_str.isin(values[:most]))
+        (long,) = self.target._get_query_filter(self.f_str.isin(values))
+
+        on_words = short["bool"]["should"][1]["bool"]["must"][0]
+        assert len(on_words["bool"]["should"]) == most
+        assert long == self._either(
+            {"terms": {"f_str.keyword": values}}, {"terms": {"f_str": values}}, "f_str"
+        )
+
+    def test_a_repeated_value_does_not_shorten_the_list_of_phrases(self):
+        most = vector_db_client.VectorDbClient._MAX_PHRASES
+        (query,) = self.target._get_query_filter(
+            self.f_str.isin(["New York"] * (most + 1))
+        )
+
+        assert query == self._either(
+            {"terms": {"f_str.keyword": ["New York"]}},
+            {
+                "bool": {
+                    "should": [{"match_phrase": {"f_str": "New York"}}],
+                    "minimum_should_match": 1,
+                }
+            },
+            "f_str",
+        )
+
+    @pytest.mark.parametrize("join", [lambda a, b: a & b, lambda a, b: a | b])
+    def test_the_lists_of_one_filter_share_the_phrases(self, join):
+        """OpenSearch counts the clauses of the whole query, so a second long list cannot have as many again."""
+        most = vector_db_client.VectorDbClient._MAX_PHRASES
+        first = [f"a{i}" for i in range(most - 1)]
+        second = ["b0", "b1"]
+        third = ["c0"]
+
+        (query,) = self.target._get_query_filter(
+            join(
+                join(self.f_str.isin(first), self.f_str.isin(second)),
+                self.f_str.isin(third),
+            )
+        )
+
+        def on_words(part):
+            return part["bool"]["should"][1]["bool"]["must"][0]
+
+        (inner, last) = next(iter(query["bool"].values()))[:2]
+        (left, right) = next(iter(inner["bool"].values()))[:2]
+        assert len(on_words(left)["bool"]["should"]) == most - 1
+        assert on_words(right) == {"terms": {"f_str": second}}
+        assert on_words(last) == {
+            "bool": {
+                "should": [{"match_phrase": {"f_str": "c0"}}],
+                "minimum_should_match": 1,
+            }
+        }
+
+    def test_a_string_is_not_compared_with_none(self):
+        for filter in (
+            self.f_str == None,  # noqa: E711
+            self.f_str != None,  # noqa: E711
+            self.f_str.isin(["a", None]),
+            self.f_str.like(None),
+        ):
+            with pytest.raises(FeatureStoreException, match="with None"):
+                self.target._get_query_filter(filter)
+
+    def test_a_value_that_is_not_a_string_is_spelled_the_same_for_both_comparisons(
+        self,
+    ):
+        (equal,) = self.target._get_query_filter(self.f_str == True)  # noqa: E712
+        (among,) = self.target._get_query_filter(self.f_str.isin([7, "7"]))
+
+        assert equal == self._either(
+            {"term": {"f_str.keyword": "True"}},
+            {"match_phrase": {"f_str": "True"}},
+            "f_str",
+        )
+        assert among == self._either(
+            {"terms": {"f_str.keyword": ["7"]}},
+            {
+                "bool": {
+                    "should": [{"match_phrase": {"f_str": "7"}}],
+                    "minimum_should_match": 1,
+                }
+            },
+            "f_str",
+        )
+
+    def test_a_string_range_and_a_number_equality_are_queried_as_before(self):
+        assert self.target._get_query_filter(self.f_str > "m") == [
+            {"range": {"f_str": {"gt": "m"}}}
+        ]
+        assert self.target._get_query_filter(self.f1 == 10) == [{"term": {"f1": 10}}]
 
     @pytest.mark.parametrize(
         "feature_attr, filter_expression, col_prefix, expected_result",
