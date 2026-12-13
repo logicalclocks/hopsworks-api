@@ -271,6 +271,39 @@ class TestMultiTableIngestionJob:
             "initialValue": "100",
         }
 
+    def test_the_start_of_another_strategy_is_not_read(self):
+        """A dict changed from a date cursor to an id cursor still holds the date; read as the id's start, it would skip every row with a lower id."""
+        to_id = SinkJobConfiguration(
+            loading_config={
+                "loadingStrategy": "INCREMENTAL_ID",
+                "incrementalLoadingConfig": {
+                    "sourceCursorField": "id",
+                    "initialValue": None,
+                    "initialIngestionDate": 1704067200000,
+                },
+            }
+        )
+        to_date = SinkJobConfiguration(
+            loading_config={
+                "loadingStrategy": "INCREMENTAL_DATE",
+                "incrementalLoadingConfig": {
+                    "sourceCursorField": "updated_at",
+                    "initialValue": "100",
+                    "initialIngestionDate": None,
+                },
+            }
+        )
+        job = _builder()
+        for number, conf in enumerate((to_id, to_date), 1):
+            job._attach_feature_group(_feature_group(number), conf)
+
+        by_id, by_date = (
+            t.to_dict()["loadingConfig"]["incrementalLoadingConfig"]
+            for t in job.targets
+        )
+        assert by_id == {"sourceCursorField": "id", "initialValue": None}
+        assert by_date == {"sourceCursorField": "updated_at"}
+
     def test_a_config_given_as_a_dict_names_only_its_keys(self):
         job = _builder()
         job._attach_feature_group(

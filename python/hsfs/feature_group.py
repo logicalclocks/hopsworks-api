@@ -6458,7 +6458,8 @@ class FeatureGroup(FeatureGroupBase):
     def sink_job(self) -> job.Job | MultiTableIngestionJob | None:
         """Return the sink job created for this feature group, if any.
 
-        A feature group given a shared multi-table ingestion job holds that job's builder here until the group is saved.
+        A feature group attached to a shared multi-table ingestion job holds that job's builder here, a [`MultiTableIngestionJob`][hsfs.core.multi_table_ingestion.MultiTableIngestionJob], also after the group is saved.
+        The job on the server is what [`MultiTableIngestionJob.save`][hsfs.core.multi_table_ingestion.MultiTableIngestionJob.save] returns.
         """
         return self._sink_job
 

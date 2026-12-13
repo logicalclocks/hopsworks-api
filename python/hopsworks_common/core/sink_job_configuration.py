@@ -233,18 +233,17 @@ class LoadingConfig:
         if incremental_config:
             source_cursor_field = incremental_config.get("source_cursor_field")
             rest_filter_param = incremental_config.get("rest_filter_param")
-            # A date strategy starts from the ingestion date, the others from the value.
-            # A dict holds both keys with the one it does not use null, so the key's presence says nothing.
-            starts = [
-                incremental_config.get("initial_value"),
-                incremental_config.get("initial_ingestion_date"),
-            ]
-            if loading_strategy in (
+            # A date strategy starts from `initialIngestionDate`, the others from `initialValue`.
+            # A dict changed from one strategy to another still holds the other start, which is not read: a null start stays null, and the backend then starts from the beginning.
+            # A date written as `initialValue`, the name the constructor gives it, is taken when the dict has no `initialIngestionDate` at all.
+            is_date = loading_strategy in (
                 LoadingStrategy.INCREMENTAL_DATE,
                 LoadingStrategy.INCREMENTAL_DATE.value,
-            ):
-                starts.reverse()
-            initial_value = next((start for start in starts if start is not None), None)
+            )
+            if is_date and "initial_ingestion_date" in incremental_config:
+                initial_value = incremental_config["initial_ingestion_date"]
+            else:
+                initial_value = incremental_config.get("initial_value")
         elif full_load_config:
             source_cursor_field = full_load_config.get("source_cursor_field")
             initial_value = full_load_config.get("initial_value")
