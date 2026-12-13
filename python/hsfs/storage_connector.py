@@ -5957,6 +5957,7 @@ class CRMAndAnalyticsConnector(StorageConnector):
         instance: str | None = None,
         auth_method: str | None = None,
         channels: list[str] | None = None,
+        scopes: str | None = None,
         **kwargs,
     ) -> None:
         super().__init__(id, name, description, featurestore_id)
@@ -5983,6 +5984,7 @@ class CRMAndAnalyticsConnector(StorageConnector):
         self._instance = instance
         self._auth_method = auth_method
         self._channels = channels
+        self._scopes = scopes
 
     @property
     def api_key(self):
@@ -6059,7 +6061,7 @@ class CRMAndAnalyticsConnector(StorageConnector):
 
     @property
     def client_secret(self):
-        """App client secret, for Shopify's client-credentials grant and ServiceNow's OAuth auth methods."""
+        """App client secret, for Shopify's client-credentials grant and the OAuth auth methods of Zendesk and ServiceNow."""
         return self._client_secret
 
     @property
@@ -6079,9 +6081,10 @@ class CRMAndAnalyticsConnector(StorageConnector):
 
     @property
     def auth_method(self) -> str | None:
-        """How the source signs in, for Zendesk (`API_TOKEN`, `OAUTH_TOKEN`) and ServiceNow (`BASIC`, `OAUTH_CLIENT_CREDENTIALS`, `OAUTH_PASSWORD`, `API_KEY`).
+        """How the source signs in, for Zendesk (`API_TOKEN`, `OAUTH_TOKEN`, `OAUTH_CLIENT_CREDENTIALS`) and ServiceNow (`BASIC`, `OAUTH_CLIENT_CREDENTIALS`, `OAUTH_PASSWORD`, `API_KEY`).
 
         Left out on create, the backend stores the type's default, `API_TOKEN` or `BASIC`.
+        With Zendesk's `OAUTH_CLIENT_CREDENTIALS`, each run mints a token valid 24 hours from the client ID and secret.
         """
         return self._auth_method
 
@@ -6092,6 +6095,14 @@ class CRMAndAnalyticsConnector(StorageConnector):
         The `channels` and `users` resources list every channel and user the token can see, whatever this selects.
         """
         return self._channels
+
+    @property
+    def scopes(self) -> str | None:
+        """Space-separated read scopes a Zendesk OAuth client credentials token is minted with, such as `tickets:read users:read`.
+
+        Left out, the backend asks for `read`; the OAuth client must allow the scopes asked for.
+        """
+        return self._scopes
 
     def to_dict(self) -> dict[str, Any]:
         crm_type = (
@@ -6124,6 +6135,7 @@ class CRMAndAnalyticsConnector(StorageConnector):
                 "instance": self._instance,
                 "authMethod": self._auth_method,
                 "channels": self._channels,
+                "scopes": self._scopes,
             }
         )
         return payload

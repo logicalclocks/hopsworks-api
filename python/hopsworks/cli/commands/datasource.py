@@ -750,7 +750,7 @@ _CRM_NEEDS = {
         "--refresh-token",
     ),
     "SHOPIFY": ("--shop-url",),
-    "ZENDESK": ("--subdomain", "--api-key"),
+    "ZENDESK": ("--subdomain",),
     "SERVICENOW": ("--instance",),
     "STRIPE": ("--api-key",),
     "SLACK": ("--api-key",),
@@ -761,7 +761,11 @@ _SHOPIFY_AUTH = ("--private-app-password", "--client-id", "--client-secret")
 # What each --auth-method needs; the first is the default the backend stores when
 # none is sent, and the flags of the type's other methods are refused.
 _CRM_AUTH_NEEDS = {
-    "ZENDESK": {"API_TOKEN": ("--email",), "OAUTH_TOKEN": ()},
+    "ZENDESK": {
+        "API_TOKEN": ("--email", "--api-key"),
+        "OAUTH_TOKEN": ("--api-key",),
+        "OAUTH_CLIENT_CREDENTIALS": ("--client-id", "--client-secret"),
+    },
     "SERVICENOW": {
         "BASIC": ("--user", "--password"),
         "OAUTH_CLIENT_CREDENTIALS": ("--client-id", "--client-secret"),
@@ -769,6 +773,8 @@ _CRM_AUTH_NEEDS = {
         "API_KEY": ("--api-key",),
     },
 }
+# What an --auth-method may also take; the type's other methods refuse it.
+_CRM_AUTH_OPTIONAL = {"ZENDESK": {"OAUTH_CLIENT_CREDENTIALS": ("--scopes",)}}
 _CRM_OPTIONAL = {"SLACK": ("--channels",)}
 
 
@@ -780,6 +786,9 @@ def _crm_allowed(crm: str) -> set[str]:
     if methods:
         allowed.add("--auth-method")
         allowed.update(f for flags in methods.values() for f in flags)
+        allowed.update(
+            f for flags in _CRM_AUTH_OPTIONAL.get(crm, {}).values() for f in flags
+        )
     return allowed
 
 
@@ -809,7 +818,11 @@ def _check_crm(v: dict[str, Any]) -> str | None:
             f"pick one of {', '.join(methods)}."
         )
     context = f"--crm-type {crm} --auth-method {method}"
-    others = {f for flags in methods.values() for f in flags} - set(methods[method])
+    optional = _CRM_AUTH_OPTIONAL.get(crm, {})
+    others = {f for flags in (*methods.values(), *optional.values()) for f in flags} - {
+        *methods[method],
+        *optional.get(method, ()),
+    }
     return _needs(v, context, *methods[method]) or _refuses(v, context, *sorted(others))
 
 
@@ -1602,6 +1615,7 @@ _SPECS: dict[str, _Spec] = {
                 "API key or token: for ZENDESK the API token or OAuth access token, "
                 "for STRIPE the secret key, for SLACK a bot or user token. "
                 "Required except for GOOGLE_ADS, GOOGLE_ANALYTICS and SHOPIFY, "
+                "for ZENDESK except with --auth-method OAUTH_CLIENT_CREDENTIALS, "
                 "and for SERVICENOW only with --auth-method API_KEY.",
                 secret=True,
             ),
@@ -1654,12 +1668,14 @@ _SPECS: dict[str, _Spec] = {
                 "clientId",
                 "App client ID, for SHOPIFY: each run mints a token valid 24 h from issuance. "
                 "The shop URL must then be https://<shop>.myshopify.com. "
-                "Also for SERVICENOW with --auth-method OAUTH_CLIENT_CREDENTIALS or OAUTH_PASSWORD.",
+                "Also for ZENDESK with --auth-method OAUTH_CLIENT_CREDENTIALS, "
+                "and SERVICENOW with --auth-method OAUTH_CLIENT_CREDENTIALS or OAUTH_PASSWORD.",
             ),
             _Opt(
                 "--client-secret",
                 "clientSecret",
                 "App client secret, for SHOPIFY with --client-id, "
+                "ZENDESK with --auth-method OAUTH_CLIENT_CREDENTIALS, "
                 "and SERVICENOW with --auth-method OAUTH_CLIENT_CREDENTIALS or OAUTH_PASSWORD.",
                 secret=True,
             ),
@@ -1682,13 +1698,24 @@ _SPECS: dict[str, _Spec] = {
                 "--auth-method",
                 "authMethod",
                 "How the source signs in. "
-                "ZENDESK: API_TOKEN (default, with --email) or OAUTH_TOKEN. "
+                "ZENDESK: API_TOKEN (default, with --email and --api-key), "
+                "OAUTH_TOKEN (--api-key) or OAUTH_CLIENT_CREDENTIALS "
+                "(--client-id, --client-secret, optionally --scopes; "
+                "each run mints a token valid 24 h). "
                 "SERVICENOW: BASIC (default, with --user and --password), "
                 "OAUTH_CLIENT_CREDENTIALS (--client-id, --client-secret), "
                 "OAUTH_PASSWORD (all four) or API_KEY (--api-key).",
                 choices=tuple(
-                    m for methods in _CRM_AUTH_NEEDS.values() for m in methods
+                    dict.fromkeys(
+                        m for methods in _CRM_AUTH_NEEDS.values() for m in methods
+                    )
                 ),
+            ),
+            _Opt(
+                "--scopes",
+                "scopes",
+                "Space-separated read scopes the OAuth client allows, such as tickets:read users:read, "
+                "for ZENDESK with --auth-method OAUTH_CLIENT_CREDENTIALS; read if left out.",
             ),
             _Opt(
                 "--channels",

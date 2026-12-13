@@ -111,6 +111,7 @@ must finish within that.
 
 Zendesk (`--crm-type ZENDESK --subdomain <subdomain>`, the `<subdomain>` of `<subdomain>.zendesk.com`) takes an API token as `--api-key` with the `--email` of the agent to authenticate as (`--auth-method API_TOKEN`, the default).
 With `--auth-method OAUTH_TOKEN`, `--api-key` is an OAuth access token and `--email` is refused.
+With `--auth-method OAUTH_CLIENT_CREDENTIALS`, pass the OAuth client's `--client-id` and `--client-secret`, and optionally `--scopes` (read scopes the client allows, such as `tickets:read users:read`; `read` when left out); each run mints a token valid 24 hours.
 
 ServiceNow (`--crm-type SERVICENOW --instance dev12345`, or a host, or `https://` and the host without a path) takes `--auth-method BASIC` (the default: `--user`, `--password`), `OAUTH_CLIENT_CREDENTIALS` (`--client-id`, `--client-secret`), `OAUTH_PASSWORD` (all four) or `API_KEY` (`--api-key`).
 The options of the other methods are refused.

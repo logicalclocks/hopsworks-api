@@ -402,6 +402,21 @@ _SERVICENOW = ["crm", "n", "--crm-type", "SERVICENOW", "--instance", "dev12345"]
             {"subdomain": "acme", "authMethod": "OAUTH_TOKEN", "apiKey": "t"},
         ),
         (
+            [
+                *_ZENDESK,
+                *["--auth-method", "OAUTH_CLIENT_CREDENTIALS"],
+                *["--client-id", "hopsworks", "--client-secret", "s"],
+                *["--scopes", "tickets:read users:read"],
+            ],
+            {
+                "subdomain": "acme",
+                "authMethod": "OAUTH_CLIENT_CREDENTIALS",
+                "clientId": "hopsworks",
+                "clientSecret": "s",
+                "scopes": "tickets:read users:read",
+            },
+        ),
+        (
             [*_SERVICENOW, "--user", "u", "--password", "p"],
             {"instance": "dev12345", "username": "u", "password": "p"},
         ),
@@ -463,6 +478,7 @@ def test_crm_auth_method_types_send_the_contract_fields(argv, sent):
         "clientSecret",
         "apiKey",
         "channels",
+        "scopes",
     }
     assert body["crmType"] == argv[3]
     assert {k: v for k, v in body.items() if k in crm_fields} == sent
@@ -480,6 +496,25 @@ def test_crm_auth_method_types_send_the_contract_fields(argv, sent):
             "--email",
         ),
         ([*_ZENDESK, "--auth-method", "BASIC", "--api-key", "t"], "BASIC"),
+        (
+            [*_ZENDESK, "--auth-method", "OAUTH_CLIENT_CREDENTIALS"]
+            + ["--client-id", "c"],
+            "--client-secret",
+        ),
+        (
+            [*_ZENDESK, "--auth-method", "OAUTH_CLIENT_CREDENTIALS"]
+            + ["--client-id", "c", "--client-secret", "s", "--api-key", "t"],
+            "--api-key",
+        ),
+        (
+            [*_ZENDESK, "--auth-method", "OAUTH_TOKEN", "--api-key", "t"]
+            + ["--scopes", "read"],
+            "--scopes",
+        ),
+        (
+            [*_SERVICENOW, "--user", "u", "--password", "p", "--scopes", "read"],
+            "--scopes",
+        ),
         (["crm", "n", "--crm-type", "SERVICENOW", "--user", "u"], "--instance"),
         ([*_SERVICENOW, "--user", "u"], "--password"),
         (

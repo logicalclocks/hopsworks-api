@@ -4494,6 +4494,7 @@ class TestCRMAuthMethodConnectors:
             "clientSecret": sc.client_secret,
             "apiKey": sc.api_key,
             "channels": sc.channels,
+            "scopes": sc.scopes,
         }
 
     @pytest.mark.parametrize(
@@ -4511,6 +4512,16 @@ class TestCRMAuthMethodConnectors:
             (
                 "ZENDESK",
                 {"subdomain": "acme", "authMethod": "OAUTH_TOKEN", "apiKey": "oauth"},
+            ),
+            (
+                "ZENDESK",
+                {
+                    "subdomain": "acme",
+                    "authMethod": "OAUTH_CLIENT_CREDENTIALS",
+                    "clientId": "hopsworks",
+                    "clientSecret": "s",
+                    "scopes": "tickets:read users:read",
+                },
             ),
             (
                 "SERVICENOW",
