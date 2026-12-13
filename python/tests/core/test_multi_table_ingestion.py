@@ -112,6 +112,143 @@ class TestMultiTableIngestionJob:
         assert "batchSize" not in job.targets[0].to_dict()
         assert job.targets[1].to_dict()["batchSize"] == 999
 
+    def test_a_setting_a_table_names_is_its_own_even_when_it_is_the_library_default(
+        self,
+    ):
+        """An append-only table under a job that merges by default appends, and a table that names nothing inherits."""
+        sc = storage_connector.RedshiftConnector(9, "sc", 7)
+        job = data_source_mod.DataSource(storage_connector=sc).new_ingestion_job(
+            "crm_ingestion", write_mode="MERGE", source_read_workers=4
+        )
+        job._attach_feature_group(
+            _feature_group(1), SinkJobConfiguration(write_mode="APPEND")
+        )
+        job._attach_feature_group(
+            _feature_group(2), SinkJobConfiguration(source_read_workers=1)
+        )
+        job._attach_feature_group(_feature_group(3), SinkJobConfiguration())
+        job._attach_feature_group(
+            _feature_group(4), SinkJobConfiguration(write_mode=None)
+        )
+
+        appends, one_reader, bare, unset = (t.to_dict() for t in job.targets)
+        assert appends["writeMode"] == "APPEND" and "sourceReadWorkers" not in appends
+        assert one_reader["sourceReadWorkers"] == 1 and "writeMode" not in one_reader
+        assert bare == {"featuregroupId": 3, "enabled": True}
+        assert unset == {"featuregroupId": 4, "enabled": True}
+
+    def test_a_setting_assigned_later_counts_as_named_and_none_clears_it(self):
+        sc = storage_connector.RedshiftConnector(9, "sc", 7)
+        job = data_source_mod.DataSource(storage_connector=sc).new_ingestion_job(
+            "crm_ingestion", write_mode="MERGE", source_read_workers=4
+        )
+        assigned = SinkJobConfiguration()
+        assigned.write_mode = "APPEND"
+        assigned.source_read_workers = 1
+        cleared = SinkJobConfiguration(write_mode="MERGE", source_read_workers=8)
+        cleared.write_mode = None
+        cleared.source_read_workers = None
+        loading = SinkJobConfiguration()
+        # Filled in after it is assigned, as a single-table job allows: it is read when used.
+        loading.loading_config = given = {}
+        given["loadingStrategy"] = "INCREMENTAL_ID"
+        given["incrementalLoadingConfig"] = {"sourceCursorField": "id"}
+        # The library default, which only its being assigned tells from no choice.
+        full = SinkJobConfiguration()
+        full.loading_config = {"loadingStrategy": "FULL_LOAD"}
+        job._attach_feature_group(_feature_group(1), assigned)
+        job._attach_feature_group(_feature_group(2), cleared)
+        job._attach_feature_group(_feature_group(3), loading)
+        job._attach_feature_group(_feature_group(4), full)
+
+        named, inherits, loads, reloads = (t.to_dict() for t in job.targets)
+        assert reloads["loadingConfig"]["loadingStrategy"] == "FULL_LOAD"
+        assert (named["writeMode"], named["sourceReadWorkers"]) == ("APPEND", 1)
+        assert inherits == {"featuregroupId": 2, "enabled": True}
+        assert set(loads) == {"featuregroupId", "enabled", "loadingConfig"}
+        assert loads["loadingConfig"]["loadingStrategy"] == "INCREMENTAL_ID"
+        assert loads["loadingConfig"]["incrementalLoadingConfig"] == {
+            "sourceCursorField": "id",
+            "initialValue": None,
+        }
+        assert loading.to_dict()["loadingConfig"] is given
+
+    def test_add_target_takes_a_tables_settings_as_keywords(self):
+        job = _builder()
+        group = _feature_group(1)
+        group.sink_job_conf = SinkJobConfiguration(write_mode="APPEND")
+
+        job.add_target(group)
+        assert job.targets[0].to_dict() == {"featuregroupId": 1, "enabled": True}
+
+        job.add_target(group, write_mode="APPEND")
+        assert job.targets[0].to_dict()["writeMode"] == "APPEND"
+
+    def test_a_refused_write_mode_leaves_the_table_inheriting(self):
+        job = _builder()
+        conf = SinkJobConfiguration()
+        with pytest.raises(ValueError, match="Invalid write_mode"):
+            conf.write_mode = "UPSERT"
+        with pytest.raises(TypeError):
+            conf.write_mode = 7
+        job._attach_feature_group(_feature_group(1), conf)
+
+        assert job.targets[0].to_dict() == {"featuregroupId": 1, "enabled": True}
+
+    def test_a_cleared_loading_config_reads_back_and_a_whole_dict_names_all(self):
+        cleared = SinkJobConfiguration(
+            loading_config={
+                "loadingStrategy": "INCREMENTAL_ID",
+                "incrementalLoadingConfig": {
+                    "sourceCursorField": "id",
+                    "initialValue": "0",
+                },
+            }
+        )
+        job = _builder()
+        job._attach_feature_group(_feature_group(1), cleared)
+        loading = job.targets[0].to_dict()["loadingConfig"]
+        assert loading["incrementalLoadingConfig"] == {
+            "sourceCursorField": "id",
+            "initialValue": "0",
+        }
+
+        cleared.loading_config = None
+        read_back = SinkJobConfiguration.from_response_json(cleared.to_dict())
+        job._attach_feature_group(_feature_group(2), cleared)
+        assert job.targets[1].to_dict() == {"featuregroupId": 2, "enabled": True}
+
+        # A dict made by to_dict() states every setting, so each becomes the table's own.
+        job._attach_feature_group(_feature_group(3), read_back)
+        whole = job.targets[2].to_dict()
+        assert whole["writeMode"] == "APPEND" and whole["sourceReadWorkers"] == 1
+        assert "loadingConfig" not in whole
+
+        with pytest.raises(AttributeError):
+            SinkJobConfiguration.from_response_json({"loadingConfig": []})
+
+    def test_a_config_given_as_a_dict_names_only_its_keys(self):
+        job = _builder()
+        job._attach_feature_group(
+            _feature_group(1),
+            SinkJobConfiguration.from_response_json({"writeMode": "APPEND"}),
+        )
+        job._attach_feature_group(
+            _feature_group(2),
+            SinkJobConfiguration.from_response_json({"batchSize": 5}),
+        )
+
+        assert job.targets[0].to_dict() == {
+            "featuregroupId": 1,
+            "enabled": True,
+            "writeMode": "APPEND",
+        }
+        assert job.targets[1].to_dict() == {
+            "featuregroupId": 2,
+            "enabled": True,
+            "batchSize": 5,
+        }
+
     def test_attach_feature_group_keeps_file_columns(self):
         job = _builder()
         job._attach_feature_group(
