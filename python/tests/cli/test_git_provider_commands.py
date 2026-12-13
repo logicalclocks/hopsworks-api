@@ -144,3 +144,52 @@ def test_delete_says_what_is_missing(registry):
     result = CliRunner().invoke(cli, ["git", "provider", "delete"])
     assert result.exit_code == 1
     assert "No GitHub token registered for github.com." in result.output
+
+
+def test_set_from_gh_registers_the_github_clis_login(registry, monkeypatch):
+    from hopsworks.cli import github_host
+
+    _, writes, _ = registry
+    monkeypatch.setattr(
+        github_host, "gh_credential", lambda host: ("octo", "gho_secret")
+    )
+    result = CliRunner().invoke(cli, ["git", "provider", "set", "--from-gh"])
+    assert result.exit_code == 0, result.output
+    assert writes == [("GitHub", "octo", "gho_secret", "github.com")]
+    assert "gho_secret" not in result.output
+    assert "username octo" in result.output
+
+
+def test_set_from_gh_leaves_a_registered_provider_alone(registry, monkeypatch):
+    from hopsworks.cli import github_host
+
+    providers, writes, _ = registry
+    providers.append(_provider("GitHub", "jim", "github.com"))
+    asked = mock.Mock(return_value=("octo", "gho_secret"))
+    monkeypatch.setattr(github_host, "gh_credential", asked)
+    result = CliRunner().invoke(cli, ["git", "provider", "set", "--from-gh"])
+    assert result.exit_code == 0, result.output
+    assert writes == []
+    asked.assert_not_called()
+
+
+def test_set_from_gh_without_a_gh_login_registers_nothing(registry, monkeypatch):
+    from hopsworks.cli import github_host
+
+    _, writes, _ = registry
+    monkeypatch.setattr(github_host, "gh_credential", lambda host: None)
+    result = CliRunner().invoke(cli, ["git", "provider", "set", "--from-gh"])
+    assert result.exit_code == 1
+    assert "github-login" in result.output
+    assert writes == []
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [["--username", "jim"], ["--token", "t"], ["--provider", "gitlab"]],
+)
+def test_set_from_gh_takes_no_username_token_or_other_provider(registry, extra):
+    _, writes, _ = registry
+    result = CliRunner().invoke(cli, ["git", "provider", "set", "--from-gh", *extra])
+    assert result.exit_code == 2
+    assert writes == []

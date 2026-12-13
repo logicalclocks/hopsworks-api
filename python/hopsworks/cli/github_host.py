@@ -361,6 +361,34 @@ def gh_login(name: str) -> bool:
     return done is not None and done.returncode == 0 and bool(done.stdout.strip())
 
 
+def gh_credential(name: str) -> tuple[str, str] | None:
+    """The login name and token of the login `gh` has of its own for the host `name`: the one `gh auth login` made.
+
+    A token `gh` is given in the environment is not its login, and is not used.
+
+    Args:
+        name: The host.
+
+    Returns:
+        The login name and token; None when `gh` has no login for the host, or the host did not say whose it is.
+    """
+    given = (
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_ENTERPRISE_TOKEN",
+        "GITHUB_ENTERPRISE_TOKEN",
+    )
+    env = {k: v for k, v in os.environ.items() if k not in given}
+    name = name.lower()
+    token = _run(["gh", "auth", "token", "--hostname", name], env=env)
+    if token is None or token.returncode != 0 or not token.stdout.strip():
+        return None
+    login = _run(["gh", "api", "--hostname", name, "user", "--jq", ".login"], env=env)
+    if login is None or login.returncode != 0 or not login.stdout.strip():
+        return None
+    return login.stdout.strip(), token.stdout.strip()
+
+
 def _run(
     cmd: list[str], stdin: str | None = None, env: dict[str, str] | None = None
 ) -> subprocess.CompletedProcess | None:

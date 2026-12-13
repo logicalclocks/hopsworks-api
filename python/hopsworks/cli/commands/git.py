@@ -180,7 +180,8 @@ def list_cmd(ctx: click.Context) -> None:
     help="github, gitlab or bitbucket.",
 )
 @click.option(
-    "--username", prompt="Git username", help="Your username on the provider."
+    "--username",
+    help="Your username on the provider; prompted for when not given.",
 )
 @click.option(
     "--token",
@@ -196,14 +197,21 @@ def list_cmd(ctx: click.Context) -> None:
     is_flag=True,
     help="Replace a token already registered for this provider and host.",
 )
+@click.option(
+    "--from-gh",
+    is_flag=True,
+    help="Register the GitHub CLI's login (`gh auth login`) for the host: its "
+    "account and token, with no prompt. GitHub only.",
+)
 @click.pass_context
 def set_cmd(
     ctx: click.Context,
     provider: str,
-    username: str,
+    username: str | None,
     token: str | None,
     host: str | None,
     force: bool,
+    from_gh: bool,
 ) -> None:
     """Register a personal access token for a Git provider.
 
@@ -217,9 +225,16 @@ def set_cmd(
         token: The personal access token; prompted for when absent.
         host: Provider host, defaulting to the cluster's GitHub host for GitHub, else the provider's public host.
         force: Replace an existing registration.
+        from_gh: Register the GitHub CLI's own login for the host instead of a given username and token.
     """
     label = canonical_provider(provider)
     host = (host or cluster_host(label)).strip()
+    if from_gh and (label != "GitHub" or username or token):
+        raise click.UsageError(
+            "--from-gh registers the GitHub CLI's login: it is for GitHub, without --username or --token."
+        )
+    if not from_gh and not username:
+        username = click.prompt("Git username")
     session.get_project(ctx)
     existing = find_provider(label, host)
     if existing and not force:
@@ -242,6 +257,16 @@ def set_cmd(
             existing.username,
         )
         return
+    if from_gh:
+        from hopsworks.cli import github_host
+
+        login = github_host.gh_credential(host)
+        if login is None:
+            raise click.ClickException(
+                f"The GitHub CLI has no login for {host} to register: log in with "
+                "`gh auth login` (`github-login` in a Hopsworks terminal) first."
+            )
+        username, token = login
     if not token:
         token = click.prompt(f"{label} personal access token", hide_input=True)
     register_provider(label, username, token, host)

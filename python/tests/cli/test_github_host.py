@@ -412,3 +412,40 @@ def test_token_login_asks_the_host_whose_the_token_is(tmp_path, monkeypatch):
 
     monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", down)
     assert github_host.token_login("github.com", "tok") is None
+
+
+def test_gh_credential_is_the_login_and_token_of_ghs_own_login(monkeypatch):
+    envs = []
+
+    def run(cmd, stdin=None, env=None):
+        envs.append(env)
+        if cmd[:3] == ["gh", "auth", "token"]:
+            return subprocess.CompletedProcess(cmd, 0, "gho_secret\n", "")
+        assert cmd == [
+            "gh",
+            "api",
+            "--hostname",
+            "github.com",
+            "user",
+            "--jq",
+            ".login",
+        ]
+        return subprocess.CompletedProcess(cmd, 0, "octo\n", "")
+
+    monkeypatch.setenv("GH_TOKEN", "from-the-build")
+    monkeypatch.setattr(github_host, "_run", run)
+    assert github_host.gh_credential("GitHub.com") == ("octo", "gho_secret")
+    assert all("GH_TOKEN" not in env for env in envs)
+
+
+def test_gh_credential_is_none_without_a_login_or_an_account(monkeypatch):
+    answers = {"token": (1, ""), "api": (0, "octo\n")}
+
+    def run(cmd, stdin=None, env=None):
+        code, out = answers["token" if cmd[1] == "auth" else "api"]
+        return subprocess.CompletedProcess(cmd, code, out, "")
+
+    monkeypatch.setattr(github_host, "_run", run)
+    assert github_host.gh_credential("github.com") is None
+    answers.update(token=(0, "gho_secret\n"), api=(1, ""))
+    assert github_host.gh_credential("github.com") is None
