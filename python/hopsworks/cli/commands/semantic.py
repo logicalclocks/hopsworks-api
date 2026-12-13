@@ -2451,7 +2451,7 @@ def _account_login(host: str, account: str | None) -> tuple[str, str]:
         # What stands in the way of the credential held here, which a Terminal may yet replace with the account's.
         if (
             held is None
-            or held[0] != provider.username
+            or not _same_account(held[0], provider.username)
             or (saved and not hmac.compare_digest(held[1], saved))
         ):
             where = "This terminal" if mounted else "~/.git-credentials"
@@ -2580,11 +2580,11 @@ def _check_clone_token(
 
     The user name of the account's provider says whose the token is supposed to be, not that it is the token init checked.
     With the account's token, the one init acts with must still be the account's: replaced meanwhile, the repository would be created with the earlier one.
-    With the GitHub CLI's login, Hopsworks clones with the account's own token, which GitHub must accept as the owner's.
+    With the GitHub CLI's login, Hopsworks clones with the account's own token, which GitHub must accept as the owner's, and, where GitHub lists its scopes, as one that reads private repositories.
     A backend that does not say the token leaves nothing to compare, and nothing is checked.
 
     Raises:
-        click.ClickException: When the account's token was replaced, GitHub does not accept it, or it is another account's.
+        click.ClickException: When the account's token was replaced, GitHub does not accept it, it is another account's, or it cannot read private repositories.
     """
     saved = getattr(provider, "_token", None)
     if not isinstance(saved, str) or not saved:
@@ -2599,7 +2599,7 @@ def _check_clone_token(
         return
     if hmac.compare_digest(cli_token, saved):
         return
-    state, who, _ = github_host.token_check(host, saved)
+    state, who, scopes = github_host.token_check(host, saved)
     if state == "unreachable":
         raise click.ClickException(
             f"{host} could not be reached to check the GitHub token saved in your Hopsworks "
@@ -2614,6 +2614,17 @@ def _check_clone_token(
         )
     if not _same_account(who, owner):
         raise click.ClickException(_other_provider(host, who, owner))
+    # Where GitHub lists what the token may do: private repositories take the whole `repo` scope.
+    # A token it lists nothing for (a fine-grained one) cannot be told, and is let through.
+    if scopes is not None and "repo" not in scopes:
+        has = ", ".join(sorted(scopes)) or "no scopes"
+        raise click.ClickException(
+            f"The GitHub token saved in your Hopsworks account for {host} (username "
+            f"{provider.username}) cannot read private repositories (it has {has}, not repo), so "
+            "Hopsworks could not clone the private repository init creates, and none is created. "
+            "Replace the token under Account settings > Git providers, or run `hops git provider "
+            "login`, and run init again."
+        )
 
 
 def _other_provider(host: str, saved_as: str | None, owner: str) -> str:

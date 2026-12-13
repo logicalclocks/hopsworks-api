@@ -1930,6 +1930,59 @@ class TestInitInANewRepository:
         assert not shell.ran("gh", "repo", "create")
         sl.create_project.assert_not_called()
 
+    def test_a_cli_login_creates_nothing_the_accounts_token_may_not_clone(
+        self, sl, datasets, feature_groups, git_api, providers, account, mocker
+    ):
+        # The owner's token, and GitHub accepts it: for public repositories only.
+        account.checks["ghp_saved"] = ("ok", "octo", {"public_repo", "read:org"})
+        providers.find.return_value = SimpleNamespace(
+            username="octo", _token="ghp_saved"
+        )
+        shell = FakeShell()
+        mocker.patch.object(semantic, "_sh", shell)
+
+        result = _run("sales", "--from-fg", "orders", "--repo", "new", "--yes")
+
+        assert result.exit_code == 1
+        assert "cannot read private repositories" in result.output
+        assert "public_repo, read:org" in result.output
+        assert "ghp_saved" not in result.output
+        assert not shell.ran("gh", "repo", "create")
+        sl.create_project.assert_not_called()
+
+    @pytest.mark.parametrize("scopes", [{"repo"}, None])
+    def test_a_cli_login_creates_with_an_accounts_token_that_may_or_does_not_say(
+        self, sl, datasets, feature_groups, git_api, providers, account, mocker, scopes
+    ):
+        account.checks["ghp_saved"] = ("ok", "octo", scopes)
+        providers.find.return_value = SimpleNamespace(
+            username="octo", _token="ghp_saved"
+        )
+        shell = FakeShell()
+        mocker.patch.object(semantic, "_sh", shell)
+
+        result = _run("sales", "--from-fg", "orders", "--repo", "new", "--yes")
+
+        assert result.exit_code == 0, result.output
+        assert shell.ran("gh", "repo", "create")
+
+    def test_the_accounts_user_name_in_another_case_is_the_same_account(
+        self, sl, datasets, feature_groups, git_api, providers, account, mocker
+    ):
+        # Saved as Octo in Account settings, octo in the credential file: one token, one account.
+        account.credential = ("octo", "ghp_same")
+        account.checks["ghp_same"] = ("ok", "octo", None)
+        providers.find.return_value = SimpleNamespace(
+            username="Octo", _token="ghp_same"
+        )
+        shell = FakeShell(logged_in=False)
+        mocker.patch.object(semantic, "_sh", shell)
+
+        result = _run("sales", "--from-fg", "orders", "--repo", "new", "--yes")
+
+        assert result.exit_code == 0, result.output
+        assert shell.ran("gh", "repo", "create")
+
     def test_a_cli_login_creates_when_the_accounts_token_is_the_owners(
         self, sl, datasets, feature_groups, git_api, providers, account, mocker
     ):
