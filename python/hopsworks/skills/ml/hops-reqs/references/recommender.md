@@ -24,6 +24,12 @@ the system (`src/<slug_pkg>/`, and `app/` for the storefront), set `DEPLOYMENT`
 in `app/app.py` to the deployment's name, and change nothing else: the code is
 tested as it is.
 
+## Build order
+
+The environments take the longest, about nine minutes for the two, and need only the slug and `requirements.txt`.
+Start their chain as the build starts, before `reqs` (**The environments**), then go on: the training jobs need the features job and `<slug>-jobs-env`, of which the environment finishes last, and the deployment needs `<slug>-inference-env`.
+While a job or an environment is still running, do what does not need it: the unit tests, the lint, the benchmark's record.
+
 ## data: the H&M files
 
 Nothing is generated or uploaded: the files are public at
@@ -49,17 +55,25 @@ once the job has run.
 `hm_features.py` needs only polars, numpy and the Hopsworks client, which
 `python-feature-pipeline` ships, so the features job runs there and starts at once.
 The two training jobs and the deployment need the CPU build of torch and CatBoost:
-right after submitting the features job, clone their environments in one background
-chain, one after the other, which finishes while that job runs.
+clone their environments in one background chain, one after the other, the jobs'
+first since the training jobs need it first.
 
 ```bash
+L=${HOPSFS_USER_HOME_DIR:-$HOME}/Logs/factory/<slug>; mkdir -p "$L"
+( export HOPSWORKS_CERT_FOLDER=$(mktemp -d)
+  hops env clone <slug>-jobs-env --from python-feature-pipeline \
+    && hops env install <slug>-jobs-env -f requirements.txt; echo $? > "$L/env-jobs.exit"
+  hops env clone <slug>-inference-env --from minimal-inference-pipeline \
+    && hops env install <slug>-inference-env -f requirements.txt; echo $? > "$L/env-inference.exit" ) > "$L/envs.log" 2>&1 &
 hops job deploy <slug>-features src/<slug_pkg>/hm_features.py --env python-feature-pipeline \
   --args "--system <slug> --customers 5000 --synthetic 30" --run
-( export HOPSWORKS_CERT_FOLDER=$(mktemp -d) \
-  && hops env clone <slug>-jobs-env --from python-feature-pipeline \
-  && hops env install <slug>-jobs-env -f requirements.txt \
-  && hops env clone <slug>-inference-env --from minimal-inference-pipeline \
-  && hops env install <slug>-inference-env -f requirements.txt ) > <log dir>/envs.log 2>&1 &
+```
+
+An environment's `.exit` file is the sign that it is ready: `0` is installed, another number failed and `envs.log` says why, and no file means it is still installing.
+`cat "$L"/env-*.exit` reads them without waiting; to wait with nothing else to do, block on the file, for under ten minutes a call, and never on a search for the `hops env` process, which finds the shell that runs the search:
+
+```bash
+timeout 540 sh -c 'until [ -s "$0" ]; do sleep 5; done' "$L/env-jobs.exit"; cat "$L/env-jobs.exit"
 ```
 
 `requirements.txt` is `recommender/requirements.txt`, copied into the system:
@@ -112,6 +126,37 @@ hops deployment create ranking_model --name <alnum slug> --script src/<slug_pkg>
 hops deployment start <alnum slug>
 hops deployment predict <alnum slug> --data '{"instances": [{"customer_id": "<an id from customers>", "k": 12}]}'
 ```
+
+A new deployment runs one replica and grows on load, and one replica misses the example's p99 at 10 qps (864 ms measured against 500), so the first benchmark fails and the deployment is resized only after it.
+Give it two fixed replicas as soon as it is Running and before the benchmark, which `requirements.budget.inference.max_replicas` must allow, and record `inference.realtime: {deployment: <alnum slug>, model_version: <ranking model version>, replicas: 2, cores: 2}` with a `decisions` line, before the benchmark's bundle is made: the benchmark reads the deployment's name from it.
+
+```python
+import hopsworks
+
+deployment = hopsworks.login().get_model_serving().get_deployment("<alnum slug>")
+scaling = deployment.scaling_configuration
+scaling.min_instances = 2
+scaling.max_instances = 2
+deployment.scaling_configuration = scaling
+deployment.save(await_update=600)
+```
+
+A deployment that is Starting refuses the change: wait until `hops deployment status <alnum slug>` prints `Running`.
+
+The benchmark is the template's `benchmarks/benchmark_inference.py` with the requests of `benchmark_requests.py`, `{customer_id, k: 12}` over customers drawn from `customers`.
+Record its protocol while the training jobs run, then freeze it at the commit, bundle and run it as the job `<slug>-benchmark`:
+
+```bash
+python set.py 'inference.benchmark={file: benchmarks/benchmark_inference.py, job: <slug>-benchmark, requests: src/<slug_pkg>/benchmark_requests.py, protocol: {load: closed_loop, offered_qps: 10, concurrency: 8, duration_s: 60, warmup_s: 10, timeout_ms: 2000, min_requests: 500, location: in_cluster_job, errors: counted}, params: {duration_s: 60, qps: 10, entities: 500}}'
+C=$(git rev-parse --short HEAD) && python set.py "inference.benchmark.protocol.frozen_at=$C" && git commit -qam "[<slug>] infer: benchmark protocol frozen"
+python bundle.py make bench-1 --with-tests && hops files upload runs/bench-1/bundle.tar.gz Resources/<slug>/runs/bench-1/
+hops job deploy <slug>-benchmark benchmarks/benchmark_inference.py --env <slug>-jobs-env \
+  --args "--bundle Resources/<slug>/runs/bench-1/bundle.tar.gz --record" --run
+```
+
+It runs for about a hundred seconds: wait for it as the `/hops-build` rule on waiting says.
+
+The job fails when the SLA does not hold, and `Resources/<slug>/runs/bench-1/result.json` is the `measured` row either way; a row is written once its execution is known, since one without an `execution` is refused.
 
 The request is `{customer_id, k, recent}`, `recent` the page's clicks and
 purchases, newest first; the reply is `{customer_id, items: [{article_id,

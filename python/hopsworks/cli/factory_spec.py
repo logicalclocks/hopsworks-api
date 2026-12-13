@@ -27,6 +27,7 @@ BUILTINS = (
     "ml-streaming",
     "ml-agent",
     "ml-finetune",
+    "ml-autoresearch",
     "ml-rag",
     "analytics-bronze",
     "analytics-silver",
@@ -64,7 +65,10 @@ FIELD_TYPES = (
     "repository",
     "files",
     "semantic_project",
+    "llm",
 )
+# The sources of a model of the project's LLM gateway an llm field can pick; DEFAULT follows the project default.
+LLM_SOURCES = ("PROJECT", "SHARED", "EXTERNAL")
 NAME = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
 ID = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
 SLUG = re.compile(r"^[a-z][a-z0-9-]*$")
@@ -353,7 +357,7 @@ def _check_field(
             found.append(f"{where} cannot be an account_env inside a list.")
         if "secret" in field and not isinstance(field["secret"], bool):
             found.append(f"{where}.secret must be true or false.")
-    if kind in ("secrets", "files", "semantic_project") and not top:
+    if kind in ("secrets", "files", "semantic_project", "llm") and not top:
         found.append(f"{where} cannot be a {kind} inside a list.")
     if kind == "entry":
         if not change or not top:
@@ -903,7 +907,8 @@ def project_directory(value: Any) -> bool:
 
 def _field_problems(field: dict, value: Any, label: str) -> list[str]:
     kind = field["type"]
-    if _empty(value):
+    # An llm answer is a pick or nothing: an empty string or list is not left out, but wrong.
+    if value is None if kind == "llm" else _empty(value):
         return (
             [f"{label} is required."] if field.get("required") or kind == "slug" else []
         )
@@ -944,6 +949,8 @@ def _field_problems(field: dict, value: Any, label: str) -> list[str]:
         ]
     if kind == "repository":
         return repository_problems(value, label)
+    if kind == "llm":
+        return llm_pick_problems(value, label)
     if kind == "secrets":
         return secrets_problems(value, label)
     if kind == "files":
@@ -966,6 +973,131 @@ def _field_problems(field: dict, value: Any, label: str) -> list[str]:
                 )
         return found
     return []
+
+
+def llm_pick_problems(value: Any, label: str) -> list[str]:
+    """What is wrong with the answer of an llm field, one line each.
+
+    The answer is exactly `{"source": "DEFAULT"}` for the project default model, or
+    `{"source": "PROJECT" | "SHARED" | "EXTERNAL", "id": <text>}` for a model of the
+    project's LLM gateway, as `ModelServing.get_llm_models` lists it.
+
+    Args:
+        value: The answer.
+        label: The field's label.
+
+    Returns:
+        The problems.
+    """
+    wrong = [
+        f"{label} must be {{source: DEFAULT}}, or {{source, id}} with source one of {', '.join(LLM_SOURCES)}."
+    ]
+    if not isinstance(value, dict):
+        return wrong
+    if value == {"source": "DEFAULT"}:
+        return []
+    if set(value) != {"source", "id"} or value["source"] not in LLM_SOURCES:
+        return wrong
+    if not isinstance(value["id"], str) or not value["id"].strip():
+        return [f"{label} must name a model: its id is empty."]
+    return []
+
+
+def llm_choices(models: dict) -> list[dict]:
+    """The models an llm field offers: those of the project's LLM gateway that serve the chat API.
+
+    Args:
+        models: What `ModelServing.get_llm_models` returned.
+
+    Returns:
+        The models, as that list holds them.
+    """
+    return [m for m in models.get("models") or [] if (m.get("apis") or {}).get("chat")]
+
+
+def llm_start(models: dict) -> dict:
+    """The pick an llm field starts at, as the Factory page starts it.
+
+    That is the project default when the project can call it, and otherwise the first model the project's LLM gateway offers, a running one before one that is not.
+    With neither it stays the project default, whose check says where an LLM is configured.
+
+    Args:
+        models: What `ModelServing.get_llm_models` returned.
+
+    Returns:
+        The pick, as `llm_pick_problems` accepts it.
+    """
+    default = {"source": "DEFAULT"}
+    if not models.get("available") or llm_problem(default, models) is None:
+        return default
+    choices = llm_choices(models)
+    running = [m for m in choices if m.get("status") == "RUNNING"]
+    first = next(iter(running or choices), None)
+    if first is None:
+        return default
+    return {"source": first.get("source"), "id": first.get("id")}
+
+
+def _listed(models: dict, pick: dict) -> dict | None:
+    return next(
+        (
+            m
+            for m in models.get("models") or []
+            if (m.get("source"), m.get("id")) == (pick.get("source"), pick.get("id"))
+        ),
+        None,
+    )
+
+
+def llm_problem(pick: dict, models: dict) -> str | None:
+    """Why the project cannot call the model an llm field picked, or None when it can.
+
+    A model that is stopped, such as a vLLM deployment, can be picked: it is started before the build needs it.
+
+    Args:
+        pick: The answer, as `llm_pick_problems` accepts it.
+        models: What `ModelServing.get_llm_models` returned.
+
+    Returns:
+        The reason, naming who can change it, or None.
+    """
+    if not models.get("available"):
+        return (
+            "The project's LLM gateway is not available"
+            + (f" ({models['reason']})" if models.get("reason") else "")
+            + ": a cluster administrator publishes it, and a Data Owner switches it on "
+            "for the project in the project settings, LLM Gateway."
+        )
+    if pick.get("source") == "DEFAULT":
+        default = models.get("default_model")
+        if not default:
+            return (
+                "The project has no default LLM: pick a model, or have a Data Owner set "
+                "the project default in the project settings, LLM Gateway."
+            )
+        if not models.get("default_routable"):
+            return (
+                f"The project's default LLM, {default.get('id')}, cannot be called now: "
+                "pick another model, or have a Data Owner change the project default."
+            )
+        listed = _listed(models, default)
+        if listed is not None and not (listed.get("apis") or {}).get("chat"):
+            return (
+                f"The project's default LLM, {default.get('id')}, does not serve the chat API: "
+                "pick another model, or have a Data Owner change the project default."
+            )
+        return None
+    listed = _listed(models, pick)
+    if listed is not None:
+        if not (listed.get("apis") or {}).get("chat"):
+            return (
+                f"The LLM {pick['id']} does not serve the chat API: pick another model."
+            )
+        return None
+    return (
+        f"The LLM {pick['id']} is not one of the project's models on its LLM gateway: "
+        "pick another, or have a Data Owner add a provider in the project settings, LLM Gateway."
+    )
 
 
 def answer_problems(

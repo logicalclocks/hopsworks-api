@@ -123,8 +123,12 @@ upserts each card's current 60-minute tumbling window into
 `card_window_aggregates` online. Submit the stream before the streaming job,
 which waits up to three minutes for the feature group the stream creates. The
 streaming job keeps its state in 4 shuffle partitions, fixed when its
-checkpoint is first written. Record the pipelines and the two running jobs in
-`features`.
+checkpoint is first written. Record the three pipelines in `features.pipelines`
+as system-yaml.md shows, each feature group it writes as `writes: {feature_group,
+version}`: the batch pipeline writes `card_daily_features` and
+`card_spending_baselines`, the transaction stream `card_authorisations_live`,
+and the streaming job `card_window_aggregates`, each pipeline with its `job`. The
+system's delete finds the feature groups it made there, and nowhere else.
 
 ## train
 

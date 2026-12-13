@@ -1656,6 +1656,45 @@ def _await_serving(sp: SemanticProject, build_id: int) -> int:
     return served
 
 
+def _test_metrics(
+    sp: SemanticProject, metrics: list[str], group_by: list[str] | None
+) -> dict[str, dict[str, Any]]:
+    """Run `metrics` on the query engine, and say for each whether it ran.
+
+    They run together in one query, which reads each feature group once. When that
+    query fails, each metric runs on its own, to name the ones that fail and why.
+    """
+    if not metrics:
+        return {}
+
+    def query(asked: list[str]) -> int:
+        return len(
+            sp.query(
+                asked,
+                group_by=group_by,
+                limit=1,
+                dataframe_type="python",
+                read_cache=False,
+            )
+        )
+
+    if len(metrics) > 1:
+        with contextlib.suppress(SemanticLayerException):
+            rows = query(metrics)
+            return {m: {"metric": m, "status": "PASS", "rows": rows} for m in metrics}
+    ran = {}
+    for metric in metrics:
+        try:
+            ran[metric] = {"metric": metric, "status": "PASS", "rows": query([metric])}
+        except SemanticLayerException as exc:
+            ran[metric] = {
+                "metric": metric,
+                "status": "FAIL",
+                "error": exc.error_msg or str(exc),
+            }
+    return ran
+
+
 @semantic_group.command("test")
 @click.argument("name")
 @click.option(
@@ -1677,10 +1716,12 @@ def test_cmd(
 
     A compile checks the definitions against the feature groups; running each metric's
     SQL as you also catches what only the query engine sees, such as a type it cannot
-    aggregate or a feature group you cannot read. Each metric runs ungrouped, so it reads
-    its whole feature groups once: narrow it with --metrics on large data. A metric that
-    requires metric_time, such as a cumulative metric with a window or a derived metric
-    with an offset, runs grouped by metric_time at its default grain instead.
+    aggregate or a feature group you cannot read. The metrics run together in one query,
+    ungrouped, so each of their feature groups is read whole, once: narrow it with
+    --metrics on large data. The metrics that require metric_time, such as a cumulative
+    metric with a window or a derived metric with an offset, run in a second query,
+    grouped by metric_time at its default grain. When one of the two queries fails, its
+    metrics run one by one, so the table names each metric that fails and why.
     The metrics run on the build just compiled, so the command exits 1 when that build does not answer queries: a PINNED project before its promote, or a gateway still serving the previous build.
     --no-compile tests the build that answers queries now.
 
@@ -1727,22 +1768,9 @@ def test_cmd(
         )
         ctx.exit(1)
     by_time = {m.name for m in defined if m.requires_metric_time}
-    results = []
-    for metric in names:
-        group_by = ["metric_time"] if metric in by_time else None
-        try:
-            rows = sp.query(
-                [metric],
-                group_by=group_by,
-                limit=1,
-                dataframe_type="python",
-                read_cache=False,
-            )
-            results.append({"metric": metric, "status": "PASS", "rows": len(rows)})
-        except SemanticLayerException as exc:
-            results.append(
-                {"metric": metric, "status": "FAIL", "error": exc.error_msg or str(exc)}
-            )
+    ran = _test_metrics(sp, [n for n in names if n not in by_time], None)
+    ran.update(_test_metrics(sp, [n for n in names if n in by_time], ["metric_time"]))
+    results = [ran[name] for name in names]
     failed = [r for r in results if r["status"] == "FAIL"]
     if output.JSON_MODE:
         output.print_json(results)

@@ -4,7 +4,7 @@
 Run as the job `<slug>-register-kumo` in `<slug>-jobs-env`:
 
     hops job deploy <slug>-register-kumo src/<slug_pkg>/register_kumo.py \
-        --env <slug>-jobs-env --run --wait
+        --env <slug>-jobs-env --args "--system <slug>" --run --wait
 
 Nothing is trained. Kumo Tabular is an in-context learner: each request carries a
 small labelled table, the context, with the rows to classify, so one checkpoint
@@ -54,6 +54,9 @@ def download(directory: Path, revision: str) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Register the Kumo Tabular classifier.")
     parser.add_argument("--name", default="kumo_tabular")
+    # Every asset's description starts with the system's slug, which is how deleting the
+    # system with its assets tells its own from another's.
+    parser.add_argument("--system", default="run-example", help="the system's slug")
     parser.add_argument("--revision", default=REVISION)
     args = parser.parse_args(argv)
 
@@ -68,7 +71,8 @@ def main(argv: list[str] | None = None) -> int:
         download(directory, args.revision)
         model = registry.torch.create_model(
             name=args.name,
-            description=f"NVIDIA Kumo Tabular ({SIZE}) in-context classifier, {REPO}@{args.revision}",
+            description=f"{args.system}: NVIDIA Kumo Tabular ({SIZE}) in-context classifier, "
+            f"{REPO}@{args.revision}",
         )
         model.save(str(directory))
     print(f"{args.name}: registered {REPO}@{args.revision}")

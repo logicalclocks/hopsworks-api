@@ -35,6 +35,7 @@ into bucket folders:
 - [hops-fv](ml/hops-fv/SKILL.md) — feature views, training data, online vectors.
 - [hops-transformations](ml/hops-transformations/SKILL.md) — built-in/custom/on-demand transforms + transformation store.
 - [hops-train](ml/hops-train/SKILL.md) — train + register a model.
+- [hops-autoresearch](ml/hops-autoresearch/SKILL.md): Auto Research on a training pipeline; read-only agents propose and fix changes to train.py, a frozen evaluator scores them, and a loop keeps or discards each under budgets.
 - [hops-batch-inference](ml/hops-batch-inference/SKILL.md) — batch scoring + prediction logging.
 - [hops-online-inference](ml/hops-online-inference/SKILL.md) — KServe model deployment.
 - [hops-monitoring](ml/hops-monitoring/SKILL.md) — statistics, drift monitoring, validation, alerts.

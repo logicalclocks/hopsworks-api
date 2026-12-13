@@ -39,27 +39,29 @@ the system with its assets deletes only the assets whose description names it.
 
 ## The environments
 
+The jobs run in stock environments, so nothing waits for a clone before `data`:
+`pandas-training-pipeline` ships XGBoost 3.2.0, scikit-learn and matplotlib for
+the generator and training, and `torch-training-pipeline` ships huggingface_hub
+for the Kumo download (an inference environment cannot run a job). Only the app has an environment of its own, needed at
+`app`: start it as the build starts, in the background with its own
+`HOPSWORKS_CERT_FOLDER`, and go on with `data` and `train` while it installs.
+
 ```bash
-hops env clone <slug>-jobs-env --from pandas-training-pipeline          # data, training, Kumo registration
-hops env install <slug>-jobs-env -f leasing/requirements.txt
 ( export HOPSWORKS_CERT_FOLDER=$(mktemp -d) \
   && hops env clone <slug>-app-env --from torch-inference-pipeline \
-  && hops env install <slug>-app-env -f leasing/app-requirements.txt ) > <log dir>/envs.log 2>&1 &
+  && hops env install <slug>-app-env -f leasing/app-requirements.txt; echo $? > <log dir>/env-app.exit ) > <log dir>/envs.log 2>&1 &
 ```
 
-`pandas-training-pipeline` ships XGBoost 3.2.0, scikit-learn and matplotlib;
-`requirements.txt` adds huggingface_hub for the Kumo download. The app's
-environment, needed only at `app`, is built in the background while the jobs
-run, with its own `HOPSWORKS_CERT_FOLDER`: `torch-inference-pipeline` ships
-torch, FastAPI and uvicorn, and `app-requirements.txt` adds XGBoost at the
-version training used, scikit-learn for its classifier wrapper, and NVIDIA's
+`torch-inference-pipeline` ships torch, FastAPI and uvicorn, and
+`app-requirements.txt` adds XGBoost at the version training used (the stock
+training environment's), scikit-learn for its classifier wrapper, and NVIDIA's
 structured-data-models (`KumoTabular`), which is not on PyPI, at a pinned commit.
 
 ## data: the history
 
 ```bash
 P=hdfs:///Projects/<project>/<system dir>/leasing
-hops job deploy <slug>-data $P/generate_data.py --env <slug>-jobs-env --args "--system <slug>" --run --wait
+hops job deploy <slug>-data $P/generate_data.py --env pandas-training-pipeline --args "--system <slug>" --run --wait
 ```
 
 Every customer has a hidden risk that no table shows: it lowers their credit
@@ -84,13 +86,14 @@ with a `decisions` line: the features are the feature view's transformations.
 ## train: the feature view, XGBoost and Kumo Tabular
 
 ```bash
-hops job deploy <slug>-register-kumo $P/register_kumo.py --env <slug>-jobs-env --args "--system <slug>" --run --wait
-hops job deploy <slug>-train $P/train.py --env <slug>-jobs-env --args "--system <slug>" --run --wait
+hops job deploy <slug>-register-kumo $P/register_kumo.py --env torch-training-pipeline --args "--system <slug>" --run
+hops job deploy <slug>-train $P/train.py --env pandas-training-pipeline --args "--system <slug>" --run --wait
 ```
 
 `register_kumo.py` downloads `medium/classifier.pt` of `nvidia/Kumo-Tabular`
 (246 MB) with its README and LICENSE at a pinned revision and registers
-`kumo_tabular_medium`; a second run finds the revision registered. The weights
+`kumo_tabular_medium`; a second run finds the revision registered. It runs while
+`train.py` does: wait for both (`hops job history <slug>-register-kumo`) before `app`. The weights
 are under the OpenMDW 1.1 license: say so in the report.
 
 `train.py` creates `leasing_decisions` on its first run: each order with its

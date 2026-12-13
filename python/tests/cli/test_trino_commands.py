@@ -10,6 +10,7 @@ from click.testing import CliRunner
 from hopsworks.cli.commands import trino
 from hopsworks.cli.main import cli
 from hopsworks_common.core.trino_api import TrinoApi
+from trino.exceptions import Http503Error, TrinoUserError
 
 
 class _Cursor:
@@ -223,6 +224,27 @@ def test_sql_json_preserves_array_types_and_nulls_across_pages(trino_api, monkey
         },
         {"ids": None, "scores": [[None]], "chunks": [""], "vector": None},
     ]
+
+
+@pytest.mark.parametrize(
+    ("error", "shown"),
+    [
+        (
+            TrinoUserError(
+                {"errorName": "SYNTAX_ERROR", "message": "line 1:8: no such thing"}
+            ),
+            "Error: SYNTAX_ERROR: line 1:8: no such thing\n",
+        ),
+        (Http503Error("busy"), "Error: Query failed: busy\n"),
+    ],
+)
+def test_a_refused_query_is_one_line_not_a_traceback(trino_api, error, shown):
+    cursor = _serve(trino_api)
+    cursor.execute = mock.Mock(side_effect=error)
+    result = CliRunner().invoke(cli, ["trino", "query", "select nothing"])
+    assert result.exit_code == 1 and isinstance(result.exception, SystemExit)
+    assert result.stderr == shown
+    trino_api.connect.return_value.close.assert_called_once()
 
 
 def test_a_close_failure_is_not_fatal(trino_api):

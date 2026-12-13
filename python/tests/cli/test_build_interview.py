@@ -15,8 +15,10 @@ from click.testing import CliRunner
 from hopsworks.cli import session
 from hopsworks.cli.commands import build, mlsystem
 from hopsworks.cli.main import cli
-from hopsworks_common.core import env_var_api, factory_api
+from hopsworks_common.core import factory_api
 from hsfs import feature_group, feature_store
+
+from tests.cli.helpers import llm_models
 
 
 FACTORY = """\
@@ -379,26 +381,15 @@ def test_a_listed_latency_and_throughput_are_recorded(
     }
 
 
-def _account(monkeypatch, names=(), error=None):
-    api = mock.Mock(spec=env_var_api.EnvVarsApi)
-    variables = []
-    for name in names:
-        variable = mock.Mock()
-        variable.name = name
-        variables.append(variable)
-    api.get_env_vars.return_value = variables
-    if error:
-        api.get_env_vars.side_effect = error
-    monkeypatch.setattr(env_var_api, "EnvVarsApi", lambda: api)
-    return api
-
-
-def test_an_agent_uses_the_llm_already_in_the_account(tmp_path, cluster, monkeypatch):
-    api = _account(monkeypatch, ["LLM_URL", "LLM_API_KEY"])
-    typed = ["none", "y", "y", ""]
+def test_an_agent_interview_picks_a_model_of_the_llm_gateway(
+    tmp_path, cluster, monkeypatch
+):
+    monkeypatch.setattr(build, "llm_models", lambda ctx: llm_models())
+    # No sources, an app, the project default model, where the code goes.
+    typed = ["none", "y", "", ""]
     result = _interview(tmp_path, typed, slug="helper", system_type="agent")
     assert result.exit_code == 0, result.output
-    api.set_env_var.assert_not_called()
+    assert "openai/gpt-5.4" in result.output
     doc = _doc(tmp_path, "helper")
     assert "data_sources" not in doc["requirements"]
     assert doc["app"] == {"wanted": True, "kind": "chat", "status": "pending"}
@@ -407,31 +398,38 @@ def test_an_agent_uses_the_llm_already_in_the_account(tmp_path, cluster, monkeyp
     }
     assert doc["inference"] == {
         "mode": "agent",
-        "agent": {
-            "llm": {
-                "endpoint_env": "LLM_URL",
-                "api_key_env": "LLM_API_KEY",
-                "model_env": "LLM_MODEL",
-            }
-        },
+        "agent": {"llm": {"source": "DEFAULT"}},
         "status": "pending",
     }
 
 
-def test_an_agent_without_readable_account_variables_names_what_to_set(
+def test_a_model_the_project_cannot_call_is_asked_again(tmp_path, cluster, monkeypatch):
+    models = llm_models(default_routable=False)
+    monkeypatch.setattr(build, "llm_models", lambda ctx: models)
+    # The unroutable default first, then gpt-5.4.
+    typed = ["none", "n", "1", "2", ""]
+    result = _interview(tmp_path, typed, slug="helper", system_type="agent")
+    assert result.exit_code == 0, result.output
+    assert "openai/gpt-5.4, cannot be called now" in result.output
+    assert _doc(tmp_path, "helper")["inference"]["agent"]["llm"] == {
+        "source": "EXTERNAL",
+        "id": "openai/gpt-5.4",
+    }
+
+
+def test_an_agent_interview_stops_when_the_models_cannot_be_listed(
     tmp_path, cluster, monkeypatch
 ):
-    _account(monkeypatch, error=ConnectionError("cluster unreachable"))
-    result = _interview(tmp_path, ["none", "n", ""], slug="helper", system_type="agent")
-    assert result.exit_code == 0, result.output
-    assert (
-        "Could not read your account environment variables (cluster unreachable)"
-        in (result.output)
+    project = session.get_project(None)
+    project.get_model_serving.return_value.get_llm_models.side_effect = ConnectionError(
+        "cluster unreachable"
     )
-    assert "set LLM_URL, LLM_API_KEY and LLM_MODEL" in result.output
-    doc = _doc(tmp_path, "helper")
-    assert doc["app"]["status"] == "skipped"
-    assert doc["inference"]["agent"]["llm"]["api_key_env"] == "LLM_API_KEY"
+    result = _interview(tmp_path, ["none", "n"], slug="helper", system_type="agent")
+    assert result.exit_code != 0
+    assert (
+        "Could not list the models of the project's LLM gateway: cluster unreachable"
+        in result.output
+    )
 
 
 def test_a_system_whose_requirements_are_met_goes_straight_to_the_build(

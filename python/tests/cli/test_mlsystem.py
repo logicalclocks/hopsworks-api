@@ -45,11 +45,20 @@ SYSTEMS = [
 ]
 
 
+def _nothing_listed() -> dict:
+    """The job and environment listings of a project with neither, which a delete's plan reads for the system's name patterns."""
+    return {
+        "get_job_api": lambda: SimpleNamespace(get_jobs=list),
+        "get_environment_api": lambda: SimpleNamespace(get_environments=list),
+    }
+
+
 @pytest.fixture
 def logged_in(monkeypatch):
     from hopsworks.cli import teardown
 
-    monkeypatch.setattr(session, "get_project", lambda ctx: mock.Mock(name="churndemo"))
+    project = mock.Mock(name="churndemo", **_nothing_listed())
+    monkeypatch.setattr(session, "get_project", lambda ctx: project)
     monkeypatch.setattr(teardown, "require_data_owner", lambda project: None)
 
 
@@ -157,6 +166,7 @@ def test_the_inventory_takes_what_the_system_created_downstream_first():
         "feature group billing (every other version churn-example made)",
         "data source acme_snowflake",
         "environment churn-example-train-env",
+        "environments churn-example-*-env (any not named above)",
         "directory Resources/churn-example",
     ]
     # Read, shared or pre-existing: never deleted.
@@ -240,6 +250,7 @@ def test_the_inventory_of_an_ingestion_keeps_the_data_sources_it_reused():
         "feature group crm_customers v1",
         "feature group crm_customers (every other version crm-ingestion made)",
         "data source crm",
+        "environments crm-ingestion-*-env (any not named above)",
         "directory Resources/crm-ingestion",
     ]
 
@@ -995,6 +1006,7 @@ def test_the_inventory_takes_an_ontology_systems_shared_deployments():
         "feature group sales_ontology_*_entity_vectors (every other version sales-ontology made)",
         "feature group sales_ontology_*_entity_alias v1 (if sales-ontology made it)",
         "feature group sales_ontology_*_entity_alias (every other version sales-ontology made)",
+        "environments sales-ontology-*-env (any not named above)",
         "directory Resources/sales-ontology",
         "directory Resources/ontology/sales-ontology",
     ]
@@ -1708,6 +1720,7 @@ def _code_directory(
         name="demo",
         get_semantic_layer_api=lambda: _layer(projects, []),
         get_dataset_api=lambda: datasets,
+        **_nothing_listed(),
     )
     monkeypatch.setattr(session, "get_project", lambda ctx: project)
     monkeypatch.setattr(teardown, "require_data_owner", lambda project: None)
@@ -2095,6 +2108,32 @@ def test_a_catalog_still_being_removed_keeps_its_secret_for_the_next_run(monkeyp
     assert outcome == "gone, with its secret trino_catalog_67_12_connection_password"
 
 
+def test_a_catalog_removed_only_at_trinos_restart_is_not_waited_for(monkeypatch):
+    from hopsworks.cli import teardown
+    from hopsworks_common.core import secret_api
+
+    removed, slept = [], []
+    monkeypatch.setattr(teardown.time, "sleep", slept.append)
+    trino = _catalogs(removed, lookups_until_gone=1000)
+    trino.get_capabilities = lambda: {
+        "dynamicCatalogs": False,
+        "nextScheduledRestart": "2026-12-13T02:00:00.000Z",
+    }
+    monkeypatch.setattr(
+        secret_api.SecretsApi, "get_secret", lambda self, name: _secret(removed, trino)
+    )
+    with pytest.raises(RuntimeError) as stopped:
+        _catalog_deleter(trino).delete(
+            teardown.Asset("catalog", "demo__sales_mysql", record="sales_mysql")
+        )
+
+    assert "only when it restarts, next at 2026-12-13T02:00:00.000Z" in str(
+        stopped.value
+    )
+    assert "run the same delete again" in str(stopped.value)
+    assert removed == ["demo__sales_mysql"] and slept == []
+
+
 def test_the_shared_environment_stays_while_anything_runs_in_it():
     from hopsworks.cli import teardown
 
@@ -2170,6 +2209,30 @@ def test_the_definitions_members_wrote_under_the_root_are_listed(monkeypatch):
         )
         == []
     )
+
+
+def test_an_ontology_systems_chat_agent_goes_with_its_chat_apps_folder():
+    from hopsworks.cli import teardown
+
+    doc = _ontology("sales-ontology")
+    doc["serving"]["deployments"].insert(
+        0,
+        {
+            "deployment": "salesontologyagent",
+            "role": "agent",
+            "chat_app": "salesontologyagent_chat",
+        },
+    )
+
+    assets, kept = teardown.plan(
+        doc, "sales-ontology", {"hr-ontology": _ontology("hr-ontology")}
+    )
+
+    planned = [str(a) for a in assets]
+    # Its name carries the slug, so it needs no description to prove whose it is.
+    assert "deployment salesontologyagent" in planned
+    assert "directory Resources/chat-apps/salesontologyagent_chat" in planned
+    assert not any("salesontologyagent" in line for line in kept)
 
 
 def test_deployments_another_ontology_system_names_are_kept():
@@ -2521,7 +2584,7 @@ def test_parent_teardown_preserves_a_registered_child(
     from hopsworks.cli import teardown
     from hopsworks.cli.commands import mlsystem
 
-    project = SimpleNamespace(name="demo")
+    project = SimpleNamespace(name="demo", **_nothing_listed())
     monkeypatch.setattr(session, "get_project", lambda ctx: project)
     home = tmp_path / "Users" / "tester"
     parent = home / "pipeline"
@@ -2612,6 +2675,7 @@ def test_job_prefix_sweep_keeps_a_job_registered_by_another_layer(
     ]
     project = mock.Mock()
     project.get_job_api.return_value.get_jobs.return_value = jobs
+    project.get_environment_api.return_value.get_environments.return_value = []
     project.get_dataset_api.return_value.exists.return_value = False
     monkeypatch.setattr(session, "get_project", lambda ctx: project)
     done = CliRunner().invoke(
@@ -2642,7 +2706,9 @@ def test_shared_repository_teardown_only_removes_branches_exclusive_to_the_selec
     from hopsworks.cli.commands import mlsystem
 
     monkeypatch.setattr(
-        session, "get_project", lambda ctx: SimpleNamespace(name="demo")
+        session,
+        "get_project",
+        lambda ctx: SimpleNamespace(name="demo", **_nothing_listed()),
     )
     repo = tmp_path / "worktree"
     selected, peer = repo / "crm", repo / "reports"
@@ -2724,7 +2790,9 @@ def test_ml_code_in_its_resources_directory_is_deleted_once(
     entry = {"id": 7, "name": "orders", "pathToCode": "/Projects/demo/Resources/orders"}
     monkeypatch.setenv("HOPSFS_USER_HOME_DIR", str(tmp_path / "Users" / "owner"))
     monkeypatch.setattr(
-        session, "get_project", lambda ctx: SimpleNamespace(name="demo")
+        session,
+        "get_project",
+        lambda ctx: SimpleNamespace(name="demo", **_nothing_listed()),
     )
     monkeypatch.setattr(ml_system_api, "_list", lambda: [entry])
     removed = []
@@ -2774,7 +2842,9 @@ def test_delete_preserves_a_file_under_the_code_directory_read_by_a_peer(
     monkeypatch.setattr(ml_system_api, "_remove", removed)
     monkeypatch.setattr(teardown.Deleter, "delete", removed)
     monkeypatch.setattr(
-        session, "get_project", lambda ctx: SimpleNamespace(name="demo")
+        session,
+        "get_project",
+        lambda ctx: SimpleNamespace(name="demo", **_nothing_listed()),
     )
     result = CliRunner().invoke(
         cli, ["factory", "system", "delete", "orders", "--assets", "--yes"]

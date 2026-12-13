@@ -16,6 +16,7 @@ With `layer.repo.url: local` the code stays in Hopsworks: commit, never push.
 Every bronze table is an offline Delta feature group, written only by this layer's jobs and tagged `analytics_table` with `layer: bronze` and the lifecycle in `system.yaml`.
 The generator writes raw data on purpose: duplicate deliveries, nested JSON, rows that change over time.
 Never clean it here; cleansing is the silver layer's job.
+A generator may also write fact tables, tagged `layer: gold`, with one row per key, for the metrics its semantic layer defines in `dbt/`: metrics are never defined on the raw tables, which count duplicates and every version of a row.
 
 ## Incremental runs
 
