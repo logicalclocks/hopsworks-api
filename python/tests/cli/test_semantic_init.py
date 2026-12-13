@@ -1120,6 +1120,14 @@ class TestInitInANewRepository:
         mocker.patch.object(
             semantic.github_host, "sends_authorization", return_value=False
         )
+        # A clock that only a wait moves: no test waits for real.
+        clock = SimpleNamespace(now=0.0)
+
+        def sleep(seconds):
+            clock.now += seconds
+
+        held.sleep = mocker.patch.object(semantic.time, "sleep", side_effect=sleep)
+        mocker.patch.object(semantic.time, "monotonic", side_effect=lambda: clock.now)
         return held
 
     def test_creates_pushes_registers_the_token_clones_and_registers(
@@ -1704,7 +1712,8 @@ class TestInitInANewRepository:
         def follow(seconds):
             account.credential = ("bob", "ghp_bob")
 
-        sleep = mocker.patch.object(semantic.time, "sleep", side_effect=follow)
+        sleep = account.sleep
+        sleep.side_effect = follow
 
         result = _run("sales", "--from-fg", "orders", "--repo", "new", "--yes")
 
@@ -1816,6 +1825,81 @@ class TestInitInANewRepository:
         assert "ghp_saved" not in result.output
         assert not shell.ran("gh", "repo")
         sl.create_project.assert_not_called()
+
+    def test_a_token_rotated_under_the_same_user_name_is_waited_for(
+        self, sl, datasets, feature_groups, git_api, providers, account, mocker
+    ):
+        # The terminal still holds the revoked token; the replacement is saved under the same user name.
+        account.credential = ("jim", "ghp_revoked")
+        account.checks["ghp_new"] = ("ok", "jim", None)
+        providers.find.return_value = SimpleNamespace(username="jim")
+        shell = FakeShell(logged_in=False)
+        mocker.patch.object(semantic, "_sh", shell)
+
+        def follow(seconds):
+            account.credential = ("jim", "ghp_new")
+
+        account.sleep.side_effect = follow
+
+        result = _run("sales", "--from-fg", "orders", "--repo", "new", "--yes")
+
+        assert result.exit_code == 0, result.output
+        account.sleep.assert_called_once()
+        assert shell.env_of("gh", "repo", "create")["GH_TOKEN"] == "ghp_new"
+
+    def test_a_rejected_token_is_not_waited_for_outside_a_terminal(
+        self, sl, datasets, feature_groups, git_api, providers, account, mocker
+    ):
+        # ~/.git-credentials is written by nobody but the user: nothing will replace it.
+        account.mounted = False
+        account.stored = ("jim", "ghp_revoked")
+        providers.find.return_value = SimpleNamespace(username="jim")
+        shell = FakeShell(logged_in=False)
+        mocker.patch.object(semantic, "_sh", shell)
+
+        result = _run("sales", "--from-fg", "orders", "--repo", "new", "--yes")
+
+        assert result.exit_code == 1
+        assert "did not accept the GitHub token" in result.output
+        account.sleep.assert_not_called()
+
+    def test_the_accounts_provider_removed_while_a_name_was_looked_for_creates_nothing(
+        self, sl, datasets, feature_groups, git_api, providers, account, mocker
+    ):
+        # Init acts with the account's token, whose provider is gone by the time the name is free.
+        account.credential = ("jim", "ghp_saved")
+        account.checks["ghp_saved"] = ("ok", "jim", None)
+        providers.find.side_effect = [SimpleNamespace(username="jim"), None]
+        shell = FakeShell(logged_in=False)
+        mocker.patch.object(semantic, "_sh", shell)
+
+        result = _run(
+            "sales", "--from-fg", "orders", "--repo", "new", "--yes", "--no-save-login"
+        )
+
+        assert result.exit_code == 1
+        assert "was removed from your Hopsworks account meanwhile" in result.output
+        assert not shell.ran("gh", "repo", "create")
+        providers.register.assert_not_called()
+        sl.create_project.assert_not_called()
+
+    def test_the_accounts_provider_replaced_while_a_name_was_looked_for_creates_nothing(
+        self, sl, datasets, feature_groups, git_api, providers, account, mocker
+    ):
+        account.credential = ("jim", "ghp_saved")
+        account.checks["ghp_saved"] = ("ok", "jim", None)
+        providers.find.side_effect = [
+            SimpleNamespace(username="jim"),
+            SimpleNamespace(username="mona"),
+        ]
+        shell = FakeShell(logged_in=False)
+        mocker.patch.object(semantic, "_sh", shell)
+
+        result = _run("sales", "--from-fg", "orders", "--repo", "new", "--yes")
+
+        assert result.exit_code == 1
+        assert "as mona" in result.output
+        assert not shell.ran("gh", "repo", "create")
 
     def test_a_push_git_would_rewrite_creates_nothing(
         self, sl, datasets, feature_groups, git_api, providers, mocker

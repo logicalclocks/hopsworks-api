@@ -496,9 +496,16 @@ def delete_cmd(ctx: click.Context, provider: str, host: str | None) -> None:
     label = canonical_provider(provider)
     host = (host or cluster_host(label)).strip()
     session.get_project(ctx)
-    if not find_provider(label, host):
+    found = find_provider(label, host)
+    if not found:
         raise click.ClickException(f"No {label} token registered for {host}.")
-    git_provider_api.GitProviderApi()._delete_provider(label, host)
+    # Under the host as it is registered: a backend that names the secrets after it may tell its case apart.
+    git_provider_api.GitProviderApi()._delete_provider(label, found.host or host)
+    if find_provider(label, host):
+        raise click.ClickException(
+            f"The {label} token for {host} is still registered: remove it under Account "
+            "settings > Git providers."
+        )
     if output.JSON_MODE:
         output.print_json({"provider": label, "host": host, "deleted": True})
         return

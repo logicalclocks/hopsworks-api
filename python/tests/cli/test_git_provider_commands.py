@@ -34,7 +34,13 @@ def registry(authed_config, monkeypatch):
     monkeypatch.setattr(
         GitProviderApi,
         "_delete_provider",
-        lambda self, *args: deletes.append(args),
+        lambda self, *args: (
+            deletes.append(args),
+            providers.__setitem__(
+                slice(None),
+                [p for p in providers if (p.git_provider, p.host) != args],
+            ),
+        ),
     )
     return providers, writes, deletes
 

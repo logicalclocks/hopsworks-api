@@ -16,6 +16,7 @@ class _Provider:
 
 
 class _Api:
+    keeps = False
     """Stand-in for GitProviderApi recording registrations."""
 
     providers: list = []
@@ -32,11 +33,18 @@ class _Api:
 
     def _delete_provider(self, provider, host):
         self.deleted.append((provider, host))
+        if not self.keeps:
+            type(self).providers = [
+                p
+                for p in self.providers
+                if (p.git_provider, p.host) != (provider, host)
+            ]
 
 
 @pytest.fixture
 def api(monkeypatch):
     _Api.providers = []
+    _Api.keeps = False
     _Api.set_calls = []
     _Api.deleted = []
     monkeypatch.setattr(git_cmd.git_provider_api, "GitProviderApi", _Api)
@@ -100,3 +108,22 @@ def test_list_prints_registered_providers(api):
     result = CliRunner().invoke(git_cmd.git_group, ["provider", "list"])
     assert result.exit_code == 0, result.output
     assert "GitLab" in result.output and "gitlab.com" in result.output
+
+
+def test_delete_names_the_host_as_it_is_registered(api):
+    # An older backend names the secrets after the host as it was typed, and tells its case apart.
+    api.providers.append(_Provider("GitHub", "jim", "GitHub.com"))
+    result = CliRunner().invoke(
+        git_cmd.git_group, ["provider", "delete", "--host", "github.com"]
+    )
+    assert result.exit_code == 0, result.output
+    assert api.deleted == [("GitHub", "GitHub.com")]
+
+
+def test_delete_fails_when_the_provider_is_still_registered(api):
+    api.providers.append(_Provider("GitHub", "jim", "github.com"))
+    api.keeps = True
+    result = CliRunner().invoke(git_cmd.git_group, ["provider", "delete"])
+    assert result.exit_code == 1
+    assert "still registered" in result.output
+    assert "Removed" not in result.output

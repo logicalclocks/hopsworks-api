@@ -2419,7 +2419,7 @@ def _account_login(host: str, account: str | None) -> tuple[str, str]:
     """The GitHub login and token of the Git provider the account has now for ``host``.
 
     The token held here is used only while it is the account's current provider's.
-    A Terminal follows a provider saved or replaced in Account settings after a minute or two, which is waited for.
+    A Terminal follows a provider saved or replaced in Account settings after a minute or two, which is waited for: also when GitHub rejects the token held here, or says it is another account's, since a token replaced under the same user name arrives the same way.
     A provider removed there leaves a token here that is the account's no longer, and is not used.
     GitHub is then asked whose the token is: it must be the account the provider is saved as, and ``account`` when one is given, so the repository is created under the account the user was shown.
 
@@ -2435,50 +2435,59 @@ def _account_login(host: str, account: str | None) -> tuple[str, str]:
             f"Your Hopsworks account has no GitHub token for {host}. {_LOG_IN}"
         )
     mounted, held = _held_credential(host)
-
-    def current() -> bool:
-        return held is not None and held[0] == provider.username
-
-    if mounted and not current():
-        output.info(
-            "Waiting for this terminal to follow the GitHub token saved in your Hopsworks account (username %s).",
-            provider.username,
-        )
-        deadline = time.monotonic() + _ACCOUNT_TOKEN_WAIT_SECONDS
-        while not current() and time.monotonic() < deadline:
-            time.sleep(5)
-            _, held = _held_credential(host)
     follows = (
         "A running terminal follows Account settings > Git providers within a few minutes: run init again."
         if mounted
         else "Log in with `gh auth login` and run init again."
     )
-    if not current():
-        where = "This terminal" if mounted else "~/.git-credentials"
-        raise click.ClickException(
-            f"{where} does not hold the GitHub token your Hopsworks account has now for {host} "
-            f"(username {provider.username}), so no repository is created. {follows}"
-        )
-    state, owner, _ = github_host.token_check(host, held[1])
-    if state == "unreachable":
-        raise click.ClickException(
-            f"{host} could not be reached to check the GitHub token saved in your Hopsworks "
-            "account, so no repository is created. Run init again."
-        )
-    if state != "ok":
-        raise click.ClickException(
-            f"{host} did not accept the GitHub token saved in your Hopsworks account (username "
-            f"{provider.username}). Replace the token under Account settings > Git providers, or "
-            "log in with `gh auth login` (`github-login` in a Hopsworks terminal), and run init again."
-        )
-    if not _same_account(owner, provider.username):
-        # Also a token replaced by another account's under the same user name, which the terminal has yet to follow.
-        raise click.ClickException(
-            f"The GitHub token held here for {host} is {owner}'s, but your Hopsworks account's "
-            f"GitHub provider is saved as {provider.username}, so no repository is created. "
-            f"Save the token under the user name {owner} in Account settings > Git providers. "
-            + (follows if mounted else "")
-        )
+    deadline = time.monotonic() + _ACCOUNT_TOKEN_WAIT_SECONDS
+    told = False
+    while True:
+        # What stands in the way of the credential held here, which a Terminal may yet replace with the account's.
+        if held is None or held[0] != provider.username:
+            where = "This terminal" if mounted else "~/.git-credentials"
+            problem = (
+                f"{where} does not hold the GitHub token your Hopsworks account has now for {host} "
+                f"(username {provider.username}), so no repository is created. {follows}"
+            )
+        else:
+            state, owner, _ = github_host.token_check(host, held[1])
+            if state == "unreachable":
+                raise click.ClickException(
+                    f"{host} could not be reached to check the GitHub token saved in your Hopsworks "
+                    "account, so no repository is created. Run init again."
+                )
+            if state != "ok":
+                # Also a token that was replaced under the same user name, which the terminal has yet to follow.
+                problem = (
+                    f"{host} did not accept the GitHub token saved in your Hopsworks account (username "
+                    f"{provider.username}). Replace the token under Account settings > Git providers, or "
+                    "log in with `gh auth login` (`github-login` in a Hopsworks terminal), and run init again."
+                )
+            elif not _same_account(owner, provider.username):
+                problem = (
+                    f"The GitHub token held here for {host} is {owner}'s, but your Hopsworks account's "
+                    f"GitHub provider is saved as {provider.username}, so no repository is created. "
+                    f"Save the token under the user name {owner} in Account settings > Git providers. "
+                    + (follows if mounted else "")
+                )
+            else:
+                break
+        if not mounted:
+            raise click.ClickException(problem)
+        if not told:
+            output.info(
+                "Waiting for this terminal to follow the GitHub token saved in your Hopsworks account (username %s).",
+                provider.username,
+            )
+            told = True
+        # The user name alone does not say the token is current: one replaced under the same name arrives the same way.
+        was = held
+        while held == was and time.monotonic() < deadline:
+            time.sleep(5)
+            _, held = _held_credential(host)
+        if held == was:
+            raise click.ClickException(problem)
     if account and not _same_account(owner, account):
         raise click.ClickException(
             f"The GitHub token saved in your Hopsworks account for {host} is {owner}'s, not "
@@ -2600,10 +2609,18 @@ def _new_repo(
     )
     url = f"https://{host}/{owner}/{repo}.git"
     # Only a login made with the GitHub CLI is registered: the account's token is the provider already.
-    # Read again: looking for a free name takes a while, and a provider saved meanwhile is the one Hopsworks clones with.
-    provider = git_cmd.find_provider("GitHub", host) if cli_token is not None else None
+    # Read again, whichever login init acts with: looking for a free name takes a while, and Hopsworks clones with the provider there is by then.
+    provider = git_cmd.find_provider("GitHub", host)
     if provider is not None and not _same_account(provider.username, owner):
         raise click.ClickException(_other_provider(host, provider.username, owner))
+    if provider is None and cli_token is None:
+        # The token init acts with was the account's, and is no longer: Hopsworks would have nothing to clone with.
+        raise click.ClickException(
+            f"The GitHub token for {host} was removed from your Hopsworks account meanwhile, and "
+            "Hopsworks clones a private repository with it, so no repository is created. "
+            "Run `hops git provider login`, or save a token under Account settings > Git "
+            "providers, and run init again."
+        )
     register = cli_token is not None and provider is None
     if register:
         # The rule of every login saved for the whole account, checked before anything is created.
