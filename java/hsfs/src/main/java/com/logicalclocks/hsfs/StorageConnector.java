@@ -340,12 +340,22 @@ public abstract class StorageConnector {
     @Getter @Setter
     protected List<Option> sfOptions;
 
+    // OAuth client credentials through Snowflake External OAuth: Hopsworks keeps the client secret and mints tokens.
+    @Getter @Setter
+    protected String tokenUrl;
+
+    @Getter @Setter
+    protected String clientId;
+
+    @Getter @Setter
+    protected String scope;
+
     public String account() {
       return this.url.replace("https://", "").replace(".snowflakecomputing.com", "");
     }
 
     @Override
-    public Map<String, String> sparkOptions(DataSource dataSource) {
+    public Map<String, String> sparkOptions(DataSource dataSource) throws IOException, FeatureStoreException {
       String databaseName = dataSource == null ? this.database : dataSource.getDatabase();
       String schemaName = dataSource == null ? schema : dataSource.getGroup();
 
@@ -356,6 +366,9 @@ public abstract class StorageConnector {
       options.put(Constants.SNOWFLAKE_USER, user);
       if (!Strings.isNullOrEmpty(password)) {
         options.put(Constants.SNOWFLAKE_PWD, password);
+      } else if (!Strings.isNullOrEmpty(clientId)) {
+        options.put(Constants.SNOWFLAKE_AUTH, "oauth");
+        options.put(Constants.SNOWFLAKE_TOKEN, storageConnectorApi.getSnowflakeBearer(getFeaturestoreId(), getName()));
       } else {
         options.put(Constants.SNOWFLAKE_AUTH, "oauth");
         options.put(Constants.SNOWFLAKE_TOKEN, token);

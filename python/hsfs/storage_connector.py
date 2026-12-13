@@ -2160,6 +2160,10 @@ class SnowflakeConnector(StorageConnector):
         sf_options: dict[str, Any] | None = None,
         private_key: str | None = None,
         passphrase: str | None = None,
+        token_url: str | None = None,
+        client_id: str | None = None,
+        client_secret: str | None = None,
+        scope: str | None = None,
         **kwargs,
     ) -> None:
         super().__init__(id, name, description, featurestore_id)
@@ -2177,6 +2181,10 @@ class SnowflakeConnector(StorageConnector):
         self._application = application
         self._private_key = private_key
         self._passphrase = passphrase
+        self._token_url = token_url
+        self._client_id = client_id
+        self._client_secret = client_secret
+        self._scope = scope
 
         self._options = (
             {opt["name"]: opt["value"] for opt in sf_options} if sf_options else {}
@@ -2267,6 +2275,30 @@ class SnowflakeConnector(StorageConnector):
         return self._passphrase
 
     @public
+    @property
+    def token_url(self) -> str | None:
+        """Token endpoint of the identity provider, for OAuth client credentials through Snowflake External OAuth."""
+        return self._token_url
+
+    @public
+    @property
+    def client_id(self) -> str | None:
+        """Client ID of the OAuth client, for OAuth client credentials."""
+        return self._client_id
+
+    @public
+    @property
+    def client_secret(self) -> str | None:
+        """Client secret set on this object to be saved; Hopsworks never returns a stored one."""
+        return self._client_secret
+
+    @public
+    @property
+    def scope(self) -> str | None:
+        """Scope the access token is requested with; `None` means `session:role:<role>`."""
+        return self._scope
+
+    @public
     def snowflake_connector_options(self) -> dict[str, Any] | None:
         """Alias for `connector_options`.
 
@@ -2291,6 +2323,10 @@ class SnowflakeConnector(StorageConnector):
                 "application": self._application,
                 "privateKey": self._private_key,
                 "passphrase": self._passphrase,
+                "tokenUrl": self._token_url,
+                "clientId": self._client_id,
+                "clientSecret": self._client_secret,
+                "scope": self._scope,
                 "sfOptions": (
                     [{"name": k, "value": v} for k, v in self._options.items()]
                     if self._options
@@ -2328,9 +2364,9 @@ class SnowflakeConnector(StorageConnector):
         }
         if self._password:
             props["password"] = self._password
-        elif self._token:
+        elif self._token or self._client_id:
             props["authenticator"] = "oauth"
-            props["token"] = self._token
+            props["token"] = self._oauth_token()
         elif self._private_key:
             props["private_key"] = self._private_key_der()
         if self._warehouse:
@@ -2342,16 +2378,17 @@ class SnowflakeConnector(StorageConnector):
         return props
 
     def spark_options(self) -> dict[str, Any]:
-        props = self._options
+        # A copy, so credentials never land in the options a later save sends back.
+        props = dict(self._options)
         props["sfURL"] = self._url
         props["sfSchema"] = self._schema
         props["sfDatabase"] = self._database
         props["sfUser"] = self._user
         if self._password:
             props["sfPassword"] = self._password
-        elif self._token:
+        elif self._token or self._client_id:
             props["sfAuthenticator"] = "oauth"
-            props["sfToken"] = self._token
+            props["sfToken"] = self._oauth_token()
         elif self._private_key:
             private_key_content = self._read_private_key()
             if private_key_content:
@@ -2367,6 +2404,15 @@ class SnowflakeConnector(StorageConnector):
             props["dbtable"] = self._table
 
         return props
+
+    def _oauth_token(self) -> str:
+        """The stored OAuth token, or with client credentials a token Hopsworks mints for this read."""
+        if not self._client_id:
+            return self._token
+        bearer = self._storage_connector_api._get_snowflake_bearer(
+            self._featurestore_id, self._name
+        )
+        return bearer["access_token"]
 
     def _load_private_key(self):
         return serialization.load_pem_private_key(
@@ -8300,8 +8346,9 @@ class ConfluenceConnector(StorageConnector):
     """A Confluence Cloud site or Confluence Data Center server, read with a token that stays in Hopsworks.
 
     Confluence Cloud takes the email address of an account and an API token of it: an account's own token, or a scoped token of a service account.
+    It also takes an Atlassian service account's OAuth 2.0 credential, with `auth_method="SERVICE_ACCOUNT_OAUTH"`, a client ID and a client secret: Hopsworks mints an hour-long token from them for every access, and the secret stays in Hopsworks.
     Confluence Data Center 7.9 or later takes a personal access token.
-    The token is write-only: reading the data source back returns `credentials_set` instead, and an update without a token keeps the stored one while the deployment, URL and username stay the same.
+    The token and client secret are write-only: reading the data source back returns `credentials_set` instead, and an update without one keeps the stored one while the deployment, URL, username, method and client ID stay the same.
 
     Mirror spaces into a Delta feature group with [`sync`][hsfs.storage_connector.ConfluenceConnector.sync], which creates a job that runs on demand, hourly or daily.
     Everyone who can read that feature group or the attachments directory reads every page and attachment the token could read, whatever page restrictions apply in Confluence.
@@ -8345,6 +8392,9 @@ class ConfluenceConnector(StorageConnector):
         token: str | None = None,
         cloud_id: str | None = None,
         credentials_set: bool = False,
+        auth_method: str | None = None,
+        client_id: str | None = None,
+        client_secret: str | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(id, name, description, featurestore_id)
@@ -8354,6 +8404,9 @@ class ConfluenceConnector(StorageConnector):
         self._token = token
         self._cloud_id = cloud_id
         self._credentials_set = credentials_set
+        self._auth_method = auth_method
+        self._client_id = client_id
+        self._client_secret = client_secret
 
     @public
     @property
@@ -8385,17 +8438,32 @@ class ConfluenceConnector(StorageConnector):
     @public
     @property
     def credentials_set(self) -> bool:
-        """Whether a token is stored; the token itself is never returned."""
+        """Whether a token or client secret is stored; neither is ever returned."""
         return self._credentials_set
 
     @public
+    @property
+    def auth_method(self) -> str | None:
+        """`API_TOKEN`, the default, or `SERVICE_ACCOUNT_OAUTH` for an Atlassian service account's OAuth 2.0 credential on Cloud."""
+        return self._auth_method
+
+    @public
+    @property
+    def client_id(self) -> str | None:
+        """Client ID of the service account's OAuth 2.0 credential."""
+        return self._client_id
+
+    @public
     def set_credentials(self, token: str) -> None:
-        """Replace the token sent by the next [`save`][hsfs.storage_connector.StorageConnector.save] or [`update`][hsfs.storage_connector.StorageConnector.update].
+        """Replace the token, or with `SERVICE_ACCOUNT_OAUTH` the client secret, sent by the next [`save`][hsfs.storage_connector.StorageConnector.save] or [`update`][hsfs.storage_connector.StorageConnector.update].
 
         Parameters:
-            token: API token for Cloud, or personal access token for Data Center.
+            token: API token for Cloud, personal access token for Data Center, or the service account credential's client secret.
         """
-        self._token = token
+        if self._auth_method == "SERVICE_ACCOUNT_OAUTH":
+            self._client_secret = token
+        else:
+            self._token = token
 
     def to_dict(self) -> dict[str, Any]:
         payload = super().to_dict()
@@ -8406,8 +8474,14 @@ class ConfluenceConnector(StorageConnector):
                 "username": self._username,
             }
         )
+        if self._auth_method:
+            payload["authMethod"] = self._auth_method
+        if self._client_id:
+            payload["clientId"] = self._client_id
         if self._token:
             payload["token"] = self._token
+        if self._client_secret:
+            payload["clientSecret"] = self._client_secret
         return payload
 
     def spark_options(self) -> dict[str, Any]:

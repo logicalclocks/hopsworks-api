@@ -810,6 +810,68 @@ class TestSnowflakeConnector:
 
         assert spark_options["dbtable"] == "test"
 
+    def test_client_credentials_fetch_a_fresh_token_for_every_read(self, mocker):
+        bearer = mocker.patch(
+            "hsfs.core.storage_connector_api.StorageConnectorApi._get_snowflake_bearer",
+            side_effect=[
+                {"access_token": "minted-1", "expires_in_seconds": 3000},
+                {"access_token": "minted-2", "expires_in_seconds": 3000},
+            ],
+        )
+        sc = storage_connector.SnowflakeConnector(
+            id=1,
+            name="sf",
+            featurestore_id=67,
+            url="https://acme.snowflakecomputing.com",
+            user="svc",
+            database="db",
+            schema="public",
+            role="ANALYST",
+            token_url="https://login.example.com/token",
+            client_id="client",
+            sf_options=[{"name": "keep", "value": "me"}],
+        )
+
+        spark_options = sc.spark_options()
+        connector_options = sc.connector_options()
+
+        assert spark_options["sfAuthenticator"] == "oauth"
+        assert spark_options["sfToken"] == "minted-1"
+        assert connector_options["authenticator"] == "oauth"
+        assert connector_options["token"] == "minted-2"
+        bearer.assert_called_with(67, "sf")
+        assert sc.token is None
+        assert sc.options == {"keep": "me"}
+        assert "sfToken" not in str(sc.to_dict()["sfOptions"])
+
+    def test_client_credentials_round_trip_without_the_secret(self, mocker):
+        sc = storage_connector.StorageConnector.from_response_json(
+            {
+                "type": "featurestoreSnowflakeConnectorDTO",
+                "storageConnectorType": "SNOWFLAKE",
+                "id": 1,
+                "name": "sf",
+                "featurestoreId": 67,
+                "url": "https://acme.snowflakecomputing.com",
+                "tokenUrl": "https://login.example.com/token",
+                "clientId": "client",
+                "scope": "session:role:ANALYST",
+            }
+        )
+
+        d = sc.to_dict()
+
+        assert (sc.token_url, sc.client_id, sc.scope, sc.client_secret) == (
+            "https://login.example.com/token",
+            "client",
+            "session:role:ANALYST",
+            None,
+        )
+        assert d["tokenUrl"] == "https://login.example.com/token"
+        assert d["clientId"] == "client"
+        assert d["clientSecret"] is None
+        assert d["token"] is None
+
     def test_from_response_json(self, backend_fixtures):
         # Arrange
         json = backend_fixtures["storage_connector"]["get_snowflake"]["response"]

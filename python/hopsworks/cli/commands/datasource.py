@@ -461,6 +461,18 @@ def connector_create_s3(
 @click.option("--schema", "db_schema", required=True, help="Schema name.")
 @click.option("--warehouse", required=True, help="Warehouse name.")
 @click.option("--role", help="Role to assume.")
+@click.option(
+    "--token-url",
+    help="Token endpoint of the identity provider, for OAuth client credentials through Snowflake External OAuth.",
+)
+@click.option("--client-id", help="OAuth client ID, with --token-url.")
+@_secret_option(
+    "snowflake", "--client-secret", "OAuth client secret, with --token-url."
+)
+@click.option(
+    "--scope",
+    help="Scope the token is requested with, with --token-url; session:role:<role> by default.",
+)
 @click.option("--description", default="", help="Free-form description.")
 @click.pass_context
 def connector_create_snowflake(
@@ -475,6 +487,10 @@ def connector_create_snowflake(
     db_schema: str,
     warehouse: str,
     role: str | None,
+    token_url: str | None,
+    client_id: str | None,
+    client_secret: str | None,
+    scope: str | None,
     description: str,
 ) -> None:
     """Register a Snowflake connector.
@@ -491,13 +507,29 @@ def connector_create_snowflake(
         db_schema: Schema.
         warehouse: Warehouse.
         role: Optional role.
+        token_url: Token endpoint of the identity provider, for OAuth client credentials.
+        client_id: OAuth client ID.
+        client_secret: OAuth client secret.
+        scope: Optional token scope.
         description: Description.
     """
-    if password and private_key:
-        raise click.UsageError("Choose either --password or --private-key.")
+    if sum(bool(m) for m in (password, private_key, token_url)) > 1:
+        raise click.UsageError(
+            "Choose one of --password, --private-key and --token-url."
+        )
     if passphrase and not private_key:
         raise click.UsageError("--passphrase requires --private-key.")
-    if not password and not private_key:
+    if (client_id or client_secret or scope) and not token_url:
+        raise click.UsageError(
+            "--client-id, --client-secret and --scope need --token-url."
+        )
+    if token_url and not (client_id and client_secret):
+        raise click.UsageError("--token-url needs --client-id and --client-secret.")
+    if token_url and not (scope or role):
+        raise click.UsageError(
+            "--token-url needs --scope or --role: Snowflake takes the role from the token's scope."
+        )
+    if not password and not private_key and not token_url:
         if not _interactive():
             raise click.UsageError("Provide --password or --private-key.")
         password = click.prompt("password", hide_input=True)
@@ -516,6 +548,12 @@ def connector_create_snowflake(
         body["privateKey"] = private_key
         if passphrase:
             body["passphrase"] = passphrase
+    elif token_url:
+        body["tokenUrl"] = token_url
+        body["clientId"] = client_id
+        body["clientSecret"] = client_secret
+        if scope:
+            body["scope"] = scope
     else:
         body["password"] = password
     if role:
@@ -892,9 +930,20 @@ def _check_outlook(v: dict[str, Any]) -> str | None:
 def _check_confluence(v: dict[str, Any]) -> str | None:
     if not (v.get(_dest("--url")) or "").lower().startswith("https://"):
         return "--url takes the https:// URL of the Confluence site or server."
+    if v.get("auth_method") == "SERVICE_ACCOUNT_OAUTH":
+        if v["deployment"] != "CLOUD":
+            return "--auth-method SERVICE_ACCOUNT_OAUTH is for --deployment CLOUD."
+        return _needs(
+            v, "--auth-method SERVICE_ACCOUNT_OAUTH", "--client-id", "--client-secret"
+        ) or _refuses(v, "--auth-method SERVICE_ACCOUNT_OAUTH", "--username", "--token")
+    refused = _refuses(v, "--auth-method API_TOKEN", "--client-id", "--client-secret")
+    if refused:
+        return refused
     if v["deployment"] == "CLOUD":
-        return _needs(v, "--deployment CLOUD", "--username")
-    return _refuses(v, "--deployment DATA_CENTER", "--username")
+        return _needs(v, "--deployment CLOUD", "--username", "--token")
+    return _needs(v, "--deployment DATA_CENTER", "--token") or _refuses(
+        v, "--deployment DATA_CENTER", "--username"
+    )
 
 
 def _check_bigquery(v: dict[str, Any]) -> str | None:
@@ -1910,6 +1959,12 @@ _SPECS: dict[str, _Spec] = {
                 required=True,
             ),
             _Opt(
+                "--auth-method",
+                "authMethod",
+                "API_TOKEN (default), or SERVICE_ACCOUNT_OAUTH for an Atlassian service account's OAuth 2.0 credential on Cloud.",
+                choices=("API_TOKEN", "SERVICE_ACCOUNT_OAUTH"),
+            ),
+            _Opt(
                 "--username",
                 "username",
                 "Email address of the Cloud account the API token belongs to; Cloud only.",
@@ -1918,7 +1973,17 @@ _SPECS: dict[str, _Spec] = {
                 "--token",
                 "token",
                 "API token (Cloud) or personal access token (Data Center).",
-                required=True,
+                secret=True,
+            ),
+            _Opt(
+                "--client-id",
+                "clientId",
+                "Client ID of the service account's OAuth 2.0 credential; SERVICE_ACCOUNT_OAUTH only.",
+            ),
+            _Opt(
+                "--client-secret",
+                "clientSecret",
+                "Client secret of the service account's OAuth 2.0 credential; SERVICE_ACCOUNT_OAUTH only.",
                 secret=True,
             ),
         ),

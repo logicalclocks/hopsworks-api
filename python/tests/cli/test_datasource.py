@@ -1569,6 +1569,136 @@ def test_confluence_options_follow_the_deployment(argv, message):
     assert message in _refused(["confluence", "n", *argv, "--token", "t"])
 
 
+def test_confluence_service_account_sends_the_client_credentials():
+    body = _create(
+        [
+            "confluence",
+            "n",
+            "--deployment",
+            "CLOUD",
+            "--url",
+            "https://example.atlassian.net",
+            "--auth-method",
+            "SERVICE_ACCOUNT_OAUTH",
+            "--client-id",
+            "cid",
+        ],
+        env={"HOPSWORKS_DS_CONFLUENCE_CLIENT_SECRET": "cs"},
+    )
+    assert (body["authMethod"], body["clientId"], body["clientSecret"]) == (
+        "SERVICE_ACCOUNT_OAUTH",
+        "cid",
+        "cs",
+    )
+    assert "token" not in body and "username" not in body
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (
+            ["--deployment", "CLOUD", "--client-id", "c", "--client-secret", "s"],
+            "does not take --client-id, --client-secret",
+        ),
+        (
+            ["--deployment", "CLOUD", "--auth-method", "SERVICE_ACCOUNT_OAUTH"],
+            "--auth-method SERVICE_ACCOUNT_OAUTH needs --client-id, --client-secret",
+        ),
+        (
+            [
+                "--deployment",
+                "CLOUD",
+                "--auth-method",
+                "SERVICE_ACCOUNT_OAUTH",
+                "--client-id",
+                "c",
+                "--client-secret",
+                "s",
+                "--username",
+                "u",
+            ],
+            "--auth-method SERVICE_ACCOUNT_OAUTH does not take --username",
+        ),
+        (
+            [
+                "--deployment",
+                "DATA_CENTER",
+                "--auth-method",
+                "SERVICE_ACCOUNT_OAUTH",
+                "--client-id",
+                "c",
+                "--client-secret",
+                "s",
+            ],
+            "is for --deployment CLOUD",
+        ),
+    ],
+)
+def test_confluence_service_account_options(argv, message):
+    url = (
+        "https://wiki.example.com"
+        if "DATA_CENTER" in argv
+        else "https://example.atlassian.net"
+    )
+    assert message in _refused(["confluence", "n", "--url", url, *argv])
+
+
+def test_snowflake_client_credentials_send_the_token_url_and_secret():
+    body = _create(
+        [
+            "snowflake",
+            "s",
+            *_without(_MINIMAL["snowflake"], "--password"),
+            "--token-url",
+            "https://login.example.com/token",
+            "--client-id",
+            "cid",
+            "--client-secret",
+            "cs",
+            "--role",
+            "ANALYST",
+        ]
+    )
+    assert (body["tokenUrl"], body["clientId"], body["clientSecret"]) == (
+        "https://login.example.com/token",
+        "cid",
+        "cs",
+    )
+    assert "password" not in body and "scope" not in body
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        (["--client-id", "c", "--client-secret", "s"], "needs --scope or --role"),
+        (["--client-id", "c", "--role", "R"], "needs --client-id and --client-secret"),
+        (
+            [
+                "--client-id",
+                "c",
+                "--client-secret",
+                "s",
+                "--role",
+                "R",
+                "--password",
+                "p",
+            ],
+            "Choose one of --password, --private-key and --token-url",
+        ),
+    ],
+)
+def test_snowflake_client_credentials_options(extra, message):
+    argv = [
+        "snowflake",
+        "s",
+        *_without(_MINIMAL["snowflake"], "--password"),
+        "--token-url",
+        "https://login.example.com/token",
+        *extra,
+    ]
+    assert message in _refused(argv)
+
+
 def test_spaces_lists_the_confluence_spaces():
     from hsfs.storage_connector import ConfluenceConnector
 
