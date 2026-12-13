@@ -509,6 +509,13 @@ def test_logs_to_stdout_with_a_tail_of_zero_print_no_archived_line(
     assert json.loads(result.stdout) == {"stdout": "", "stderr": ""}
 
 
+def test_logs_refuse_a_negative_tail(executions):
+    # It meant one line of a pod and the whole of a file.
+    result = _invoke("logs", "ingest", "--stdout", "--tail", "-1")
+    assert result.exit_code == 2
+    assert "--tail" in result.output
+
+
 def test_logs_are_of_the_latest_submission_not_the_highest_id(ingest):
     # Ids are not monotonic across database nodes.
     older = _execution(101, submission_time="2026-12-01T10:00:00.000Z")

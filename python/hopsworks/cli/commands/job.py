@@ -627,8 +627,9 @@ def _log_dir(path: str | None) -> str | None:
 )
 @click.option(
     "--tail",
-    type=int,
-    help="With --stdout, print only the last N lines of each stream.",
+    type=click.IntRange(min=0),
+    help="With --stdout, print only the last N lines of each stream. A running "
+    "execution is read from its pod, which gives 1000 lines at most.",
 )
 @click.pass_context
 def job_logs(

@@ -391,6 +391,18 @@ class TestAppApiCreate:
             == "https://hopsworks.example.com/hopsworks-api/pythonapp/demo/dash/"
         )
 
+    def test_public_url_is_on_the_public_host(self, mock_client):
+        # The link given to people without a Hopsworks login (HWORKS-4199).
+        mock_client._base_url = "https://hopsworks.glassfish.service.consul:8182"
+        mock_client._replace_public_host.side_effect = lambda url: url._replace(
+            netloc="hopsworks.example.com"
+        )
+        a = App(name="dash", public_token="t k")
+
+        assert a.public_url == (
+            "https://hopsworks.example.com/hopsworks-api/pythonapp/demo/dash/__public?t=t%20k"
+        )
+
     def test_running_but_not_serving_app_has_no_url(self, mock_client):
         mock_client._base_url = "https://hopsworks.example.com"
         a = App.from_response_json(
@@ -757,7 +769,6 @@ class TestAppGetLogs:
         app._app_api._get_pod_log.return_value = self._pod_log(
             status, message="Unable to read pod logs right now."
         )
-        app._app_api._get_log.side_effect = _rest_api_error(130010)
 
         with pytest.raises(JobExecutionException) as e_info:
             app.get_logs()
@@ -765,9 +776,28 @@ class TestAppGetLogs:
         assert "Unable to read pod logs right now." in str(e_info.value)
 
     def test_app_that_ended_after_its_state_was_read_reads_the_archive(self, app):
+        app._app_api.get_app.side_effect = [
+            App(name="dash", state="RUNNING", execution_id=7),
+            App(name="dash", state="KILLED", execution_id=7),
+        ]
         app._app_api._get_pod_log.return_value = self._pod_log("LOGS_UNAVAILABLE")
 
         assert app.get_logs() == {"stdout": "out file", "stderr": "err file"}
+        app._app_api._get_pod_log.assert_called_once_with("dash", 7)
+        assert app.state == "KILLED"
+
+    def test_unreadable_pod_of_a_running_app_never_reads_the_archive(self, app):
+        # Nor lets a failure of such a read replace the pod's reason.
+        app._app_api._get_pod_log.return_value = self._pod_log(
+            "LOGS_UNAVAILABLE", message="Unable to read pod logs right now."
+        )
+        app._app_api._get_log.side_effect = _rest_api_error(503)
+
+        with pytest.raises(JobExecutionException) as e_info:
+            app.get_logs()
+
+        assert "Unable to read pod logs right now." in str(e_info.value)
+        app._app_api._get_log.assert_not_called()
 
     def test_a_refused_pod_read_of_a_running_app_is_raised(self, app):
         app._app_api._get_pod_log.side_effect = _rest_api_error(403)
@@ -775,8 +805,8 @@ class TestAppGetLogs:
         with pytest.raises(RestAPIError):
             app.get_logs()
 
-    def test_other_errors_of_the_archived_files_are_raised(self, app):
-        app._app_api._get_pod_log.return_value = self._pod_log("LOGS_UNAVAILABLE")
+    def test_errors_of_the_archived_files_are_raised(self, app):
+        self._now(app, "KILLED")
         app._app_api._get_log.side_effect = _rest_api_error(130009)
 
         with pytest.raises(RestAPIError):

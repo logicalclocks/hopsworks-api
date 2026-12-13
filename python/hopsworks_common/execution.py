@@ -82,9 +82,13 @@ class Execution:
         # sends them, so their camelCase keys must survive the decamelization of
         # the rest. The keys of `resources` are names of the job configuration
         # (`resourceConfig`, `spark.executor.memory`), which `Job.run` takes back.
+        # `monitoring` is read by the backend's own keys (`appUrl`).
         files_progress = json_dict.get("filesProgress")
         resources = json_dict.get("resources")
+        monitoring = json_dict.get("monitoring")
         json_decamelized = humps.decamelize(json_dict)
+        if monitoring is not None:
+            json_decamelized["monitoring"] = monitoring
         if files_progress is not None:
             json_decamelized["files_progress"] = files_progress
         if resources is not None:

@@ -24,14 +24,11 @@ import urllib.parse
 import humps
 from hopsworks_apigen import public
 from hopsworks_common import client, usage, util
-from hopsworks_common.client.exceptions import JobExecutionException, RestAPIError
+from hopsworks_common.client.exceptions import JobExecutionException
 from hopsworks_common.core import app_api
 
 
 _logger = logging.getLogger(__name__)
-
-# The backend's refusal to read the archived log files of an execution that has not stopped.
-_EXECUTION_STILL_RUNNING_ERROR_CODE = 130010
 
 SERVING_POLL_INTERVAL = 3.0
 SERVING_TIMEOUT = 600.0
@@ -494,9 +491,9 @@ class App:
         _client = client._get_instance()
         project = urllib.parse.quote(_client._project_name, safe="")
         name = urllib.parse.quote(self._name, safe="")
-        return (
-            _client._base_url.rstrip("/")
-            + "/hopsworks-api/pythonapp/"
+        # On the public host, as `app_url` is: this is the link given to people outside Hopsworks.
+        return util._get_app_proxy_url(
+            "pythonapp/"
             + project
             + "/"
             + name
@@ -746,12 +743,11 @@ class App:
             )
             return {"stdout": "", "stderr": ""}
 
-        try:
-            # The execution may have ended since its state was read.
-            return self._get_archived_logs(execution_id)
-        except RestAPIError as e:
-            if str(e.error_code) != str(_EXECUTION_STILL_RUNNING_ERROR_CODE):
-                raise
+        # The pod cannot be read: the execution may have ended since its state was read.
+        current = self._read_again()
+        self._update_from(current)
+        if current._state in _FINAL_STATES and current._execution_id:
+            return self._get_archived_logs(current._execution_id)
         raise JobExecutionException(
             f"Cannot read the logs of running app {self._name!r} from its pod: "
             f"{pod_log.message or pod_log.status}"
