@@ -19,6 +19,13 @@ HOSTNAME = re.compile(
 TENANT_SUFFIX = ".ghe.com"
 # Where a Hopsworks Terminal has the account's git credentials mounted, one file per provider.
 MOUNT = Path("/srv/hops/git-credentials")
+# The variables `gh` takes a token from instead of the login it has of its own.
+GH_TOKEN_VARS = (
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+)
 
 
 def host() -> str:
@@ -239,8 +246,12 @@ def on_host(url: str, name: str) -> bool:
     )
 
 
-def sends_authorization(url: str) -> bool:
-    """Whether git, run in this directory, sends `url` an `Authorization` header of its own (`http.extraHeader`).
+def sends_authorization(
+    url: str, cwd: Path | str | None = None, env: dict[str, str] | None = None
+) -> bool:
+    """Whether git, run in `cwd` with `env`, sends `url` an `Authorization` header of its own (`http.extraHeader`).
+
+    The directory and the environment are those of the push asked about: a header configured in another repository says nothing of it.
 
     Such a header, as `actions/checkout` configures one, authenticates the push whatever a credential helper answers,
     so the helper's credential does not say who pushes.
@@ -249,11 +260,17 @@ def sends_authorization(url: str) -> bool:
 
     Args:
         url: The HTTPS URL git pushes to.
+        cwd: The directory the push runs in, this one when not given.
+        env: The environment the push runs in, this process's when not given.
 
     Returns:
         True when one is configured, and when git's configuration could not be read.
     """
-    done = _run(["git", "config", "--get-regexp", r"^http\.(.*\.)?extraheader$"])
+    done = _run(
+        ["git", "config", "--get-regexp", r"^http\.(.*\.)?extraheader$"],
+        env=env,
+        cwd=cwd,
+    )
     if done is None or done.returncode not in (0, 1):
         return True
     try:
@@ -341,6 +358,50 @@ def token_login(name: str, token: str) -> str | None:
     return login if isinstance(login, str) and login else None
 
 
+def token_check(name: str, token: str) -> tuple[str, str | None, set[str] | None]:
+    """What the GitHub host `name` says of `token`: whether it accepts it, whose it is, and what it may do.
+
+    The host is asked directly, so the answer is this token's alone, whatever logins `gh` holds.
+
+    Args:
+        name: The host.
+        token: The token.
+
+    Returns:
+        `"ok"` with the login the token authenticates as and its OAuth scopes; `"rejected"` when the host refused the token as a credential (401); `"unreachable"` when the host did not answer, or answered anything else.
+        The scopes are None when the host does not list them (no `X-OAuth-Scopes` header, as for a fine-grained token), so what the token may do cannot be told; an empty set is a token that lists none.
+    """
+    import requests
+
+    def bearer(request: requests.PreparedRequest) -> requests.PreparedRequest:
+        request.headers["Authorization"] = f"Bearer {token}"
+        return request
+
+    try:
+        # As in `token_login`: the token is given as `auth` and no redirect is followed.
+        response = requests.get(
+            f"{api_base(name)}/user",
+            auth=bearer,
+            headers={"Accept": "application/vnd.github+json"},
+            timeout=30,
+            allow_redirects=False,
+        )
+        if response.status_code == 401:
+            return "rejected", None, None
+        login = response.json().get("login") if response.status_code == 200 else None
+    except (requests.RequestException, ValueError, AttributeError):
+        return "unreachable", None, None
+    if not isinstance(login, str) or not login:
+        return "unreachable", None, None
+    listed = response.headers.get("X-OAuth-Scopes")
+    scopes = (
+        None
+        if listed is None
+        else {scope.strip() for scope in listed.split(",") if scope.strip()}
+    )
+    return "ok", login, scopes
+
+
 def gh_login(name: str) -> bool:
     """Whether `gh` has a login of its own for the host `name`, one it does not take from the environment.
 
@@ -350,19 +411,16 @@ def gh_login(name: str) -> bool:
     Returns:
         True when `gh auth login` was run for the host.
     """
-    given = (
-        "GH_TOKEN",
-        "GITHUB_TOKEN",
-        "GH_ENTERPRISE_TOKEN",
-        "GITHUB_ENTERPRISE_TOKEN",
-    )
-    env = {k: v for k, v in os.environ.items() if k not in given}
+    env = {k: v for k, v in os.environ.items() if k not in GH_TOKEN_VARS}
     done = _run(["gh", "auth", "token", "--hostname", name.lower()], env=env)
     return done is not None and done.returncode == 0 and bool(done.stdout.strip())
 
 
 def _run(
-    cmd: list[str], stdin: str | None = None, env: dict[str, str] | None = None
+    cmd: list[str],
+    stdin: str | None = None,
+    env: dict[str, str] | None = None,
+    cwd: Path | str | None = None,
 ) -> subprocess.CompletedProcess | None:
     """Run a git or gh command quietly; None when it is missing or does not answer."""
     try:
@@ -378,6 +436,7 @@ def _run(
             timeout=15,
             check=False,
             env=env,
+            cwd=cwd,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None

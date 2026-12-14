@@ -424,7 +424,9 @@ class TestJob:
 
     def test_run_python_app_waits_for_running(self, mocker, backend_fixtures):
         # Arrange — PYTHON_APP calls _wait_for_running, not _wait_until_finished
-        mocker.patch("hopsworks_common.client._get_instance")
+        mock_client = mocker.patch("hopsworks_common.client._get_instance")
+        mock_client.return_value._base_url = "https://myhost:443"
+        mock_client.return_value._replace_public_host.side_effect = lambda url: url
         mocker.patch("hopsworks_common.execution.Execution.get_url")
         mock_execution_api = mocker.patch(
             "hopsworks_common.core.execution_api.ExecutionApi",
@@ -547,6 +549,7 @@ class TestExecution:
         # Arrange
         mock_client = mocker.patch("hopsworks_common.client._get_instance")
         mock_client.return_value._base_url = "https://myhost:443"
+        mock_client.return_value._replace_public_host.side_effect = lambda url: url
 
         ex = execution.Execution(
             id=1,

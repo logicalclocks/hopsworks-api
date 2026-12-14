@@ -2534,7 +2534,16 @@ class TestMemoryTools:
         app, _ = self._app(tmp_path)
         tools = app.memory_tools("claude-agent-sdk", include=("remember",))
         assert tools[0]["name"] == "remember"
-        assert tools[0]["schema"] == {"key": str, "value": str, "scope": str}
+        # a whole JSON Schema, so `scope`, which has a default, is not required
+        assert tools[0]["schema"] == {
+            "type": "object",
+            "properties": {
+                "key": {"type": "string"},
+                "value": {"type": "string"},
+                "scope": {"type": "string"},
+            },
+            "required": ["key", "value"],
+        }
         result = asyncio.run(tools[0]["fn"]({"key": "genre", "value": "jazz"}))
         assert result == {
             "content": [

@@ -22,6 +22,7 @@ import logging
 import math
 import threading
 import time
+import warnings
 import weakref
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
@@ -776,17 +777,19 @@ class VectorDbClient:
         else:
             raise FeatureStoreException("filter should be of type `Filter` or `Logic`")
 
-    def _get_query_filter(self, filter, col_prefix=None):
+    def _get_query_filter(self, filter, col_prefix=None, phrases=None):
         if not filter:
             return []
+        if phrases is None:
+            phrases = self._phrase_grants(filter)
         if isinstance(filter, Filter):
-            return [self._convert_filter(filter, col_prefix)]
+            return [self._convert_filter(filter, col_prefix, phrases)]
         if isinstance(filter, Logic):
             if filter.type == Logic.SINGLE:
                 return self._get_query_filter(
-                    filter.get_left_filter_or_logic(), col_prefix
+                    filter.get_left_filter_or_logic(), col_prefix, phrases
                 ) or self._get_query_filter(
-                    filter.get_right_filter_or_logic(), col_prefix
+                    filter.get_right_filter_or_logic(), col_prefix, phrases
                 )
             if filter.type == Logic.AND:
                 return [
@@ -794,10 +797,14 @@ class VectorDbClient:
                         "bool": {
                             "must": (
                                 self._get_query_filter(
-                                    filter.get_left_filter_or_logic(), col_prefix
+                                    filter.get_left_filter_or_logic(),
+                                    col_prefix,
+                                    phrases,
                                 )
                                 + self._get_query_filter(
-                                    filter.get_right_filter_or_logic(), col_prefix
+                                    filter.get_right_filter_or_logic(),
+                                    col_prefix,
+                                    phrases,
                                 )
                             )
                         }
@@ -809,10 +816,14 @@ class VectorDbClient:
                         "bool": {
                             "should": (
                                 self._get_query_filter(
-                                    filter.get_left_filter_or_logic(), col_prefix
+                                    filter.get_left_filter_or_logic(),
+                                    col_prefix,
+                                    phrases,
                                 )
                                 + self._get_query_filter(
-                                    filter.get_right_filter_or_logic(), col_prefix
+                                    filter.get_right_filter_or_logic(),
+                                    col_prefix,
+                                    phrases,
                                 )
                             ),
                             "minimum_should_match": 1,
@@ -823,7 +834,7 @@ class VectorDbClient:
 
         raise FeatureStoreException("filter should be of type `Filter` or `Logic`")
 
-    def _convert_filter(self, filter, col_prefix=None):
+    def _convert_filter(self, filter, col_prefix=None, phrases=None):
         condition = filter.condition
         if col_prefix:
             feature_name = col_prefix + filter.feature.name
@@ -837,6 +848,16 @@ class VectorDbClient:
         converted_value = self._convert_filter_value(
             filter.value, feature_type, condition
         )
+
+        if feature_type == "string":
+            text_query = self._convert_string_filter(
+                feature_name,
+                condition,
+                converted_value,
+                by_phrase=phrases is None or id(filter) in phrases,
+            )
+            if text_query is not None:
+                return text_query
 
         if condition == Filter.EQ:
             return {"term": {feature_name: converted_value}}
@@ -854,6 +875,126 @@ class VectorDbClient:
                 "range": {feature_name: {self._filter_map[condition]: converted_value}}
             }
         raise FeatureStoreException("Filter condition not defined.")
+
+    # The subfield holding a string feature's whole value, which the backend maps beside its words.
+    _EXACT_SUBFIELD = "keyword"
+    # Each phrase is a clause of its own, and OpenSearch refuses a query of more than 1024 clauses.
+    _MAX_PHRASES = 256
+
+    def _phrase_grants(self, filter) -> frozenset[int]:
+        """The memberships on string features in `filter`, by `id`, that compare a row without the whole value by phrase.
+
+        OpenSearch counts the clauses of a query together, so one filter has `_MAX_PHRASES` phrases in all.
+        They go to the shortest lists first, and to every list of a length or to none of that length, so that a filter is the same query however its parts are ordered.
+        A list that the filter holds in several places is written out in each of them, so it costs its phrases once per place, whether the places share one `Filter` object or hold equal ones.
+        A list left without them compares such rows by single words, as it did before, which a warning says.
+        """
+        sizes: dict[int, int] = {}
+        places: dict[int, int] = {}
+        pending = [filter]
+        while pending:
+            node = pending.pop()
+            if isinstance(node, Logic):
+                pending += [
+                    node.get_left_filter_or_logic(),
+                    node.get_right_filter_or_logic(),
+                ]
+            elif (
+                isinstance(node, Filter)
+                and node.condition == Filter.IN
+                and node.feature.type.lower() == "string"
+            ):
+                values = self._convert_filter_value(node.value, "string", Filter.IN)
+                values = values if isinstance(values, list) else [values]
+                sizes[id(node)] = len({str(item) for item in values})
+                places[id(node)] = places.get(id(node), 0) + 1
+        granted: set[int] = set()
+        left = self._MAX_PHRASES
+        for size in sorted(set(sizes.values())):
+            same = [node for node, count in sizes.items() if count == size]
+            cost = size * sum(places[node] for node in same)
+            if cost > left:
+                break
+            granted.update(same)
+            left -= cost
+        if len(granted) < len(sizes):
+            warnings.warn(
+                f"The filter holds more than {self._MAX_PHRASES} string values in its `isin` lists. "
+                "Its longest lists compare a row that holds no whole value (a value longer than 256 characters, "
+                "or a string feature mapped before Hopsworks 5.3) by single words, so they do not find such a row "
+                "by a value of several words.",
+                stacklevel=2,
+            )
+        return frozenset(granted)
+
+    def _convert_string_filter(self, feature_name, condition, value, by_phrase=True):
+        """The query for an equality, a membership or a `like` on a string feature; None for another condition.
+
+        OpenSearch holds a string feature as lower-case words, and for rows indexed since the backend maps it, its whole value beside them in a `keyword` subfield.
+        A row with the subfield is compared with the whole value.
+        A row without it, indexed before the subfield existed or longer than the subfield takes, is compared with the words: every word of the value in order for an equality, as `term` on words found no value of several words, and one word for a `like`.
+        A membership compares such a row with a phrase per value when `by_phrase` (`_phrase_grants`), and with single words otherwise, as it did before.
+
+        Raises:
+            hopsworks.client.exceptions.FeatureStoreException: If a value is None, which no string equals.
+        """
+        exact = f"{feature_name}.{self._EXACT_SUBFIELD}"
+
+        def text(item):
+            if item is None:
+                raise FeatureStoreException(
+                    f"A similarity search filter cannot compare the string feature '{feature_name}' with None."
+                )
+            # One spelling for both comparisons: JSON would send `true` where the words hold `True`.
+            return item if isinstance(item, str) else str(item)
+
+        def either(on_whole_value, on_words):
+            return {
+                "bool": {
+                    "should": [
+                        on_whole_value,
+                        {
+                            "bool": {
+                                "must": [on_words],
+                                "must_not": [{"exists": {"field": exact}}],
+                            }
+                        },
+                    ],
+                    "minimum_should_match": 1,
+                }
+            }
+
+        if condition in (Filter.EQ, Filter.NE):
+            value = text(value)
+            equal = either(
+                {"term": {exact: value}}, {"match_phrase": {feature_name: value}}
+            )
+            return equal if condition == Filter.EQ else {"bool": {"must_not": [equal]}}
+        if condition == Filter.IN:
+            values = value if isinstance(value, list) else [value]
+            # A repeated value would spend the allowance without changing the answer.
+            values = list(dict.fromkeys(text(item) for item in values))
+            if not values:
+                # An empty `should` matches every row, and no value is in an empty list.
+                return {"match_none": {}}
+            if not by_phrase:
+                on_words = {"terms": {feature_name: values}}
+            else:
+                on_words = {
+                    "bool": {
+                        "should": [
+                            {"match_phrase": {feature_name: item}} for item in values
+                        ],
+                        "minimum_should_match": 1,
+                    }
+                }
+            return either({"terms": {exact: values}}, on_words)
+        if condition == Filter.LK:
+            pattern = {"value": "*" + text(value) + "*"}
+            return either(
+                {"wildcard": {exact: pattern}}, {"wildcard": {feature_name: pattern}}
+            )
+        return None
 
     def _convert_filter_value(self, value, feature_type, condition):
         """Convert filter value based on feature type for OpenSearch compatibility."""
@@ -1072,9 +1213,17 @@ class VectorDbClient:
                 filter=filter,
             )
             return [
-                [result[f.name] for f in feature_group.columns] for result in results
+                VectorDbClient._row(result, feature_group.columns) for result in results
             ]
         raise FeatureStoreException("Feature group does not have embedding.")
+
+    @staticmethod
+    def _row(result: dict, features) -> list:
+        """The values of a document in the order of the features, None where the document holds none.
+
+        A row written before a feature was appended holds no value for it.
+        """
+        return [result.get(feature.name) for feature in features]
 
     def _count(self, fg, options=None):
         query = {
