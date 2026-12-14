@@ -364,15 +364,6 @@ public abstract class StorageConnector {
       options.put(Constants.SNOWFLAKE_SCHEMA, schemaName);
       options.put(Constants.SNOWFLAKE_DB, databaseName);
       options.put(Constants.SNOWFLAKE_USER, user);
-      if (!Strings.isNullOrEmpty(password)) {
-        options.put(Constants.SNOWFLAKE_PWD, password);
-      } else if (!Strings.isNullOrEmpty(clientId)) {
-        options.put(Constants.SNOWFLAKE_AUTH, "oauth");
-        options.put(Constants.SNOWFLAKE_TOKEN, storageConnectorApi.getSnowflakeBearer(getFeaturestoreId(), getName()));
-      } else {
-        options.put(Constants.SNOWFLAKE_AUTH, "oauth");
-        options.put(Constants.SNOWFLAKE_TOKEN, token);
-      }
       if (!Strings.isNullOrEmpty(warehouse)) {
         options.put(Constants.SNOWFLAKE_WAREHOUSE, warehouse);
       }
@@ -390,6 +381,16 @@ public abstract class StorageConnector {
         Map<String, String> argOptions = sfOptions.stream()
             .collect(Collectors.toMap(Option::getName, Option::getValue));
         options.putAll(argOptions);
+      }
+      // After the stored options, as the Python client does, so none of them replaces the credential.
+      if (!Strings.isNullOrEmpty(password)) {
+        options.put(Constants.SNOWFLAKE_PWD, password);
+      } else if (!Strings.isNullOrEmpty(clientId)) {
+        options.put(Constants.SNOWFLAKE_AUTH, "oauth");
+        options.put(Constants.SNOWFLAKE_TOKEN, storageConnectorApi.getSnowflakeBearer(getFeaturestoreId(), getName()));
+      } else {
+        options.put(Constants.SNOWFLAKE_AUTH, "oauth");
+        options.put(Constants.SNOWFLAKE_TOKEN, token);
       }
       return options;
     }

@@ -48,4 +48,22 @@ class TestSnowflakeConnector {
     assertEquals("minted-1", first.get(Constants.SNOWFLAKE_TOKEN));
     assertEquals("minted-2", second.get(Constants.SNOWFLAKE_TOKEN));
   }
+
+  @Test
+  void testStoredOptionsDoNotReplaceTheMintedToken() throws Exception {
+    SnowflakeConnector connector = new SnowflakeConnector();
+    connector.setName("sf");
+    connector.setFeaturestoreId(67);
+    connector.setClientId("client");
+    connector.setSfOptions(java.util.List.of(new com.logicalclocks.hsfs.metadata.Option(Constants.SNOWFLAKE_TOKEN,
+        "stale"), new com.logicalclocks.hsfs.metadata.Option("keep", "me")));
+    StorageConnectorApi api = Mockito.mock(StorageConnectorApi.class);
+    Mockito.when(api.getSnowflakeBearer(67, "sf")).thenReturn("minted");
+    connector.storageConnectorApi = api;
+
+    Map<String, String> options = connector.sparkOptions(null);
+
+    assertEquals("minted", options.get(Constants.SNOWFLAKE_TOKEN));
+    assertEquals("me", options.get("keep"));
+  }
 }
