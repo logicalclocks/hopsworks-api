@@ -339,7 +339,7 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
     views = [training.get("feature_view")] + list(training.get("feature_views") or [])
     for fv in views:
         if isinstance(fv, dict) and fv.get("name"):
-            add(Asset("feature view", str(fv["name"])))
+            add(Asset("feature view", str(fv["name"]), _version(fv.get("version"))))
     app = doc.get("app") or {}
     if app.get("name") and app.get("wanted") is not False:
         add(Asset("app", str(app["name"])))
@@ -348,6 +348,7 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
     mentioned: set[tuple[str, int | None]] = set()
     for text in _strings(doc):
         mentioned.update((m.group(1), int(m.group(2))) for m in _MENTION.finditer(text))
+    prose = set(mentioned)
     groups: list[Asset] = []
     for path, node in _walk(doc):
         parent = path[-1] if path else None
@@ -361,9 +362,9 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
             add(Asset("job", job["name"]))
         model = node.get("model")
         if isinstance(model, dict) and isinstance(model.get("name"), str):
-            add(Asset("model", model["name"]))
+            add(Asset("model", model["name"], _version(model.get("version"))))
         if path == ("training", "models") and isinstance(node.get("name"), str):
-            add(Asset("model", node["name"]))
+            add(Asset("model", node["name"], _version(node.get("version"))))
         # A model the build downloaded and registered instead of training one.
         pretrained = node.get("pretrained")
         if (
@@ -371,11 +372,11 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
             and isinstance(pretrained, dict)
             and isinstance(pretrained.get("name"), str)
         ):
-            add(Asset("model", pretrained["name"]))
+            add(Asset("model", pretrained["name"], _version(pretrained.get("version"))))
         # A RAG system's embedding model, registered from Hugging Face.
         embedder = node.get("embedding_model")
         if isinstance(embedder, dict) and isinstance(embedder.get("name"), str):
-            add(Asset("model", embedder["name"]))
+            add(Asset("model", embedder["name"], _version(embedder.get("version"))))
         elif isinstance(model, str) and path[:1] == ("training",):
             named = _NAMED_VERSION.match(model)
             if named:
@@ -439,8 +440,16 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
                 # Only environments cloned for this system; a shared base keeps its own name.
                 if name.startswith(f"{slug}-"):
                     add(Asset("environment", name))
+            elif kind in ("model", "feature view"):
+                add(Asset(kind, name, version))
             else:
                 add(Asset(kind, name))
+    # Older ML manifests record the earlier rounds of a model or feature view in prose.
+    for asset in [a for a in found if a.kind in ("model", "feature view")]:
+        if asset.version is not None:
+            for name, version in sorted(prose, reverse=True):
+                if name == asset.name:
+                    add(replace(asset, version=version))
     for path in _pipeline_paths(doc, "writes"):
         add(Asset("directory", path))
     # Jobs follow the <slug>-<purpose> naming; some are named only in prose.
@@ -984,7 +993,7 @@ class Deleter:
         return self._fs
 
     def delete(self, asset: Asset) -> str:
-        """Delete `asset`, stopping or unscheduling it first where that is needed.
+        """Delete `asset`, stopping it first where that is needed.
 
         Args:
             asset: The asset.
@@ -1026,12 +1035,12 @@ class Deleter:
         sweep = asset.kind == "feature group" and asset.version is None
         if found and not mine and not sweep:
             return f"kept {asset}: not created by {asset.owned_by}"
-        stop = {"app": "stop", "job": "unschedule"}.get(asset.kind)
+        # A job's id-checked delete removes its schedule; an unschedule goes by name.
         for item in mine:
-            # A job with no schedule, or an app that is not running, cannot be stopped.
-            if stop:
+            # An app that is not running cannot be stopped.
+            if asset.kind == "app":
                 with contextlib.suppress(Exception):
-                    getattr(item, stop)()
+                    item.stop()
             if asset.kind == "deployment":
                 item.delete(force=True)
             else:
@@ -1203,13 +1212,17 @@ class Deleter:
         return "deleted"
 
     def _model(self, asset: Asset) -> str:
-        return self._each(
-            asset, self.project.get_model_registry().get_models(asset.name) or []
-        )
+        registry = self.project.get_model_registry()
+        if asset.version is not None:
+            return self._each(asset, [registry.get_model(asset.name, asset.version)])
+        return self._each(asset, registry.get_models(asset.name) or [])
 
     def _feature_view(self, asset: Asset) -> str:
         try:
-            views = self.fs.get_feature_views(asset.name) or []
+            if asset.version is not None:
+                views = [self.fs.get_feature_view(asset.name, asset.version)]
+            else:
+                views = self.fs.get_feature_views(asset.name) or []
         except Exception as exc:
             if _missing(exc):
                 return "gone"

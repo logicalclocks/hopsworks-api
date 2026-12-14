@@ -235,7 +235,7 @@ def test_the_inventory_reads_what_a_build_recorded_as_outputs():
         ("deployment", "ragpapers", None, None),
         ("job", "rag-papers-register-embedder", None, None),
         ("job", "rag-papers-*", None, None),
-        ("model", "rag_papers_embedder", None, None),
+        ("model", "rag_papers_embedder", 1, None),
         ("feature group", "rag_papers_chunks", 1, None),
         # A shared base environment keeps its own name, so only the system's clone goes.
         ("environment", "rag-papers-jobs-env", None, None),
@@ -533,6 +533,55 @@ def test_a_lookup_that_finds_nothing_is_gone_and_one_that_fails_raises(
     lookup(project).side_effect = BROKEN
     with pytest.raises(RestAPIError):
         teardown.Deleter(project).delete(asset)
+
+
+@pytest.mark.parametrize(
+    "doc",
+    [
+        {
+            "outputs": [
+                {"kind": "model", "name": "churn_model", "version": 2},
+                {"kind": "feature_view", "name": "churn_fv", "version": 2},
+            ]
+        },
+        {
+            "outputs": {
+                "models": [{"name": "churn_model", "version": 2}],
+                "feature_views": [{"name": "churn_fv", "version": 2}],
+            }
+        },
+        {
+            "training": {
+                "feature_view": {"name": "churn_fv", "version": 2},
+                "model": {"name": "churn_model", "version": 2},
+            }
+        },
+    ],
+    ids=["outputs", "outputs-by-kind", "training"],
+)
+def test_only_the_recorded_version_of_a_model_or_feature_view_is_deleted(project, doc):
+    models = {1: _item(), 2: _item()}
+    views = {1: _item(), 2: _item()}
+    registry = project.get_model_registry.return_value
+    registry.get_models.return_value = list(models.values())
+    registry.get_model.side_effect = lambda name, version: models[version]
+    _fs(project).get_feature_views.return_value = list(views.values())
+    _fs(project).get_feature_view.side_effect = lambda name, version: views[version]
+
+    planned, kept = teardown.plan(doc, "churn", {})
+    deleter = teardown.Deleter(project)
+    for asset in planned:
+        if asset.kind in ("model", "feature view"):
+            assert deleter.delete(asset) == "deleted"
+
+    for versions in (models, views):
+        versions[1].delete.assert_not_called()
+        versions[2].delete.assert_called_once_with()
+    assert kept == []
+    assert [str(a) for a in planned if a.kind in ("model", "feature view")] == [
+        "model churn_model v2",
+        "feature view churn_fv v2",
+    ]
 
 
 def test_feature_views_and_a_versioned_group_are_deleted(project):
@@ -936,6 +985,8 @@ def test_the_plan_reads_the_matches_of_a_pattern_and_the_delete_takes_only_those
     assert deleter.delete(jobs) == "deleted"
     assert deleter.delete(environments).startswith("kept environment recs-scratch-env")
     train.delete.assert_called_once_with()
+    # A schedule is removed by job name, so the replacement's would be the one to go.
+    features.unschedule.assert_not_called()
     late_job.delete.assert_not_called()
     envs["recs-jobs-env"].delete.assert_called_once_with()
     late_env.delete.assert_not_called()

@@ -152,9 +152,11 @@ def test_the_inventory_takes_what_the_system_created_downstream_first():
         "job churn-example-events",
         "job churn-example-features",
         "jobs churn-example-* (any not named above)",
-        "model churn_model",
-        "model churn_research",
-        "feature view churn_fv",
+        "model churn_model v1",
+        "model churn_research v1",
+        "feature view churn_fv v2",
+        # Its earlier round, which the training history records in prose.
+        "feature view churn_fv v1",
         "feature group predictions v1",
         "feature group predictions (every other version churn-example made)",
         "feature group labels v2",
@@ -228,13 +230,13 @@ def test_the_inventory_of_a_recommender_takes_its_views_models_and_embeddings():
         }
     }
     plan = [str(a) for a in teardown.inventory(recs, "recs-example")]
-    assert plan.index("feature view retrieval") < plan.index(
+    assert plan.index("feature view retrieval v1") < plan.index(
         "feature group candidate_embeddings v1"
     )
     assert {
         "model query_model",
         "model ranking_model",
-        "feature view customers",
+        "feature view customers v1",
     } <= set(plan)
 
 
@@ -999,8 +1001,8 @@ def test_the_inventory_takes_an_ontology_systems_shared_deployments():
         "job sales-ontology-resolve",
         "job sales-ontology-translate",
         "jobs sales-ontology-* (any not named above)",
-        "model NVIDIA_Nemotron_3_5_Lightning_30B_A3B_FP8",
-        "model Nemotron_3_5_Embed_1B_BF16",
+        "model NVIDIA_Nemotron_3_5_Lightning_30B_A3B_FP8 v1",
+        "model Nemotron_3_5_Embed_1B_BF16 v1",
         "semantic project sales_ontology_* (if sales-ontology made it)",
         "feature group sales_ontology_*_entity_vectors v1 (if sales-ontology made it)",
         "feature group sales_ontology_*_entity_vectors (every other version sales-ontology made)",
@@ -2244,14 +2246,14 @@ def test_deployments_another_ontology_system_names_are_kept():
         {"hr-ontology": _ontology("hr-ontology")},
     )
     names = {(a.kind, a.name) for a in assets}
-    for key in [
-        ("deployment", "nemotronllm"),
-        ("deployment", "nemotronembed"),
-        ("model", "NVIDIA_Nemotron_3_5_Lightning_30B_A3B_FP8"),
-        ("model", "Nemotron_3_5_Embed_1B_BF16"),
+    for asset in [
+        teardown.Asset("deployment", "nemotronllm"),
+        teardown.Asset("deployment", "nemotronembed"),
+        teardown.Asset("model", "NVIDIA_Nemotron_3_5_Lightning_30B_A3B_FP8", 1),
+        teardown.Asset("model", "Nemotron_3_5_Embed_1B_BF16", 1),
     ]:
-        assert key not in names
-        assert f"kept {key[0]} {key[1]}: hr-ontology names it too" in kept
+        assert (asset.kind, asset.name) not in names
+        assert f"kept {asset}: hr-ontology names it too" in kept
     assert ("app", "sales-ontology") in names
     assert ("feature group", "sales_ontology_*_entity_alias") in names
 
