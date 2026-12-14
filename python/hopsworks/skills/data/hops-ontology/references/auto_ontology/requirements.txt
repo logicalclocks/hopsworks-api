@@ -1,6 +1,6 @@
 # The ontology app for the ontology factory, from the app's branch of this release line: main here, branch-<X>.<Y> on
 # a release line. The environment phase runs in python-agent-pipeline as it is when its image ships the app installed
 # from a branch, and otherwise installs this file, at the commit the branch is at, into a clone of it.
-auto-ontology-server @ git+https://github.com/logicalclocks/ontology-app@main
+auto-ontology-server @ git+https://github.com/logicalclocks/ontology-app@branch-5.3
 # The jobs read the sources through Trino with the hopsworks client's trino extra, which python-agent-pipeline ships.
 trino[sqlalchemy]==0.336.0
