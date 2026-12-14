@@ -9,3 +9,4 @@ FTI stage or data path. The live, canonical list is `hops skills list --bucket p
 - [hops-collaboration](hops-collaboration/SKILL.md) — Manage project members, administer platform users, inspect per-namespace compute cost, and share feature stores/feature groups/features/datasets.
 - [hops-kubectl-debug](hops-kubectl-debug/SKILL.md) — Diagnose failed workloads from namespace-scoped pod state, events, and logs.
 - [hops-factory](hops-factory/SKILL.md) — Create, clone, import, export and delete software factories, and write factory definitions.
+- [hops-able](hops-able/SKILL.md): List and fork Hopsable systems, and sign the CLI in to Hopsable.

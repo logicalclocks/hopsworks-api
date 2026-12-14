@@ -60,6 +60,7 @@ into bucket folders:
 - [hops-collaboration](platform/hops-collaboration/SKILL.md) — project members, platform user admin, per-namespace compute cost, and feature store/dataset sharing.
 - [hops-kubectl-debug](platform/hops-kubectl-debug/SKILL.md) — diagnose failed workloads from namespace-scoped pod state, events, and logs.
 - [hops-factory](platform/hops-factory/SKILL.md) — software factories: definitions, cloning, import and export.
+- [hops-able](platform/hops-able/SKILL.md): list and fork Hopsable systems, and sign the CLI in to Hopsable.
 
 A `SKILL.md` carries what every task using the skill needs; deep dives,
 copy-paste variants and long tables live in the skill's `references/` folder
