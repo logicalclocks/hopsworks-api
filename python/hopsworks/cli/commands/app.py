@@ -26,7 +26,7 @@ from typing import Any
 import click
 from hopsworks.cli import output, session
 from hopsworks.cli.commands.agent import _llm_pick
-from hopsworks_common.client.exceptions import JobExecutionException
+from hopsworks_common.client.exceptions import JobExecutionException, RestAPIError
 
 
 @click.group("app")
@@ -314,6 +314,11 @@ def app_logs(ctx: click.Context, name: str, stream: str) -> None:
     is_flag=True,
     help="Start the app immediately after creation (blocks until serving).",
 )
+@click.option(
+    "--overwrite",
+    is_flag=True,
+    help="Replace the app or job of the same name instead of refusing to create the app.",
+)
 @click.pass_context
 def app_create(
     ctx: click.Context,
@@ -339,6 +344,7 @@ def app_create(
     cores: float,
     llm: dict[str, str] | None,
     start: bool,
+    overwrite: bool,
 ) -> None:
     """Create a new app.
 
@@ -371,6 +377,8 @@ def app_create(
         cores: CPU cores.
         llm: The model of the project's LLM gateway the app's code gets, or None to follow the project default.
         start: When True, start the app and wait for serving.
+        overwrite: When True, replace the app or job of the same name
+            instead of refusing to create the app.
     """
     app_kind = app_kind.upper()
     git_repo_app = bool(git_url)
@@ -454,11 +462,16 @@ def app_create(
     # The project default is what an app follows without a pick, so only another model is sent.
     if llm is not None and llm["source"] != "DEFAULT":
         create_kwargs["llm"] = llm
+    if overwrite:
+        create_kwargs["overwrite"] = True
     create_kwargs = _accepted_kwargs(apps.create_app, create_kwargs)
     try:
         a = apps.create_app(**create_kwargs)
     except Exception as exc:  # noqa: BLE001
-        raise click.ClickException(f"Could not create app: {exc}") from exc
+        message = f"Could not create app: {exc}"
+        if isinstance(exc, RestAPIError) and exc.response.status_code == 412:
+            message += "\n--overwrite replaces the app or job of that name."
+        raise click.ClickException(message) from exc
 
     output.success("✓ Created app %s", getattr(a, "name", name))
     if start:

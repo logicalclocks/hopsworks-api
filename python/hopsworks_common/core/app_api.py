@@ -144,6 +144,7 @@ class AppApi:
         agent: Any | None = None,
         llm: dict[str, str] | None = None,
         sign_identity: bool = False,
+        overwrite: bool = False,
     ) -> app.App:
         """Create a new app.
 
@@ -229,9 +230,13 @@ class AppApi:
                 A public-link visitor is signed with an empty username.
                 The app should refuse a request whose signature does not verify or whose time is more than a few minutes old.
                 An app created with `agent` is signed regardless.
+            overwrite: Replace the app or job of the same name, if there is one, instead of refusing to create the app.
 
         Returns:
             The created App object.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: With status 412 when a job or app with this name exists and `overwrite` is False (Hopsworks 5.3 and later).
         """
         _client = client._get_instance()
 
@@ -367,6 +372,9 @@ class AppApi:
 
         path_params = ["project", _client._project_id, "jobs", name]
         headers = {"content-type": "application/json"}
+        if not overwrite:
+            # The backend creates or replaces the job; with this header it only creates it.
+            headers["If-None-Match"] = "*"
         _client._send_request(
             "PUT", path_params, headers=headers, data=json.dumps(config)
         )
