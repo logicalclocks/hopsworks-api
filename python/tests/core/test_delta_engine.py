@@ -477,6 +477,21 @@ class TestDeltaEngine:
         assert result["startingVersion"] == 2
         assert result["endingVersion"] == 2
 
+    def test_setup_delta_read_opts_cdf_without_an_end_starts_at_most_at_the_latest_version(
+        self, mocker
+    ):
+        _patch_client(mocker, is_external=False)
+        engine = DeltaEngine(1, "fs", _make_fg("hopsfs://nn:8020/p"), None, None)
+        mocker.patch.object(
+            engine, "_get_delta_commits", return_value=[(0, 1000), (1, 2000)]
+        )
+
+        result = engine._setup_delta_read_opts(
+            self._cdf_alias(2050, None), "hopsfs://nn:8020/p"
+        )
+
+        assert result == {"readChangeFeed": "true", "startingVersion": 1}
+
     def test_setup_delta_read_opts_cdf_unreadable_log_uses_timestamps(self, mocker):
         _patch_client(mocker, is_external=False)
         engine = DeltaEngine(1, "fs", _make_fg("hopsfs://nn:8020/p"), None, None)
@@ -2966,6 +2981,7 @@ class TestDeltaVersionAt:
             statuses.append(status)
         fs = mocker.Mock()
         fs.listStatus.return_value = statuses
+        fs.exists.side_effect = lambda path: path.name in files
         opened = []
 
         def open_file(path):
@@ -3117,6 +3133,26 @@ class TestDeltaVersionAt:
 
         assert engine._delta_starting_version("hdfs:///fg", 2100) == 2
 
+    def test_a_start_past_the_latest_commit_info_starts_at_the_latest_version(
+        self, mocker
+    ):
+        # A Spark writer records the commit file's time, so the backend can place the latest commit after a start that its commitInfo timestamp precedes.
+        engine, _ = self._engine_with_log(
+            mocker, {0: 1000, 1: 2000}, file_times_by_version={1: 2100}
+        )
+
+        assert engine._delta_starting_version("hdfs:///fg", 2050) == 1
+
+    def test_a_bound_far_back_reads_only_the_commits_around_it(self, mocker):
+        hour = 3600 * 1000
+        engine, opened = self._engine_with_log(
+            mocker, {v: v * hour for v in range(1, 1001)}
+        )
+
+        assert engine._delta_version_at("hdfs:///fg", 2 * hour) == 2
+        assert engine._delta_starting_version("hdfs:///fg", 2 * hour + 1) == 3
+        assert set(opened) <= {f"{v:020d}.json" for v in (1, 2, 3)}
+
     def test_a_start_before_every_commit_starts_at_the_earliest_version(self, mocker):
         engine, _ = self._engine_with_log(mocker, {3: 1000, 4: 2000})
 
@@ -3133,7 +3169,9 @@ class TestDeltaVersionAt:
 
         assert engine._delta_starting_version("hdfs:///fg", 500) == 0
         assert engine._delta_starting_version("hdfs:///fg", 1000) == 1
-        assert engine._delta_starting_version("hdfs:///fg", 2000) == 2
+        assert engine._delta_starting_version("hdfs:///fg", 1500) == 1
+        # Delta rejects a starting version past the latest one
+        assert engine._delta_starting_version("hdfs:///fg", 2050) == 1
 
     def test_without_a_jvm_the_caller_falls_back(self, mocker):
         fg = mocker.Mock()

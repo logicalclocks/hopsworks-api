@@ -493,6 +493,7 @@ class DeltaEngine:
         A version whose commitInfo timestamp or commit file time equals `end_ts` is returned, so either recorded time of a version resolves to that version.
         Statistics runs resolve the latest commit, so the answer is almost always in the newest commit file.
         The log directory is listed once and the commit files are read one at a time from the newest, at most `_DELTA_LOG_TAIL_MAX_VERSIONS` of them.
+        A commit file written more than `_DELTA_CLOCK_SKEW_MS` after `end_ts` is stamped after it too and is not read, so a bound far back in the log reads only the commits around it.
         Reading every commit file with a Spark job, as `_get_delta_commits` does, grows with the age of the table.
         On a log whose commitInfo timestamps are not monotonic (writers with skewed clocks), a newer version can be stamped before an older one.
         The walk therefore goes on past the newest version stamped before `end_ts`, down to versions stamped `_DELTA_CLOCK_SKEW_MS` before it, looking for the one recorded at `end_ts`.
@@ -517,9 +518,16 @@ class DeltaEngine:
                 for status in fs.listStatus(log_path)
                 if (match := self._DELTA_COMMIT_FILE.match(status.getPath().getName()))
             }
-            versions = sorted(file_times, reverse=True)
-            if not versions:
+            if not file_times:
                 return None
+            versions = sorted(
+                (
+                    version
+                    for version, file_time in file_times.items()
+                    if file_time <= end_ts + self._DELTA_CLOCK_SKEW_MS
+                ),
+                reverse=True,
+            )
             before = None
             for version in versions[: self._DELTA_LOG_TAIL_MAX_VERSIONS]:
                 commit_ts = self._delta_commit_timestamp(jvm, fs, log_path, version)
@@ -535,7 +543,7 @@ class DeltaEngine:
                 return before
             if len(versions) > self._DELTA_LOG_TAIL_MAX_VERSIONS:
                 return None
-            return versions[-1]
+            return min(file_times)
         except Exception as e:
             _logger.debug("Could not read the Delta log tail at %s: %s", location, e)
             return None
@@ -645,8 +653,10 @@ class DeltaEngine:
             _logger.debug(f"Could not read Delta log at {location}: {e}")
             return None
 
-    def _delta_scan_commit_at(self, location: str, ts: int) -> tuple[int, int] | None:
-        """The (version, commitInfo timestamp) of the highest version committed at or before `ts`, from the full scan, or None when the log cannot be read.
+    def _delta_scan_commit_at(
+        self, location: str, ts: int
+    ) -> tuple[int, int, bool] | None:
+        """The (version, commitInfo timestamp, whether it is the latest version) of the highest version committed at or before `ts`, from the full scan, or None when the log cannot be read.
 
         commitInfo timestamps are not guaranteed monotonic in version (concurrent writers, commit retries), so the scan stops at the first commit past `ts` rather than letting a later out-of-order commit select too high a version.
         When `ts` predates every commit the earliest commit is returned, as `_delta_version_at` does, so its timestamp is after `ts`.
@@ -660,7 +670,7 @@ class DeltaEngine:
             if commit[1] > ts:
                 break
             found = commit
-        return found
+        return (*found, found is commits[-1])
 
     def _delta_resolve_version(self, location: str, ts: int) -> int | None:
         """The Delta version `_delta_version_at` resolves for `ts`, from the full scan when the log tail cannot answer, or None when the log cannot be read."""
@@ -675,6 +685,7 @@ class DeltaEngine:
 
         The start of a change read is exclusive, as the backend counts the commits in a window (`committedOn > start`), so a version recorded at `start_ts` is left out.
         A version is placed before or after `start_ts` by its commitInfo timestamp, the time the backend records for a delta-rs commit.
+        A start at or after the latest version's commitInfo timestamp returns the latest version, since Delta rejects a starting version past it.
         """
         commit = None
         version = self._delta_version_at(location, start_ts)
@@ -689,20 +700,25 @@ class DeltaEngine:
                     self._spark_session._jsc.hadoopConfiguration()
                 )
                 timestamp = self._delta_commit_timestamp(jvm, fs, log_path, version)
+                if timestamp is not None:
+                    is_latest = not fs.exists(
+                        jvm.org.apache.hadoop.fs.Path(
+                            log_path, f"{version + 1:020d}.json"
+                        )
+                    )
+                    commit = (version, timestamp, is_latest)
             except Exception as e:
                 _logger.debug(
                     "Could not read Delta commit %s at %s: %s", version, location, e
                 )
-                timestamp = None
-            if timestamp is not None:
-                commit = (version, timestamp)
         if commit is None:
             commit = self._delta_scan_commit_at(location, start_ts)
         if commit is None:
             return None
-        version, timestamp = commit
-        # only the earliest version, for a start before every commit, is stamped after the start
-        return version if timestamp > start_ts else version + 1
+        version, timestamp, is_latest = commit
+        # Only the earliest version, for a start before every commit, is stamped after the start.
+        # The backend rejects a start without a commit after it, so a start past the latest version's commitInfo timestamp means the clocks disagree, as for a start past the end.
+        return version if timestamp > start_ts or is_latest else version + 1
 
     def _delta_rs_table(self):
         """The table opened with delta-rs, or None when no commit has created it."""

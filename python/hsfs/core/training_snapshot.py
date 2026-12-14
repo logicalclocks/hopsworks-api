@@ -95,12 +95,21 @@ def _reject_time_travel_options(
     keys: set[str],
     prefix: str = "",
 ) -> None:
-    """Refuse read options that would open a pinned feature group at another snapshot."""
+    """Refuse read options that would open a pinned feature group at another snapshot.
+
+    Option names and the prefix are matched ignoring case, as Spark reads them.
+    """
+    names = {name.lower() for name in keys}
     clashing = sorted(
         key
         for key in (read_options or {})
         if isinstance(key, str)
-        and (key[len(prefix) :] if prefix and key.startswith(prefix) else key) in keys
+        and (
+            key[len(prefix) :]
+            if prefix and key.lower().startswith(prefix.lower())
+            else key
+        ).lower()
+        in names
     )
     if clashing:
         raise FeatureStoreException(

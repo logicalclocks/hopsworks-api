@@ -147,6 +147,16 @@ class TestPinnedSparkReads:
                 _pinned_alias(7), location="loc", read_options={"timestampAsOf": "x"}
             )
 
+    def test_delta_refuses_a_snapshot_option_in_any_case(self, mocker):
+        # Delta strips the prefix in any case and Spark reads the name in any case, so either would replace the pinned version
+        mocker.patch("hopsworks_common.client._get_instance")
+        engine = DeltaEngine(1, "fs", _fg(), mock.Mock(), None)
+        for name in ("DELTA.versionAsOf", "delta.VERSIONASOF", "versionasof"):
+            with pytest.raises(FeatureStoreException, match=name):
+                engine._setup_delta_read_opts(
+                    _pinned_alias(7), location="loc", read_options={name: 3}
+                )
+
     def test_delta_version_gone_from_the_log_is_a_missing_snapshot(self, mocker):
         mocker.patch("hopsworks_common.client._get_instance")
         spark = mock.Mock()
