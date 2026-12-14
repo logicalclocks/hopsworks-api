@@ -55,7 +55,7 @@ except ImportError:  # non-POSIX (Windows): raw stdin / --write is unavailable
 import click
 from hopsworks.cli import git_sync, output, terminal_api
 from hopsworks.cli import session as conn
-from hopsworks_common import client
+from hopsworks_common import client, util
 from hopsworks_common.client.exceptions import RestAPIError
 
 
@@ -486,8 +486,8 @@ def _terminal_ui_url(project_id: int) -> str:
     ``?terminal=open`` query param on load and opens it, so this is the URL
     that lands a teleported session straight in the terminal.
     """
-    base = client._get_instance()._base_url.rstrip("/")
-    return f"{base}/p/{project_id}?terminal=open"
+    # On the public host: in a terminal pod the client's own address is a service name no browser resolves.
+    return util._get_hostname_replaced_url(f"/p/{project_id}?terminal=open")
 
 
 def _open_browser(url: str) -> bool:

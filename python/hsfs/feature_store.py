@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 import humps
 from hopsworks_apigen import deprecated, public
+from hopsworks_common.core.sink_job_configuration import SinkJobConfiguration
 from hsfs import (
     expectation_suite,
     feature,
@@ -815,7 +816,7 @@ class FeatureStore:
         ttl_enabled: bool | None = None,
         online_disk: bool | None = None,
         sink_enabled: bool | None = False,
-        sink_job_conf: dict[str, Any] | None = None,
+        sink_job_conf: SinkJobConfiguration | dict[str, Any] | None = None,
         sink_job: Job | MultiTableIngestionJob | dict[str, Any] | None = None,
         tags: tag.Tag | dict[str, Any] | list[tag.Tag | dict[str, Any]] | None = None,
         partitioned_by: list[str] | None = None,
@@ -1105,7 +1106,7 @@ class FeatureStore:
         ttl_enabled: bool | None = None,
         online_disk: bool | None = None,
         sink_enabled: bool | None = False,
-        sink_job_conf: dict[str, Any] | None = None,
+        sink_job_conf: SinkJobConfiguration | dict[str, Any] | None = None,
         sink_job: Job | MultiTableIngestionJob | dict[str, Any] | None = None,
         tags: tag.Tag | dict[str, Any] | list[tag.Tag | dict[str, Any]] | None = None,
         partitioned_by: list[str] | None = None,
@@ -1356,9 +1357,6 @@ class FeatureStore:
             # ingestion job now, so a rerun still registers it as a target (a new
             # feature group attaches on save instead). Other sink_job types are
             # only wired at creation time and are ignored here.
-            from hopsworks_common.core.sink_job_configuration import (
-                SinkJobConfiguration,
-            )
             from hsfs.core.multi_table_ingestion import MultiTableIngestionJob
 
             if isinstance(sink_job, MultiTableIngestionJob):

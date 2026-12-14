@@ -8,6 +8,7 @@ Server helpers that make any Python agent chat-ready in the Hopsworks UI with a 
 | `POST /v1/run` | One AG-UI run: `RunAgentInput` in, AG-UI events out as server-sent events |
 | `POST /v1/chat` | The same turn as one JSON reply, for callers that do not stream |
 | `GET /health` | Liveness probe |
+| `GET /metrics` | Request rate and latency for Prometheus |
 | `GET /.well-known/agent-card.json`, `POST /a2a`, `/a2a/rest/...` | The A2A face of the same agent (see below) |
 | `POST /a2a/notifications` | Where an agent this one called posts that a task changed (see "Calling another agent") |
 
@@ -417,6 +418,42 @@ the turn span and the traces pick it up from there.
   project members; not a security boundary — see below for where the boundary
   actually is.
 
+## Semantic layer tools
+
+An agent answers questions about metrics from a semantic project: the definitions hold the joins, filters and aggregations the metric's owners agreed on, so the model picks metrics and group-bys and never writes SQL.
+Register the tools in the agent's tool list, as with `memory_tools`:
+
+```python
+from hopsworks_agents.protocol import semantic_tools
+
+agent = create_react_agent(llm, [*my_tools, *semantic_tools("langgraph", "sales")])
+# semantic_tools("llamaindex", "sales"), ("openai_agents", "sales"), ("claude_agents", "sales"), ("plain", "sales")
+```
+
+| Tool | Does |
+|---|---|
+| `list_metrics` | the metrics the semantic project serves |
+| `get_dimensions`, `get_entities` | what the metrics can be grouped and filtered by |
+| `get_dimension_values` | the values of one dimension, to write a filter |
+| `list_saved_queries` | the named queries the owners agreed on |
+| `query_metrics`, `query_saved_query` | the rows, as CSV |
+| `get_metrics_compiled_sql` | the SQL of a query, without running it |
+
+- The names, arguments and answers are those of the Hopsworks MCP server's semantic layer tools, which follow dbt-mcp's. The tools are read only: none compiles or edits the definitions.
+- **Bound to one semantic project**, `semantic_tools("langgraph", "sales")`, the model never names it. Without a name every tool takes `semantic_project` and `list_semantic_projects` is added.
+- `include=("list_saved_queries", "query_saved_query")` registers a subset, for an agent that may run only the saved queries.
+- An answer is CSV, 100 rows unless the model asks for another `limit`, and cut at 50,000 characters with a line saying so. Keep the semantic project small enough for a model to read: see the `hops-semantic-views` skill.
+- A refused query, a semantic project with no valid build, or a semantic layer that is off comes back as a sentence the model can act on, never an exception.
+- With tracing on, each query a tool runs has a span of its own, `semantic_layer.query`, with `hopsworks.semantic.project`, `.sql`, `.build_id`, `.stale`, `.truncated`, `.cache` and `.served_from`: the SQL behind a number, and whether it was computed, cached or read from an export.
+- After the rows, a blank line and then lines that start with `Note: ` say what to know about them: that the result reached the semantic layer's row limit, so there may be more rows; that an older build answered; or that the answer was cut at 50,000 characters.
+- Code that parses an answer as CSV calls `split_notes(answer)` from `hopsworks_agents.protocol.semantic` first: it returns the CSV and the notes. A row is never a blank line, so a cell that itself starts with `Note: ` stays a row.
+- `list_metrics` takes `tag`, to list only the metrics whose definitions set those tags.
+
+> **Queries run as the deployment's user, not as the person in the conversation.**
+> They run on Trino as the `<project>__<user>` of whoever last started or updated the deployment, so every caller of the agent sees what that user can read.
+> An update, a rollback or a Git sync by another member moves the agent's queries to that member.
+> Do not give these tools to an agent whose callers may see less.
+
 ## A2A (Agent2Agent)
 
 Every `AgentApp` serves the A2A 1.0 protocol next to AG-UI, built on the official `a2a-sdk`, with no change to the handler:
@@ -739,6 +776,20 @@ deployment the route answers `503 platform_unavailable`.
 - `GET /health` — liveness (process up).
 - `GET /ready` — readiness: a handler is registered and the memory backend (if
   configured) is reachable; `503` otherwise, with per-check detail.
+- `GET /metrics` — the Prometheus registry of the process, served when
+  `prometheus_client` is installed (the agent image has it).
+  Every turn (`POST /v1/chat`, `POST /v1/run`, an A2A message over any binding,
+  gRPC included) is timed to the end of its reply or of its stream, which over
+  HTTP is the last byte sent; reading or cancelling an A2A task is not a turn,
+  and neither is a lost task run again on another replica.
+  The time goes into two histograms, both labelled `model_name` with the
+  deployment's name:
+  - `request_predict_seconds`, the histogram a model deployment's predictor
+    publishes, with the same bucket bounds (up to 10 s), so the "Requests" row
+    of the deployment dashboard in Grafana shows an agent's request rate and
+    latency too, alone or summed with predictors;
+  - `hopsworks_agent_request_seconds`, the same turns over bounds from 50 ms
+    to 10 minutes, for the latency of turns longer than 10 s.
 - With memory configured:
   - `GET /v1/conversations/{id}/messages` — the **human-facing transcript**,
     which is deliberately not what the model sees: once turns are folded they
