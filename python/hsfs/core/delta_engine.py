@@ -45,6 +45,11 @@ if TYPE_CHECKING:
     import pyarrow as pa
     from hsfs.constructor import hudi_feature_group_alias
 
+
+class _CommitFileGone(Exception):
+    """A commit file listed in a Delta log was removed before it was read, as log cleanup does."""
+
+
 # Note: Avoid importing optional Delta dependencies at module import time.
 # They are imported on-demand inside methods to provide friendly errors only
 # when the functionality is used.
@@ -230,12 +235,42 @@ class DeltaEngine:
             pinned_version = getattr(
                 delta_fg_alias, "left_feature_group_end_version", None
             )
+            read_version, later = pinned_version, None
+            # a snapshot read only: an incremental read keeps the bounds it was given
+            if (
+                pinned_version is not None
+                and not delta_fg_alias.left_feature_group_start_timestamp
+            ):
+                read_version, later = self._resolve_pinned_version(
+                    location, pinned_version
+                )
+                delta_options[self.DELTA_QUERY_TIME_TRAVEL_AS_OF_VERSION] = read_version
+                if read_version != pinned_version:
+                    _logger.debug(
+                        "Reading Delta version %s of feature group %s v%s for its recorded version %s: only maintenance was committed in between",
+                        read_version,
+                        self._feature_group.name,
+                        self._feature_group.version,
+                        pinned_version,
+                    )
             try:
                 df = (
                     self._spark_session.read.format(self.DELTA_SPARK_FORMAT)
                     .options(**delta_options)
                     .load(location)
                 )
+                if pinned_version is not None:
+                    self._check_pinned_files(
+                        location,
+                        read_version,
+                        delta_fg_alias.left_feature_group_end_timestamp,
+                        pinned_version=pinned_version,
+                        later=later,
+                    )
+                # inside the handler too: a Spark Connect session reports a version it cannot open only here
+                df.createOrReplaceTempView(delta_fg_alias.alias)
+            except training_snapshot.MissingSnapshotError:
+                raise
             except Exception as e:
                 if pinned_version is not None and self._is_missing_version_error(e):
                     raise training_snapshot._missing(
@@ -244,13 +279,6 @@ class DeltaEngine:
                         delta_fg_alias.left_feature_group_end_timestamp,
                     ) from e
                 raise
-            if pinned_version is not None:
-                self._check_pinned_files(
-                    location,
-                    pinned_version,
-                    delta_fg_alias.left_feature_group_end_timestamp,
-                )
-            df.createOrReplaceTempView(delta_fg_alias.alias)
         else:
             from pyspark.sql.functions import col
 
@@ -398,29 +426,34 @@ class DeltaEngine:
             or ("time travel" in text.lower() and "version" in text.lower())
         )
 
-    def _check_pinned_files(self, location: str, version: int, commit_time: int | None):
-        """Fail now, with the missing-snapshot error, when a vacuum removed files the pinned version reads.
+    def _check_pinned_files(
+        self,
+        location: str,
+        version: int,
+        commit_time: int | None,
+        pinned_version: int | None = None,
+        later: list[int] | None = None,
+    ):
+        """Fail now, with the missing-snapshot error, when a vacuum removed files of `version`, the version a read opens.
 
         A vacuum leaves the log alone and shows up only when its files are read, deep inside a later Spark job, and not every vacuum is recorded in the log either.
-        A vacuum deletes only files that the latest version no longer reads, so a file of the pinned version can be gone only if a later commit removed it.
-        The check therefore reads the commits after the pinned version and lists only the directories of the files they removed and did not add back.
-        A pinned version that is still the latest is not checked.
+        A vacuum deletes only files that the latest version no longer reads, so a file of `version` can be gone only if a later commit removed it.
+        The check therefore reads the commits after `version` and lists only the directories of the files they removed and did not add back.
+        A version that is still the latest is not checked.
+        The error names `pinned_version`, the version the training dataset recorded, when `version` is read in its place.
+        `later` is a listing `_versions_after` already made, of `version` or of one before it.
         """
         jvm = getattr(self._spark_session, "_jvm", None)
         jsc = getattr(self._spark_session, "_jsc", None)
         if jvm is None or jsc is None:
             return
-        conf = jsc.hadoopConfiguration()
-        log_dir = location.rstrip("/") + "/_delta_log"
-        log_path = jvm.org.apache.hadoop.fs.Path(log_dir)
-        later = sorted(
-            int(match.group(1))
-            for status in log_path.getFileSystem(conf).listStatus(log_path)
-            if (match := self._DELTA_COMMIT_FILE.match(status.getPath().getName()))
-            and int(match.group(1)) > version
-        )
+        if later is None:
+            later = self._versions_after(location, version)
+        later = [v for v in later if v > version]
         if not later:
             return
+        conf = jsc.hadoopConfiguration()
+        log_dir = location.rstrip("/") + "/_delta_log"
         by_directory = {}
         for file in self._files_removed_after(location, log_dir, later):
             path = jvm.org.apache.hadoop.fs.Path(file)
@@ -437,8 +470,194 @@ class DeltaEngine:
             )
             if not names <= present:
                 raise training_snapshot._missing(
-                    self._feature_group, version, commit_time
+                    self._feature_group,
+                    version if pinned_version is None else pinned_version,
+                    commit_time,
                 )
+
+    def _versions_after(self, location: str, version: int) -> list[int]:
+        """The versions after `version` that have a commit file in the log, ascending.
+
+        Empty for a table that is not there, which is the reader's error to report.
+        """
+        log_dir = location.rstrip("/") + "/_delta_log"
+        jvm = getattr(self._spark_session, "_jvm", None)
+        jsc = getattr(self._spark_session, "_jsc", None)
+        if jvm is None or jsc is None:
+            names = self._log_file_names(log_dir)
+        else:
+            log_path = jvm.org.apache.hadoop.fs.Path(log_dir)
+            fs = log_path.getFileSystem(jsc.hadoopConfiguration())
+            if not fs.exists(log_path):
+                return []
+            names = [status.getPath().getName() for status in fs.listStatus(log_path)]
+        return sorted(
+            int(match.group(1))
+            for name in names
+            if (match := self._DELTA_COMMIT_FILE.match(name))
+            and int(match.group(1)) > version
+        )
+
+    def _log_file_names(self, log_dir: str) -> list[str]:
+        """The names of the JSON files in `log_dir`, listed by Spark itself for a session without a JVM, as on Spark Connect.
+
+        Empty when the directory is not there; any other failure to list it is raised.
+        """
+        from pyspark.errors import AnalysisException  # noqa: PLC0415
+
+        try:
+            rows = (
+                self._spark_session.read.format("binaryFile")
+                .option("pathGlobFilter", "*.json")
+                .load(log_dir)
+                .select("path")
+                .collect()
+            )
+        except AnalysisException as e:
+            if not self._is_path_not_found(e):
+                raise
+            return []
+        return [row.path.rsplit("/", 1)[-1] for row in rows]
+
+    @staticmethod
+    def _is_path_not_found(error: Exception) -> bool:
+        """Whether Spark failed because a path it was given is not there, by the error's condition and not its text."""
+        # getCondition from Spark 4, getErrorClass before it
+        condition = getattr(error, "getCondition", None) or getattr(
+            error, "getErrorClass", None
+        )
+        return condition is not None and condition() == "PATH_NOT_FOUND"
+
+    def _resolve_pinned_version(
+        self, location: str, version: int
+    ) -> tuple[int, list[int]]:
+        """The version to read for a pinned `version`, and the listing of the log after `version` it was resolved against.
+
+        Log cleanup can remove a listed commit file before it is read: the log is then listed once more, and if that happens again the pinned version itself is read.
+        """
+        for _ in range(2):
+            later = self._versions_after(location, version)
+            try:
+                return self._equivalent_version(location, version, later), later
+            except _CommitFileGone:
+                continue
+        return version, self._versions_after(location, version)
+
+    # commit files read at a time while following the commits after a pinned version
+    _DELTA_EQUIVALENT_BATCH = 32
+    # The most commits followed after a pinned version, as in flyingduck's snapshot.MAX_FOLLOWED_COMMITS.
+    # A feature group that is not written to gets a commit from a compaction that rewrote files and from a vacuum that deleted some, a handful in all.
+    _DELTA_EQUIVALENT_MAX = 256
+
+    def _equivalent_version(
+        self, location: str, version: int, later: list[int] | None = None
+    ) -> int:
+        """The newest version that holds the same rows as `version`.
+
+        A compaction and a vacuum register no feature group commit, so the version a training dataset recorded can precede them, and the vacuum then deletes its files although the table still holds its rows.
+        The commits right after `version` are followed for as long as they change no rows, and the last one is returned: `version` itself when the next commit changes data or its file is gone.
+        The commit file of `version` is not read, so this also holds when log cleanup removed it.
+        `later` is the listing `_versions_after` made of `version`, read here when not given.
+
+        Raises:
+            _CommitFileGone: A commit file in `later` is not there any more.
+        """
+        if later is None:
+            later = self._versions_after(location, version)
+        following = [
+            candidate
+            for i, candidate in enumerate(later[: self._DELTA_EQUIVALENT_MAX])
+            if candidate == version + 1 + i
+        ]
+        log_dir = location.rstrip("/") + "/_delta_log"
+        for start in range(0, len(following), self._DELTA_EQUIVALENT_BATCH):
+            batch = following[start : start + self._DELTA_EQUIVALENT_BATCH]
+            preserving = self._data_preserving_versions(log_dir, batch)
+            for candidate in batch:
+                if candidate not in preserving:
+                    return version
+                version = candidate
+        return version
+
+    def _data_preserving_versions(self, log_dir: str, versions: list[int]) -> set[int]:
+        """The commits among `versions` that leave the table's rows as they were.
+
+        Every line of such a commit holds one action: a commitInfo, a transaction identifier, domain metadata, or a file action with `dataChange` false, which the Delta protocol reserves for files rewritten without changing data.
+        OPTIMIZE writes those, and a logged VACUUM writes only a commitInfo.
+        Any other action, a schema or protocol change and one this reader does not know included, makes the commit one that may change what a read returns.
+        So does a file action with a deletion vector, since not every writer applies the vector when it rewrites the file, and a line that is not one well-formed action.
+        Keep the rule in step with `snapshot._preserves_data` in flyingduck.
+
+        Raises:
+            _CommitFileGone: One of the commit files is not there any more.
+        """
+        from pyspark.errors import AnalysisException  # noqa: PLC0415
+        from pyspark.sql import functions as F  # noqa: PLC0415
+        from pyspark.sql import types as T  # noqa: PLC0415
+
+        # an object reads as a map and anything else as null, whatever the object holds
+        body = T.MapType(T.StringType(), T.StringType())
+        file_action = T.StructType(
+            [
+                T.StructField("dataChange", T.BooleanType()),
+                # as text: only whether it is there matters
+                T.StructField("deletionVector", T.StringType()),
+            ]
+        )
+        action = F.from_json(
+            "value",
+            T.StructType(
+                [
+                    T.StructField("commitInfo", body),
+                    T.StructField("txn", body),
+                    T.StructField("domainMetadata", body),
+                    T.StructField("add", file_action),
+                    T.StructField("remove", file_action),
+                ]
+            ),
+        )
+
+        def _rewrites(kind):
+            return (
+                action[kind].isNotNull()
+                & (action[kind]["dataChange"] == F.lit(False))
+                & action[kind]["deletionVector"].isNull()
+            )
+
+        # The typed read above ignores what it has no field for, so the line's own names say whether it holds one action and which.
+        names = F.map_keys(F.from_json("value", body))
+        # null for an empty object, where indexing would raise under ANSI SQL
+        kind = F.get(names, F.lit(0))
+        preserving = F.coalesce(
+            (F.size(names) == 1)
+            & F.when(kind == "commitInfo", action["commitInfo"].isNotNull())
+            .when(kind == "txn", action["txn"].isNotNull())
+            .when(kind == "domainMetadata", action["domainMetadata"].isNotNull())
+            .when(kind == "add", _rewrites("add"))
+            .when(kind == "remove", _rewrites("remove"))
+            .otherwise(F.lit(False)),
+            F.lit(False),
+        )
+        try:
+            rows = (
+                self._spark_session.read.text(
+                    [f"{log_dir}/{v:020d}.json" for v in versions]
+                )
+                .where(F.trim("value") != "")
+                .groupBy(F.input_file_name().alias("file"))
+                .agg(F.min(preserving.cast("int")).alias("preserving"))
+                .collect()
+            )
+        except AnalysisException as e:
+            if not self._is_path_not_found(e):
+                raise
+            raise _CommitFileGone from e
+        return {
+            int(match.group(1))
+            for row in rows
+            if row.preserving == 1
+            and (match := self._DELTA_COMMIT_FILE.match(row.file.rsplit("/", 1)[-1]))
+        }
 
     def _files_removed_after(
         self, location: str, log_dir: str, versions: list[int]

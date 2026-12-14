@@ -79,13 +79,28 @@ def _refused_by_query_service(message: str) -> FeatureStoreException | None:
 
 
 def _for_training_dataset(
-    error: MissingSnapshotError, feature_view_obj: Any, training_dataset_version: int
+    error: MissingSnapshotError,
+    feature_view_obj: Any,
+    training_dataset_version: int,
+    new_version: bool = False,
 ) -> MissingSnapshotError:
-    """`error` as it applies to re-creating a training dataset version."""
-    return MissingSnapshotError(
+    """`error` as it applies to re-creating a training dataset version, or to creating it when `new_version`.
+
+    A new version reads the snapshot of each feature group's latest recorded commit, so another new version would fail alike: only a commit recorded after the removal helps.
+    """
+    version = (
         f"Training dataset version {training_dataset_version} of feature view"
-        f" {feature_view_obj.name} version {feature_view_obj.version} cannot be re-created"
-        f" exactly. {error} Create a new training dataset version to read the current data."
+        f" {feature_view_obj.name} version {feature_view_obj.version}"
+    )
+    if new_version:
+        return MissingSnapshotError(
+            f"{version} cannot be created. {error} A new version reads each feature group at"
+            " its latest recorded commit, so creating another fails alike until the feature"
+            " group's next write records a commit."
+        )
+    return MissingSnapshotError(
+        f"{version} cannot be re-created exactly. {error} Create a new training dataset"
+        " version to read the current data."
     )
 
 
@@ -97,19 +112,17 @@ def _reject_time_travel_options(
 ) -> None:
     """Refuse read options that would open a pinned feature group at another snapshot.
 
-    Option names and the prefix are matched ignoring case, as Spark reads them.
+    Spark matches option names without regard to case, so this does too.
     """
-    names = {name.lower() for name in keys}
+    lowered = {key.lower() for key in keys}
     clashing = sorted(
         key
         for key in (read_options or {})
         if isinstance(key, str)
         and (
-            key[len(prefix) :]
-            if prefix and key.lower().startswith(prefix.lower())
-            else key
+            key[len(prefix) :] if prefix and key.lower().startswith(prefix) else key
         ).lower()
-        in names
+        in lowered
     )
     if clashing:
         raise FeatureStoreException(
