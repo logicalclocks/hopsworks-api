@@ -612,17 +612,21 @@ def _llm_models_once(ctx: click.Context):
 def _check_llm_picks(form: dict, answers: dict, llm_models) -> None:
     """Refuse answers whose llm fields pick a model the project cannot call, saying who can change that.
 
-    An optional field left at the project default is not checked: the form has no conditions, so it may
-    be the model of a mode not chosen, and the system reports a default it cannot call when it calls it.
+    A field required neither by `required` nor by its `required_when` and left at the project default is not checked:
+    it may be the model of a mode not chosen, and the system reports a default it cannot call when it calls it.
     """
     for field in factory_spec.form_fields(form):
         if field["type"] != "llm":
             continue
         pick = factory_spec.value_at(answers, field.get("key") or field["id"])
         # A missing or malformed answer is reported with the others by answer_problems.
-        if pick is None or factory_spec.llm_pick_problems(pick, field["label"]):
+        if pick is None or factory_spec.llm_pick_problems(
+            pick, field["label"], field.get("sources") or factory_spec.LLM_SOURCES
+        ):
             continue
-        if not field.get("required") and pick == {"source": "DEFAULT"}:
+        if pick == {"source": "DEFAULT"} and not factory_spec.is_required(
+            field, form, answers
+        ):
             continue
         problem = factory_spec.llm_problem(pick, llm_models())
         if problem:
@@ -918,16 +922,21 @@ def _read_answers(path: Path) -> dict:
 def _llm_defaults(form: dict, answers: dict, llm_models) -> dict:
     """The answers with each llm field they leave out at the pick the Factory page starts it at.
 
-    A required field starts at the project default when the project can call it, else at the first model of the project's LLM gateway.
-    An optional field starts at the project default, which is not checked, so the models are not listed for it.
+    That is the project default when the project can call it, else the first model of the project's LLM gateway the field offers.
+    A failed listing stops the command for a required field, and leaves a field that is not required at the project default, which is not checked.
     """
     for field in factory_spec.form_fields(form):
         key = field.get("key") or field["id"]
-        if field["type"] == "llm" and factory_spec.value_at(answers, key) is None:
+        if field["type"] != "llm" or factory_spec.value_at(answers, key) is not None:
+            continue
+        sources = field.get("sources") or factory_spec.LLM_SOURCES
+        try:
+            start = factory_spec.llm_start(llm_models(), sources)
+        except click.ClickException:
+            if factory_spec.is_required(field, form, answers):
+                raise
             start = {"source": "DEFAULT"}
-            if field.get("required"):
-                start = factory_spec.llm_start(llm_models())
-            _put(answers, key, start)
+        _put(answers, key, start)
     return answers
 
 
@@ -945,6 +954,11 @@ def _ask(form: dict, start: dict, system: dict | None = None, llm_models=None) -
         click.echo(click.style(section["title"], bold=True))
         for field in section.get("fields") or []:
             key = field.get("key") or field["id"]
+            # A required_when is read from the answers so far, a question not yet asked at its default.
+            field = {
+                **field,
+                "required": factory_spec.is_required(field, form, answers),
+            }
             if field["type"] == "account_env":
                 _account_env(field)
                 continue
@@ -954,8 +968,9 @@ def _ask(form: dict, start: dict, system: dict | None = None, llm_models=None) -
                 value = build.ask_llm(
                     llm_models(),
                     start.get(field["id"]),
-                    bool(field.get("required")),
+                    field["required"],
                     field["label"],
+                    field.get("sources") or factory_spec.LLM_SOURCES,
                 )
             elif field["type"] == "entry":
                 value, entry = _ask_entry(field, system or {}, start.get(field["id"]))

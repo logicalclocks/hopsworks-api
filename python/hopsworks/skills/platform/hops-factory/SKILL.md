@@ -75,7 +75,7 @@ build:
 - A form has no conditions: every question of a section is shown. Put optional questions in a `collapsed: true` section, which shows a summary of its answers with Edit.
 - `key` puts an answer at a dotted path of the answers the build gets; the id when absent.
 - An LLM the system calls is an `llm` field: a model of the project's LLM gateway, which a workload calls with its own serving key, so no provider key is asked for. Never ask for an LLM endpoint or key with `account_env` fields.
-  An optional `llm` field left at the project default is not checked: make it `required` when the build always calls the model, else check the model in the build's first phase when the chosen mode uses it.
+  An `llm` field left at the project default is checked only where it is required: make it `required` when the build always calls the model, or give it `required_when: {field: <choice field>, equals: <value>}` when a choice of mode decides; `sources` limits the models it offers when the build cannot call a `SHARED` one.
 - `account_env` fields (`env: HF_TOKEN`, `secret: true`) are saved as the user's account variables, never in `system.yaml`.
 - `secrets` fields ask for rows of a variable name and a hidden value; each value is saved as a private account variable, and only the names reach `system.yaml`.
 - A credential the answers lack is asked for in the chat with a `hops-secret` block, never in a message or with AskUserQuestion or `ask_user` (see `hops-data-sources`): the chat saves it as a private account variable and you get its name.

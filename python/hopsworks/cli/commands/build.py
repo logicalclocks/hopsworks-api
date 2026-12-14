@@ -16,16 +16,21 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import click
 from hopsworks.cli import output, session
 from hopsworks.cli.factory_spec import (
+    LLM_SOURCES,
     llm_choices,
     llm_pick_problems,
     llm_problem,
     repo_record,
 )
+
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 
 REFERENCES = (
@@ -819,10 +824,12 @@ def ask_llm(
     default: dict | None = None,
     required: bool = True,
     question: str = "Which LLM should the agent call?",
+    sources: Sequence[str] = LLM_SOURCES,
 ) -> dict:
     """Ask which model of the project's LLM gateway the agent calls, and return the pick.
 
-    The first option is the project default model; the others are the models that serve the chat API.
+    The first option is the project default model; the others are the models of `sources` that serve the chat API.
+    A model listed as unavailable is shown with the server's reason and refused when picked.
     The agent authenticates to the gateway with its own serving key, so nothing is asked of the user's credentials.
 
     Args:
@@ -830,6 +837,7 @@ def ask_llm(
         default: The pick offered first, such as a preset's.
         required: False for an optional field, whose project default is accepted unchecked, as `hops factory run` checks it.
         question: What to ask, such as a factory field's label.
+        sources: The sources a model picked may have, a factory field's `sources`.
 
     Returns:
         `{"source": "DEFAULT"}`, or the chosen model's `{"source", "id"}`.
@@ -837,7 +845,7 @@ def ask_llm(
     Raises:
         click.ClickException: When the field is required and the project has no model the agent can call.
     """
-    choices = llm_choices(models)
+    choices = llm_choices(models, sources)
     picks = [{"source": "DEFAULT"}] + [
         {"source": m["source"], "id": m["id"]} for m in choices
     ]
@@ -865,6 +873,11 @@ def ask_llm(
                 ""
                 if m.get("status") in (None, "RUNNING")
                 else f", {m['status'].lower()}"
+            )
+            + (
+                f": {m['reason']}"
+                if m.get("status") == "UNAVAILABLE" and m.get("reason")
+                else ""
             ),
         )
         for m in choices
