@@ -90,7 +90,7 @@ Load these skills before you start (from `.claude/skills/<name>/` in the reposit
    accepted version's files list them (`ls /hopsfs/Models/<ident>_model/<version>/Files/images`), and add them if a hand-written pipeline skipped them. If test holds: set `training.model`, write and run the training unit and
    integration tests and record `training.tests.last_run`, deploy the retraining job
    (`<slug>-train`, `--mode retrain`, on `requirements.operations.training.cadence`, with its
-   failure alert), set `status: met`, commit `[<slug>] train: <model> v<version>, <metric>_test
+   failure alert (**hops-job**, Alerts)), set `status: met`, commit `[<slug>] train: <model> v<version>, <metric>_test
    <value>`. If validation held but test did not: `met: false` with the gap; continue while budget
    remains, never selecting on test.
 9. **Budget spent without acceptance:** `status: unmet`, register nothing more, leave the branch

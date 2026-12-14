@@ -210,7 +210,11 @@ runs, so count it against the system's `budget.operations.streams`.
 ## Alerts
 
 Every job a system owns gets a failure alert, so a failed run reaches a person
-without anyone watching a terminal:
+without anyone watching a terminal. The receiver is one `hops alert receiver list`
+shows. Hopsworks makes none for a project: with none, add no alert, say in one line
+that failure alerts need a receiver (email, Slack or a webhook, which the project's
+Data owner creates with `hops alert receiver create` and the user's own address),
+and record the alert as unavailable. Never pass a receiver name the list does not show.
 
 ```bash
 hops alert receiver list
