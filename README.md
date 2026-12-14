@@ -140,7 +140,7 @@
 | python/hopsworks/mcp/models/feature\_group.py                                    |       20 |        0 |    100% |           |
 | python/hopsworks/mcp/models/job.py                                               |       34 |        1 |     97% |        75 |
 | python/hopsworks/mcp/models/ontology.py                                          |       24 |        0 |    100% |           |
-| python/hopsworks/mcp/models/project.py                                           |        3 |        0 |    100% |           |
+| python/hopsworks/mcp/models/project.py                                           |        4 |        0 |    100% |           |
 | python/hopsworks/mcp/models/semantic\_layer.py                                   |       31 |        0 |    100% |           |
 | python/hopsworks/mcp/prompts/\_\_init\_\_.py                                     |        2 |        0 |    100% |           |
 | python/hopsworks/mcp/prompts/project.py                                          |       26 |       11 |     58% |48-51, 62-65, 76-79, 87, 95 |
@@ -155,7 +155,7 @@
 | python/hopsworks/mcp/tools/feature\_group.py                                     |       66 |       45 |     32% |57-64, 69-78, 84-92, 105-108, 117-122, 147-176, 187-192 |
 | python/hopsworks/mcp/tools/jobs.py                                               |       25 |       11 |     56% |59-66, 81-89 |
 | python/hopsworks/mcp/tools/ontology.py                                           |       66 |       16 |     76% |44, 50-51, 119, 141, 196, 218-221, 260-261, 266-269 |
-| python/hopsworks/mcp/tools/project.py                                            |       59 |       30 |     49% |64, 77, 83, 115-135, 152-158, 180-184, 204-209 |
+| python/hopsworks/mcp/tools/project.py                                            |       59 |       26 |     56% |64, 77, 83, 115-135, 153, 180-184, 204-209 |
 | python/hopsworks/mcp/tools/semantic\_layer.py                                    |      119 |       13 |     89% |161, 217, 260, 300, 322, 348, 385, 421, 458, 480, 499, 522, 549 |
 | python/hopsworks/mcp/tools/terminal.py                                           |       59 |       36 |     39% |36-38, 62-65, 81-111, 123-127, 141-147, 162-168 |
 | python/hopsworks/mcp/utils/\_\_init\_\_.py                                       |        0 |        0 |    100% |           |
@@ -197,7 +197,7 @@
 | python/hopsworks\_common/client/istio/utils/\_\_init\_\_.py                      |        0 |        0 |    100% |           |
 | python/hopsworks\_common/client/istio/utils/infer\_type.py                       |      330 |      233 |     29% |55, 75-105, 121-123, 126-129, 140, 151, 159, 222, 231, 234-241, 259-316, 320-336, 374-375, 379-389, 404-417, 425-452, 465-474, 500-507, 518, 529, 534, 545, 556, 564, 572-579, 595-652, 683-692, 696-706, 717-727, 740-755, 763-790 |
 | python/hopsworks\_common/client/istio/utils/numpy\_codec.py                      |       35 |       29 |     17% |24-39, 44-70 |
-| python/hopsworks\_common/client/online\_store\_rest\_client.py                   |      388 |      105 |     73% |79, 98-104, 115-119, 121, 157, 161, 186-193, 208, 210, 216, 219, 225, 233, 252, 287, 296, 312, 317-320, 342, 350, 355, 360, 366, 408-448, 477, 518-520, 574, 616-626, 645, 651-652, 658-664, 678, 704, 711, 718, 727, 733, 743, 748-749, 760-773, 799, 804, 812 |
+| python/hopsworks\_common/client/online\_store\_rest\_client.py                   |      388 |      104 |     73% |79, 98-104, 115-119, 121, 157, 161, 186-193, 208, 210, 216, 219, 225, 233, 252, 287, 296, 312, 317-320, 342, 350, 355, 360, 366, 408-448, 477, 518-520, 574, 616-626, 651-652, 658-664, 678, 704, 711, 718, 727, 733, 743, 748-749, 760-773, 799, 804, 812 |
 | python/hopsworks\_common/command.py                                              |       25 |        4 |     84% |     49-52 |
 | python/hopsworks\_common/connection.py                                           |      297 |       67 |     77% |173-177, 185-189, 197-201, 224-226, 271, 306, 321-332, 342, 355, 369, 375-380, 416, 418, 420, 423-430, 450, 467-470, 560, 564, 673, 678, 682, 687, 691, 696, 700, 705, 709, 714, 723, 727, 731, 736, 753, 758, 761-762, 765 |
 | python/hopsworks\_common/constants.py                                            |      210 |        2 |     99% |    36, 39 |
@@ -563,7 +563,7 @@
 | python/hsml/utils/schema/tensor.py                                               |        8 |        0 |    100% |           |
 | python/hsml/utils/schema/tensor\_schema.py                                       |       34 |        0 |    100% |           |
 | python/hsml/version.py                                                           |        2 |        2 |      0% |     17-22 |
-| **TOTAL**                                                                        | **72370** | **11223** | **84%** |           |
+| **TOTAL**                                                                        | **72371** | **11218** | **84%** |           |
 
 
 ## Setup coverage badge
