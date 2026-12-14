@@ -666,6 +666,24 @@ class TestAppApiCreateKinds:
             api.create_app("web", app_path="Resources/app.py", app_kind="DJANGO")
 
 
+class TestAppApiDelete:
+    @pytest.mark.parametrize(
+        ("job_id", "query_params"), [(17, {"jobId": 17}), (None, None)]
+    )
+    def test_names_the_app_it_means_by_its_id(self, mocker, job_id, query_params):
+        client_mock = mocker.MagicMock(_project_id=7)
+        mocker.patch(
+            "hopsworks_common.core.app_api.client._get_instance",
+            return_value=client_mock,
+        )
+
+        AppApi()._delete("sales-chat", job_id)
+
+        client_mock._send_request.assert_called_once_with(
+            "DELETE", ["project", 7, "jobs", "sales-chat"], query_params=query_params
+        )
+
+
 class TestAppGetLogs:
     @pytest.fixture
     def app(self):

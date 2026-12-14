@@ -29,6 +29,10 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
 
+# ProfileJsonSerializer.KLL_BUCKETS in the Java profiler.
+_KLL_BUCKETS = 20
+
+
 def _finite_or_none(value):
     """Map non-finite numbers (NaN, Infinity) to None.
 
@@ -127,6 +131,53 @@ class FeatureDescriptiveStatistics:
     def from_response_json(cls, json_dict):
         json_decamelized = humps.decamelize(json_dict)
         return cls(**json_decamelized)
+
+    def _lacks_statistics(
+        self,
+        histograms: bool = False,
+        correlations: bool = False,
+        kll: bool = False,
+        exact_uniqueness: bool = False,
+    ) -> bool:
+        """Whether profiling with these flags would add a statistic these statistics lack.
+
+        A statistic the profiler cannot produce for this feature never counts as lacking, so profiling the same data again settles the check.
+        Extended statistics are only seen when they were read with their content.
+        """
+        extended = self._extended_statistics or {}
+        numeric = self._feature_type in ("Integral", "Fractional")
+        if histograms and "histogram" not in extended:
+            return True
+        if numeric and correlations and "correlations" not in extended:
+            return True
+        if numeric and kll and "kll" not in extended and self._kll_computable():
+            return True
+        return exact_uniqueness and self._uniqueness is None
+
+    def _kll_computable(self) -> bool:
+        # The profiler emits KLL buckets when the column has finite values over a
+        # usable bucket grid (ColumnProfiler.hasUsableBinGrid with KLL_BUCKETS).
+        # Registered min and max are finite only if every value is, so they are the
+        # sketch's range.
+        # Otherwise the outcome is unknown, and KLL is not required.
+        if not all(
+            isinstance(value, numbers.Real) and math.isfinite(value)
+            for value in (self._min, self._max)
+        ):
+            return False
+        value_range = self._max - self._min
+        if not math.isfinite(value_range):
+            return False
+        if value_range == 0:
+            return True
+        width = value_range / _KLL_BUCKETS
+        previous = self._min
+        for i in range(1, _KLL_BUCKETS):
+            edge = self._min + i * width
+            if not edge > previous:
+                return False
+            previous = edge
+        return True
 
     @classmethod
     def _from_deequ_json(cls, json_dict: dict) -> FeatureDescriptiveStatistics:

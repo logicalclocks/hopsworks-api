@@ -231,6 +231,8 @@ def collect(project: Any, doc: dict, slug: str, hours: int = 24) -> dict:
         for r in j["runs"]
         if r.get("final_status") in ("FAILED", "KILLED")
     )
+    # A failure that a later run of the same job recovered from is listed, not counted against the layer.
+    failing = health.failing_jobs(jobs)
     # A job that is gone or cannot be listed has no runs to fail.
     broken = [j["name"] for j in jobs if j.get("missing") or j.get("error")]
     troubled = [t["name"] for t in tables if t.get("problems")]
@@ -244,14 +246,15 @@ def collect(project: Any, doc: dict, slug: str, hours: int = 24) -> dict:
         "generated": now.isoformat(timespec="seconds"),
         "hours": hours,
         "overall": "failing"
-        if (failed or broken) and troubled
+        if (failing or broken) and troubled
         else "degraded"
-        if failed or broken or troubled
+        if failing or broken or troubled
         else "healthy",
         "counts": {
             "jobs": len(jobs),
             "runs": sum(len(j["runs"]) for j in jobs),
             "failed_runs": failed,
+            "failing_jobs": len(failing),
             "broken_jobs": len(broken),
             "services": 0,
             "unhealthy_services": 0,

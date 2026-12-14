@@ -1,0 +1,81 @@
+/* The chat page in the app's look: the Hopsworks theme the app shows around
+   it, light or dark as main.jsx sets the class. Loaded after the chat page's
+   own styles, whose colours are these variables. */
+
+:root.light {
+  color-scheme: light;
+  --hw-accent: #1eb182;
+  --primary: #1eb182;
+  --hw-bg: #ffffff;
+  --hw-text: #1d1d1f;
+  --hw-muted: #6b6b72;
+  --hw-border: #e7e7ec;
+  --hw-surface: #f7f7f9;
+}
+
+:root.dark {
+  color-scheme: dark;
+  --hw-accent: #1eb182;
+  --primary: #1eb182;
+  --hw-bg: #141416;
+  --hw-text: #ececf1;
+  --hw-muted: #9a9aa3;
+  --hw-border: #2b2b31;
+  --hw-surface: #1c1c20;
+}
+
+/* In a frame, the page around it says where this is and who is signed in:
+   the header stays only where it holds the button that opens the conversations. */
+.framed .hw-top {
+  display: none;
+}
+
+@media (max-width: 760px) {
+  .framed .hw-top {
+    display: flex;
+    padding: 6px 16px;
+  }
+
+  .framed .hw-identity,
+  .framed .hw-actions {
+    display: none;
+  }
+}
+
+.onto-step {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 2px 0;
+  font-size: 0.8125rem;
+  color: var(--hw-muted);
+}
+
+.onto-step-mark {
+  width: 1em;
+  text-align: center;
+  color: var(--hw-accent);
+}
+
+.onto-step-name {
+  color: var(--hw-text);
+}
+
+.onto-step[data-done="false"] .onto-step-name {
+  color: var(--hw-muted);
+}
+
+.onto-step-found {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.onto-answer {
+  display: block;
+  width: 100%;
+  border: 0;
+  margin: 4px 0 12px;
+  background: transparent;
+}

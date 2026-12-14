@@ -221,6 +221,38 @@ def test_create_forwards_git_auto_redeploy(apps):
     assert "ignoring" not in result.output
 
 
+def test_create_gives_the_app_a_model_of_the_llm_gateway(apps):
+    apps.create_app.return_value = _app()
+
+    picked = _invoke(
+        "create", "dash", "--path", "Resources/a.py", "--llm", "external:openai/gpt-5.4"
+    )
+
+    assert picked.exit_code == 0, picked.output
+    assert apps.create_app.call_args.kwargs["llm"] == {
+        "source": "EXTERNAL",
+        "id": "openai/gpt-5.4",
+    }
+
+
+@pytest.mark.parametrize("llm", [(), ("--llm", "default")])
+def test_create_without_a_pick_follows_the_project_default(apps, llm):
+    apps.create_app.return_value = _app()
+
+    result = _invoke("create", "dash", "--path", "Resources/a.py", *llm)
+
+    assert result.exit_code == 0, result.output
+    assert "llm" not in apps.create_app.call_args.kwargs
+
+
+def test_create_refuses_an_llm_it_cannot_read(apps):
+    result = _invoke("create", "dash", "--path", "Resources/a.py", "--llm", "gpt-5.4")
+
+    assert result.exit_code == 2
+    assert "SOURCE:ID" in result.output
+    apps.create_app.assert_not_called()
+
+
 def test_create_reports_a_failure(apps):
     apps.create_app.side_effect = RuntimeError("name taken")
     result = _invoke("create", "dash", "--path", "Resources/a.py")

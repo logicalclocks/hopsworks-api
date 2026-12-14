@@ -94,6 +94,10 @@ class TestValidation:
         with pytest.raises(ValueError, match="deployment"):
             DeploymentMemoryConfig(summarize={"provider": "hopsworks"})
 
+    def test_the_gateway_provider_needs_nothing_else(self):
+        config = DeploymentMemoryConfig(summarize="gateway")
+        assert config.summarize == {"provider": "gateway"}
+
     def test_the_provider_name_is_normalised(self):
         config = DeploymentMemoryConfig(summarize={"provider": "OpenAI"})
         assert config.summarize["provider"] == "openai"

@@ -15,9 +15,9 @@ categorical dimension with at most 60 of them, and never a query's result or the
 The filters it writes are bound as literals, never run as SQL (translator.py). Queries run on Trino as the member
 who started the app, so they see what that member can read.
 
-The LLM is any OpenAI-compatible chat endpoint, from the account environment variables of the member
-who started the app: LLM_URL (its base URL, such as https://api.openai.com/v1), LLM_MODEL and
-LLM_API_KEY. Without them the app says so and still runs queries edited by hand.
+The LLM is the model Hopsworks gives the app on the project's LLM gateway: the one picked for the app,
+or the project default model. The app calls it with its own serving key, so no endpoint and no API key
+is set anywhere. Without a usable model the app says so and still runs queries edited by hand.
 The semantic project is named in app.json, beside this file.
 
 A custom Hopsworks app: one process serving a JSON API under /api and a static JavaScript UI, bound
@@ -40,7 +40,6 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-import requests
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -54,11 +53,15 @@ SETTINGS = json.loads((HERE / "app.json").read_text(encoding="utf-8"))
 # A new build can add metrics: the catalog is read again after this long.
 CATALOG_SECONDS = 600
 LLM_TIMEOUT_S = 90
+# A Data owner can set the project default model while the app runs: the LLM is looked up again after this long.
+LLM_SECONDS = 300
 
 app = FastAPI(title="Ask the shop", docs_url=None, redoc_url=None)
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 _catalog: dict[str, Any] = {}
 _catalog_lock = threading.Lock()
+_llm_found: dict[str, Any] = {}
+_llm_lock = threading.Lock()
 
 
 class Ask(BaseModel):
@@ -71,11 +74,16 @@ class Run(BaseModel):
 
 
 @lru_cache(maxsize=1)
-def _semantic_project():
+def _project():
     # Deferred so the app starts and answers /health before the SDK connects.
     import hopsworks
 
-    project = hopsworks.login()
+    return hopsworks.login()
+
+
+@lru_cache(maxsize=1)
+def _semantic_project():
+    project = _project()
     found = project.get_semantic_layer_api().get_project(SETTINGS["semantic_project"])
     if found is None:
         raise HTTPException(
@@ -104,11 +112,29 @@ def _unit(metric: dict[str, Any]) -> str:
     return "number"
 
 
-def _llm_settings() -> tuple[str, str, str] | None:
-    url, model, key = (
-        os.environ.get(k, "").strip() for k in ("LLM_URL", "LLM_MODEL", "LLM_API_KEY")
-    )
-    return (url, model, key) if url and model and key else None
+def _look_up_llm() -> tuple[Any, str | None, str | None]:
+    from hsml.client.exceptions import ModelServingException
+
+    try:
+        client, model = _project().get_model_serving().get_workload_llm_client(
+            timeout=LLM_TIMEOUT_S
+        )
+    except ModelServingException as exc:  # the gateway off, or no default model
+        return None, None, str(exc)
+    except Exception:
+        # Its text can hold a raw backend response, which the page would show.
+        logging.getLogger(__name__).exception("Could not look up the app's LLM")
+        return None, None, "The app's LLM could not be looked up; the app's log says why."
+    return client, model, None
+
+
+def _llm() -> tuple[Any, str | None, str | None]:
+    """The app's model on the project's LLM gateway: `(client, model, None)`, or `(None, None, why)` without one."""
+    with _llm_lock:
+        if _llm_found.get("until", 0) < time.monotonic():
+            _llm_found["value"] = _look_up_llm()
+            _llm_found["until"] = time.monotonic() + LLM_SECONDS
+        return _llm_found["value"]
 
 
 def _temperature(model: str) -> dict[str, float]:
@@ -116,35 +142,31 @@ def _temperature(model: str) -> dict[str, float]:
 
     The o-series, GPT-5 and GPT-6 set their own sampling, so they are sent none. Only
     their whole ids match (o3, o4-mini, gpt-5.1), so a deployment named o11y keeps 0.
+    `default`, the project default model, may be one of them, so it is sent none too.
     """
     name = model.strip().lower().rsplit("/", 1)[-1]
-    if re.match(r"(o[134]|gpt-[56])([.-]|$)", name):
+    if name == "default" or re.match(r"(o[134]|gpt-[56])([.-]|$)", name):
         return {}
     return {"temperature": 0}
 
 
 def _chat(messages: list[dict[str, str]]) -> str:
-    """One reply of the OpenAI-compatible endpoint, at temperature 0 where the model takes one."""
-    url, model, key = _llm_settings()
-    url = url.rstrip("/")
-    if not url.endswith("/chat/completions"):
-        url += "/chat/completions"
-    reply = requests.post(
-        url,
-        headers={"Authorization": f"Bearer {key}"},
-        json={"model": model, "messages": messages, **_temperature(model)},
-        timeout=LLM_TIMEOUT_S,
-    )
-    if reply.status_code >= 400:
-        # The URL and the provider's reply can carry a credential, so they stay in the app's log.
-        logging.getLogger(__name__).error(
-            "The LLM at %s answered %s: %s", url, reply.status_code, reply.text[:300]
+    """One reply of the app's LLM, at temperature 0 where the model takes one."""
+    client, model, _ = _llm()
+    try:
+        reply = client.chat.completions.create(
+            model=model, messages=messages, **_temperature(model)
         )
+    except Exception as exc:
+        # The gateway's reply can carry a provider's text, so it stays in the app's log.
+        logging.getLogger(__name__).exception("The LLM %s did not answer", model)
+        status = getattr(exc, "status_code", None)
         raise HTTPException(
             502,
-            f"The LLM answered {reply.status_code}; the app's log has the detail.",
-        )
-    return reply.json()["choices"][0]["message"]["content"] or ""
+            (f"The LLM answered {status}" if status else "The LLM did not answer")
+            + "; the app's log has the detail.",
+        ) from exc
+    return reply.choices[0].message.content or ""
 
 
 def _plain(value: Any) -> Any:
@@ -198,12 +220,13 @@ def index() -> FileResponse:
 def get_catalog() -> dict:
     """The metrics and dimensions a question can use, the example questions, and whether an LLM is set."""
     found = catalog()
-    settings = _llm_settings()
+    client, model, problem = _llm()
     return {
         "semantic_project": SETTINGS["semantic_project"],
         "llm": {
-            "configured": settings is not None,
-            "model": settings[1] if settings else None,
+            "configured": client is not None,
+            "model": ("the project default model" if model == "default" else model),
+            "problem": problem,
         },
         "examples": found.examples,
         "metrics": [
@@ -216,11 +239,12 @@ def get_catalog() -> dict:
 @app.post("/api/ask")
 def ask(body: Ask) -> dict:
     """A question in plain language, translated into a semantic layer query and run."""
-    if _llm_settings() is None:
+    problem = _llm()[2]
+    if problem:
         raise HTTPException(
             503,
-            "No LLM is configured: set LLM_URL, LLM_MODEL and LLM_API_KEY in your account settings "
-            "(Environment variables) and restart the app. Queries edited by hand still run.",
+            f"The app has no LLM on the project's LLM gateway: {problem} "
+            "Queries edited by hand still run.",
         )
     found = catalog()
     outcome = translator.translate(

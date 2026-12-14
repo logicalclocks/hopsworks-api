@@ -888,11 +888,12 @@ class Engine:
         | ExternalFeatureGroup
         | feature_view.FeatureView
         | TrainingDataset,
+        end_commit_time: int | None = None,
     ) -> job.Job:
         stat_api = statistics_api.StatisticsApi(
             metadata_instance.feature_store_id, metadata_instance.ENTITY_TYPE
         )
-        job = stat_api._compute(metadata_instance)
+        job = stat_api._compute(metadata_instance, end_commit_time=end_commit_time)
         print(
             f"Statistics Job started successfully, you can follow the progress at \n{util._get_job_url(job.href)}"
         )

@@ -10944,6 +10944,32 @@ class TestPython:
         assert result is started_job
         assert wait.call_args.kwargs["execution"].id == 7
         last_execution.assert_not_called()
+        assert mock_stat_api.return_value._compute.call_args.kwargs == {
+            "end_commit_time": None
+        }
+
+    def test_profile_by_spark_asks_for_the_given_commit(self, mocker):
+        mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch("hsfs.util._get_job_url")
+        started_job = job.Job(
+            id=1,
+            name="fg_1_compute_stats",
+            creation_time=None,
+            config={},
+            job_type="PYSPARK",
+            creator=None,
+            executions={"id": 7, "state": "INITIALIZING"},
+        )
+        mock_stat_api = mocker.patch("hsfs.core.statistics_api.StatisticsApi")
+        mock_stat_api.return_value._compute.return_value = started_job
+        mocker.patch.object(started_job._execution_engine, "_wait_until_finished")
+        fg = mocker.Mock(feature_store_id=99, ENTITY_TYPE="featuregroups")
+
+        python.Engine()._profile_by_spark(fg, end_commit_time=1700000000000)
+
+        mock_stat_api.return_value._compute.assert_called_once_with(
+            fg, end_commit_time=1700000000000
+        )
 
     def test_profile_by_spark_falls_back_to_the_latest_execution(self, mocker):
         # A backend that returns the job alone gets the previous behaviour.

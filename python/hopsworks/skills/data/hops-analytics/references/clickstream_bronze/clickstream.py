@@ -1,11 +1,11 @@
-"""Synthetic clickstream bronze tables for a web shop: clicks, customers, products and orders.
+"""Synthetic clickstream bronze tables for a web shop, and the fact tables its metrics read.
 
 One program for the layer's three jobs, picked with --mode:
 
-- backfill: create the four bronze feature groups and fill them with the 30 days of history
-  up to the last midnight (UTC): 10,000 customers, 1,000 products, 20,000 orders and 1,000,000
-  clicks.
-- clicks: write 10,000 clicks for one hour.
+- backfill: create the feature groups and fill them with the 30 days of history up to the
+  last midnight (UTC): 10,000 customers, 1,000 products, 20,000 orders and 1,000,000 clicks.
+- clicks: write one hour of clicks, at the history's rate: about 1,400 an hour, more in the
+  evening than at night.
 - daily: write one day of new customers, products and orders, and the day's updates to them:
   profile changes, price changes, discontinued products and order status changes.
 
@@ -15,9 +15,16 @@ The rows of a window are drawn from a generator seeded with the window's start, 
 is derived from the window, so a replayed window rewrites the same rows.
 
 Bronze holds the data as it arrived: about 0.001% of clicks arrive twice (the same click_id
-under a new ingest_id, as an at-least-once collector delivers them), and an order's lines are
-a JSON array in its items column.
-Every table is an offline Delta feature group tagged analytics_table {"layer": "bronze"}.
+under a new ingest_id, as an at-least-once collector delivers them), an order's lines are a
+JSON array in its items column, and a changed customer, product or order is a further row with
+a new updated_at beside the earlier ones.
+
+Metrics cannot be defined on that, so each job also keeps three fact tables current, with one
+row per key: fct_sessions, fct_product_activity and fct_order_lines. The semantic layer in
+dbt/ is defined on them.
+
+Every table is an offline Delta feature group tagged analytics_table, with the layer bronze,
+or gold for the fact tables.
 """
 
 from __future__ import annotations
@@ -36,7 +43,6 @@ N_PRODUCTS = 1_000
 N_ORDERS = 20_000
 N_CLICKS = 1_000_000
 HISTORY_DAYS = 30
-HOURLY_CLICKS = 10_000
 DUPLICATE_RATE = 0.00001  # 0.001% of clicks arrive twice
 # A day's changes, as Poisson means.
 DAILY = {
@@ -112,6 +118,20 @@ EVENT_TYPES = [
     "purchase",
 ]
 EVENT_WEIGHTS = [0.32, 0.36, 0.1, 0.1, 0.03, 0.05, 0.04]
+# The fact tables' count of each event type.
+SESSION_EVENTS = {
+    "page_view": "page_views",
+    "search": "searches",
+    "product_view": "product_views",
+    "add_to_cart": "add_to_carts",
+    "begin_checkout": "checkouts",
+    "purchase": "purchases",
+}
+PRODUCT_EVENTS = {
+    "product_view": "views",
+    "add_to_cart": "add_to_carts",
+    "remove_from_cart": "cart_removals",
+}
 SEARCH_TERMS = [
     "running shoes",
     "hoodie",
@@ -137,6 +157,18 @@ def _rng(start: datetime, salt: int) -> np.random.Generator:
     return np.random.default_rng([_epoch(start), salt])
 
 
+def _traffic(hour):
+    """How busy an hour of the day is against the average hour: 0.2 at 07:00 to 1.8 at 19:00, averaging 1."""
+    return 1 + 0.8 * np.sin((hour - 13) / 24 * 2 * np.pi)
+
+
+def clicks_between(start: datetime, end: datetime) -> int:
+    """How many clicks the hours of [start, end) get: the history's rate, shaped as its days are."""
+    per_hour = N_CLICKS / (HISTORY_DAYS * 24)
+    hours = pd.date_range(start, end, freq="h", inclusive="left")
+    return max(1, round(float((per_hour * _traffic(hours.hour.to_numpy())).sum())))
+
+
 def _times(
     rng: np.random.Generator, start: datetime, end: datetime, n: int
 ) -> pd.Series:
@@ -147,7 +179,7 @@ def _times(
         offsets = rng.uniform(0, seconds, n)
     else:
         hours = np.arange(24)
-        shape = 1 + 0.8 * np.sin((hours - 13) / 24 * 2 * np.pi)
+        shape = _traffic(hours)
         hour = rng.choice(hours, n, p=shape / shape.sum())
         offsets = (
             rng.integers(0, days, n) * 86400.0 + hour * 3600.0 + rng.uniform(0, 3600, n)
@@ -392,8 +424,22 @@ def make_clicks(
     return clicks
 
 
+def as_of(rows: pd.DataFrame, key: str, before: datetime) -> pd.DataFrame:
+    """The version of each customer, product or order that was current just before a time, in key order.
+
+    Bronze keeps every version. Versions written later are left out, so a replayed window
+    starts from the same rows and draws the same changes.
+    """
+    known = rows[rows["updated_at"] < pd.Timestamp(before)]
+    return (
+        known.sort_values([key, "updated_at"])
+        .drop_duplicates(key, keep="last")
+        .reset_index(drop=True)
+    )
+
+
 def _duplicates(rng: np.random.Generator, n: int) -> np.ndarray:
-    """The rows delivered twice: DUPLICATE_RATE of n, drawn so an hour of 10,000 clicks gets one about every ten hours."""
+    """The rows delivered twice: DUPLICATE_RATE of n, drawn so an hour of 1,400 clicks gets one about every three days."""
     expected = n * DUPLICATE_RATE
     count = (
         int(round(expected)) if expected >= 1 else int(rng.binomial(n, DUPLICATE_RATE))
@@ -411,12 +457,11 @@ def daily_changes(
 ) -> dict[str, pd.DataFrame]:
     """One day's new and changed rows of customers, products and orders.
 
-    Drawn from the rows that existed before the day, so a replayed day draws the same ids.
+    The tables are given with every version of their rows, as bronze keeps them.
     """
-    before = pd.Timestamp(start)
-    customers = customers[customers["signup_ts"] < before]
-    products = products[products["created_at"] < before]
-    orders = orders[orders["order_ts"] < before]
+    customers = as_of(customers, "customer_id", start)
+    products = as_of(products, "product_id", start)
+    orders = as_of(orders, "order_id", start)
 
     signups = _times(rng, start, end, int(rng.poisson(DAILY["new_customers"])))
     new_customers = make_customers(
@@ -485,6 +530,105 @@ def daily_changes(
         "orders": pd.concat([new_orders, progressed], ignore_index=True),
     }
 
+
+# region Fact tables
+
+
+def session_facts(clicks: pd.DataFrame) -> pd.DataFrame:
+    """One row per browsing session: who, from where, and how many events of each type; a click delivered twice counts once."""
+    clicks = clicks.drop_duplicates("click_id").sort_values(["session_id", "event_ts"])
+    by_session = clicks.groupby("session_id")
+    facts = by_session.agg(
+        started_at=("event_ts", "min"),
+        ended_at=("event_ts", "max"),
+        anonymous_id=("anonymous_id", "first"),
+        customer_id=("customer_id", "first"),
+        device=("device", "first"),
+        country=("country", "first"),
+        referrer=("referrer", "first"),
+        clicks=("click_id", "size"),
+    )
+    facts["visitor"] = np.where(facts["customer_id"].isna(), "anonymous", "customer")
+    facts["duration_s"] = (
+        facts.pop("ended_at") - facts["started_at"]
+    ).dt.total_seconds()
+    events = pd.crosstab(clicks["session_id"], clicks["event_type"]).reindex(
+        columns=EVENT_TYPES, fill_value=0
+    )
+    for event, column in SESSION_EVENTS.items():
+        facts[column] = events[event]
+    return facts.reset_index()
+
+
+def product_facts(clicks: pd.DataFrame, products: pd.DataFrame) -> pd.DataFrame:
+    """One row per product and hour with events: how often it was viewed, and put in and taken out of a cart."""
+    clicks = clicks.drop_duplicates("click_id")
+    clicks = clicks[clicks["product_id"].notna()]
+    keys = {
+        "product_id": clicks["product_id"].astype("int64"),
+        "hour": clicks["event_ts"].dt.floor("h"),
+    }
+    events = (
+        pd.crosstab([keys["product_id"], keys["hour"]], clicks["event_type"])
+        .reindex(columns=list(PRODUCT_EVENTS), fill_value=0)
+        .rename(columns=PRODUCT_EVENTS)
+        .rename_axis(index=["product_id", "hour"], columns=None)
+        .reset_index()
+    )
+    return events.merge(_catalog(products), on="product_id")
+
+
+def order_line_facts(
+    orders: pd.DataFrame, customers: pd.DataFrame, products: pd.DataFrame
+) -> pd.DataFrame:
+    """One row per product in each order, with the order's status and the customer and product it is reported by."""
+    lines = pd.DataFrame(
+        [
+            (order, number, line["product_id"], line["quantity"], line["unit_price"])
+            for order, items in zip(orders["order_id"], orders["items"], strict=True)
+            for number, line in enumerate(json.loads(items), 1)
+        ],
+        columns=["order_id", "line_number", "product_id", "quantity", "unit_price"],
+    )
+    lines["amount"] = (lines["quantity"] * lines["unit_price"]).round(2)
+    order = orders[
+        [
+            "order_id",
+            "customer_id",
+            "order_ts",
+            "status",
+            "payment_method",
+            "shipping_country",
+        ]
+    ]
+    customer = customers[["customer_id", "country", "segment"]].rename(
+        columns={"country": "customer_country", "segment": "customer_segment"}
+    )
+    return (
+        lines.merge(order, on="order_id")
+        .merge(customer, on="customer_id")
+        .merge(_catalog(products), on="product_id")
+    )
+
+
+def changed_order_lines(
+    current: dict[str, pd.DataFrame], changes: dict[str, pd.DataFrame], end: datetime
+) -> pd.DataFrame:
+    """The fact rows of the orders a day changed, each order line with the order's new status, by the customers and products as the day ended."""
+    customers, products = (
+        as_of(pd.concat([current[table], changes[table]]), key, end)
+        for table, key in (("customers", "customer_id"), ("products", "product_id"))
+    )
+    return order_line_facts(changes["orders"], customers, products)
+
+
+def _catalog(products: pd.DataFrame) -> pd.DataFrame:
+    return products[["product_id", "name", "category", "brand"]].rename(
+        columns={"name": "product_name"}
+    )
+
+
+# endregion
 
 # region Feature groups
 
@@ -563,18 +707,80 @@ TABLES = {
             "event_date": "The UTC date of event_ts, the partition.",
         },
     },
+    # No event time: a row written again replaces the earlier one.
+    "fct_sessions": {
+        "layer": "gold",
+        "primary_key": ["session_id"],
+        "description": "One row per browsing session of the web shop, from the clicks delivered for it, each counted once.",
+        "features": {
+            "session_id": "The browsing session.",
+            "started_at": "Its first event (UTC).",
+            "anonymous_id": "The browser's cookie id.",
+            "customer_id": "The logged-in customer, null for an anonymous visitor.",
+            "device": "mobile, desktop or tablet.",
+            "country": "ISO 3166 country code from the visitor's IP address.",
+            "referrer": "Where the session came from.",
+            "clicks": "Events in the session.",
+            "visitor": "customer when logged in, else anonymous.",
+            "duration_s": "Seconds from its first event to its last.",
+            "page_views": "page_view events.",
+            "searches": "search events.",
+            "product_views": "product_view events.",
+            "add_to_carts": "add_to_cart events.",
+            "checkouts": "begin_checkout events.",
+            "purchases": "purchase events.",
+        },
+    },
+    "fct_product_activity": {
+        "layer": "gold",
+        "primary_key": ["product_id", "hour"],
+        "description": "One row per product and hour in which it was viewed, or put in or taken out of a cart.",
+        "features": {
+            "product_id": "The product's id in the shop.",
+            "hour": "The hour the events happened in (UTC).",
+            "views": "product_view events.",
+            "add_to_carts": "add_to_cart events.",
+            "cart_removals": "remove_from_cart events.",
+            "product_name": "Product name.",
+            "category": "Catalog category.",
+            "brand": "Brand.",
+        },
+    },
+    "fct_order_lines": {
+        "layer": "gold",
+        "primary_key": ["order_id", "line_number"],
+        "description": "One row per product in an order, with the order's latest status. Amounts are in EUR.",
+        "features": {
+            "order_id": "The order's id.",
+            "line_number": "The line's place in the order, from 1.",
+            "product_id": "The product's id in the shop.",
+            "quantity": "Units ordered.",
+            "unit_price": "Price of one unit, in EUR.",
+            "amount": "quantity times unit_price, in EUR.",
+            "customer_id": "The customer who placed the order.",
+            "order_ts": "When it was placed (UTC).",
+            "status": "The order's latest status: placed, paid, shipped, delivered, cancelled or returned.",
+            "payment_method": "card, paypal, klarna or apple_pay.",
+            "shipping_country": "ISO 3166 country code it ships to.",
+            "customer_country": "ISO 3166 country code of the customer's address.",
+            "customer_segment": "CRM segment: new, regular, loyal or vip.",
+            "product_name": "Product name.",
+            "category": "Catalog category.",
+            "brand": "Brand.",
+        },
+    },
 }
 
 
 def _feature_group(fs, table: str, lifecycle: str):
-    """The bronze feature group of a table, created and tagged on first use."""
+    """The feature group of a table, created and tagged on first use."""
     spec = TABLES[table]
     return fs.get_or_create_feature_group(
         name=PREFIX + table,
         version=1,
         description=spec["description"],
         primary_key=spec["primary_key"],
-        event_time=spec["event_time"],
+        event_time=spec.get("event_time"),
         partition_key=spec.get("partition_key", []),
         online_enabled=False,
         time_travel_format="DELTA",
@@ -583,7 +789,7 @@ def _feature_group(fs, table: str, lifecycle: str):
 
 
 def _insert(fg, df: pd.DataFrame, lifecycle: str) -> None:
-    """Upsert rows on the primary key; a new feature group gets its feature descriptions and bronze tag."""
+    """Upsert rows on the primary key and event time; a new feature group gets its feature descriptions and tag."""
     created = fg.id is None
     fg.insert(df, write_options={"wait_for_job": True})
     print(f"{fg.name}: wrote {len(df)} rows", flush=True)
@@ -591,7 +797,8 @@ def _insert(fg, df: pd.DataFrame, lifecycle: str) -> None:
         table = fg.name[len(PREFIX) :]
         for feature, description in TABLES[table]["features"].items():
             fg.update_feature_description(feature, description)
-        fg.add_tag(TAG, {"layer": "bronze", "lifecycle": lifecycle})
+        layer = TABLES[table].get("layer", "bronze")
+        fg.add_tag(TAG, {"layer": layer, "lifecycle": lifecycle})
 
 
 def _read(fg, columns: list[str]) -> pd.DataFrame:
@@ -657,23 +864,36 @@ def backfill(fs, lifecycle: str, end: datetime) -> None:
         ("products", products),
         ("orders", orders),
         ("clicks", clicks),
+        ("fct_sessions", session_facts(clicks)),
+        ("fct_product_activity", product_facts(clicks, products)),
+        ("fct_order_lines", order_line_facts(orders, customers, products)),
     ):
         _insert(_feature_group(fs, table, lifecycle), _naive(df), lifecycle)
 
 
 def hourly_clicks(fs, lifecycle: str, start: datetime, end: datetime) -> None:
-    customers = _naive(
-        _read(_feature_group(fs, "customers", lifecycle), ["customer_id", "signup_ts"])
+    # As the day began: the daily job writes the day's changes only after it has ended.
+    today = datetime(start.year, start.month, start.day)
+    customers, products = (
+        as_of(_naive(_read(_feature_group(fs, table, lifecycle), columns)), key, today)
+        for table, key, columns in (
+            ("customers", "customer_id", ["customer_id", "updated_at"]),
+            (
+                "products",
+                "product_id",
+                ["product_id", "name", "category", "brand", "is_active", "updated_at"],
+            ),
+        )
     )
-    products = _read(
-        _feature_group(fs, "products", lifecycle), ["product_id", "is_active"]
-    )
-    customers = customers[customers["signup_ts"] < pd.Timestamp(end)]
-    hours = max(1, round((end - start).total_seconds() / 3600))
     clicks = make_clicks(
-        _rng(start, 2), start, end, HOURLY_CLICKS * hours, customers, products
+        _rng(start, 2), start, end, clicks_between(start, end), customers, products
     )
-    _insert(_feature_group(fs, "clicks", lifecycle), _naive(clicks), lifecycle)
+    for table, df in (
+        ("clicks", clicks),
+        ("fct_sessions", session_facts(clicks)),
+        ("fct_product_activity", product_facts(clicks, products)),
+    ):
+        _insert(_feature_group(fs, table, lifecycle), _naive(df), lifecycle)
 
 
 def daily_update(fs, lifecycle: str, start: datetime, end: datetime) -> None:
@@ -693,6 +913,10 @@ def daily_update(fs, lifecycle: str, start: datetime, end: datetime) -> None:
     )
     for table, fg in groups.items():
         _insert(fg, _naive(changes[table]), lifecycle)
+    lines = changed_order_lines(current, changes, end)
+    _insert(
+        _feature_group(fs, "fct_order_lines", lifecycle), _naive(lines), lifecycle
+    )
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:

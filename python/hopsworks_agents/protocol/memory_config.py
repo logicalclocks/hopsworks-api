@@ -33,6 +33,9 @@ The JSON, every key optional::
       "message_retention_days": 30
     }
 
+``"summarize": {"provider": "gateway"}`` folds with the model the project's LLM
+gateway gives the deployment, the one the agent answers with, on the pod's own key.
+
 A policy switches on every tier it does not mention, so ``{"enabled": true}``
 gives semantic and episodic memory as well as the conversation itself. Set
 ``"long_term": false`` or ``"search": false`` to leave one out. The summarizer
@@ -116,6 +119,10 @@ def _summarizer(spec: Any):
             log.warning("%s: a hopsworks summarizer needs 'deployment'", ENV_VAR)
             return None
         return summarizers.hopsworks_summarizer(deployment, model)
+    if provider == "gateway":
+        # The project's LLM gateway: Hopsworks gave the pod its address and the
+        # model picked for the deployment, and the pod calls it with its own key.
+        return summarizers.gateway_summarizer(model)
     if provider == "openai":
         kwargs: dict[str, Any] = {"base_url": spec.get("base_url") or None}
         if secret:

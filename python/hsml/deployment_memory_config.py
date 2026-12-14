@@ -53,10 +53,11 @@ class DeploymentMemoryConfig:
         enabled: Whether the deployment configures memory at all. Defaults to True.
         summarize:
             Which model folds older turns into the rolling summary, as a dict with a
-            ``provider`` of ``hopsworks``, ``openai`` or ``anthropic``.
+            ``provider`` of ``hopsworks``, ``gateway``, ``openai`` or ``anthropic``.
             The Hopsworks provider names an LLM deployed in the same project with
-            ``deployment`` and needs no key; the others take an optional ``model``,
-            ``api_key_secret`` and ``base_url``.
+            ``deployment`` and needs no key.
+            The gateway provider is the model the project's LLM gateway gives the deployment, the one picked for it or the project's default, and needs no key either.
+            The others take an optional ``model``, ``api_key_secret`` and ``base_url``.
             None keeps every turn verbatim.
         long_term: Whether the agent keeps what it decides to remember across conversations.
             This is the store the ``remember`` / ``recall`` / ``forget`` tools write to, scoped
@@ -80,7 +81,13 @@ class DeploymentMemoryConfig:
     PROVIDER_HOPSWORKS = "hopsworks"
     PROVIDER_OPENAI = "openai"
     PROVIDER_ANTHROPIC = "anthropic"
-    VALID_PROVIDERS = (PROVIDER_HOPSWORKS, PROVIDER_OPENAI, PROVIDER_ANTHROPIC)
+    PROVIDER_GATEWAY = "gateway"
+    VALID_PROVIDERS = (
+        PROVIDER_HOPSWORKS,
+        PROVIDER_GATEWAY,
+        PROVIDER_OPENAI,
+        PROVIDER_ANTHROPIC,
+    )
 
     def __init__(
         self,

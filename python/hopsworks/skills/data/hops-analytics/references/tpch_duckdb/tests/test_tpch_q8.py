@@ -90,7 +90,7 @@ def test_the_source_tables_are_every_tpch_table_with_unique_keys(built):
     con = duckdb.connect(str(path), read_only=True)
     try:
         for table, (primary_key, event_time) in pipeline.SOURCES.items():
-            frame = con.execute(pipeline.source_query(con, table)).fetch_arrow_table()
+            frame = con.execute(pipeline.source_query(con, table)).to_arrow_table()
             assert frame.num_rows == counts[table], table
             assert not any(pa.types.is_decimal(f.type) for f in frame.schema), table
             keys = frame.select(primary_key).to_pandas()

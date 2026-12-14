@@ -194,6 +194,9 @@ def _execute(
     if not sql:
         raise click.ClickException("Empty SQL.")
     conn = _connect(ctx, catalog, schema)
+    # Installed when there is a connection: hopsworks needs trino to make one.
+    from trino import exceptions as trino_errors  # noqa: PLC0415
+
     cur = None
     try:
         cur = conn.cursor()
@@ -210,6 +213,10 @@ def _execute(
                 output.print_json({"affected_rows": affected})
             return
         _render_rows(description, _iter_rows(cur, limit), limit)
+    except trino_errors.TrinoQueryError as exc:
+        raise click.ClickException(f"{exc.error_name}: {exc.message}") from exc
+    except (trino_errors.Error, trino_errors.HttpError) as exc:
+        raise click.ClickException(f"Query failed: {exc}") from exc
     finally:
         # Closing the Trino cursor cancels outstanding pages. Closing the connection only closes HTTP.
         if cur is not None:
