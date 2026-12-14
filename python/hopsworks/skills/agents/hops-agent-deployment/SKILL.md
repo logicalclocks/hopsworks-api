@@ -419,6 +419,7 @@ address. See "End-user feedback" in `python/hopsworks_agents/protocol/README.md`
 - Scheduled/batch coding agent instead of a served one: **hops-agent-task**.
 - Model-backed online predictor: **hops-online-inference**.
 - Instances, scale metric, scale to zero when idle: [hops-autoscaling](../../scaling/hops-autoscaling/SKILL.md).
+- Answering questions about metrics: `semantic_tools(framework, "<semantic project>")` in the tool list, see [hops-semantic](../../data/hops-semantic/references/agent-tools.md).
 - Agent serving dependencies: [hops-environments](../../platform/hops-environments/SKILL.md) — clone `python-agent-pipeline` and install requirements.
 - Give the agent feature-store access for RAG: **hops-fv** (online feature vectors). Pass entity IDs (e.g. `user_id`) in the query so the agent can look up application state from the feature store.
 - Agent memory or app state in the project database (`MYSQL_*` variables, password secret, privileges, RonDB table rules): **hops-app-db**.

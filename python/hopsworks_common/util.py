@@ -371,6 +371,25 @@ def _get_hostname_replaced_url(sub_path: str) -> str:
     return url_parsed.geturl()
 
 
+def _get_app_proxy_url(app_url: str) -> str:
+    """Return the address people open an app at, from the path the backend reports for it.
+
+    The host is the public one, not the address this client reached the backend at: inside the cluster that is a service name no browser resolves.
+
+    Parameters:
+        app_url: The app's path under the Hopsworks REST API, with or without the `hopsworks-api/` prefix, or an absolute URL, which is returned as it is.
+
+    Returns:
+        The URL of the app.
+    """
+    app_url = app_url.lstrip("/")
+    if app_url.startswith(("http://", "https://")):
+        return app_url
+    if not app_url.startswith("hopsworks-api/"):
+        app_url = "hopsworks-api/" + app_url
+    return _get_hostname_replaced_url("/" + app_url)
+
+
 @also_available_as("hopsworks.util._verify_attribute_key_names")
 def _verify_attribute_key_names(
     feature_group_obj,  #  FeatureGroup | ExternalFeatureGroup | SpineGroup
