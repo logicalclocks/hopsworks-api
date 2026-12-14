@@ -50,8 +50,9 @@ lists them), and every stored key is injected regardless of provider. Copilot
 takes an OAuth token or a **fine-grained** personal access token and refuses a
 classic `ghp_` PAT outright. A copilot task with no `GITHUB` key falls back to the token
 of the user's github.com git provider (`project.get_git_api().set_provider("GitHub",
-user, token, host="github.com")`), so a PAT stored for git also signs copilot in, unless it is a classic
-`ghp_` token, which is skipped so it cannot shadow a terminal login. A login made in the terminal (`claude`, `codex`, or
+user, token, host="github.com")`) only when the task has `gitCredentials: true` and
+the run is one its grant owner starts without arguments; then a PAT stored for git also signs copilot in, unless it is a classic
+`ghp_` token, which is skipped so it cannot shadow a terminal login. Any other copilot run needs a `GITHUB` key or a terminal login. A login made in the terminal (`claude`, `codex`, or
 `copilot` then `/login`) is reused by the pod too, so a user who has signed in
 there needs no stored key. A per-job
 `envVars: ["ANTHROPIC_API_KEY=..."]` overrides the account value (env precedence:
@@ -119,7 +120,7 @@ The UI form (**Agents → Agent Tasks → Create Agent Task**) has the same fiel
 | `cliArgs` | codex and copilot: extra flags appended after the provider's defaults (codex: `-c web_search=live --model gpt-6.2-sol`; copilot: `--deny-tool=shell(rm:*)`, and a copilot `--deny-tool` beats every allow) |
 | `environmentName` | `agent-job` (default) or a clone of it; anything else is rejected with 400 |
 | `envVars` | `["KEY=VALUE", ...]`; names with the `HOPS_`, `HOPSWORKS_`, `HOPSFS_`, `AGENT_` prefixes are reserved (400) |
-| `gitCredentials` | `true` gives the agent your saved git provider credentials (Account Settings > Git providers), as a terminal has them, so it can clone and push over HTTPS. Off by default. The grant is yours: only runs you start get them (scheduled runs of a job you created too), another member's runs get none, a run with arguments (which replace the prompt, e.g. from Airflow) gets none, it turns off when another member saves the job, and a copy starts without it. A copilot job uses the saved GitHub token as its login only in runs that get these credentials. To limit what the agent reaches, save a narrower token in Git providers; never put a token in `envVars` or an account environment variable, which are written into the agent's pod, readable by project members |
+| `gitCredentials` | `true` gives the agent your saved git provider credentials (Account Settings > Git providers), as a terminal has them, so it can clone and push over HTTPS. Off by default. The grant is yours: only runs you start without arguments get them (scheduled runs of a job you created too). Another member's runs, runs an Airflow DAG starts and runs with arguments get none; it turns off when another member or a DAG saves the job, and a copy starts without it. A run gets none after the job's environment is rebuilt or its `skillsRef` file changes, until you save the job again. Only you can create or change the job's schedule (403 for anyone else). A granted run gets only your own account environment variables, not other members' project ones. A copilot job uses the saved GitHub token as its login only in runs that get these credentials. To limit what the agent reaches, save a narrower token in Git providers; keep tokens out of `envVars` and account environment variables, which project members can read |
 | `resourceConfig` | `{"cores", "memory" (MB), "gpus"}` |
 | `outputPath` | overrides the result directory (default `Resources/jobs/<job>/<execution id>`) |
 
