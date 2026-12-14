@@ -56,7 +56,9 @@ creates, starts, and waits for serving in one call. It takes a **HopsFS-absolute
 path, while the SDK `create_app(app_path=...)` takes a **project-relative** one
 (`Users/<username>/app.py`); each surface rejects the other's form. Routing and
 readiness are `--app-base-path` and `--readiness-probe-path`. `logs` / `redeploy`
-may be absent on older deployed `hops` binaries.
+may be absent on older deployed `hops` binaries. A name in use is refused with
+HTTP 412; `--overwrite` (SDK `overwrite=True`) replaces that app or job with the
+new options.
 
 An app that calls an LLM uses a model of the project's LLM gateway, never an endpoint
 or API key of its own: `project.get_model_serving().get_workload_llm_client()` returns
@@ -435,11 +437,16 @@ without asking, at most five attempts:
 1. `hops app logs <name>`: read the error and name the cause in one line.
 2. Change the source. A missing library is an environment fix (a pin in
    `app-requirements.txt` installed into the clone), never a workaround in the
-   code. Out of memory: raise `--memory` once and say so.
+   code. Out of memory: re-run `hops app create` with the same options except
+   `--start`, a higher `--memory` and `--overwrite`, once, and say so; step 4
+   then applies it.
 3. Upload (`hops files upload ... --overwrite`), or push for a git-backed app.
-4. A running app: `hops app redeploy <name>`. An app that failed to start:
-   `hops app start <name>` (redeploy refuses an app that is not running). Wait
-   for `RUNNING` and serving, and rerun the smoke tests.
+4. Go by the state `hops app info <name>` shows. A run that has ended
+   (`STOPPED`, `FINISHED`, `KILLED`, `FAILED`, or another failure such as
+   `INITIALIZATION_FAILED`): `hops app start <name>`. Any other state, such as
+   `RUNNING`, `IDLE` or `REDEPLOYING`: `hops app redeploy <name>`. Start refuses
+   an app whose run has not ended, and redeploy one whose run has. Wait for
+   `RUNNING` and serving, and rerun the smoke tests.
 
 After the fifth attempt, stop with the last lines of the logs and what was tried.
 

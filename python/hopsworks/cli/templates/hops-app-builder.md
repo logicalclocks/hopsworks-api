@@ -29,6 +29,11 @@ its "Apps built by `/hops app`" and "Fix loop" sections and `references/app_skel
   hops app url <name>
   ```
 
+  Look first with `hops app info <name>`, since a create on a name in use is refused with 412.
+  An app of that name whose `Path` is this app's `app.py` is this app from an earlier run, such as a
+  resumed build: run the create with `--overwrite` and without `--start`, then start or redeploy it
+  by its state, as the fix loop below says. An app or job of that name with another `Path` is not
+  this app: never replace it with `--overwrite`; stop and report that the name is taken.
   `serving=yes` means the readiness probe on `/health` passed. `hops app info <name>` must show
   `Routing: root`: in the compatibility prefix mode the proxy forwards
   `/hopsworks-api/pythonapp/<project>/<name>/...` unchanged, so an app written for `/` answers 404
@@ -65,10 +70,13 @@ No CDN and no build step: fonts are the system stack, charts are inline SVG or C
 ## Fix loop
 
 On a failed start, a stop in serving, or a failed smoke test: `hops app logs <name>`, name the cause
-in one line, change the source, upload, then `hops app redeploy <name>` for a running app or
-`hops app start <name>` for one that failed, and smoke-test again. A missing library is a pin in
-the clone, never a workaround in the code; running out of memory raises `--memory` once. At most
-five attempts, then stop with the last lines of the logs and what was tried.
+in one line, change the source, upload, then go by the state `hops app info <name>` shows:
+`hops app start <name>` for a run that has ended (`STOPPED`, `FINISHED`, `KILLED`, `FAILED` or
+another failure), `hops app redeploy <name>` for any other state (`RUNNING`, `IDLE`, `REDEPLOYING`
+or still starting), and smoke-test again. A missing library is a pin in the clone, never a
+workaround in the code; running out of memory re-runs `hops app create` with the same options
+except `--start`, a higher `--memory` and `--overwrite`, once, then starts or redeploys the app as
+above. At most five attempts, then stop with the last lines of the logs and what was tried.
 
 ## Return
 

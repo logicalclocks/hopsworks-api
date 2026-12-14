@@ -75,6 +75,30 @@ class TestAppApiCreate:
         assert "appPort" not in body
         assert "description" not in body
 
+    def test_create_app_sends_if_none_match(self, mock_client, api, mocker):
+        mocker.patch(
+            "hopsworks_common.core.app_api.util._convert_to_abs",
+            return_value="/Projects/demo/Resources/app.py",
+        )
+
+        api.create_app("my_app", app_path="Resources/app.py")
+
+        headers = mock_client._send_request.call_args.kwargs["headers"]
+        assert headers["If-None-Match"] == "*"
+
+    def test_create_app_with_overwrite_sends_no_if_none_match(
+        self, mock_client, api, mocker
+    ):
+        mocker.patch(
+            "hopsworks_common.core.app_api.util._convert_to_abs",
+            return_value="/Projects/demo/Resources/app.py",
+        )
+
+        api.create_app("my_app", app_path="Resources/app.py", overwrite=True)
+
+        headers = mock_client._send_request.call_args.kwargs["headers"]
+        assert "If-None-Match" not in headers
+
     def test_create_streamlit_app_requires_path(self, mock_client, api):
         with pytest.raises(ValueError, match="app_path is required"):
             api.create_app("my_app")
