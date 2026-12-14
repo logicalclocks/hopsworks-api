@@ -181,7 +181,8 @@ the previous `system.yaml` and code; then apply it like any edit, which re-point
 schedules, deployment and app at the previous versions without rebuilding them, and commits that
 as its own apply. In the same commit, record each superseded feature view and model in
 `system.yaml` under `training.history`, one entry per apply as
-`{feature_view: <name> v<old>, model: <name> v<old>}`: a delete removes every version of the
+`{feature_view: <name> v<old>, model: <name> v<old>}`, leaving out the one the apply did not
+replace: a delete removes every version of the
 feature groups a system writes, and of its feature views and models the versions `system.yaml`
 records, these included.
 An apply ends like any build, with `verify` and a release: `minor` for a changed specification,

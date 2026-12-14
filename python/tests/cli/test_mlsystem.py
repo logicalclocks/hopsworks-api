@@ -299,6 +299,34 @@ def test_a_failed_delete_keeps_the_system_registered_and_a_rerun_finishes(
     assert deleted[-1] == "directory Resources/churn-example" and removed == [7]
 
 
+def test_a_version_that_is_not_a_whole_number_stops_the_delete_before_anything_goes(
+    monkeypatch, logged_in, system_dir
+):
+    import yaml
+    from hopsworks.cli import teardown
+
+    training = {**SPEC["training"], "model": {"name": "churn_model", "version": "v1"}}
+    (system_dir / "system.yaml").write_text(
+        yaml.safe_dump({**SPEC, "training": training})
+    )
+    deleted, removed = [], []
+    monkeypatch.setattr(teardown.Deleter, "delete", lambda self, a: deleted.append(a))
+    monkeypatch.setattr(ml_system_api, "_list", lambda factory=None: SYSTEMS[:1])
+    monkeypatch.setattr(ml_system_api, "_remove", removed.append)
+
+    done = CliRunner().invoke(
+        cli, ["factory", "system", "delete", "7", "--assets", "--yes"]
+    )
+
+    assert done.exit_code != 0
+    assert (
+        "Model churn_model at training.model in system.yaml records version 'v1', "
+        "which is not a whole number of at least 1." in done.output
+    )
+    assert deleted == [] and removed == []
+    assert (system_dir / "system.yaml").is_file()
+
+
 def test_metadata_only_needs_no_system_yaml(monkeypatch, logged_in):
     removed = []
     monkeypatch.setattr(ml_system_api, "_list", lambda factory=None: SYSTEMS)

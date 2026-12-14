@@ -569,8 +569,29 @@ def test_a_lookup_that_finds_nothing_is_gone_and_one_that_fails_raises(
             "training": {"model": "churn_model v2"},
             "outputs": {"feature_views": ["churn_fv v2"]},
         },
+        # A YAML loader reads a quoted version as a string.
+        {
+            "outputs": {
+                "models": [{"name": "churn_model", "version": "2"}],
+                "feature_views": [{"name": "churn_fv", "version": " 2 "}],
+            }
+        },
+        {
+            "training": {
+                "feature_view": {"name": "churn_fv", "version": "2"},
+                "model": {"name": "churn_model", "version": "2"},
+            }
+        },
     ],
-    ids=["outputs", "outputs-by-kind", "training", "described", "named-with-a-version"],
+    ids=[
+        "outputs",
+        "outputs-by-kind",
+        "training",
+        "described",
+        "named-with-a-version",
+        "quoted-outputs",
+        "quoted-training",
+    ],
 )
 def test_only_the_recorded_version_of_a_model_or_feature_view_is_deleted(project, doc):
     models = {1: _item(), 2: _item()}
@@ -597,6 +618,133 @@ def test_only_the_recorded_version_of_a_model_or_feature_view_is_deleted(project
         "model churn_model v2",
         "feature view churn_fv v2",
     ]
+
+
+# Each record shape a model, feature view or created feature group takes its version from.
+VERSIONED_RECORDS = {
+    "training.model": lambda v: {
+        "training": {"model": {"name": "churn_model", "version": v}}
+    },
+    "training.runs.model": lambda v: {
+        "training": {"runs": [{"model": {"name": "churn_research", "version": v}}]}
+    },
+    "training.feature_views": lambda v: {
+        "training": {"feature_views": [{"name": "churn_fv", "version": v}]}
+    },
+    "outputs.models": lambda v: {
+        "outputs": {"models": [{"name": "churn_model", "version": v}]}
+    },
+    "outputs": lambda v: {
+        "outputs": [{"kind": "feature_view", "name": "churn_fv", "version": v}]
+    },
+    "outputs.feature_groups": lambda v: {
+        "outputs": {"feature_groups": [{"name": "churn_scores", "version": v}]}
+    },
+    "data.events.writes": lambda v: {
+        "data": {"events": {"writes": {"feature_group": "churn_events", "version": v}}}
+    },
+}
+RECORDED_AS = {
+    "training.model": "Model churn_model",
+    "training.runs.model": "Model churn_research",
+    "training.feature_views": "Feature view churn_fv",
+    "outputs.models": "Model churn_model",
+    "outputs": "Feature view churn_fv",
+    "outputs.feature_groups": "Feature group churn_scores",
+    "data.events.writes": "Feature group churn_events",
+}
+
+
+@pytest.mark.parametrize("value", [2.5, "v2", "latest", [2], True, 0, -1, None])
+@pytest.mark.parametrize("where", list(VERSIONED_RECORDS))
+def test_a_version_that_is_not_a_whole_number_stops_the_plan(where, value):
+    """Read as no version, it would delete every version."""
+    with pytest.raises(click.ClickException) as refused:
+        teardown.plan(VERSIONED_RECORDS[where](value), "churn", {})
+
+    assert refused.value.message == (
+        f"{RECORDED_AS[where]} at {where} in system.yaml records version {value!r}, "
+        "which is not a whole number of at least 1."
+    )
+
+
+@pytest.mark.parametrize(
+    ("training", "message"),
+    [
+        (
+            {"model": "churn_model v0"},
+            "Model churn_model at training.model in system.yaml records version '0', "
+            "which is not a whole number of at least 1.",
+        ),
+        (
+            {"model": "churn_model v2.5"},
+            "Model churn_model at training.model in system.yaml records version '2.5', "
+            "which is not a whole number of at least 1.",
+        ),
+        (
+            {"history": [{"feature_view": "churn_daily"}]},
+            "Feature view 'churn_daily' at training.history in system.yaml "
+            "is not written <name> v<N>.",
+        ),
+        (
+            {"history": [{"model": {"name": "churn_model", "version": 1}}]},
+            "Model {'name': 'churn_model', 'version': 1} at training.history in "
+            "system.yaml is not written <name> v<N>.",
+        ),
+    ],
+    ids=["v0", "decimal", "history-without-a-version", "history-mapping"],
+)
+def test_a_record_written_with_a_name_and_version_that_does_not_parse_stops_the_plan(
+    training, message
+):
+    with pytest.raises(click.ClickException) as refused:
+        teardown.plan({"training": training}, "churn", {})
+
+    assert refused.value.message == message
+
+
+RENAMED = {
+    "training": {
+        "feature_view": {"name": "churn_weekly", "version": 1},
+        "history": [{"feature_view": "churn_daily v1"}, {"model": "churn_model v1"}],
+        "model": {"name": "churn_model", "version": 2},
+    }
+}
+
+
+def test_a_view_or_model_the_history_records_goes_by_its_own_name_and_version():
+    planned, kept = teardown.plan(RENAMED, "churn", {})
+
+    assert kept == []
+    assert [str(a) for a in planned if a.kind in ("model", "feature view")] == [
+        "model churn_model v2",
+        "model churn_model v1",
+        "feature view churn_weekly v1",
+        "feature view churn_daily v1",
+    ]
+
+
+def test_a_history_entry_names_only_what_its_apply_replaced():
+    training = {
+        "model": {"name": "churn_model", "version": 2},
+        "history": [{"feature_view": None, "model": "churn_model v1"}],
+    }
+
+    planned, _ = teardown.plan({"training": training}, "churn", {})
+
+    assert [str(a) for a in planned if a.kind in ("model", "feature view")] == [
+        "model churn_model v2",
+        "model churn_model v1",
+    ]
+
+
+def test_a_view_the_history_records_and_another_system_reads_is_kept():
+    reporting = {"inference": {"batch": {"reads": {"feature_view": "churn_daily"}}}}
+
+    planned, kept = teardown.plan(RENAMED, "churn", {"reporting": reporting})
+
+    assert "kept feature view churn_daily v1: reporting names it too" in kept
+    assert "churn_daily" not in [a.name for a in planned]
 
 
 def test_feature_views_and_a_versioned_group_are_deleted(project):

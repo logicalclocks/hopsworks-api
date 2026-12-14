@@ -68,7 +68,8 @@ if TYPE_CHECKING:
 # Parent keys under which a `feature_group` is one the system created.
 _CREATED_FG = {"writes", "mounted_as", "ingested"}
 _MENTION = re.compile(r"\b([A-Za-z_][\w]*) v(\d+)\b")
-_NAMED_VERSION = re.compile(r"^(\S+) v(\d+)\b")
+# The version keeps a decimal part so that `name v2.5` is refused rather than read as v2.
+_NAMED_VERSION = re.compile(r"^(\S+) v(\d+(?:\.\d+)?)\b")
 # `<feature view or group>_<version>_run_fm_<config>`, the job of a feature monitoring configuration.
 _MONITORING_JOB = re.compile(r"^(\w+)_(\d+)_run_fm_(\w+)$")
 # The backend's job that materializes a feature view's logging group.
@@ -202,6 +203,52 @@ def _version(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
+def _whole(value: Any) -> int | None:
+    """`value` as a whole number of at least 1, else None; a YAML loader reads `version: "2"` as a string."""
+    if isinstance(value, str) and value.strip().isdecimal():
+        value = int(value)
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
+        return value
+    return None
+
+
+def _checked_version(value: Any, kind: str, name: str, where: str) -> int:
+    """`value`, the version system.yaml records at `where` for the `kind` `name`, as a whole number.
+
+    Raises:
+        click.ClickException: If it is not a whole number of at least 1, since read as no version it would delete every version.
+    """
+    import click
+
+    version = _whole(value)
+    if version is None:
+        raise click.ClickException(
+            f"{kind.capitalize()} {name} at {where} in system.yaml records version "
+            f"{value!r}, which is not a whole number of at least 1."
+        )
+    return version
+
+
+def _recorded_version(entry: dict, kind: str, name: str, where: str) -> int | None:
+    """The version `entry` records (see `_checked_version`), None when it has no `version`."""
+    if "version" not in entry:
+        return None
+    return _checked_version(entry["version"], kind, name, where)
+
+
+def _name_and_version(text: str, kind: str, where: str) -> tuple[str, int] | None:
+    """The name and version of a record written `<name> v<N>` (see `_checked_version`), None when `text` is not written so."""
+    named = _NAMED_VERSION.match(text)
+    if named is None:
+        return None
+    return named.group(1), _checked_version(named.group(2), kind, named.group(1), where)
+
+
+def _at(path: tuple, *keys: Any) -> str:
+    """Where in system.yaml a record is, as its keys joined with dots."""
+    return ".".join(str(key) for key in (*path, *keys))
+
+
 # The kinds a factory's build records under `outputs`, as it may spell them, and the asset each is.
 _OUTPUT_KINDS = {
     "app": "app",
@@ -234,34 +281,47 @@ def _recorded_outputs(doc: dict):
 
     A build writes the record as a list of `{kind, name}` entries or as a mapping of each kind to its entries, an entry a name or `{name, version, id}`.
     An entry of a kind not known here, or without a name, is passed over: nothing is deleted on a guess.
+    A model or feature view entry may be a name written `<name> v<N>`.
     An analytics layer's `outputs` is another record, which `layer_outputs` reads.
+
+    Raises:
+        click.ClickException: If a model, feature view or feature group entry records a version that is not a whole number of at least 1.
     """
     outputs = doc.get("outputs")
-    entries: list[tuple[Any, Any]] = []
+    entries: list[tuple[str, Any, Any]] = []
     if isinstance(outputs, dict):
         for key, listed in outputs.items():
             for entry in listed if isinstance(listed, list) else [listed]:
-                entries.append((key, entry))
+                entries.append((_at(("outputs", key)), key, entry))
     elif isinstance(outputs, list):
         for entry in outputs:
             if isinstance(entry, dict):
-                entries.append((entry.get("kind") or entry.get("type"), entry))
-    for key, entry in entries:
+                kind = entry.get("kind") or entry.get("type")
+                entries.append(("outputs", kind, entry))
+    for where, key, entry in entries:
         kind = _OUTPUT_KINDS.get(str(key).strip().lower().replace("-", "_"))
         name = entry.get("name") if isinstance(entry, dict) else entry
         if kind is None or not isinstance(name, str) or not name.strip():
             continue
-        entry = entry if isinstance(entry, dict) else {}
-        yield (
-            kind,
-            name.strip(),
-            _version(entry.get("version")),
-            _version(entry.get("id")),
-        )
+        name = name.strip()
+        if not isinstance(entry, dict):
+            named = None
+            if kind in ("model", "feature view"):
+                named = _name_and_version(name, kind, where)
+            name, version = named or (name, None)
+            yield kind, name, version, None
+        elif kind in ("model", "feature view", "feature group"):
+            version = _recorded_version(entry, kind, name, where)
+            yield kind, name, version, _version(entry.get("id"))
+        else:
+            yield kind, name, _version(entry.get("version")), _version(entry.get("id"))
 
 
 def _group_outputs(doc: dict) -> tuple[dict[str, set[int]], set[str]]:
-    """Written group versions and the names governed by pipeline reads and writes."""
+    """Written group versions and the names governed by pipeline reads and writes.
+
+    A written group's version is read as `_recorded_version` reads it, and raises likewise.
+    """
     written: dict[str, set[int]] = {}
     pipeline_groups: set[str] = set()
     for path, entry in _walk(doc):
@@ -280,7 +340,7 @@ def _group_outputs(doc: dict) -> tuple[dict[str, set[int]], set[str]]:
             _CREATED_FG.intersection(path) or path[:1] == ("data",)
         ):
             versions = written.setdefault(name, set())
-            version = _version(entry.get("version"))
+            version = _recorded_version(entry, "feature group", name, _at(path))
             if version is not None:
                 versions.add(version)
     return written, pipeline_groups
@@ -327,6 +387,9 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
 
     Returns:
         The assets.
+
+    Raises:
+        click.ClickException: If a model, feature view or created feature group records a version that is not a whole number of at least 1, or a `training.history` entry is not written `<name> v<N>`.
     """
     found: list[Asset] = []
 
@@ -336,10 +399,14 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
 
     training = doc.get("training") or {}
     # One view, or a list of them for a system with several models (a recommender).
-    views = [training.get("feature_view")] + list(training.get("feature_views") or [])
-    for fv in views:
+    views = [("training.feature_view", training.get("feature_view"))] + [
+        ("training.feature_views", fv) for fv in training.get("feature_views") or []
+    ]
+    for where, fv in views:
         if isinstance(fv, dict) and fv.get("name"):
-            add(Asset("feature view", str(fv["name"]), _version(fv.get("version"))))
+            name = str(fv["name"])
+            version = _recorded_version(fv, "feature view", name, where)
+            add(Asset("feature view", name, version))
     app = doc.get("app") or {}
     if app.get("name") and app.get("wanted") is not False:
         add(Asset("app", str(app["name"])))
@@ -353,7 +420,7 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
         parent = path[-1] if path else None
         group = node.get("feature_group")
         if isinstance(group, str):
-            mentioned.add((group, _version(node.get("version"))))
+            mentioned.add((group, _whole(node.get("version"))))
         job = node.get("job")
         if isinstance(job, str):
             add(Asset("job", job))
@@ -361,9 +428,12 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
             add(Asset("job", job["name"]))
         model = node.get("model")
         if isinstance(model, dict) and isinstance(model.get("name"), str):
-            add(Asset("model", model["name"], _version(model.get("version"))))
+            where = _at(path, "model")
+            version = _recorded_version(model, "model", model["name"], where)
+            add(Asset("model", model["name"], version))
         if path == ("training", "models") and isinstance(node.get("name"), str):
-            add(Asset("model", node["name"], _version(node.get("version"))))
+            version = _recorded_version(node, "model", node["name"], _at(path))
+            add(Asset("model", node["name"], version))
         # A model the build downloaded and registered instead of training one.
         pretrained = node.get("pretrained")
         if (
@@ -371,15 +441,19 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
             and isinstance(pretrained, dict)
             and isinstance(pretrained.get("name"), str)
         ):
-            add(Asset("model", pretrained["name"], _version(pretrained.get("version"))))
+            where = _at(path, "pretrained")
+            version = _recorded_version(pretrained, "model", pretrained["name"], where)
+            add(Asset("model", pretrained["name"], version))
         # A RAG system's embedding model, registered from Hugging Face.
         embedder = node.get("embedding_model")
         if isinstance(embedder, dict) and isinstance(embedder.get("name"), str):
-            add(Asset("model", embedder["name"], _version(embedder.get("version"))))
+            where = _at(path, "embedding_model")
+            version = _recorded_version(embedder, "model", embedder["name"], where)
+            add(Asset("model", embedder["name"], version))
         elif isinstance(model, str) and path[:1] == ("training",):
-            named = _NAMED_VERSION.match(model)
+            named = _name_and_version(model, "model", _at(path, "model"))
             if named:
-                add(Asset("model", named.group(1), int(named.group(2))))
+                add(Asset("model", *named))
         if path[:1] == ("inference",) and isinstance(node.get("deployment"), str):
             add(Asset("deployment", node["deployment"]))
         # An ontology system's vLLM deployments, which the project's ontology systems share,
@@ -440,26 +514,31 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
                 if name.startswith(f"{slug}-"):
                     add(Asset("environment", name))
             elif kind in ("model", "feature view"):
-                named = _NAMED_VERSION.match(name) if version is None else None
-                if named:
-                    name, version = named.group(1), int(named.group(2))
                 add(Asset(kind, name, version))
             else:
                 add(Asset(kind, name))
-    # An older ML manifest records its earlier feature views and models in `training.history`.
+    # An older ML manifest records each earlier feature view and model in `training.history`.
     # No other text adds a version: a description or an input names versions it did not make.
-    rounds: set[tuple[str, str, int]] = set()
-    for _, entry in _walk(training.get("history")):
+    history = training.get("history")
+    for entry in history if isinstance(history, list) else [history]:
+        if not isinstance(entry, dict):
+            continue
         for key, kind in (("feature_view", "feature view"), ("model", "model")):
             text = entry.get(key)
-            named = _NAMED_VERSION.match(text) if isinstance(text, str) else None
-            if named:
-                rounds.add((kind, named.group(1), int(named.group(2))))
-    for asset in [a for a in found if a.kind in ("model", "feature view")]:
-        if asset.version is not None:
-            for kind, name, version in sorted(rounds, reverse=True):
-                if (kind, name) == (asset.kind, asset.name):
-                    add(replace(asset, version=version))
+            # An apply that replaced only one of the two leaves the other out or empty.
+            if text is None:
+                continue
+            named = None
+            if isinstance(text, str):
+                named = _name_and_version(text, kind, "training.history")
+            if named is None:
+                import click
+
+                raise click.ClickException(
+                    f"{kind.capitalize()} {text!r} at training.history in system.yaml "
+                    "is not written <name> v<N>."
+                )
+            add(Asset(kind, *named))
     for path in _pipeline_paths(doc, "writes"):
         add(Asset("directory", path))
     # Jobs follow the <slug>-<purpose> naming; some are named only in prose.
