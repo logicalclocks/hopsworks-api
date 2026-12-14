@@ -723,6 +723,219 @@ def test_documents_scan_of_an_unknown_document_says_how_to_list_them(
     assert "hops ontology documents list sales-ontology" in done.output
 
 
+def _deletion(app, ids, extracted, dry_run, refused=()):
+    """The app's answer to a deletion of `ids`: each deletes but those in `refused`."""
+    extracted = list(extracted)
+    paths = {d["id"]: d["path"] for d in DOCUMENTS}
+    files = [
+        {
+            "asked": i,
+            "id": i,
+            "path": paths.get(i),
+            "deletes": i not in refused,
+            "reason": "The app may not read another member's home"
+            if i in refused
+            else None,
+            "kept": None
+            if i in refused
+            else [p for p in ("passages", "statements") if p not in extracted],
+            "passages": None,
+        }
+        for i in ids
+    ]
+    counts = {
+        "files": len([f for f in files if f["deletes"]]),
+        "passages": 7 if "passages" in extracted else 0,
+        "removed": {"Term": 2, "ABOUT": 1} if "statements" in extracted else {},
+        "statements": 3 if "statements" in extracted else 0,
+        "certified": 1 if "statements" in extracted else 0,
+        "shared": 0,
+        "kept": 0,
+    }
+    return {
+        "data": {
+            "dry_run": dry_run,
+            "extracted": extracted,
+            "files": files,
+            "counts": counts if dry_run else None,
+        },
+        "job": None
+        if dry_run
+        else {"name": f"{app}-documents", "started": True, "running": True},
+    }
+
+
+def test_documents_delete_says_what_goes_then_deletes_what_was_confirmed(
+    mock_project, monkeypatch
+):
+    sent = []
+
+    def delete(app, ids, extracted, dry_run):
+        sent.append((list(ids), list(extracted), dry_run))
+        return _deletion(app, ids, extracted, dry_run)
+
+    monkeypatch.setattr(ontology_api, "_documents", lambda app: DOCUMENTS)
+    monkeypatch.setattr(ontology_api, "_delete_documents", delete)
+    command = ["ontology", "documents", "delete", "sales-ontology"]
+    notice = DOCUMENTS[0]
+
+    kept = CliRunner().invoke(cli, [*command, notice["name"]], input="n\n")
+
+    assert kept.exit_code != 0
+    assert sent == [([notice["id"]], [], True)]
+    assert (
+        f"{notice['path']} (stays in the system: passages, statements)" in kept.output
+    )
+    assert "Delete 1 of the project's files? This cannot be undone." in kept.output
+
+    sent.clear()
+    done = CliRunner().invoke(
+        cli, [*command, notice["path"], notice["id"], "--all", "--yes"]
+    )
+
+    assert done.exit_code == 0, done.output
+    assert sent == [
+        ([notice["id"]], ["passages", "statements"], True),
+        ([notice["id"]], ["passages", "statements"], False),
+    ]
+    assert "7 passages leave the search index" in done.output
+    assert "3 statements leave the ontology (ABOUT 1, Term 2)" in done.output
+    assert "1 certified statement stays, without its source" in done.output
+    assert "stays in the system" not in done.output
+    assert (
+        "1 file of sales-ontology is to be deleted: sales-ontology-documents "
+        "started and deletes it" in done.output
+    )
+
+
+def test_documents_list_says_which_files_are_deleted_and_what_stays(
+    mock_project, monkeypatch
+):
+    listed = [
+        {**DOCUMENTS[0], "state": "deleting", "delete_requested_by": "meb10000"},
+        {
+            **DOCUMENTS[1],
+            "state": "deleted",
+            "status": None,
+            "kept": ["statements"],
+            "file_deleted_at": "2026-12-13T02:44:30Z",
+        },
+    ]
+    monkeypatch.setattr(ontology_api, "_documents", lambda app: listed)
+
+    done = CliRunner().invoke(cli, ["ontology", "documents", "list", "sales-ontology"])
+
+    assert done.exit_code == 0, done.output
+    rows: dict[str, list[str]] = {}
+    for line in done.output.splitlines():
+        if line.strip():
+            # The table's row comes before the notes on the same document.
+            rows.setdefault(line.split()[0], line.split())
+    assert rows[DOCUMENTS[0]["path"]][2] == "deleting"
+    assert rows[DOCUMENTS[1]["path"]][2] == "deleted"
+    assert (
+        f"{DOCUMENTS[0]['path']}: the next run of sales-ontology-documents deletes "
+        "its file, as meb10000 asked" in done.output
+    )
+    assert (
+        f"{DOCUMENTS[1]['path']}: its file is deleted; what stays of it: statements"
+        in done.output
+    )
+
+
+def test_documents_delete_dry_run_deletes_nothing_and_takes_one_option(
+    mock_project, monkeypatch
+):
+    sent = []
+
+    def delete(app, ids, extracted, dry_run):
+        sent.append((list(extracted), dry_run))
+        return _deletion(app, ids, extracted, dry_run)
+
+    monkeypatch.setattr(ontology_api, "_documents", lambda app: DOCUMENTS)
+    monkeypatch.setattr(ontology_api, "_delete_documents", delete)
+
+    done = CliRunner().invoke(
+        cli,
+        [
+            "ontology",
+            "documents",
+            "delete",
+            "sales-ontology",
+            DOCUMENTS[0]["id"],
+            "--statements",
+            "--dry-run",
+        ],
+    )
+
+    assert done.exit_code == 0, done.output
+    assert sent == [(["statements"], True)]
+    assert "(stays in the system: passages)" in done.output
+    assert "leave the search index" not in done.output
+    assert "This cannot be undone" not in done.output
+
+
+def test_documents_delete_leaves_a_refused_file_and_fails_when_none_deletes(
+    mock_project, monkeypatch
+):
+    sent = []
+    refused = {DOCUMENTS[0]["id"]}
+
+    def delete(app, ids, extracted, dry_run):
+        sent.append((list(ids), dry_run))
+        return _deletion(app, ids, extracted, dry_run, refused)
+
+    monkeypatch.setattr(ontology_api, "_documents", lambda app: DOCUMENTS)
+    monkeypatch.setattr(ontology_api, "_delete_documents", delete)
+    command = ["ontology", "documents", "delete", "sales-ontology", "--yes"]
+
+    done = CliRunner().invoke(cli, [*command, DOCUMENTS[0]["id"], DOCUMENTS[1]["id"]])
+
+    assert done.exit_code == 0, done.output
+    assert sent == [
+        ([DOCUMENTS[0]["id"], DOCUMENTS[1]["id"]], True),
+        ([DOCUMENTS[1]["id"]], False),
+    ]
+    assert (
+        f"Not deleted: {DOCUMENTS[0]['path']}: The app may not read another "
+        "member's home" in done.output
+    )
+
+    sent.clear()
+    none = CliRunner().invoke(cli, [*command, DOCUMENTS[0]["id"]])
+
+    assert none.exit_code != 0
+    assert sent == [([DOCUMENTS[0]["id"]], True)]
+    assert "no file of sales-ontology to delete" in none.output
+
+
+def test_documents_delete_shows_the_apps_refusal_of_a_member_who_is_not_the_owner(
+    mock_project, monkeypatch
+):
+    response = mock.Mock(status_code=403, reason="Forbidden", content=b"{}")
+    response.json.return_value = {
+        "detail": "Only meb10000 deletes files through the app"
+    }
+
+    def refused(app, ids, extracted, dry_run):
+        raise RestAPIError(
+            f"https://h/hopsworks-api/pythonapp/demo/{app}/api/documents/delete",
+            response,
+        )
+
+    monkeypatch.setattr(ontology_api, "_documents", lambda app: DOCUMENTS)
+    monkeypatch.setattr(ontology_api, "_delete_documents", refused)
+
+    done = CliRunner().invoke(
+        cli,
+        ["ontology", "documents", "delete", "sales-ontology", DOCUMENTS[0]["id"]],
+    )
+
+    assert done.exit_code != 0
+    assert "Only meb10000 deletes files through the app" in done.output
+    assert "Metadata operation error" not in done.output
+
+
 def test_documents_kinds_sets_the_kinds_and_reset_gives_back_the_entrys(
     mock_project, monkeypatch
 ):
@@ -944,6 +1157,7 @@ def test_checkpoint_for_an_observer_names_the_newest_project_copy(
     rows = [line.split("  ")[0] for line in done.output.splitlines()]
     assert "owner reads" not in rows and "head generation" not in rows
     assert "the owner's path and the head generation are not available" in done.output
+    assert "or the cluster has them switched off" in done.output
 
 
 def test_checkpoint_of_a_system_of_the_earlier_layout(mock_project, monkeypatch):
@@ -1774,6 +1988,39 @@ def test_app_commit_prints_the_installed_apps_version_and_commit(monkeypatch, ca
     assert module.installed() == {"version": None, "commit": None}
 
 
+def test_app_commit_says_whether_the_chat_agent_can_be_imported(monkeypatch):
+    spec = importlib.util.spec_from_file_location("app_commit", REF / "app_commit.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    asked = []
+
+    def found(name):
+        asked.append(name)
+        return SimpleNamespace()
+
+    monkeypatch.setattr(module.importlib, "import_module", found)
+    assert module.agent() is True
+    # What the launcher the app phase deploys imports first.
+    assert asked == ["auto_ontology.agent.app"]
+    assert "from auto_ontology.agent.app import" in (REF / "agent.py").read_text()
+
+    def missing(name):
+        raise ModuleNotFoundError(name)
+
+    monkeypatch.setattr(module.importlib, "import_module", missing)
+    assert module.agent() is False
+
+
+def test_a_cloned_environment_is_checked_for_the_pinned_commit_and_the_agent():
+    readme = (REF / "README.md").read_text()
+    section = readme[readme.index("## env\n") : readme.index("## models\n")]
+    clone = section[section.index("3. **A clone.**") :]
+
+    assert (
+        'its line must show `commit` equal to `$AO_COMMIT` and `"agent": true`' in clone
+    )
+
+
 def test_app_commit_prints_the_images_relate_version(monkeypatch, capsys):
     import runpy
     import subprocess
@@ -1792,6 +2039,8 @@ def test_app_commit_prints_the_images_relate_version(monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out) == {
         "version": None,
         "commit": None,
+        # No ontology app is installed where the tests run.
+        "agent": False,
         "relate": "1.5.0",
     }
 
@@ -2162,29 +2411,387 @@ def test_the_app_phase_creates_the_app_and_starts_it_after_its_translation(
     readme = (REF / "README.md").read_text()
     section = readme[readme.index("## app\n") : readme.index("## sources\n")]
     steps = [
-        section.index("1. **Create it.**"),
-        section.index("2. **Its language.**"),
-        section.index("3. **Start it.**"),
+        section.index("1. **Deploy the chat agent.**"),
+        section.index("2. **Create it.**"),
+        section.index("3. **Its language.**"),
+        section.index("4. **Start it.**"),
+        section.index("5. **The agent's chat app.**"),
     ]
     assert steps == sorted(steps)
-    assert "[The UI language](#the-ui-language)" in section[steps[1] : steps[2]]
+    assert "[The UI language](#the-ui-language)" in section[steps[2] : steps[3]]
     project = mock.Mock()
     apps = project.get_app_api.return_value
     apps.get_app.return_value = None
     monkeypatch.setattr(hopsworks, "login", lambda *a, **k: project)
 
-    exec(compile(_readme_python("1. **Create it.**"), "README.md", "exec"), {})
+    exec(compile(_readme_python("2. **Create it.**"), "README.md", "exec"), {})
 
     # Created only: the translation runs before the app's first start.
     apps.create_app.assert_called_once()
     apps.create_app.return_value.run.assert_not_called()
 
     apps.get_app.return_value = mock.Mock()
-    start = _readme_python("3. **Start it.**").replace('"<slug>"', '"sales"')
+    start = _readme_python("4. **Start it.**").replace('"<slug>"', '"sales"')
     exec(compile(start, "README.md", "exec"), {})
 
     apps.get_app.assert_called_with("sales")
     apps.get_app.return_value.run.assert_called_once_with(await_serving=True)
+
+
+@pytest.fixture
+def agent_deployment(monkeypatch, tmp_path):
+    """The app phase's agent_deployment, importable as the README's blocks import it, run in a system directory with `system.yaml`."""
+    module = _load("agent_deployment", REF / "agent_deployment.py")
+    monkeypatch.setitem(sys.modules, "agent_deployment", module)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "system.yaml").write_text("serving:\n  deployments: []\n")
+    return module
+
+
+def _readme_agent_block(after: str) -> str:
+    return (
+        _readme_python(after)
+        .replace('"<slug>"', '"sales-ontology"')
+        .replace('"<ENV>"', '"python-agent-pipeline"')
+        .replace(
+            '"/opt/hopsworks-api/python/hopsworks/skills/data/hops-ontology/references/auto_ontology"',
+            repr(str(REF)),
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("slug", "name"),
+    [
+        ("sales", "salesagent"),
+        ("salesus", "salesusagent"),
+        ("sales-us", "salesusagent5"),
+        ("sales-ontology", "salesontologyagent5"),
+        ("my-sales-eu", "mysaleseuagent2x8"),
+        ("a--b-", "abagent1x2x4"),
+        ("xagent-5", "xagent5agent6"),
+    ],
+)
+def test_the_agents_name_keeps_to_the_deployment_name_rules(
+    agent_deployment, slug, name
+):
+    assert agent_deployment.agent_name(slug) == name
+    assert re.fullmatch(r"[a-z][a-z0-9]*", name)
+
+
+def test_no_two_slugs_get_one_agent_name(agent_deployment):
+    import itertools
+
+    # Every slug of up to six characters over two letters, the separator `x`, a
+    # digit and the dash, and slugs that hold `agent` and digits themselves.
+    slugs = {
+        first + "".join(rest)
+        for length in range(6)
+        for first in "agx"
+        for rest in itertools.product("agx1-", repeat=length)
+    }
+    slugs |= {"xagent-5", "xagent5agent6", "agent", "agent-1", "agent1", "a-gent"}
+    # And slugs on both sides of the length where the name takes a digest.
+    slugs |= {"-".join(["ab"] * n) for n in range(8, 20)}
+    slugs |= {"a" * n for n in range(36, 50)}
+    names = {agent_deployment.agent_name(slug) for slug in slugs}
+
+    assert len(names) == len(slugs)
+    assert all(len(name) <= agent_deployment.MAX_NAME for name in names)
+
+
+def test_a_long_slugs_agent_name_fits_kubernetes(agent_deployment):
+    import hashlib
+
+    slug = "-".join(["ab"] * 15)
+    name = agent_deployment.agent_name(slug)
+
+    assert len(slug) == 44
+    assert len(name) <= 63 and len(name) <= agent_deployment.MAX_NAME == 46
+    assert re.fullmatch(r"[a-z][a-z0-9]*", name)
+    # A readable prefix, then `agent` and the start of the slug's digest.
+    digest = hashlib.sha256(slug.encode()).hexdigest()[:12]
+    assert name == "ab" * 14 + "a" + "agent" + digest
+    # A name that fits keeps its form up to the limit, and gives way one past it.
+    assert agent_deployment.agent_name("a" * 41) == "a" * 41 + "agent"
+    assert agent_deployment.agent_name("a" * 42).endswith(
+        "agent" + hashlib.sha256(b"a" * 42).hexdigest()[:12]
+    )
+    # Two long slugs that share their first letters get different names.
+    first, second = ("x" * 40 + "-a", "x" * 40 + "-b")
+    assert agent_deployment.agent_name(first)[:34] == "x" * 29 + "agent"
+    assert agent_deployment.agent_name(first) != agent_deployment.agent_name(second)
+
+
+def test_a_recorded_agent_name_is_kept(agent_deployment):
+    recorded = {
+        "serving": {
+            "deployments": [
+                {"deployment": "nemotronllm", "role": "llm"},
+                {
+                    "deployment": "salesontologyagent",
+                    "role": "agent",
+                    "chat_app": "salesontologyagent_chat",
+                },
+            ]
+        }
+    }
+
+    assert agent_deployment.name_for("sales-ontology", recorded) == "salesontologyagent"
+    for unrecorded in [None, {}, {"serving": {"deployments": []}}]:
+        assert (
+            agent_deployment.name_for("sales-ontology", unrecorded)
+            == "salesontologyagent5"
+        )
+    # A recorded name is used as it is, however long.
+    slug = "-".join(["ab"] * 15)
+    long_name = "ab" * 15 + "agent" + "x".join(str(3 * i + 2) for i in range(14))
+    assert len(long_name) == 73
+    recorded = {
+        "serving": {"deployments": [{"deployment": long_name, "role": "agent"}]}
+    }
+    assert agent_deployment.name_for(slug, recorded) == long_name
+
+
+def test_only_the_systems_own_agent_is_updated(agent_deployment):
+    own = SimpleNamespace(
+        name="salesusagent", description="Chat agent of the ontology system sales-us"
+    )
+    agent_deployment.check_agent(own, "sales-us")
+    for other in [
+        SimpleNamespace(
+            name="salesusagent", description="Chat agent of the ontology system salesus"
+        ),
+        SimpleNamespace(name="salesusagent", description=None),
+    ]:
+        with pytest.raises(agent_deployment.AgentConflict) as raised:
+            agent_deployment.check_agent(other, "sales-us")
+        assert str(raised.value).startswith(
+            "The deployment salesusagent is not the chat agent of the ontology system sales-us: "
+            f"its description is {other.description!r},"
+        )
+        assert "Record another name for this system's agent in system.yaml" in str(
+            raised.value
+        )
+
+
+def test_the_agents_name_prints_from_the_system_directory(agent_deployment, tmp_path):
+    import subprocess
+
+    script = str(REF / "agent_deployment.py")
+    printed = subprocess.run(
+        [sys.executable, script, "sales-ontology"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert printed.stdout == "salesontologyagent5\n"
+
+    (tmp_path / "system.yaml").write_text(
+        "serving:\n  deployments:\n"
+        "    - {deployment: salesontologyagent, role: agent, chat_app: salesontologyagent_chat}\n"
+    )
+    printed = subprocess.run(
+        [sys.executable, script, "sales-ontology"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert printed.stdout == "salesontologyagent\n"
+
+
+def test_the_app_phase_deploys_the_chat_agent_before_the_app(
+    monkeypatch, agent_deployment, tmp_path
+):
+    import hopsworks
+    from hopsworks_agents.eval.sdk.agent import Agent
+
+    project = mock.Mock()
+    project.get_model_serving.return_value.get_deployment.return_value = None
+    serving = project.get_agent_serving.return_value
+    # Held to what an agent has: a call it lacks fails here as it would in a build.
+    agent = serving.deploy_agent.return_value = mock.Mock(spec=Agent, id=7)
+    agent.is_running.return_value = False
+    monkeypatch.setattr(hopsworks, "login", lambda *a, **k: project)
+    code = _readme_agent_block("1. **Deploy the chat agent.**")
+
+    exec(compile(code, "README.md", "exec"), {})
+
+    (entry,), options = serving.deploy_agent.call_args
+    assert entry == "agent.py"
+    assert options["name"] == "salesontologyagent5"
+    assert options["description"] == "Chat agent of the ontology system sales-ontology"
+    assert options["environment"] == "python-agent-pipeline"
+    assert options["chat_config"] == "hopsworks"
+    assert options["tracing"] == {"enabled": True}
+    # The conversations only: the agent folds and searches nothing, so it names no model.
+    assert "llm" not in options
+    assert options["memory"].to_dict() == {
+        "enabled": True,
+        "long_term": False,
+        "search": {"enabled": False},
+    }
+    # Started, not waited for: the app's start takes longer.
+    agent.start.assert_called_once_with(await_running=5)
+    agent.restart.assert_not_called()
+
+    # A running agent takes the new code by a restart; one still starting is no error.
+    agent.is_running.return_value = True
+    agent.restart.side_effect = RuntimeError("has not started within 5 seconds")
+    exec(compile(code, "README.md", "exec"), {})
+    agent.restart.assert_called_once_with(await_running=5)
+
+    # The name a build recorded is kept, and the system's own deployment of it is updated.
+    (tmp_path / "system.yaml").write_text(
+        "serving:\n  deployments:\n"
+        "    - {deployment: salesontologyagent, role: agent, chat_app: salesontologyagent_chat}\n"
+    )
+    deployments = project.get_model_serving.return_value
+    deployments.get_deployment.return_value = SimpleNamespace(
+        name="salesontologyagent",
+        description="Chat agent of the ontology system sales-ontology",
+    )
+    exec(compile(code, "README.md", "exec"), {})
+    deployments.get_deployment.assert_called_with("salesontologyagent")
+    assert serving.deploy_agent.call_args.kwargs["name"] == "salesontologyagent"
+
+    # Another system's deployment of the name is left as it is.
+    serving.deploy_agent.reset_mock()
+    agent.reset_mock()
+    deployments.get_deployment.return_value = SimpleNamespace(
+        name="salesontologyagent",
+        description="Chat agent of the ontology system salesontology",
+    )
+    with pytest.raises(agent_deployment.AgentConflict):
+        exec(compile(code, "README.md", "exec"), {})
+    serving.deploy_agent.assert_not_called()
+    agent.start.assert_not_called()
+    agent.restart.assert_not_called()
+
+
+def test_the_agent_gets_its_chat_app_from_the_folder_holding_the_ontologys_page(
+    monkeypatch, agent_deployment
+):
+    import time
+
+    import hopsworks
+
+    readme = (REF / "README.md").read_text()
+    step = readme[
+        readme.index("5. **The agent's chat app.**") : readme.index(
+            "Serving means `/health` answered the readiness probe;"
+        )
+    ]
+    # The page is in the folder before the chat app first starts from it.
+    assert step.index("mkdir -p /hopsfs/Resources/chat-apps/${AGENT}_chat/web") < (
+        step.index("```python")
+    )
+    assert (
+        'sed "s|<app>|$SLUG|" $REF/chat/web/main.jsx > '
+        "/hopsfs/Resources/chat-apps/${AGENT}_chat/web/main.jsx"
+    ) in step
+    assert "cp $REF/chat/web/ontology.css" in step
+
+    from hopsworks_agents.eval.sdk.agent import Agent
+
+    project = mock.Mock()
+    agent = mock.Mock(spec=Agent, id=7)
+    project.get_agent_serving.return_value.get_agent.return_value = agent
+    states = iter(["Starting", "Starting", "Running"])
+    agent.deployment.get_state.side_effect = lambda: SimpleNamespace(
+        status=next(states)
+    )
+    agent.customize_chat_app.return_value.name = "salesontologyagent5_chat"
+    apps = project.get_app_api.return_value
+    serving = iter([False, True, True])
+    apps.get_app.side_effect = lambda name: SimpleNamespace(serving=next(serving))
+    waits = []
+    monkeypatch.setattr(time, "sleep", waits.append)
+    monkeypatch.setattr(hopsworks, "login", lambda *a, **k: project)
+    # The folder's name comes from the same name the block reads.
+    assert 'AGENT=$(python $REF/agent_deployment.py "$SLUG")' in step
+    code = _readme_agent_block("5. **The agent's chat app.**")
+
+    exec(compile(code, "README.md", "exec"), {})
+
+    project.get_agent_serving.return_value.get_agent.assert_called_with(
+        "salesontologyagent5"
+    )
+    agent.create_chat_app.assert_called_once_with("salesontologyagent5_chat")
+    agent.customize_chat_app.assert_called_once_with()
+    apps.get_app.assert_called_with("salesontologyagent5_chat")
+    # Twice for the agent, once for the chat app.
+    assert waits == [5, 5, 5]
+
+
+def test_the_chat_page_names_the_app_and_finds_the_answer_the_agent_links():
+    page = (REF / "chat" / "web" / "main.jsx").read_text()
+    assert 'const APP = "../<app>/";' in page
+    assert (REF / "chat" / "web" / "ontology.css").is_file()
+    assert 'import "./ontology.css";' in page
+    # The link the ontology app's agent ends a reply with (auto_ontology/agent/turn.py).
+    kept = re.search(r"const KEPT = /(.+)/;", page).group(1)
+    pattern = re.compile(kept.replace(r"\/", "/"))
+    conversation = "11111111-2222-3333-4444-555555555555"
+    message = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    reply = (
+        "Sales were 12.\n\n[Open this answer in the ontology app]"
+        f"(https://host/hopsworks-api/pythonapp/shop/bank/#/chat?focus={conversation}"
+        f"&message={message})"
+    )
+    found = pattern.search(reply)
+    assert found is not None
+    assert found.groups() == (conversation, message)
+    assert reply[: found.start()] == "Sales were 12."
+    assert pattern.search("Sales were 12. See [the docs](https://host/#/chat).") is None
+    # The answer is the app's own page of it, and its steps are named by the app.
+    assert "`${APP}#/answer/${conversation}/${message}`" in page
+    assert "api/custom-analyses/suggestions" in page
+
+
+def test_the_agents_launcher_names_the_system_the_app_phase_writes_into_it():
+    code = [
+        line
+        for line in (REF / "agent.py").read_text().splitlines()
+        if line and not line.startswith("#")
+    ]
+    body = code[code.index('"""') + 1 :] if '"""' in code else code
+    assert "from auto_ontology.agent.app import build_app" in body
+    assert 'SYSTEM = "/hopsfs/<SYSTEM_DIR>"' in body
+    assert "agent_app = build_app(SYSTEM)" in body
+    # Guarded, as the app's launcher is: an import of the module starts no server.
+    assert body[-3:] == [
+        'if __name__ == "__main__":',
+        "    import uvicorn",
+        '    uvicorn.run(agent_app, host="0.0.0.0", port=8080)',
+    ]
+    readme = (REF / "README.md").read_text()
+    app = readme[readme.index("\n## app\n") : readme.index("\n## sources\n")]
+    assert 'sed "s|<SYSTEM_DIR>|$SYSTEM_DIR|" $REF/agent.py > agent.py' in app
+
+
+def test_the_readme_records_the_agent_and_asks_through_it():
+    readme = (REF / "README.md").read_text()
+    app = readme[readme.index("\n## app\n") : readme.index("\n## sources\n")]
+    assert "`{deployment: <agent>, role: agent, chat_app: <agent>_chat}`" in app
+    assert "chat: agent" in app and "`chat: app`" in app
+    record = readme[readme.index("\n## system.yaml\n") : readme.index("\n## reqs\n")]
+    assert (
+        "- {deployment: salesontologyagent5, role: agent, chat_app: "
+        "salesontologyagent5_chat}"
+    ) in record
+    move = readme[readme.index("### Moving a built system") : readme.index("## models")]
+    assert "run steps 1 and 5 of the [app](#app) phase again" in move
+    verify = readme[readme.index("\n## verify\n") :]
+    assert "agent.chat(" in verify and "subject=member" in verify
+    assert "conversation_id=first.conversation_id" in verify
+    # Every block that names the agent reads the name step 1 recorded.
+    read = 'AGENT = name_for(SLUG, yaml.safe_load(open("system.yaml")))'
+    assert app.count(read) == 2 and read in verify
+    assert "isalnum" not in readme
 
 
 @pytest.fixture
@@ -2677,6 +3284,59 @@ def test_the_example_answers_follow_from_the_data(wwi):
             assert [row[0] for row in got] == expected, q["question"]
         else:
             assert got == [(expected,)], q["question"]
+
+
+# endregion
+
+
+# region What a build on a cluster found
+
+
+def test_the_readme_keeps_the_apps_data_out_of_the_repository():
+    readme = (REF / "README.md").read_text(encoding="utf-8")
+    before = readme[
+        readme.index("\n## Before the first phase\n") : readme.index(
+            "\n## system.yaml\n"
+        )
+    ]
+    # The graph, members' answers and the agent's key live beside the code.
+    line = next(
+        row for row in before.splitlines() if ".gitignore" in row and "for d in" in row
+    )
+    for directory in ("relate/", "chats/", "analytics/", "dashboard/", "agent/"):
+        assert f" {directory}" in line
+
+
+def test_the_readme_builds_on_a_cluster_that_mints_no_proxy_token():
+    readme = (REF / "README.md").read_text(encoding="utf-8")
+    app = readme[readme.index("\n## app\n") : readme.index("\n## sources\n")]
+    # The app serves without a token; only the `hops ontology` commands need one.
+    assert "`hopsable_proxy_enabled`" in app
+    assert "record `proxy_tokens: disabled` in the `app` block and go on" in app
+    assert "set `app` `unmet`" not in app
+    assert "kubectl port-forward" in app
+    compile_phase = readme[
+        readme.index("\n## compile\n") : readme.index("\n## verify\n")
+    ]
+    # The checks read the project's copy where the owner's path is not given.
+    assert "print(d['owner_path'] or d['copy_path'])" in compile_phase
+    verify = readme[readme.index("\n## verify\n") :]
+    assert "ask each of these questions through the chat agent instead" in verify
+    assert '`metadata["ontology"]`' in verify and "`reply.citations`" in verify
+    assert "left out with `proxy_tokens: disabled`" in verify
+    # A drafted metric asked for again is drafted twice.
+    assert "Never ask again a question that drafted a metric" in verify
+    assert "send only the follow-up, in its conversation" in verify
+
+
+def test_the_readme_accepts_a_later_build_of_the_same_files():
+    readme = (REF / "README.md").read_text(encoding="utf-8")
+    compile_phase = readme[
+        readme.index("\n## compile\n") : readme.index("\n## verify\n")
+    ]
+    # A feature group created after compile makes the semantic layer build the same files again.
+    assert "names that build or an earlier one of the same files" in compile_phase
+    assert "no compile is run for it" in compile_phase
 
 
 # endregion

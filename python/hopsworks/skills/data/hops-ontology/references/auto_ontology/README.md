@@ -18,6 +18,13 @@ echo "$AO_COMMIT"                            # the commit of logicalclocks/ontol
 
 Outside a terminal, `REF` is `skills/data/hops-ontology/references/auto_ontology` under the installed `hopsworks` package.
 
+The app and the jobs keep their data in this directory, beside the code: the graph and the vectors (`relate/`), each member's chat answers and the questions asked (`chats/`, `analytics/`), the dashboard's results (`dashboard/`) and the chat agent's key (`agent/`).
+None of it is ever committed, so the repository ignores them before its first commit of a phase:
+
+```bash
+for d in relate/ chats/ analytics/ dashboard/ agent/; do grep -qxF "$d" .gitignore 2>/dev/null || echo "$d" >> .gitignore; done
+```
+
 A system's sources are feature groups: the tables of a SQL data source, which the ingest job mounts as external feature groups and reads through the project's Trino catalog of the data source, and cached, stream or external feature groups picked directly.
 Its jobs compile business terms into a relate graph store whose root is `relate/graph/` in this directory, with a project copy in `/hopsfs/Resources/ontology/$SLUG/graph/` that every member reads, and its vectors into a second relate store, `relate/vectors/`, which whoever can read this directory reads: only the owner when it is in their home folder.
 The vectors store's text holds sample values, so it has no project copy.
@@ -40,9 +47,10 @@ The form's answers are in `requirements`, each under its field id:
 | `requirements.documents_scan`, `requirements.documents_language` | for every item: true or false, whether the job reads PDF pages without text with the vision model; the documents' language, such as `sv`, absent when not answered |
 | `requirements.semantic_project`, `requirements.semantic_mode` | `{create: true}` for a new project named `<slug_>`, `{create: true, name}` for a new one of that name, or `{create: false, name, id}` for an existing semantic project of the project, which the system adopts; older answers give the name as text, empty for `<slug_>`; `FOLLOW` or `PINNED`, only for a new project, since an adopted one keeps its own |
 | `requirements.describe_tables` | true or false |
-| `requirements.llm_mode`, `requirements.llm_fast_mode`, `requirements.embedding_mode` | `gateway` (the form's default for the LLM roles), `external` or `local`, and for `embedding_mode` also `cpu` (the form's default), the model loaded on CPU by the app and the jobs, and `deployment`, a CPU deployment in the project; an answer without `llm_fast_mode` takes `llm_mode` for it |
-| `requirements.vision_model` | the model that reads scanned pages, on the LLM's endpoint: a model on the gateway, on `LLM_URL`, or a deployment of the project for a local LLM; empty for the LLM's own model |
-| `requirements.llm_gateway_model`, `requirements.llm_fast_gateway_model`, `requirements.embedding_gateway_model` | the model on the LLM gateway of each role set to `gateway`: `<provider>/<model>` as a cluster administrator registered it, such as `openai/gpt-5.4`, `openai/gpt-5.4-mini` and `openai/text-embedding-3-small` (the form's defaults), or the name of a vLLM deployment of the project |
+| `requirements.llm_mode`, `requirements.llm_fast_mode`, `requirements.embedding_mode` | `gateway` (the form's default for the LLM roles) or `local`, and for `embedding_mode` also `cpu` (the form's default), the model loaded on CPU by the app and the jobs, and `deployment`, a CPU deployment in the project; an answer without `llm_fast_mode` takes `llm_mode` for it |
+| `requirements.vision_model` | the model that reads scanned pages, on the LLM's endpoint: a model on the gateway, or a deployment of the project for a local LLM; empty for the LLM's own model |
+| `requirements.llm_gateway_model`, `requirements.llm_fast_gateway_model` | the model on the LLM gateway of each LLM role set to `gateway`, as the form picked it: `{source: DEFAULT}` for the project's default model (the form's default), or `{source: PROJECT \| SHARED \| EXTERNAL, id}` as `ModelServing.get_llm_models()` lists it, such as `{source: EXTERNAL, id: openai/gpt-5.4}`; an older answer is the model's name as text |
+| `requirements.embedding_gateway_model` | with `embedding_mode: gateway`, the embedding model on the LLM gateway as text: `<provider>/<model>`, such as `openai/text-embedding-3-small` (the form's default), or the name of a deployment of the project |
 | `requirements.embedding_deployment_model` | with `embedding_mode` `cpu` or `deployment`, `intfloat/multilingual-e5-base` (the form's default), `intfloat/multilingual-e5-small`, or `registry`, a sentence-transformers model already in the project's Model Registry; the rows of [The embedding model on CPU](#the-embedding-model-on-cpu) |
 | `requirements.embedding_registry_model`, `requirements.embedding_registry_version` | with `embedding_deployment_model: registry`, the model's name in the Model Registry and its version, absent for the newest |
 | `requirements.embedding_query_prefix`, `requirements.embedding_passage_prefix` | with `embedding_deployment_model: registry`, the text the model expects before a question and before a stored text, absent for none; the form drops a trailing space, so a prefix ending in `:` gets one back (e5's are `query: ` and `passage: `) |
@@ -59,7 +67,8 @@ An example system never asks: a gap goes under `unavailable` and is named at the
 
 Besides the phase blocks, record these keys exactly as shown, here for the slug `sales-ontology`: every name containing `sales-ontology` or `sales_ontology` follows the slug, the models and deployments keep their names, and every model version is the one the models phase imported or reused.
 The schedules are for `daily`; `weekly` is `0 0 2 ? * MON`, `0 30 2 ? * MON` and `0 0 3 ? * MON`, and `on_demand` records no `schedule`; the `documents` pipeline is there only with documents, and the `translate` pipeline only with a UI language other than `en`.
-The example has every model local: with neither `llm_mode` nor `llm_fast_mode` local leave out `model` and the `nemotronllm` deployment; with `embedding_mode` not local leave out the `nemotronembed` deployment and record `embedding_model` and any deployment of it as the README's models phase does, none for an embedding model on the gateway or external.
+The `agent` deployment is the system's chat agent, which every system has; a rebuild keeps the name its `system.yaml` records, as step 1 of the [app](#app) phase says.
+The example has every model local: with neither `llm_mode` nor `llm_fast_mode` local leave out `model` and the `nemotronllm` deployment; with `embedding_mode` not local leave out the `nemotronembed` deployment and record `embedding_model` and any deployment of it as the README's models phase does, none for an embedding model on the gateway.
 `time_spine.created` is true only when the sources phase created the feature group.
 
 ```yaml
@@ -81,6 +90,7 @@ embedding_model: {name: Nemotron_3_5_Embed_1B_BF16, version: <imported version>}
 model: {name: NVIDIA_Nemotron_3_5_Lightning_30B_A3B_FP8, version: <imported version>}
 serving:
   deployments:
+    - {deployment: salesontologyagent5, role: agent, chat_app: salesontologyagent5_chat}
     - {deployment: nemotronllm, role: llm, model: NVIDIA_Nemotron_3_5_Lightning_30B_A3B_FP8, model_version: <imported version>, shared: true}
     - {deployment: nemotronembed, role: embed, model: Nemotron_3_5_Embed_1B_BF16, model_version: <imported version>, shared: true}
 ```
@@ -177,7 +187,7 @@ The app records the `documents` pipeline too when it creates the documents job f
    # Passages embedded a second: the documents job's EMBED_RATES, and its CPU_RATE_PER_CORE of 0.75 on the job's 2 cores
    # (auto_ontology/jobs/documents.py), whose run report gives the same estimate as embed_estimate; a deployment's rate is
    # that of one instance.
-   RATES = {"cpu": 0.75 * 2, "deployment": 1.5, "local": 1.5, "gateway": 100.0, "external": 100.0}
+   RATES = {"cpu": 0.75 * 2, "deployment": 1.5, "local": 1.5, "gateway": 100.0}
 
 
    def passages(found: Path) -> int:
@@ -258,8 +268,12 @@ The app records the `documents` pipeline too when it creates the documents job f
 7. **Resources, for a Data scientist.** When you are a Data scientist, `Resources` must be editable by members (`project.get_dataset_api().get("Resources")` answers its `permission`, `EDITABLE`): the semantic project's root is under it, and a confirmed drafted metric is saved there as the member who runs the app.
    For an adopted project, the same holds for the dataset its root is in.
    Ask a Data owner to make it editable otherwise, and set `reqs` `unmet` until then.
-8. **Models on the LLM gateway.** The LLM gateway is the project's OpenAI-compatible endpoint, where a cluster administrator registers external providers with their keys and grants their models to projects, so no key is in the project.
-   The app and the jobs reach it with their own Hopsworks credentials and refuse to start when it does not serve a model set to `gateway`; check it here first:
+8. **Models on the LLM gateway.** The LLM gateway is the project's OpenAI-compatible endpoint, where a cluster administrator registers external providers with their keys and grants their models to projects, and a Data owner may register providers of the project's own, so no key is in the project and none is read from a member's account.
+   The app and the jobs reach it with their own Hopsworks credentials and refuse to start when it does not serve a model set to `gateway`.
+   A picked LLM is named on the gateway as `default` for `{source: DEFAULT}`, the project's default model, and by its `id` for `PROJECT` and `EXTERNAL`; an older answer's text is the name.
+   The form and `hops factory run` offer no `SHARED` model for these fields, but an older answer may still hold one.
+   A `SHARED` pick sets `reqs` `unmet`: the app and the jobs call the project's own gateway, which does not serve another project's deployment, so ask for a model of this project.
+   Check the names here first:
 
    ```python
    import hopsworks
@@ -269,46 +283,37 @@ The app records the `documents` pipeline too when it creates the documents job f
    state = serving._serving_api._get_llm_gateway()  # get_llm_gateway() leaves out externalModels
    granted = sorted(m["name"] for m in state.get("externalModels") or [])
    print("available:", state["available"], "enabled:", state["enabled"], "blocked by:", state.get("reservedDeployment"))
-   print("granted:", granted)
+   print("granted:", granted, "default routable:", state.get("defaultRoutable"))
    # Only the roles set to gateway; llm.vision_model only when requirements.documents_scan is true, or an older item scans, and requirements.vision_model is set.
    for role, model in {"llm": "<model>", "llm_fast": "<model>", "embedding": "<model>", "llm.vision_model": "<model>"}.items():
-       served = model in granted or ("/" not in model and serving.get_deployment(model) is not None)
+       if model == "default":
+           served = bool(state.get("defaultRoutable"))
+       else:
+           served = model in granted or ("/" not in model and serving.get_deployment(model) is not None)
        print(role, model, "ok" if served else "NOT SERVED")
    ```
 
    - `available: False`: the cluster does not publish the LLM gateway; the user asks a cluster administrator to turn it on.
    - `enabled: False`: the LLM gateway is switched off for the project; a Data owner switches it on in the project's settings, under **LLM gateway**, or with `project.get_model_serving().set_llm_gateway(True)`.
    - `blocked by` a deployment name: that deployment has the gateway's name and stops it for the project; it is renamed or deleted.
-   - `NOT SERVED`: the user asks a cluster administrator to register the provider under **Cluster settings > LLM Providers** (`/settings/llm-providers`) and grant the model to the project; the name must be exactly one of `granted`: a provider registered as `openai-eu` makes `openai-eu/gpt-5.4`, and the build writes that name.
+   - `default` `NOT SERVED`: the project has no default model the gateway can reach; a Data owner sets one in the project's settings, under **LLM gateway**, or the user picks a model.
+   - another `NOT SERVED`: the user asks a cluster administrator to register the provider under **Cluster settings > LLM Providers** (`/settings/llm-providers`) and grant the model to the project, or a Data owner registers a provider for the project in the project's settings, under **LLM gateway**; the name must be exactly one of `granted`: a provider registered as `openai-eu` makes `openai-eu/gpt-5.4`, and the build writes that name.
 
-   Any of these sets `reqs` `unmet`, naming what to ask for; the `external` and `local` modes are the alternatives.
+   Any of these sets `reqs` `unmet`, naming what to ask for; the `local` mode is the alternative.
    The gateway routes a request by its model name alone, so a granted embedding model such as `openai/text-embedding-3-small` answers `/embeddings`.
    An administrator registers it with the chat capability, since every registered model declares chat, messages or responses: the check takes a model by its name and never by its capabilities.
-9. **External models.** Each model set to `external` needs its account variables; check them by name only, never by value:
-   `python -c "import hopsworks; hopsworks.login(); print(sorted(v.name for v in hopsworks.get_env_vars_api().get_env_vars(include_value=False)))"`.
-
-   | Answer | Account variables it needs |
-   | --- | --- |
-   | `llm_mode: external` | `LLM_URL`, `LLM_MODEL`, `LLM_API_KEY` |
-   | `llm_fast_mode: external` | with `llm_mode: external`: `LLM_FAST_URL` or `LLM_URL`; `LLM_FAST_MODEL` or `LLM_MODEL`; `LLM_FAST_API_KEY` when `LLM_FAST_URL` is set, else `LLM_API_KEY`; with `llm_mode` `gateway` or `local`: `LLM_FAST_URL`, `LLM_FAST_MODEL` and `LLM_FAST_API_KEY` |
-   | `embedding_mode: external` | `EMBEDDING_URL`, `EMBEDDING_MODEL`, and `EMBEDDING_API_KEY` when the endpoint needs a key |
-
-   The runtime builds no LLM client without a key, so an LLM endpoint that takes none still needs its key variable, set to any value.
-   `LLM_API_KEY` is sent only to `LLM_URL`: `LLM_FAST_URL` is for a fast model on another endpoint, and needs `LLM_FAST_API_KEY` with it.
-   With OpenAI's models: `LLM_URL` and `EMBEDDING_URL` are `https://api.openai.com/v1`, `LLM_MODEL` is `gpt-5.4`, `LLM_FAST_MODEL` is `gpt-5.4-mini`, `EMBEDDING_MODEL` is `text-embedding-3-small`, and `LLM_API_KEY` and `EMBEDDING_API_KEY` are the OpenAI key.
-   Without `LLM_FAST_MODEL` the fast role runs on `LLM_MODEL`.
-   The runtime asks a gateway or external embedding model for `requirements.embedding_dim` dimensions through the `dimensions` field of the embeddings request, so the model must take that field (OpenAI's text-embedding-3 models do) or return that size anyway.
+9. **The embedding dimension.**
+   The runtime asks an embedding model on the gateway for `requirements.embedding_dim` dimensions through the `dimensions` field of the embeddings request, so the model must take that field (OpenAI's text-embedding-3 models do) or return that size anyway.
    With `embedding_mode: local` the dimension is 2048 whatever the answer, since the local deployment returns 2048 dimensions and the runtime does not truncate them: when the answer was `"1024"`, say so in the phase's report.
    With `embedding_mode` `cpu` or `deployment` it is the size the model answers, whatever the answer: 768 for `intfloat/multilingual-e5-base` and 384 for `intfloat/multilingual-e5-small`, and the models phase measures it for any model; say so in the phase's report too.
-   A missing variable sets `reqs` `unmet`, naming the variables.
-   So does `embedding_deployment_model: registry` without an `embedding_registry_model`, naming the field.
+   `embedding_deployment_model: registry` without an `embedding_registry_model` sets `reqs` `unmet`, naming the field.
 10. **ontology.yaml.** Write `ontology.yaml` in this directory from `$REF/ontology.yaml.template`, the only file written from the answers:
     - `name` and `app` are the slug;
     - `embedding.mode` and `llm.mode` are `requirements.embedding_mode` and `requirements.llm_mode`;
     - in cpu mode, the default, `embedding.model` is the registry name of `requirements.embedding_deployment_model`'s row in [The embedding model on CPU](#the-embedding-model-on-cpu), `multilingual_e5_base` or `multilingual_e5_small`, and for `registry` `requirements.embedding_registry_model`; `embedding.query_prefix` and `embedding.passage_prefix` are the row's, e5's, and for `registry` `requirements.embedding_query_prefix` and `requirements.embedding_passage_prefix`, null when absent; `embedding.model_version` is the version the models phase writes; the app and the jobs load the model themselves and read no account variable;
-    - in the other modes leave out `embedding.model_version`, `embedding.query_prefix` and `embedding.passage_prefix`; in gateway mode `embedding.model` and `llm.model` are `requirements.embedding_gateway_model` and `requirements.llm_gateway_model`, and the runtime reads no account variable; in external mode they are null, and the runtime reads `EMBEDDING_MODEL` and `LLM_MODEL`; in local mode `llm.model` is null and `embedding.model` is `nvidia/Nemotron-3.5-Embed-1B-BF16` with `embedding.deployment` `nemotronembed`;
+    - in the other modes leave out `embedding.model_version`, `embedding.query_prefix` and `embedding.passage_prefix`; in gateway mode `embedding.model` is `requirements.embedding_gateway_model` and `llm.model` the name of `requirements.llm_gateway_model` (step 8), and the runtime reads no account variable; in local mode `llm.model` is null and `embedding.model` is `nvidia/Nemotron-3.5-Embed-1B-BF16` with `embedding.deployment` `nemotronembed`;
     - in deployment mode `embedding.model` is `requirements.embedding_deployment_model` and `embedding.deployment` its deployment in [The embedding model on CPU](#the-embedding-model-on-cpu), `e5baseembed` or `e5smallembed`, and for `registry` `embedding.model` is `requirements.embedding_registry_model` and `embedding.deployment` the deployment named after it there; the runtime calls that deployment and reads no account variable;
-    - `llm_fast` stays commented out when `requirements.llm_fast_mode` is `requirements.llm_mode` and, in gateway mode, `requirements.llm_fast_gateway_model` is `requirements.llm_gateway_model`: the cheap role then takes `llm`'s mode and model, and in external mode still reads each `LLM_FAST_*` variable before its `LLM_*` one; otherwise uncomment it, with `mode` the answer, `deployment: nemotronllm`, and `model` the fast model on the gateway in gateway mode, else null;
+    - `llm_fast` stays commented out when `requirements.llm_fast_mode` is `requirements.llm_mode` and, in gateway mode, `requirements.llm_fast_gateway_model` names the same model as `requirements.llm_gateway_model`: the cheap role then takes `llm`'s mode and model; otherwise uncomment it, with `mode` the answer, `deployment: nemotronllm`, and `model` the name of the fast model on the gateway (step 8) in gateway mode, else null;
     - `embedding.dimension` is `requirements.embedding_dim` as a number, 2048 in local mode, and in cpu and deployment mode 768 for e5-base, 384 for e5-small and the answer for a registry model until the models phase writes the size the model answers; `embedding.request` stays `v1-prefix`;
     - `sources` has one `data_source` entry per data source: `tables: all` when its `tables` answer is empty, with `exclude` split on commas, else `tables` split on commas and no `exclude`; `database` only when answered;
     - then, when any feature group is picked, one `feature_groups` entry listing them as `{name, version}`, or with `all_feature_groups` the entry `{feature_groups: all, exclude: [...]}`; no entry otherwise;
@@ -326,6 +331,7 @@ The app records the `documents` pipeline too when it creates the documents job f
       - never `removed`, which only the app's **Remove** writes, or `added_by`, which only the app writes ([documents](#documents)); when you write `ontology.yaml` again for a system that has one, keep each entry's `exclude`, `removed` and `added_by` as they are;
     - `pii_detection` and `describe_tables` are their answers;
     - `ui: {language: <code>}` is `requirements.ui_language` when it is `fr`, `es`, `de` or `it`, with `jobs.translate: <slug>-translate`; leave both out for `en` or no answer, since the app shows English without them;
+    - `jobs.documents` is `<slug>-documents` when `documents` has an entry, and left out without one: the app finds the documents job by this name, to show and start its runs ([documents](#documents));
     - `entity_resolution_pii` is false: entity resolution leaves columns tagged as personal data alone unless an administrator sets it true later.
     Before a build with `describe_tables` (the form's default), tell the user once that the build samples up to 50 rows of each table it mounts, before personal data is detected, for the project's default LLM, which Platform Intelligence calls, to write the feature descriptions.
     `tables: all` over the project's own online database leaves out the tables of apps, of agents and of the platform, reads each feature group through its offline table instead of its online one, and, unless a `feature_groups` entry is written, stands for every feature group of the project too.
@@ -358,7 +364,7 @@ The repository commits the built web UI, so the install needs no Node.
    job = api.create_job(f"{SLUG}-app-commit", config)
    execution = job.run(await_termination=True)
    out, _ = execution.download_logs()
-   print(open(out).read().strip().splitlines()[-1])    # {"version": "1.3.0", "commit": "<40 hex>", "relate": "1.5.0"}
+   print(open(out).read().strip().splitlines()[-1])    # {"version": "1.3.0", "commit": "<40 hex>", "agent": true, "relate": "1.5.0"}
    job.delete()
    ```
 
@@ -389,6 +395,8 @@ The repository commits the built web UI, so the install needs no Node.
    ```
 
    `install_requirements` returning without an error is the success signal.
+   Then run step 1's job once more with `config["environmentName"] = ENV`: its line must show `commit` equal to `$AO_COMMIT` and `"agent": true`.
+   With another commit the install did not take; with `"agent": false` the environment cannot run the chat agent's launcher, so set `env` `unmet` and say which it is, since the app phase would otherwise deploy an agent that cannot start.
    A failed install leaves the clone behind without the package: read the error, delete the clone with `env_api.get_environment(ENV).delete()`, fix the cause and run the block again.
 
 Record `env: {status: met, name: <ENV>, auto_ontology_commit: <AO_COMMIT>, cloned: <true for ontology-..., false for python-agent-pipeline>}`.
@@ -429,6 +437,8 @@ print(apps.get_app(SLUG).environment_name)
 ```
 
 A translation that fails leaves the app in English for the text the run did not translate: tell the user with the log it printed, and run it again as [The UI language](#the-ui-language) says once the cause is fixed.
+Then run steps 1 and 5 of the [app](#app) phase again, after copying the agent's launcher as that phase does: they deploy the chat agent in `ENV` from the new commit's code, and give its chat app the page this skill ships.
+A system built before it had a chat agent gets one this way: record it under `serving.deployments` and `chat: agent` in the `app` block, as the app phase says.
 Then record the new `env` block and resume the schedules.
 Tell the user which environment the system moved from and to.
 A system that moved from `python-feature-pipeline` itself must move before its app next starts on an image without the app, or the app does not start.
@@ -438,7 +448,7 @@ A system that moved from `python-feature-pipeline` itself must move before its a
 With `embedding_mode: cpu`, the default, the phase takes the embedding model from the project's Model Registry and deploys nothing: the app and the jobs load it themselves ([The embedding model on CPU](#the-embedding-model-on-cpu)).
 With `embedding_mode: deployment` it deploys that model as a Python deployment ([The CPU embedding deployment](#the-cpu-embedding-deployment)).
 Each model set to `local` it deploys with vLLM, below.
-With no model set to `local` and the embedding model on the gateway or external, there is nothing to do: set the phase `skipped`.
+With no model set to `local` and the embedding model on the gateway, there is nothing to do: set the phase `skipped`.
 The models and the deployments are shared by every ontology system of the project: reuse what another system already made.
 Each model comes from the project's Model Registry first, and is imported from Hugging Face only when the registry has no version of it and the cluster can download it: [A model the cluster cannot download](#a-model-the-cluster-cannot-download).
 One `nemotronllm` deployment serves every LLM role set to `local`.
@@ -554,7 +564,6 @@ A registry model's files are a sentence-transformers model directory, with its `
 | `cpu`, the default | Most systems, and an air-gapped cluster: no deployment and no endpoint outside the project. The app loads one copy of the model as it starts and its chat workers embed through it; each job loads its own copy as it starts and frees it when its step ends. |
 | `deployment` | A large catalog, since the deployment adds instances, up to four, during a first build, where a job embeds on its own 2 cores; or several systems in one project, which then share one copy of the model instead of one in each app. |
 | `gateway` | An embedding model a cluster administrator registered on the LLM gateway, such as OpenAI's, or one hosted in Hopsworks in an air-gapped install: no CPU or memory for it in the project. |
-| `external` | An OpenAI-compatible embeddings endpoint of your own outside Hopsworks. |
 | `local` | A GPU node with time-slicing, which also serves the LLM. |
 
 On 2 cores e5-base embeds about 5 texts per second and e5-small about 25: a first build of 36,000 objects takes 1.9 to 2.6 hours with e5-base on one job or one instance, less as a deployment adds instances, and 24 to 44 minutes with e5-small; one question takes about 35 ms with e5-base.
@@ -796,13 +805,65 @@ Any other sentence-transformers model is saved the same way, under a name the us
 
 ## app
 
-Copy the launchers verbatim, then create the app in `$ENV`, translate its text when `ontology.yaml` has `ui`, and start it.
+Copy the launchers, the agent's with the system's directory written into it, then deploy the system's chat agent, create the app in `$ENV`, translate its text when `ontology.yaml` has `ui`, start it, and give the agent its chat app.
 
 ```bash
 cp $REF/app.py . && mkdir -p jobs && cp $REF/jobs/*.py jobs/
+sed "s|<SYSTEM_DIR>|$SYSTEM_DIR|" $REF/agent.py > agent.py
 ```
 
-1. **Create it.**
+1. **Deploy the chat agent.**
+   The chat is an agent deployment of the Hopsworks agent SDK: it holds each member's conversations, traces every turn and records the thumbs a member gives a reply on its trace.
+   It runs no model: it asks the app, which reads the ontology, for whoever is chatting, so it is small and makes no LLM call of its own.
+   It is started here and not waited for, since the app's start below takes longer.
+   Its name is the one `system.yaml` records for it, and a system that records none yet gets the name `agent_name` in [agent_deployment.py](agent_deployment.py) gives its slug: `<slug>agent` for a slug without dashes, else the slug without them, `agent` and the positions of its dashes joined by `x` (`sales-ontology` gives `salesontologyagent5`), so no two slugs share a name.
+   A name longer than 46 characters, the most the deployment's Kubernetes objects take, gives way to the slug's first 29 letters and digits, `agent` and 12 hex digits of the slug's sha256: two long slugs share such a name only when those digits agree.
+   A recorded name is used as it is, whatever its length.
+   A deployment of that name that already exists is updated only when its description names this system; any other stops the block with an `AgentConflict` before anything is changed.
+
+   ```python
+   import sys
+
+   import hopsworks
+   import yaml
+   from hsml.deployment_memory_config import DeploymentMemoryConfig
+   from hsml.resources import PredictorResources, Resources
+
+   SLUG, ENV = "<slug>", "<ENV>"
+   REF = "/opt/hopsworks-api/python/hopsworks/skills/data/hops-ontology/references/auto_ontology"
+
+   sys.path.insert(0, REF)
+   from agent_deployment import check_agent, description, name_for
+
+   AGENT = name_for(SLUG, yaml.safe_load(open("system.yaml")))
+   project = hopsworks.login()
+   existing = project.get_model_serving().get_deployment(AGENT)
+   if existing is not None:
+       check_agent(existing, SLUG)
+   agent = project.get_agent_serving().deploy_agent(
+       "agent.py",
+       name=AGENT,
+       environment=ENV,                        # the app's: it ships the agent's code and the agent SDK
+       description=description(SLUG),
+       framework="custom",                     # its steps are its own spans
+       chat_config="hopsworks",                # it speaks the Hopsworks agent protocol
+       tracing={"enabled": True},              # the thumbs are recorded on a turn's trace
+       # The conversations only: the app plans a question with the turns it kept itself,
+       # so nothing is folded or searched here, and the agent needs no model.
+       memory=DeploymentMemoryConfig(long_term=False, search=False),
+       resources=PredictorResources(limits=Resources(cores=None, memory=1024, gpus=None)),
+   )
+   try:
+       agent.restart(await_running=5) if agent.is_running() else agent.start(await_running=5)
+   except Exception as starting:               # still starting after the first poll, as expected
+       print(type(starting).__name__, str(starting)[:200])
+   print(agent.name, agent.id)
+   ```
+
+   Record the agent under `serving.deployments` at once, under the name it printed, as the end of this phase shows: step 5, verify and every later build read its name from there.
+   An `AgentConflict` deploys and records nothing: leave the deployment it names as it is, tell the user what the message says, skip step 5 and record `chat: app`, as for an agent that did not start.
+
+2. **Create it.**
 
    ```python
    import hopsworks
@@ -827,10 +888,10 @@ cp $REF/app.py . && mkdir -p jobs && cp $REF/jobs/*.py jobs/
    print(app.name, app.state)
    ```
 
-2. **Its language.** With `ui` in `ontology.yaml`, run the block of [The UI language](#the-ui-language) now, once: it creates `<slug>-translate` and runs it, and the first page a member sees is then in that language.
+3. **Its language.** With `ui` in `ontology.yaml`, run the block of [The UI language](#the-ui-language) now, once: it creates `<slug>-translate` and runs it, and the first page a member sees is then in that language.
    The job looks the app up as every job of the system does, so it runs after the app exists, and needs none of the app's tables, so it runs before the app first starts.
    A run that fails printed the end of its log: tell the user what it says and go on, since the app then shows English; [The UI language](#the-ui-language) says how to run it again.
-3. **Start it.**
+4. **Start it.**
 
    ```python
    import hopsworks
@@ -842,13 +903,64 @@ cp $REF/app.py . && mkdir -p jobs && cp $REF/jobs/*.py jobs/
    print(app.state, app.serving, app.table_prefix, app.table_count)
    ```
 
+5. **The agent's chat app.**
+   The app's **Chat** page is the agent's chat app, a second Hopsworks app that runs the agent SDK's chat page (`@hopsworks/agent-chat`, in `python-app-pipeline`) with the ontology's page: the questions a conversation starts from, the chat's steps, and under each reply the answer's query, chart or table as the app shows them.
+   Its page goes into the chat app's folder first, with the app's name written into it, so that the chat app's first start from that folder builds it.
+
+   ```bash
+   AGENT=$(python $REF/agent_deployment.py "$SLUG")   # the name step 1 recorded
+   mkdir -p /hopsfs/Resources/chat-apps/${AGENT}_chat/web
+   sed "s|<app>|$SLUG|" $REF/chat/web/main.jsx > /hopsfs/Resources/chat-apps/${AGENT}_chat/web/main.jsx
+   cp $REF/chat/web/ontology.css /hopsfs/Resources/chat-apps/${AGENT}_chat/web/
+   ```
+
+   ```python
+   import sys
+   import time
+
+   import hopsworks
+   import yaml
+
+   SLUG = "<slug>"
+   REF = "/opt/hopsworks-api/python/hopsworks/skills/data/hops-ontology/references/auto_ontology"
+
+   sys.path.insert(0, REF)
+   from agent_deployment import name_for
+
+   AGENT = name_for(SLUG, yaml.safe_load(open("system.yaml")))
+   project = hopsworks.login()
+   agent = project.get_agent_serving().get_agent(AGENT)
+   status = agent.deployment.get_state().status
+   for _ in range(120):                        # ten minutes at most; it was started in step 1
+       if status in ("Running", "Failed", "Stopped"):
+           break
+       time.sleep(5)
+       status = agent.deployment.get_state().status
+   print(agent.name, status)
+   agent.create_chat_app(f"{AGENT}_chat")      # the one it has, when it has one
+   chat = agent.customize_chat_app()           # starts it again from Resources/chat-apps/<agent>_chat
+   apps = project.get_app_api()
+   for _ in range(60):                         # five minutes at most
+       if apps.get_app(chat.name).serving:
+           break
+       time.sleep(5)
+   print(chat.name, apps.get_app(chat.name).serving)
+   ```
+
 Serving means `/health` answered the readiness probe; a `table_count` above zero means the app created its tables on start.
 With `embedding_mode: cpu` the app copies the model's files to its pod's disk and loads them before it serves, which each start of a pod waits for; it refuses to start, naming the fix, when its environment has no torch or sentence-transformers, the model's version is not in the Model Registry, or the model answers another size than `embedding.dimension`.
 Every job but `<slug>-translate` refuses to start until the app has created its tables, so the app comes before the `sources` phase.
 Then check it through the app proxy: `hops ontology status <slug>` prints the facts and, before ingest and compile, exits 1 with blockers such as no source ingested and the ontology not compiled, which is expected here; an HTTP error is not.
+An error that names `hopsable_proxy_enabled` means the cluster mints this client no app proxy token (a Terminal's session gets one from Hopsworks 5.3; a client with an API key only with that variable set), which every `hops ontology` command but `checkpoint` needs: record `proxy_tokens: disabled` in the `app` block and go on, since the app serves, as step 4 printed.
+The later phases say what replaces a `hops ontology` command then: `checkpoint` reads the project's copy of the graph, and verify asks its questions through the chat agent.
+A Terminal refuses `kubectl port-forward` and `kubectl exec`, so nothing reaches the app around the proxy.
 A failed start: `hops app logs <slug>`, fix, `hops app start <slug>`, at most five times.
+The agent's state is `Running` once its pod answers; one that failed says why in `hops deployment logs <agent>`.
+The chat app's log (`hops app logs <agent>_chat`) says when its page did not build, in which case it serves the SDK's default page: the chat still answers, without the ontology's starting questions or the results under the replies.
+While the agent has no chat app that serves, the app's **Chat** page is the app's own chat, which asks the app directly and records no trace or feedback: when the agent or its chat app did not start, tell the user why, record `chat: app` in the `app` block, and go on.
 
-Record `app: {status: met, name: <slug>, url: /hopsworks-api/pythonapp/<project>/<slug>/, table_prefix: <prefix>, ui: {language: <code>, translated: <true or false>}}`: the phase's block is the app's; `ui` only with `ui` in `ontology.yaml`, and `translated` false with the run's error when it failed.
+Record `app: {status: met, name: <slug>, url: /hopsworks-api/pythonapp/<project>/<slug>/, table_prefix: <prefix>, chat: agent, ui: {language: <code>, translated: <true or false>}}`: the phase's block is the app's; `ui` only with `ui` in `ontology.yaml`, and `translated` false with the run's error when it failed; `proxy_tokens: disabled` only on a cluster that mints none.
+Record the agent under `serving.deployments` as `{deployment: <agent>, role: agent, chat_app: <agent>_chat}`, with `<agent>` the name step 1 printed and never renamed afterwards, beside the system's model deployments: it is this system's own, so `hops factory system delete <slug> --assets` deletes it, Hopsworks deletes its chat app with it, and the delete removes the chat app's folder, `Resources/chat-apps/<agent>_chat`.
 With `<slug>-translate`, also record `{name: translate, job: {name: <slug>-translate}}` under `features.pipelines`, beside the jobs the sources phase records.
 
 ### The UI language
@@ -956,7 +1068,7 @@ Record the new language in the `app` block, and the job under `features.pipeline
    It records each catalog and each mount in this phase's block, `sources.catalogs` and `sources.mounts`, with `created: true` for what it made and `created: false` for what it found; never edit them.
    Then ingest reads the feature groups and their features into the catalog, detects personal data when `pii_detection` is on, embeds them into the vectors store, and starts `<slug>-compile` as it ends.
 4. **When the stage stops.** Its log says why, and the phase is `unmet` with that reason:
-   - **Static catalogs**: the stage created the catalog and stopped with the time of Trino's next restart, after which Trino loads it; an administrator can apply it sooner. Resume this phase after that time; never restart Trino.
+   - **Static catalogs**: the stage created the catalog and stopped with the time of Trino's next restart, after which Trino loads it. An administrator can apply it sooner: in Cluster settings, Query Engine, select the catalog under the pending catalogs, approve it and press **Restart Trino**, which interrupts running queries. Say so in the report, and resume this phase after that time or once the administrator has restarted Trino; never restart Trino.
    - **No catalog, and a Data scientist's run**: a Data owner creates the catalog from the data source, or runs the job once.
    - **A changed key or type** of a mount the system created: a new version of the feature group is needed; tell the user.
 5. **Check.** The run ends `SUCCEEDED` (else `hops job logs $SLUG-ingest --stdout`); `sources.catalogs` in `system.yaml` has an entry for every `data_source` entry; every mount in `sources.mounts` exists at its version (`fs.get_feature_group(name, version)`); `hops ontology status <slug>` lists every source with its tables (`sources`) and the feature store with `catalog_present` true; and no `Published the vectors as generation <n>, built for graph generation <m>` line of `hops job logs $SLUG-ingest --stdout` ends with `(behind it)`, which would mean an embedding failed and `hops job run $SLUG-embed --wait` embeds what it left out.
@@ -990,6 +1102,8 @@ The `<slug>-documents` job reads the files of `ontology.yaml`'s `documents` entr
 - **Which files.** An entry is a directory, read with its subdirectories unless it says `recursive: false`, and then only the files directly in it, or one file; `include` and `exclude` are shell patterns matched against a file's path below the entry's directory, where `*` also matches `/`, and a file two entries cover belongs to the one with the longer path.
   A Data owner's **Remove** in the app drops a removed file's own entry and leaves the file out of every other entry that selects it with an `exclude` pattern that matches it alone, which it also lists under the entry's `removed`.
   Adding the file again in the app's **Data** view takes back only the patterns `removed` lists, and only for a file an added entry selects; an `exclude` pattern a person wrote stays.
+  The system's owner alone deletes a document's file from the project, with **Delete files** in the app or `hops ontology documents delete <slug> <document>...`: the request is a row of the `document_requests` table, the next run deletes the file as the owner, and of what was extracted from it only what the request names goes with it, `passages` (`--passages`: its passages, page ledger and row) and `statements` (`--statements`: what it states in the graph, as for a removed file); `--all` is both, and neither leaves the file's content in the system, listed as `deleted` with what is `kept`, until a later request takes it.
+  The deletion drops the file's own entry from `ontology.yaml` and leaves a directory's entry as it is; a file a later run finds at the path cancels the request and is read as any other, in place of what was kept.
   A Data owner other than the system's owner chooses in the app only what their own HopsFS user may read, which the app asks Hopsworks (`POST /project/{id}/factories/files/access`, ACL entries included), and an entry they add names them in `added_by`: the job, which reads as the owner, reads of it at each run only what they may read then, so a file they may no longer read leaves the index, also when another entry over a directory above it lists it, and while Hopsworks cannot say, the entry is not read, keeps its documents and fails the run.
   Keep `added_by` as it is; an entry the owner adds again in the app has none.
   It reads PDF (each page's text layer), DOCX (headings, paragraphs, lists and tables; not headers, footers or text boxes), XLSX (each sheet a table under its first non-empty row), PPTX (each slide's text frames and tables in order, under the slide's number and title, then its speaker notes; not charts, pictures or SmartArt), Markdown and plain text (`.pdf`, `.docx`, `.xlsx`, `.pptx`, `.md`, `.markdown`, `.txt`), and leaves out every other file.
@@ -1100,7 +1214,7 @@ hops job history $SLUG-compile          # the run the ingest or the documents jo
 When semantic compilation is on, the ingest run started a compile run as it ended, and with documents the documents run started another when its report's `compile` says `started` or `already active`: while that run is queued or running, wait for it instead of starting another; otherwise run `hops job run $SLUG-compile --wait`.
 With documents, the run compiles the documents' descriptions of tables and columns into `models/generated.yml` and replaces the descriptions it generated on the feature groups with them.
 A job started while another of the system's jobs runs waits up to 15 minutes for it to end before it fails.
-It sends many LLM calls, to both roles as [Which LLM role each step uses](#which-llm-role-each-step-uses) lists: on one GPU, expect tens of minutes for a few dozen tables; with an external model such as OpenAI's, a few minutes for the example's six tables.
+It sends many LLM calls, to both roles as [Which LLM role each step uses](#which-llm-role-each-step-uses) lists: on one GPU, expect tens of minutes for a few dozen tables; with a provider's model on the LLM gateway, such as OpenAI's, a few minutes for the example's six tables.
 
 Compile profiles each feature group through Trino, finds keys and joins, writes the terms, their column attributes and the semantic foreign keys into the graph, and then generates the semantic project:
 
@@ -1115,7 +1229,8 @@ Then check the exit conditions, reading the accepted generation read-only:
 
 ```bash
 hops ontology checkpoint $SLUG
-G=$(hops ontology checkpoint $SLUG --json | python -c "import json, sys; print(json.load(sys.stdin)['owner_path'])")
+# The owner's path, or the project's copy where the cluster mints no proxy token (`owner_path` is then null).
+G=$(hops ontology checkpoint $SLUG --json | python -c "import json, sys; d = json.load(sys.stdin); print(d['owner_path'] or d['copy_path'])")
 # Every eligible table has a Term; a table whose columns are all foreign keys legitimately gets none.
 relate --read-only -d $G --json "MATCH (t:Table) WHERE NOT (t)-[:REPRESENTS]->(:Term) AND EXISTS { MATCH (t)-[:CONTAINS]->(c:Column) WHERE NOT (c)-[:FOREIGN_KEY]->(:Column) } RETURN t.name AS table"
 relate --read-only -d $G "MATCH (:Table)-[:REPRESENTS]->(term:Term) RETURN count(DISTINCT term) AS terms"
@@ -1139,8 +1254,10 @@ print(project.id == record["id"], project.root_path, build.id, build.status, len
 ```
 
 - **Graph.** `hops ontology checkpoint` prints a `generation` above the one it printed before the run, equal to `head generation`, and a `published at` after the run started.
+  Where the cluster mints no proxy token it prints the project's copy, with neither of the last two: the `generation` above the earlier one is the check, and the copy is built as the run ends.
 - **Terms.** The first query returns no table, and the second counts the Terms.
-- **Semantic project.** The recorded project has that id and a root that ends in `/ontology/<slug>/semantic`, or the adopted project's root, it serves a `VALID` build with at least one metric, and the graph's `Ontology` node names that build.
+- **Semantic project.** The recorded project has that id and a root that ends in `/ontology/<slug>/semantic`, or the adopted project's root, it serves a `VALID` build with at least one metric, and the graph's `Ontology` node names that build or an earlier one of the same files.
+  The semantic layer makes a new build of unchanged files when a feature group of the project is created or recreated, as the documents run and other systems do, so the served build can be later than the one compile mirrored (`mirrored build <n>` in its log) and still define the same: the count of `Metric` nodes then equals the served build's metrics, and no compile is run for it, whose log would only say `build <m> defines what build <n> did: the graph mirrors it already`.
 - **Vectors.** Run `hops job run $SLUG-embed --wait` once: it renders every object of the graph's head, embeds those without a vector of their current text, deletes the vectors of objects that are gone and publishes the vectors store; `hops job logs $SLUG-embed --stdout` then says `Published the vectors as generation <n>, built for graph generation <m>`, with `<m>` the `head generation` and no `(behind it)`.
 
 Compile also proposes which columns name an entity of a term (a customer's or a supplier's name), and ends by running entity resolution on the columns a person has certified in the app (a term's Entities section, where entities are also merged and split): each such term gets an online feature group `<slug_>_<term>_<key>_entity_alias`, version 1, with every spelling the sources use and the entity it names, and `<slug_>_<term>_<key>_entity_vectors`, version 1, with the embeddings of the spellings that are not personal data; `<slug>-resolve` runs it on its own.
@@ -1172,7 +1289,41 @@ time hops ontology ask $SLUG "What does <one of those terms> mean?" --json
 
 The answer's `semantic_query.kind` is `document`, or a query's kind with `with_documents` true, and its `passages` hold at least one with a `number`, which its text cites as `[<number>]`, the `name` of one of the system's documents and the `quote`; `hops ontology documents list $SLUG` lists the documents.
 An answer without such a passage sets `verify` `unmet` with the question and the answer's kind.
-Then run `hops ontology status <slug>` (exits 0 when ready) and `hops factory system status <slug>`, fix what fails, and run them again.
+With `proxy_tokens: disabled` in the `app` block, `hops ontology ask` is refused: ask each of these questions through the chat agent instead, with the block below, one conversation a question.
+The reply's `metadata["ontology"]` then holds what the record needs, the `kind`, the `metrics`, the `sql` and the `rows` of its semantic query, and a drafted metric's name as `draft` with `state` `pending_confirmation`; the answer is `reply.text` up to its last line, the link to the kept answer; and the documents' question passes when `reply.citations` holds a passage, whose `title` is one of the system's documents.
+Take the term to ask about from what the documents run reported, since `hops ontology documents items` is refused too.
+
+Then ask again through the chat agent, as the app's **Chat** page does, the first of these questions whose answer ran a query (its kind is `metric_query` or `listing`), and a follow-up in the same conversation.
+Never ask again a question that drafted a metric, which would draft it a second time under another name.
+With `proxy_tokens: disabled` that question was already asked through the agent: send only the follow-up, in its conversation.
+
+```python
+import os
+import pathlib
+import sys
+
+import hopsworks
+import yaml
+
+SLUG = "<slug>"
+REF = "/opt/hopsworks-api/python/hopsworks/skills/data/hops-ontology/references/auto_ontology"
+
+sys.path.insert(0, REF)
+from agent_deployment import name_for
+
+AGENT = name_for(SLUG, yaml.safe_load(open("system.yaml")))
+member = pathlib.Path(os.environ["HOPSFS_USER_HOME_DIR"]).name   # the agent answers for a member of the project
+agent = hopsworks.login().get_agent_serving().get_agent(AGENT)
+first = agent.chat("<the first question that ran a query>", subject=member, timeout=300)
+print(first.text)
+again = agent.chat("Show that as a table", conversation_id=first.conversation_id, subject=member, timeout=300)
+print(again.text)
+```
+
+The first reply is the answer `hops ontology ask` gave, ending with a link to the kept answer in the app, and the second says it shows the first one's result again with no query run: the agent reaches the app, and the conversation carries from one question to the next.
+A reply that says the app is not answering, or that names no member, sets `verify` `unmet` with that reply.
+
+Then run `hops ontology status <slug>` (exits 0 when ready; left out with `proxy_tokens: disabled`) and `hops factory system status <slug>`, fix what fails, and run them again.
 
 Record each question, answer, kind, metrics, SQL and time, and the documents' question with the documents it cites, and set `system.status: built`:
 
@@ -1185,7 +1336,8 @@ verify:
   last_run: {when: <UTC>, problems: []}
 ```
 
-Tell the user where the app is (`hops app url <slug>`, and the system's App view in the Factory), that `hops ontology ask` and the MCP tools ask it from a terminal, that the semantic project can be opened and extended in Hopsworks under `Resources/ontology/<slug>/semantic`, or an adopted one at its own root, that a chat answer with rows can be kept on the app's **Dashboard**, shared by the Data owners and Data scientists, and refreshed there without the LLM, and that Observers and Feature store restricted members get the catalog read-only, no chat and no dashboard, since both answer with the login of the member who runs the app.
+With `proxy_tokens: disabled`, tell the user that the `hops ontology` commands, but `checkpoint`, and the MCP tools are refused on this cluster until an administrator sets the variable `hopsable_proxy_enabled` to `true` or upgrades Hopsworks to 5.3, whose Terminals need no such variable, and that the app, its chat and the agent need nothing of it.
+Tell the user where the app is (`hops app url <slug>`, and the system's App view in the Factory), that its **Chat** page is the chat of the system's agent deployment, which keeps each member's conversations, so a question can refer to an earlier answer, and takes a thumbs up or down on a reply, recorded with the turn's trace on the agent's page in Hopsworks, that `hops ontology ask` and the MCP tools ask it from a terminal, that the semantic project can be opened and extended in Hopsworks under `Resources/ontology/<slug>/semantic`, or an adopted one at its own root, that a chat answer with rows can be kept on the app's **Dashboard**, shared by the Data owners and Data scientists, and refreshed there without the LLM, and that Observers and Feature store restricted members get the catalog read-only, no chat and no dashboard, since both answer with the login of the member who runs the app.
 With documents, tell them too that what the documents state is used at once, with its citation, and that a Data owner or Data scientist certifies or rejects it on the app's **Documents** page or with `hops ontology documents certify` and `reject`.
 With `ui` in `ontology.yaml`, tell them that the app's own text is in that language, that text from its server, the chat's answers and the data stay as they are, and, when `<slug>-translate` failed, that the app shows English until it runs again ([The UI language](#the-ui-language)).
 Tell them that a Data owner adds files for indexing later in the app's **Data** view, and that the **Terms** page's **Compact** list certifies or removes many Terms at once, as `hops ontology terms certify` and `remove` do.

@@ -1,0 +1,20 @@
+# The layer's SQL: ephemeral models that run_layer.py runs on Trino and writes to feature groups.
+# models/silver holds a silver layer's models, models/gold a data mart's: one per table, tagged
+# with the cadence of the job that writes it.
+name: analytics
+version: "1.0"
+config-version: 2
+profile: analytics
+
+model-paths: ["models"]
+macro-paths: ["macros"]
+
+models:
+  analytics:
+    +materialized: ephemeral
+
+vars:
+  # The time to read, [start_time, end_time) as 'YYYY-MM-DD HH:MM:SS' in UTC, lookback included;
+  # the runner sets both, or neither to read the whole history.
+  start_time: null
+  end_time: null

@@ -11,7 +11,8 @@ Each system of the `ontology` factory is one ontology, named by its slug:
 | Part | Name |
 | --- | --- |
 | Python environment | `python-agent-pipeline` when its image ships the ontology app at the pinned commit; otherwise `ontology-<commit>`, a clone of it with the app installed from that commit, shared by the project's ontology systems |
-| Python app (API, UI, chat) | `<slug>`, a custom app in that environment |
+| Python app (API, UI, the chat's answers) | `<slug>`, a custom app in that environment |
+| Chat agent | the name `system.yaml` records, which for a new system is `<slug>agent`, or for a slug with dashes the slug without them, `agent` and the dashes' positions joined by `x` (`sales-ontology`: `salesontologyagent5`), and past 46 characters the slug's first 29 letters and digits, `agent` and 12 hex digits of its sha256; an agent deployment of the Hopsworks agent SDK in that environment, named on the app: it holds each member's conversations, traces every turn and records the feedback given on a reply, and asks the app for the answers; the app's **Chat** page is its chat |
 | App tables (settings, conversations, drafted metrics, the graph's history) | `<app table_prefix><table>` in the project's online database |
 | Jobs | `<slug>-ingest`, `<slug>-compile` (both scheduled), `<slug>-embed`, `<slug>-reset`, `<slug>-resolve`, with documents `<slug>-documents` (scheduled), and with a UI language other than English `<slug>-translate` |
 | The app's text in its UI language, only with a UI language other than English | `ui/messages.<language>.json` in the system's directory, which `<slug>-translate` writes with the system's LLM before the app first starts and after each move to a new app commit |
@@ -26,13 +27,11 @@ Each system of the `ontology` factory is one ontology, named by its slug:
 | Embedding model on CPU in the app and the jobs, the default, shared by the project's ontology systems | `multilingual_e5_base` (or `multilingual_e5_small`, or a model the user saved into the Model Registry) in the Model Registry, which the app and each job load themselves; no deployment |
 | Model and CPU deployment, only for embeddings set to deployment, shared by the project's ontology systems | `multilingual_e5_base` as `e5baseembed` (or `multilingual_e5_small` as `e5smallembed`, or a model the user saved into the Model Registry as `mr<name>embed`), a Python deployment in the environment `ontology-embedding`, a clone of `python-agent-pipeline` |
 
-The system uses two LLM roles, each on the project's LLM gateway (`gateway`, the default), on an OpenAI-compatible endpoint of your own (`external`), or local, and an embedding model, which by default the app and the jobs load on CPU in their own processes (`cpu`) from the project's Model Registry, and which can also be on the gateway, external, local, or a CPU deployment of the project (`deployment`).
+The system uses two LLM roles, each a model of the project's LLM gateway (`gateway`, the default) or local, and an embedding model, which by default the app and the jobs load on CPU in their own processes (`cpu`) from the project's Model Registry, and which can also be on the gateway, local, or a CPU deployment of the project (`deployment`).
 `llm` is the strong role, for SQL generation and compilation, and `llm_fast` the cheap one, for descriptions, personal data detection, foreign key suggestions, follow-up questions and charts; [references/auto_ontology/README.md](references/auto_ontology/README.md) lists which step uses which.
-A model on the LLM gateway is named `<provider>/<model>`, such as `openai/gpt-5.4` for `llm`, `openai/gpt-5.4-mini` for `llm_fast` and `openai/text-embedding-3-small` at 1,024 dimensions for an embedding model on the gateway, as a cluster administrator registered the provider under **Cluster settings > LLM Providers** and granted the model to the project, or is a vLLM deployment of the project.
-The app and the jobs call the gateway with their own Hopsworks credentials, so the provider's key stays with the cluster, and they refuse to start when the gateway is off for the project or does not serve the model.
-An external model is an OpenAI-compatible endpoint from the account variables: `LLM_URL`, `LLM_MODEL` and `LLM_API_KEY` for `llm`; `LLM_FAST_URL`, `LLM_FAST_MODEL` and `LLM_FAST_API_KEY` for `llm_fast`, each falling back to the `LLM_*` one when unset and `llm` is external too; `EMBEDDING_URL`, `EMBEDDING_MODEL` and `EMBEDDING_API_KEY` for the embedding model.
-`LLM_API_KEY` is sent only to `LLM_URL`, so a fast model on an endpoint of its own needs `LLM_FAST_API_KEY`.
-With OpenAI, `LLM_URL` and `EMBEDDING_URL` are `https://api.openai.com/v1`, `LLM_MODEL` is `gpt-5.4`, `LLM_FAST_MODEL` is `gpt-5.4-mini`, `EMBEDDING_MODEL` is `text-embedding-3-small` at 1,024 dimensions, `LLM_API_KEY` and `EMBEDDING_API_KEY` are the OpenAI key, and `LLM_FAST_URL` and `LLM_FAST_API_KEY` stay unset.
+The factory's form picks each LLM from the models of the project's LLM gateway: the project's default model (`default`), a model of a provider a cluster administrator registered under **Cluster settings > LLM Providers** and granted the project, or one a Data owner registered for the project, named `<provider>/<model>` such as `openai/gpt-5.4` for `llm` and `openai/gpt-5.4-mini` for `llm_fast`, or a vLLM deployment of the project.
+An embedding model on the gateway is named the same way, such as `openai/text-embedding-3-small` at 1,024 dimensions.
+The app and the jobs call the gateway with their own Hopsworks credentials, so the provider's key stays with the gateway and none is read from a member's account, and they refuse to start when the gateway is off for the project or does not serve the model.
 A local model is a vLLM deployment in the project, for sites that keep their data in the cluster: one GPU, time-sliced, serves the LLM for both roles and the embedding model.
 The embedding model on CPU is `intfloat/multilingual-e5-base` (768 dimensions, English and Swedish, the default), `intfloat/multilingual-e5-small` (384, for English-only sites or little CPU), or any sentence-transformers model already in the project's Model Registry, with its query and passage prefixes.
 In `cpu` mode the app holds one copy of it and each running job another, in an environment whose image carries CPU torch: `python-agent-pipeline` or a clone of it.
@@ -43,9 +42,9 @@ A cluster that cannot reach Hugging Face, such as an air-gapped one, needs each 
 In an air-gapped install the LLM gateway serves models hosted in Hopsworks, an embedding model among them.
 
 ## Contract
-- **Input:** SQL data sources with SHARED credentials of a type Trino reads (MySQL, PostgreSQL), feature groups of the project, or both; the semantic layer and Trino switched on; for models on the LLM gateway, the gateway switched on for the project and the models granted to it; the account variables of each external model; for the embedding model on CPU, the default, the CPU torch of the `python-agent-pipeline` image; for local models, a GPU node with time-slicing; for models the project runs itself on a cluster that cannot reach Hugging Face, the models in the project's Model Registry.
+- **Input:** SQL data sources with SHARED credentials of a type Trino reads (MySQL, PostgreSQL), feature groups of the project, or both; the semantic layer and Trino switched on; for models on the LLM gateway, the gateway switched on for the project and the models granted to it or registered for it; for the embedding model on CPU, the default, the CPU torch of the `python-agent-pipeline` image; for local models, a GPU node with time-slicing; for models the project runs itself on a cluster that cannot reach Hugging Face, the models in the project's Model Registry.
 - **Output:** a running app that answers questions through the system's semantic project, with the semantic query and the SQL it planned, and drafts a metric for a question no metric answers.
-- **Pre-condition:** a Data owner builds it (the example creates tables, a new catalog needs a Data owner, and delete needs a Data owner); `hopsable_proxy_enabled` on the cluster for the CLI and MCP tools.
+- **Pre-condition:** a Data owner builds it (the example creates tables, a new catalog needs a Data owner, and delete needs a Data owner); the `hops ontology` commands and the MCP tools work in a Terminal as they are, and from a client that logs in with an API key they need `hopsable_proxy_enabled` on the cluster (as they do in a Terminal on Hopsworks before 5.3), which the build, the app and its chat agent do not need: where no proxy token is minted the build records it and verifies through the agent.
 
 ## Build one
 
@@ -127,6 +126,7 @@ hops ontology documents items <slug> --kind Term --state extracted   # what the 
 hops ontology documents certify <slug> <kind> <id>             # or reject: a member's decision on a statement
 hops ontology documents scan <slug> <document>                 # read its PDF pages without text on the next documents run
 hops ontology documents kinds <slug> <document> glossary guide # what a document is read as (or other, alone); --reset gives back its entry's
+hops ontology documents delete <slug> <document>... --dry-run  # the system's owner: delete the files from the project; --passages, --statements or --all also take what was extracted
 hops ontology terms certify <slug> <id>...                     # or remove: up to 200 Terms in one write; remove rejects a document's Term, skips one from data
 hops semantic metrics <semantic project>                       # every metric the system's semantic project serves
 hops app url <slug>                                            # the app: catalog, terms, graph, chat
@@ -233,7 +233,7 @@ hops ontology restore <slug> <checkpoint id>     # publish that generation again
 | Observer, Feature store restricted | the catalog and tags, read-only, without sample values, and what the documents state without quotes; no chat, since chat answers with the login of the member who runs the app |
 | Not a member | refused |
 
-Only Data owners and Data scientists can mint the proxy token, so only they can use `hops ontology` and the MCP tools; `hops ontology checkpoint` alone also answers an Observer, from the project's copy.
+Only Data owners and Data scientists can mint the proxy token, so only they can use `hops ontology` and the MCP tools; `hops ontology checkpoint` alone also answers an Observer, and anyone on a cluster that mints no proxy token, from the project's copy.
 
 ## When it does not answer
 

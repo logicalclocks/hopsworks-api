@@ -71,3 +71,42 @@ def use_python_engine(monkeypatch) -> Engine:
     monkeypatch.setattr(engine, "_get_type", lambda: "python")
     monkeypatch.setattr(engine, "_get_instance", lambda: python_engine)
     return python_engine
+
+
+def llm_models(**overrides: Any) -> dict:
+    """A project's LLM gateway models as `ModelServing.get_llm_models` returns them.
+
+    The project default is the external openai/gpt-5.4; qwen is a stopped vLLM deployment of the project, and the embedding model serves no chat API.
+    """
+    chat = {"chat": True, "messages": True, "responses": False}
+    return {
+        "available": True,
+        "reason": None,
+        "default_model": {"source": "EXTERNAL", "id": "openai/gpt-5.4"},
+        "default_inherited": False,
+        "default_routable": True,
+        "models": [
+            {
+                "source": "EXTERNAL",
+                "id": "openai/gpt-5.4",
+                "name": "gpt-5.4",
+                "apis": chat,
+                "status": "RUNNING",
+            },
+            {
+                "source": "PROJECT",
+                "id": "qwen",
+                "name": "qwen",
+                "apis": chat,
+                "status": "STOPPED",
+            },
+            {
+                "source": "EXTERNAL",
+                "id": "openai/text-embedding-3-small",
+                "name": "text-embedding-3-small",
+                "apis": {"chat": False, "messages": False, "responses": False},
+                "status": "RUNNING",
+            },
+        ],
+        **overrides,
+    }

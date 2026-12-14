@@ -16,11 +16,22 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import click
 from hopsworks.cli import output, session
-from hopsworks.cli.factory_spec import repo_record
+from hopsworks.cli.factory_spec import (
+    LLM_SOURCES,
+    llm_choices,
+    llm_pick_problems,
+    llm_problem,
+    llm_start,
+    repo_record,
+)
+
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 
 REFERENCES = (
@@ -220,8 +231,8 @@ def _from_answers(prefetch: _Prefetch, cwd: Path, answers: dict) -> _System:
     Keys are those of ANSWER_KEYS; `slug` is required, and names the
     directory and the repository. With `example`, the example is the draft and
     the answers override it.
-    `llm: "account"` records that the agent's LLM is in the user's account
-    environment variables, which the UI has set.
+    `llm` is the model of the project's LLM gateway the agent calls: `{"source": "DEFAULT"}` for the project default, or `{"source", "id"}` as `ModelServing.get_llm_models` lists it.
+    It is recorded as `inference.agent.llm`; an answer of another shape is refused before the directory is created.
     `reference_code` is a path or URL of sample code the system is based on.
     `monitoring` is `{"feature_logging": bool, "watch": str, "tracing": {...}}`, for batch and realtime systems: whether predictions log their features, and what to monitor and alert on.
     Its `tracing`, realtime only, is `{"enabled": bool, "sampling_percentage": float, "duration_days": int}`: whether the deployment is created with prediction latency tracing.
@@ -233,6 +244,17 @@ def _from_answers(prefetch: _Prefetch, cwd: Path, answers: dict) -> _System:
         raise click.BadParameter(
             f"unknown keys {', '.join(sorted(unknown))}", param_hint="--answers"
         )
+    if answers.get("llm") == "account":
+        raise click.BadParameter(
+            "this factory keeps the agent's LLM key in your account variables, which "
+            "agents no longer read: clone the current ml-agent factory, whose form "
+            "picks a model of the project's LLM gateway",
+            param_hint="--answers",
+        )
+    if answers.get("llm") is not None:
+        found = llm_pick_problems(answers["llm"], "llm")
+        if found:
+            raise click.BadParameter(found[0], param_hint="--answers")
     slug = _slug(str(answers.get("slug") or ""))
     if (cwd / slug / "system.yaml").exists():
         output.info(f"{slug} already exists here; resuming it.")
@@ -494,19 +516,8 @@ def _apply_answers(system: _System, answers: dict) -> None:
         system.put("requirements.monitoring", record)
     if answers.get("repo"):
         system.put("system.repo", repo_record(answers["repo"]))
-    if kind == "agent" and answers.get("llm") == "account":
-        record = {
-            "endpoint_env": LLM_VARS["url"],
-            "api_key_env": LLM_VARS["api_key"],
-            "model_env": LLM_VARS["model"],
-        }
-        if system.doc.get("inference"):
-            system.put("inference.agent.llm", record)
-        else:
-            system.put(
-                "inference",
-                {"mode": "agent", "agent": {"llm": record}, "status": "pending"},
-            )
+    if kind == "agent" and answers.get("llm") is not None:
+        _record_llm(system, answers["llm"])
 
 
 def _slug(value: str) -> str:
@@ -775,75 +786,115 @@ def _agent(ctx: click.Context, system: _System, prefetch: _Prefetch) -> None:
         )
         system.put("requirements.sla", {"agent": {"p99_ms": 5000, "throughput_qps": 2}})
     agent = (system.doc.get("inference") or {}).get("agent") or {}
+    # A system recorded before the LLM gateway pick keeps its account variables.
     if agent.get("llm"):
         return
-    # The account variables are read through the login the prefetch made.
     prefetch.ready()
-    llm = _llm_env_vars(system.target.name)
-    if agent:
-        system.put("inference.agent.llm", llm)
-    else:
-        system.put(
-            "inference", {"mode": "agent", "agent": {"llm": llm}, "status": "pending"}
-        )
+    _record_llm(system, ask_llm(llm_models(ctx)))
     system.save()
 
 
-LLM_VARS = {"url": "LLM_URL", "api_key": "LLM_API_KEY", "model": "LLM_MODEL"}
-
-
-def _llm_env_vars(slug: str) -> dict:
-    """Ask for the agent's LLM and keep it in the user's account environment variables.
-
-    Hopsworks sets account variables in every job, app and deployment the user
-    starts, so the agent reads the endpoint and key from its environment and the
-    key never enters system.yaml, the repository or a Claude session: it is read
-    here without echo. Returns what system.yaml records, the variables' names.
-    """
-    record = {
-        "endpoint_env": LLM_VARS["url"],
-        "api_key_env": LLM_VARS["api_key"],
-        "model_env": LLM_VARS["model"],
-    }
-    try:
-        from hopsworks_common.core import env_var_api
-
-        api = env_var_api.EnvVarsApi()
-        present = {v.name for v in api.get_env_vars(include_value=False)}
-    except Exception as exc:  # noqa: BLE001 - the build still runs without an LLM
-        output.warn(
-            f"Could not read your account environment variables ({exc}); set "
-            f"{LLM_VARS['url']}, {LLM_VARS['api_key']} and {LLM_VARS['model']} in "
-            "Account settings, Environment variables, before the agent is deployed."
+def _record_llm(system: _System, pick: dict) -> None:
+    if system.doc.get("inference"):
+        system.put("inference.agent.llm", pick)
+    else:
+        system.put(
+            "inference", {"mode": "agent", "agent": {"llm": pick}, "status": "pending"}
         )
-        return record
-    if {LLM_VARS["url"], LLM_VARS["api_key"]} <= present and click.confirm(
-        click.style(
-            f"Use the LLM in your account settings ({LLM_VARS['url']}, {LLM_VARS['api_key']})?",
-            bold=True,
-        ),
-        default=True,
-    ):
-        return record
-    click.echo(
-        f"The {slug} agent calls an OpenAI-compatible chat endpoint. The URL, model "
-        "and API key are saved as your account environment variables, visible only to you.\n"
-        "For a vLLM deployment of this project, use the LLM gateway from "
-        "project.get_model_serving().get_openai_url(), a Hopsworks API key and the deployment name as the model."
-    )
-    url = click.prompt("LLM endpoint URL", default="https://api.openai.com/v1").strip()
-    model = click.prompt("Model", default="gpt-6-luna").strip()
-    key = click.prompt("API key (not shown)", hide_input=True).strip()
-    for name, value in (
-        (LLM_VARS["url"], url),
-        (LLM_VARS["model"], model),
-        (LLM_VARS["api_key"], key),
-    ):
-        api.set_env_var(name, value, visibility="PRIVATE")
-    output.success(
-        f"Saved {LLM_VARS['url']}, {LLM_VARS['model']} and {LLM_VARS['api_key']} in your account settings."
-    )
-    return {**record, "endpoint": url, "model": model}
+
+
+def llm_models(ctx: click.Context) -> dict:
+    """List the models of the project's LLM gateway; a failed listing stops the command.
+
+    Args:
+        ctx: The command's context, which holds the session.
+
+    Returns:
+        The models, as `ModelServing.get_llm_models` lists them.
+    """
+    try:
+        return session.get_project(ctx).get_model_serving().get_llm_models()
+    except Exception as exc:  # noqa: BLE001 - reported as the reason the build stops
+        raise click.ClickException(
+            f"Could not list the models of the project's LLM gateway: {exc}"
+        ) from exc
+
+
+def ask_llm(
+    models: dict,
+    default: dict | None = None,
+    required: bool = True,
+    question: str = "Which LLM should the agent call?",
+    sources: Sequence[str] = LLM_SOURCES,
+) -> dict:
+    """Ask which model of the project's LLM gateway the agent calls, and return the pick.
+
+    The options are the project default model, only when the project can call it, and the models of `sources` that serve the chat API.
+    A model listed as unavailable is shown with the server's reason and refused when picked.
+    The option preselected, which Enter takes, is `default` when it can be picked, else `llm_start`'s, as the Factory page and an answers file start.
+    The agent authenticates to the gateway with its own serving key, so nothing is asked of the user's credentials.
+
+    Args:
+        models: What `ModelServing.get_llm_models` returned.
+        default: The pick to preselect, such as a preset's.
+        required: False for an optional field, which stays at the project default, unchecked, when nothing can be picked.
+        question: What to ask, such as a factory field's label.
+        sources: The sources a model picked may have, a factory field's `sources`.
+
+    Returns:
+        `{"source": "DEFAULT"}`, or the chosen model's `{"source", "id"}`.
+
+    Raises:
+        click.ClickException: When the field is required and the project has no model the agent can call.
+    """
+    project_default = {"source": "DEFAULT"}
+    followable = llm_problem(project_default, models) is None
+    choices = llm_choices(models, sources) if models.get("available") else []
+    picks = ([project_default] if followable else []) + [
+        {"source": m["source"], "id": m["id"]} for m in choices
+    ]
+    usable = [p for p in picks if llm_problem(p, models) is None]
+    if not usable:
+        if not required:
+            click.echo(
+                click.style(
+                    f"{question}: no model of the project can be picked; left at the project default.",
+                    dim=True,
+                )
+            )
+            return project_default
+        raise click.ClickException(
+            llm_problem(project_default, models)
+            or "The project has no LLM that serves the chat API."
+        )
+    options = (
+        [("The project default model", models["default_model"].get("id", ""))]
+        if followable
+        else []
+    ) + [
+        (
+            str(m.get("name") or m["id"]),
+            f"{m['source'].lower()} {m['id']}"
+            + (
+                ""
+                if m.get("status") in (None, "RUNNING")
+                else f", {m['status'].lower()}"
+            )
+            + (
+                f": {m['reason']}"
+                if m.get("status") == "UNAVAILABLE" and m.get("reason")
+                else ""
+            ),
+        )
+        for m in choices
+    ]
+    start = default if default in usable else llm_start(models, sources)
+    while True:
+        picked = picks[_choose(question, options, picks.index(start))]
+        problem = llm_problem(picked, models)
+        if problem is None:
+            return picked
+        output.warn(problem)
 
 
 def _in_hopsworks_home(path: Path) -> bool:

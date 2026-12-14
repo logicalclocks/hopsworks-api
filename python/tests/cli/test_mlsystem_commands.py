@@ -14,6 +14,7 @@ from click.testing import CliRunner
 from hopsworks.cli import health, session, system_doc, teardown
 from hopsworks.cli.commands import mlsystem
 from hopsworks.cli.main import cli
+from hopsworks_common import client
 from hopsworks_common.core import ml_system_api
 
 from tests.cli.helpers import invoke
@@ -27,6 +28,9 @@ def project(monkeypatch):
     project = mock.Mock(name="Project")
     project.name = "churndemo"
     project.get_model_serving.return_value.get_deployment.return_value = None
+    # A delete's plan lists these for the system's name patterns.
+    project.get_job_api.return_value.get_jobs.return_value = []
+    project.get_environment_api.return_value.get_environments.return_value = []
     monkeypatch.setattr(session, "get_project", lambda ctx: project)
     monkeypatch.setattr(teardown, "require_data_owner", lambda project: None)
     monkeypatch.setattr(health, "_kubectl", lambda *args: "")
@@ -170,6 +174,34 @@ def test_an_ambiguous_name_needs_the_id(project, registry):
     assert "2 systems are named 'Churn'; use its id" in done.output
 
 
+@pytest.mark.parametrize("where", ["inside", "above"])
+def test_register_finds_the_system_by_its_slug(project, home, monkeypatch, where):
+    system = home / "helpdesk-example"
+    system.mkdir()
+    (system / "system.yaml").write_text("schema_version: 1\n")
+    seen = []
+
+    def register(ctx, path, name=None, factory=None):
+        seen.append(path.resolve())
+        return {"name": "helpdesk-example", "pathToCode": "/Projects/p/x"}
+
+    monkeypatch.setattr(mlsystem, "register", register)
+    # A build runs in the system's own directory and names it by slug.
+    monkeypatch.chdir(system if where == "inside" else home)
+    done = CliRunner().invoke(
+        cli, ["factory", "system", "register", "helpdesk-example"]
+    )
+    assert done.exit_code == 0, done.output
+    assert seen == [system.resolve()]
+
+
+def test_register_refuses_a_slug_it_cannot_find(project, home, monkeypatch):
+    monkeypatch.chdir(home)
+    done = CliRunner().invoke(cli, ["factory", "system", "register", "nowhere"])
+    assert done.exit_code == 1
+    assert "no system 'nowhere'" in done.output
+
+
 # endregion
 
 # region delete
@@ -245,6 +277,78 @@ def test_assets_another_system_names_are_listed_as_kept(
     assert done.exit_code == 0, done.output
     assert "kept app churn-app: churn-copy names it too" in done.output
     assert "app churn-app" not in deleted
+    assert removed == [7]
+
+
+def test_the_plan_says_when_a_data_source_is_kept(project, registry, home):
+    entries, removed = registry
+    doc = {"ingestion": {"sources": [{"name": "churn_crm", "reused": False}]}}
+    _system(home, "churn", doc, entries, 7)
+    asked = CliRunner().invoke(
+        cli, ["factory", "system", "delete", "7", "--assets"], input="n\n"
+    )
+    assert asked.exit_code == 1
+    assert "  data source churn_crm\n" in asked.output
+    assert "  a data source is kept if other feature groups use it\n" in asked.output
+    assert removed == []
+
+
+def test_a_data_source_stays_with_the_feature_group_the_same_delete_kept(
+    project, registry, home, monkeypatch
+):
+    entries, removed = registry
+    doc = {
+        "data": {"feature_group": "orders", "version": 1},
+        "ingestion": {"sources": [{"name": "churn_crm", "reused": False}]},
+    }
+    _system(home, "churn", doc, entries, 7)
+    group = mock.Mock(description="made by sales", version=1)
+    fs = project.get_feature_store.return_value
+    fs.id = 67
+    fs.get_feature_group.return_value = group
+    fs.get_feature_groups.return_value = [group]
+    answers = {
+        ("GET", "churn_crm"): {"id": 5},
+        ("GET", "featuregroups"): [
+            {
+                "name": "orders",
+                "version": 1,
+                "dataSource": {"storageConnector": {"id": 5}},
+            }
+        ],
+        ("DELETE", "churn_crm"): None,
+    }
+    sent = []
+
+    def send(method, path, **_):
+        sent.append((method, path[-1]))
+        return answers[(method, path[-1])]
+
+    monkeypatch.setattr(
+        client,
+        "_get_instance",
+        lambda: mock.Mock(_project_id=119, _send_request=send),
+    )
+    delete = teardown.Deleter.delete
+    checked = {"feature group", "data source"}
+    monkeypatch.setattr(
+        teardown.Deleter,
+        "delete",
+        lambda self, asset: delete(self, asset) if asset.kind in checked else "gone",
+    )
+    done = CliRunner().invoke(
+        cli, ["--json", "factory", "system", "delete", "7", "--assets", "--yes"]
+    )
+    assert ("DELETE", "churn_crm") not in sent
+    group.delete.assert_not_called()
+    assert done.exit_code == 0, done.output
+    outcomes = {s["step"]: s["outcome"] for s in json.loads(done.stdout)["steps"]}
+    assert (
+        "not created by churn" in outcomes["feature group orders v1 (if churn made it)"]
+    )
+    assert outcomes["data source churn_crm"] == (
+        "kept data source churn_crm: orders v1 uses it"
+    )
     assert removed == [7]
 
 
@@ -556,6 +660,7 @@ def test_a_delete_keeps_the_record_of_what_an_unread_system_may_use(
     assert "sales stays registered with its system.yaml" in done.output
     assert deleted == [
         "jobs sales-* (any not named above)",
+        "environments sales-*-env (any not named above)",
         "directory Resources/sales",
     ]
     assert (sales / "system.yaml").is_file() and removed == []
@@ -585,6 +690,67 @@ def test_a_delete_keeps_the_jobs_of_an_unread_system_whose_repository_names_the_
     assert "jobs sales-* (any not named above)" in done.output
     jobs[0].delete.assert_called_once()
     jobs[1].delete.assert_not_called()
+
+
+def _listed(*names, description=""):
+    items = [mock.Mock(description=description) for _ in names]
+    for item, name in zip(items, names, strict=True):
+        item.name = name
+    return items
+
+
+def test_the_plan_names_what_the_name_patterns_match(project, registry, home):
+    """A member confirms names, and sees which environment of the system's name is not shown to be its own."""
+    entries, removed = registry
+    doc = {"training": {"pipeline": {"job": "sales-train"}, "env": "sales-jobs-env"}}
+    _system(home, "sales", doc, entries, 7)
+    jobs = _listed("sales-train", "sales-features", "sales-backfill", "churn-train")
+    project.get_job_api.return_value.get_jobs.return_value = jobs
+    envs = _listed("sales-jobs-env", "sales-scratch-env", "python-feature-pipeline")
+    project.get_environment_api.return_value.get_environments.return_value = envs
+
+    asked = CliRunner().invoke(
+        cli, ["factory", "system", "delete", "7", "--assets"], input="n\n"
+    )
+
+    assert asked.exit_code == 1
+    assert "  job sales-train\n" in asked.output
+    assert (
+        "  jobs sales-* (any not named above): sales-features, sales-backfill\n"
+        in asked.output
+    )
+    assert (
+        "  environments sales-*-env (any not named above): sales-jobs-env\n"
+        in asked.output
+    )
+    assert (
+        "  kept environment sales-scratch-env: system.yaml does not name it, and "
+        "its description does not name sales\n" in asked.output
+    )
+    assert removed == [] and not any(job.delete.called for job in jobs)
+
+
+def test_a_pattern_whose_matches_cannot_be_listed_stops_the_delete_before_it_starts(
+    project, registry, home, monkeypatch
+):
+    entries, removed = registry
+    directory = _system(home, "sales", {"app": {"name": "sales-app"}}, entries, 7)
+    project.get_job_api.return_value.get_jobs.side_effect = RuntimeError("HTTP 500")
+    deleted = []
+    monkeypatch.setattr(
+        teardown.Deleter, "delete", lambda self, a: deleted.append(str(a)) or "deleted"
+    )
+
+    done = CliRunner().invoke(
+        cli, ["factory", "system", "delete", "7", "--assets", "--yes"]
+    )
+
+    assert done.exit_code == 1
+    assert (
+        "Could not list what jobs sales-* (any not named above) matches: HTTP 500. "
+        "Nothing was deleted." in done.output
+    )
+    assert deleted == [] and removed == [] and directory.is_dir()
 
 
 def test_cleanup_accepts_legacy_names_but_refuses_patterns_and_paths():
@@ -887,6 +1053,7 @@ def test_cleanup_respects_the_manifest_slug_in_a_renamed_checkout(
     api = project.get_job_api.return_value
     api.get_jobs.return_value = jobs
     api.get_job.return_value = jobs[0]
+    project.get_environment_api.return_value.get_environments.return_value = []
     args = ["--assets", "--yes"] if command == "delete" else ["--job", "sales-train"]
     result = CliRunner().invoke(cli, ["factory", "system", command, "7", *args])
     assert result.exit_code == 0, result.output

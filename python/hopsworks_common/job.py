@@ -508,6 +508,8 @@ class Job:
             start_time:
                 The schedule start time in UTC. If `None`, the current time is used.
                 Can be in the past.
+                The first run is the first time the cron fires after it, not at it: an hourly
+                schedule that starts at 09:00 first runs at 10:00, for 09:00 to 10:00.
             end_time:
                 The schedule end time in UTC. If `None`, runs indefinitely. Can be in the past.
             catchup:

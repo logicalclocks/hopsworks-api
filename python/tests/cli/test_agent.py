@@ -373,6 +373,55 @@ def test_agent_create_passes_public_card(mock_project, tmp_path, flag, value):
     assert ms.deploy_agent.call_args.kwargs["public_card"] is value
 
 
+@pytest.mark.parametrize(
+    ("flag", "pick"),
+    [
+        (None, None),
+        ("default", {"source": "DEFAULT"}),
+        ("EXTERNAL:openai/gpt-5.4", {"source": "EXTERNAL", "id": "openai/gpt-5.4"}),
+        ("shared:other/qwen", {"source": "SHARED", "id": "other/qwen"}),
+        ("PROJECT:qwen:8b", {"source": "PROJECT", "id": "qwen:8b"}),
+    ],
+)
+def test_agent_create_passes_the_llm_pick(mock_project, tmp_path, flag, pick):
+    ms = mock.MagicMock()
+    ms.deploy_agent.return_value = _agent_mock("entry")
+    mock_project.get_model_serving.return_value = ms
+    entry = tmp_path / "entry.py"
+    entry.write_text("")
+    args = ["agent", "create", str(entry)] + (["--llm", flag] if flag else [])
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 0, result.output
+    assert ms.deploy_agent.call_args.kwargs["llm"] == pick
+
+
+@pytest.mark.parametrize("flag", ["gpt-5.4", "VENDOR:gpt", "EXTERNAL:", "EXTERNAL: "])
+def test_agent_create_refuses_an_llm_that_is_not_a_pick(mock_project, tmp_path, flag):
+    ms = mock.MagicMock()
+    mock_project.get_model_serving.return_value = ms
+    entry = tmp_path / "entry.py"
+    entry.write_text("")
+    result = CliRunner().invoke(cli, ["agent", "create", str(entry), "--llm", flag])
+    assert result.exit_code != 0
+    assert "--llm" in result.output
+    ms.deploy_agent.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("pick", "shown"),
+    [(None, "project default"), ({"source": "PROJECT", "id": "qwen"}, "PROJECT:qwen")],
+)
+def test_agent_info_shows_the_llm(mock_project, pick, shown):
+    agent = _agent_mock("my-agent")
+    agent.predictor.llm = pick
+    ms = mock.MagicMock()
+    ms.get_deployment.return_value = agent
+    mock_project.get_model_serving.return_value = ms
+    result = CliRunner().invoke(cli, ["agent", "info", "my-agent"])
+    assert result.exit_code == 0, result.output
+    assert shown in result.output
+
+
 def test_agent_create_rejects_an_unknown_framework(mock_project, tmp_path):
     entry = tmp_path / "entry.py"
     entry.write_text("")

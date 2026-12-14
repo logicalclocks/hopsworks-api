@@ -450,10 +450,14 @@ def test_test_table_names_failed_metrics_and_exits_one(sales, monkeypatch):
         list_metrics=[SemanticMetric(name="revenue"), SemanticMetric(name="bad")],
         query=None,
     )
-    sales.query.side_effect = [
-        [{"revenue": 1}],
-        SemanticLayerException("failed", error_msg="cannot aggregate varchar"),
-    ]
+
+    def answer(metrics, **_):
+        # The query for both fails on the bad one, and so does its own.
+        if "bad" in metrics:
+            raise SemanticLayerException("failed", error_msg="cannot aggregate varchar")
+        return [{"revenue": 1}]
+
+    sales.query.side_effect = answer
     result = invoke("semantic", "test", "sales", "--no-compile")
     assert result.exit_code == 1
     assert "cannot aggregate varchar" in result.output
