@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
-    <title>Coverage for python/hsfs/constructor/query.py: 84%</title>
+    <title>Coverage for python/hsfs/constructor/query.py: 83%</title>
     <link rel="icon" sizes="32x32" href="favicon_32_cb_c827f16f.png">
     <link rel="stylesheet" href="style_cb_4667309f.css" type="text/css">
     <script src="coverage_html_cb_54cfdca1.js" defer></script>
@@ -12,7 +12,7 @@
     <div class="content">
         <h1>
             <span class="text">Coverage for </span><b>python<span class="sep">/</span>hsfs<span class="sep">/</span>constructor<span class="sep">/</span>query.py</b>:
-            <span class="pc_cov">84%</span>
+            <span class="pc_cov">83%</span>
         </h1>
         <aside id="help_panel_wrapper">
             <input id="help_panel_state" type="checkbox">
@@ -55,8 +55,8 @@
         </aside>
         <h2>
             <span class="text">440 statements &nbsp;</span>
-            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">371<span class="text"> run</span></button>
-            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">69<span class="text"> missing</span></button>
+            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">367<span class="text"> run</span></button>
+            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">73<span class="text"> missing</span></button>
             <button type="button" class="exc show_exc button_toggle_exc" value="exc" data-shortcut="x" title="Toggle lines excluded">11<span class="text"> excluded</span></button>
         </h2>
         <p class="text">
@@ -65,7 +65,7 @@
             <a id="nextFileLink" class="nav" href="z_584ff5314863c191_serving_prepared_statement_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.18.0">coverage.py v7.18.0</a>,
-            created at 2026-12-14 17:08 +0000
+            created at 2026-12-14 17:19 +0000
         </p>
         <aside class="hidden">
             <button type="button" class="button_next_chunk" data-shortcut="j"></button>
@@ -996,8 +996,8 @@
     <p class="mis show_mis"><span class="n"><a id="t914" href="#t914">914</a></span><span class="t">                <span class="nam">self</span><span class="op">.</span><span class="nam">_filter</span> <span class="op">=</span> <span class="nam">f</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t915" href="#t915">915</a></span><span class="t">            <span class="key">else</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis show_mis"><span class="n"><a id="t916" href="#t916">916</a></span><span class="t">                <span class="key">raise</span> <span class="nam">TypeError</span><span class="op">(</span><span class="fst">f&quot;</span><span class="fst">Expected type `Filter` or `Logic`, got `</span><span class="op">{</span><span class="nam">type</span><span class="op">(</span><span class="nam">f</span><span class="op">)</span><span class="op">}</span><span class="fst">`</span><span class="fst">&quot;</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t917" href="#t917">917</a></span><span class="t">        <span class="key">elif</span> <span class="nam">self</span><span class="op">.</span><span class="nam">_filter</span> <span class="key">is</span> <span class="key">not</span> <span class="key">None</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t918" href="#t918">918</a></span><span class="t">            <span class="nam">self</span><span class="op">.</span><span class="nam">_filter</span> <span class="op">=</span> <span class="nam">self</span><span class="op">.</span><span class="nam">_filter</span> <span class="op">&amp;</span> <span class="nam">f</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t917" href="#t917">917</a></span><span class="t">        <span class="key">elif</span> <span class="nam">self</span><span class="op">.</span><span class="nam">_filter</span> <span class="key">is</span> <span class="key">not</span> <span class="key">None</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t918" href="#t918">918</a></span><span class="t">            <span class="nam">self</span><span class="op">.</span><span class="nam">_filter</span> <span class="op">=</span> <span class="nam">self</span><span class="op">.</span><span class="nam">_filter</span> <span class="op">&amp;</span> <span class="nam">f</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t919" href="#t919">919</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t920" href="#t920">920</a></span><span class="t">        <span class="key">return</span> <span class="nam">self</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t921" href="#t921">921</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
@@ -1038,9 +1038,9 @@
     <p class="run run2"><span class="n"><a id="t956" href="#t956">956</a></span><span class="t">        <span class="op">}</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t957" href="#t957">957</a></span><span class="t">        <span class="com"># Only a backend that sent the commit id reads it, so an older one never sees the field.</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t958" href="#t958">958</a></span><span class="t">        <span class="key">if</span> <span class="nam">getattr</span><span class="op">(</span><span class="nam">self</span><span class="op">,</span> <span class="str">&quot;_left_feature_group_end_commit_id&quot;</span><span class="op">,</span> <span class="key">None</span><span class="op">)</span> <span class="key">is</span> <span class="key">not</span> <span class="key">None</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t959" href="#t959">959</a></span><span class="t">            <span class="nam">payload</span><span class="op">[</span><span class="str">&quot;leftFeatureGroupEndCommitId&quot;</span><span class="op">]</span> <span class="op">=</span> <span class="op">(</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t960" href="#t960">960</a></span><span class="t">                <span class="nam">self</span><span class="op">.</span><span class="nam">_left_feature_group_end_commit_id</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t961" href="#t961">961</a></span><span class="t">            <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t959" href="#t959">959</a></span><span class="t">            <span class="nam">payload</span><span class="op">[</span><span class="str">&quot;leftFeatureGroupEndCommitId&quot;</span><span class="op">]</span> <span class="op">=</span> <span class="op">(</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis mis2 show_mis"><span class="n"><a id="t960" href="#t960">960</a></span><span class="t">                <span class="nam">self</span><span class="op">.</span><span class="nam">_left_feature_group_end_commit_id</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis mis2 show_mis"><span class="n"><a id="t961" href="#t961">961</a></span><span class="t">            <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t962" href="#t962">962</a></span><span class="t">        <span class="key">if</span> <span class="nam">self</span><span class="op">.</span><span class="nam">_lookback</span> <span class="key">is</span> <span class="key">not</span> <span class="key">None</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t963" href="#t963">963</a></span><span class="t">            <span class="nam">payload</span><span class="op">[</span><span class="str">&quot;lookback&quot;</span><span class="op">]</span> <span class="op">=</span> <span class="nam">self</span><span class="op">.</span><span class="nam">_lookback</span><span class="op">.</span><span class="nam">to_dict</span><span class="op">(</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t964" href="#t964">964</a></span><span class="t">        <span class="key">if</span> <span class="nam">self</span><span class="op">.</span><span class="nam">_inference_spine</span> <span class="key">is</span> <span class="key">not</span> <span class="key">None</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
@@ -1276,11 +1276,11 @@
     <p class="pln"><span class="n"><a id="t1194" href="#t1194">1194</a></span><span class="t"><span class="str">        Returns:</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t1195" href="#t1195">1195</a></span><span class="t"><span class="str">            Whether the query contains time travel.</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t1196" href="#t1196">1196</a></span><span class="t"><span class="str">        &quot;&quot;&quot;</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t1197" href="#t1197">1197</a></span><span class="t">        <span class="key">return</span> <span class="op">(</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t1198" href="#t1198">1198</a></span><span class="t">            <span class="nam">self</span><span class="op">.</span><span class="nam">left_feature_group_start_time</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t1199" href="#t1199">1199</a></span><span class="t">            <span class="key">or</span> <span class="nam">self</span><span class="op">.</span><span class="nam">left_feature_group_end_time</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t1200" href="#t1200">1200</a></span><span class="t">            <span class="key">or</span> <span class="nam">any</span><span class="op">(</span><span class="nam">_join</span><span class="op">.</span><span class="nam">query</span><span class="op">.</span><span class="nam">is_time_travel</span><span class="op">(</span><span class="op">)</span> <span class="key">for</span> <span class="nam">_join</span> <span class="key">in</span> <span class="nam">self</span><span class="op">.</span><span class="nam">_joins</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t1201" href="#t1201">1201</a></span><span class="t">        <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t1197" href="#t1197">1197</a></span><span class="t">        <span class="key">return</span> <span class="op">(</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis mis2 show_mis"><span class="n"><a id="t1198" href="#t1198">1198</a></span><span class="t">            <span class="nam">self</span><span class="op">.</span><span class="nam">left_feature_group_start_time</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis mis2 show_mis"><span class="n"><a id="t1199" href="#t1199">1199</a></span><span class="t">            <span class="key">or</span> <span class="nam">self</span><span class="op">.</span><span class="nam">left_feature_group_end_time</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis mis2 show_mis"><span class="n"><a id="t1200" href="#t1200">1200</a></span><span class="t">            <span class="key">or</span> <span class="nam">any</span><span class="op">(</span><span class="nam">_join</span><span class="op">.</span><span class="nam">query</span><span class="op">.</span><span class="nam">is_time_travel</span><span class="op">(</span><span class="op">)</span> <span class="key">for</span> <span class="nam">_join</span> <span class="key">in</span> <span class="nam">self</span><span class="op">.</span><span class="nam">_joins</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis mis2 show_mis"><span class="n"><a id="t1201" href="#t1201">1201</a></span><span class="t">        <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t1202" href="#t1202">1202</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t1203" href="#t1203">1203</a></span><span class="t">    <span class="op">@</span><span class="nam">public</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t1204" href="#t1204">1204</a></span><span class="t">    <span class="key">def</span> <span class="nam">is_cache_feature_group_only</span><span class="op">(</span><span class="nam">self</span><span class="op">)</span> <span class="op">-&gt;</span> <span class="nam">bool</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
@@ -1504,7 +1504,7 @@
             <a class="nav" href="z_584ff5314863c191_serving_prepared_statement_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.18.0">coverage.py v7.18.0</a>,
-            created at 2026-12-14 17:08 +0000
+            created at 2026-12-14 17:19 +0000
         </p>
     </div>
 </footer>
