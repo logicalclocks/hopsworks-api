@@ -2492,9 +2492,36 @@ def test_no_two_slugs_get_one_agent_name(agent_deployment):
         for rest in itertools.product("agx1-", repeat=length)
     }
     slugs |= {"xagent-5", "xagent5agent6", "agent", "agent-1", "agent1", "a-gent"}
+    # And slugs on both sides of the length where the name takes a digest.
+    slugs |= {"-".join(["ab"] * n) for n in range(8, 20)}
+    slugs |= {"a" * n for n in range(36, 50)}
     names = {agent_deployment.agent_name(slug) for slug in slugs}
 
     assert len(names) == len(slugs)
+    assert all(len(name) <= agent_deployment.MAX_NAME for name in names)
+
+
+def test_a_long_slugs_agent_name_fits_kubernetes(agent_deployment):
+    import hashlib
+
+    slug = "-".join(["ab"] * 15)
+    name = agent_deployment.agent_name(slug)
+
+    assert len(slug) == 44
+    assert len(name) <= 63 and len(name) <= agent_deployment.MAX_NAME == 46
+    assert re.fullmatch(r"[a-z][a-z0-9]*", name)
+    # A readable prefix, then `agent` and the start of the slug's digest.
+    digest = hashlib.sha256(slug.encode()).hexdigest()[:12]
+    assert name == "ab" * 14 + "a" + "agent" + digest
+    # A name that fits keeps its form up to the limit, and gives way one past it.
+    assert agent_deployment.agent_name("a" * 41) == "a" * 41 + "agent"
+    assert agent_deployment.agent_name("a" * 42).endswith(
+        "agent" + hashlib.sha256(b"a" * 42).hexdigest()[:12]
+    )
+    # Two long slugs that share their first letters get different names.
+    first, second = ("x" * 40 + "-a", "x" * 40 + "-b")
+    assert agent_deployment.agent_name(first)[:34] == "x" * 29 + "agent"
+    assert agent_deployment.agent_name(first) != agent_deployment.agent_name(second)
 
 
 def test_a_recorded_agent_name_is_kept(agent_deployment):
@@ -2517,6 +2544,14 @@ def test_a_recorded_agent_name_is_kept(agent_deployment):
             agent_deployment.name_for("sales-ontology", unrecorded)
             == "salesontologyagent5"
         )
+    # A recorded name is used as it is, however long.
+    slug = "-".join(["ab"] * 15)
+    long_name = "ab" * 15 + "agent" + "x".join(str(3 * i + 2) for i in range(14))
+    assert len(long_name) == 73
+    recorded = {
+        "serving": {"deployments": [{"deployment": long_name, "role": "agent"}]}
+    }
+    assert agent_deployment.name_for(slug, recorded) == long_name
 
 
 def test_only_the_systems_own_agent_is_updated(agent_deployment):

@@ -817,6 +817,8 @@ sed "s|<SYSTEM_DIR>|$SYSTEM_DIR|" $REF/agent.py > agent.py
    It runs no model: it asks the app, which reads the ontology, for whoever is chatting, so it is small and makes no LLM call of its own.
    It is started here and not waited for, since the app's start below takes longer.
    Its name is the one `system.yaml` records for it, and a system that records none yet gets the name `agent_name` in [agent_deployment.py](agent_deployment.py) gives its slug: `<slug>agent` for a slug without dashes, else the slug without them, `agent` and the positions of its dashes joined by `x` (`sales-ontology` gives `salesontologyagent5`), so no two slugs share a name.
+   A name longer than 46 characters, the most the deployment's Kubernetes objects take, gives way to the slug's first 29 letters and digits, `agent` and 12 hex digits of the slug's sha256: two long slugs share such a name only when those digits agree.
+   A recorded name is used as it is, whatever its length.
    A deployment of that name that already exists is updated only when its description names this system; any other stops the block with an `AgentConflict` before anything is changed.
 
    ```python
