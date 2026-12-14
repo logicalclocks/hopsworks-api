@@ -281,7 +281,7 @@ def _recorded_outputs(doc: dict):
 
     A build writes the record as a list of `{kind, name}` entries or as a mapping of each kind to its entries, an entry a name or `{name, version, id}`.
     An entry of a kind not known here, or without a name, is passed over: nothing is deleted on a guess.
-    A model or feature view entry may be a name written `<name> v<N>`.
+    A model or feature view entry without a version may carry it in its name, written `<name> v<N>`.
     An analytics layer's `outputs` is another record, which `layer_outputs` reads.
 
     Raises:
@@ -304,17 +304,14 @@ def _recorded_outputs(doc: dict):
         if kind is None or not isinstance(name, str) or not name.strip():
             continue
         name = name.strip()
-        if not isinstance(entry, dict):
-            named = None
-            if kind in ("model", "feature view"):
-                named = _name_and_version(name, kind, where)
-            name, version = named or (name, None)
-            yield kind, name, version, None
-        elif kind in ("model", "feature view", "feature group"):
+        entry = entry if isinstance(entry, dict) else {}
+        if kind in ("model", "feature view", "feature group"):
             version = _recorded_version(entry, kind, name, where)
-            yield kind, name, version, _version(entry.get("id"))
+            if version is None and kind != "feature group":
+                name, version = _name_and_version(name, kind, where) or (name, None)
         else:
-            yield kind, name, _version(entry.get("version")), _version(entry.get("id"))
+            version = _version(entry.get("version"))
+        yield kind, name, version, _version(entry.get("id"))
 
 
 def _group_outputs(doc: dict) -> tuple[dict[str, set[int]], set[str]]:
@@ -412,15 +409,20 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
         add(Asset("app", str(app["name"])))
 
     written, pipeline_groups = _group_outputs(doc)
-    mentioned: set[tuple[str, int | None]] = set()
-    for text in _strings(doc):
-        mentioned.update((m.group(1), int(m.group(2))) for m in _MENTION.finditer(text))
+    # An older ML manifest names the earlier rounds of a group it writes in the prose of `training.history`.
+    earlier: set[tuple[str, int]] = set()
+    for text in _strings(training.get("history")):
+        earlier.update((m.group(1), int(m.group(2))) for m in _MENTION.finditer(text))
+    # The groups the manifest names a version of anywhere, in a record or in prose.
+    versioned = {m.group(1) for text in _strings(doc) for m in _MENTION.finditer(text)}
     groups: list[Asset] = []
     for path, node in _walk(doc):
         parent = path[-1] if path else None
-        group = node.get("feature_group")
-        if isinstance(group, str):
-            mentioned.add((group, _whole(node.get("version"))))
+        if (
+            isinstance(node.get("feature_group"), str)
+            and node.get("version") is not None
+        ):
+            versioned.add(node["feature_group"])
         job = node.get("job")
         if isinstance(job, str):
             add(Asset("job", job))
@@ -489,14 +491,18 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
             for version in sorted(written[group], reverse=True):
                 groups.append(Asset("feature group", group, version, owned_by=owner))
         else:
-            # Older ML manifests record previous rounds in prose and name-only outputs.
+            # The versions its write records carry and the history names: one the system only reads is not its own.
             versions = sorted(
-                {v for g, v in mentioned if g == group and v is not None}, reverse=True
+                written[group] | {v for g, v in earlier if g == group and v >= 1},
+                reverse=True,
             )
-            for version in versions or [None]:
+            for version in versions:
                 groups.append(Asset("feature group", group, version, owned_by=owner))
-            if versions:
+            if versions or group in versioned:
+                # Of the versions it does not record as written, those whose description names this system.
                 groups.append(Asset("feature group", group, owned_by=slug))
+            else:
+                groups.append(Asset("feature group", group, owned_by=owner))
 
     if "layer" not in doc:
         for kind, name, version, ident in _recorded_outputs(doc):

@@ -747,6 +747,73 @@ def test_a_view_the_history_records_and_another_system_reads_is_kept():
     assert "churn_daily" not in [a.name for a in planned]
 
 
+def test_a_model_or_view_another_system_records_with_its_version_in_the_name_is_kept():
+    doc = {
+        "outputs": {
+            "models": [{"name": "churn_model", "version": 2}],
+            "feature_views": [{"name": "churn_fv", "version": 2}],
+        }
+    }
+    reporting = {
+        "outputs": [
+            {"kind": "model", "name": "churn_model v2"},
+            {"kind": "feature_view", "name": "churn_fv v2"},
+        ]
+    }
+
+    planned, kept = teardown.plan(doc, "churn", {"reporting": reporting})
+
+    assert kept == [
+        "kept model churn_model v2: reporting names it too",
+        "kept feature view churn_fv v2: reporting names it too",
+    ]
+    assert not [a for a in planned if a.kind in ("model", "feature view")]
+
+
+def _reads_its_own_group(writes, version):
+    return {
+        "features": {"pipelines": [{"writes": {"derived": writes}}]},
+        "inference": {
+            "batch": {"reads": {"feature_group": "churn_daily", "version": version}}
+        },
+    }
+
+
+@pytest.mark.parametrize("version", [1, "1"], ids=["number", "quoted"])
+def test_a_version_of_a_written_group_the_system_only_reads_is_kept(project, version):
+    doc = _reads_its_own_group({"feature_group": "churn_daily", "version": 2}, version)
+    planned, _ = teardown.plan(doc, "churn", {})
+    groups = [a for a in planned if a.kind == "feature group"]
+    assert [str(a) for a in groups] == [
+        "feature group churn_daily v2",
+        "feature group churn_daily (every other version churn made)",
+    ]
+
+    read, written = _item("Daily activity, created by the data team."), _item()
+    _fs(project).get_feature_group.return_value = written
+    _fs(project).get_feature_groups.return_value = [read]
+    deleter = teardown.Deleter(project)
+    done = [deleter.delete(asset) for asset in groups]
+
+    _fs(project).get_feature_group.assert_called_once_with("churn_daily", 2)
+    written.delete.assert_called_once_with()
+    read.delete.assert_not_called()
+    assert done == ["deleted", "gone"]
+
+
+@pytest.mark.parametrize("version", [1, "1"], ids=["number", "quoted"])
+def test_a_group_written_without_a_version_and_read_at_one_goes_only_where_the_system_made_it(
+    version,
+):
+    doc = _reads_its_own_group({"feature_group": "churn_daily"}, version)
+
+    planned, _ = teardown.plan(doc, "churn", {})
+
+    assert [str(a) for a in planned if a.kind == "feature group"] == [
+        "feature group churn_daily (every other version churn made)"
+    ]
+
+
 def test_feature_views_and_a_versioned_group_are_deleted(project):
     view, group = _item(), _item()
     _fs(project).get_feature_views.return_value = [view]
