@@ -541,6 +541,7 @@ class FeatureViewEngine:
             training_helper_columns=training_helper_columns,
             transformation_context=transformation_context,
             spine_df=spine_df,
+            new_version=True,
         )
         return updated_instance, td_job
 
@@ -700,7 +701,11 @@ class FeatureViewEngine:
             )
             with (
                 contextlib.ExitStack() as stack,
-                self._recreating(feature_view_obj, td_updated.version),
+                self._recreating(
+                    feature_view_obj,
+                    td_updated.version,
+                    new_version=not training_dataset_version,
+                ),
             ):
                 if query_spine is not None:
                     stack.enter_context(self._staged_spine(query_spine))
@@ -972,6 +977,7 @@ class FeatureViewEngine:
         training_helper_columns=False,
         transformation_context: dict[str, Any] = None,
         spine_df=None,
+        new_version=False,
     ):
         if training_dataset_obj:
             pass
@@ -1019,7 +1025,9 @@ class FeatureViewEngine:
 
         with (
             contextlib.ExitStack() as stack,
-            self._recreating(feature_view_obj, training_dataset_obj.version),
+            self._recreating(
+                feature_view_obj, training_dataset_obj.version, new_version
+            ),
         ):
             if materialisation_spine is not None:
                 # The job reads the spine after this call returns, so the file outlives the
@@ -1130,13 +1138,13 @@ class FeatureViewEngine:
 
     @staticmethod
     @contextlib.contextmanager
-    def _recreating(feature_view_obj, training_dataset_version):
-        """Report a removed snapshot as the training dataset version it stops from being re-created."""
+    def _recreating(feature_view_obj, training_dataset_version, new_version=False):
+        """Report a removed snapshot as the training dataset version it stops from being re-created, or created when `new_version`."""
         try:
             yield
         except training_snapshot.MissingSnapshotError as e:
             raise training_snapshot._for_training_dataset(
-                e, feature_view_obj, training_dataset_version
+                e, feature_view_obj, training_dataset_version, new_version
             ) from e
 
     def _delete_training_data(self, feature_view_obj, training_data_version=None):
