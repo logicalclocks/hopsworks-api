@@ -119,7 +119,7 @@ The UI form (**Agents → Agent Tasks → Create Agent Task**) has the same fiel
 | `cliArgs` | codex and copilot: extra flags appended after the provider's defaults (codex: `-c web_search=live --model gpt-6.2-sol`; copilot: `--deny-tool=shell(rm:*)`, and a copilot `--deny-tool` beats every allow) |
 | `environmentName` | `agent-job` (default) or a clone of it; anything else is rejected with 400 |
 | `envVars` | `["KEY=VALUE", ...]`; names with the `HOPS_`, `HOPSWORKS_`, `HOPSFS_`, `AGENT_` prefixes are reserved (400) |
-| `gitCredentials` | `true` gives the agent the launching user's saved git provider credentials (Account Settings > Git providers), as a terminal has them, so it can clone and push over HTTPS. Off by default. A `GIT_CREDENTIALS` / `GITLAB_CREDENTIALS` / `BITBUCKET_CREDENTIALS` the job sets in `envVars` is kept, e.g. a narrower bot token |
+| `gitCredentials` | `true` gives the agent your saved git provider credentials (Account Settings > Git providers), as a terminal has them, so it can clone and push over HTTPS. Off by default. The grant is yours: only runs you start get them, and another member's runs get none. To use a different token, set `GIT_CREDENTIALS` / `GITLAB_CREDENTIALS` / `BITBUCKET_CREDENTIALS` as an account environment variable, which is stored as a secret; never in `envVars`, which project members can read |
 | `resourceConfig` | `{"cores", "memory" (MB), "gpus"}` |
 | `outputPath` | overrides the result directory (default `Resources/jobs/<job>/<execution id>`) |
 
