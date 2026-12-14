@@ -292,7 +292,8 @@ class DataSource:
 
         Without a catalog, a Glue data source as `storage_connector` serves as both the catalog and the storage.
         With one, `storage_connector` is the S3 or GCS data source holding the table files and `path` is relative to it, while the catalog registers the table under `database` and `table` with its own credentials.
-        Catalog feature groups support the ICEBERG and DELTA formats for managed feature groups, and existing ICEBERG, DELTA and file tables for external ones.
+        Catalog feature groups support the ICEBERG and DELTA formats for managed feature groups, and ICEBERG, DELTA and file tables for external ones.
+        When the table does not exist yet and `path` names a folder holding one, Hopsworks registers the folder in the catalog on create.
 
         Example:
             ```python
