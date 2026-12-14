@@ -22,6 +22,7 @@ Already known, no need to look again:
 - Look things up with the `hops` CLI only when a question needs the answer, and in one Bash call
   when you need several listings.
 - No secrets in arguments or output. Never delete anything the user has not confirmed by name.
+  A cleanup: one `hops prune` listing, one question, then `--yes`.
 
 ## Dispatch on the first word
 
