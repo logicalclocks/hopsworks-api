@@ -2403,27 +2403,157 @@ def test_the_app_phase_creates_the_app_and_starts_it_after_its_translation(
     apps.get_app.return_value.run.assert_called_once_with(await_serving=True)
 
 
-def test_the_app_phase_deploys_the_chat_agent_before_the_app(monkeypatch):
+@pytest.fixture
+def agent_deployment(monkeypatch, tmp_path):
+    """The app phase's agent_deployment, importable as the README's blocks import it, run in a system directory with `system.yaml`."""
+    module = _load("agent_deployment", REF / "agent_deployment.py")
+    monkeypatch.setitem(sys.modules, "agent_deployment", module)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "system.yaml").write_text("serving:\n  deployments: []\n")
+    return module
+
+
+def _readme_agent_block(after: str) -> str:
+    return (
+        _readme_python(after)
+        .replace('"<slug>"', '"sales-ontology"')
+        .replace('"<ENV>"', '"python-agent-pipeline"')
+        .replace(
+            '"/opt/hopsworks-api/python/hopsworks/skills/data/hops-ontology/references/auto_ontology"',
+            repr(str(REF)),
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("slug", "name"),
+    [
+        ("sales", "salesagent"),
+        ("salesus", "salesusagent"),
+        ("sales-us", "salesusagent5"),
+        ("sales-ontology", "salesontologyagent5"),
+        ("my-sales-eu", "mysaleseuagent2x8"),
+        ("a--b-", "abagent1x2x4"),
+        ("xagent-5", "xagent5agent6"),
+    ],
+)
+def test_the_agents_name_keeps_to_the_deployment_name_rules(
+    agent_deployment, slug, name
+):
+    assert agent_deployment.agent_name(slug) == name
+    assert re.fullmatch(r"[a-z][a-z0-9]*", name)
+
+
+def test_no_two_slugs_get_one_agent_name(agent_deployment):
+    import itertools
+
+    # Every slug of up to six characters over two letters, the separator `x`, a
+    # digit and the dash, and slugs that hold `agent` and digits themselves.
+    slugs = {
+        first + "".join(rest)
+        for length in range(6)
+        for first in "agx"
+        for rest in itertools.product("agx1-", repeat=length)
+    }
+    slugs |= {"xagent-5", "xagent5agent6", "agent", "agent-1", "agent1", "a-gent"}
+    names = {agent_deployment.agent_name(slug) for slug in slugs}
+
+    assert len(names) == len(slugs)
+
+
+def test_a_recorded_agent_name_is_kept(agent_deployment):
+    recorded = {
+        "serving": {
+            "deployments": [
+                {"deployment": "nemotronllm", "role": "llm"},
+                {
+                    "deployment": "salesontologyagent",
+                    "role": "agent",
+                    "chat_app": "salesontologyagent_chat",
+                },
+            ]
+        }
+    }
+
+    assert agent_deployment.name_for("sales-ontology", recorded) == "salesontologyagent"
+    for unrecorded in [None, {}, {"serving": {"deployments": []}}]:
+        assert (
+            agent_deployment.name_for("sales-ontology", unrecorded)
+            == "salesontologyagent5"
+        )
+
+
+def test_only_the_systems_own_agent_is_updated(agent_deployment):
+    own = SimpleNamespace(
+        name="salesusagent", description="Chat agent of the ontology system sales-us"
+    )
+    agent_deployment.check_agent(own, "sales-us")
+    for other in [
+        SimpleNamespace(
+            name="salesusagent", description="Chat agent of the ontology system salesus"
+        ),
+        SimpleNamespace(name="salesusagent", description=None),
+    ]:
+        with pytest.raises(agent_deployment.AgentConflict) as raised:
+            agent_deployment.check_agent(other, "sales-us")
+        assert str(raised.value).startswith(
+            "The deployment salesusagent is not the chat agent of the ontology system sales-us: "
+            f"its description is {other.description!r},"
+        )
+        assert "Record another name for this system's agent in system.yaml" in str(
+            raised.value
+        )
+
+
+def test_the_agents_name_prints_from_the_system_directory(agent_deployment, tmp_path):
+    import subprocess
+
+    script = str(REF / "agent_deployment.py")
+    printed = subprocess.run(
+        [sys.executable, script, "sales-ontology"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert printed.stdout == "salesontologyagent5\n"
+
+    (tmp_path / "system.yaml").write_text(
+        "serving:\n  deployments:\n"
+        "    - {deployment: salesontologyagent, role: agent, chat_app: salesontologyagent_chat}\n"
+    )
+    printed = subprocess.run(
+        [sys.executable, script, "sales-ontology"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert printed.stdout == "salesontologyagent\n"
+
+
+def test_the_app_phase_deploys_the_chat_agent_before_the_app(
+    monkeypatch, agent_deployment, tmp_path
+):
     import hopsworks
     from hopsworks_agents.eval.sdk.agent import Agent
 
     project = mock.Mock()
+    project.get_model_serving.return_value.get_deployment.return_value = None
     serving = project.get_agent_serving.return_value
     # Held to what an agent has: a call it lacks fails here as it would in a build.
     agent = serving.deploy_agent.return_value = mock.Mock(spec=Agent, id=7)
     agent.is_running.return_value = False
     monkeypatch.setattr(hopsworks, "login", lambda *a, **k: project)
-    code = (
-        _readme_python("1. **Deploy the chat agent.**")
-        .replace('"<slug>"', '"sales-ontology"')
-        .replace('"<ENV>"', '"python-agent-pipeline"')
-    )
+    code = _readme_agent_block("1. **Deploy the chat agent.**")
 
     exec(compile(code, "README.md", "exec"), {})
 
     (entry,), options = serving.deploy_agent.call_args
     assert entry == "agent.py"
-    assert options["name"] == "salesontologyagent"
+    assert options["name"] == "salesontologyagent5"
+    assert options["description"] == "Chat agent of the ontology system sales-ontology"
     assert options["environment"] == "python-agent-pipeline"
     assert options["chat_config"] == "hopsworks"
     assert options["tracing"] == {"enabled": True}
@@ -2444,9 +2574,36 @@ def test_the_app_phase_deploys_the_chat_agent_before_the_app(monkeypatch):
     exec(compile(code, "README.md", "exec"), {})
     agent.restart.assert_called_once_with(await_running=5)
 
+    # The name a build recorded is kept, and the system's own deployment of it is updated.
+    (tmp_path / "system.yaml").write_text(
+        "serving:\n  deployments:\n"
+        "    - {deployment: salesontologyagent, role: agent, chat_app: salesontologyagent_chat}\n"
+    )
+    deployments = project.get_model_serving.return_value
+    deployments.get_deployment.return_value = SimpleNamespace(
+        name="salesontologyagent",
+        description="Chat agent of the ontology system sales-ontology",
+    )
+    exec(compile(code, "README.md", "exec"), {})
+    deployments.get_deployment.assert_called_with("salesontologyagent")
+    assert serving.deploy_agent.call_args.kwargs["name"] == "salesontologyagent"
+
+    # Another system's deployment of the name is left as it is.
+    serving.deploy_agent.reset_mock()
+    agent.reset_mock()
+    deployments.get_deployment.return_value = SimpleNamespace(
+        name="salesontologyagent",
+        description="Chat agent of the ontology system salesontology",
+    )
+    with pytest.raises(agent_deployment.AgentConflict):
+        exec(compile(code, "README.md", "exec"), {})
+    serving.deploy_agent.assert_not_called()
+    agent.start.assert_not_called()
+    agent.restart.assert_not_called()
+
 
 def test_the_agent_gets_its_chat_app_from_the_folder_holding_the_ontologys_page(
-    monkeypatch,
+    monkeypatch, agent_deployment
 ):
     import time
 
@@ -2477,25 +2634,25 @@ def test_the_agent_gets_its_chat_app_from_the_folder_holding_the_ontologys_page(
     agent.deployment.get_state.side_effect = lambda: SimpleNamespace(
         status=next(states)
     )
-    agent.customize_chat_app.return_value.name = "salesontologyagent_chat"
+    agent.customize_chat_app.return_value.name = "salesontologyagent5_chat"
     apps = project.get_app_api.return_value
     serving = iter([False, True, True])
     apps.get_app.side_effect = lambda name: SimpleNamespace(serving=next(serving))
     waits = []
     monkeypatch.setattr(time, "sleep", waits.append)
     monkeypatch.setattr(hopsworks, "login", lambda *a, **k: project)
-    code = _readme_python("5. **The agent's chat app.**").replace(
-        '"<slug>"', '"sales-ontology"'
-    )
+    # The folder's name comes from the same name the block reads.
+    assert 'AGENT=$(python $REF/agent_deployment.py "$SLUG")' in step
+    code = _readme_agent_block("5. **The agent's chat app.**")
 
     exec(compile(code, "README.md", "exec"), {})
 
     project.get_agent_serving.return_value.get_agent.assert_called_with(
-        "salesontologyagent"
+        "salesontologyagent5"
     )
-    agent.create_chat_app.assert_called_once_with("salesontologyagent_chat")
+    agent.create_chat_app.assert_called_once_with("salesontologyagent5_chat")
     agent.customize_chat_app.assert_called_once_with()
-    apps.get_app.assert_called_with("salesontologyagent_chat")
+    apps.get_app.assert_called_with("salesontologyagent5_chat")
     # Twice for the agent, once for the chat app.
     assert waits == [5, 5, 5]
 
@@ -2553,14 +2710,18 @@ def test_the_readme_records_the_agent_and_asks_through_it():
     assert "chat: agent" in app and "`chat: app`" in app
     record = readme[readme.index("\n## system.yaml\n") : readme.index("\n## reqs\n")]
     assert (
-        "- {deployment: salesontologyagent, role: agent, chat_app: "
-        "salesontologyagent_chat}"
+        "- {deployment: salesontologyagent5, role: agent, chat_app: "
+        "salesontologyagent5_chat}"
     ) in record
     move = readme[readme.index("### Moving a built system") : readme.index("## models")]
     assert "run steps 1 and 5 of the [app](#app) phase again" in move
     verify = readme[readme.index("\n## verify\n") :]
     assert "agent.chat(" in verify and "subject=member" in verify
     assert "conversation_id=first.conversation_id" in verify
+    # Every block that names the agent reads the name step 1 recorded.
+    read = 'AGENT = name_for(SLUG, yaml.safe_load(open("system.yaml")))'
+    assert app.count(read) == 2 and read in verify
+    assert "isalnum" not in readme
 
 
 @pytest.fixture

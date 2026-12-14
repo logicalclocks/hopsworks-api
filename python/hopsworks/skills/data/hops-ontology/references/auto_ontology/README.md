@@ -67,7 +67,7 @@ An example system never asks: a gap goes under `unavailable` and is named at the
 
 Besides the phase blocks, record these keys exactly as shown, here for the slug `sales-ontology`: every name containing `sales-ontology` or `sales_ontology` follows the slug, the models and deployments keep their names, and every model version is the one the models phase imported or reused.
 The schedules are for `daily`; `weekly` is `0 0 2 ? * MON`, `0 30 2 ? * MON` and `0 0 3 ? * MON`, and `on_demand` records no `schedule`; the `documents` pipeline is there only with documents, and the `translate` pipeline only with a UI language other than `en`.
-The `agent` deployment is the system's chat agent, which every system has.
+The `agent` deployment is the system's chat agent, which every system has; a rebuild keeps the name its `system.yaml` records, as step 1 of the [app](#app) phase says.
 The example has every model local: with neither `llm_mode` nor `llm_fast_mode` local leave out `model` and the `nemotronllm` deployment; with `embedding_mode` not local leave out the `nemotronembed` deployment and record `embedding_model` and any deployment of it as the README's models phase does, none for an embedding model on the gateway.
 `time_spine.created` is true only when the sources phase created the feature group.
 
@@ -90,7 +90,7 @@ embedding_model: {name: Nemotron_3_5_Embed_1B_BF16, version: <imported version>}
 model: {name: NVIDIA_Nemotron_3_5_Lightning_30B_A3B_FP8, version: <imported version>}
 serving:
   deployments:
-    - {deployment: salesontologyagent, role: agent, chat_app: salesontologyagent_chat}
+    - {deployment: salesontologyagent5, role: agent, chat_app: salesontologyagent5_chat}
     - {deployment: nemotronllm, role: llm, model: NVIDIA_Nemotron_3_5_Lightning_30B_A3B_FP8, model_version: <imported version>, shared: true}
     - {deployment: nemotronembed, role: embed, model: Nemotron_3_5_Embed_1B_BF16, model_version: <imported version>, shared: true}
 ```
@@ -810,22 +810,36 @@ sed "s|<SYSTEM_DIR>|$SYSTEM_DIR|" $REF/agent.py > agent.py
 ```
 
 1. **Deploy the chat agent.**
-   The chat is an agent deployment of the Hopsworks agent SDK, `<slug without dashes>agent`: it holds each member's conversations, traces every turn and records the thumbs a member gives a reply on its trace.
+   The chat is an agent deployment of the Hopsworks agent SDK: it holds each member's conversations, traces every turn and records the thumbs a member gives a reply on its trace.
    It runs no model: it asks the app, which reads the ontology, for whoever is chatting, so it is small and makes no LLM call of its own.
    It is started here and not waited for, since the app's start below takes longer.
+   Its name is the one `system.yaml` records for it, and a system that records none yet gets the name `agent_name` in [agent_deployment.py](agent_deployment.py) gives its slug: `<slug>agent` for a slug without dashes, else the slug without them, `agent` and the positions of its dashes joined by `x` (`sales-ontology` gives `salesontologyagent5`), so no two slugs share a name.
+   A deployment of that name that already exists is updated only when its description names this system; any other stops the block with an `AgentConflict` before anything is changed.
 
    ```python
+   import sys
+
    import hopsworks
+   import yaml
    from hsml.deployment_memory_config import DeploymentMemoryConfig
    from hsml.resources import PredictorResources, Resources
 
    SLUG, ENV = "<slug>", "<ENV>"
-   AGENT = "".join(c for c in SLUG if c.isalnum()) + "agent"   # a deployment's name takes letters and digits only
-   agent = hopsworks.login().get_agent_serving().deploy_agent(
+   REF = "/opt/hopsworks-api/python/hopsworks/skills/data/hops-ontology/references/auto_ontology"
+
+   sys.path.insert(0, REF)
+   from agent_deployment import check_agent, description, name_for
+
+   AGENT = name_for(SLUG, yaml.safe_load(open("system.yaml")))
+   project = hopsworks.login()
+   existing = project.get_model_serving().get_deployment(AGENT)
+   if existing is not None:
+       check_agent(existing, SLUG)
+   agent = project.get_agent_serving().deploy_agent(
        "agent.py",
        name=AGENT,
        environment=ENV,                        # the app's: it ships the agent's code and the agent SDK
-       description=f"Chat agent of the ontology system {SLUG}",
+       description=description(SLUG),
        framework="custom",                     # its steps are its own spans
        chat_config="hopsworks",                # it speaks the Hopsworks agent protocol
        tracing={"enabled": True},              # the thumbs are recorded on a turn's trace
@@ -840,6 +854,9 @@ sed "s|<SYSTEM_DIR>|$SYSTEM_DIR|" $REF/agent.py > agent.py
        print(type(starting).__name__, str(starting)[:200])
    print(agent.name, agent.id)
    ```
+
+   Record the agent under `serving.deployments` at once, under the name it printed, as the end of this phase shows: step 5, verify and every later build read its name from there.
+   An `AgentConflict` deploys and records nothing: leave the deployment it names as it is, tell the user what the message says, skip step 5 and record `chat: app`, as for an agent that did not start.
 
 2. **Create it.**
 
@@ -886,19 +903,26 @@ sed "s|<SYSTEM_DIR>|$SYSTEM_DIR|" $REF/agent.py > agent.py
    Its page goes into the chat app's folder first, with the app's name written into it, so that the chat app's first start from that folder builds it.
 
    ```bash
-   AGENT=$(python -c "print(''.join(c for c in '$SLUG' if c.isalnum()) + 'agent')")
+   AGENT=$(python $REF/agent_deployment.py "$SLUG")   # the name step 1 recorded
    mkdir -p /hopsfs/Resources/chat-apps/${AGENT}_chat/web
    sed "s|<app>|$SLUG|" $REF/chat/web/main.jsx > /hopsfs/Resources/chat-apps/${AGENT}_chat/web/main.jsx
    cp $REF/chat/web/ontology.css /hopsfs/Resources/chat-apps/${AGENT}_chat/web/
    ```
 
    ```python
+   import sys
    import time
 
    import hopsworks
+   import yaml
 
    SLUG = "<slug>"
-   AGENT = "".join(c for c in SLUG if c.isalnum()) + "agent"
+   REF = "/opt/hopsworks-api/python/hopsworks/skills/data/hops-ontology/references/auto_ontology"
+
+   sys.path.insert(0, REF)
+   from agent_deployment import name_for
+
+   AGENT = name_for(SLUG, yaml.safe_load(open("system.yaml")))
    project = hopsworks.login()
    agent = project.get_agent_serving().get_agent(AGENT)
    status = agent.deployment.get_state().status
@@ -931,7 +955,7 @@ The chat app's log (`hops app logs <agent>_chat`) says when its page did not bui
 While the agent has no chat app that serves, the app's **Chat** page is the app's own chat, which asks the app directly and records no trace or feedback: when the agent or its chat app did not start, tell the user why, record `chat: app` in the `app` block, and go on.
 
 Record `app: {status: met, name: <slug>, url: /hopsworks-api/pythonapp/<project>/<slug>/, table_prefix: <prefix>, chat: agent, ui: {language: <code>, translated: <true or false>}}`: the phase's block is the app's; `ui` only with `ui` in `ontology.yaml`, and `translated` false with the run's error when it failed; `proxy_tokens: disabled` only on a cluster that mints none.
-Record the agent under `serving.deployments` as `{deployment: <agent>, role: agent, chat_app: <agent>_chat}`, beside the system's model deployments: it is this system's own, so `hops factory system delete <slug> --assets` deletes it, Hopsworks deletes its chat app with it, and the delete removes the chat app's folder, `Resources/chat-apps/<agent>_chat`.
+Record the agent under `serving.deployments` as `{deployment: <agent>, role: agent, chat_app: <agent>_chat}`, with `<agent>` the name step 1 printed and never renamed afterwards, beside the system's model deployments: it is this system's own, so `hops factory system delete <slug> --assets` deletes it, Hopsworks deletes its chat app with it, and the delete removes the chat app's folder, `Resources/chat-apps/<agent>_chat`.
 With `<slug>-translate`, also record `{name: translate, job: {name: <slug>-translate}}` under `features.pipelines`, beside the jobs the sources phase records.
 
 ### The UI language
@@ -1271,11 +1295,18 @@ With `proxy_tokens: disabled` that question was already asked through the agent:
 ```python
 import os
 import pathlib
+import sys
 
 import hopsworks
+import yaml
 
 SLUG = "<slug>"
-AGENT = "".join(c for c in SLUG if c.isalnum()) + "agent"
+REF = "/opt/hopsworks-api/python/hopsworks/skills/data/hops-ontology/references/auto_ontology"
+
+sys.path.insert(0, REF)
+from agent_deployment import name_for
+
+AGENT = name_for(SLUG, yaml.safe_load(open("system.yaml")))
 member = pathlib.Path(os.environ["HOPSFS_USER_HOME_DIR"]).name   # the agent answers for a member of the project
 agent = hopsworks.login().get_agent_serving().get_agent(AGENT)
 first = agent.chat("<the first question that ran a query>", subject=member, timeout=300)

@@ -300,11 +300,11 @@ started by `start.sh`, the app's command:
 What the help desk adds is in `web/main.jsx`, around the chat, using the hooks of
 an AG-UI client rather than a protocol of its own:
 
-- **The customer** a question is narrowed to: a box in the header that searches the
-  users with events (`api/users`); empty is all customers. While one is picked the
-  page gives it to the agent as AG-UI context (`useAgentContext`, `user_id`), which
-  the agent reads as `request.context["user_id"]`, so one chat moves between
-  general questions and customers.
+- **The customer** a question is narrowed to: a box that searches the users with events (`api/users`); empty is all customers.
+  It sits in the composer bar, before the question and **Send**, never in the header.
+  `<HopsworksChat />` has no composer slot of its own, so the page gives CopilotKit's `<CopilotChat />` an `input` slot through `chatProps`, `{ input: { addMenuButton: ComposerStart } }`, where `ComposerStart` renders the box and then `CopilotChatInput.AddMenuButton` with the props it was given.
+  The composer focuses the question on any click in its bar, so the box stops a click's propagation.
+  While one is picked the page gives it to the agent as AG-UI context (`useAgentContext`, `user_id`), which the agent reads as `request.context["user_id"]`, so one chat moves between general questions and customers.
 - **The events**, in a panel on the right that opens, closes and is resized by its
   left edge: the latest of all customers, or of the picked one (`api/events`). A
   customer's id in it narrows the chat to that customer.

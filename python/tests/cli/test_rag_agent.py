@@ -1049,6 +1049,14 @@ def test_the_page_is_the_platforms_chat_with_the_help_desk_around_it():
         'useAgentContext({ description: "user_id", value: String(customer) })' in page
     )
     assert 'context.get("user_id")' in source
+    # The customer is picked in the composer bar, with the question and Send, through
+    # CopilotChat's input slot; the header keeps only the events button.
+    assert "const COMPOSER = { input: { addMenuButton: ComposerStart } };" in page
+    assert "chatProps={COMPOSER}" in page and "headerEnd={<EventsButton />}" in page
+    composer = re.search(r"function ComposerStart\(props\) \{\n(.*?)\n\}", page, re.S)
+    assert "<CustomerBox />" in composer.group(1)
+    assert "<CopilotChatInput.AddMenuButton {...props} />" in composer.group(1)
+    assert page.count("<CustomerBox />") == 1
     # The tool the page renders is one the agent has.
     (tool,) = re.findall(r'useRenderTool\(\{ name: "(\w+)"', page)
     assert f'name="{tool}"' in source
