@@ -25,6 +25,7 @@ from hopsworks.cli.factory_spec import (
     llm_choices,
     llm_pick_problems,
     llm_problem,
+    llm_start,
     repo_record,
 )
 
@@ -828,14 +829,15 @@ def ask_llm(
 ) -> dict:
     """Ask which model of the project's LLM gateway the agent calls, and return the pick.
 
-    The first option is the project default model; the others are the models of `sources` that serve the chat API.
+    The options are the project default model, only when the project can call it, and the models of `sources` that serve the chat API.
     A model listed as unavailable is shown with the server's reason and refused when picked.
+    The option preselected, which Enter takes, is `default` when it can be picked, else `llm_start`'s, as the Factory page and an answers file start.
     The agent authenticates to the gateway with its own serving key, so nothing is asked of the user's credentials.
 
     Args:
         models: What `ModelServing.get_llm_models` returned.
-        default: The pick offered first, such as a preset's.
-        required: False for an optional field, whose project default is accepted unchecked, as `hops factory run` checks it.
+        default: The pick to preselect, such as a preset's.
+        required: False for an optional field, which stays at the project default, unchecked, when nothing can be picked.
         question: What to ask, such as a factory field's label.
         sources: The sources a model picked may have, a factory field's `sources`.
 
@@ -845,27 +847,31 @@ def ask_llm(
     Raises:
         click.ClickException: When the field is required and the project has no model the agent can call.
     """
-    choices = llm_choices(models, sources)
-    picks = [{"source": "DEFAULT"}] + [
+    project_default = {"source": "DEFAULT"}
+    followable = llm_problem(project_default, models) is None
+    choices = llm_choices(models, sources) if models.get("available") else []
+    picks = ([project_default] if followable else []) + [
         {"source": m["source"], "id": m["id"]} for m in choices
     ]
-
-    def problem_of(pick: dict) -> str | None:
-        return None if not required and pick == picks[0] else llm_problem(pick, models)
-
-    usable = [p for p in picks if problem_of(p) is None]
+    usable = [p for p in picks if llm_problem(p, models) is None]
     if not usable:
+        if not required:
+            click.echo(
+                click.style(
+                    f"{question}: no model of the project can be picked; left at the project default.",
+                    dim=True,
+                )
+            )
+            return project_default
         raise click.ClickException(
-            llm_problem({"source": "DEFAULT"}, models)
+            llm_problem(project_default, models)
             or "The project has no LLM that serves the chat API."
         )
-    current = models.get("default_model") or {}
-    options = [
-        (
-            "The project default model",
-            current.get("id", "") if llm_problem(picks[0], models) is None else "none",
-        )
-    ] + [
+    options = (
+        [("The project default model", models["default_model"].get("id", ""))]
+        if followable
+        else []
+    ) + [
         (
             str(m.get("name") or m["id"]),
             f"{m['source'].lower()} {m['id']}"
@@ -882,10 +888,10 @@ def ask_llm(
         )
         for m in choices
     ]
-    first = picks.index(default) if default in picks else picks.index(usable[0])
+    start = default if default in usable else llm_start(models, sources)
     while True:
-        picked = picks[_choose(question, options, first)]
-        problem = problem_of(picked)
+        picked = picks[_choose(question, options, picks.index(start))]
+        problem = llm_problem(picked, models)
         if problem is None:
             return picked
         output.warn(problem)

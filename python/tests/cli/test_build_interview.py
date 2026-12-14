@@ -403,14 +403,16 @@ def test_an_agent_interview_picks_a_model_of_the_llm_gateway(
     }
 
 
-def test_a_model_the_project_cannot_call_is_asked_again(tmp_path, cluster, monkeypatch):
+def test_a_default_the_project_cannot_call_is_not_offered(
+    tmp_path, cluster, monkeypatch
+):
     models = llm_models(default_routable=False)
     monkeypatch.setattr(build, "llm_models", lambda ctx: models)
-    # The unroutable default first, then gpt-5.4.
-    typed = ["none", "n", "1", "2", ""]
+    # Enter takes the running gpt-5.4, the model an answers file starts on.
+    typed = ["none", "n", "", ""]
     result = _interview(tmp_path, typed, slug="helper", system_type="agent")
     assert result.exit_code == 0, result.output
-    assert "openai/gpt-5.4, cannot be called now" in result.output
+    assert "The project default model" not in result.output
     assert _doc(tmp_path, "helper")["inference"]["agent"]["llm"] == {
         "source": "EXTERNAL",
         "id": "openai/gpt-5.4",

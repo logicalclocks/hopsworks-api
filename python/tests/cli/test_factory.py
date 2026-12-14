@@ -228,6 +228,40 @@ def test_an_llm_field_can_limit_the_sources_of_an_explicit_pick(change, problem)
     assert any(problem in p for p in found), found
 
 
+@pytest.mark.parametrize(
+    ("change", "problem"),
+    [
+        (("  sections:\n", "  sections: 42\n  old:\n"), "form.sections must be"),
+        (
+            ("  sections:\n", "  sections:\n    - 42\n"),
+            "form.sections[0] must be a mapping",
+        ),
+        (
+            (
+                "      fields:\n        - {id: name,",
+                "      fields: 42\n      old:\n        - {id: name,",
+            ),
+            "form.sections[0].fields must be a non-empty list",
+        ),
+        (
+            ("        - {id: name,", "        - 42\n        - {id: name,"),
+            "form.sections[0].fields[0] must be a mapping",
+        ),
+        (
+            ("options: [daily, weekly]", "options: 42"),
+            "form.sections[0].fields[2].options must be",
+        ),
+        (
+            ("options: [daily, weekly]", "options: [[daily], {value: [w]}, 3, ~]"),
+            "form.sections[0].fields[2].options must be",
+        ),
+    ],
+)
+def test_a_misshapen_form_is_reported_where_it_is_wrong(change, problem):
+    found = factory_spec.text_problems(CONDITIONAL.replace(*change))
+    assert any(problem in p for p in found), found
+
+
 def test_a_field_is_required_only_while_its_choice_has_the_value_or_defaults_to_it():
     spec = yaml.safe_load(CONDITIONAL)
     named = {"name": "q3-review", "question": "why"}
@@ -1464,12 +1498,102 @@ def test_asking_shows_an_unavailable_model_with_its_reason_and_refuses_it(
     tmp_path, monkeypatch, logged_in
 ):
     models = llm_models(default_model=None, models=[BLOCKED, STOPPED])
-    done = _llm_pick_run(tmp_path, monkeypatch, models, typed=["bot", "2", "3"])
+    # Without a default to follow, 1 is the unavailable model and 2 the stopped qwen.
+    done = _llm_pick_run(tmp_path, monkeypatch, models, typed=["bot", "1", "2"])
     assert done.exit_code == 0, done.output
     assert "unavailable: PROJECT_PROVIDERS_BLOCKED" in done.output
     assert "acme/big is unavailable" in done.output
     doc = yaml.safe_load((tmp_path / "bot" / "system.yaml").read_text())
     assert doc["requirements"]["model"] == {"source": "PROJECT", "id": "qwen"}
+
+
+RUNNING = {
+    "source": "EXTERNAL",
+    "id": "openai/gpt-5.4",
+    "name": "gpt-5.4",
+    "apis": CHAT,
+    "status": "RUNNING",
+}
+GPT = {"source": "EXTERNAL", "id": "openai/gpt-5.4"}
+QWEN = {"source": "PROJECT", "id": "qwen"}
+DEFAULT = {"source": "DEFAULT"}
+
+
+def _enter(models: dict, **kwargs) -> tuple[dict, str]:
+    """Answer the LLM question with Enter, and return the pick and what was shown."""
+    with CliRunner().isolation(input="\n") as (out, _err, _both):
+        pick = build.ask_llm(models, **kwargs)
+    return pick, out.getvalue().decode()
+
+
+@pytest.mark.parametrize(
+    ("models", "kwargs", "expected"),
+    [
+        # A stopped project model listed before a running external one, no default.
+        (llm_models(default_model=None, models=[STOPPED, RUNNING]), {}, GPT),
+        (
+            llm_models(default_model=None, models=[STOPPED, RUNNING]),
+            {"required": False},
+            GPT,
+        ),
+        (llm_models(), {}, DEFAULT),
+        (llm_models(), {"default": QWEN}, QWEN),
+        (
+            llm_models(default_model=None, models=[STOPPED, RUNNING]),
+            {"default": DEFAULT},
+            GPT,
+        ),
+        (
+            llm_models(default_model=None, models=[STOPPED, RUNNING]),
+            {"default": {"source": "EXTERNAL", "id": "acme/big"}},
+            GPT,
+        ),
+        (
+            llm_models(default_model=None, models=[SHARED, STOPPED, RUNNING]),
+            {"sources": ("PROJECT",)},
+            QWEN,
+        ),
+    ],
+)
+def test_enter_takes_a_usable_preset_else_the_pick_the_page_starts_on(
+    models, kwargs, expected
+):
+    pick, shown = _enter(models, **kwargs)
+    assert pick == expected
+    sources = kwargs.get("sources", factory_spec.LLM_SOURCES)
+    if kwargs.get("default") != expected:
+        assert pick == factory_spec.llm_start(models, sources)
+    followable = factory_spec.llm_problem(DEFAULT, models) is None
+    assert ("The project default model" in shown) == followable
+    if "SHARED" not in sources:
+        assert "other/llama" not in shown
+
+
+def test_an_optional_llm_with_nothing_to_pick_stays_at_the_default_unasked():
+    models = llm_models(default_model=None, models=[BLOCKED])
+    pick, shown = _enter(models, required=False, question="Model")
+    assert pick == DEFAULT
+    assert "Choose" not in shown and "left at the project default" in shown
+    with pytest.raises(click.ClickException, match="no default LLM"):
+        _enter(models, question="Model")
+
+
+def test_enter_in_the_factory_form_picks_what_an_answers_file_would(
+    tmp_path, monkeypatch, logged_in
+):
+    models = llm_models(default_model=None, models=[STOPPED, RUNNING])
+    done = _llm_pick_run(tmp_path, monkeypatch, models, typed=["bot", ""])
+    assert done.exit_code == 0, done.output
+    doc = yaml.safe_load((tmp_path / "bot" / "system.yaml").read_text())
+    assert doc["requirements"]["model"] == GPT
+    (tmp_path / "optional").mkdir()
+    optional = _optional_llm_run(
+        tmp_path / "optional", monkeypatch, models, typed=["bot", "local", ""]
+    )
+    assert optional.exit_code == 0, optional.output
+    assert "The project default model" not in optional.output
+    doc = yaml.safe_load((tmp_path / "optional" / "bot" / "system.yaml").read_text())
+    assert doc["requirements"]["model"] == GPT
 
 
 OWN_MODELS = LLM_PICK.replace(

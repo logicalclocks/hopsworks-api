@@ -229,18 +229,20 @@ def fields(doc: dict) -> list[dict]:
 def form_fields(form: Any) -> list[dict]:
     """Every top-level field of a form, the create form or a change's, in order.
 
+    A part of the wrong shape, such as `fields` that is not a list or a field that is not a mapping, holds none, so a definition not yet checked can be read.
+
     Args:
         form: The form.
 
     Returns:
         The fields.
     """
-    sections = (form if isinstance(form, dict) else {}).get("sections") or []
+    sections = (form if isinstance(form, dict) else {}).get("sections")
     return [
         f
-        for s in sections
-        if isinstance(s, dict)
-        for f in (s.get("fields") or [])
+        for s in (sections if isinstance(sections, list) else [])
+        if isinstance(s, dict) and isinstance(s.get("fields"), list)
+        for f in s["fields"]
         if isinstance(f, dict)
     ]
 
