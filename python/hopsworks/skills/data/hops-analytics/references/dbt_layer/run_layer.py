@@ -8,7 +8,9 @@ mart: its jobs), their sources, keys, columns and descriptions (outputs.tables; 
 tables), the tables of rejected rows (outputs.rejects; the mart's tables of kind quarantine) and
 the settings. The SQL is in dbt/models/silver, or a mart's in marts/<mart>/models/gold: one
 ephemeral model per table, one per table of rejected rows, and for silver with deletes:
-propagate <table>_deletes, the keys to remove. A run:
+propagate <table>_deletes, the keys to remove: the table's primary key, its event time if it
+has one, and every partition column, which the delete matches on; a run stops before writing
+anything when a model does not return a column it needs. A run:
 
 1. takes the window from HOPS_START_TIME and HOPS_END_TIME and reads from the job's lookback
    before it (late_data.lookback, or the job's own `lookback`); without the variables it reads
@@ -180,15 +182,22 @@ def coerce(df, columns: list[tuple[str, str]]):
     return pd.DataFrame(out, columns=[name for name, _ in columns])
 
 
-def fetch(cur, sql: str, columns: list[tuple[str, str]]):
-    """A query's rows as a typed DataFrame, converted a batch at a time to keep the job small."""
+def fetch(cur, sql: str, columns: list[tuple[str, str]], model: str):
+    """A model's rows as a typed DataFrame, converted a batch at a time to keep the job small.
+
+    A model that does not return one of `columns` stops the run before any of its rows are read.
+    """
     import pandas as pd
 
     cur.execute(sql)
     names = [c[0] for c in cur.description]
+    if missing := [n for n, _ in columns if n not in names]:
+        raise SystemExit(f"model {model} does not return {', '.join(missing)}. Nothing written.")
     parts = []
     while rows := cur.fetchmany(BATCH):
-        parts.append(coerce(pd.DataFrame(rows, columns=names), columns))
+        # Inferring types here would turn a bigint column holding a null into floats, which round past 2**53.
+        frame = pd.DataFrame(rows, columns=names, dtype="object")
+        parts.append(coerce(frame, columns))
     if not parts:
         return coerce(pd.DataFrame(columns=names, dtype="object"), columns)
     return parts[0] if len(parts) == 1 else pd.concat(parts, ignore_index=True)
@@ -481,17 +490,27 @@ class Layer:
         for table in self.tables:
             name, started = table["name"], time.time()
             columns = [(c["name"], c["type"]) for c in table["columns"]]
-            written[name] = fetch(self.cur, read_sql(models / f"{name}.sql"), columns)
+            written[name] = fetch(
+                self.cur, read_sql(models / f"{name}.sql"), columns, name
+            )
             if name in self.rejects:
-                sql = read_sql(models / f"{self.rejects[name]['name']}.sql")
+                model = self.rejects[name]["name"]
                 kinds = [(n, t) for n, t, _ in REJECTS_FEATURES]
-                rejected[name] = fetch(self.cur, sql, kinds)
+                rejected[name] = fetch(
+                    self.cur, read_sql(models / f"{model}.sql"), kinds, model
+                )
             if propagate:
-                keys = {*table["primary_key"], table.get("event_time")}
+                # The feature group's offline delete merges on all of these.
+                keys = {
+                    *table["primary_key"],
+                    table.get("event_time"),
+                    *(table.get("partition_key") or []),
+                }
                 deleted[name] = fetch(
                     self.cur,
                     read_sql(models / f"{name}_deletes.sql"),
                     [c for c in columns if c[0] in keys],
+                    f"{name}_deletes",
                 )
             log(
                 f"{name}: {len(written[name])} rows, {len(rejected.get(name, []))} rejected ({time.time() - started:.1f}s)"

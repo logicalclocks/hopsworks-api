@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sys
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -196,17 +196,30 @@ def test_rows_are_typed_whatever_the_batch(monkeypatch, batch):
     monkeypatch.setattr(rs, "BATCH", batch)
     at = datetime(2026, 12, 1, 10, 0, 0, 123456)
     rows = [(1, Decimal("1.50"), at, True, "x"), (None,) * 5, (3, None, at, False, "")]
-    got = rs.fetch(_Cursor([n for n, _ in COLUMNS], rows), "select", COLUMNS)
+    got = rs.fetch(_Cursor([n for n, _ in COLUMNS], rows), "select", COLUMNS, "m")
     assert len(got) == 3 and list(got.columns) == [n for n, _ in COLUMNS]
     assert str(got["id"].dtype) == "Int64" and got["id"][0] == 1
     assert "decimal128(12, 2)" in str(got["price"].dtype)
+    assert got["price"][0] == Decimal("1.50") and pd.isna(got["price"][2])
     assert str(got["at"].dtype) == "datetime64[us]" and got["at"][0] == at
+    assert str(got["flag"].dtype) == "boolean" and not got["flag"][2]
+    assert pd.isna(got["flag"][1])
     assert got["name"][2] == "" and pd.isna(got["name"][1])
 
 
 def test_no_rows_keep_their_types():
-    got = rs.fetch(_Cursor([n for n, _ in COLUMNS], []), "select", COLUMNS)
+    got = rs.fetch(_Cursor([n for n, _ in COLUMNS], []), "select", COLUMNS, "m")
     assert len(got) == 0 and str(got["id"].dtype) == "Int64"
+
+
+@pytest.mark.parametrize("batch", [1, 2, 100])
+def test_a_bigint_past_float_precision_keeps_its_value_next_to_a_null(monkeypatch, batch):
+    monkeypatch.setattr(rs, "BATCH", batch)
+    big = 2**53 + 1
+    rows = [(big,), (None,), (None,), (big,)]
+    got = rs.fetch(_Cursor(["id"], rows), "select", [("id", "bigint")], "m")
+    assert got["id"].isna().tolist() == [False, True, True, False]
+    assert got["id"][0] == big and got["id"][3] == big
 
 
 def test_dbt_gets_the_window_or_none():
@@ -355,3 +368,81 @@ def test_propagated_deletes_need_a_deletes_model_for_every_table(tmp_path, monke
 
     assert "customers needs model customers_deletes" in str(stopped.value)
     assert "orders needs" not in str(stopped.value) and not read
+
+
+CLICKS = {
+    "layer": {"kind": "silver", "slug": "clicks-silver"},
+    "deletes": "propagate",
+    "sources": [{"name": "raw_clicks"}],
+    "outputs": {
+        "jobs": [{"cadence": "daily", "tables": ["clicks"]}],
+        "tables": [
+            {
+                "name": "clicks",
+                "sources": ["raw_clicks"],
+                "primary_key": ["click_id"],
+                "partition_key": ["event_date"],
+                "columns": [
+                    {"name": "click_id", "type": "bigint", "description": "The click."},
+                    {"name": "event_date", "type": "date", "description": "The partition."},
+                    {"name": "url", "type": "string", "description": "The page."},
+                ],
+            }
+        ],
+    },
+}
+
+
+class _Models(_Cursor):
+    """A Trino cursor that answers each compiled model, whose SQL is its name, with that model's columns and rows."""
+
+    def __init__(self, results):
+        self.results = results
+
+    def execute(self, sql):
+        names, self.rows = self.results[sql]
+        self.description = [(n,) for n in names]
+
+
+def _clicks(tmp_path, monkeypatch, deletes_columns):
+    """The clicks layer, its compiled models, and the list its writes go to; clicks_deletes returns `deletes_columns`."""
+    (tmp_path / "system.yaml").write_text(yaml.safe_dump(CLICKS))
+    models = tmp_path / "compiled"
+    models.mkdir()
+    for model in ("clicks", "clicks_deletes"):
+        (models / f"{model}.sql").write_text(model)
+    row = {"click_id": 7, "event_date": date(2026, 12, 1), "url": "/cart"}
+    layer = rs.Layer(tmp_path, "daily")
+    layer.cur = _Models(
+        {
+            "clicks": (list(row), [tuple(row.values())]),
+            "clicks_deletes": (deletes_columns, [tuple(row[c] for c in deletes_columns)]),
+        }
+    )
+    written = []
+    monkeypatch.setattr(layer, "write", lambda *args: written.append(args))
+    return layer, models, written
+
+
+def test_propagated_deletes_carry_the_primary_key_and_the_partition_columns(tmp_path, monkeypatch):
+    layer, models, written = _clicks(
+        tmp_path, monkeypatch, ["click_id", "event_date", "url"]
+    )
+    layer.land(models)
+    deletes = written[0][4]
+    assert list(deletes.columns) == ["click_id", "event_date"]
+    assert deletes["click_id"][0] == 7 and deletes["event_date"][0] == date(2026, 12, 1)
+
+
+@pytest.mark.parametrize(
+    ("returned", "missing"),
+    [(["click_id"], "event_date"), (["event_date"], "click_id")],
+    ids=["no-partition-column", "no-primary-key"],
+)
+def test_a_deletes_model_without_a_key_column_stops_the_run_before_any_write(
+    tmp_path, monkeypatch, returned, missing
+):
+    layer, models, written = _clicks(tmp_path, monkeypatch, returned)
+    with pytest.raises(SystemExit, match=f"model clicks_deletes does not return {missing}"):
+        layer.land(models)
+    assert not written
