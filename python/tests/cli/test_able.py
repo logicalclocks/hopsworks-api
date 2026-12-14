@@ -467,7 +467,7 @@ def test_login_happy_path(hopsable, other, env, browser):
     assert f"Signed in to Hopsable at {hopsable.origin}." in result.output
     assert "open this link in a browser on this computer" in result.output
     assert opened[0] in result.output
-    assert finished == [(200, "Signed in. You can close this tab.\n")]
+    assert finished == [(200, "Hopsable answered. Return to the terminal.\n")]
     query = urllib.parse.parse_qs(urllib.parse.urlsplit(opened[0]).query)
     assert opened[0].startswith(hopsable.origin + "/cli?")
     assert len(query["challenge"][0]) == 43

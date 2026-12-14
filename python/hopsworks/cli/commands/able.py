@@ -39,7 +39,7 @@ _DEFAULT_PORTS = {"https": 443, "http": 80}
 _TIMEOUT_SECONDS = 30
 _LOGIN_SECONDS = 300
 _NOT_STARTED_HERE = "This login was not started here. Close this tab and do not copy its address anywhere."
-_SIGNED_IN_PAGE = "Signed in. You can close this tab."
+_SIGNED_IN_PAGE = "Hopsable answered. Return to the terminal."
 
 
 def _token_path() -> Path:
@@ -314,6 +314,8 @@ class _Listener(http.server.HTTPServer):
 
 class _CallbackHandler(http.server.BaseHTTPRequestHandler):
     server: _Listener
+    # A connection that sends nothing is dropped after 5 s, so it cannot hold the login past its 5 minutes.
+    timeout = 5
 
     def do_GET(self) -> None:  # noqa: N802 - the http.server name
         code = self._valid_code()
