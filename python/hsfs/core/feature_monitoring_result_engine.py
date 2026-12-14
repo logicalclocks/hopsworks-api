@@ -492,7 +492,7 @@ class FeatureMonitoringResultEngine:
 
         Returns:
             The difference between the reference and detection statistics, and whether shift was detected or not.
-            An unbounded relative difference, against a zero reference, is a shift with a `None` difference.
+            An infinite scalar difference, such as a relative one against a zero reference, is a shift with a `None` difference.
         """
         if sc_config.distribution_metric is not None:
             difference = self._compute_distribution_distance(
@@ -652,12 +652,12 @@ class FeatureMonitoringResultEngine:
 
         Returns:
             The difference between the reference and detection values.
-            A relative difference against a zero reference is `inf` when the detection value is not zero.
+            A relative difference against a zero reference is `inf` when the detection value is neither zero nor `NaN`.
         """
         diff = abs(detection_value - reference_value)
         if relative:
             if reference_value == 0:
-                return float("inf") if diff != 0 else 0.0
+                return float("inf") if diff > 0 else diff
             return diff / abs(reference_value)
         return diff
 

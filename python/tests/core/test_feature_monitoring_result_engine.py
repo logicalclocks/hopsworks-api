@@ -15,6 +15,7 @@
 #
 
 import json
+import math
 from datetime import date, datetime, timedelta
 
 import dateutil
@@ -432,6 +433,78 @@ class TestFeatureMonitoringResultEngine:
         # Assert
         assert difference == 0
         assert shift_detected is expected_shift
+
+    @pytest.mark.parametrize(
+        "detection_mean, relative, specific_value",
+        [(float("inf"), False, 1.0), (5.0, True, 1e-310)],
+    )
+    def test_compute_difference_and_shift_infinite_scalar_difference(
+        self, detection_mean, relative, specific_value
+    ):
+        # Arrange
+        from hsfs.core.statistics_comparison_config import StatisticsComparisonConfig
+
+        result_engine = feature_monitoring_result_engine.FeatureMonitoringResultEngine(
+            feature_store_id=DEFAULT_FEATURE_STORE_ID,
+            feature_group_id=DEFAULT_FEATURE_GROUP_ID,
+        )
+        det_stats = FeatureDescriptiveStatistics(
+            feature_name="amount",
+            feature_type="Fractional",
+            count=10,
+            mean=detection_mean,
+        )
+        sc_config = StatisticsComparisonConfig(
+            metric="mean",
+            threshold=1.0,
+            relative=relative,
+            strict=True,
+            specific_value=specific_value,
+            id=1,
+        )
+
+        # Act
+        difference, shift_detected = result_engine._compute_difference_and_shift(
+            sc_config=sc_config, detection_statistics=det_stats
+        )
+
+        # Assert
+        assert difference is None
+        assert shift_detected is True
+
+    def test_compute_difference_and_shift_relative_zero_reference_nan_detection(
+        self,
+    ):
+        # Arrange
+        from hsfs.core.statistics_comparison_config import StatisticsComparisonConfig
+
+        result_engine = feature_monitoring_result_engine.FeatureMonitoringResultEngine(
+            feature_store_id=DEFAULT_FEATURE_STORE_ID,
+            feature_group_id=DEFAULT_FEATURE_GROUP_ID,
+        )
+        det_stats = FeatureDescriptiveStatistics(
+            feature_name="amount",
+            feature_type="Fractional",
+            count=10,
+            mean=float("nan"),
+        )
+        sc_config = StatisticsComparisonConfig(
+            metric="mean",
+            threshold=1.0,
+            relative=True,
+            strict=True,
+            specific_value=0.0,
+            id=1,
+        )
+
+        # Act
+        difference, shift_detected = result_engine._compute_difference_and_shift(
+            sc_config=sc_config, detection_statistics=det_stats
+        )
+
+        # Assert
+        assert math.isnan(difference)
+        assert shift_detected is False
 
     @pytest.mark.parametrize(
         "detection_mean, strict, expected_difference, expected_shift",
