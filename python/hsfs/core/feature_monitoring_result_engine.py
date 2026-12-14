@@ -452,7 +452,7 @@ class FeatureMonitoringResultEngine:
                     reference_statistics=reference_statistics,
                 )
                 assert sc_config.id is not None
-                if difference is not None:
+                if difference is not None or shift_detected:
                     scr = StatisticsComparisonResult(
                         sc_config.id,
                         shift_detected=shift_detected,
@@ -492,6 +492,7 @@ class FeatureMonitoringResultEngine:
 
         Returns:
             The difference between the reference and detection statistics, and whether shift was detected or not.
+            An unbounded relative difference, against a zero reference, is a shift with a `None` difference.
         """
         if sc_config.distribution_metric is not None:
             difference = self._compute_distribution_distance(
@@ -507,6 +508,9 @@ class FeatureMonitoringResultEngine:
                 relative=sc_config.relative,
                 specific_value=sc_config.specific_value,
             )
+            if difference == float("inf"):
+                # The backend cannot store Infinity, and it exceeds every threshold.
+                return None, True
 
         if difference is None or sc_config.threshold is None:
             # if no difference can be computed or threshold not provided, no shift detected
@@ -648,12 +652,13 @@ class FeatureMonitoringResultEngine:
 
         Returns:
             The difference between the reference and detection values.
+            A relative difference against a zero reference is `inf` when the detection value is not zero.
         """
         diff = abs(detection_value - reference_value)
         if relative:
             if reference_value == 0:
-                return float("inf")
-            return diff / reference_value
+                return float("inf") if diff != 0 else 0.0
+            return diff / abs(reference_value)
         return diff
 
     # builders

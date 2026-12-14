@@ -105,5 +105,8 @@ class StatisticsComparisonResult:
     @public
     @property
     def difference(self) -> float | None:
-        """Computed difference between detection and reference statistics."""
+        """Computed difference between detection and reference statistics.
+
+        `None` for a relative comparison against a zero reference with a shift detected, where the relative difference is unbounded.
+        """
         return self._difference
