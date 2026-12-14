@@ -20,6 +20,9 @@ from typing import TYPE_CHECKING, Any
 from hopsworks_common.client.exceptions import FeatureStoreException
 from hsfs import util
 from hsfs.core import (
+    data_source as ds,
+)
+from hsfs.core import (
     feature_group_api,
     kafka_api,
     keywords_api,
@@ -31,7 +34,8 @@ from hsfs.core import (
 if TYPE_CHECKING:
     from hsfs.core import explicit_provenance
     from hsfs.feature import Feature
-    from hsfs.feature_group import FeatureGroup
+    from hsfs.feature_group import ExternalFeatureGroup, FeatureGroup
+    from hsfs.storage_connector import StorageConnector
 
 
 class FeatureGroupBaseEngine:
@@ -228,6 +232,36 @@ class FeatureGroupBaseEngine:
         """
         self._feature_group_api._update_metadata(
             feature_group, feature_group, "updateStatsConfig"
+        )
+
+    def _update_catalog(
+        self,
+        feature_group: FeatureGroup | ExternalFeatureGroup,
+        catalog: StorageConnector,
+        storage_connector: StorageConnector | None,
+        database: str | None,
+        table: str | None,
+    ) -> None:
+        """Move a feature group under a catalog.
+
+        Parameters:
+            feature_group: Metadata object of the feature group, updated from the response.
+            catalog: The data source to keep the feature group's table in.
+            storage_connector: The data source to read the files through, when it changes.
+            database: The catalog database of the table.
+            table: The name of the catalog table.
+        """
+        copy_feature_group = type(feature_group).from_response_json(
+            feature_group.to_dict()
+        )
+        copy_feature_group.data_source = ds.DataSource(
+            storage_connector=storage_connector,
+            catalog=catalog,
+            database=database,
+            table=table,
+        )
+        self._feature_group_api._update_metadata(
+            feature_group, copy_feature_group, "updateCatalog"
         )
 
     def _new_feature_list(

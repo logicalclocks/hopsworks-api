@@ -14,7 +14,7 @@
 #   limitations under the License.
 #
 
-from hsfs import feature, feature_group
+from hsfs import feature, feature_group, storage_connector
 from hsfs.core import feature_group_base_engine
 
 
@@ -164,6 +164,72 @@ class TestFeatureGroupBaseEngine:
 
         # Assert
         assert mock_fg_api.return_value._update_metadata.call_count == 1
+
+    def test_update_catalog(self, mocker):
+        # Arrange
+        mocker.patch("hsfs.engine._get_type")
+        mocker.patch(
+            "hsfs.feature_group.FeatureGroup._has_deltalake", return_value=True
+        )
+        mock_fg_api = mocker.patch("hsfs.core.feature_group_api.FeatureGroupApi")
+        fg_base_engine = feature_group_base_engine.FeatureGroupBaseEngine(
+            feature_store_id=99
+        )
+        fg = feature_group.FeatureGroup(
+            name="test",
+            version=1,
+            featurestore_id=99,
+            primary_key=[],
+            partition_key=[],
+            id=10,
+        )
+        glue = storage_connector.GlueConnector(
+            id=2, name="glue", featurestore_id=99, region="eu-north-1"
+        )
+        s3 = storage_connector.S3Connector(1, "s3", 99)
+
+        # Act
+        fg_base_engine._update_catalog(fg, glue, s3, "db", "t")
+
+        # Assert
+        instance, copy, flag = mock_fg_api.return_value._update_metadata.call_args[0]
+        assert instance is fg
+        assert copy is not fg
+        assert flag == "updateCatalog"
+        sent = copy.data_source.to_dict()
+        assert sent["catalog"]["id"] == 2
+        assert sent["storageConnector"]["id"] == 1
+        assert (sent["database"], sent["table"]) == ("db", "t")
+        assert fg.data_source is None or fg.data_source.catalog is None
+
+    def test_update_catalog_keeps_the_storage_when_none_is_named(self, mocker):
+        # Arrange
+        mocker.patch("hsfs.engine._get_type")
+        mocker.patch(
+            "hsfs.feature_group.FeatureGroup._has_deltalake", return_value=True
+        )
+        mock_fg_api = mocker.patch("hsfs.core.feature_group_api.FeatureGroupApi")
+        fg_base_engine = feature_group_base_engine.FeatureGroupBaseEngine(
+            feature_store_id=99
+        )
+        fg = feature_group.FeatureGroup(
+            name="test",
+            version=1,
+            featurestore_id=99,
+            primary_key=[],
+            partition_key=[],
+            id=10,
+        )
+        glue = storage_connector.GlueConnector(
+            id=2, name="glue", featurestore_id=99, region="eu-north-1"
+        )
+
+        # Act
+        fg_base_engine._update_catalog(fg, glue, None, None, None)
+
+        # Assert
+        copy = mock_fg_api.return_value._update_metadata.call_args[0][1]
+        assert "storageConnector" not in copy.data_source.to_dict()
 
     def test_new_feature_list(self, mocker):
         # Arrange
