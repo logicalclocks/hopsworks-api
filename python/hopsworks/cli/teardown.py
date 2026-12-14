@@ -348,7 +348,6 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
     mentioned: set[tuple[str, int | None]] = set()
     for text in _strings(doc):
         mentioned.update((m.group(1), int(m.group(2))) for m in _MENTION.finditer(text))
-    prose = set(mentioned)
     groups: list[Asset] = []
     for path, node in _walk(doc):
         parent = path[-1] if path else None
@@ -380,7 +379,7 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
         elif isinstance(model, str) and path[:1] == ("training",):
             named = _NAMED_VERSION.match(model)
             if named:
-                add(Asset("model", named.group(1)))
+                add(Asset("model", named.group(1), int(named.group(2))))
         if path[:1] == ("inference",) and isinstance(node.get("deployment"), str):
             add(Asset("deployment", node["deployment"]))
         # An ontology system's vLLM deployments, which the project's ontology systems share,
@@ -441,14 +440,25 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
                 if name.startswith(f"{slug}-"):
                     add(Asset("environment", name))
             elif kind in ("model", "feature view"):
+                named = _NAMED_VERSION.match(name) if version is None else None
+                if named:
+                    name, version = named.group(1), int(named.group(2))
                 add(Asset(kind, name, version))
             else:
                 add(Asset(kind, name))
-    # Older ML manifests record the earlier rounds of a model or feature view in prose.
+    # An older ML manifest records its earlier feature views and models in `training.history`.
+    # No other text adds a version: a description or an input names versions it did not make.
+    rounds: set[tuple[str, str, int]] = set()
+    for _, entry in _walk(training.get("history")):
+        for key, kind in (("feature_view", "feature view"), ("model", "model")):
+            text = entry.get(key)
+            named = _NAMED_VERSION.match(text) if isinstance(text, str) else None
+            if named:
+                rounds.add((kind, named.group(1), int(named.group(2))))
     for asset in [a for a in found if a.kind in ("model", "feature view")]:
         if asset.version is not None:
-            for name, version in sorted(prose, reverse=True):
-                if name == asset.name:
+            for kind, name, version in sorted(rounds, reverse=True):
+                if (kind, name) == (asset.kind, asset.name):
                     add(replace(asset, version=version))
     for path in _pipeline_paths(doc, "writes"):
         add(Asset("directory", path))

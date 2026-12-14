@@ -65,7 +65,7 @@ def test_the_inventory_names_each_asset_once_and_reads_models_named_with_a_versi
     assert [str(a) for a in teardown.inventory(doc, "churn")] == [
         "job train",
         "jobs churn-* (any not named above)",
-        "model churn_model",
+        "model churn_model v2",
         "environments churn-*-env (any not named above)",
         "directory Resources/churn",
     ]
@@ -556,8 +556,21 @@ def test_a_lookup_that_finds_nothing_is_gone_and_one_that_fails_raises(
                 "model": {"name": "churn_model", "version": 2},
             }
         },
+        # Free text that names another version records nothing.
+        {
+            "description": "Compare against churn_model v1 and churn_fv v1, "
+            "the baseline another team owns.",
+            "outputs": [
+                {"kind": "model", "name": "churn_model", "version": 2},
+                {"kind": "feature_view", "name": "churn_fv", "version": 2},
+            ],
+        },
+        {
+            "training": {"model": "churn_model v2"},
+            "outputs": {"feature_views": ["churn_fv v2"]},
+        },
     ],
-    ids=["outputs", "outputs-by-kind", "training"],
+    ids=["outputs", "outputs-by-kind", "training", "described", "named-with-a-version"],
 )
 def test_only_the_recorded_version_of_a_model_or_feature_view_is_deleted(project, doc):
     models = {1: _item(), 2: _item()}
@@ -577,6 +590,8 @@ def test_only_the_recorded_version_of_a_model_or_feature_view_is_deleted(project
     for versions in (models, views):
         versions[1].delete.assert_not_called()
         versions[2].delete.assert_called_once_with()
+    registry.get_model.assert_called_once_with("churn_model", 2)
+    _fs(project).get_feature_view.assert_called_once_with("churn_fv", 2)
     assert kept == []
     assert [str(a) for a in planned if a.kind in ("model", "feature view")] == [
         "model churn_model v2",

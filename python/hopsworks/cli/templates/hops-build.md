@@ -179,7 +179,11 @@ versions. End the apply with one commit of `system.yaml` and the code,
 as `<name>: v<old> -> v<new>`, pushed. To go back, `git revert --no-edit <that commit>` restores
 the previous `system.yaml` and code; then apply it like any edit, which re-points the jobs,
 schedules, deployment and app at the previous versions without rebuilding them, and commits that
-as its own apply. Delete removes every version a system made, the superseded ones included.
+as its own apply. In the same commit, record each superseded feature view and model in
+`system.yaml` under `training.history`, one entry per apply as
+`{feature_view: <name> v<old>, model: <name> v<old>}`: a delete removes every version of the
+feature groups a system writes, and of its feature views and models the versions `system.yaml`
+records, these included.
 An apply ends like any build, with `verify` and a release: `minor` for a changed specification,
 `patch` for a revert to a released version's specification (repo.md, **Releases**). The first
 change after a release sets `system.version` to that next version in the same commit.
