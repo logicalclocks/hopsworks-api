@@ -27,6 +27,7 @@ from hsfs import (
     feature_group,
     feature_group_writer,
     feature_store,
+    statistics,
     statistics_config,
     storage_connector,
     user,
@@ -34,6 +35,7 @@ from hsfs import (
 )
 from hsfs.client.exceptions import FeatureStoreException, RestAPIError
 from hsfs.core.constants import GE_MAJOR, HAS_GREAT_EXPECTATIONS
+from hsfs.core.feature_descriptive_statistics import FeatureDescriptiveStatistics
 from hsfs.engine import python, spark
 from hsfs.transformation_function import TransformationType
 
@@ -1199,6 +1201,93 @@ def test_finalize_multi_part_insert_keeps_the_insert_when_the_flush_fails(mocker
     assert fg._kafka_producer is None
     assert fg._kafka_headers is None
     assert not fg._multi_part_insert
+
+
+class TestAreStatisticsMissing:
+    @staticmethod
+    def _fg(**config):
+        return feature_group.FeatureGroup(
+            name="test_fg",
+            version=1,
+            featurestore_id=99,
+            primary_key=[],
+            partition_key=[],
+            statistics_config=statistics_config.StatisticsConfig(**config),
+        )
+
+    @staticmethod
+    def _statistics(*fds):
+        return statistics.Statistics(
+            computation_time=1, feature_descriptive_statistics=list(fds)
+        )
+
+    def test_a_string_feature_without_its_histogram_is_missing_statistics(self):
+        fg = self._fg(histograms=True)
+
+        assert fg._are_statistics_missing(
+            self._statistics(
+                FeatureDescriptiveStatistics(feature_name="s", feature_type="String")
+            )
+        )
+
+    def test_kll_enabled_after_the_statistics_were_computed(self):
+        fg = self._fg(kll=True)
+        computed_without_kll = FeatureDescriptiveStatistics(
+            feature_name="n", feature_type="Integral", min=0, max=10
+        )
+        computed_with_kll = FeatureDescriptiveStatistics(
+            feature_name="n",
+            feature_type="Integral",
+            min=0,
+            max=10,
+            extended_statistics={"kll": {}},
+        )
+
+        assert fg._are_statistics_missing(self._statistics(computed_without_kll))
+        assert not fg._are_statistics_missing(self._statistics(computed_with_kll))
+
+    def test_features_outside_the_configured_columns_are_not_checked(self):
+        fg = self._fg(histograms=True, columns=["n"])
+        with_histogram = FeatureDescriptiveStatistics(
+            feature_name="n",
+            feature_type="Integral",
+            extended_statistics={"histogram": []},
+        )
+        another_configuration_s = FeatureDescriptiveStatistics(
+            feature_name="s", feature_type="String"
+        )
+
+        assert not fg._are_statistics_missing(
+            self._statistics(with_histogram, another_configuration_s)
+        )
+
+
+class TestComputeStatistics:
+    def test_without_a_wallclock_time_the_latest_commit_is_profiled(self, mocker):
+        # A client clock or time zone behind the server's would otherwise select an older commit.
+        fg = feature_group.FeatureGroup(
+            name="test_fg",
+            version=1,
+            featurestore_id=99,
+            primary_key=[],
+            partition_key=[],
+            time_travel_format="HUDI",
+            statistics_config=statistics_config.StatisticsConfig(),
+        )
+        commit_details = mocker.patch.object(
+            fg._feature_group_engine,
+            "_commit_details",
+            return_value={1700000000000: {}},
+        )
+        mocker.patch.object(fg, "get_statistics_by_commit_window", return_value=None)
+        compute = mocker.patch.object(
+            fg._statistics_engine, "_compute_and_save_statistics"
+        )
+
+        fg.compute_statistics()
+
+        commit_details.assert_called_once_with(fg, None, 1)
+        compute.assert_called_once_with(fg, feature_group_commit_id=1700000000000)
 
 
 class TestExternalFeatureGroup:

@@ -298,3 +298,91 @@ def test_a_leased_start_needs_no_posix_only_signal(
     assert exited.value.code == 0
     assert len(agents_started) == 1
     assert system_doc.lease(target) is None
+
+
+@pytest.fixture
+def terminal_session(monkeypatch):
+    """A Terminal whose session has `left` minutes; records the hours each extension asked for."""
+    from hopsworks.cli import session, terminal_api
+
+    state = {"left": 30, "asked": [], "refuse": None}
+
+    def extend(project_id, hours=None):
+        state["asked"].append((project_id, hours))
+        if state["refuse"]:
+            raise state["refuse"]
+        state["left"] += hours * 60
+        return {"minutesUntilExpiration": state["left"]}
+
+    monkeypatch.setenv("TERMINAL_SHARED_SECRET", "set")
+    monkeypatch.setattr(session, "get_project", lambda ctx: mock.Mock(id=119))
+    monkeypatch.setattr(
+        terminal_api,
+        "get_session",
+        lambda project_id: (
+            None if state["left"] is None else {"minutesUntilExpiration": state["left"]}
+        ),
+    )
+    monkeypatch.setattr(terminal_api, "extend_session", extend)
+    return state
+
+
+def _keep(capsys):
+    with click.Context(click.Command("run")):
+        agents.keep_terminal()
+    return capsys.readouterr()
+
+
+def test_a_build_extends_a_terminal_session_about_to_end(terminal_session, capsys):
+    said = _keep(capsys)
+
+    # 30 minutes left of the four hours a build gets: four more hours, rounded up.
+    assert terminal_session["asked"] == [(119, 4)]
+    assert "had 30 minutes left; extended to 270" in said.out
+
+
+def test_a_session_with_time_enough_is_left_alone(terminal_session, capsys):
+    terminal_session["left"] = agents.BUILD_HOURS * 60
+
+    assert _keep(capsys).out == ""
+    assert terminal_session["asked"] == []
+
+
+def test_a_build_outside_a_terminal_extends_nothing(
+    terminal_session, monkeypatch, capsys
+):
+    monkeypatch.delenv("TERMINAL_SHARED_SECRET")
+
+    assert _keep(capsys).out == ""
+    assert terminal_session["asked"] == []
+
+
+def test_a_terminal_with_no_session_is_left_alone(terminal_session, capsys):
+    terminal_session["left"] = None
+
+    assert _keep(capsys).out == ""
+    assert terminal_session["asked"] == []
+
+
+def test_a_refused_extension_does_not_stop_the_build(terminal_session, capsys):
+    terminal_session["refuse"] = RuntimeError("hours above the cluster's limit")
+
+    said = _keep(capsys)
+
+    assert "hours above the cluster's limit" in said.err
+    assert "`hops session extend`" in said.err
+
+
+def test_a_leased_start_keeps_the_terminal(tmp_path, monkeypatch, agents_started):
+    target = _system(tmp_path)
+    kept = []
+    monkeypatch.setattr(agents, "keep_terminal", lambda: kept.append(True))
+    monkeypatch.setattr(agents.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    with pytest.raises(SystemExit):
+        agents.start(target, "claude", "/hops-build churn", lease=True, here=True)
+    with pytest.raises(SystemExit):
+        agents.start(target, "claude", "hi", lease=False, here=True)
+
+    # Only a build, which holds the system's lease, is worth a longer session.
+    assert kept == [True]

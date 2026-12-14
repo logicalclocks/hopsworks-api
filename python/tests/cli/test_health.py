@@ -7,6 +7,7 @@ import os
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
+import pytest
 from hopsworks.cli import health
 
 
@@ -114,12 +115,35 @@ def test_the_facts_hold_the_last_day_of_runs_and_the_pods(tmp_path, monkeypatch)
         "jobs": 1,
         "runs": 2,
         "failed_runs": 1,
+        "failing_jobs": 1,
         "broken_jobs": 0,
         "services": 2,
         "unhealthy_services": 1,
         "pipelines": 0,
         "pipeline_problems": 0,
     }
+
+
+@pytest.mark.parametrize(
+    ("statuses", "failing"),
+    [
+        (["SUCCEEDED", "FAILED", "FAILED"], []),
+        (["UNDEFINED", "SUCCEEDED", "FAILED"], []),
+        (["FAILED", "SUCCEEDED"], ["etl"]),
+        (["UNDEFINED", "KILLED"], ["etl"]),
+        ([], []),
+    ],
+    ids=[
+        "recovered",
+        "running-after-recovery",
+        "failed-last",
+        "killed-last",
+        "no-runs",
+    ],
+)
+def test_a_job_is_failing_only_while_its_latest_finished_run_failed(statuses, failing):
+    runs = [{"final_status": s} for s in statuses]
+    assert health.failing_jobs([{"name": "etl", "runs": runs}]) == failing
 
 
 def test_a_deleted_job_is_not_healthy(tmp_path, monkeypatch):

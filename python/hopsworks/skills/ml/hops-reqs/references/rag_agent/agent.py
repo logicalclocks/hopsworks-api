@@ -28,12 +28,13 @@ Three steps, always in this order: `events` reads the user's recent events from
 the online `user_events` feature group, `retrieve` embeds the query with the
 registered sentence-transformers model and takes the k nearest chunks from the
 embedding feature group's vector index, and `answer` puts both into the context
-window of the LLM at LLM_URL (an OpenAI-compatible endpoint; model LLM_MODEL),
-with LLM_API_KEY. For a vLLM deployment in the same project, LLM_URL is
-project.get_model_serving().get_openai_url(), LLM_MODEL is the deployment name
-and LLM_API_KEY is a Hopsworks API key. The three come from the user's account environment variables,
-which Hopsworks sets in the deployment. Without them the answer says so and the
-retrieved context is still returned.
+window of the LLM Hopsworks gave the deployment on the project's LLM gateway: the
+model picked for the agent (`deploy_agent.py --llm`), or the project's default
+model. The agent calls it with its own serving key
+(`ModelServing.get_workload_llm_client()`), so no provider key is in this file,
+in the deployment or in the user's account. Without a usable model the answer
+says why, the retrieved context is still returned, and the next question looks
+the model up again.
 
 Nothing here sets up tracing or stores the conversation; the SDK does both.
 With tracing enabled on the deployment, `framework="langgraph"` instruments the
@@ -53,9 +54,11 @@ request's `subject`: the support person, never the customer asked about.
 from __future__ import annotations
 
 import json
-import os
+import logging
 import re
 from typing import Any, TypedDict
+
+_logger = logging.getLogger("helpdesk_agent")
 
 CHUNKS = {"name": "helpdesk_doc_chunks", "version": 1}
 EVENTS = {"name": "user_events", "version": 1}
@@ -68,6 +71,10 @@ FOUND_FIELDS = ("user_id", "event_time", "event_type", "product_name", "amount")
 # A citation as the model writes it: the label a passage is listed under.
 CITED = re.compile(r"\[([^\[\]]+?) p\.(\d+) ¶(\d+)\](?!\()")
 SOURCE_FIELDS = ("doc_name", "url", "path", "page", "offset", "score", "text")
+# An answer the support team waits over a minute for has failed; the retry covers a
+# dropped connection.
+LLM_TIMEOUT_S = 60
+LLM_RETRIES = 1
 
 NAME = "Help desk agent"
 DESCRIPTION = (
@@ -154,11 +161,40 @@ def _temperature(model: str) -> dict[str, float]:
 
     The o-series, GPT-5 and GPT-6 set their own sampling, so they are sent none. Only
     their whole ids match (o3, o4-mini, gpt-5.1), so a deployment named o11y keeps 0.
+    `default`, the project default model, may be one of them, so it is sent none too.
     """
     name = model.strip().lower().rsplit("/", 1)[-1]
-    if re.match(r"(o[134]|gpt-[56])([.-]|$)", name):
+    if name == "default" or re.match(r"(o[134]|gpt-[56])([.-]|$)", name):
         return {}
     return {"temperature": 0}
+
+
+def _reasoning(model: str) -> dict[str, str]:
+    """`reasoning_effort: none` for the OpenAI models that call tools on chat completions only without reasoning.
+
+    GPT-5.1 and later and GPT-6 Luna and Terra reason by default, and
+    /v1/chat/completions refuses function tools with any effort but `none` (400).
+    GPT-6 Sol and Astra refuse `none` and keep their default. `model` is the
+    resolved id: `default` stands for a model this cannot see.
+    """
+    name = model.strip().lower().rsplit("/", 1)[-1]
+    if name.startswith("gpt-6"):
+        return {} if "-sol" in name or "-astra" in name else {"reasoning_effort": "none"}
+    if re.match(r"gpt-5\.[1-9]", name):
+        return {"reasoning_effort": "none"}
+    return {}
+
+
+def _resolved(serving, model: str) -> str:
+    """The id that `default` stands for on the project's LLM gateway, or `model` as given."""
+    if model.strip().lower() != "default":
+        return model
+    try:
+        pick = serving.get_llm_models().get("default_model") or {}
+    except Exception:
+        _logger.warning("Could not look up the default LLM; no reasoning effort is sent")
+        return model
+    return str(pick.get("id") or model)
 
 
 class Agent:
@@ -176,19 +212,54 @@ class Agent:
         registry = project.get_model_registry()
         model = max(registry.get_models(EMBEDDER), key=lambda m: m.version)
         self.encoder = SentenceTransformer(model.download())
-        self.llm = self._llm()
+        self.serving = project.get_model_serving()
+        self.llm, self.llm_problem = self._llm()
         self.tools = self._tools()
         self.answerer = self._answerer()
         self.graph = self._graph()
 
     def _llm(self):
-        url, key = os.environ.get("LLM_URL"), os.environ.get("LLM_API_KEY")
-        if not (url and key):
-            return None
+        """The chat model on the project's LLM gateway, or None and why there is none.
+
+        Never raises: the agent starts without an LLM and answers with the context.
+        """
+        from hsml.client.exceptions import ModelServingException
+
+        try:
+            client, model = self.serving.get_workload_llm_client(
+                timeout=LLM_TIMEOUT_S, max_retries=LLM_RETRIES
+            )
+        except ModelServingException as exc:  # the gateway off, no default model
+            return None, str(exc)
+        except Exception:
+            # Its text can hold a raw backend response, which the chat shows.
+            _logger.exception("Could not look up the deployment's LLM")
+            return None, "The deployment's LLM could not be looked up; its logs say why."
+        import openai
         from langchain_openai import ChatOpenAI
 
-        model = os.environ.get("LLM_MODEL", "gpt-6-luna")
-        return ChatOpenAI(base_url=url, api_key=key, model=model, **_temperature(model))
+        # Given no async client, LangChain builds one from its own settings, where an
+        # ApiKey header would be serialized with the model into traces; this one
+        # carries the header as the SDK's client does.
+        async_client = openai.AsyncOpenAI(
+            base_url=client.base_url,
+            api_key=client.api_key,
+            default_headers={"Authorization": f"ApiKey {client.api_key}"},
+            timeout=client.timeout,
+            max_retries=client.max_retries,
+        )
+        llm = ChatOpenAI(
+            model=model,
+            client=client.chat.completions,
+            root_client=client,
+            async_client=async_client.chat.completions,
+            root_async_client=async_client,
+            base_url=str(client.base_url),
+            api_key=client.api_key,
+            **_temperature(model),
+            **_reasoning(_resolved(self.serving, model)),
+        )
+        return llm, None
 
     def _answerer(self):
         """The answering model with its tools, or None without an LLM.
@@ -332,10 +403,16 @@ class Agent:
     def answer(self, state: State) -> State:
         """The LLM's answer over the context and the conversation, or why there is none."""
         if self.answerer is None:
+            # A default model set, or a model started, after the agent started is
+            # used from the next question on, without a restart.
+            self.llm, self.llm_problem = self._llm()
+            self.answerer = self._answerer()
+        if self.answerer is None:
             return {
-                "answer": "No LLM is configured: set LLM_URL and LLM_API_KEY in your "
-                "account settings (Environment variables) and restart the agent. The "
-                "documents and events found for this question are attached."
+                "answer": f"No LLM: {self.llm_problem} Pick a model for the agent "
+                "deployment, or have a Data Owner set the project's default model "
+                "(project settings, LLM Gateway). The documents and events found for "
+                "this question are attached."
             }
         messages = [
             ("system", SYSTEM_PROMPT + state.get("memory", "")),
@@ -409,34 +486,10 @@ def turn_inputs(text: str, context: dict) -> State:
     }
 
 
-def bind_summarizer_key(env=os.environ) -> None:
-    """Give the memory summarizer the key of the endpoint it is deployed to call.
-
-    The deployment's memory policy names the summarizer's endpoint and model, the
-    agent's own LLM (`deploy_agent.py`), and has no field for a key that is not a
-    Hopsworks secret. An OpenAI-compatible summarizer reads `OPENAI_API_KEY`, which
-    in an account that also uses OpenAI is a key for another host. So when the
-    summarizer is at `LLM_URL`, its key is `LLM_API_KEY`, whatever else is set: the
-    answering model and the summarizer send one endpoint one credential. Nothing
-    else in this process reads `OPENAI_API_KEY`; the answering model is given its
-    key directly.
-    """
-    try:
-        summarize = (json.loads(env.get("AGENT_MEMORY_CONFIG") or "{}") or {}).get("summarize")
-    except (ValueError, AttributeError):
-        return
-    if not isinstance(summarize, dict) or summarize.get("api_key_secret"):
-        return
-    url, key = env.get("LLM_URL"), env.get("LLM_API_KEY")
-    if url and key and summarize.get("base_url") == url:
-        env["OPENAI_API_KEY"] = key
-
-
 def build_app(agent: Agent):
     """The `AgentApp` that serves `agent`."""
     from hopsworks_agents.protocol import AgentApp, AgentResponse
 
-    bind_summarizer_key()
     agent_app = AgentApp(
         name=NAME,
         description=DESCRIPTION,

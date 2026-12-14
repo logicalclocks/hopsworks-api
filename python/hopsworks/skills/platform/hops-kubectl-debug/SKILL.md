@@ -78,7 +78,8 @@ The wrapper also permits `kubectl get ... --watch` for these readable resources 
 - `-A`, `--all-namespaces`, and `-n <other-namespace>` are refused because the terminal can access only its project namespace.
 - `kubectl exec`, `port-forward`, `create`, `apply`, `patch`, `edit`, and other mutation commands are refused because workloads must be changed through Hopsworks.
 - `kubectl delete --all` and `kubectl delete -l <selector>` without an explicit resource kind are refused to prevent namespace-wide deletion.
-- ConfigMaps are readable but not deletable because they are platform-managed.
+- ConfigMaps and services are readable but not deletable because they are platform-managed.
+- Autoscaler objects (KEDA ScaledObjects, HorizontalPodAutoscalers), ingresses, and KServe and Knative resources are not readable: the deployment's page, `hops deployment info` and Grafana show their effect.
 - Secrets, persistent volume claims, cluster-scoped resources, and resources not listed above are not readable through this Role.
 
 These restrictions are expected behavior.
@@ -95,7 +96,7 @@ Delete only an explicitly named resource whose Hopsworks controller is known to 
 kubectl delete pod <pod>
 ```
 
-The wrapper and Role permit deletion of pods, services, deployments, ReplicaSets, StatefulSets, DaemonSets, and jobs when the command includes an allow-listed resource kind.
+The wrapper and Role permit deletion of pods, deployments, ReplicaSets, StatefulSets, DaemonSets, and jobs when the command includes an allow-listed resource kind.
 This skill narrows safe use to an explicit resource name.
 Permission does not guarantee recreation, so confirm ownership and reconciliation behavior before deleting anything other than a replaceable pod.
 Never use a selector to delete multiple resources during diagnosis.

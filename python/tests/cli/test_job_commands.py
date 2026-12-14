@@ -6,6 +6,7 @@ Jobs and executions are real SDK objects whose HTTP-backed methods are patched; 
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from unittest import mock
 
 import pytest
@@ -40,6 +41,7 @@ _JOB_METHODS = (
 def job_api(mock_project):
     api = mock.create_autospec(JobApi, instance=True)
     api.get_configuration.return_value = {"type": "pythonJobConfiguration"}
+    api.get_job.return_value = None
     mock_project.get_job_api.return_value = api
     return api
 
@@ -139,6 +141,16 @@ def test_info_shows_the_job(ingest):
     assert "Every night." not in result.output
     assert "2026-01-01T00:00:00Z" in result.output
     assert "owner" in result.output
+    assert "Schedule" in result.output
+
+
+def test_info_shows_the_schedule_and_the_next_run(job_api):
+    _scheduled(job_api)
+    result = _invoke("info", "ingest")
+    assert result.exit_code == 0, result.output
+    assert "0 0 0 * * ?, next run 2026-01-02 00:00:00 UTC" in result.output
+    info = json.loads(_invoke("info", "ingest", "--json").stdout)
+    assert info["schedule"]["cronExpression"] == "0 0 0 * * ?"
 
 
 @pytest.mark.parametrize(
@@ -251,6 +263,182 @@ def test_deploy_reports_a_failing_create(job_api):
     assert "Could not deploy job: bad config" in result.output
 
 
+def test_deploy_describes_the_job_and_gives_it_a_model_of_the_llm_gateway(job_api):
+    job_api.create_job.return_value = _job()
+
+    result = _invoke(
+        "deploy",
+        "ingest",
+        "Resources/ingest.py",
+        "--description",
+        "churn: nightly ingest",
+        "--llm",
+        "EXTERNAL:openai/gpt-5.4",
+    )
+
+    assert result.exit_code == 0, result.output
+    config = job_api.create_job.call_args.kwargs["config"]
+    assert config["description"] == "churn: nightly ingest"
+    assert config["llm"] == {"source": "EXTERNAL", "id": "openai/gpt-5.4"}
+
+
+@pytest.mark.parametrize("llm", [(), ("--llm", "default")])
+def test_deploy_without_a_pick_follows_the_project_default(job_api, llm):
+    job_api.create_job.return_value = _job()
+
+    result = _invoke("deploy", "ingest", "Resources/ingest.py", *llm)
+
+    assert result.exit_code == 0, result.output
+    config = job_api.create_job.call_args.kwargs["config"]
+    assert "llm" not in config and "description" not in config
+
+
+_PYTHON_DEFAULTS = {
+    "type": "pythonJobConfiguration",
+    "resourceConfig": {"cores": 1.0, "memory": 2048, "gpus": 0, "shmSize": 128},
+}
+
+
+def _python_defaults(job_api) -> None:
+    """Each read of the type's defaults is its own dict, as each request's answer is."""
+    job_api.get_configuration.side_effect = lambda _type: {
+        **_PYTHON_DEFAULTS,
+        "resourceConfig": dict(_PYTHON_DEFAULTS["resourceConfig"]),
+    }
+
+
+def _deployed(**config) -> Job:
+    """The job as it exists: the type's defaults with `config` over them."""
+    job = _job()
+    job.config = {**_PYTHON_DEFAULTS, **config}
+    return job
+
+
+def test_deploy_sizes_a_new_job_with_the_resources_named(job_api):
+    _python_defaults(job_api)
+    job_api.create_job.return_value = _job()
+
+    result = _invoke(
+        "deploy", "ingest", "Resources/ingest.py", "--cores", "4", "--memory", "8192"
+    )
+
+    assert result.exit_code == 0, result.output
+    assert job_api.create_job.call_args.kwargs["config"]["resourceConfig"] == {
+        "cores": 4.0,
+        "memory": 8192,
+        "gpus": 0,
+        "shmSize": 128,
+    }
+
+
+def test_deploying_a_job_again_keeps_what_the_caller_does_not_name(job_api):
+    """A redeploy with a fixed script runs on the resources, description and model the job had."""
+    _python_defaults(job_api)
+    job_api.get_job.return_value = _deployed(
+        resourceConfig={"cores": 2.0, "memory": 6144, "gpus": 0, "shmSize": 128},
+        description="rag: index the papers",
+        llm={"source": "EXTERNAL", "id": "openai/gpt-5.4"},
+    )
+    job_api.create_job.return_value = _job()
+
+    kept = _invoke("deploy", "ingest", "Resources/ingest.py")
+
+    assert kept.exit_code == 0, kept.output
+    config = job_api.create_job.call_args.kwargs["config"]
+    assert config["resourceConfig"]["cores"] == 2.0
+    assert config["resourceConfig"]["memory"] == 6144
+    assert config["description"] == "rag: index the papers"
+    assert config["llm"] == {"source": "EXTERNAL", "id": "openai/gpt-5.4"}
+
+    changed = _invoke(
+        "deploy",
+        "ingest",
+        "Resources/ingest.py",
+        "--memory",
+        "12288",
+        "--description",
+        "rag: index",
+        "--llm",
+        "default",
+    )
+
+    assert changed.exit_code == 0, changed.output
+    config = job_api.create_job.call_args.kwargs["config"]
+    assert config["resourceConfig"] == {
+        "cores": 2.0,
+        "memory": 12288,
+        "gpus": 0,
+        "shmSize": 128,
+    }
+    assert config["description"] == "rag: index"
+    assert "llm" not in config
+
+
+def test_deploying_over_a_job_of_another_type_starts_from_that_types_defaults(job_api):
+    _python_defaults(job_api)
+    job_api.get_job.return_value = _deployed(
+        type="sparkJobConfiguration", description="the Spark one"
+    )
+    job_api.create_job.return_value = _job()
+
+    result = _invoke("deploy", "ingest", "Resources/ingest.py")
+
+    assert result.exit_code == 0, result.output
+    config = job_api.create_job.call_args.kwargs["config"]
+    assert config["resourceConfig"]["memory"] == 2048 and "description" not in config
+
+
+def test_a_spark_job_is_not_sized_by_cores_and_memory(job_api):
+    job_api.get_configuration.return_value = {"type": "sparkJobConfiguration"}
+
+    result = _invoke(
+        "deploy", "agg", "Resources/agg.py", "--type", "pyspark", "--cores", "4"
+    )
+
+    assert result.exit_code == 2
+    assert "a Spark job is sized by its spark.* settings" in result.output
+    job_api.create_job.assert_not_called()
+
+
+def test_create_sizes_the_job_and_keeps_an_existing_jobs_resources(job_api):
+    _python_defaults(job_api)
+    job_api.create_job.return_value = _job()
+
+    sized = _invoke(
+        "create", "ingest", "--type", "python", "--app-path", "a.py", "--gpus", "1"
+    )
+
+    assert sized.exit_code == 0, sized.output
+    assert job_api.create_job.call_args.kwargs["config"]["resourceConfig"]["gpus"] == 1
+
+    job_api.get_job.return_value = _deployed(
+        resourceConfig={"cores": 8.0, "memory": 16384, "gpus": 1, "shmSize": 128}
+    )
+    again = _invoke("create", "ingest", "--type", "python", "--app-path", "b.py")
+
+    assert again.exit_code == 0, again.output
+    config = job_api.create_job.call_args.kwargs["config"]
+    assert (config["resourceConfig"]["cores"], config["appPath"]) == (8.0, "b.py")
+
+
+def test_create_keeps_an_existing_jobs_llm_gateway_model(job_api):
+    """The backend replaces the stored configuration, so a pick that is not sent again is lost."""
+    _python_defaults(job_api)
+    job_api.get_job.return_value = _deployed(
+        llm={"source": "EXTERNAL", "id": "openai/gpt-5.4"}
+    )
+    job_api.create_job.return_value = _job()
+
+    result = _invoke(
+        "create", "ingest", "--type", "python", "--app-path", "a.py", "--cores", "4"
+    )
+
+    assert result.exit_code == 0, result.output
+    config = job_api.create_job.call_args.kwargs["config"]
+    assert config["resourceConfig"]["cores"] == 4.0
+    assert config["llm"] == {"source": "EXTERNAL", "id": "openai/gpt-5.4"}
+
+
 def test_deploy_schedules_a_cron_shorthand_as_quartz(job_api):
     job = _job()
     job._job_api._schedule_job.return_value = JobSchedule(
@@ -309,6 +497,30 @@ def test_run_end_time_needs_a_start_time(ingest):
     assert result.exit_code == 2
     assert "--end-time requires --start-time." in result.output
     ingest.run.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("given", "instant"),
+    [
+        ("2026-12-12T11:53:55.137Z", datetime(2026, 12, 12, 11, 53, 55, 137000)),
+        ("2026-12-12T11:53:55.137", datetime(2026, 12, 12, 11, 53, 55, 137000)),
+        ("2026-12-12T11:53:55+00:00", datetime(2026, 12, 12, 11, 53, 55)),
+    ],
+    ids=["fraction-z", "fraction", "offset"],
+)
+def test_run_takes_a_time_with_or_without_fractions_of_a_second(ingest, given, instant):
+    ingest.run = mock.Mock(return_value=mock.Mock(id=4))
+    result = _invoke("run", "ingest", "--start-time", given)
+    assert result.exit_code == 0, result.output
+    sent = ingest.run.call_args.kwargs["start_time"]
+    assert sent == instant.replace(tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize("verb", ["history", "executions", "status"])
+def test_the_history_answers_to_the_names_agents_try(executions, verb):
+    result = _invoke(verb, "ingest")
+    assert result.exit_code == 0, result.output
+    assert "DURATION_S" in result.output
 
 
 def test_run_reports_a_failure(ingest):
@@ -387,6 +599,16 @@ def test_logs_of_a_chosen_execution(executions, tmp_path):
     assert result.exit_code == 0, result.output
     older.download_logs.assert_called_once_with(path=str(tmp_path))
     latest.download_logs.assert_not_called()
+
+
+def test_logs_take_the_execution_as_the_second_argument(executions, tmp_path):
+    older, latest = executions
+    older.download_logs.return_value = ("/l/out", "/l/err")
+    result = _invoke("logs", "ingest", "3", "--dir", str(tmp_path))
+    assert result.exit_code == 0, result.output
+    older.download_logs.assert_called_once_with(path=str(tmp_path))
+    result = _invoke("logs", "ingest", "3", "--execution", "8")
+    assert result.exit_code == 2 and "Give the execution once" in result.output
 
 
 def test_logs_of_an_unknown_execution_are_refused(executions):
@@ -560,6 +782,28 @@ def test_schedule_in_json_mode_prints_the_stored_schedule(ingest):
     assert stored["maxCatchupRuns"] == 3
 
 
+@pytest.mark.parametrize(
+    ("next_ms", "shown"),
+    [
+        (
+            NEW_YEAR_MS + 3600 * 1000,
+            "Next run: 2026-01-01 01:00:00 UTC, catching up on missed runs",
+        ),
+        (4102444800000, "Next run: 2100-01-01 00:00:00 UTC\n"),
+    ],
+    ids=["catching-up", "future"],
+)
+def test_schedule_says_when_the_job_runs_next(ingest, next_ms, shown):
+    ingest._job_api._schedule_job.side_effect = lambda name, body: (
+        JobSchedule.from_response_json({**body, "nextExecutionDateTime": next_ms})
+    )
+    result = _invoke(
+        "schedule", "ingest", "@hourly", "--start-time", "2026-01-01T00:00:00"
+    )
+    assert result.exit_code == 0, result.output
+    assert shown in result.output
+
+
 def test_schedule_reports_a_failure(ingest):
     ingest._job_api._schedule_job.side_effect = RuntimeError("invalid cron")
     result = _invoke("schedule", "ingest", "nonsense")
@@ -573,6 +817,7 @@ def _scheduled(job_api) -> Job:
             "startDateTime": NEW_YEAR_MS,
             "enabled": True,
             "cronExpression": "0 0 0 * * ?",
+            "nextExecutionDateTime": NEW_YEAR_MS + 24 * 3600 * 1000,
         }
     )
     job_api.get_job.return_value = job
@@ -597,6 +842,7 @@ def test_schedule_info_shows_the_schedule(job_api):
     assert result.exit_code == 0, result.output
     assert "0 0 0 * * ?" in result.output
     assert "True" in result.output
+    assert "2026-01-02 00:00:00 UTC" in result.output
 
 
 def test_schedule_info_shows_the_schedule_as_json(job_api):
@@ -690,6 +936,23 @@ def test_describe_saves_the_new_description(ingest):
     assert ingest.description == "Nightly ingest."
     assert ingest.config["description"] == "Nightly ingest."
     ingest.save.assert_called_once_with()
+
+
+def test_describe_takes_the_description_after_the_name(ingest):
+    result = _invoke("describe", "ingest", "Nightly ingest.")
+
+    assert result.exit_code == 0, result.output
+    assert ingest.description == "Nightly ingest."
+    ingest.save.assert_called_once_with()
+
+
+@pytest.mark.parametrize("given", [(), ("One.", "--description", "Another.")])
+def test_describe_wants_the_description_once(ingest, given):
+    result = _invoke("describe", "ingest", *given)
+
+    assert result.exit_code == 2
+    assert "Give the description once" in result.output
+    ingest.save.assert_not_called()
 
 
 # endregion

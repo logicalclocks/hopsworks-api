@@ -42,21 +42,23 @@ def history():
     return customers, products, orders
 
 
-def _hour(customers, products, at=END):
-    return cs.make_clicks(
-        cs._rng(at, 2),
-        at,
-        at + timedelta(hours=1),
-        cs.HOURLY_CLICKS,
-        customers,
-        products,
-    )
+def _hour(customers, products, at=END, n=None):
+    end = at + timedelta(hours=1)
+    n = n or cs.clicks_between(at, end)
+    return cs.make_clicks(cs._rng(at, 2), at, end, n, customers, products)
+
+
+def test_the_hourly_job_keeps_the_rate_and_the_shape_of_the_history():
+    day = [cs.clicks_between(END + timedelta(hours=h), END + timedelta(hours=h + 1)) for h in range(24)]
+    assert sum(day) == pytest.approx(cs.N_CLICKS / cs.HISTORY_DAYS, rel=0.01)
+    assert day[19] > 8 * day[7]
+    assert cs.clicks_between(END, END + timedelta(days=1)) == pytest.approx(sum(day), abs=1)
 
 
 def test_an_hour_of_clicks_stays_in_its_window_in_ordered_sessions(history):
     customers, products, _ = history
     clicks = _hour(customers, products)
-    assert len(clicks) >= cs.HOURLY_CLICKS
+    assert len(clicks) >= cs.clicks_between(END, END + timedelta(hours=1))
     assert (
         clicks["event_ts"]
         .between(END, END + timedelta(hours=1), inclusive="left")
@@ -85,7 +87,7 @@ def test_about_one_click_in_a_hundred_thousand_arrives_twice(history):
     customers, products, _ = history
     assert len(cs._duplicates(np.random.default_rng(0), cs.N_CLICKS)) == 10
     extra = sum(
-        len(_hour(customers, products, END + timedelta(hours=h))) - cs.HOURLY_CLICKS
+        len(_hour(customers, products, END + timedelta(hours=h), 10_000)) - 10_000
         for h in range(100)
     )
     # 0.1 a hour expected: 10 in 100 hours, and never anywhere near 1%.

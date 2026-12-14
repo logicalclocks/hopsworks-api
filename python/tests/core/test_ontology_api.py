@@ -684,6 +684,48 @@ class TestTerms:
         assert request.call_args.kwargs["timeout"] > 30
 
 
+class TestDocumentFiles:
+    def test_a_deletion_is_one_post_of_the_ids_and_what_goes_with_the_files(
+        self, hopsworks_client, mocker
+    ):
+        answer = {
+            "data": {
+                "dry_run": True,
+                "extracted": ["passages"],
+                "files": [{"asked": "d1", "id": "d1", "deletes": True}],
+                "counts": {"files": 1, "passages": 7},
+            },
+            "job": None,
+        }
+        request = mocker.patch(
+            "hopsworks_common.core.ontology_api.requests.request",
+            return_value=_response(200, answer),
+        )
+
+        found = ontology_api._delete_documents(
+            "sales", ["d1"], ("passages",), dry_run=True
+        )
+
+        assert found == answer
+        assert request.call_args.args[0] == "POST"
+        assert request.call_args.args[1].endswith("/sales/api/documents/delete")
+        assert request.call_args.kwargs["json"] == {
+            "ids": ["d1"],
+            "extracted": ["passages"],
+            "dry_run": True,
+        }
+        assert request.call_args.kwargs["timeout"] > 30
+
+    def test_a_document_is_named_from_a_listing_the_caller_already_has(
+        self, hopsworks_client, mocker
+    ):
+        request = mocker.patch("hopsworks_common.core.ontology_api.requests.request")
+        listed = [{"id": "d1", "path": "Resources/docs/guide.md", "name": "guide.md"}]
+
+        assert ontology_api._document("sales", "guide.md", listed) == listed[0]
+        request.assert_not_called()
+
+
 class TestCheckpoint:
     def test_names_the_served_checkpoint_and_where_each_member_reads_it(
         self, hopsworks_client, mocker
@@ -911,6 +953,41 @@ class TestProjectCopy:
             "project_copy": "/hopsfs/Resources/ontology/sales-ontology/graph",
             "copy_path": "/hopsfs/Resources/ontology/sales-ontology/graph/checkpoint-000000000012-6f2c",
         }
+
+    def _tokens_off(self, hopsworks_client, code=120012):
+        """Refuse the token as a cluster that mints none does, and list one copy."""
+
+        def send(method, path, *args, **kwargs):
+            if path[-1] == "proxy-token":
+                raise _error(
+                    400,
+                    {"errorCode": code, "errorMsg": "App proxy tokens are disabled"},
+                    url=_MINTING,
+                )
+            if path[3] == "download":
+                response = MagicMock()
+                response.content = json.dumps(
+                    _manifest(path[-1].split("/")[-2])
+                ).encode()
+                return response
+            return _copies("checkpoint-000000000012-6f2c")
+
+        hopsworks_client._send_request.side_effect = send
+
+    def test_a_cluster_that_mints_no_token_reads_the_copy_too(self, hopsworks_client):
+        self._tokens_off(hopsworks_client)
+
+        graph = ontology_api._checkpoint("sales-ontology")
+
+        assert graph["generation"] == 12
+        assert graph["owner_path"] is None
+        assert graph["copy_path"].endswith("/graph/checkpoint-000000000012-6f2c")
+
+    def test_another_refusal_to_mint_is_not_taken_for_one(self, hopsworks_client):
+        self._tokens_off(hopsworks_client, code=120011)
+
+        with pytest.raises(RestAPIError):
+            ontology_api._checkpoint("sales-ontology")
 
     def test_a_newer_copy_whose_manifest_does_not_match_its_name_is_passed_over(
         self, hopsworks_client
