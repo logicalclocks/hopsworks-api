@@ -3377,31 +3377,19 @@ class FeatureGroupBase:
             return False
         if statistics is None:
             return True
-        if (
-            self.statistics_config.histograms
-            or self.statistics_config.correlations
-            or self.statistics_config.exact_uniqueness
-        ):
-            # if statistics are missing, recompute and update statistics.
-            # We need to check for missing statistics because the statistics config can have been modified
-            for fds in statistics.feature_descriptive_statistics:
-                if fds.feature_type in ["Integral", "Fractional"]:
-                    if self.statistics_config.histograms and (
-                        fds.extended_statistics is None
-                        or "histogram" not in fds.extended_statistics
-                    ):
-                        return True
-
-                    if self.statistics_config.correlations and (
-                        fds.extended_statistics is None
-                        or "correlations" not in fds.extended_statistics
-                    ):
-                        return True
-
-                if self.statistics_config.exact_uniqueness and fds.uniqueness is None:
-                    return True
-
-        return False
+        # The statistics configuration can have changed since these statistics were computed.
+        # The row can also hold features another configuration profiled, which a job for this one would not profile again.
+        columns = self.statistics_config.columns
+        return any(
+            fds._lacks_statistics(
+                histograms=self.statistics_config.histograms,
+                correlations=self.statistics_config.correlations,
+                kll=self.statistics_config.kll,
+                exact_uniqueness=self.statistics_config.exact_uniqueness,
+            )
+            for fds in statistics.feature_descriptive_statistics or []
+            if not columns or fds.feature_name in columns
+        )
 
     def _are_statistics_supported(self) -> bool:
         """Whether statistics are supported or not for the current Feature Group type."""
@@ -5900,9 +5888,9 @@ class FeatureGroup(FeatureGroupBase):
         if self.statistics_config.enabled and (
             self._is_time_travel_enabled() or wallclock_time is not None
         ):
-            wallclock_time = wallclock_time or datetime.now()
             # Retrieve fg commit id related to this wall clock time and recompute statistics. It will throw
             # exception if its not time travel enabled feature group.
+            # Without a wallclock time this is the latest commit, whatever the client's clock and time zone.
             fg_commit_id = list(
                 self._feature_group_engine._commit_details(
                     self, wallclock_time, 1

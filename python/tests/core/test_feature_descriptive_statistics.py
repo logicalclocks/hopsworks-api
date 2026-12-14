@@ -14,6 +14,7 @@
 #   limitations under the License.
 #
 
+import pytest
 from hsfs.core.feature_descriptive_statistics import FeatureDescriptiveStatistics
 
 
@@ -425,3 +426,70 @@ class TestFeatureDescriptiveStatistics:
         result = fds.to_dict()
 
         assert result["percentiles"] == {"25%": 0.4, "50%": None, "75%": 0.86}
+
+
+class TestLacksStatistics:
+    @pytest.mark.parametrize(
+        ("fds_kwargs", "flags", "lacks"),
+        [
+            ({"feature_type": "String"}, {"histograms": True}, True),
+            (
+                {"feature_type": "String", "extended_statistics": {"histogram": []}},
+                {"histograms": True},
+                False,
+            ),
+            ({"feature_type": "Boolean"}, {"correlations": True, "kll": True}, False),
+            ({"feature_type": "Integral"}, {"correlations": True}, True),
+            (
+                {
+                    "feature_type": "Fractional",
+                    "extended_statistics": {"correlations": []},
+                },
+                {"correlations": True},
+                False,
+            ),
+            ({"feature_type": "Integral", "min": 0, "max": 10}, {"kll": True}, True),
+            (
+                {
+                    "feature_type": "Integral",
+                    "min": 0,
+                    "max": 10,
+                    "extended_statistics": {"kll": {}},
+                },
+                {"kll": True},
+                False,
+            ),
+            # all null: no finite value to sketch
+            ({"feature_type": "Fractional"}, {"kll": True}, False),
+            # a NaN or an infinity in the column: registered without min or max
+            ({"feature_type": "Fractional", "min": 0.0}, {"kll": True}, False),
+            (
+                {"feature_type": "Fractional", "min": 5.0, "max": 5.0},
+                {"kll": True},
+                True,
+            ),
+            # the range overflows
+            (
+                {"feature_type": "Fractional", "min": -1e308, "max": 1e308},
+                {"kll": True},
+                False,
+            ),
+            # the bucket edges round onto each other
+            (
+                {"feature_type": "Fractional", "min": 1e16, "max": 1e16 + 2},
+                {"kll": True},
+                False,
+            ),
+            ({"feature_type": "String"}, {"exact_uniqueness": True}, True),
+            (
+                {"feature_type": "String", "uniqueness": 0.5},
+                {"exact_uniqueness": True},
+                False,
+            ),
+            ({"feature_type": "Integral"}, {}, False),
+        ],
+    )
+    def test_lacks_statistics(self, fds_kwargs, flags, lacks):
+        fds = FeatureDescriptiveStatistics(feature_name="f", **fds_kwargs)
+
+        assert fds._lacks_statistics(**flags) is lacks

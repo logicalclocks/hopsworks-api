@@ -106,7 +106,9 @@ class StatisticsEngine:
                 return self._save_statistics(stats, metadata_instance, feature_view_obj)
         else:
             # Python engine
-            return engine._get_instance()._profile_by_spark(metadata_instance)
+            return engine._get_instance()._profile_by_spark(
+                metadata_instance, end_commit_time=feature_group_commit_id
+            )
         return None
 
     def _compute_and_save_monitoring_statistics(
