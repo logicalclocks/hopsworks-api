@@ -1945,20 +1945,48 @@ def test_the_template_has_the_contracts_keys():
     assert list(template["jobs"]) == ["ingest", "compile", "embed", "reset", "resolve"]
 
 
-def test_every_commit_the_skill_names_is_the_pinned_one():
-    pinned = re.findall(
-        r"ontology-app@([0-9a-f]{40})", (REF / "requirements.txt").read_text()
-    )
-    assert len(pinned) == 1
+def test_the_skill_follows_a_branch_of_the_app_and_names_no_commit_of_it():
+    followed = re.findall(r"ontology-app@(\S+)", (REF / "requirements.txt").read_text())
+    assert len(followed) == 1
+    # The app's branch of this release line: a commit here would have to move with every app commit.
+    assert re.fullmatch(r"main|branch-\d+\.\d+", followed[0])
     skill = REF.parents[1]
-    named = {
-        commit
+    assert not [
+        (path.name, commit)
         for path in skill.rglob("*")
         if path.is_file()
         and path.suffix in {".md", ".txt", ".yaml", ".template", ".py"}
-        for commit in re.findall(r"ontology-app@([0-9a-f]{7,40})", path.read_text())
-    }
-    assert named == set(pinned)
+        for commit in re.findall(r"ontology-app@([0-9a-f]{7,40})\b", path.read_text())
+    ]
+
+
+def test_the_env_phase_takes_the_images_app_by_its_branch_and_a_clone_at_a_commit():
+    readme = (REF / "README.md").read_text()
+    section = readme[readme.index("## env\n") : readme.index("## models\n")]
+
+    assert (
+        "The image ships its release line's app when `ref` is a branch name, any value other than `null` and a 40-character commit."
+        in section
+    )
+    assert (
+        "2. **The image's environment.** When it ships the app, `ENV=python-agent-pipeline` and `AO_COMMIT` is the `commit` the job printed: nothing is cloned or installed."
+        in section
+    )
+    clone = section[section.index("3. **A clone.**") :]
+    # The clone is made for one commit, which the check after the install compares.
+    assert (
+        'AO_COMMIT=$(git ls-remote https://github.com/logicalclocks/ontology-app "refs/heads/$AO_REF" | cut -f1)'
+        in clone
+    )
+    assert (
+        'sed "s|ontology-app@$AO_REF|ontology-app@$AO_COMMIT|" $REF/requirements.txt > requirements.txt'
+        in clone
+    )
+    assert "A cluster without internet access cannot reach GitHub" in clone
+    assert (
+        "AO_REF=$(grep -o 'ontology-app@[^ ]*' $REF/requirements.txt | cut -d@ -f2)"
+        in readme
+    )
 
 
 def test_app_commit_prints_the_installed_apps_version_and_commit(monkeypatch, capsys):
@@ -1970,22 +1998,30 @@ def test_app_commit_prints_the_installed_apps_version_and_commit(monkeypatch, ca
         read_text=lambda name: json.dumps(
             {
                 "url": "https://github.com/logicalclocks/ontology-app",
-                "vcs_info": {"vcs": "git", "commit_id": "f" * 40},
+                "vcs_info": {
+                    "vcs": "git",
+                    "commit_id": "f" * 40,
+                    "requested_revision": "main",
+                },
             }
         ),
     )
     monkeypatch.setattr(module.metadata, "distribution", lambda name: installed)
-    assert module.installed() == {"version": "1.3.0", "commit": "f" * 40}
+    assert module.installed() == {
+        "version": "1.3.0",
+        "commit": "f" * 40,
+        "ref": "main",
+    }
 
     wheel = SimpleNamespace(version="1.4.0", read_text=lambda name: None)
     monkeypatch.setattr(module.metadata, "distribution", lambda name: wheel)
-    assert module.installed() == {"version": "1.4.0", "commit": None}
+    assert module.installed() == {"version": "1.4.0", "commit": None, "ref": None}
 
     def missing(name):
         raise module.metadata.PackageNotFoundError(name)
 
     monkeypatch.setattr(module.metadata, "distribution", missing)
-    assert module.installed() == {"version": None, "commit": None}
+    assert module.installed() == {"version": None, "commit": None, "ref": None}
 
 
 def test_app_commit_says_whether_the_chat_agent_can_be_imported(monkeypatch):
@@ -2039,6 +2075,7 @@ def test_app_commit_prints_the_images_relate_version(monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out) == {
         "version": None,
         "commit": None,
+        "ref": None,
         # No ontology app is installed where the tests run.
         "agent": False,
         "relate": "1.5.0",

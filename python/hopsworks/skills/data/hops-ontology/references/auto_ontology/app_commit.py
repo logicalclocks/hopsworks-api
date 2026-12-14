@@ -15,7 +15,8 @@
 #
 """Print, as one JSON line, the ontology app and the relate the environment running it ships.
 
-`{"version": ..., "commit": ..., "agent": ..., "relate": ...}`: the installed `auto-ontology-server`'s version and the git commit pip recorded for it in `direct_url.json`, `null` for a package installed from a wheel; `"version": null, "commit": null` when it is not installed.
+`{"version": ..., "commit": ..., "ref": ..., "agent": ..., "relate": ...}`: the installed `auto-ontology-server`'s version, and the git commit and the ref it was asked for that pip recorded for it in `direct_url.json`, both `null` for a package installed from a wheel; all three `null` when it is not installed.
+`ref` is a branch name when the app was installed from a branch, and the commit itself when it was installed at a commit.
 `agent` is whether the app's chat agent, `auto_ontology.agent.app`, can be imported there, which the launcher the app phase deploys does first.
 `relate` is the version `relate --version` reports, `null` without a `relate` on the PATH.
 The ontology factory's env phase runs it as a Python job in `python-agent-pipeline`, since the environment's library list can lag an image pushed after it.
@@ -32,11 +33,13 @@ def installed() -> dict:
     try:
         found = metadata.distribution("auto-ontology-server")
     except metadata.PackageNotFoundError:
-        return {"version": None, "commit": None}
+        return {"version": None, "commit": None, "ref": None}
     origin = json.loads(found.read_text("direct_url.json") or "{}")
+    vcs = origin.get("vcs_info") or {}
     return {
         "version": found.version,
-        "commit": (origin.get("vcs_info") or {}).get("commit_id"),
+        "commit": vcs.get("commit_id"),
+        "ref": vcs.get("requested_revision"),
     }
 
 
