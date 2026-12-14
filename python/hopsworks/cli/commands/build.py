@@ -980,6 +980,13 @@ def _finish(
     ask: bool = True,
 ) -> None:
     if system.requirements.get("status") == "met":
+        # The template's pipelines read these keys as they are: refuse here, not at run 1.
+        missing = system.setter._validator().incomplete(system.doc)
+        if missing:
+            raise click.ClickException(
+                f"{system.target / 'system.yaml'} cannot be built yet:\n"
+                + "\n".join(missing)
+            )
         _launch(ctx, system, launch)
         return
     if not ask:

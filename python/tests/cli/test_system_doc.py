@@ -150,7 +150,11 @@ def test_set_py_goes_through_the_same_helper(tmp_path):
     setter = _load(REFERENCES / "system_template" / "set.py", "set_under_test")
     target = _system(tmp_path, {"schema_version": 1, "system": {"slug": "churn"}})
     setter.ROOT = target
-    setter._validator = lambda: SimpleNamespace(validate=lambda doc: [])
+    setter._validator = lambda: SimpleNamespace(
+        validate=lambda doc: [],
+        new_unknown_keys=lambda before, after: [],
+        incomplete=lambda doc: [],
+    )
     with mock.patch.object(system_doc, "update", wraps=system_doc.update) as update:
         assert setter.main(["system.status=draft", "decisions+=first"]) == 0
     assert update.called
