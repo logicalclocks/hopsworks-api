@@ -509,7 +509,7 @@ class FeatureMonitoringResultEngine:
                 specific_value=sc_config.specific_value,
             )
             if difference == float("inf"):
-                # The backend cannot store Infinity, and it exceeds every threshold.
+                # The backend cannot store Infinity, and it exceeds any finite threshold.
                 return None, True
 
         if difference is None or sc_config.threshold is None:
