@@ -3067,7 +3067,7 @@ class FeatureGroupBase:
             receiver: The receiver of the alert.
             status: The status that will trigger the alert.
                 A validation status fires when a validation report is saved as ingested or rejected, whatever the expectation suite's `validation_ingestion_policy`: `feature_validation_success` when the report passes, `feature_validation_failure` when it fails.
-                A report saved with any other ingestion result, such as the default of [`FeatureGroup.validate`][hsfs.feature_group.FeatureGroup.validate], fires no alert.
+                A report saved with any other ingestion result fires no alert, such as one saved by [`FeatureGroup.save_validation_report`][hsfs.feature_group.FeatureGroup.save_validation_report] with its default `ingestion_result`.
                 `feature_validation_warning` is accepted, but no validation outcome fires it.
                 The names feature_monitor_shift_undetected and
                 feature_monitor_shift_detected are deprecated since ~=3.8.1 and will
