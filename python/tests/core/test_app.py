@@ -255,12 +255,12 @@ class TestApp:
             "hopsworks_common.core.app_api.AppApi",
         )
 
-        app = App(name="my_app", state="STOPPED")
+        app = App(job_id=17, name="my_app", state="STOPPED")
         app._app_api = mock_api.return_value
 
         app.delete()
 
-        mock_api.return_value._delete.assert_called_once_with("my_app")
+        mock_api.return_value._delete.assert_called_once_with("my_app", 17)
 
     def test_get_logs(self, mocker):
         mocker.patch("hopsworks_common.client._get_instance")

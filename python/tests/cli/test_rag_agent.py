@@ -11,7 +11,8 @@ from types import SimpleNamespace
 
 import pandas as pd
 import pytest
-from hopsworks.cli import scaffold
+from hopsworks.cli import scaffold, teardown
+from hopsworks_common.client.exceptions import ModelServingException, RestAPIError
 
 
 RAG = (
@@ -35,6 +36,7 @@ def _load(path: Path, name: str):
 
 ingest = _load(RAG / "ingest_docs.py", "rag_ingest_docs")
 agent = _load(RAG / "agent.py", "rag_agent_module")
+bench = _load(RAG / "benchmark_agent.py", "rag_benchmark_agent")
 
 
 # region Chunks
@@ -70,12 +72,41 @@ def test_chunk_ids_are_stable_and_distinct():
     assert a.chunk_id != b.chunk_id
 
 
+def test_each_part_of_a_long_paragraph_is_a_chunk_of_its_own():
+    # 3,000 characters with no sentence end: cut at 1,200, so three parts of one paragraph
+    chunks = ingest.chunk_pages("manual.pdf", [["intro " * 70, "x" * 3000]])
+    long = [c for c in chunks if c.offset == 1]
+    assert [len(c.text) for c in long] == [1200, 1200, 600]
+    assert len({c.chunk_id for c in chunks}) == len(chunks)
+    # the first part keeps the id a chunk starting at that paragraph always had
+    assert long[0].chunk_id == ingest.Chunk("manual.pdf", 1, 1, "").chunk_id
+
+
 def test_the_sample_documents_are_read(tmp_path):
     samples = sorted((RAG / "sample_docs").iterdir())
     assert {p.suffix for p in samples} <= set(ingest.SUFFIXES)
     for path in samples:
         chunks = ingest.chunk_document(path)
         assert chunks and all(c.page == 1 for c in chunks), path.name
+
+
+def test_embeddings_are_written_as_float32_for_an_array_of_float_column():
+    """An encoder's float64 vectors, or Python floats, are read as `array<double>`, which a declared `array<float>` column refuses."""
+    import numpy as np
+
+    class Encoder:
+        def encode(self, texts, **_options):
+            return [[0.25, 0.5, 0.75] for _ in texts]
+
+    chunks = ingest.chunk_pages("guide.md", [["one " * 120, "two " * 120]])
+
+    rows = ingest.rows(
+        SimpleNamespace(id=7, name="demo"), chunks, "Resources/docs", Encoder()
+    )
+
+    assert len(rows) == len(chunks) == 2
+    assert all(v.dtype == np.float32 and v.shape == (3,) for v in rows["embedding"])
+    assert rows["embedding"][0].tolist() == [0.25, 0.5, 0.75]
 
 
 def test_an_unsupported_file_is_refused(tmp_path):
@@ -169,6 +200,8 @@ def _predict(llm=None):
         encode=lambda text, normalize_embeddings: [0.3, 0.4]
     )
     predict.llm = llm
+    predict.llm_problem = None
+    predict.serving = SimpleNamespace(get_workload_llm_client=_no_default_model)
     # The answering loop without LangGraph: one call of the model, no memory tools.
     predict.answerer = llm and SimpleNamespace(
         invoke=lambda inputs: {"messages": [llm.invoke(inputs["messages"])]}
@@ -179,6 +212,10 @@ def _predict(llm=None):
         "retrieve": SimpleNamespace(invoke=lambda args: predict.search(**args)),
     }
     return predict
+
+
+def _no_default_model(**kwargs):
+    raise ModelServingException("the project has no default model.")
 
 
 def _run(predict, **request):
@@ -298,10 +335,94 @@ def test_events_are_found_across_customers_by_product_kind_or_customer():
     assert many["matched"] == 240 and len(many["events"]) == agent.MAX_FOUND
 
 
-def test_without_an_llm_the_agent_says_so_and_still_returns_the_context():
+def test_without_an_llm_the_agent_says_why_and_still_returns_the_context():
     state = _run(_predict(), user_id=7, query="Where is my refund?", k=25)
-    assert "LLM_URL and LLM_API_KEY" in state["answer"]
+    assert state["answer"].startswith("No LLM: the project has no default model.")
+    assert "LLM Gateway" in state["answer"] and "LLM_" not in state["answer"]
     assert len(state["sources"]) == 2 and len(state["events"]) == 2
+
+
+def test_an_llm_usable_after_startup_answers_the_next_question():
+    predict = _predict()
+    _run(predict, user_id=7, query="Where is my refund?", k=25)
+
+    class Llm:
+        def invoke(self, messages):
+            return SimpleNamespace(content="Your refund takes 5 days.")
+
+    predict._llm = lambda: (Llm(), None)
+    # The answering loop without LangGraph, as _predict builds it.
+    predict._answerer = lambda: SimpleNamespace(
+        invoke=lambda inputs: {"messages": [predict.llm.invoke(inputs["messages"])]}
+    )
+    state = _run(predict, user_id=7, query="Where is my refund?", k=25)
+    assert state["answer"] == "Your refund takes 5 days."
+
+
+def test_the_llm_is_the_workload_model_through_the_sdk_client(monkeypatch):
+    made = {}
+
+    class ChatOpenAI:
+        def __init__(self, **kwargs):
+            made.update(kwargs)
+
+    class AsyncOpenAI:
+        def __init__(self, **kwargs):
+            self.made = kwargs
+            self.chat = SimpleNamespace(completions="async completions")
+
+    monkeypatch.setitem(
+        sys.modules, "langchain_openai", SimpleNamespace(ChatOpenAI=ChatOpenAI)
+    )
+    monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(AsyncOpenAI=AsyncOpenAI))
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions="completions"),
+        base_url="http://ingress/v1/proja/llmgateway/",
+        api_key="serving-key",
+        timeout=60,
+        max_retries=1,
+    )
+    asked = {}
+
+    def workload_client(**kwargs):
+        asked.update(kwargs)
+        return client, "default"
+
+    predict = _predict()
+    predict.serving = SimpleNamespace(get_workload_llm_client=workload_client)
+    llm, problem = predict._llm()
+    assert isinstance(llm, ChatOpenAI) and problem is None
+    assert asked == {"timeout": agent.LLM_TIMEOUT_S, "max_retries": agent.LLM_RETRIES}
+    async_client = made.pop("root_async_client")
+    assert made == {
+        "model": "default",
+        "client": "completions",
+        "root_client": client,
+        "async_client": "async completions",
+        "base_url": "http://ingress/v1/proja/llmgateway/",
+        # LangChain keeps api_key as a secret it masks; any other argument it serializes.
+        "api_key": "serving-key",
+    }
+    assert async_client.made == {
+        "base_url": "http://ingress/v1/proja/llmgateway/",
+        "api_key": "serving-key",
+        "default_headers": {"Authorization": "ApiKey serving-key"},
+        "timeout": 60,
+        "max_retries": 1,
+    }
+
+
+def test_a_failed_llm_lookup_keeps_its_text_out_of_the_answer():
+    def failing(**kwargs):
+        raise RestAPIError(
+            "url",
+            SimpleNamespace(status_code=500, content=b"RAW-BODY", json=dict),
+        )
+
+    predict = _predict()
+    predict.serving = SimpleNamespace(get_workload_llm_client=failing)
+    llm, problem = predict._llm()
+    assert llm is None and "RAW-BODY" not in problem and "logs" in problem
 
 
 @pytest.mark.parametrize(
@@ -312,6 +433,8 @@ def test_without_an_llm_the_agent_says_so_and_still_returns_the_context():
         ("o4-mini", None),
         ("openai/gpt-5.1", None),
         ("gpt-6-luna", None),
+        # the project default model may be one of them
+        ("default", None),
         # a deployment whose name only starts like one keeps temperature 0
         ("o11y", 0),
         ("gpt-oss-20b", 0),
@@ -320,6 +443,46 @@ def test_without_an_llm_the_agent_says_so_and_still_returns_the_context():
 )
 def test_temperature_zero_except_for_openai_reasoning_models(model, temperature):
     assert agent._temperature(model).get("temperature") == temperature
+
+
+@pytest.mark.parametrize(
+    "model,effort",
+    [
+        # chat completions refuse function tools unless they reason at none
+        ("openai/gpt-6-luna", "none"),
+        ("gpt-6-terra", "none"),
+        ("gpt-5.1", "none"),
+        ("openai/gpt-5.2-mini", "none"),
+        # Sol and Astra refuse none
+        ("gpt-6-sol", None),
+        ("openai/gpt-6-astra", None),
+        # models without the restriction, or that take no reasoning effort
+        ("gpt-5", None),
+        ("o3", None),
+        ("gpt-4.1", None),
+        ("qwen2.5-7b", None),
+    ],
+)
+def test_reasoning_off_where_chat_completions_refuse_tools_otherwise(model, effort):
+    assert agent._reasoning(model).get("reasoning_effort") == effort
+
+
+def test_the_default_model_is_resolved_through_the_gateway():
+    serving = SimpleNamespace(
+        get_llm_models=lambda: {
+            "default_model": {"source": "EXTERNAL", "id": "openai/gpt-6-luna"}
+        }
+    )
+    assert agent._resolved(serving, "default") == "openai/gpt-6-luna"
+    assert agent._resolved(serving, "gpt-4.1") == "gpt-4.1"
+
+    def unreachable():
+        raise RestAPIError("url", SimpleNamespace(status_code=502, json=dict, text=""))
+
+    assert (
+        agent._resolved(SimpleNamespace(get_llm_models=unreachable), "default")
+        == "default"
+    )
 
 
 def test_a_small_corpus_answers_at_the_default_k():
@@ -385,33 +548,16 @@ def test_one_conversation_moves_from_a_general_question_to_any_customer(monkeypa
         assert graph.inputs["user_id"] == customer
 
 
-def test_the_summarizer_at_the_agents_llm_gets_that_endpoints_key():
-    policy = {"summarize": {"provider": "openai", "base_url": "https://llm.example/v1"}}
-    env = {
-        "AGENT_MEMORY_CONFIG": json.dumps(policy),
-        "LLM_URL": "https://llm.example/v1",
-        "LLM_API_KEY": "the-endpoint-key",
-        # An account that also uses OpenAI: a key for another host.
-        "OPENAI_API_KEY": "the-account-openai-key",
-    }
-    agent.bind_summarizer_key(env)
-    assert env["OPENAI_API_KEY"] == "the-endpoint-key"
-
-    def untouched(**changes):
-        other = {**env, "OPENAI_API_KEY": "the-account-openai-key", **changes}
-        agent.bind_summarizer_key(other)
-        return other.get("OPENAI_API_KEY") == "the-account-openai-key"
-
-    # A summarizer somewhere else, one with its own secret, or none: not this key.
-    elsewhere = {
-        "summarize": {"provider": "openai", "base_url": "https://api.openai.com/v1"}
-    }
-    assert untouched(AGENT_MEMORY_CONFIG=json.dumps(elsewhere))
-    secret = {"summarize": {**policy["summarize"], "api_key_secret": "llm_key"}}
-    assert untouched(AGENT_MEMORY_CONFIG=json.dumps(secret))
-    assert untouched(AGENT_MEMORY_CONFIG=json.dumps({"enabled": True}))
-    assert untouched(AGENT_MEMORY_CONFIG="true")
-    assert untouched(AGENT_MEMORY_CONFIG="not json")
+_SOURCE = {
+    "chunk_id": "c1",
+    "doc_name": "returns.md",
+    "path": "/Projects/p/r/returns.md",
+    "url": "/p/1/f",
+    "page": 1,
+    "offset": 2,
+    "text": "Refunds take 5 days.",
+    "score": 0.9,
+}
 
 
 class _Graph:
@@ -903,6 +1049,14 @@ def test_the_page_is_the_platforms_chat_with_the_help_desk_around_it():
         'useAgentContext({ description: "user_id", value: String(customer) })' in page
     )
     assert 'context.get("user_id")' in source
+    # The customer is picked in the composer bar, with the question and Send, through
+    # CopilotChat's input slot; the header keeps only the events button.
+    assert "const COMPOSER = { input: { addMenuButton: ComposerStart } };" in page
+    assert "chatProps={COMPOSER}" in page and "headerEnd={<EventsButton />}" in page
+    composer = re.search(r"function ComposerStart\(props\) \{\n(.*?)\n\}", page, re.S)
+    assert "<CustomerBox />" in composer.group(1)
+    assert "<CopilotChatInput.AddMenuButton {...props} />" in composer.group(1)
+    assert page.count("<CustomerBox />") == 1
     # The tool the page renders is one the agent has.
     (tool,) = re.findall(r'useRenderTool\(\{ name: "(\w+)"', page)
     assert f'name="{tool}"' in source
@@ -1005,48 +1159,44 @@ def test_the_app_is_created_for_its_agent_and_started():
 # region Deploying the agent with every memory tier
 
 
-def test_the_summarizer_is_the_agents_own_llm_named_by_its_secret(monkeypatch):
+def test_the_summarizer_is_the_agents_own_model_on_the_gateway():
     deploy = _load(RAG / "deploy_agent.py", "rag_deploy_under_test")
-    monkeypatch.delenv("LLM_URL", raising=False)
-    monkeypatch.delenv("LLM_MODEL", raising=False)
-
-    def var(value):
-        return SimpleNamespace(value=value)
-
-    env_vars = {
-        "LLM_URL": var("https://llm.example/v1"),
-        "LLM_MODEL": var("llama-3.1-8b"),
-        "LLM_API_KEY": var("not-for-the-policy"),
+    # No address, model or key in the policy: the pod is given all three.
+    assert deploy.summarizer({"available": True}) == {"provider": "gateway"}
+    # A default model missing now does not take the tier away.
+    assert deploy.summarizer({"available": True, "default_routable": False}) == {
+        "provider": "gateway"
     }
-    summarize = deploy.summarizer(env_vars)
-    assert summarize == {
-        "provider": "openai",
-        "base_url": "https://llm.example/v1",
-        "model": "llama-3.1-8b",
-    }
-    # The key's value is never part of the policy.
-    assert "not-for-the-policy" not in json.dumps(summarize)
-    # Without an LLM there is no summarizer, and the other tiers still deploy.
-    assert deploy.summarizer({}) is None
-    assert deploy.summarizer({k: env_vars[k] for k in ("LLM_URL", "LLM_MODEL")}) is None
+    # Without a gateway there is no summarizer, and the other tiers still deploy.
+    assert deploy.summarizer({"available": False, "reason": "not published"}) is None
 
 
-@pytest.mark.parametrize("has_llm", [True, False])
-def test_the_agent_is_deployed_with_every_memory_tier(monkeypatch, has_llm):
+@pytest.mark.parametrize(
+    ("value", "pick"),
+    [
+        ("default", {"source": "DEFAULT"}),
+        ("Default", {"source": "DEFAULT"}),
+        ("EXTERNAL:openai/gpt-5.4", {"source": "EXTERNAL", "id": "openai/gpt-5.4"}),
+        ("project:llama31", {"source": "PROJECT", "id": "llama31"}),
+    ],
+)
+def test_the_agents_model_is_the_default_or_a_source_and_an_id(value, pick):
+    deploy = _load(RAG / "deploy_agent.py", "rag_deploy_under_test")
+    assert deploy.llm_pick(value) == pick
+
+
+@pytest.mark.parametrize("value", ["gpt-5.4", "ACCOUNT:x", "EXTERNAL:"])
+def test_a_model_that_is_no_gateway_pick_is_refused(value):
+    deploy = _load(RAG / "deploy_agent.py", "rag_deploy_under_test")
+    with pytest.raises(ValueError, match="--llm is default"):
+        deploy.llm_pick(value)
+
+
+@pytest.mark.parametrize("has_gateway", [True, False])
+def test_the_agent_is_deployed_with_every_memory_tier(monkeypatch, has_gateway):
     import hopsworks
 
     deploy = _load(RAG / "deploy_agent.py", "rag_deploy_under_test")
-    monkeypatch.delenv("LLM_URL", raising=False)
-    monkeypatch.delenv("LLM_MODEL", raising=False)
-    env_vars = (
-        [
-            SimpleNamespace(name="LLM_URL", value="https://llm.example/v1"),
-            SimpleNamespace(name="LLM_MODEL", value="llama-3.1-8b"),
-            SimpleNamespace(name="LLM_API_KEY", value=None),
-        ]
-        if has_llm
-        else []
-    )
     sent, calls = {}, []
 
     class Serving:
@@ -1057,28 +1207,39 @@ def test_the_agent_is_deployed_with_every_memory_tier(monkeypatch, has_llm):
                 start=lambda await_running: calls.append("start"),
             )
 
+    models = {"available": has_gateway, "reason": None if has_gateway else "off"}
     monkeypatch.setattr(
         hopsworks,
         "login",
-        lambda: SimpleNamespace(get_agent_serving=lambda: Serving()),
+        lambda: SimpleNamespace(
+            get_agent_serving=lambda: Serving(),
+            get_model_serving=lambda: SimpleNamespace(get_llm_models=lambda: models),
+        ),
     )
-    monkeypatch.setattr(
-        hopsworks,
-        "get_env_vars_api",
-        lambda: SimpleNamespace(get_env_vars=lambda: env_vars),
+    deploy.deploy(
+        "agent.py", "helpdeskagent", "helpdesk-agent-env", llm="EXTERNAL:openai/gpt-5.4"
     )
-    deploy.deploy("agent.py", "helpdeskagent", "helpdesk-agent-env")
     policy = sent["memory"].to_dict()
     assert policy["enabled"] is True and policy["long_term"] is True
     # Search embeds with the model the system registered, which a pod can load.
     assert policy["search"] == {"model": "helpdesk_embedder"}
     assert deploy.EMBEDDER == agent.EMBEDDER
-    assert (policy.get("summarize") is not None) is has_llm
-    assert "api_key" not in json.dumps(policy)
+    assert policy.get("summarize") == ({"provider": "gateway"} if has_gateway else None)
+    assert "api_key" not in json.dumps(policy) and "base_url" not in json.dumps(policy)
+    # The agent answers with the model picked for it, and the summary goes to the same.
+    assert sent["llm"] == {"source": "EXTERNAL", "id": "openai/gpt-5.4"}
     assert sent["framework"] == "langgraph" and sent["chat_config"] == "hopsworks"
     assert sent["tracing"] == {"enabled": True}
     assert sent["resources"].limits.memory == deploy.MEMORY_MB
+    # Deleting the system deletes a deployment whose description names it.
+    assert teardown._names("helpdesk-example").search(sent["description"])
     assert calls == ["start"]
+
+
+def test_the_reference_agent_reads_no_llm_from_account_variables():
+    for name in ("agent.py", "deploy_agent.py"):
+        text = (RAG / name).read_text()
+        assert "LLM_URL" not in text and "LLM_API_KEY" not in text, name
 
 
 # endregion
@@ -1089,3 +1250,43 @@ def test_the_two_copies_of_the_build_instructions_are_the_same():
     shipped = repo / "python" / "hopsworks" / "cli" / "templates" / "hops-build.md"
     checked_in = repo / ".claude" / "commands" / "hops-build.md"
     assert shipped.read_text() == checked_in.read_text()
+
+
+# region Benchmark
+
+
+def test_the_benchmark_alternates_documents_and_customers():
+    turns = bench.questions(50)
+    customers = [t for t in turns if t["context"]]
+    assert len(customers) == 25
+    assert all(1 <= t["context"]["user_id"] <= 500 for t in customers)
+    # every question of each kind is asked
+    assert {t["q"] for t in turns if not t["context"]} == set(bench.DOCUMENTS)
+    assert {t["q"] for t in customers} == set(bench.CUSTOMER)
+
+
+def test_a_citation_counts_only_as_a_link_to_a_read_passage():
+    linked = agent.cite_links(
+        "Refunds take 5 days [returns.md p.1 ¶3].",
+        [{"doc_name": "returns.md", "page": 1, "offset": 3, "url": "/p/1/fb/x"}],
+    )
+    assert bench.CITED.search(linked)
+    # a label the model made up stays unlinked, so it does not count
+    assert not bench.CITED.search("Refunds take 5 days [made-up.md p.9 ¶9].")
+
+
+def test_a_failed_turn_counts_as_the_slowest_and_in_no_score():
+    rows = [
+        {"ms": 100.0, "ok": True, "cited": True, "events": False, "kind": "documents"},
+        {"ms": 200.0, "ok": True, "cited": False, "events": True, "kind": "customer"},
+        {"ms": 50.0, "ok": False, "cited": False, "events": False, "kind": "documents"},
+    ]
+    result = bench.summary(rows, wall_s=1.5, concurrency=2)
+    assert result["p99_ms"] == 200
+    assert result["error_rate"] == round(1 / 3, 3)
+    assert result["throughput_qps"] == 2.0
+    assert result["doc_cited_rate"] == 0.5
+    assert result["events_rate"] == 1.0
+
+
+# endregion

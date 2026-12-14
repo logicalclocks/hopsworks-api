@@ -2119,6 +2119,31 @@ def test_kumo_is_registered_once_per_revision():
     )
 
 
+def test_kumo_is_registered_under_the_systems_name(monkeypatch):
+    # Deleting a system with its assets deletes a model whose description names it.
+    registration = _load(KUMO / "register_kumo.py", "register_kumo_named")
+    created = {}
+
+    class Model:
+        def save(self, directory):
+            created["saved"] = directory
+
+    class Registry:
+        torch = SimpleNamespace(
+            create_model=lambda **kwargs: created.update(kwargs) or Model()
+        )
+
+        def get_models(self, name):
+            return []
+
+    login = SimpleNamespace(get_model_registry=lambda: Registry())
+    monkeypatch.setitem(sys.modules, "hopsworks", SimpleNamespace(login=lambda: login))
+    monkeypatch.setattr(registration, "download", lambda directory, revision: None)
+    assert registration.main(["--system", "my-run"]) == 0
+    assert created["description"].startswith("my-run: NVIDIA Kumo Tabular (small)")
+    assert registration.REVISION in created["description"]
+
+
 # endregion
 
 
@@ -2134,3 +2159,69 @@ def test_the_template_metrics_handle_ties_and_probabilities():
     assert evaluate.roc_auc([1, 0, 1, 0], [0.9, 0.5, 0.1, 0.3]) == 0.5
     assert evaluate.accuracy([0, 1], [0.1, 0.9]) == 1.0
     assert evaluate.accuracy(["a", "b"], ["a", "c"]) == 0.5
+
+
+def test_an_app_is_smoke_tested_at_its_pod_not_through_a_port_forward():
+    """A Hopsworks terminal refuses `kubectl port-forward`, so no guide may tell a build to use one."""
+    skill = (SKILLS / "dashboards" / "hops-app" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    builder = (TEMPLATES / "hops-app-builder.md").read_text(encoding="utf-8")
+    for text in (skill, builder):
+        assert "{.status.podIP}" in text
+        assert 'kubectl port-forward "$POD"' not in text
+        assert "through `kubectl port-forward`" not in text
+
+
+# What `kubectl` in a Hopsworks terminal refuses: the verbs its wrapper rejects
+# (docker-images, terminal-server/kubectl-wrapper.sh) and the kinds its Role does not let it read
+# (hopsworks-ee, TerminalKubectlAccessController.buildTerminalKubectlRole).
+_REFUSED_VERBS = (
+    "create|apply|patch|replace|edit|scale|annotate|label|exec|cp|port-forward|attach|run|expose|"
+    "rollout|drain|cordon|uncordon|taint|certificate|auth|api-resources|api-versions|cluster-info|"
+    "config|debug|proxy"
+)
+_UNREADABLE_KINDS = (
+    "scaledobject|hpa|interceptorroute|ingress|inferenceservice|ksvc|secret|pvc"
+)
+
+
+def _guide_lines():
+    for path in sorted([*SKILLS.rglob("*.md"), *TEMPLATES.glob("*.md")]):
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if "kubectl" in line:
+                yield f"{path.relative_to(SKILLS.parent)}:{number}", line
+
+
+def test_no_guide_tells_a_terminal_to_run_a_kubectl_command_it_refuses():
+    import re
+
+    verb = re.compile(rf"kubectl`?\s+(?:-\S+\s+)*`?({_REFUSED_VERBS})\b")
+    says_so = re.compile(r"refus|cannot|not allowed|may not", re.IGNORECASE)
+    for where, line in _guide_lines():
+        if verb.search(line):
+            assert says_so.search(line), f"{where} runs a refused kubectl verb: {line}"
+
+
+def test_a_kubectl_read_a_terminal_may_not_make_is_marked_as_an_administrators():
+    import re
+
+    read = re.compile(rf"kubectl (?:get|describe) [^`]*\b({_UNREADABLE_KINDS})\b")
+    for where, line in _guide_lines():
+        if read.search(line):
+            assert "administrator" in line, (
+                f"{where} reads a kind a terminal cannot: {line}"
+            )
+
+
+def test_a_terminals_kubectl_is_given_no_namespace():
+    """The wrapper pins the project's namespace and refuses any other, so a guide passes none."""
+    for where, line in _guide_lines():
+        if "-n <project>" in line or "--namespace <project>" in line:
+            raise AssertionError(f"{where} names a namespace: {line}")
+    debug = (SKILLS / "platform" / "hops-kubectl-debug" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    # Services stopped being deletable from a terminal.
+    assert "permit deletion of pods, deployments," in debug
+    assert "ConfigMaps and services are readable but not deletable" in debug

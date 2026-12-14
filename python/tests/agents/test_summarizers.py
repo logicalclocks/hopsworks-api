@@ -342,6 +342,166 @@ class TestHopsworksSummarizer:
             _resolve_hopsworks_deployment("my-llm")
 
 
+class TestGatewaySummarizer:
+    """The workload's own model on the project's LLM gateway, with the workload's key."""
+
+    def _resolved(self, monkeypatch, served="default", family="openai/gpt-6-luna"):
+        import hopsworks_agents.protocol.summarizers as mod
+
+        seen = []
+
+        def resolve(model):
+            seen.append(model)
+            return "http://gateway/v1", "serving-key", model or served, family, True
+
+        monkeypatch.setattr(mod, "_resolve_gateway", resolve)
+        httpx = types.ModuleType("httpx")
+        httpx.AsyncClient = lambda **kw: ("httpx", kw)
+        monkeypatch.setitem(sys.modules, "httpx", httpx)
+        return seen
+
+    def test_calls_the_gateway_with_the_workloads_key_and_model(self, monkeypatch):
+        from hopsworks_agents.protocol.summarizers import gateway_summarizer
+
+        calls = _fake_openai(monkeypatch)
+        seen = self._resolved(monkeypatch)
+        summarize = gateway_summarizer()
+
+        assert asyncio.run(summarize(None, TURNS)) == "folded"
+        assert asyncio.run(summarize("s", TURNS)) == "folded"
+        assert seen == [None]  # resolved once
+        assert calls["client"] == {
+            "base_url": "http://gateway/v1",
+            "api_key": "hopsworks",
+            "default_headers": {"Authorization": "ApiKey serving-key"},
+            "http_client": ("httpx", {"verify": True}),
+            "timeout": 60.0,
+            "max_retries": 1,
+        }
+        assert calls["create"]["model"] == "default"
+
+    def test_the_model_is_resolved_again_after_the_gateway_refuses_it(
+        self, monkeypatch
+    ):
+        from hopsworks_agents.protocol.summarizers import gateway_summarizer
+
+        _fake_openai(monkeypatch)
+        fake = sys.modules["openai"]
+        seen = self._resolved(monkeypatch)
+        create = fake.AsyncOpenAI._create
+        failures = [400, 503]
+
+        class Refused(Exception):
+            def __init__(self, status_code):
+                self.status_code = status_code
+
+        async def refusing(self, **kwargs):
+            if failures:
+                raise Refused(failures.pop(0))
+            return await create(self, **kwargs)
+
+        monkeypatch.setattr(fake.AsyncOpenAI, "_create", refusing)
+        summarize = gateway_summarizer()
+
+        with pytest.raises(Refused):
+            asyncio.run(summarize(None, TURNS))
+        assert seen == [None]
+        # A bad request has the next summary resolve the model again.
+        with pytest.raises(Refused):
+            asyncio.run(summarize(None, TURNS))
+        assert seen == [None, None]
+        # A failure of the gateway itself keeps what was resolved.
+        assert asyncio.run(summarize(None, TURNS)) == "folded"
+        assert seen == [None, None]
+
+    def test_the_default_model_gets_the_parameters_of_the_model_it_stands_for(
+        self, monkeypatch
+    ):
+        from hopsworks_agents.protocol.summarizers import gateway_summarizer
+
+        calls = _fake_openai(monkeypatch)
+        self._resolved(monkeypatch)
+        asyncio.run(gateway_summarizer()(None, TURNS))
+        # gpt-6 rejects max_tokens, and would spend the budget reasoning.
+        assert calls["create"]["extra_body"] == {
+            "max_completion_tokens": 1024,
+            "reasoning_effort": "none",
+        }
+
+    def test_a_model_served_in_the_project_keeps_max_tokens(self, monkeypatch):
+        from hopsworks_agents.protocol.summarizers import gateway_summarizer
+
+        calls = _fake_openai(monkeypatch)
+        self._resolved(monkeypatch, served="llama31", family="llama31")
+        asyncio.run(gateway_summarizer()(None, TURNS))
+        assert calls["create"]["model"] == "llama31"
+        assert calls["create"]["extra_body"] == {"max_tokens": 1024}
+
+    def test_a_named_model_and_client_options_are_kept(self, monkeypatch):
+        from hopsworks_agents.protocol.summarizers import gateway_summarizer
+
+        calls = _fake_openai(monkeypatch)
+        seen = self._resolved(monkeypatch, family="openai/gpt-6.1-terra")
+        summarize = gateway_summarizer(
+            "openai/gpt-6.1-terra", default_headers={"X-Team": "ml"}, timeout=30
+        )
+        asyncio.run(summarize(None, TURNS))
+        assert seen == ["openai/gpt-6.1-terra"]
+        assert calls["create"]["model"] == "openai/gpt-6.1-terra"
+        assert calls["client"]["default_headers"] == {
+            "Authorization": "ApiKey serving-key",
+            "X-Team": "ml",
+        }
+        assert calls["client"]["timeout"] == 30
+
+    def test_resolution_reads_the_workloads_llm_and_the_projects_default(
+        self, monkeypatch
+    ):
+        from hopsworks_agents.protocol.summarizers import _resolve_gateway
+
+        workload = types.SimpleNamespace(base_url="http://gateway/v1", api_key="k")
+        serving = mock.MagicMock()
+        serving.get_workload_llm_client.return_value = (workload, "default")
+        serving.get_llm_models.return_value = {
+            "default_model": {"source": "EXTERNAL", "id": "openai/gpt-6-luna"}
+        }
+        hopsworks = types.ModuleType("hopsworks")
+        hopsworks.login = lambda: types.SimpleNamespace(
+            get_model_serving=lambda: serving
+        )
+        monkeypatch.setitem(sys.modules, "hopsworks", hopsworks)
+        from hopsworks_common import client
+
+        monkeypatch.setattr(
+            client, "_get_instance", lambda: types.SimpleNamespace(_verify=False)
+        )
+
+        assert _resolve_gateway(None) == (
+            "http://gateway/v1",
+            "k",
+            "default",
+            "openai/gpt-6-luna",
+            False,
+        )
+        # A named model is its own family, and the project's default is not looked up.
+        serving.get_llm_models.reset_mock()
+        assert _resolve_gateway("llama31")[2:4] == ("llama31", "llama31")
+        serving.get_llm_models.assert_not_called()
+
+    def test_missing_sdk_is_named(self, monkeypatch):
+        from hopsworks_agents.protocol.summarizers import gateway_summarizer
+
+        monkeypatch.setitem(sys.modules, "openai", None)
+        with pytest.raises(ImportError, match="pip install openai"):
+            gateway_summarizer()
+
+
+def test_the_gateway_summarizer_is_exported():
+    import hopsworks_agents.protocol as protocol
+
+    assert callable(protocol.gateway_summarizer)
+
+
 def test_all_three_summarizers_are_exported():
     import hopsworks_agents.protocol as protocol
 

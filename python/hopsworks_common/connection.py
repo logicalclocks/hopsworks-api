@@ -21,6 +21,7 @@ import logging
 import os
 import re
 import sys
+import threading
 import warnings
 import weakref
 from typing import TYPE_CHECKING
@@ -56,6 +57,8 @@ HOPSWORKS_HOSTNAME_VERIFICATION_DEFAULT = HOSTNAME_VERIFICATION_DEFAULT
 # Backwards compatibility alias
 CERT_FOLDER_DEFAULT = constants.CLIENT.CERT_FOLDER_DEFAULT
 PROJECT_ID = "HOPSWORKS_PROJECT_ID"
+# Re-entrant: loading reads the serving settings through the same entry point.
+_SERVING_DEFAULTS_LOCK = threading.RLock()
 PROJECT_NAME = "HOPSWORKS_PROJECT_NAME"
 
 
@@ -499,6 +502,11 @@ class Connection:
         ``client._load_serving_defaults``) rather than during login, so a caller
         that never deploys a model pays neither the requests nor the import.
         """
+        # Another thread's first use waits for the load instead of finding no istio client.
+        with _SERVING_DEFAULTS_LOCK:
+            self._load_serving_defaults_locked()
+
+    def _load_serving_defaults_locked(self) -> None:
         if (
             self._serving_defaults_loaded
             or self._serving_defaults_loading

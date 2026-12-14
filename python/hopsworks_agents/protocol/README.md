@@ -259,6 +259,14 @@ summarize=hopsworks_summarizer("my-llm")                    # an LLM deployment 
 summarize=hopsworks_summarizer("my-llm", "llama-3.1-8b")    # when it serves several
 ```
 
+`gateway_summarizer` needs no key either: it folds with the model the project's
+LLM gateway gives the workload, the one picked for the deployment or the
+project's default, which is the model an agent built on the gateway answers with:
+
+```python
+summarize=gateway_summarizer()                              # the workload's own model on the LLM gateway
+```
+
 Anything else is just a function with that shape.
 
 ### Writing durable memory from your own code

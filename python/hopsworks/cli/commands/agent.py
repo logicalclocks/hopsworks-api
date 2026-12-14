@@ -83,6 +83,7 @@ def agent_info(ctx: click.Context, name: str) -> None:
         ["API protocol", getattr(agent, "api_protocol", "-")],
         ["Framework", _predictor_attr(agent, "agent_framework", None) or "-"],
         ["Chat contract", _chat_protocol(agent) or "auto-detect"],
+        ["LLM", _llm_label(_predictor_attr(agent, "llm", None))],
         ["Description", getattr(agent, "description", "-") or "-"],
         ["Status", _deployment_status(agent)],
     ]
@@ -139,6 +140,16 @@ def agent_info(ctx: click.Context, name: str) -> None:
     "(the cluster must allow it); a new agent's card needs one when omitted, an "
     "existing agent keeps its setting.",
 )
+@click.option(
+    "--llm",
+    metavar="default|SOURCE:ID",
+    callback=lambda _ctx, _param, value: _llm_pick(value),
+    help="The model of the project's LLM gateway the agent's code gets in "
+    "HOPSWORKS_LLM_MODEL: 'default' for the project default model, or SOURCE:ID "
+    "of a model ModelServing.get_llm_models() lists (PROJECT:<deployment>, "
+    "SHARED:<project>/<deployment>, EXTERNAL:<provider>/<model>). When omitted, a "
+    "new agent follows the project default and an existing agent keeps its model.",
+)
 @click.pass_context
 def agent_create(
     ctx: click.Context,
@@ -152,6 +163,7 @@ def agent_create(
     framework: str | None,
     chat_contract: str | None,
     public_card: bool | None,
+    llm: dict[str, str] | None,
 ) -> None:
     """Create (or update) an agent from a local script or package.
 
@@ -172,6 +184,7 @@ def agent_create(
         framework: Agent framework.
         chat_contract: Chat contract protocol.
         public_card: Whether the Agent Card is readable without a credential.
+        llm: The LLM gateway model, as `--llm` parsed it.
     """
     ms = _get_model_serving(ctx)
     try:
@@ -186,6 +199,7 @@ def agent_create(
             framework=framework,
             chat_config=chat_contract,
             public_card=public_card,
+            llm=llm,
         )
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Agent create failed: {exc}") from exc
@@ -655,6 +669,30 @@ def _is_agent(d: Any) -> bool:
     return getattr(d, "model_name", None) in (None, "")
 
 
+LLM_SOURCES = ("PROJECT", "SHARED", "EXTERNAL")
+
+
+def _llm_pick(value: str | None) -> dict[str, str] | None:
+    """`--llm` as the SDK's pick: `default`, or `SOURCE:ID` split at the first colon."""
+    if value is None:
+        return None
+    if value.strip().lower() == "default":
+        return {"source": "DEFAULT"}
+    source, colon, model_id = value.partition(":")
+    if not colon or source.strip().upper() not in LLM_SOURCES or not model_id.strip():
+        raise click.BadParameter(
+            f"default, or SOURCE:ID with SOURCE one of {', '.join(LLM_SOURCES)}",
+            param_hint="--llm",
+        )
+    return {"source": source.strip().upper(), "id": model_id.strip()}
+
+
+def _llm_label(pick: Any) -> str:
+    if not isinstance(pick, dict) or not pick.get("source"):
+        return "project default"
+    return f"{pick['source']}:{pick.get('id', '')}"
+
+
 def _predictor_attr(d: Any, attr: str, default: Any) -> Any:
     predictor = getattr(d, "predictor", None)
     return getattr(predictor, attr, default) if predictor is not None else default
@@ -723,6 +761,7 @@ def _agent_to_dict(d: Any) -> dict[str, Any]:
         "agent_framework": _predictor_attr(d, "agent_framework", None),
         "chat_config": _predictor_attr(d, "chat_config", None),
         "a2a_public_card": _predictor_attr(d, "a2a_public_card", None),
+        "llm": _predictor_attr(d, "llm", None),
         "description": getattr(d, "description", None),
         "status": _deployment_status(d),
     }

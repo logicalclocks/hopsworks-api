@@ -19,6 +19,7 @@ import contextlib
 import copy
 import decimal
 import json
+import sys
 from types import SimpleNamespace
 from unittest import mock
 
@@ -36,7 +37,7 @@ from hsfs.core import (
     seeded_split,
     training_snapshot,
 )
-from hsfs.core.delta_engine import DeltaEngine
+from hsfs.core.delta_engine import DeltaEngine, _CommitFileGone
 from hsfs.core.hudi_engine import HudiEngine
 from hsfs.core.iceberg_engine import IcebergEngine
 from hsfs.engine import python
@@ -50,9 +51,23 @@ POINTS = [0.9556875052487779, 0.3793422111840947, 0.9239813505415284]
 
 REMOVED = "Its history was removed by vacuum, log cleanup or snapshot expiry."
 
+lists_a_local_directory = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Hadoop lists a local directory through a native library the Windows runner lacks",
+)
+
 
 def _fg(fmt="DELTA"):
     return SimpleNamespace(name="sales", version=2, time_travel_format=fmt)
+
+
+def _snapshot(snapshot_id, parent_id, operation, committed_at):
+    return {
+        "snapshot_id": snapshot_id,
+        "parent_id": parent_id,
+        "operation": operation,
+        "committed_at": committed_at,
+    }
 
 
 def _pinned_alias(version, end=1000, alias="fg0"):
@@ -88,6 +103,21 @@ class TestMissingSnapshotError:
         )
         assert str(error).endswith(
             "Create a new training dataset version to read the current data."
+        )
+
+    def test_for_a_new_training_dataset_says_to_write_to_the_feature_group(self):
+        fv = SimpleNamespace(name="fraud", version=1)
+        error = training_snapshot._for_training_dataset(
+            training_snapshot._missing(_fg(), 7, 0), fv, 3, new_version=True
+        )
+        assert str(error).startswith(
+            "Training dataset version 3 of feature view fraud version 1 cannot be"
+            " created. Feature group sales version 2"
+        )
+        assert "Create a new training dataset version" not in str(error)
+        assert str(error).endswith(
+            "so creating another fails alike until the feature group's next write records"
+            " a commit."
         )
 
     def test_is_read_out_of_a_query_service_error(self):
@@ -147,9 +177,19 @@ class TestPinnedSparkReads:
                 _pinned_alias(7), location="loc", read_options={"timestampAsOf": "x"}
             )
 
+    def test_delta_refuses_a_snapshot_option_in_any_case(self, mocker):
+        # Delta strips the prefix in any case and Spark reads the name in any case, so either would replace the pinned version
+        mocker.patch("hopsworks_common.client._get_instance")
+        engine = DeltaEngine(1, "fs", _fg(), mock.Mock(), None)
+        for name in ("DELTA.versionAsOf", "delta.VERSIONASOF", "versionasof"):
+            with pytest.raises(FeatureStoreException, match=name):
+                engine._setup_delta_read_opts(
+                    _pinned_alias(7), location="loc", read_options={name: 3}
+                )
+
     def test_delta_version_gone_from_the_log_is_a_missing_snapshot(self, mocker):
         mocker.patch("hopsworks_common.client._get_instance")
-        spark = mock.Mock()
+        spark, _ = self._spark_with_log([20, 31], [])
         spark.read.format.return_value.options.return_value.load.side_effect = (
             Exception(
                 "VersionNotFoundException: Cannot time travel Delta table to version 7."
@@ -257,6 +297,399 @@ class TestPinnedSparkReads:
 
         assert removed == [f"{tmp_path}/date=1/part-0.parquet"]
 
+    @staticmethod
+    def _write_commits(tmp_path, commits):
+        log = tmp_path / "_delta_log"
+        log.mkdir()
+        for version, actions in commits.items():
+            (log / f"{version:020d}.json").write_text(
+                "\n".join(
+                    action if isinstance(action, str) else json.dumps(action)
+                    for action in actions
+                )
+            )
+
+    @staticmethod
+    def _later(tmp_path, version):
+        """What `_versions_after` lists for the log `_write_commits` wrote."""
+        return sorted(
+            int(file.name[:20])
+            for file in (tmp_path / "_delta_log").glob("*.json")
+            if int(file.name[:20]) > version
+        )
+
+    OPTIMIZE = [
+        {"commitInfo": {"operation": "OPTIMIZE"}},
+        {"remove": {"path": "part-0.parquet", "dataChange": False}},
+        {"remove": {"path": "part-1.parquet", "dataChange": False}},
+        {"add": {"path": "part-2.parquet", "dataChange": False}},
+    ]
+    VACUUM_START = [{"commitInfo": {"operation": "VACUUM START"}}]
+    VACUUM_END = [{"commitInfo": {"operation": "VACUUM END"}}]
+    WRITE = [
+        {"commitInfo": {"operation": "WRITE"}},
+        {"add": {"path": "part-3.parquet", "dataChange": True}},
+    ]
+
+    def test_delta_reads_the_last_version_of_the_maintenance_after_the_pin(
+        self, mocker, tmp_path
+    ):
+        mocker.patch("hopsworks_common.client._get_instance")
+        self._write_commits(
+            tmp_path,
+            {
+                7: self.WRITE,
+                8: self.OPTIMIZE,
+                9: self.VACUUM_START,
+                10: self.VACUUM_END,
+                11: self.WRITE,
+                12: self.OPTIMIZE,
+            },
+        )
+        engine = DeltaEngine(
+            1, "fs", _fg(), util.get_or_create_local_spark_session(), None
+        )
+
+        for pinned, read in ((7, 10), (10, 10), (11, 12)):
+            later = self._later(tmp_path, pinned)
+            assert engine._equivalent_version(str(tmp_path), pinned, later) == read
+
+    @lists_a_local_directory
+    def test_delta_lists_the_log_when_not_given_a_listing(self, mocker, tmp_path):
+        mocker.patch("hopsworks_common.client._get_instance")
+        self._write_commits(tmp_path, {8: self.OPTIMIZE, 9: self.WRITE})
+        engine = DeltaEngine(
+            1, "fs", _fg(), util.get_or_create_local_spark_session(), None
+        )
+
+        assert engine._equivalent_version(str(tmp_path), 7) == 8
+
+    def test_delta_follows_maintenance_past_one_batch_of_commit_files(
+        self, mocker, tmp_path
+    ):
+        mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch.object(DeltaEngine, "_DELTA_EQUIVALENT_BATCH", 2)
+        self._write_commits(tmp_path, dict.fromkeys(range(8, 13), self.VACUUM_START))
+        engine = DeltaEngine(
+            1, "fs", _fg(), util.get_or_create_local_spark_session(), None
+        )
+
+        later = self._later(tmp_path, 7)
+        assert engine._equivalent_version(str(tmp_path), 7, later) == 12
+
+    def test_delta_follows_no_more_commits_than_its_cap(self, mocker, tmp_path):
+        mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch.object(DeltaEngine, "_DELTA_EQUIVALENT_MAX", 3)
+        self._write_commits(tmp_path, dict.fromkeys(range(8, 13), self.VACUUM_START))
+        engine = DeltaEngine(
+            1, "fs", _fg(), util.get_or_create_local_spark_session(), None
+        )
+
+        later = self._later(tmp_path, 7)
+        assert engine._equivalent_version(str(tmp_path), 7, later) == 10
+
+    def test_delta_stays_at_the_pin_when_a_listed_commit_file_is_gone(
+        self, mocker, tmp_path
+    ):
+        mocker.patch("hopsworks_common.client._get_instance")
+        self._write_commits(tmp_path, {8: self.OPTIMIZE})
+        engine = DeltaEngine(
+            1, "fs", _fg(), util.get_or_create_local_spark_session(), None
+        )
+
+        # version 9 was listed, and log cleanup removed its file before it was read
+        with pytest.raises(_CommitFileGone):
+            engine._equivalent_version(str(tmp_path), 7, later=[8, 9])
+
+    def test_delta_lists_the_log_again_when_a_listed_commit_file_is_gone(
+        self, mocker, tmp_path
+    ):
+        mocker.patch("hopsworks_common.client._get_instance")
+        self._write_commits(tmp_path, {8: self.OPTIMIZE})
+        engine = DeltaEngine(
+            1, "fs", _fg(), util.get_or_create_local_spark_session(), None
+        )
+        mocker.patch.object(engine, "_versions_after", side_effect=[[8, 9], [8]])
+
+        assert engine._resolve_pinned_version(str(tmp_path), 7) == (8, [8])
+
+    def test_delta_reads_the_pin_when_listed_commit_files_keep_going(self, mocker):
+        mocker.patch("hopsworks_common.client._get_instance")
+        engine = DeltaEngine(1, "fs", _fg(), mock.Mock(), None)
+        mocker.patch.object(engine, "_versions_after", side_effect=[[8], [8], [9]])
+        mocker.patch.object(engine, "_equivalent_version", side_effect=_CommitFileGone)
+
+        assert engine._resolve_pinned_version("loc", 7) == (7, [9])
+
+    @pytest.mark.parametrize("later", [[], [9, 10]])
+    def test_delta_stays_at_a_pin_no_commit_follows(self, mocker, later):
+        mocker.patch("hopsworks_common.client._get_instance")
+        spark = mock.Mock()
+        engine = DeltaEngine(1, "fs", _fg(), spark, None)
+
+        # an empty listing is a pin that is the latest version, or one newer than the log
+        assert engine._equivalent_version("loc", 7, later) == 7
+        spark.read.text.assert_not_called()
+
+    def test_delta_follows_maintenance_without_the_commit_file_of_the_pin(
+        self, mocker, tmp_path
+    ):
+        mocker.patch("hopsworks_common.client._get_instance")
+        self._write_commits(tmp_path, {8: self.OPTIMIZE})
+        engine = DeltaEngine(
+            1, "fs", _fg(), util.get_or_create_local_spark_session(), None
+        )
+
+        later = self._later(tmp_path, 7)
+        assert engine._equivalent_version(str(tmp_path), 7, later) == 8
+
+    @pytest.mark.parametrize(
+        "actions",
+        [
+            [{"add": {"path": "p", "dataChange": True}}],
+            [{"remove": {"path": "p", "dataChange": True}}],
+            [{"add": {"path": "p"}}],
+            [{"add": {"path": "p", "dataChange": False}}, {"metaData": {"id": "x"}}],
+            [{"protocol": {"minReaderVersion": 3}}],
+            [{"cdc": {"path": "p", "dataChange": False}}],
+            [{"anActionOfALaterProtocol": {}}],
+            # a line holds one action: no writer produces these
+            [{"txn": {"appId": "a"}, "add": {"path": "p", "dataChange": True}}],
+            [{"txn": {"appId": "a"}, "anActionOfALaterProtocol": {}}],
+            [
+                {
+                    "remove": {"path": "p", "dataChange": False},
+                    "add": {"path": "q", "dataChange": False},
+                }
+            ],
+            [{}],
+            ["not json"],
+            [[]],
+            # the flag has to be the JSON value false
+            [{"add": {"path": "p", "dataChange": "false"}}],
+            [{"add": {"path": "p", "dataChange": None}}],
+            [{"add": {"path": "p", "dataChange": 0}}],
+            [{"add": {"path": "p", "dataChange": {}}}],
+            ['{"add":{"path":"p","dataChange":false,"dataChange":true}}'],
+            # and an action an object
+            [{"add": '{"path":"p","dataChange":false}'}],
+            [{"commitInfo": None}],
+            [{"txn": 5}],
+            [
+                {
+                    "remove": {
+                        "path": "p",
+                        "dataChange": False,
+                        "deletionVector": {"storageType": "u"},
+                    }
+                }
+            ],
+        ],
+    )
+    def test_delta_stays_at_the_pin_when_the_next_commit_may_change_a_read(
+        self, mocker, tmp_path, actions
+    ):
+        mocker.patch("hopsworks_common.client._get_instance")
+        self._write_commits(
+            tmp_path, {8: [{"commitInfo": {}}, "", *actions], 9: self.VACUUM_END}
+        )
+        engine = DeltaEngine(
+            1, "fs", _fg(), util.get_or_create_local_spark_session(), None
+        )
+
+        later = self._later(tmp_path, 7)
+        assert engine._equivalent_version(str(tmp_path), 7, later) == 7
+
+    def test_delta_follows_a_commit_with_domain_metadata_and_a_transaction_id(
+        self, mocker, tmp_path
+    ):
+        mocker.patch("hopsworks_common.client._get_instance")
+        self._write_commits(
+            tmp_path,
+            {
+                8: [
+                    *self.OPTIMIZE,
+                    {"domainMetadata": {"domain": "delta.clustering"}},
+                    {"txn": {"appId": "a", "version": 1}},
+                ]
+            },
+        )
+        engine = DeltaEngine(
+            1, "fs", _fg(), util.get_or_create_local_spark_session(), None
+        )
+
+        later = self._later(tmp_path, 7)
+        assert engine._equivalent_version(str(tmp_path), 7, later) == 8
+
+    def test_delta_stays_at_the_pin_when_the_next_commit_file_is_gone(
+        self, mocker, tmp_path
+    ):
+        mocker.patch("hopsworks_common.client._get_instance")
+        self._write_commits(tmp_path, {9: self.OPTIMIZE})
+        engine = DeltaEngine(
+            1, "fs", _fg(), util.get_or_create_local_spark_session(), None
+        )
+
+        later = self._later(tmp_path, 7)
+        assert engine._equivalent_version(str(tmp_path), 7, later) == 7
+
+    def test_delta_stays_at_the_pin_without_a_table(self, mocker):
+        mocker.patch("hopsworks_common.client._get_instance")
+        spark, fs = self._spark_with_log([], [])
+        fs.exists.return_value = False
+        engine = DeltaEngine(1, "fs", _fg(), spark, None)
+
+        assert engine._equivalent_version("loc", 7) == 7
+        fs.listStatus.assert_not_called()
+
+    @lists_a_local_directory
+    def test_delta_follows_maintenance_on_a_session_without_a_jvm(
+        self, mocker, tmp_path
+    ):
+        mocker.patch("hopsworks_common.client._get_instance")
+        self._write_commits(tmp_path, {8: self.OPTIMIZE, 9: self.WRITE})
+        # Spark Connect has no JVM to list the log with, only the reader
+        spark = util.get_or_create_local_spark_session()
+        engine = DeltaEngine(1, "fs", _fg(), spark, None)
+        engine._spark_session = SimpleNamespace(read=spark.read)
+
+        assert engine._equivalent_version(str(tmp_path), 7) == 8
+        assert engine._equivalent_version(str(tmp_path / "absent"), 7) == 7
+
+    def test_delta_incremental_read_keeps_its_recorded_version(self, mocker):
+        mocker.patch("hopsworks_common.client._get_instance")
+        fg = mock.MagicMock()
+        fg.name, fg.version, fg.time_travel_format = "sales", 2, "DELTA"
+        engine = DeltaEngine(1, "fs", fg, mock.Mock(), None)
+        equivalent = mocker.patch.object(engine, "_equivalent_version")
+        mocker.patch.object(engine, "_check_pinned_files")
+        alias = _pinned_alias(7)
+        alias.left_feature_group_start_timestamp = 500
+
+        engine._register_temporary_table(alias)
+
+        equivalent.assert_not_called()
+
+    def test_delta_opens_the_version_with_the_same_rows_and_checks_its_files(
+        self, mocker
+    ):
+        mocker.patch("hopsworks_common.client._get_instance")
+        spark = mock.Mock()
+        fg = mock.MagicMock()
+        fg.name, fg.version, fg.time_travel_format = "sales", 2, "DELTA"
+        fg.prepare_spark_location.return_value = "loc"
+        engine = DeltaEngine(1, "fs", fg, spark, None)
+        mocker.patch.object(
+            engine, "_resolve_pinned_version", return_value=(10, [8, 9, 10, 11])
+        )
+        check = mocker.patch.object(engine, "_check_pinned_files")
+
+        engine._register_temporary_table(_pinned_alias(7))
+
+        spark.read.format.return_value.options.assert_called_once_with(versionAsOf=10)
+        check.assert_called_once_with(
+            "loc", 10, 1000, pinned_version=7, later=[8, 9, 10, 11]
+        )
+
+    @pytest.mark.parametrize("fails", ["load", "createOrReplaceTempView"])
+    def test_delta_version_read_that_cannot_be_opened_names_the_recorded_version(
+        self, mocker, fails
+    ):
+        mocker.patch("hopsworks_common.client._get_instance")
+        spark = mock.Mock()
+        opened = spark.read.format.return_value.options.return_value.load
+        # a classic session fails at the load, a Spark Connect session when the view is registered
+        failing = opened if fails == "load" else getattr(opened.return_value, fails)
+        failing.side_effect = Exception(
+            "VersionNotFoundException: Cannot time travel Delta table to version 10."
+        )
+        fg = mock.MagicMock()
+        fg.name, fg.version, fg.time_travel_format = "sales", 2, "DELTA"
+        engine = DeltaEngine(1, "fs", fg, spark, None)
+        mocker.patch.object(engine, "_resolve_pinned_version", return_value=(10, [8]))
+        mocker.patch.object(engine, "_check_pinned_files")
+
+        with pytest.raises(
+            training_snapshot.MissingSnapshotError, match="Delta version 7,"
+        ):
+            engine._register_temporary_table(_pinned_alias(7))
+
+    def test_delta_refuses_conflicting_read_options_before_reading_the_log(
+        self, mocker
+    ):
+        mocker.patch("hopsworks_common.client._get_instance")
+        fg = mock.MagicMock()
+        fg.name, fg.version, fg.time_travel_format = "sales", 2, "DELTA"
+        engine = DeltaEngine(1, "fs", fg, mock.Mock(), None)
+        listed = mocker.patch.object(engine, "_versions_after")
+
+        # Spark would take either spelling as the version to open
+        for option in ("versionAsOf", "delta.VERSIONASOF"):
+            with pytest.raises(FeatureStoreException, match="another snapshot"):
+                engine._register_temporary_table(
+                    _pinned_alias(7), read_options={option: 12}
+                )
+        listed.assert_not_called()
+
+    def test_delta_checks_the_files_removed_after_the_version_read(self, mocker):
+        mocker.patch("hopsworks_common.client._get_instance")
+        spark, fs = self._spark_with_log([], [])
+        # the one listing left is the directory's
+        fs.listStatus.side_effect = None
+        fs.listStatus.return_value = [
+            mock.Mock(**{"getPath.return_value.getName.return_value": "part-0.parquet"})
+        ]
+        engine = DeltaEngine(1, "fs", _fg(), spark, None)
+        removed = mocker.patch.object(
+            engine, "_files_removed_after", return_value=["/t/part-0.parquet"]
+        )
+
+        engine._check_pinned_files(
+            "loc", 10, 1000, pinned_version=7, later=[8, 9, 10, 11]
+        )
+
+        assert removed.call_args.args[2] == [11]
+        # the directory only: the log was listed by the caller
+        assert fs.listStatus.call_count == 1
+
+    def test_delta_listing_failure_on_a_session_without_a_jvm_is_raised(self, mocker):
+        from pyspark.errors import AnalysisException
+
+        class _Failure(AnalysisException):
+            def __init__(self, condition, message):
+                super().__init__(message)
+                self._condition = condition
+
+            def getCondition(self):
+                return self._condition
+
+        mocker.patch("hopsworks_common.client._get_instance")
+        spark = mock.Mock(_jvm=None, _jsc=None)
+        load = spark.read.format.return_value.option.return_value.load
+        engine = DeltaEngine(1, "fs", _fg(), spark, None)
+
+        load.side_effect = _Failure("PATH_NOT_FOUND", "Path does not exist: loc")
+        assert engine._versions_after("loc", 7) == []
+        # the condition decides, not a path that happens to spell it
+        load.side_effect = _Failure("ACCESS_DENIED", "No access to /PATH_NOT_FOUND")
+        with pytest.raises(AnalysisException):
+            engine._versions_after("loc", 7)
+
+    def test_delta_vacuumed_files_name_the_recorded_version(self, mocker):
+        mocker.patch("hopsworks_common.client._get_instance")
+        spark, _ = self._spark_with_log([10, 11], ["part-1.parquet"])
+        engine = DeltaEngine(1, "fs", _fg(), spark, None)
+        mocker.patch.object(
+            engine,
+            "_files_removed_after",
+            return_value=["/t/part-0.parquet", "/t/part-1.parquet"],
+        )
+
+        with pytest.raises(
+            training_snapshot.MissingSnapshotError, match="Delta version 7,"
+        ):
+            engine._check_pinned_files("loc", 10, 1000, pinned_version=7)
+
     def test_iceberg_opens_the_pinned_snapshot(self, mocker):
         engine = IcebergEngine(
             feature_store_id=1,
@@ -265,12 +698,92 @@ class TestPinnedSparkReads:
             spark_session=mock.Mock(),
             spark_context=None,
         )
-        read_snapshots = mocker.patch.object(engine, "_read_snapshots")
+        mocker.patch.object(engine, "_read_snapshots", return_value=[])
 
         options = engine._setup_iceberg_read_opts(_pinned_alias(123), "loc")
 
         assert options == {"versionAsOf": "123"}
-        read_snapshots.assert_not_called()
+
+    def test_iceberg_refuses_read_options_that_move_the_snapshot_in_any_case(
+        self, mocker
+    ):
+        engine = IcebergEngine(
+            feature_store_id=1,
+            feature_store_name="fs",
+            feature_group=_fg("ICEBERG"),
+            spark_session=mock.Mock(),
+            spark_context=None,
+        )
+        mocker.patch.object(engine, "_read_snapshots", return_value=[])
+        option = next(iter(IcebergEngine.PINNED_CONFLICTING_OPTIONS)).upper()
+
+        with pytest.raises(FeatureStoreException, match="another snapshot"):
+            engine._setup_iceberg_read_opts(
+                _pinned_alias(123), "loc", read_options={option: 1}
+            )
+
+    def test_iceberg_resolves_the_compaction_through_the_catalog(self, mocker):
+        engine = IcebergEngine(
+            feature_store_id=1,
+            feature_store_name="fs",
+            feature_group=_fg("ICEBERG"),
+            spark_session=mock.Mock(),
+            spark_context=None,
+        )
+        read_snapshots = mocker.patch.object(
+            engine, "_read_snapshots", return_value=[_snapshot(124, 123, "replace", 2)]
+        )
+
+        options = engine._setup_iceberg_read_opts(_pinned_alias(123), "glue.db.t")
+
+        assert options == {"versionAsOf": "124"}
+        read_snapshots.assert_called_once_with("glue.db.t")
+
+    def test_iceberg_opens_the_compaction_of_the_pinned_snapshot(self, mocker):
+        engine = IcebergEngine(
+            feature_store_id=1,
+            feature_store_name="fs",
+            feature_group=_fg("ICEBERG"),
+            spark_session=mock.Mock(),
+            spark_context=None,
+        )
+        # snapshot 123 has expired: only its compaction is left
+        mocker.patch.object(
+            engine, "_read_snapshots", return_value=[_snapshot(124, 123, "replace", 2)]
+        )
+
+        options = engine._setup_iceberg_read_opts(_pinned_alias(123), "loc")
+
+        assert options == {"versionAsOf": "124"}
+
+    @pytest.mark.parametrize(
+        "snapshots, expected",
+        [
+            ([], 1),
+            ([_snapshot(1, None, "append", 1)], 1),
+            ([_snapshot(1, None, "append", 1), _snapshot(2, 1, "replace", 2)], 2),
+            (
+                [
+                    _snapshot(2, 1, "replace", 2),
+                    _snapshot(3, 2, "replace", 3),
+                    _snapshot(4, 3, "append", 4),
+                    _snapshot(5, 4, "replace", 5),
+                ],
+                3,
+            ),
+            ([_snapshot(2, 1, "append", 2), _snapshot(3, 2, "replace", 3)], 1),
+            ([_snapshot(2, 1, "overwrite", 2)], 1),
+            ([_snapshot(2, 1, "delete", 2)], 1),
+            # two compactions of one snapshot, as after a rollback: the newer one
+            ([_snapshot(2, 1, "replace", 2), _snapshot(3, 1, "replace", 3)], 3),
+            # a parent cycle, which a table should never hold, ends the walk
+            ([_snapshot(2, 1, "replace", 2), _snapshot(1, 2, "replace", 3)], 1),
+        ],
+    )
+    def test_iceberg_follows_only_compactions_of_the_pinned_snapshot(
+        self, snapshots, expected
+    ):
+        assert IcebergEngine._equivalent_snapshot(snapshots, 1) == expected
 
     def test_iceberg_expired_snapshot_is_a_missing_snapshot(self, mocker):
         spark = mock.Mock()
@@ -287,6 +800,7 @@ class TestPinnedSparkReads:
             spark_context=None,
         )
         mocker.patch.object(engine, "_glue_catalog", return_value=None)
+        mocker.patch.object(engine, "_read_snapshots", return_value=[])
 
         with pytest.raises(
             training_snapshot.MissingSnapshotError, match="Iceberg snapshot 123"
@@ -309,6 +823,7 @@ class TestPinnedSparkReads:
         )
         mocker.patch.object(engine, "_glue_catalog", return_value=mock.Mock())
         mocker.patch.object(engine, "_prepare_glue_session", return_value="glue.db.t")
+        mocker.patch.object(engine, "_read_snapshots", return_value=[])
 
         with pytest.raises(
             training_snapshot.MissingSnapshotError, match="Iceberg snapshot 123"
@@ -484,10 +999,76 @@ class TestTrainingReadFlag:
 
         with pytest.raises(
             training_snapshot.MissingSnapshotError,
-            match="^Training dataset version 3 of feature view fraud version 1",
+            match="^Training dataset version 3 of feature view fraud version 1"
+            " cannot be re-created exactly",
         ):
             fv_engine._compute_training_dataset(
                 feature_view_obj=fv, user_write_options={}, training_dataset_obj=td
+            )
+
+    def test_a_removed_snapshot_stops_a_new_training_dataset_from_being_created(
+        self, mocker
+    ):
+        mocker.patch("hsfs.core.feature_view_api.FeatureViewApi")
+        mocker.patch("hsfs.engine._get_type", return_value="python")
+        engine_instance = mocker.patch("hsfs.engine._get_instance").return_value
+        engine_instance._write_training_dataset.side_effect = (
+            training_snapshot._missing(_fg(), 7, 0)
+        )
+        mocker.patch("hsfs.core.feature_view_engine.FeatureViewEngine._get_batch_query")
+        mocker.patch("hsfs.core.feature_view_engine.FeatureViewEngine._set_event_time")
+        fv_engine = feature_view_engine.FeatureViewEngine(feature_store_id=99)
+        td = mock.MagicMock()
+        td.version = 3
+        mocker.patch.object(fv_engine, "_create_training_data_metadata")
+        fv = SimpleNamespace(name="fraud", version=1)
+
+        with pytest.raises(
+            training_snapshot.MissingSnapshotError,
+            match="^Training dataset version 3 of feature view fraud version 1"
+            " cannot be created",
+        ):
+            fv_engine._create_training_dataset(fv, td, {})
+
+    @pytest.mark.parametrize(
+        "version, outcome", [(None, "cannot be created"), (3, "cannot be re-created")]
+    )
+    def test_a_removed_snapshot_stops_a_training_data_read(
+        self, mocker, version, outcome
+    ):
+        mocker.patch("hsfs.core.feature_view_api.FeatureViewApi")
+        mocker.patch("hsfs.engine._get_type", return_value="python")
+        engine_instance = mocker.patch("hsfs.engine._get_instance").return_value
+        engine_instance._get_training_data.side_effect = training_snapshot._missing(
+            _fg(), 7, 0
+        )
+        for helper in (
+            "_get_batch_query",
+            "_set_event_time",
+            "_check_feature_group_accessibility",
+            "_training_spine",
+            "_check_spine_matches",
+        ):
+            mocker.patch(
+                f"hsfs.core.feature_view_engine.FeatureViewEngine.{helper}",
+                return_value=None,
+            )
+        fv_engine = feature_view_engine.FeatureViewEngine(feature_store_id=99)
+        td = mock.MagicMock()
+        td.version, td.splits, td.coalesce = 3, [], False
+        td.training_dataset_type = td.IN_MEMORY
+        mocker.patch.object(
+            fv_engine, "_create_training_data_metadata", return_value=td
+        )
+        mocker.patch.object(
+            fv_engine, "_get_training_dataset_metadata", return_value=td
+        )
+        fv = mock.MagicMock()
+        fv.name, fv.version = "fraud", 1
+
+        with pytest.raises(training_snapshot.MissingSnapshotError, match=outcome):
+            fv_engine._get_training_data(
+                fv, training_dataset_obj=td, training_dataset_version=version
             )
 
     def test_a_backend_that_does_not_report_it_is_not_reproducible(self):

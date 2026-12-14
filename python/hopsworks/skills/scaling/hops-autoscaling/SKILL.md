@@ -25,7 +25,8 @@ d = project.get_model_serving().get_deployment("<name>")
 d.predictor.scaling_configuration.describe()      # what the backend stored, defaults filled in
 d.get_state().available_predictor_instances       # the live replica count, polled while load runs
 ```
-Inside a terminal with cluster access, **hops-kubectl-debug** shows the autoscaler objects in the project namespace: `kubectl get scaledobject,hpa -n <namespace>` (KEDA's `<name>-predictor` ScaledObject and its `keda-hpa-<name>-predictor` HPA, or KServe's own HPA).
+In a Hopsworks terminal, **hops-kubectl-debug** shows the replicas themselves, `kubectl get pods | grep <name>-predictor` and `kubectl top pods`, but not the autoscaler objects, which a terminal's `kubectl` may not read.
+A cluster administrator, with `kubectl` on the cluster, sees them with `kubectl get scaledobject,hpa -n <namespace>` (KEDA's `<name>-predictor` ScaledObject and its `keda-hpa-<name>-predictor` HPA, or KServe's own HPA).
 
 ## Ask the user (only when state is ambiguous)
 - **Idle most of the time?** Then a minimum of 0 (scale to zero when idle) saves the GPU or the cores, at the price of a cold start on the first request; an LLM reloads its weights on every wake.
@@ -84,7 +85,7 @@ d.save()
 ## Toolset
 - **CLI:** `hops deployment create ... --knative|--standard` picks the mode; `hops deployment info|status <name>`; the scaling fields themselves are set through the SDK.
 - **SDK:** `hsml.scaling_config.PredictorScalingConfig` / `TransformerScalingConfig`, `ScaleMetric`, `Autoscaler`; `deployment.predictor.scaling_configuration` (read back, edit, `deployment.save()`); `deployment.get_state()`.
-- **Cluster:** `kubectl get scaledobject,hpa -n <namespace>` and the Grafana dashboards, through **hops-kubectl-debug** and the deployment page.
+- **Cluster:** the replica pods through **hops-kubectl-debug** (`kubectl get pods`, `kubectl top pods`) and the Grafana dashboards from the deployment page; `kubectl get scaledobject,hpa -n <namespace>` is for a cluster administrator, since a Hopsworks terminal cannot read autoscaler objects.
 
 ## Next steps
 - Deploy the model this scales: **hops-online-inference**; the agent: **hops-agent-deployment**.

@@ -210,8 +210,8 @@
   }
 }
 
-/* The agent's description under the title: one short line, so the customer box
-   and the buttons beside it keep their room. */
+/* The agent's description under the title: one short line, so the events button
+   beside it keeps its room. */
 .hw-identity h1 {
   white-space: nowrap;
 }
