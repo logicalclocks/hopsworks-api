@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
-    <title>Coverage for python/hsfs/core/feature_group_engine.py: 84%</title>
+    <title>Coverage for python/hsfs/core/feature_group_engine.py: 86%</title>
     <link rel="icon" sizes="32x32" href="favicon_32_cb_c827f16f.png">
     <link rel="stylesheet" href="style_cb_4667309f.css" type="text/css">
     <script src="coverage_html_cb_54cfdca1.js" defer></script>
@@ -12,7 +12,7 @@
     <div class="content">
         <h1>
             <span class="text">Coverage for </span><b>python<span class="sep">/</span>hsfs<span class="sep">/</span>core<span class="sep">/</span>feature_group_engine.py</b>:
-            <span class="pc_cov">84%</span>
+            <span class="pc_cov">86%</span>
         </h1>
         <aside id="help_panel_wrapper">
             <input id="help_panel_state" type="checkbox">
@@ -55,8 +55,8 @@
         </aside>
         <h2>
             <span class="text">402 statements &nbsp;</span>
-            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">336<span class="text"> run</span></button>
-            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">66<span class="text"> missing</span></button>
+            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">344<span class="text"> run</span></button>
+            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">58<span class="text"> missing</span></button>
             <button type="button" class="exc show_exc button_toggle_exc" value="exc" data-shortcut="x" title="Toggle lines excluded">6<span class="text"> excluded</span></button>
         </h2>
         <p class="text">
@@ -65,7 +65,7 @@
             <a id="nextFileLink" class="nav" href="z_8e412babf0efab20_feature_log_commit_job_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.18.0">coverage.py v7.18.0</a>,
-            created at 2026-12-14 17:19 +0000
+            created at 2026-12-14 17:52 +0000
         </p>
         <aside class="hidden">
             <button type="button" class="button_next_chunk" data-shortcut="j"></button>
@@ -520,14 +520,14 @@
     <p class="mis mis2 show_mis"><span class="n"><a id="t438" href="#t438">438</a></span><span class="t">            <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis show_mis"><span class="n"><a id="t439" href="#t439">439</a></span><span class="t">            <span class="key">return</span> <span class="nam">delta_engine_instance</span><span class="op">.</span><span class="nam">_delete_record</span><span class="op">(</span><span class="nam">delete_df</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t440" href="#t440">440</a></span><span class="t">        <span class="key">if</span> <span class="nam">feature_group</span><span class="op">.</span><span class="nam">time_travel_format</span> <span class="op">==</span> <span class="str">&quot;ICEBERG&quot;</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t441" href="#t441">441</a></span><span class="t">            <span class="nam">iceberg_engine_instance</span> <span class="op">=</span> <span class="nam">iceberg_engine</span><span class="op">.</span><span class="nam">IcebergEngine</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t442" href="#t442">442</a></span><span class="t">                <span class="nam">feature_group</span><span class="op">.</span><span class="nam">feature_store_id</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t443" href="#t443">443</a></span><span class="t">                <span class="nam">feature_group</span><span class="op">.</span><span class="nam">feature_store_name</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t444" href="#t444">444</a></span><span class="t">                <span class="nam">feature_group</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t445" href="#t445">445</a></span><span class="t">                <span class="nam">spark_session</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t446" href="#t446">446</a></span><span class="t">                <span class="nam">spark_context</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t447" href="#t447">447</a></span><span class="t">            <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t448" href="#t448">448</a></span><span class="t">            <span class="key">return</span> <span class="nam">iceberg_engine_instance</span><span class="op">.</span><span class="nam">_delete_record</span><span class="op">(</span><span class="nam">delete_df</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t441" href="#t441">441</a></span><span class="t">            <span class="nam">iceberg_engine_instance</span> <span class="op">=</span> <span class="nam">iceberg_engine</span><span class="op">.</span><span class="nam">IcebergEngine</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t442" href="#t442">442</a></span><span class="t">                <span class="nam">feature_group</span><span class="op">.</span><span class="nam">feature_store_id</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t443" href="#t443">443</a></span><span class="t">                <span class="nam">feature_group</span><span class="op">.</span><span class="nam">feature_store_name</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t444" href="#t444">444</a></span><span class="t">                <span class="nam">feature_group</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t445" href="#t445">445</a></span><span class="t">                <span class="nam">spark_session</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t446" href="#t446">446</a></span><span class="t">                <span class="nam">spark_context</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t447" href="#t447">447</a></span><span class="t">            <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t448" href="#t448">448</a></span><span class="t">            <span class="key">return</span> <span class="nam">iceberg_engine_instance</span><span class="op">.</span><span class="nam">_delete_record</span><span class="op">(</span><span class="nam">delete_df</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t449" href="#t449">449</a></span><span class="t">        <span class="key">if</span> <span class="nam">spark_context</span> <span class="key">is</span> <span class="key">None</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t450" href="#t450">450</a></span><span class="t">            <span class="key">raise</span> <span class="nam">exceptions</span><span class="op">.</span><span class="nam">FeatureStoreException</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
     <p class="run run2"><span class="n"><a id="t451" href="#t451">451</a></span><span class="t">                <span class="str">&quot;Hudi feature group deletes are not supported with Spark Connect. &quot;</span>&nbsp;</span><span class="r"></span></p>
@@ -1290,30 +1290,30 @@
     <p class="run run2"><span class="n"><a id="t1208" href="#t1208">1208</a></span><span class="t">            <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t1209" href="#t1209">1209</a></span><span class="t">            <span class="nam">delta_engine_instance</span><span class="op">.</span><span class="nam">_save_empty_table</span><span class="op">(</span><span class="nam">write_options</span><span class="op">=</span><span class="nam">write_options</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t1210" href="#t1210">1210</a></span><span class="t">        <span class="key">elif</span> <span class="nam">time_travel_format</span> <span class="op">==</span> <span class="str">&quot;ICEBERG&quot;</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t1211" href="#t1211">1211</a></span><span class="t">            <span class="nam">spark_session</span><span class="op">,</span> <span class="nam">spark_context</span> <span class="op">=</span> <span class="op">(</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t1212" href="#t1212">1212</a></span><span class="t">                <span class="nam">FeatureGroupEngine</span><span class="op">.</span><span class="nam">_get_spark_session_and_context</span><span class="op">(</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t1213" href="#t1213">1213</a></span><span class="t">            <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t1214" href="#t1214">1214</a></span><span class="t">            <span class="key">if</span> <span class="nam">spark_session</span> <span class="key">is</span> <span class="key">None</span> <span class="key">and</span> <span class="key">not</span> <span class="nam">HAS_PYICEBERG</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t1211" href="#t1211">1211</a></span><span class="t">            <span class="nam">spark_session</span><span class="op">,</span> <span class="nam">spark_context</span> <span class="op">=</span> <span class="op">(</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t1212" href="#t1212">1212</a></span><span class="t">                <span class="nam">FeatureGroupEngine</span><span class="op">.</span><span class="nam">_get_spark_session_and_context</span><span class="op">(</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t1213" href="#t1213">1213</a></span><span class="t">            <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t1214" href="#t1214">1214</a></span><span class="t">            <span class="key">if</span> <span class="nam">spark_session</span> <span class="key">is</span> <span class="key">None</span> <span class="key">and</span> <span class="key">not</span> <span class="nam">HAS_PYICEBERG</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t1215" href="#t1215">1215</a></span><span class="t">                <span class="com"># Without Spark and without pyiceberg the table cannot be</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t1216" href="#t1216">1216</a></span><span class="t">                <span class="com"># created client-side; the materialization job running on the</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t1217" href="#t1217">1217</a></span><span class="t">                <span class="com"># cluster creates it on first write instead.</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t1218" href="#t1218">1218</a></span><span class="t">                <span class="key">return</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t1218" href="#t1218">1218</a></span><span class="t">                <span class="key">return</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t1219" href="#t1219">1219</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t1220" href="#t1220">1220</a></span><span class="t">            <span class="nam">iceberg_engine_instance</span> <span class="op">=</span> <span class="nam">iceberg_engine</span><span class="op">.</span><span class="nam">IcebergEngine</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t1221" href="#t1221">1221</a></span><span class="t">                <span class="nam">feature_group</span><span class="op">.</span><span class="nam">feature_store_id</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t1222" href="#t1222">1222</a></span><span class="t">                <span class="nam">feature_group</span><span class="op">.</span><span class="nam">feature_store_name</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t1223" href="#t1223">1223</a></span><span class="t">                <span class="nam">feature_group</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t1224" href="#t1224">1224</a></span><span class="t">                <span class="nam">spark_session</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t1225" href="#t1225">1225</a></span><span class="t">                <span class="nam">spark_context</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t1226" href="#t1226">1226</a></span><span class="t">            <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t1227" href="#t1227">1227</a></span><span class="t">            <span class="key">if</span> <span class="op">(</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t1228" href="#t1228">1228</a></span><span class="t">                <span class="nam">spark_session</span> <span class="key">is</span> <span class="key">None</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t1229" href="#t1229">1229</a></span><span class="t">                <span class="key">and</span> <span class="key">not</span> <span class="nam">iceberg_engine_instance</span><span class="op">.</span><span class="nam">_pyiceberg_write_supported</span><span class="op">(</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t1230" href="#t1230">1230</a></span><span class="t">            <span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t1220" href="#t1220">1220</a></span><span class="t">            <span class="nam">iceberg_engine_instance</span> <span class="op">=</span> <span class="nam">iceberg_engine</span><span class="op">.</span><span class="nam">IcebergEngine</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t1221" href="#t1221">1221</a></span><span class="t">                <span class="nam">feature_group</span><span class="op">.</span><span class="nam">feature_store_id</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t1222" href="#t1222">1222</a></span><span class="t">                <span class="nam">feature_group</span><span class="op">.</span><span class="nam">feature_store_name</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t1223" href="#t1223">1223</a></span><span class="t">                <span class="nam">feature_group</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t1224" href="#t1224">1224</a></span><span class="t">                <span class="nam">spark_session</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t1225" href="#t1225">1225</a></span><span class="t">                <span class="nam">spark_context</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t1226" href="#t1226">1226</a></span><span class="t">            <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t1227" href="#t1227">1227</a></span><span class="t">            <span class="key">if</span> <span class="op">(</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t1228" href="#t1228">1228</a></span><span class="t">                <span class="nam">spark_session</span> <span class="key">is</span> <span class="key">None</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t1229" href="#t1229">1229</a></span><span class="t">                <span class="key">and</span> <span class="key">not</span> <span class="nam">iceberg_engine_instance</span><span class="op">.</span><span class="nam">_pyiceberg_write_supported</span><span class="op">(</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t1230" href="#t1230">1230</a></span><span class="t">            <span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t1231" href="#t1231">1231</a></span><span class="t">                <span class="com"># PyIceberg cannot reach this storage from this client; the</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t1232" href="#t1232">1232</a></span><span class="t">                <span class="com"># materialization job creates the table on first write instead.</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis show_mis"><span class="n"><a id="t1233" href="#t1233">1233</a></span><span class="t">                <span class="key">return</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t1234" href="#t1234">1234</a></span><span class="t">            <span class="nam">iceberg_engine_instance</span><span class="op">.</span><span class="nam">_save_empty_table</span><span class="op">(</span><span class="nam">write_options</span><span class="op">=</span><span class="nam">write_options</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t1234" href="#t1234">1234</a></span><span class="t">            <span class="nam">iceberg_engine_instance</span><span class="op">.</span><span class="nam">_save_empty_table</span><span class="op">(</span><span class="nam">write_options</span><span class="op">=</span><span class="nam">write_options</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t1235" href="#t1235">1235</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t1236" href="#t1236">1236</a></span><span class="t">    <span class="key">def</span> <span class="nam">_attach_to_shared_ingestion_job</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
     <p class="run run2"><span class="n"><a id="t1237" href="#t1237">1237</a></span><span class="t">        <span class="nam">self</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
@@ -1411,7 +1411,7 @@
             <a class="nav" href="z_8e412babf0efab20_feature_log_commit_job_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.18.0">coverage.py v7.18.0</a>,
-            created at 2026-12-14 17:19 +0000
+            created at 2026-12-14 17:52 +0000
         </p>
     </div>
 </footer>

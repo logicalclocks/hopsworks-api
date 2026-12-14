@@ -55,8 +55,8 @@
         </aside>
         <h2>
             <span class="text">424 statements &nbsp;</span>
-            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">326<span class="text"> run</span></button>
-            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">98<span class="text"> missing</span></button>
+            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">328<span class="text"> run</span></button>
+            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">96<span class="text"> missing</span></button>
             <button type="button" class="exc show_exc button_toggle_exc" value="exc" data-shortcut="x" title="Toggle lines excluded">8<span class="text"> excluded</span></button>
         </h2>
         <p class="text">
@@ -65,7 +65,7 @@
             <a id="nextFileLink" class="nav" href="z_8e412babf0efab20_feature_monitoring_config_api_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.18.0">coverage.py v7.18.0</a>,
-            created at 2026-12-14 17:19 +0000
+            created at 2026-12-14 17:52 +0000
         </p>
         <aside class="hidden">
             <button type="button" class="button_next_chunk" data-shortcut="j"></button>
@@ -1137,7 +1137,7 @@
     <p class="run"><span class="n"><a id="t1055" href="#t1055">1055</a></span><span class="t">    <span class="op">@</span><span class="nam">property</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t1056" href="#t1056">1056</a></span><span class="t">    <span class="key">def</span> <span class="nam">id</span><span class="op">(</span><span class="nam">self</span><span class="op">)</span> <span class="op">-&gt;</span> <span class="nam">int</span> <span class="op">|</span> <span class="key">None</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t1057" href="#t1057">1057</a></span><span class="t">        <span class="str">&quot;&quot;&quot;Id of the feature monitoring configuration.&quot;&quot;&quot;</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t1058" href="#t1058">1058</a></span><span class="t">        <span class="key">return</span> <span class="nam">self</span><span class="op">.</span><span class="nam">_id</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t1058" href="#t1058">1058</a></span><span class="t">        <span class="key">return</span> <span class="nam">self</span><span class="op">.</span><span class="nam">_id</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t1059" href="#t1059">1059</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t1060" href="#t1060">1060</a></span><span class="t">    <span class="op">@</span><span class="nam">public</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t1061" href="#t1061">1061</a></span><span class="t">    <span class="op">@</span><span class="nam">property</span>&nbsp;</span><span class="r"></span></p>
@@ -1346,7 +1346,7 @@
     <p class="mis mis2 show_mis"><span class="n"><a id="t1264" href="#t1264">1264</a></span><span class="t">                <span class="str">&quot; not for scheduled statistics. Use `create_feature_monitoring()` instead.&quot;</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis mis2 show_mis"><span class="n"><a id="t1265" href="#t1265">1265</a></span><span class="t">            <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t1266" href="#t1266">1266</a></span><span class="t">        <span class="key">if</span> <span class="nam">isinstance</span><span class="op">(</span><span class="nam">reference_window_config</span><span class="op">,</span> <span class="nam">mwc</span><span class="op">.</span><span class="nam">MonitoringWindowConfig</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t1267" href="#t1267">1267</a></span><span class="t">            <span class="nam">self</span><span class="op">.</span><span class="nam">_reference_window_config</span> <span class="op">=</span> <span class="nam">reference_window_config</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t1267" href="#t1267">1267</a></span><span class="t">            <span class="nam">self</span><span class="op">.</span><span class="nam">_reference_window_config</span> <span class="op">=</span> <span class="nam">reference_window_config</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t1268" href="#t1268">1268</a></span><span class="t">        <span class="key">elif</span> <span class="nam">isinstance</span><span class="op">(</span><span class="nam">reference_window_config</span><span class="op">,</span> <span class="nam">dict</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t1269" href="#t1269">1269</a></span><span class="t">            <span class="nam">self</span><span class="op">.</span><span class="nam">_reference_window_config</span> <span class="op">=</span> <span class="op">(</span>&nbsp;</span><span class="r"></span></p>
     <p class="run run2"><span class="n"><a id="t1270" href="#t1270">1270</a></span><span class="t">                <span class="nam">self</span><span class="op">.</span><span class="nam">_monitoring_window_config_engine</span><span class="op">.</span><span class="nam">_build_monitoring_window_config</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
@@ -1385,7 +1385,7 @@
             <a class="nav" href="z_8e412babf0efab20_feature_monitoring_config_api_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.18.0">coverage.py v7.18.0</a>,
-            created at 2026-12-14 17:19 +0000
+            created at 2026-12-14 17:52 +0000
         </p>
     </div>
 </footer>
