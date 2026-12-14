@@ -1988,6 +1988,39 @@ def test_app_commit_prints_the_installed_apps_version_and_commit(monkeypatch, ca
     assert module.installed() == {"version": None, "commit": None}
 
 
+def test_app_commit_says_whether_the_chat_agent_can_be_imported(monkeypatch):
+    spec = importlib.util.spec_from_file_location("app_commit", REF / "app_commit.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    asked = []
+
+    def found(name):
+        asked.append(name)
+        return SimpleNamespace()
+
+    monkeypatch.setattr(module.importlib, "import_module", found)
+    assert module.agent() is True
+    # What the launcher the app phase deploys imports first.
+    assert asked == ["auto_ontology.agent.app"]
+    assert "from auto_ontology.agent.app import" in (REF / "agent.py").read_text()
+
+    def missing(name):
+        raise ModuleNotFoundError(name)
+
+    monkeypatch.setattr(module.importlib, "import_module", missing)
+    assert module.agent() is False
+
+
+def test_a_cloned_environment_is_checked_for_the_pinned_commit_and_the_agent():
+    readme = (REF / "README.md").read_text()
+    section = readme[readme.index("## env\n") : readme.index("## models\n")]
+    clone = section[section.index("3. **A clone.**") :]
+
+    assert (
+        'its line must show `commit` equal to `$AO_COMMIT` and `"agent": true`' in clone
+    )
+
+
 def test_app_commit_prints_the_images_relate_version(monkeypatch, capsys):
     import runpy
     import subprocess
@@ -2006,6 +2039,8 @@ def test_app_commit_prints_the_images_relate_version(monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out) == {
         "version": None,
         "commit": None,
+        # No ontology app is installed where the tests run.
+        "agent": False,
         "relate": "1.5.0",
     }
 

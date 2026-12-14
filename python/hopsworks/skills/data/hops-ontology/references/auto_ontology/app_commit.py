@@ -15,11 +15,13 @@
 #
 """Print, as one JSON line, the ontology app and the relate the environment running it ships.
 
-`{"version": ..., "commit": ..., "relate": ...}`: the installed `auto-ontology-server`'s version and the git commit pip recorded for it in `direct_url.json`, `null` for a package installed from a wheel; `"version": null, "commit": null` when it is not installed.
+`{"version": ..., "commit": ..., "agent": ..., "relate": ...}`: the installed `auto-ontology-server`'s version and the git commit pip recorded for it in `direct_url.json`, `null` for a package installed from a wheel; `"version": null, "commit": null` when it is not installed.
+`agent` is whether the app's chat agent, `auto_ontology.agent.app`, can be imported there, which the launcher the app phase deploys does first.
 `relate` is the version `relate --version` reports, `null` without a `relate` on the PATH.
 The ontology factory's env phase runs it as a Python job in `python-agent-pipeline`, since the environment's library list can lag an image pushed after it.
 """
 
+import importlib
 import json
 import re
 import subprocess
@@ -36,6 +38,14 @@ def installed() -> dict:
         "version": found.version,
         "commit": (origin.get("vcs_info") or {}).get("commit_id"),
     }
+
+
+def agent() -> bool:
+    try:
+        importlib.import_module("auto_ontology.agent.app")
+    except Exception:  # noqa: BLE001 - whatever stops the import stops the launcher too
+        return False
+    return True
 
 
 def relate_cli() -> str | None:
@@ -55,4 +65,4 @@ def relate_cli() -> str | None:
 
 
 if __name__ == "__main__":
-    print(json.dumps({**installed(), "relate": relate_cli()}))
+    print(json.dumps({**installed(), "agent": agent(), "relate": relate_cli()}))

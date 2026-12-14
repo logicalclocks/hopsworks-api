@@ -364,7 +364,7 @@ The repository commits the built web UI, so the install needs no Node.
    job = api.create_job(f"{SLUG}-app-commit", config)
    execution = job.run(await_termination=True)
    out, _ = execution.download_logs()
-   print(open(out).read().strip().splitlines()[-1])    # {"version": "1.3.0", "commit": "<40 hex>", "relate": "1.5.0"}
+   print(open(out).read().strip().splitlines()[-1])    # {"version": "1.3.0", "commit": "<40 hex>", "agent": true, "relate": "1.5.0"}
    job.delete()
    ```
 
@@ -395,6 +395,8 @@ The repository commits the built web UI, so the install needs no Node.
    ```
 
    `install_requirements` returning without an error is the success signal.
+   Then run step 1's job once more with `config["environmentName"] = ENV`: its line must show `commit` equal to `$AO_COMMIT` and `"agent": true`.
+   With another commit the install did not take; with `"agent": false` the environment cannot run the chat agent's launcher, so set `env` `unmet` and say which it is, since the app phase would otherwise deploy an agent that cannot start.
    A failed install leaves the clone behind without the package: read the error, delete the clone with `env_api.get_environment(ENV).delete()`, fix the cause and run the block again.
 
 Record `env: {status: met, name: <ENV>, auto_ontology_commit: <AO_COMMIT>, cloned: <true for ontology-..., false for python-agent-pipeline>}`.
