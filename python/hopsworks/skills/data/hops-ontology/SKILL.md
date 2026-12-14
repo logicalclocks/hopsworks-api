@@ -10,7 +10,7 @@ Each system of the `ontology` factory is one ontology, named by its slug:
 
 | Part | Name |
 | --- | --- |
-| Python environment | `python-agent-pipeline` when its image ships the ontology app at the pinned commit; otherwise `ontology-<commit>`, a clone of it with the app installed from that commit, shared by the project's ontology systems |
+| Python environment | `python-agent-pipeline` when its image ships the ontology app of its release line; otherwise `ontology-<commit>`, a clone of it with the app installed at the commit the line's branch is at, shared by the project's ontology systems |
 | Python app (API, UI, the chat's answers) | `<slug>`, a custom app in that environment |
 | Chat agent | the name `system.yaml` records, which for a new system is `<slug>agent`, or for a slug with dashes the slug without them, `agent` and the dashes' positions joined by `x` (`sales-ontology`: `salesontologyagent5`), and past 46 characters the slug's first 29 letters and digits, `agent` and 12 hex digits of its sha256; an agent deployment of the Hopsworks agent SDK in that environment, named on the app: it holds each member's conversations, traces every turn and records the feedback given on a reply, and asks the app for the answers; the app's **Chat** page is its chat |
 | App tables (settings, conversations, drafted metrics, the graph's history) | `<app table_prefix><table>` in the project's online database |

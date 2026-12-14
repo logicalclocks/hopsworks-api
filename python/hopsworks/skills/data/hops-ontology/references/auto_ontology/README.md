@@ -12,8 +12,8 @@ SLUG_=${SLUG//-/_}                           # feature groups and the semantic p
 REF=/opt/hopsworks-api/python/hopsworks/skills/data/hops-ontology/references/auto_ontology
 SYSTEM_DIR=$(python -c "import os, pathlib; h = pathlib.Path(os.environ['HOPSFS_USER_HOME_DIR']); print(pathlib.Path.cwd().resolve().relative_to(h.parent.parent.resolve()))")
 echo "$SYSTEM_DIR"                           # project-relative, such as Users/meb10000/sales-ontology
-AO_COMMIT=$(grep -o '@[0-9a-f]\{40\}' $REF/requirements.txt | tr -d @)
-echo "$AO_COMMIT"                            # the commit of logicalclocks/ontology-app the system runs
+AO_REF=$(grep -o 'ontology-app@[^ ]*' $REF/requirements.txt | cut -d@ -f2)
+echo "$AO_REF"                               # the branch of logicalclocks/ontology-app this release line follows
 ```
 
 Outside a terminal, `REF` is `skills/data/hops-ontology/references/auto_ontology` under the installed `hopsworks` package.
@@ -340,10 +340,11 @@ Record `reqs: {status: met, data_sources: [{name, type, credentials: SHARED, cat
 
 ## env
 
-The app and the jobs run in `python-agent-pipeline` itself when its image already ships the ontology app at `$AO_COMMIT`, and otherwise in `ontology-<first 8 characters of $AO_COMMIT>`, a clone of `python-agent-pipeline` with the app installed from the commit `$REF/requirements.txt` pins.
+The app and the jobs run in `python-agent-pipeline` itself when its image ships the ontology app of its release line, installed from a branch of the app's repository, and otherwise in `ontology-<first 8 characters of $AO_COMMIT>`, a clone of `python-agent-pipeline` with the app installed at the commit the branch `$AO_REF` is at.
+`AO_COMMIT`, the commit of the app the system runs, comes out of this phase: the image's when the image ships the app, else the one the clone is made for.
 The agent image carries the CPU torch and sentence-transformers the embedding model on CPU needs, and the document readers; `python-feature-pipeline` no longer ships the app or torch.
-The clone is shared by the project's ontology systems: reuse it when another system already made it, and a newer pin makes a new one.
-Move a system to a pin whose `relate-db` is newer than the image's only once the images ship that relate (step 1's `relate`, the image's `relate --version`): the `relate` CLI stays at the image's release, and an older relate cannot open what a newer one writes.
+The clone is shared by the project's ontology systems: reuse it when another system already made it, and a newer commit of the branch makes a new one.
+Move a system to a commit whose `relate-db` is newer than the image's only once the images ship that relate (step 1's `relate`, the image's `relate --version`): the `relate` CLI stays at the image's release, and an older relate cannot open what a newer one writes.
 The repository commits the built web UI, so the install needs no Node.
 
 1. **What the image ships.** Run `$REF/app_commit.py` as a Python job in `python-agent-pipeline`, every time: it prints the app the image ships, its version and the commit pip recorded for it, and the image's `relate` version:
@@ -364,18 +365,22 @@ The repository commits the built web UI, so the install needs no Node.
    job = api.create_job(f"{SLUG}-app-commit", config)
    execution = job.run(await_termination=True)
    out, _ = execution.download_logs()
-   print(open(out).read().strip().splitlines()[-1])    # {"version": "1.3.0", "commit": "<40 hex>", "agent": true, "relate": "1.5.0"}
+   print(open(out).read().strip().splitlines()[-1])    # {"version": "1.3.0", "commit": "<40 hex>", "ref": "main", "agent": true, "relate": "1.5.0"}
    job.delete()
    ```
 
    Delete `app_commit.py` from this directory afterwards.
-   The image ships the pinned app when that `commit` is `$AO_COMMIT`; an image that installed the app from a wheel records no commit and does not match a commit pin, and an image without the app prints `null` for both.
+   The image ships its release line's app when `ref` is a branch name, any value other than `null` and a 40-character commit.
+   An image that installed the app at a commit prints that commit as `ref`, one that installed it from a wheel prints `null` for `commit` and `ref`, and one without the app `null` for the version too: none of them ships the release line's app.
    Decide from this job, not from `hops env libraries python-agent-pipeline`: that list is what the platform recorded for the environment, and it can lag an image pushed after it.
-2. **The image's environment.** When it matches, `ENV=python-agent-pipeline`: nothing is cloned or installed.
-3. **A clone.** Otherwise `ENV=ontology-${AO_COMMIT:0:8}`; cloning and installing the app's dependencies takes several minutes, so say so before it starts:
+2. **The image's environment.** When it ships the app, `ENV=python-agent-pipeline` and `AO_COMMIT` is the `commit` the job printed: nothing is cloned or installed.
+3. **A clone.** Otherwise the app is installed from GitHub, at the commit `$AO_REF` is at, into `ENV=ontology-${AO_COMMIT:0:8}`.
+   A cluster without internet access cannot reach GitHub: there, set `env` `unmet` and say that the cluster's `python-agent-pipeline` image must ship the app.
+   Cloning and installing the app's dependencies takes several minutes, so say so before it starts:
 
    ```bash
-   cp $REF/requirements.txt .
+   AO_COMMIT=$(git ls-remote https://github.com/logicalclocks/ontology-app "refs/heads/$AO_REF" | cut -f1)
+   sed "s|ontology-app@$AO_REF|ontology-app@$AO_COMMIT|" $REF/requirements.txt > requirements.txt
    ```
 
    ```python
@@ -404,7 +409,7 @@ Record `env: {status: met, name: <ENV>, auto_ontology_commit: <AO_COMMIT>, clone
 
 ### Moving a built system
 
-A built system moves to the environment of a new pin: steps 1 to 3 above give `ENV`, `python-agent-pipeline` or an `ontology-<commit>` clone of it.
+A built system moves to the environment of a newer app when steps 1 to 3 above give another `AO_COMMIT` than its `env.auto_ontology_commit`: they give `ENV`, `python-agent-pipeline` or an `ontology-<commit>` clone of it.
 A system built before the app moved, whose `env.name` is `python-feature-pipeline` or an `ontology-<commit>` clone of it, moves the same way, since `python-feature-pipeline`'s image no longer ships the app, torch or sentence-transformers.
 Then, with the system's schedules paused and none of its jobs running (the app waits 30 s for a job's lease and then does not start), stop the app, move it and its jobs, translate the new commit's text when the UI language is not `en`, and start it:
 
