@@ -503,6 +503,12 @@ class MonitoringWindowConfigEngine:
                     **(profile_flags or {}),
                     **self._union_statistics(requested_statistics, upgraded_statistics),
                 }
+                if not upgrade_profile_flags.get("histogram_bins"):
+                    # Left to the backend default, the histograms the row already has
+                    # would come back with its bin count instead of their own.
+                    upgrade_profile_flags["histogram_bins"] = self._histogram_bins(
+                        upgraded_statistics
+                    )
                 reused_statistics = []
                 registered_stats = None
             else:
@@ -669,6 +675,17 @@ class MonitoringWindowConfigEngine:
             union["kll"] |= "kll" in extended
             union["exact_uniqueness"] |= fds.uniqueness is not None
         return union
+
+    @staticmethod
+    def _histogram_bins(
+        statistics: list[FeatureDescriptiveStatistics],
+    ) -> int | None:
+        """The bin count of the numeric histograms the statistics carry, None when they carry none."""
+        for fds in statistics:
+            histogram = (fds.extended_statistics or {}).get("histogram")
+            if fds.feature_type in ("Integral", "Fractional") and histogram:
+                return len(histogram)
+        return None
 
     @staticmethod
     def _profilable_feature_names(

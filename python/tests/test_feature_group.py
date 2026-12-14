@@ -1246,6 +1246,49 @@ class TestAreStatisticsMissing:
         assert fg._are_statistics_missing(self._statistics(computed_without_kll))
         assert not fg._are_statistics_missing(self._statistics(computed_with_kll))
 
+    def test_features_outside_the_configured_columns_are_not_checked(self):
+        fg = self._fg(histograms=True, columns=["n"])
+        with_histogram = FeatureDescriptiveStatistics(
+            feature_name="n",
+            feature_type="Integral",
+            extended_statistics={"histogram": []},
+        )
+        another_configuration_s = FeatureDescriptiveStatistics(
+            feature_name="s", feature_type="String"
+        )
+
+        assert not fg._are_statistics_missing(
+            self._statistics(with_histogram, another_configuration_s)
+        )
+
+
+class TestComputeStatistics:
+    def test_without_a_wallclock_time_the_latest_commit_is_profiled(self, mocker):
+        # A client clock or time zone behind the server's would otherwise select an older commit.
+        fg = feature_group.FeatureGroup(
+            name="test_fg",
+            version=1,
+            featurestore_id=99,
+            primary_key=[],
+            partition_key=[],
+            time_travel_format="HUDI",
+            statistics_config=statistics_config.StatisticsConfig(),
+        )
+        commit_details = mocker.patch.object(
+            fg._feature_group_engine,
+            "_commit_details",
+            return_value={1700000000000: {}},
+        )
+        mocker.patch.object(fg, "get_statistics_by_commit_window", return_value=None)
+        compute = mocker.patch.object(
+            fg._statistics_engine, "_compute_and_save_statistics"
+        )
+
+        fg.compute_statistics()
+
+        commit_details.assert_called_once_with(fg, None, 1)
+        compute.assert_called_once_with(fg, feature_group_commit_id=1700000000000)
+
 
 class TestExternalFeatureGroup:
     def test_from_response_json(self, backend_fixtures):

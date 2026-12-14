@@ -2009,6 +2009,39 @@ class TestStatisticsUpgrade:
         assert compute_kwargs["kll"] is True
         assert [fds.feature_name for fds in result] == ["amount"]
 
+    def test_the_histograms_keep_their_bin_count(self, mocker):
+        # A distribution configuration leaves histogram_bins to the backend default.
+        mocker.patch("hsfs.engine._get_type", return_value="spark")
+        registered = self._row(
+            FeatureDescriptiveStatistics(
+                feature_name="amount",
+                feature_type="Integral",
+                min=0,
+                max=10,
+                extended_statistics={"histogram": [{"count": 1}] * 50},
+            ),
+            FeatureDescriptiveStatistics(
+                feature_name="age",
+                feature_type="String",
+                extended_statistics={"histogram": [{"value": "x", "count": 1}]},
+            ),
+        )
+        engine, stats_engine_mock, _, _ = self._engine(
+            mocker, registered, self._profiled_row()
+        )
+
+        self._run(
+            engine,
+            _make_hudi_fg(),
+            {"histograms": True, "kll": True, "histogram_bins": None},
+        )
+
+        compute_kwargs = (
+            stats_engine_mock._compute_and_save_monitoring_statistics.call_args.kwargs
+        )
+        assert compute_kwargs["kll"] is True
+        assert compute_kwargs["histogram_bins"] == 50
+
     def test_kll_is_not_merged_into_a_row_lacking_it(self, mocker):
         # The incremental path would otherwise apply: it is on for KLL alone.
         mocker.patch("hsfs.engine._get_type", return_value="spark")
