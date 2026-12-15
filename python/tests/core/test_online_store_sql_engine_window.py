@@ -15,7 +15,9 @@
 #
 import asyncio
 import logging
+from datetime import datetime, timedelta, timezone
 
+import pytest
 from hsfs.constructor.serving_prepared_statement import ServingPreparedStatement
 from hsfs.core.online_store_sql_engine import OnlineStoreSqlClient
 
@@ -638,6 +640,35 @@ class TestBatchCollectDirectScans:
         assert captured["scan_statements"] == {0: "direct"}
 
 
+class TestFailedBatchReads:
+    def test_no_scan_outlives_a_failed_batch(self):
+        # the task thread retries the batch, and a leftover scan would hold a connection
+        engine = make_engine()
+        engine._connection_options = None
+        running = set()
+
+        async def query(_statement, binds, _pool):
+            running.add(binds["user_id"])
+            try:
+                if binds["user_id"] == 0:
+                    raise ConnectionError("gone")
+                await asyncio.sleep(60)
+            finally:
+                running.discard(binds["user_id"])
+
+        engine._query_async_sql = query
+        binds = [{"user_id": i} for i in range(3)]
+
+        async def run():
+            with pytest.raises(ConnectionError):
+                await engine._execute_batch_reads(
+                    {}, {}, {0: ("scan", binds), 1: ("scan", binds[1:])}, None
+                )
+            return set(running)
+
+        assert asyncio.run(run()) == set()
+
+
 class TestFalsyServingKeys:
     """Falsy entity keys (0, False, "") are valid and must not trigger fallbacks."""
 
@@ -659,6 +690,15 @@ class TestFalsyServingKeys:
         assert (
             OnlineStoreSqlClient._entry_serving_key_value({"user_id": 5}, sk) == 5
         )
+
+    def test_an_aware_timestamp_key_becomes_the_stored_utc_value(self):
+        sk = _ServingKey("ts")
+        east = timezone(timedelta(hours=2))
+        entry = {"ts": datetime(2026, 9, 8, 14, 0, tzinfo=east)}
+
+        value = OnlineStoreSqlClient._entry_serving_key_value(entry, sk)
+
+        assert value == datetime(2026, 9, 8, 12, 0)
 
     def test_batch_binds_and_stitching_keep_falsy_keys(self):
         rows = [

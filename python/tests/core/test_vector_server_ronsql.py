@@ -366,6 +366,49 @@ class TestOverlaidRestReads:
         assert reads[0]["timeout"] == 2.5
 
 
+class _Key:
+    def __init__(self, feature_name, required_serving_key, join_index):
+        self.feature_name = feature_name
+        self.required_serving_key = required_serving_key
+        self.join_index = join_index
+
+
+class TestEntityKeysByJoin:
+    """Two feature groups keyed by `id`: the statement's join says which key is meant."""
+
+    def _server(self):
+        server = make_server()
+        server._serving_keys = [_Key("id", "id", 0), _Key("id", "right_id", 1)]
+        server._features = [_Feature("id", "string"), _Feature("right_id", "bigint")]
+        return server
+
+    def test_each_statement_reads_its_own_key(self):
+        server = self._server()
+        entry = {"id": "a", "right_id": 0}
+        left = make_statement(prepared_statement_index=0)
+        right = make_statement(prepared_statement_index=1, prefix="right_")
+
+        assert server._entry_value(entry, "id", left) == "a"
+        assert server._entry_value(entry, "id", right) == 0
+        assert server._ronsql_feature_type(left, "id") == "string"
+        assert server._ronsql_feature_type(right, "id") == "bigint"
+
+    def test_a_statement_whose_key_is_absent_is_skipped(self):
+        server = make_server()
+        server._serving_keys = [_Key("id", "id", 0), _Key("account", "account", 1)]
+        server._ronsql_statements = [
+            make_statement(
+                prepared_statement_index=1,
+                prepared_statement_parameters=[{"name": "account", "index": 1}],
+            )
+        ]
+        fetched = []
+        server._run_overlay_fetch = lambda *args: fetched.append(args) or []
+
+        assert server._begin_ronsql_overlay({"id": 1}) == []
+        assert len(server._begin_ronsql_overlay({"id": 1, "account": 2})) == 1
+
+
 class TestRonsqlAggregateWindow:
     @staticmethod
     def window_statement(**overrides):
@@ -1421,6 +1464,31 @@ class TestBatchAggregateGrouping:
         assert "user_id" not in results[0]
         assert served == {0: {(1, None)}, 1: {(1, None)}}
 
+    def test_equal_keys_of_different_types_share_their_row(self, monkeypatch):
+        rows = [{"user_id": 1, "amount_sum": 10.0}]
+        server, calls = self.make_grouping_server(monkeypatch, rows)
+        results = [{}, {}]
+
+        server._overlay_batch_aggregates(results, [{"user_id": 1}, {"user_id": "1"}])
+
+        assert "IN (1)" in calls[0]
+        assert results == [{"amount_sum": 10.0}, {"amount_sum": 10.0}]
+
+    def test_an_empty_window_counts_zero_over_a_null_base_value(self, monkeypatch):
+        # with allow_missing the point read returns the aggregate's name with None
+        server, _ = self.make_grouping_server(
+            monkeypatch,
+            [],
+            make_batch_aggregate_statement(
+                aggregate_feature_names=["amount_count", "amount_sum"]
+            ),
+        )
+        results = [{"amount_count": None, "amount_sum": None}]
+
+        server._overlay_batch_aggregates(results, [{"user_id": 1}])
+
+        assert results == [{"amount_count": 0, "amount_sum": None}]
+
     def test_grouped_outputs_carry_the_statement_prefix(self, monkeypatch):
         rows = [{"user_id": 1, "amount_sum": 10.0}]
         server, _ = self.make_grouping_server(
@@ -1733,6 +1801,27 @@ class TestUnservableSnowflakeInitGate:
 
     def test_statement_with_templates_passes(self):
         VectorServer._raise_if_unservable_snowflake([make_snowflake_statement()])
+
+    def test_a_batch_without_grouped_templates_falls_back_per_entry(self, mocker):
+        # a composite root key has single templates only
+        server = make_server()
+        server._feature_store_id = 1
+        server._feature_view_name, server._feature_view_version = "fv", 1
+        server._inference_helper_col_name = ["helper"]
+        fetch = mocker.patch(
+            "hsfs.core.feature_view_api.FeatureViewApi._get_serving_prepared_statement",
+            return_value=[
+                make_statement(
+                    collect_n=None,
+                    query_ronsql=None,
+                    snowflake_template=True,
+                    snowflake_templates=None,
+                )
+            ],
+        )
+
+        assert server._get_ronsql_batch_statements() == []
+        assert fetch.call_args.kwargs["feature_vector_with_inference_helpers"] is True
 
     def test_old_backend_statement_without_marker_passes(self):
         # an old backend never sets the marker without templates: no false failures

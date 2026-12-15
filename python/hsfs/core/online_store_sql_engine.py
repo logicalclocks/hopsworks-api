@@ -94,6 +94,31 @@ def _opened(opening):
     return opening.result()
 
 
+def _utc_naive(value: Any) -> Any:
+    """A serving-key value as the driver returns it: the online store keeps timestamps in UTC without an offset.
+
+    The driver binds an aware datetime without converting it, and it never equals the naive one a row carries.
+    """
+    if isinstance(value, datetime) and value.tzinfo is not None:
+        return value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value
+
+
+async def _gather_or_cancel(*awaitables) -> list[Any]:
+    """`asyncio.gather` that leaves nothing running when one of the reads fails.
+
+    The task thread retries a read that lost its connection, and the siblings of the failed attempt would hold the pool's connections against it.
+    """
+    tasks = [asyncio.ensure_future(awaitable) for awaitable in awaitables]
+    try:
+        return await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+
 def _scan_specs(scan_executions: dict[int, tuple]) -> dict[int, tuple]:
     """What `_execute_batch_reads` needs of each per-entry scan: its statement and its binds."""
     return {
@@ -811,7 +836,7 @@ class OnlineStoreSqlClient:
                 if sk.required_serving_key not in entry:
                     # Check if there is any entry matched with feature name.
                     if sk.feature_name in entry:
-                        pk_entry[sk.feature_name] = entry[sk.feature_name]
+                        pk_entry[sk.feature_name] = _utc_naive(entry[sk.feature_name])
                     else:
                         # User did not provide the necessary serving keys, we expect they have
                         # provided the necessary features as passed_features.
@@ -819,7 +844,9 @@ class OnlineStoreSqlClient:
                         next_statement = True
                         break
                 else:
-                    pk_entry[sk.feature_name] = entry[sk.required_serving_key]
+                    pk_entry[sk.feature_name] = _utc_naive(
+                        entry[sk.required_serving_key]
+                    )
             if next_statement:
                 continue
             window = self._aggregate_window_by_serving_index.get(
@@ -1332,7 +1359,7 @@ class OnlineStoreSqlClient:
                 )
             ]
             results.extend(
-                await asyncio.wait_for(asyncio.gather(*tasks), timeout=timeout)
+                await asyncio.wait_for(_gather_or_cancel(*tasks), timeout=timeout)
             )
         return results
 
@@ -1352,7 +1379,7 @@ class OnlineStoreSqlClient:
         async def _no_statements():
             return {}
 
-        statement_results, *scan_results = await asyncio.gather(
+        statement_results, *scan_results = await _gather_or_cancel(
             self._execute_prep_statements(prepared_statements, entries, connection_pool)
             if prepared_statements
             else _no_statements(),
@@ -1623,8 +1650,8 @@ class OnlineStoreSqlClient:
         entity keys and must not trigger the fallback.
         """
         if sk.required_serving_key in entry:
-            return entry[sk.required_serving_key]
-        return entry.get(sk.feature_name)
+            return _utc_naive(entry[sk.required_serving_key])
+        return _utc_naive(entry.get(sk.feature_name))
 
     @classmethod
     def _get_result_key_serving_key(

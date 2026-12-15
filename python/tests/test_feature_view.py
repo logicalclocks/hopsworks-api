@@ -994,6 +994,20 @@ class TestFeatureView:
         server._get_feature_vectors.assert_called_once()
         assert result is server._get_feature_vectors.return_value
 
+    def test_scan_vectors_delegates_to_server(self, mocker):
+        fv, server = self._fv_with_spec_server(mocker)
+
+        result = fv.scan_vectors({"primary_key": 1}, limit=3, return_type="list")
+
+        server._scan_vectors.assert_called_once_with(
+            entry={"primary_key": 1},
+            limit=3,
+            return_type="list",
+            force_rest_client=False,
+            force_sql_client=False,
+        )
+        assert result is server._scan_vectors.return_value
+
     def test_get_inference_helper_delegates_to_server(self, mocker):
         # Regression guard for the renamed VectorServer._get_inference_helper.
         fv, server = self._fv_with_spec_server(mocker)

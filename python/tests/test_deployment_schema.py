@@ -1023,6 +1023,15 @@ class TestTimestampCoercion:
         assert rows[0]["event_time"] == datetime.datetime(2026, 9, 8, 23, 45)
         assert rows[0]["user_id"] == 7
 
+    def test_an_offset_is_converted_to_utc(self):
+        rows = self._schema().rows(
+            [{"user_id": 7, "event_time": "2026-09-08T23:45:00+02:00"}]
+        )
+
+        event_time = rows[0]["event_time"]
+        assert event_time.utcoffset() == datetime.timedelta(0)
+        assert event_time.hour == 21
+
     def test_trailing_z_is_utc(self):
         rows = self._schema().rows(
             [{"user_id": 7, "event_time": "2026-09-08T23:45:00Z"}]

@@ -449,6 +449,20 @@ class TestRequestParametersAreRequestLocal:
         assert merged == {"a": 0, "b": False, "c": "", "factor": 1}
 
 
+class TestValueHandlersOfCollectFeatures:
+    def test_a_collect_feature_has_no_decoder_to_apply(self):
+        # complex, like a stored array, but folded by the client
+        server = VectorServer.__new__(VectorServer)
+        server._feature_to_handle_if_sql = {"events_collect", "tags"}
+        server._return_feature_value_handlers = {"tags": lambda value: value.upper()}
+
+        row = server._apply_return_value_handlers(
+            {"events_collect": [], "tags": "a"}, client="sql"
+        )
+
+        assert row == {"events_collect": [], "tags": "A"}
+
+
 class TestReadDeadline:
     """A caller's deadline reaches the dispatcher, which is where the wait was."""
 

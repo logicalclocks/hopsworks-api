@@ -1363,6 +1363,61 @@ class FeatureView:
         )
 
     @public
+    def scan_vectors(
+        self,
+        serving_keys: dict[str, Any] | None = None,
+        limit: int | None = None,
+        return_type: Literal["list", "pandas", "polars"] = "pandas",
+        external: bool | None = None,
+        force_rest_client: bool = False,
+        force_sql_client: bool = False,
+        entry: dict[str, Any] | None = None,
+    ) -> pd.DataFrame | pl.DataFrame | list[dict[str, Any]]:
+        """Returns the most recent rows of the collect feature group for one entity.
+
+        [`FeatureView.get_feature_vector`][hsfs.feature_view.FeatureView.get_feature_vector] folds the rows that `collect(N)` selects into one array-typed feature.
+        This method returns the rows themselves, newest first by the collect order column.
+
+        Example:
+            ```python
+            feature_view = fs.get_feature_view("transactions_fv", version=1)
+
+            # the 100 most recent transactions of user 123
+            rows = feature_view.scan_vectors({"user_id": 123}, limit=100)
+            ```
+
+        Parameters:
+            serving_keys:
+                Dictionary of the entity key and its values.
+                The collect order column is not part of it.
+            limit: Maximum number of rows to return; the feature view's collect N when unset or larger.
+            return_type: The format of the returned rows; `"list"` returns one dictionary per row.
+            external:
+                If set to `True`, the connection to the online feature store is established using the same host as for the `host` parameter in the [`hopsworks.login()`][hopsworks.login] method.
+                If set to `False`, the online feature store storage connector is used, which relies on the private IP.
+                Defaults to `True` if the connection to Hopsworks is established from an external environment.
+            force_rest_client: Use the online store REST client for this call.
+            force_sql_client: Use the online store SQL client for this call.
+            entry: Deprecated name of `serving_keys`.
+
+        Returns:
+            The collected rows of the entity.
+
+        Raises:
+            hopsworks.client.exceptions.FeatureStoreException: When the feature view has more than one collect feature group.
+        """
+        serving_keys = self._resolve_serving_keys(serving_keys, entry, "scan_vectors")
+        if not self._vector_server._serving_initialized:
+            self.init_serving(external=external, init_rest_client=force_rest_client)
+        return self._vector_server._scan_vectors(
+            entry=serving_keys,
+            limit=limit,
+            return_type=return_type,
+            force_rest_client=force_rest_client,
+            force_sql_client=force_sql_client,
+        )
+
+    @public
     def get_inference_helper(
         self,
         serving_keys: dict[str, Any] | None = None,

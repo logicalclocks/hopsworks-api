@@ -15,10 +15,9 @@
 #
 import json
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Any
 
-from hsfs import util
 from hsfs.client import exceptions, online_store_rest_client
 from hsfs.core.constants import HAS_NUMPY
 from requests import Response
@@ -29,15 +28,22 @@ if HAS_NUMPY:
 
 _logger = logging.getLogger(__name__)
 
-if HAS_NUMPY:
-    # Custom JSON encoder to handle numpy/datetime types in case
-    # they need to be sent as passed features to the RonDB Rest Server
 
-    class NpDatetimeEncoder(json.JSONEncoder):
-        def default(self, obj):
+class NpDatetimeEncoder(json.JSONEncoder):
+    """Encodes the datetime and numpy values a serving key or passed feature can hold.
+
+    The RonDB REST server parses a timestamp from a string and takes it as UTC.
+    """
+
+    def default(self, obj):
+        if isinstance(obj, datetime):
+            if obj.tzinfo is not None:
+                obj = obj.astimezone(timezone.utc).replace(tzinfo=None)
+            return obj.isoformat(sep=" ")
+        if isinstance(obj, date):
+            return obj.isoformat()
+        if HAS_NUMPY:
             dtypes = (np.datetime64, np.complexfloating)
-            if isinstance(obj, (datetime, date)):
-                return util.dateconvert_event_time_to_timestamp(obj)
             if isinstance(obj, dtypes):
                 return str(obj)
             if isinstance(obj, np.integer):
@@ -48,9 +54,7 @@ if HAS_NUMPY:
                 if any(np.issubdtype(obj.dtype, i) for i in dtypes):
                     return obj.astype(str).tolist()
                 return obj.tolist()
-            return super().default(obj)
-else:
-    NpDatetimeEncoder = json.JSONEncoder
+        return super().default(obj)
 
 
 class OnlineStoreRestClientApi:
