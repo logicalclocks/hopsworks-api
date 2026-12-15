@@ -30,8 +30,8 @@ if TYPE_CHECKING:
     from .models import PassPolicy
 
 
-# A trace as the runner assembles it: the `agent_trace_features` row plus the
-# raw spans, so trajectory evaluators can inspect tool order.
+# A trace as the runner assembles it from the trace endpoint: its totals plus
+# the raw spans, so trajectory evaluators can inspect tool order.
 Trace = dict[str, Any]
 
 
