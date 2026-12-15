@@ -11,10 +11,14 @@ for the rest.
 
 from __future__ import annotations
 
-from typing import Any
+import os
 
 import click
 from hopsworks.cli import output, session
+
+
+# How many entries one listing request asks for.
+_PAGE_SIZE = 1000
 
 
 @click.group("files")
@@ -28,37 +32,48 @@ def files_group() -> None:
 def dataset_list(ctx: click.Context, path: str) -> None:
     """List files under ``path`` in the project's HopsFS.
 
-    An empty path lists the project root. The SDK returns string paths for the
-    root and Inode objects for nested directories; we normalize both shapes to
-    a simple NAME/KIND/SIZE table.
+    An empty path lists the project root.
+    The SDK takes a slash for that listing, and a dataset path for the entries inside a dataset.
 
     Args:
         ctx: Click context.
         path: HopsFS path relative to the project root.
     """
+    from hopsworks_common.core.inode import Inode  # noqa: PLC0415
+
     project = session.get_project(ctx)
     api = project.get_dataset_api()
+    # A Hopsworks path is POSIX, which a Windows user may write with backslashes.
+    remote = path.replace("\\", "/") if os.name == "nt" else path
     try:
-        entries = api.list(path or "")
+        entries = []
+        while True:
+            page = api._list_entries(
+                remote or "/", offset=len(entries), limit=_PAGE_SIZE
+            )
+            entries.extend(page)
+            if len(page) < _PAGE_SIZE:
+                break
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Could not list '{path}': {exc}") from exc
 
-    rows = [_entry_row(e) for e in entries or []]
+    rows = []
+    for entry in entries:
+        name = _project_relative(entry.path, project.name)
+        # The project root lists datasets, which are directories.
+        if isinstance(entry, Inode) and not entry.dir:
+            rows.append([name, "file", entry._size])
+        else:
+            rows.append([name, "dir", "-"])
     output.print_table(["NAME", "KIND", "SIZE"], rows)
 
 
-def _entry_row(entry: Any) -> list[Any]:
-    if isinstance(entry, str):
-        return [entry, "-", "-"]
-    name = getattr(entry, "name", None) or getattr(entry, "path", "?")
-    kind = (
-        "dir"
-        if getattr(entry, "dir", False)
-        or str(getattr(entry, "kind", "")).lower() == "dir"
-        else "file"
-    )
-    size = getattr(entry, "size", "-")
-    return [name, kind, size]
+def _project_relative(path: str, project_name: str) -> str:
+    """`path` relative to the project, or whole when it is outside it, such as a dataset shared from another project."""
+    prefix = f"/Projects/{project_name}"
+    if path == prefix or path.startswith(prefix + "/"):
+        return path[len(prefix) :]
+    return path
 
 
 @files_group.command("mkdir")
@@ -144,7 +159,9 @@ def dataset_download(
             path=remote_path, local_path=local_path, overwrite=overwrite
         )
     except Exception as exc:  # noqa: BLE001
-        raise click.ClickException(f"Download failed: {exc}") from exc
+        raise click.ClickException(
+            f"Download of '{remote_path}' failed: {exc}"
+        ) from exc
     output.success("✓ Downloaded to %s", path)
 
 

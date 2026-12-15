@@ -38,7 +38,7 @@ from hsfs.core import (
 )
 from hsfs.core import data_source as ds
 from hsfs.core.feature_descriptive_statistics import FeatureDescriptiveStatistics
-from hsfs.core.feature_logging import LoggingMetaData
+from hsfs.core.feature_logging import FeatureLogging, LoggingMetaData
 from hsfs.hopsworks_udf import udf
 from hsfs.serving_key import ServingKey
 from hsfs.storage_connector import BigQueryConnector, StorageConnector
@@ -731,7 +731,9 @@ class TestFeatureViewEngine:
 
         # Act
         fv_engine._create_training_dataset(
-            feature_view_obj=None, training_dataset_obj=None, user_write_options={}
+            feature_view_obj=None,
+            training_dataset_obj=MagicMock(),
+            user_write_options={},
         )
 
         # Assert
@@ -794,10 +796,12 @@ class TestFeatureViewEngine:
         mock_fv_engine_create_training_data_metadata.return_value.splits = {}
 
         # Act
-        fv_engine._get_training_data(feature_view_obj=fv)
+        fv_engine._get_training_data(
+            feature_view_obj=fv, training_dataset_obj=MagicMock()
+        )
 
         # Assert
-        assert mock_fv_engine_get_training_dataset_metadata.call_count == 2
+        mock_fv_engine_get_training_dataset_metadata.assert_not_called()
         assert mock_fv_engine_create_training_data_metadata.call_count == 1
         assert mock_fv_engine_read_from_storage_connector.call_count == 1
         assert mock_fv_engine_compute_training_dataset_statistics.call_count == 0
@@ -908,7 +912,9 @@ class TestFeatureViewEngine:
         mock_fv_engine_create_training_data_metadata.return_value.splits = {}
 
         # Act
-        fv_engine._get_training_data(feature_view_obj=fv)
+        fv_engine._get_training_data(
+            feature_view_obj=fv, training_dataset_obj=MagicMock()
+        )
 
         expected_schema = [
             TrainingDatasetFeature(name="id", type="bigint", label=False),
@@ -935,7 +941,7 @@ class TestFeatureViewEngine:
         ]
 
         # Assert
-        assert mock_fv_engine_get_training_dataset_metadata.call_count == 2
+        mock_fv_engine_get_training_dataset_metadata.assert_not_called()
         assert mock_fv_engine_create_training_data_metadata.call_count == 1
         assert mock_fv_engine_read_from_storage_connector.call_count == 1
         assert mock_fv_engine_compute_training_dataset_statistics.call_count == 0
@@ -1006,7 +1012,7 @@ class TestFeatureViewEngine:
         fv_engine._get_training_data(feature_view_obj=fv, training_dataset_version=1)
 
         # Assert
-        assert mock_fv_engine_get_training_dataset_metadata.call_count == 3
+        mock_fv_engine_get_training_dataset_metadata.assert_called_once_with(fv, 1)
         assert mock_fv_engine_create_training_data_metadata.call_count == 0
         assert mock_fv_engine_read_from_storage_connector.call_count == 1
         assert mock_fv_engine_compute_training_dataset_statistics.call_count == 0
@@ -1143,7 +1149,7 @@ class TestFeatureViewEngine:
         ]
 
         # Assert
-        assert mock_fv_engine_get_training_dataset_metadata.call_count == 3
+        mock_fv_engine_get_training_dataset_metadata.assert_called_once_with(fv, 1)
         assert mock_fv_engine_create_training_data_metadata.call_count == 0
         assert mock_fv_engine_read_from_storage_connector.call_count == 1
         assert mock_fv_engine_compute_training_dataset_statistics.call_count == 0
@@ -1200,10 +1206,12 @@ class TestFeatureViewEngine:
         mock_fv_engine_create_training_data_metadata.return_value.splits = []
 
         # Act
-        fv_engine._get_training_data(feature_view_obj=fv)
+        fv_engine._get_training_data(
+            feature_view_obj=fv, training_dataset_obj=MagicMock()
+        )
 
         # Assert
-        assert mock_fv_engine_get_training_dataset_metadata.call_count == 2
+        mock_fv_engine_get_training_dataset_metadata.assert_not_called()
         assert mock_fv_engine_create_training_data_metadata.call_count == 1
         assert mock_fv_engine_read_from_storage_connector.call_count == 0
         assert mock_fv_engine_compute_training_dataset_statistics.call_count == 1
@@ -1258,10 +1266,12 @@ class TestFeatureViewEngine:
         mock_fv_engine_create_training_data_metadata.return_value.splits = splits
 
         # Act
-        fv_engine._get_training_data(feature_view_obj=fv, splits=splits)
+        fv_engine._get_training_data(
+            feature_view_obj=fv, splits=splits, training_dataset_obj=MagicMock()
+        )
 
         # Assert
-        assert mock_fv_engine_get_training_dataset_metadata.call_count == 2
+        mock_fv_engine_get_training_dataset_metadata.assert_not_called()
         assert mock_fv_engine_create_training_data_metadata.call_count == 1
         assert mock_fv_engine_read_from_storage_connector.call_count == 1
         assert mock_fv_engine_compute_training_dataset_statistics.call_count == 0
@@ -1311,7 +1321,9 @@ class TestFeatureViewEngine:
 
         # Act
         with pytest.raises(ValueError) as e_info:
-            fv_engine._get_training_data(feature_view_obj=fv, splits=[ss])
+            fv_engine._get_training_data(
+                feature_view_obj=fv, splits=[ss], training_dataset_obj=MagicMock()
+            )
 
         # Assert
         assert (
@@ -1372,7 +1384,9 @@ class TestFeatureViewEngine:
 
         # Act
         with pytest.raises(ValueError) as e_info:
-            fv_engine._get_training_data(feature_view_obj=fv)
+            fv_engine._get_training_data(
+                feature_view_obj=fv, training_dataset_obj=MagicMock()
+            )
 
         # Assert
         assert (
@@ -1437,7 +1451,9 @@ class TestFeatureViewEngine:
 
         # Act
         with pytest.raises(ValueError) as e_info:
-            fv_engine._get_training_data(feature_view_obj=fv)
+            fv_engine._get_training_data(
+                feature_view_obj=fv, training_dataset_obj=MagicMock()
+            )
 
         # Assert
         assert (
@@ -1936,7 +1952,7 @@ class TestFeatureViewEngine:
             "hsfs.core.feature_view_engine.FeatureViewEngine._get_training_dataset_metadata"
         )
         mocker.patch(
-            "hsfs.core.feature_view_engine.FeatureViewEngine._get_training_dataset_schema",
+            "hsfs.core.feature_view_engine.FeatureViewEngine._training_schema_for_version",
             return_value=[],
         )
         mocker.patch("hsfs.core.feature_view_engine.FeatureViewEngine._get_batch_query")
@@ -1999,7 +2015,7 @@ class TestFeatureViewEngine:
             "hsfs.core.feature_view_engine.FeatureViewEngine._get_training_dataset_metadata"
         )
         mocker.patch(
-            "hsfs.core.feature_view_engine.FeatureViewEngine._get_training_dataset_schema",
+            "hsfs.core.feature_view_engine.FeatureViewEngine._training_schema_for_version",
             return_value=[],
         )
         mocker.patch("hsfs.core.feature_view_engine.FeatureViewEngine._get_batch_query")
@@ -2535,7 +2551,7 @@ class TestFeatureViewEngine:
 
         # Act
         _ = fv_engine._create_training_data_metadata(
-            feature_view_obj=fv, training_dataset_obj=None
+            feature_view_obj=fv, training_dataset_obj=MagicMock()
         )
 
         # Assert
@@ -3012,6 +3028,7 @@ class TestFeatureViewEngine:
         # Arrange
         feature_store_id = 99
 
+        mocker.patch("hopsworks_common.client._get_instance")  # for arrow_flight_client
         mocker.patch("hsfs.core.feature_view_api.FeatureViewApi")
         mock_engine_get_type = mocker.patch(
             "hsfs.engine._get_type", return_value="python"
@@ -4839,6 +4856,425 @@ class TestFeatureViewEngine:
         untransformed_names.assert_called_once_with(5)
         label_names.assert_called_once_with(5)
 
+    def test_feature_logging_legacy_classification(self):
+        legacy_fg = MagicMock()
+        combined_fg = MagicMock()
+
+        assert FeatureLogging(1, legacy_fg, combined_fg)._is_legacy
+        assert not FeatureLogging(1, None, combined_fg)._is_legacy
+
+        legacy_names = ["log_id", "td_version", "log_time", "hsml_model", "label"]
+        new_names = ["log_id", "model_name", "model_version", "predicted_label"]
+        corrupted_names = ["log_id", "model_name", "model_version", "hsml_model"]
+        assert FeatureLogging._uses_legacy_model_column(legacy_names)
+        assert not FeatureLogging._uses_legacy_model_column(new_names)
+        # Fail closed: a feature group with both model columns is treated as current schema.
+        assert not FeatureLogging._uses_legacy_model_column(corrupted_names)
+
+        assert FeatureLogging._prediction_column_names(["label"], legacy_names) == {
+            "label": "label"
+        }
+        assert FeatureLogging._prediction_column_names(["label"], new_names) == {
+            "label": "predicted_label"
+        }
+        # Fail closed: both the bare and prefixed columns present resolves to the prefixed name.
+        assert FeatureLogging._prediction_column_names(
+            ["label"], ["label", "predicted_label"]
+        ) == {"label": "predicted_label"}
+
+    def _legacy_logging_fg(self):
+        return feature_group.FeatureGroup(
+            name="fv_name_1_logging_untransformed",
+            version=1,
+            featurestore_id=99,
+            primary_key=["log_id"],
+            partition_key=[],
+            features=[
+                feature.Feature("log_id", primary=True, type="string"),
+                feature.Feature("td_version", type="bigint"),
+                feature.Feature("log_time", type="timestamp"),
+                feature.Feature("hsml_model", type="string"),
+                feature.Feature("feature_1", type="double"),
+                feature.Feature("feature_2", type="double"),
+                feature.Feature("label", type="bigint"),
+            ],
+            id=12,
+            stream=False,
+            featurestore_name="test_fs",
+        )
+
+    def test_get_feature_logging_data_legacy_model_column(self, mocker):
+        # Arrange
+        feature_store_id = 99
+
+        mocker.patch("hsfs.core.feature_view_api.FeatureViewApi")
+        mocked_engine = mocker.Mock()
+        mocker.patch("hsfs.engine._get_instance", return_value=mocked_engine)
+        mocked_engine._get_feature_logging_df.return_value = (pd.DataFrame, None, None)
+        mocker.patch("hsfs.engine._get_type", return_value="python")
+
+        fv_engine = feature_view_engine.FeatureViewEngine(
+            feature_store_id=feature_store_id
+        )
+
+        fg = feature_group.FeatureGroup(
+            name="test1",
+            version=1,
+            featurestore_id=99,
+            primary_key=["primary_key"],
+            event_time="event_time",
+            partition_key=[],
+            features=[
+                feature.Feature("primary_key", primary=True, type="bigint"),
+                feature.Feature("event_time", type="timestamp"),
+                feature.Feature("feature_1", type="float"),
+                feature.Feature("feature_2", type="float"),
+            ],
+            id=11,
+            stream=False,
+            featurestore_name="test_fs",
+        )
+        fv = feature_view.FeatureView(
+            name="fv_name",
+            version=1,
+            featurestore_id=feature_store_id,
+            query=fg.select_all(),
+        )
+        fv.schema = [
+            TrainingDatasetFeature("feature_1", type="double"),
+            TrainingDatasetFeature("feature_2", type="double"),
+            TrainingDatasetFeature(name="label", type="bigint", label=True),
+        ]
+        fv._serving_keys = []
+        fv._FeatureView__extra_logging_column_names = []
+
+        legacy_logging_fg = self._legacy_logging_fg()
+
+        # Act
+        fv_engine._get_feature_logging_data(
+            fv=fv,
+            logging_feature_group=legacy_logging_fg,
+            untransformed_features=pd.DataFrame(
+                {"feature_1": [0.1], "feature_2": [0.2]}
+            ),
+            predictions=pd.DataFrame({"label": [1]}),
+            model_name="test_model",
+            model_version=1,
+            return_list=False,
+        )
+
+        # Assert: the legacy hsml_model column receives the concatenated model identity.
+        call_args = mocked_engine._get_feature_logging_df.call_args
+        assert call_args[1]["model_col_name"] == "hsml_model"
+        assert call_args[1]["model_name"] == "test_model_1"
+        # hsml_model is metadata, not an expected user data column.
+        assert "hsml_model" not in call_args[1]["logging_features"]
+
+    @pytest.mark.parametrize(
+        "model_name, model_version", [("test_model", None), (None, 1)]
+    )
+    def test_get_feature_logging_data_legacy_model_column_requires_name_and_version(
+        self, mocker, model_name, model_version
+    ):
+        # Arrange
+        feature_store_id = 99
+
+        mocker.patch("hsfs.core.feature_view_api.FeatureViewApi")
+        mocked_engine = mocker.Mock()
+        mocker.patch("hsfs.engine._get_instance", return_value=mocked_engine)
+        mocker.patch("hsfs.engine._get_type", return_value="python")
+
+        fv_engine = feature_view_engine.FeatureViewEngine(
+            feature_store_id=feature_store_id
+        )
+
+        fg = feature_group.FeatureGroup(
+            name="test1",
+            version=1,
+            featurestore_id=99,
+            primary_key=["primary_key"],
+            event_time="event_time",
+            partition_key=[],
+            features=[
+                feature.Feature("primary_key", primary=True, type="bigint"),
+                feature.Feature("event_time", type="timestamp"),
+                feature.Feature("feature_1", type="float"),
+                feature.Feature("feature_2", type="float"),
+            ],
+            id=11,
+            stream=False,
+            featurestore_name="test_fs",
+        )
+        fv = feature_view.FeatureView(
+            name="fv_name",
+            version=1,
+            featurestore_id=feature_store_id,
+            query=fg.select_all(),
+        )
+        fv.schema = [
+            TrainingDatasetFeature("feature_1", type="double"),
+            TrainingDatasetFeature("feature_2", type="double"),
+            TrainingDatasetFeature(name="label", type="bigint", label=True),
+        ]
+        fv._serving_keys = []
+        fv._FeatureView__extra_logging_column_names = []
+
+        # Act / Assert: half a model identity in hsml_model could never be selected by a model filter.
+        with pytest.raises(FeatureStoreException, match="must be passed together"):
+            fv_engine._get_feature_logging_data(
+                fv=fv,
+                logging_feature_group=self._legacy_logging_fg(),
+                untransformed_features=pd.DataFrame(
+                    {"feature_1": [0.1], "feature_2": [0.2]}
+                ),
+                predictions=pd.DataFrame({"label": [1]}),
+                model_name=model_name,
+                model_version=model_version,
+                return_list=False,
+            )
+        mocked_engine._get_feature_logging_df.assert_not_called()
+
+    def test_log_features_legacy_per_kind_targeting_untransformed(self, mocker):
+        # Arrange
+        mocker.patch("hsfs.core.feature_view_api.FeatureViewApi")
+        fv_engine = feature_view_engine.FeatureViewEngine(feature_store_id=99)
+        mocker.patch.object(
+            fv_engine, "_get_feature_logging_data", return_value=pd.DataFrame()
+        )
+        untransformed_fg = MagicMock()
+        transformed_fg = MagicMock()
+        legacy_feature_logging = FeatureLogging(1, transformed_fg, untransformed_fg)
+
+        # Act: only untransformed-kind data supplied.
+        fv_engine._log_features(
+            fv=mocker.Mock(),
+            feature_logging=legacy_feature_logging,
+            untransformed_features=pd.DataFrame({"feature_1": [0.1]}),
+        )
+
+        # Assert: the transformed feature group receives no row.
+        assert untransformed_fg.insert.call_count == 1
+        transformed_fg.insert.assert_not_called()
+
+    def test_log_features_legacy_per_kind_targeting_transformed(self, mocker):
+        # Arrange
+        mocker.patch("hsfs.core.feature_view_api.FeatureViewApi")
+        fv_engine = feature_view_engine.FeatureViewEngine(feature_store_id=99)
+        mocker.patch.object(
+            fv_engine, "_get_feature_logging_data", return_value=pd.DataFrame()
+        )
+        untransformed_fg = MagicMock()
+        transformed_fg = MagicMock()
+        legacy_feature_logging = FeatureLogging(1, transformed_fg, untransformed_fg)
+
+        # Act: only transformed data supplied.
+        fv_engine._log_features(
+            fv=mocker.Mock(),
+            feature_logging=legacy_feature_logging,
+            transformed_features=pd.DataFrame({"min_max_scaler_feature_1": [0.1]}),
+        )
+
+        # Assert: the untransformed feature group receives no row.
+        transformed_fg.insert.assert_called_once()
+        untransformed_fg.insert.assert_not_called()
+
+    def test_log_features_combined_fg_unaffected_by_targeting(self, mocker):
+        # Arrange
+        mocker.patch("hsfs.core.feature_view_api.FeatureViewApi")
+        fv_engine = feature_view_engine.FeatureViewEngine(feature_store_id=99)
+        mocker.patch.object(
+            fv_engine, "_get_feature_logging_data", return_value=pd.DataFrame()
+        )
+        combined_fg = MagicMock()
+        combined_feature_logging = FeatureLogging(1, None, combined_fg)
+
+        # Act: transformed-only data on a combined feature group still lands there.
+        fv_engine._log_features(
+            fv=mocker.Mock(),
+            feature_logging=combined_feature_logging,
+            transformed_features=pd.DataFrame({"min_max_scaler_feature_1": [0.1]}),
+        )
+
+        # Assert
+        combined_fg.insert.assert_called_once()
+
+    def test_read_feature_logs_legacy_model_filter(self, mocker):
+        # Arrange
+        mocker.patch("hsfs.core.feature_view_api.FeatureViewApi")
+        mocked_engine = mocker.Mock()
+        mocker.patch("hsfs.engine._get_instance", return_value=mocked_engine)
+        fv_engine = feature_view_engine.FeatureViewEngine(feature_store_id=99)
+
+        legacy_logging_fg = self._legacy_logging_fg()
+        mocker.patch.object(
+            fv_engine,
+            "_get_feature_logging",
+            return_value=mocker.Mock(
+                transport="realtime",
+                get_feature_group=mocker.Mock(return_value=legacy_logging_fg),
+            ),
+        )
+        mocker.patch.object(fv_engine, "_get_fv_feature_name_map", return_value={})
+        query = MagicMock()
+        query.filter.return_value = query
+        mocker.patch.object(
+            feature_group.FeatureGroup, "select_all", return_value=query
+        )
+
+        # Act: model object filters on the concatenated hsml_model value.
+        mock_hsml_model = mocker.Mock()
+        mock_hsml_model.name = "test_model"
+        mock_hsml_model.version = 2
+        fv_engine._read_feature_logs(fv=mocker.Mock(), hsml_model=mock_hsml_model)
+
+        # Assert
+        applied_filter = query.filter.call_args[0][0]
+        assert applied_filter._feature.name == "hsml_model"
+        assert applied_filter._condition == "EQUALS"
+        assert applied_filter._value == "test_model_2"
+
+    def test_read_feature_logs_legacy_model_name_and_version_filter(self, mocker):
+        # Arrange
+        mocker.patch("hsfs.core.feature_view_api.FeatureViewApi")
+        mocked_engine = mocker.Mock()
+        mocker.patch("hsfs.engine._get_instance", return_value=mocked_engine)
+        fv_engine = feature_view_engine.FeatureViewEngine(feature_store_id=99)
+
+        legacy_logging_fg = self._legacy_logging_fg()
+        mocker.patch.object(
+            fv_engine,
+            "_get_feature_logging",
+            return_value=mocker.Mock(
+                transport="realtime",
+                get_feature_group=mocker.Mock(return_value=legacy_logging_fg),
+            ),
+        )
+        mocker.patch.object(fv_engine, "_get_fv_feature_name_map", return_value={})
+        query = MagicMock()
+        query.filter.return_value = query
+        mocker.patch.object(
+            feature_group.FeatureGroup, "select_all", return_value=query
+        )
+
+        # Act
+        fv_engine._read_feature_logs(
+            fv=mocker.Mock(), model_name="test_model", model_version=3
+        )
+
+        # Assert: one exact-match filter on the concatenated value.
+        assert query.filter.call_count == 1
+        applied_filter = query.filter.call_args[0][0]
+        assert applied_filter._feature.name == "hsml_model"
+        assert applied_filter._condition == "EQUALS"
+        assert applied_filter._value == "test_model_3"
+
+    def test_read_feature_logs_legacy_model_name_only_raises(self, mocker):
+        # Arrange
+        mocker.patch("hsfs.core.feature_view_api.FeatureViewApi")
+        mocked_engine = mocker.Mock()
+        mocker.patch("hsfs.engine._get_instance", return_value=mocked_engine)
+        fv_engine = feature_view_engine.FeatureViewEngine(feature_store_id=99)
+
+        legacy_logging_fg = self._legacy_logging_fg()
+        mocker.patch.object(
+            fv_engine,
+            "_get_feature_logging",
+            return_value=mocker.Mock(
+                transport="realtime",
+                get_feature_group=mocker.Mock(return_value=legacy_logging_fg),
+            ),
+        )
+        mocker.patch.object(fv_engine, "_get_fv_feature_name_map", return_value={})
+        query = MagicMock()
+        query.filter.return_value = query
+        mocker.patch.object(
+            feature_group.FeatureGroup, "select_all", return_value=query
+        )
+
+        # Act + Assert: a LIKE prefix match would return sibling models, so refuse.
+        with pytest.raises(FeatureStoreException, match="model_name alone"):
+            fv_engine._read_feature_logs(fv=mocker.Mock(), model_name="test_model")
+
+    def test_read_feature_logs_combined_model_filter_applies_both_columns(self, mocker):
+        # Arrange
+        mocker.patch("hsfs.core.feature_view_api.FeatureViewApi")
+        mocked_engine = mocker.Mock()
+        mocker.patch("hsfs.engine._get_instance", return_value=mocked_engine)
+        fv_engine = feature_view_engine.FeatureViewEngine(feature_store_id=99)
+
+        combined_logging_fg = feature_group.FeatureGroup(
+            name="fv_name_1_log",
+            version=1,
+            featurestore_id=99,
+            primary_key=["log_id"],
+            partition_key=[],
+            features=[
+                feature.Feature("log_id", primary=True, type="string"),
+                feature.Feature("model_name", type="string"),
+                feature.Feature("model_version", type="string"),
+                feature.Feature("feature_1", type="double"),
+                feature.Feature("predicted_label", type="bigint"),
+            ],
+            id=13,
+            stream=False,
+            featurestore_name="test_fs",
+        )
+        mocker.patch.object(
+            fv_engine,
+            "_get_feature_logging",
+            return_value=mocker.Mock(
+                transport="realtime",
+                get_feature_group=mocker.Mock(return_value=combined_logging_fg),
+            ),
+        )
+        mocker.patch.object(fv_engine, "_get_fv_feature_name_map", return_value={})
+        query = MagicMock()
+        query.filter.return_value = query
+        mocker.patch.object(
+            feature_group.FeatureGroup, "select_all", return_value=query
+        )
+        mock_hsml_model = mocker.Mock()
+        mock_hsml_model.name = "test_model"
+        mock_hsml_model.version = 2
+
+        # Act
+        fv_engine._read_feature_logs(fv=mocker.Mock(), hsml_model=mock_hsml_model)
+
+        # Assert: both conditions survive (Python `and` would keep only the right one).
+        applied = query.filter.call_args[0][0]
+        assert applied._type == "AND"
+        left = applied.get_left_filter_or_logic()
+        right = applied.get_right_filter_or_logic()
+        assert (left._feature.name, str(left._value)) == ("model_name", "test_model")
+        assert (right._feature.name, str(right._value)) == ("model_version", "2")
+
+    def test_read_feature_logs_legacy_model_version_only_raises(self, mocker):
+        # Arrange
+        mocker.patch("hsfs.core.feature_view_api.FeatureViewApi")
+        mocked_engine = mocker.Mock()
+        mocker.patch("hsfs.engine._get_instance", return_value=mocked_engine)
+        fv_engine = feature_view_engine.FeatureViewEngine(feature_store_id=99)
+
+        legacy_logging_fg = self._legacy_logging_fg()
+        mocker.patch.object(
+            fv_engine,
+            "_get_feature_logging",
+            return_value=mocker.Mock(
+                transport="realtime",
+                get_feature_group=mocker.Mock(return_value=legacy_logging_fg),
+            ),
+        )
+        mocker.patch.object(fv_engine, "_get_fv_feature_name_map", return_value={})
+        query = MagicMock()
+        query.filter.return_value = query
+        mocker.patch.object(
+            feature_group.FeatureGroup, "select_all", return_value=query
+        )
+
+        # Act + Assert
+        with pytest.raises(FeatureStoreException, match="model_version alone"):
+            fv_engine._read_feature_logs(fv=mocker.Mock(), model_version=2)
+
 
 class TestFeatureLoggingWithoutEventTime:
     """A root feature group without an event time must not add a column named `None` to the log."""
@@ -4871,3 +5307,219 @@ class TestFeatureLoggingWithoutEventTime:
         assert event_time[0] == expected_data
         assert event_time[1] == expected_names
         assert event_time[2] == constants.FEATURE_LOGGING.EVENT_TIME
+
+
+class TestReadWithSpine:
+    """The Spark branch of `_read_with_spine` owns the lifetime of the session temporary view."""
+
+    def _engine(self, mocker, read_result=None, read_raises=None):
+        spark_engine = MagicMock()
+        mocker.patch(
+            "hsfs.core.feature_view_engine.engine._get_type", return_value="spark"
+        )
+        mocker.patch(
+            "hsfs.core.feature_view_engine.engine._get_instance",
+            return_value=spark_engine,
+        )
+        batch_query = MagicMock()
+        if read_raises is not None:
+            batch_query.read.side_effect = read_raises
+        else:
+            batch_query.read.return_value = read_result
+        spine = MagicMock()
+        spine.table_name = "__hopsworks_spine_3f9a"
+        fv_engine = feature_view_engine.FeatureViewEngine(feature_store_id=99)
+        return fv_engine, batch_query, spine, spark_engine
+
+    def test_spark_read_drops_the_temporary_view(self, mocker):
+        fv_engine, batch_query, spine, spark_engine = self._engine(
+            mocker, read_result="df"
+        )
+
+        result = fv_engine._read_with_spine(batch_query, spine, {}, "default")
+
+        assert result == "df"
+        spark_engine._drop_spine_temporary_view.assert_called_once_with(
+            "__hopsworks_spine_3f9a"
+        )
+
+    def test_the_temporary_view_is_dropped_when_the_read_fails(self, mocker):
+        fv_engine, batch_query, spine, spark_engine = self._engine(
+            mocker, read_raises=RuntimeError("boom")
+        )
+
+        with pytest.raises(RuntimeError):
+            fv_engine._read_with_spine(batch_query, spine, {}, "default")
+
+        spark_engine._drop_spine_temporary_view.assert_called_once_with(
+            "__hopsworks_spine_3f9a"
+        )
+
+
+class TestTrainingSpine:
+    """`spine_df` re-anchors a training-data call the same way it does a batch read."""
+
+    def _engine(self):
+        return feature_view_engine.FeatureViewEngine(feature_store_id=99)
+
+    def test_no_serving_keys_means_no_spine(self):
+        assert self._engine()._training_spine(MagicMock(), None, None) is None
+
+    def test_spine_and_serving_keys_together_are_refused(self):
+        # They both replace the left side of the query, so one call cannot mean both.
+        with pytest.raises(FeatureStoreException, match="one or the other"):
+            self._engine()._training_spine(
+                MagicMock(), pd.DataFrame([{"a": 1}]), MagicMock()
+            )
+
+    def test_passthrough_is_on_for_training(self, mocker):
+        # A labels frame carries columns the view does not define; refusing them would defeat
+        # the purpose, which is why training differs from get_batch_data here.
+        built = mocker.patch("hsfs.core.feature_view_engine.InferenceSpine")
+        fv = MagicMock()
+        frame = pd.DataFrame([{"a": 1}])
+        self._engine()._training_spine(fv, frame, None)
+        built.assert_called_once_with(fv, frame, allow_passthrough=True)
+
+    def test_materialisation_keeps_the_staged_file(self, mocker):
+        # The Spark job reads the spine after the call returns, so deleting it here would race.
+        mocker.patch(
+            "hsfs.core.feature_view_engine.engine._get_type", return_value="python"
+        )
+        dataset_api = mocker.patch(
+            "hopsworks_common.core.dataset_api.DatasetApi"
+        ).return_value
+        spine = MagicMock()
+        spine.basename = "abc.parquet"
+        with self._engine()._staged_spine(spine, keep_file=True):
+            pass
+        dataset_api.remove.assert_not_called()
+
+    def test_create_training_dataset_forwards_the_spine_and_records_it(self, mocker):
+        # The create helper accepted spine_df and dropped it, so every materialised create built
+        # the historical population while batch inference used the caller's rows.
+        mocker.patch("hsfs.core.feature_view_api.FeatureViewApi")
+        mocker.patch("hsfs.core.feature_view_engine.FeatureViewEngine._set_event_time")
+        mocker.patch(
+            "hsfs.core.feature_view_engine.FeatureViewEngine._create_training_data_metadata"
+        )
+        compute = mocker.patch(
+            "hsfs.core.feature_view_engine.FeatureViewEngine._compute_training_dataset"
+        )
+        td = MagicMock()
+        frame = pd.DataFrame([{"id": 1}])
+
+        self._engine()._create_training_dataset(MagicMock(), td, {}, spine_df=frame)
+
+        assert compute.call_args.kwargs["spine_df"] is frame
+        assert td.spine_anchored is True
+
+    def test_create_without_a_spine_records_that_too(self, mocker):
+        mocker.patch("hsfs.core.feature_view_api.FeatureViewApi")
+        mocker.patch("hsfs.core.feature_view_engine.FeatureViewEngine._set_event_time")
+        mocker.patch(
+            "hsfs.core.feature_view_engine.FeatureViewEngine._create_training_data_metadata"
+        )
+        mocker.patch(
+            "hsfs.core.feature_view_engine.FeatureViewEngine._compute_training_dataset"
+        )
+        td = MagicMock()
+        self._engine()._create_training_dataset(MagicMock(), td, {})
+        assert td.spine_anchored is False
+
+    def test_an_in_memory_training_dataset_records_the_spine_too(self, mocker):
+        # _get_training_data creates its own metadata, so the flag had to be set there as well as
+        # in _create_training_dataset. Without it every training_data(spine_df=...) version was
+        # recorded as not spine-anchored and read back from the feature view's own rows.
+        mocker.patch("hsfs.core.feature_view_api.FeatureViewApi")
+        mocker.patch("hsfs.core.feature_view_engine.FeatureViewEngine._set_event_time")
+        created = mocker.patch(
+            "hsfs.core.feature_view_engine.FeatureViewEngine._create_training_data_metadata"
+        )
+        created.return_value.splits = []
+        created.return_value.training_dataset_type = "IN_MEMORY_TRAINING_DATASET"
+        created.return_value.IN_MEMORY = "IN_MEMORY_TRAINING_DATASET"
+        mocker.patch("hsfs.engine._get_instance")
+        mocker.patch(
+            "hsfs.core.feature_view_engine.FeatureViewEngine._check_feature_group_accessibility"
+        )
+        mocker.patch("hsfs.core.feature_view_engine.FeatureViewEngine._get_batch_query")
+        mocker.patch("hsfs.core.feature_view_engine.FeatureViewEngine._staged_spine")
+        mocker.patch(
+            "hsfs.core.feature_view_engine.FeatureViewEngine._compute_training_dataset_statistics"
+        )
+        mocker.patch(
+            "hsfs.core.feature_view_engine.FeatureViewEngine._training_schema_for_version",
+            return_value=[],
+        )
+        mocker.patch("hsfs.core.feature_view_engine.InferenceSpine")
+        td = MagicMock()
+
+        self._engine()._get_training_data(
+            MagicMock(), training_dataset_obj=td, spine_df=pd.DataFrame([{"id": 1}])
+        )
+
+        assert td.spine_anchored is True
+
+    def test_a_lookback_rides_along_with_a_spine(self, mocker):
+        # A lookback bounds which feature group rows are candidates, not which spine rows come
+        # back, so dropping it changed results (a stale row instead of NULL) and unbounded the scan.
+        mock_fv_api = mocker.patch("hsfs.core.feature_view_api.FeatureViewApi")
+        mocker.patch("hsfs.engine._get_type", return_value="python")
+        query_obj = MagicMock()
+        query_obj._left_feature_group = MagicMock()
+        mock_fv_api.return_value._get_batch_query.return_value = query_obj
+        lookback = MagicMock()
+
+        result = self._engine()._get_batch_query(
+            MagicMock(), None, None, lookback=lookback, inference_spine=MagicMock()
+        )
+
+        assert result.lookback is lookback
+
+    def _td(self, anchored, version=3):
+        td = MagicMock()
+        td.spine_anchored = anchored
+        td.version = version
+        return td
+
+    def test_a_spine_anchored_version_cannot_be_read_without_the_spine(self):
+        with pytest.raises(
+            FeatureStoreException, match="version 3 was built from a `spine_df`"
+        ):
+            self._engine()._check_spine_matches(self._td(True), None)
+
+    def test_a_historical_version_cannot_be_recreated_on_a_spine(self):
+        with pytest.raises(FeatureStoreException, match="not from a `spine_df`"):
+            self._engine()._check_spine_matches(self._td(False), MagicMock())
+
+    def test_a_matching_population_passes(self):
+        self._engine()._check_spine_matches(self._td(True), MagicMock())
+        self._engine()._check_spine_matches(self._td(False), None)
+
+    def test_materialisation_of_a_spine_anchored_version_needs_the_spine(self, mocker):
+        # Reached by recreate and by the Spark job; either way the population must be given.
+        mocker.patch("hsfs.core.feature_view_api.FeatureViewApi")
+        batch_query = mocker.patch(
+            "hsfs.core.feature_view_engine.FeatureViewEngine._get_batch_query"
+        )
+        with pytest.raises(
+            FeatureStoreException, match="Pass the same `spine_df` again"
+        ):
+            self._engine()._compute_training_dataset(
+                MagicMock(), {}, training_dataset_obj=self._td(True)
+            )
+        batch_query.assert_not_called()
+
+    def test_a_read_removes_the_staged_file(self, mocker):
+        mocker.patch(
+            "hsfs.core.feature_view_engine.engine._get_type", return_value="python"
+        )
+        dataset_api = mocker.patch(
+            "hopsworks_common.core.dataset_api.DatasetApi"
+        ).return_value
+        spine = MagicMock()
+        spine.basename = "abc.parquet"
+        with self._engine()._staged_spine(spine):
+            pass
+        dataset_api.remove.assert_called_once()

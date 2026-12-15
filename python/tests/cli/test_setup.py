@@ -6,7 +6,9 @@ so the test can exercise branching without pulling in ``hopsworks``.
 
 from __future__ import annotations
 
+import os
 import re
+import sys
 from unittest import mock
 
 import pytest
@@ -14,6 +16,20 @@ from click.testing import CliRunner
 from hopsworks.cli import config
 from hopsworks.cli.commands import setup as setup_mod
 from hopsworks.cli.main import cli
+
+
+@pytest.fixture(autouse=True)
+def isolated_cwd(tmp_path, monkeypatch):
+    """Keep the scaffold `hops setup` writes out of the checkout.
+
+    A successful setup lays the agent instruction files down in the working
+    directory, and CliRunner does not isolate that, so without this every test
+    here writes them into the repository it is running from.
+    """
+    workdir = tmp_path / "cwd"
+    workdir.mkdir()
+    monkeypatch.chdir(workdir)
+    return workdir
 
 
 @pytest.fixture
@@ -50,6 +66,89 @@ def test_prefer_host_scheme():
     )
     assert f("http://other/x", "https://c.example") == "http://other/x"
     assert f("https://c.example/x", "https://c.example") == "https://c.example/x"
+    # The ingress names the server without the port the user gave.
+    assert f("http://c.example/x", "https://c.example:443") == "https://c.example:443/x"
+    assert f("http://c.example/x", "https://c.example:28181") == (
+        "https://c.example:28181/x"
+    )
+    assert f("http://c.example:28181/x", "https://c.example:28181") == (
+        "https://c.example:28181/x"
+    )
+    assert (
+        f("http://c.example:8080/x", "https://c.example") == "http://c.example:8080/x"
+    )
+
+
+def test_resolve_host_prefers_explicit_flag():
+    cfg = config.HopsConfig(host="https://old.example")
+    # --host wins with no prompt, interactive or not.
+    assert setup_mod._resolve_host(cfg, "https://new.example") == "https://new.example"
+
+
+def test_resolve_host_reuses_cached_when_non_interactive():
+    cfg = config.HopsConfig(host="https://old.example")
+    with mock.patch.object(setup_mod, "_interactive", return_value=False):
+        assert setup_mod._resolve_host(cfg, None) == "https://old.example"
+
+
+def test_resolve_host_prompts_and_switches_cluster(tmp_home):
+    # A dead cluster is cached; on a terminal the user types the new address and
+    # the stale credentials are dropped so they are not carried to the new host.
+    config.save(
+        config.HopsConfig(
+            host="https://dead.example",
+            api_key="K",
+            api_key_name="n",
+            project="p",
+            project_id=9,
+            feature_store_id=3,
+        )
+    )
+    cfg = config.load()
+    with (
+        mock.patch.object(setup_mod, "_interactive", return_value=True),
+        mock.patch.object(
+            setup_mod.click, "prompt", return_value="https://alive.example"
+        ),
+    ):
+        host = setup_mod._resolve_host(cfg, None)
+
+    assert host == "https://alive.example"
+    assert (cfg.api_key, cfg.project, cfg.project_id, cfg.feature_store_id) == (
+        None,
+        None,
+        None,
+        None,
+    )
+
+
+def test_setup_force_prompts_and_runs_flow_against_new_host(tmp_home):
+    """`hops setup --force` on a terminal lets the user repoint to a live cluster."""
+    config.save(
+        config.HopsConfig(
+            host="https://dead.example",
+            api_key="OLD.KEY",
+            api_key_name="n",
+            project="p",
+        )
+    )
+    with (
+        mock.patch.object(setup_mod.requests, "post", side_effect=_flow_post()),
+        mock.patch.object(setup_mod, "_open_browser", return_value=True),
+        mock.patch.object(setup_mod, "_interactive", return_value=True),
+        mock.patch.object(
+            setup_mod.click, "prompt", return_value="https://alive.example"
+        ),
+        mock.patch.object(setup_mod.auth, "verify") as verify,
+    ):
+        verify.return_value = mock.Mock()
+        verify.return_value.name = "demo"
+        result = CliRunner().invoke(cli, ["setup", "--force"])
+
+    assert result.exit_code == 0, result.output
+    assert verify.call_args.kwargs["host"] == "https://alive.example"
+    saved = config.load()
+    assert (saved.host, saved.api_key) == ("https://alive.example", "NEW.KEY")
 
 
 def test_setup_short_circuits_when_cached_key_works(tmp_home, monkeypatch):
@@ -69,6 +168,41 @@ def test_setup_short_circuits_when_cached_key_works(tmp_home, monkeypatch):
     assert result.exit_code == 0, result.output
     mock_verify.assert_called_once()
     assert "Connected" in result.output or "Connected" in (result.stderr or "")
+
+
+@pytest.mark.parametrize(
+    ("variable", "args", "expected"),
+    [
+        (None, ["setup"], False),
+        ("true", ["setup"], True),
+        (None, ["setup", "--verify"], True),
+        ("true", ["setup", "--no-verify"], False),
+    ],
+)
+def test_setup_checks_a_key_with_the_tls_setting_given(
+    tmp_home, monkeypatch, variable, args, expected
+):
+    config.save(
+        config.HopsConfig(
+            host="https://c.app.hopsworks.ai", api_key="K", project="demo"
+        )
+    )
+    monkeypatch.delenv("HOPSWORKS_HOSTNAME_VERIFICATION", raising=False)
+    if variable:
+        monkeypatch.setenv("HOPSWORKS_HOSTNAME_VERIFICATION", variable)
+    with (
+        mock.patch.object(setup_mod.requests, "post", side_effect=_flow_post()),
+        mock.patch.object(setup_mod, "_open_browser", return_value=True),
+        mock.patch.object(setup_mod.auth, "verify") as verify,
+    ):
+        verify.return_value = mock.Mock()
+        verify.return_value.name = "demo"
+        cached = CliRunner().invoke(cli, args)
+        fresh = CliRunner().invoke(cli, [*args, "--force"])
+    assert cached.exit_code == 0, cached.output
+    assert fresh.exit_code == 0, fresh.output
+    checks = [call.kwargs["hostname_verification"] for call in verify.call_args_list]
+    assert checks == [expected, expected]
 
 
 def test_setup_runs_token_flow_when_forced(tmp_home):
@@ -300,6 +434,43 @@ def test_setup_internal_mode_does_not_write_config(tmp_home, monkeypatch):
     assert not (tmp_home / ".hops.toml").exists()
 
 
+@pytest.mark.parametrize(
+    ("env", "args", "verified"),
+    [
+        ("true", [], "True"),
+        ("false", ["--verify"], "True"),
+        ("true", ["--no-verify"], "False"),
+    ],
+    ids=["environment", "root-flag", "no-verify"],
+)
+def test_setup_in_a_pod_verifies_as_the_resolved_setting(
+    tmp_home, monkeypatch, env, args, verified
+):
+    """In a pod the SDK lets HOPSWORKS_HOSTNAME_VERIFICATION override its argument, so the CLI sets it to the resolved setting while the SDK reads it."""
+    secrets = tmp_home / "secrets"
+    secrets.mkdir()
+    (secrets / "token.jwt").write_text("jwt-here")
+    monkeypatch.setenv("REST_ENDPOINT", "https://cluster.internal")
+    monkeypatch.setenv("SECRETS_DIR", str(secrets))
+    monkeypatch.setenv("PROJECT_NAME", "inside_project")
+    monkeypatch.setenv("HOPSWORKS_HOSTNAME_VERIFICATION", env)
+    seen = []
+
+    def login(**kwargs):
+        seen.append(os.environ["HOPSWORKS_HOSTNAME_VERIFICATION"])
+        project = mock.Mock()
+        project.name = "inside_project"
+        return project
+
+    fake_hopsworks = mock.MagicMock()
+    fake_hopsworks.login.side_effect = login
+    monkeypatch.setitem(sys.modules, "hopsworks", fake_hopsworks)
+    result = CliRunner().invoke(cli, [*args, "setup", "--no-scaffold"])
+
+    assert result.exit_code == 0, result.output
+    assert seen == [verified]
+
+
 def test_setup_signs_in_again_when_the_cached_key_is_dead(tmp_home):
     """A stale key must not end the command: re-running `hops setup` reconnects."""
     config.save(
@@ -330,7 +501,12 @@ def test_setup_signs_in_again_when_the_cached_key_is_dead(tmp_home):
     assert config.load().api_key == "NEW.KEY"
 
 
-def test_setup_success_prints_a_single_line(tmp_home):
+def test_setup_success_prints_a_single_line(tmp_home, isolated_cwd):
+    """A re-run with nothing to do stays quiet.
+
+    The scaffold still runs on this path, so the repository is set up first:
+    "quiet" means nothing changed, not that nothing was checked.
+    """
     config.save(
         config.HopsConfig(
             host="https://c.app.hopsworks.ai",
@@ -343,6 +519,10 @@ def test_setup_success_prints_a_single_line(tmp_home):
     verified.name = "demo"
 
     with mock.patch.object(setup_mod.auth, "verify", return_value=verified):
+        assert CliRunner().invoke(cli, ["setup"]).exit_code == 0
+        # Everything the scaffold writes is now present, including the skills
+        # whose absence the `hops skills install` hint reports.
+        CliRunner().invoke(cli, ["init"])
         result = CliRunner().invoke(cli, ["setup"])
 
     lines = [line for line in result.output.splitlines() if line.strip()]
@@ -411,3 +591,36 @@ def test_setup_failure_without_tls_trouble_has_no_hint(tmp_home):
         )
 
     assert "--insecure" not in result.output
+
+
+def test_setup_scaffolds_on_the_cached_key_path(tmp_home, isolated_cwd):
+    """A returning user in a new repository must still get the files.
+
+    The cached-key short-circuit is the common path; returning from it before
+    scaffolding left new repositories bare and never refreshed an existing one
+    after an SDK upgrade.
+    """
+    config.save(
+        config.HopsConfig(
+            host="https://c.app.hopsworks.ai", api_key="AAA.BBB", project="demo"
+        )
+    )
+    with mock.patch.object(setup_mod, "_cached_key_works", return_value=True):
+        result = CliRunner().invoke(cli, ["setup"])
+
+    assert result.exit_code == 0, result.output
+    assert (isolated_cwd / "AGENTS.md").is_file()
+    assert (isolated_cwd / ".claude/skills/hops/SKILL.md").is_file()
+
+
+def test_no_scaffold_is_honoured_on_the_cached_key_path(tmp_home, isolated_cwd):
+    config.save(
+        config.HopsConfig(
+            host="https://c.app.hopsworks.ai", api_key="AAA.BBB", project="demo"
+        )
+    )
+    with mock.patch.object(setup_mod, "_cached_key_works", return_value=True):
+        result = CliRunner().invoke(cli, ["setup", "--no-scaffold"])
+
+    assert result.exit_code == 0, result.output
+    assert not (isolated_cwd / "AGENTS.md").exists()

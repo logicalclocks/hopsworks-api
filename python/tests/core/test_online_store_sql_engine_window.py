@@ -47,7 +47,7 @@ class _FakeTaskThread:
         self.calls = []
         self.functions = []
 
-    def _submit(self, task):
+    def _submit(self, task, timeout=None):
         self.functions.append(task.task_function.__name__)
         self.calls.append(task.task_args)
         name = task.task_function.__name__
@@ -463,7 +463,9 @@ class TestSingleVectorDirectScan:
         }
         captured = {}
 
-        def fake_single_vector_result(entry, statements, scan_statements=None):
+        def fake_single_vector_result(
+            entry, statements, scan_statements=None, timeout=None
+        ):
             captured["scan_statements"] = scan_statements
             return {}
 
@@ -625,7 +627,9 @@ class TestBatchCollectDirectScans:
         }
         captured = {}
 
-        def fake_batch_vector_results(entries, statements, scan_statements=None):
+        def fake_batch_vector_results(
+            entries, statements, scan_statements=None, timeout=None
+        ):
             captured["scan_statements"] = scan_statements
             return [], []
 

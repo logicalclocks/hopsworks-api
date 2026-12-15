@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import atexit
+import contextlib
 import errno
 import logging
 import multiprocessing
@@ -44,7 +45,12 @@ from hsfs import (
 )
 from hsfs.core import transformation_function_api
 from hsfs.core.transformation_execution_dag import TransformationExecutionDAG
-from hsfs.hopsworks_udf import HopsworksUdf, UDFExecutionMode
+from hsfs.hopsworks_udf import (
+    _REQUEST_TRANSFORMATION_CONTEXT,
+    HopsworksUdf,
+    UDFExecutionMode,
+    _serving_transformation_context,
+)
 
 
 _logger = logging.getLogger(__name__)
@@ -222,6 +228,12 @@ class TransformationFunctionEngine:
         """Initialize the engine singleton in a worker process (needed for spawn)."""
         global _IS_TF_WORKER
         _IS_TF_WORKER = True
+        # A forked worker is a copy of the process that made it, context
+        # variables included. A pool built while a request held the serving
+        # context would start every worker holding it, and that context wins
+        # over the one each job supplies, so every later request would be
+        # transformed under the context of whichever request built the pool.
+        _REQUEST_TRANSFORMATION_CONTEXT.set(None)
         import hopsworks_common.connection
 
         hopsworks_common.connection._hsfs_engine_type = engine_type
@@ -487,6 +499,7 @@ class TransformationFunctionEngine:
         request_parameters: dict[str, Any] | None = None,
         expected_features: set[str] | None = None,
         n_processes: int | None = None,
+        observer: Any = None,
     ) -> list[dict[str, Any]] | pd.DataFrame | pl.DataFrame:
         """Apply the transformation functions in the DAG to the passed data.
 
@@ -507,6 +520,7 @@ class TransformationFunctionEngine:
             n_processes: Number of worker processes for applying transformation functions in parallel.
                 Defaults to `1` (sequential execution); a value above the DAG's maximum parallelism is capped, with a warning.
                 Ignored by the Spark engine.
+            observer: A serving phase from `transformation_telemetry` that times each function of a dict or list of dicts; `None` runs them untimed.
 
         Returns:
             The updated dataframe or list of dictionaries with the transformations applied.
@@ -539,22 +553,35 @@ class TransformationFunctionEngine:
             execution_graph, n_processes
         )
 
-        # Python path. Set the transformation context on every UDF, inject any
-        # request parameters, then delegate to the handler for the input shape.
-        for tf in execution_graph.nodes:
-            tf.hopsworks_udf.transformation_context = transformation_context
+        # Python path. Make the context the one this request runs under, inject
+        # any request parameters, then delegate to the handler for the input
+        # shape. The context is not written onto the UDF objects: a feature view
+        # holds one set of them and every caller shares it, so one request would
+        # otherwise be transformed under another's context.
         if request_parameters:
             data = TransformationFunctionEngine._update_request_parameter_data(
                 data, request_parameters
             )
 
-        if is_dataframe:
-            return TransformationFunctionEngine._apply_to_dataframe(
-                execution_graph, data, online, n_processes, expected_features
+        with _serving_transformation_context(transformation_context):
+            if is_dataframe:
+                return TransformationFunctionEngine._apply_to_dataframe(
+                    execution_graph,
+                    data,
+                    online,
+                    n_processes,
+                    expected_features,
+                    transformation_context,
+                )
+            return TransformationFunctionEngine._apply_to_dict_list(
+                execution_graph,
+                data,
+                online,
+                n_processes,
+                expected_features,
+                transformation_context,
+                observer,
             )
-        return TransformationFunctionEngine._apply_to_dict_list(
-            execution_graph, data, online, n_processes, expected_features
-        )
 
     @staticmethod
     def _transformed_column_layout(
@@ -603,6 +630,8 @@ class TransformationFunctionEngine:
         online: bool,
         n_processes: int | None,
         expected_features: set[str] | None,
+        transformation_context: dict[str, Any] | None = None,
+        observer: Any = None,
     ) -> dict[str, Any] | list[dict[str, Any]]:
         """Apply the transformations to a single dict or a list of dicts.
 
@@ -647,18 +676,30 @@ class TransformationFunctionEngine:
         if n_processes > 1:
             TransformationFunctionEngine._ensure_pool(n_processes)
             pool = TransformationFunctionEngine.__process_pool
-            TransformationFunctionEngine._schedule_dag(
-                execution_graph,
-                submit=lambda tf: pool.submit(
+
+            def submit(tf):
+                return pool.submit(
                     TransformationFunctionEngine._execute_udf,
                     udf=tf.hopsworks_udf,
                     data=task_inputs(tf),
                     online=online,
                     engine_type=engine_type,
-                ),
-                collect=merge,
-            )
-        else:
+                    # A forked worker inherits whatever context the pool was forked under, and its initializer clears that, so the request's context travels with each task instead.
+                    transformation_context=transformation_context,
+                )
+
+            if observer is None:
+                TransformationFunctionEngine._schedule_dag(
+                    execution_graph, submit=submit, collect=merge
+                )
+            else:
+                TransformationFunctionEngine._schedule_dag(
+                    execution_graph,
+                    *TransformationFunctionEngine._timed_callbacks(
+                        observer, submit, merge
+                    ),
+                )
+        elif observer is None:
             for tf in execution_graph.nodes:
                 merge(
                     tf,
@@ -669,6 +710,21 @@ class TransformationFunctionEngine:
                         engine_type=engine_type,
                     ),
                 )
+        else:
+            for tf in execution_graph.nodes:
+                started = observer._start()
+                try:
+                    result = TransformationFunctionEngine._execute_udf(
+                        udf=tf.hopsworks_udf,
+                        data=task_inputs(tf),
+                        online=online,
+                        engine_type=engine_type,
+                    )
+                except BaseException as error:
+                    observer._finish(tf, started, error)
+                    raise
+                observer._finish(tf, started)
+                merge(tf, result)
 
         cleaned = [
             {k: v for k, v in row.items() if k not in dropped_features} for row in rows
@@ -682,6 +738,7 @@ class TransformationFunctionEngine:
         online: bool,
         n_processes: int | None,
         expected_features: set[str] | None,
+        transformation_context: dict[str, Any] | None = None,
     ) -> pd.DataFrame | pl.DataFrame:
         """Apply the transformations to a pandas or polars DataFrame.
 
@@ -730,6 +787,7 @@ class TransformationFunctionEngine:
                 engine_type,
                 column_store,
                 merge,
+                transformation_context,
             )
 
         # Merge the accumulated outputs back into the frame, then project to the
@@ -762,6 +820,7 @@ class TransformationFunctionEngine:
         engine_type: str,
         column_store: dict[str, Any],
         merge: Callable[[transformation_function.TransformationFunction, Any], None],
+        transformation_context: dict[str, Any] | None = None,
     ) -> None:
         """Run the DataFrame DAG in parallel, staging the frame in shared memory.
 
@@ -801,6 +860,8 @@ class TransformationFunctionEngine:
                 "udf": tf.hopsworks_udf,
                 "online": online,
                 "engine_type": engine_type,
+                # A forked worker inherits whatever context the pool was forked under, and its initializer clears that, so the request's context travels with each task instead.
+                "transformation_context": transformation_context,
             }
             if use_shm:
                 predecessor_cols = {
@@ -862,15 +923,42 @@ class TransformationFunctionEngine:
         return transformed_data
 
     @staticmethod
+    def _timed_callbacks(observer, submit, merge):
+        """Wrap `_schedule_dag`'s callbacks so each pooled function is timed by `observer`.
+
+        Kept out of `_apply_to_dict_list`, whose closures would otherwise capture these names on every call, timed or not.
+        """
+        started = {}
+
+        def timed_submit(tf):
+            # Timed from the scheduler, so a pooled function's duration includes shipping its inputs and result between processes.
+            started[id(tf)] = observer._start()
+            return submit(tf)
+
+        def collect(tf, result):
+            observer._finish(tf, started.pop(id(tf)))
+            merge(tf, result)
+
+        def fail(tf, error):
+            observer._finish(tf, started.pop(id(tf)), error)
+
+        return timed_submit, collect, fail
+
+    @staticmethod
     def _schedule_dag(
         execution_graph: TransformationExecutionDAG,
         submit: Callable[[transformation_function.TransformationFunction], Any],
         collect: Callable[[transformation_function.TransformationFunction, Any], None],
+        fail: Callable[
+            [transformation_function.TransformationFunction, BaseException], None
+        ]
+        | None = None,
     ) -> None:
         """Drive a streaming DAG schedule over the process pool.
 
         ``submit(tf)`` submits one transformation's work and returns its future;
-        ``collect(tf, result)`` consumes that future's result. A transformation is
+        ``collect(tf, result)`` consumes that future's result, and ``fail(tf, error)``,
+        when given, is told which transformation raised. A transformation is
         submitted as soon as its predecessors complete (``wait(FIRST_COMPLETED)``),
         so independent branches run concurrently and a dependent starts the moment
         it unblocks. On any worker failure the pending futures are cancelled,
@@ -887,7 +975,13 @@ class TransformationFunctionEngine:
                 done, _ = wait(future_to_tf.keys(), return_when=FIRST_COMPLETED)
                 for future in done:
                     tf_id = future_to_tf.pop(future)
-                    collect(id_to_tf[tf_id], future.result())
+                    try:
+                        result = future.result()
+                    except BaseException as error:
+                        if fail is not None:
+                            fail(id_to_tf[tf_id], error)
+                        raise
+                    collect(id_to_tf[tf_id], result)
                     sorter.done(tf_id)
         except (Exception, BrokenProcessPool):
             for f in future_to_tf:
@@ -1010,6 +1104,7 @@ class TransformationFunctionEngine:
         | None = None,
         engine_type: str | None = None,
         online: bool = False,
+        transformation_context: dict[str, Any] | None = None,
         shm_name: str | None = None,
         shm_size: int | None = None,
         is_polars: bool = False,
@@ -1039,6 +1134,42 @@ class TransformationFunctionEngine:
             The transformed data in the same container type as the input
             (dict, list of dicts, or DataFrame).
         """
+        # The context is bound for the length of this job rather than written
+        # onto the UDF, so it is gone when the job is: a worker outlives the
+        # request that gave it work, and the copy of the UDF it holds outlives
+        # it too. A job that names no context does not bind one, which leaves
+        # the caller's own binding in place for an in-process call and, in a
+        # worker, the cleared one its initializer set.
+        with (
+            _serving_transformation_context(transformation_context)
+            if transformation_context is not None
+            else contextlib.nullcontext()
+        ):
+            return TransformationFunctionEngine._execute_udf_in_context(
+                udf=udf,
+                data=data,
+                online=online,
+                engine_type=engine_type,
+                shm_name=shm_name,
+                shm_size=shm_size,
+                is_polars=is_polars,
+                columns=columns,
+                predecessor_columns=predecessor_columns,
+            )
+
+    @staticmethod
+    def _execute_udf_in_context(
+        udf: HopsworksUdf,
+        data: Any,
+        online: bool | None,
+        engine_type: str | None,
+        shm_name: str | None,
+        shm_size: int | None,
+        is_polars: bool,
+        columns: list[str] | None,
+        predecessor_columns: dict[str, Any] | None,
+    ) -> Any:
+        """Run one prepared UDF job, with this job's serving context already bound."""
         if shm_name is not None:
             data = TransformationFunctionEngine._read_from_shared_memory(
                 shm_name, shm_size, is_polars

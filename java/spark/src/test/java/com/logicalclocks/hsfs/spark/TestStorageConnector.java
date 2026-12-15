@@ -54,6 +54,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -537,6 +538,159 @@ public class TestStorageConnector {
     }
 
     @Test
+    void testS3EndpointHadoopConfIsBucketScoped() throws IOException, FeatureStoreException {
+      StorageConnector.S3Connector connector = new StorageConnector.S3Connector();
+      connector.setStorageConnectorType(StorageConnectorType.S3);
+      connector.setBucket("landing");
+      connector.setRegion("us-east-1");
+      connector.setAccessKey("ak");
+      connector.setSecretKey("sk");
+      connector.setEndpoint("https://s3.example.com:9021");
+      connector.setPathStyleAccess(true);
+      SparkContext sc = SparkEngine.getInstance().getSparkSession().sparkContext();
+      String globalEndpoint = sc.hadoopConfiguration().get(Constants.S3_ENDPOINT);
+
+      SparkEngine.getInstance().setupConnectorHadoopConf(connector);
+
+      Assertions.assertEquals("https://s3.example.com:9021",
+          sc.hadoopConfiguration().get("fs.s3a.bucket.landing.endpoint"));
+      Assertions.assertEquals("true", sc.hadoopConfiguration().get("fs.s3a.bucket.landing.path.style.access"));
+      Assertions.assertEquals("true", sc.hadoopConfiguration().get("fs.s3a.bucket.landing.connection.ssl.enabled"));
+      Assertions.assertEquals("us-east-1", sc.hadoopConfiguration().get("fs.s3a.bucket.landing.endpoint.region"));
+      Assertions.assertEquals("ak", sc.hadoopConfiguration().get("fs.s3a.bucket.landing.access.key"));
+      Assertions.assertEquals("sk", sc.hadoopConfiguration().get("fs.s3a.bucket.landing.secret.key"));
+      Assertions.assertEquals(globalEndpoint, sc.hadoopConfiguration().get(Constants.S3_ENDPOINT));
+    }
+
+    @Test
+    void testS3EndpointBucketDoesNotInheritATemporaryProvider() throws IOException, FeatureStoreException {
+      // s3Connector carries a session token, so it installs the temporary provider globally, as an IAM role does.
+      SparkEngine.getInstance().setupConnectorHadoopConf(s3Connector);
+      StorageConnector.S3Connector connector = endpointConnector("ecs-own-provider", "https://s3.example.com:9021");
+
+      SparkEngine.getInstance().setupConnectorHadoopConf(connector);
+
+      SparkContext sc = SparkEngine.getInstance().getSparkSession().sparkContext();
+      Assertions.assertEquals(Constants.S3_TEMPORARY_CREDENTIAL_PROVIDER,
+          sc.hadoopConfiguration().get(Constants.S3_CREDENTIAL_PROVIDER_ENV));
+      Assertions.assertEquals(Constants.S3_SIMPLE_CREDENTIAL_PROVIDER,
+          sc.hadoopConfiguration().get("fs.s3a.bucket.ecs-own-provider.aws.credentials.provider"));
+    }
+
+    @Test
+    void testS3EndpointBucketTakesTheProviderItNames() throws IOException, FeatureStoreException {
+      StorageConnector.S3Connector connector = endpointConnector("ecs-named-provider", "https://s3.example.com:9021");
+      connector.setArguments(Collections.singletonList(
+          new Option(Constants.S3_CREDENTIAL_PROVIDER_ENV, "com.example.Provider")));
+
+      SparkEngine.getInstance().setupConnectorHadoopConf(connector);
+
+      SparkContext sc = SparkEngine.getInstance().getSparkSession().sparkContext();
+      Assertions.assertEquals("com.example.Provider",
+          sc.hadoopConfiguration().get("fs.s3a.bucket.ecs-named-provider.aws.credentials.provider"));
+    }
+
+    @Test
+    void testS3EndpointBucketWithASessionToken() throws IOException, FeatureStoreException {
+      StorageConnector.S3Connector temporary = endpointConnector("ecs-token", "https://s3.example.com:9021");
+      temporary.setSessionToken("token");
+      StorageConnector.S3Connector named = endpointConnector("ecs-token-named", "https://s3.example.com:9021");
+      named.setSessionToken("token");
+      named.setArguments(Collections.singletonList(
+          new Option(Constants.S3_CREDENTIAL_PROVIDER_ENV, "com.example.Provider")));
+
+      SparkEngine.getInstance().setupConnectorHadoopConf(temporary);
+      SparkEngine.getInstance().setupConnectorHadoopConf(named);
+
+      SparkContext sc = SparkEngine.getInstance().getSparkSession().sparkContext();
+      Assertions.assertEquals(Constants.S3_TEMPORARY_CREDENTIAL_PROVIDER,
+          sc.hadoopConfiguration().get("fs.s3a.bucket.ecs-token.aws.credentials.provider"));
+      Assertions.assertEquals("com.example.Provider",
+          sc.hadoopConfiguration().get("fs.s3a.bucket.ecs-token-named.aws.credentials.provider"));
+      Assertions.assertEquals("token", sc.hadoopConfiguration().get("fs.s3a.bucket.ecs-token-named.session.token"));
+    }
+
+    @Test
+    void testS3EndpointRefusesALocationInAnotherBucket() throws IOException, FeatureStoreException {
+      SparkEngine engine = SparkEngine.getInstance();
+      StorageConnector.S3Connector connector = endpointConnector("ecs-home", "https://s3.example.com:9021");
+
+      Assertions.assertThrows(FeatureStoreException.class,
+          () -> engine.setupConnectorHadoopConf(connector, "s3://ecs-elsewhere/data"));
+      SparkContext sc = engine.getSparkSession().sparkContext();
+      Assertions.assertNull(sc.hadoopConfiguration().get("fs.s3a.bucket.ecs-home.endpoint"));
+
+      engine.setupConnectorHadoopConf(connector, "s3a://ecs-home/data");
+      engine.setupConnectorHadoopConf(endpointConnector("aws-home", null), "s3://aws-elsewhere/data");
+    }
+
+    @Test
+    void testAwsLocationClaimsTheBucketItReads() throws IOException, FeatureStoreException {
+      SparkEngine engine = SparkEngine.getInstance();
+      engine.setupConnectorHadoopConf(endpointConnector("ecs-read-by-aws", "https://s3.example.com:9021"));
+
+      Assertions.assertThrows(FeatureStoreException.class,
+          () -> engine.setupConnectorHadoopConf(endpointConnector("aws-reader", null), "s3://ecs-read-by-aws/data"));
+      // Nothing was claimed for the refused data source, its own bucket included.
+      engine.setupConnectorHadoopConf(endpointConnector("aws-reader", "https://other.example.com:9021"));
+
+      // In the other order the AWS read claims the bucket first.
+      engine.setupConnectorHadoopConf(endpointConnector("aws-clean-reader", null), "s3://aws-clean-target/data");
+      Assertions.assertThrows(FeatureStoreException.class,
+          () -> engine.setupConnectorHadoopConf(endpointConnector("aws-clean-target", "https://s3.example.com:9021")));
+    }
+
+    @Test
+    void testGlueClaimsTheBucketOfItsLocation() throws IOException, FeatureStoreException {
+      SparkEngine engine = SparkEngine.getInstance();
+      engine.setupConnectorHadoopConf(endpointConnector("glue-after", "https://s3.example.com:9021"));
+      Assertions.assertThrows(FeatureStoreException.class,
+          () -> engine.setupConnectorHadoopConf(glueConnector(), "s3://glue-after/db/table"));
+
+      engine.setupConnectorHadoopConf(glueConnector(), "s3a://glue-before/db/table");
+      Assertions.assertThrows(FeatureStoreException.class,
+          () -> engine.setupConnectorHadoopConf(endpointConnector("glue-before", "https://s3.example.com:9021")));
+
+      engine.setupConnectorHadoopConf(glueConnector(), "s3://glue-aws/db/table");
+      engine.setupConnectorHadoopConf(endpointConnector("glue-aws", null));
+      engine.setupConnectorHadoopConf(glueConnector(), null);
+    }
+
+    private StorageConnector.GlueConnector glueConnector() {
+      StorageConnector.GlueConnector connector = new StorageConnector.GlueConnector();
+      connector.setStorageConnectorType(StorageConnectorType.GLUE);
+      connector.setName("glue_source");
+      connector.setRegion("eu-north-1");
+      connector.setAccessKey("ak");
+      connector.setSecretKey("sk");
+      return connector;
+    }
+
+    @Test
+    void testOneStorePerBucketName() throws IOException, FeatureStoreException {
+      SparkEngine.getInstance().setupConnectorHadoopConf(endpointConnector("shared", "https://s3.example.com:9021"));
+      SparkEngine.getInstance().setupConnectorHadoopConf(endpointConnector("shared", "https://s3.example.com:9021"));
+
+      FeatureStoreException e = Assertions.assertThrows(FeatureStoreException.class,
+          () -> SparkEngine.getInstance().setupConnectorHadoopConf(endpointConnector("shared", null)));
+      Assertions.assertTrue(e.getMessage().contains("already uses that bucket name on https://s3.example.com:9021"),
+          e.getMessage());
+    }
+
+    private StorageConnector.S3Connector endpointConnector(String bucket, String endpoint) {
+      StorageConnector.S3Connector connector = new StorageConnector.S3Connector();
+      connector.setStorageConnectorType(StorageConnectorType.S3);
+      connector.setName(bucket + "_source");
+      connector.setBucket(bucket);
+      connector.setRegion("us-east-1");
+      connector.setAccessKey("ak");
+      connector.setSecretKey("sk");
+      connector.setEndpoint(endpoint);
+      connector.setPathStyleAccess(endpoint != null);
+      return connector;
+    }
+
+    @Test
     void testDefaultPathS3() throws FeatureStoreException, IOException {
       // Arrange
       StorageConnectorUtils storageConnectorUtils = new StorageConnectorUtils();
@@ -703,6 +857,46 @@ public class TestStorageConnector {
       // path is returned unchanged.
       Assertions.assertEquals("s3://bucket/warehouse/test_db.db/test_table",
         glueConnector.getPath("s3://bucket/warehouse/test_db.db/test_table"));
+    }
+
+    @Test
+    public void test_read_clickhouse() throws Exception {
+      // Arrange
+      StorageConnector.SqlConnector connector = new StorageConnector.SqlConnector();
+      connector.setDatabaseType(StorageConnector.SqlConnector.CLICKHOUSE);
+      connector.setHost("ch.example.com");
+      connector.setPort(8123);
+      connector.setUser("test_user");
+      connector.setPassword("test_password");
+
+      StorageConnector.SqlConnector spyConnector = spy(connector);
+      doNothing().when(spyConnector).update();
+
+      SparkEngine sparkEngine = Mockito.mock(SparkEngine.class);
+      SparkEngine.setInstance(sparkEngine);
+
+      StorageConnectorUtils storageConnectorUtils = new StorageConnectorUtils();
+      ArgumentCaptor<Map> mapArg = ArgumentCaptor.forClass(Map.class);
+
+      DataSource dataSource = new DataSource();
+      dataSource.setQuery("select * from events");
+      dataSource.setDatabase("loadtest");
+
+      Map<String, String> expectedOptions = new HashMap<>();
+      expectedOptions.put("query", "select * from events");
+      expectedOptions.put("url", "jdbc:clickhouse://ch.example.com:8123/loadtest");
+      expectedOptions.put("driver", "com.clickhouse.jdbc.ClickHouseDriver");
+      expectedOptions.put("user", "test_user");
+      expectedOptions.put("password", "test_password");
+
+      // Act
+      storageConnectorUtils.read(spyConnector, dataSource, null);
+
+      // Assert
+      Mockito.verify(sparkEngine).read(Mockito.any(), Mockito.eq(Constants.JDBC_FORMAT), mapArg.capture(),
+          Mockito.isNull());
+      Assertions.assertEquals(expectedOptions, mapArg.getValue());
+      SparkEngine.setInstance(null);
     }
   }
 }

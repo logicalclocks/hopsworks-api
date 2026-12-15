@@ -368,3 +368,122 @@ class TestDatasetApiShare:
             api.unshare("Resources/my_dir", "")
 
         client_instance._send_request.assert_not_called()
+
+
+class TestDatasetApiMkdir:
+    def _patch_client(self, mocker, send_request_return) -> MagicMock:
+        client_instance = MagicMock()
+        client_instance._project_id = 119
+        client_instance._project_name = "my_project"
+        client_instance._send_request.return_value = send_request_return
+        mocker.patch(
+            "hopsworks_common.core.dataset_api.client._get_instance",
+            return_value=client_instance,
+        )
+        return client_instance
+
+    def test_mkdir_subdirectory_returns_path_from_response(self, mocker):
+        api = DatasetApi()
+        self._patch_client(
+            mocker,
+            {
+                "name": "my_dir",
+                "attributes": {"path": "/Projects/my_project/Resources/my_dir"},
+            },
+        )
+
+        assert api.mkdir("Resources/my_dir") == "/Projects/my_project/Resources/my_dir"
+
+    def test_mkdir_top_level_dataset_without_path_in_response(self, mocker):
+        # The backend answers a top-level dataset create with a dataset DTO whose attributes are empty.
+        api = DatasetApi()
+        client_instance = self._patch_client(
+            mocker, {"name": "my_dataset", "datasetType": "DATASET", "attributes": {}}
+        )
+
+        assert api.mkdir("my_dataset") == "/Projects/my_project/my_dataset"
+        call = client_instance._send_request.call_args_list[0]
+        assert call.args[0] == "POST"
+        assert call.args[1] == ["project", 119, "dataset", "my_dataset"]
+        assert call.kwargs["query_params"]["action"] == "create"
+
+
+class TestDatasetApiList:
+    @pytest.fixture
+    def send_request(self, mocker):
+        client = mocker.patch("hopsworks_common.client._get_instance").return_value
+        client._project_id, client._project_name = 119, "demo"
+        return client._send_request
+
+    def test_the_project_root_lists_its_datasets(self, send_request):
+        send_request.return_value = {
+            "count": 1,
+            "items": [
+                {
+                    "id": 7,
+                    "name": "Resources",
+                    "datasetType": "DATASET",
+                    "attributes": {"path": "/Projects/demo/Resources"},
+                }
+            ],
+        }
+        api = DatasetApi()
+        assert api.list("/") == ["/Resources"]
+        assert [entry.name for entry in api._list_entries("/")] == ["Resources"]
+        assert send_request.call_args.args[1] == [
+            "project",
+            119,
+            "dataset",
+            "",
+        ]
+
+    def test_a_directory_lists_its_inodes_with_their_sizes(self, send_request):
+        send_request.return_value = {
+            "count": 2,
+            "items": [
+                {
+                    "type": "inodeDTO",
+                    "attributes": {
+                        "name": "sub",
+                        "path": "/Projects/demo/Resources/sub",
+                        "dir": True,
+                        "size": 0,
+                    },
+                },
+                {
+                    "type": "inodeDTO",
+                    "attributes": {
+                        "name": "a.csv",
+                        "path": "/Projects/demo/Resources/a.csv",
+                        "dir": False,
+                        "size": 12,
+                    },
+                },
+            ],
+        }
+        api = DatasetApi()
+        assert api.list("Resources/", offset=5, limit=2) == [
+            "/Resources/sub",
+            "/Resources/a.csv",
+        ]
+        entries = api._list_entries("Resources")
+        assert [(e.name, e.dir, e._size) for e in entries] == [
+            ("sub", True, 0),
+            ("a.csv", False, 12),
+        ]
+        path_params, query_params = send_request.call_args_list[0].args[1:3]
+        assert path_params[-1] == "Resources"
+        assert (query_params["offset"], query_params["limit"]) == (5, 2)
+
+    def test_a_hopsworks_path_stays_posix_on_windows(self, mocker):
+        import ntpath
+
+        mocker.patch("hopsworks_common.core.dataset_api.client._get_instance")
+        mocker.patch("hopsworks_common.core.dataset_api.os.path", ntpath)
+        listed = mocker.patch.object(
+            DatasetApi, "_list_dataset_path", return_value=(0, [])
+        )
+
+        DatasetApi().list("Resources/ontology/sales/graph")
+
+        assert listed.call_args.args[0] == "Resources/ontology/sales/graph"

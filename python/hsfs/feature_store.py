@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 import humps
 from hopsworks_apigen import deprecated, public
+from hopsworks_common.core.sink_job_configuration import SinkJobConfiguration
 from hsfs import (
     expectation_suite,
     feature,
@@ -185,12 +186,8 @@ class FeatureStore:
                 stacklevel=1,
             )
             version = self.DEFAULT_VERSION
-        feature_group_object = self._feature_group_api._get(self.id, name, version)
-        if feature_group_object:
-            feature_group_object.feature_store = self
-            util._check_missing_mandatory_tags(
-                feature_group_object.missing_mandatory_tags
-            )
+        feature_group_object = self._get_feature_group_in_store(name, version)
+        if feature_group_object is not None:
             return feature_group_object
 
         # Not in this store. The same feature group may live in a store shared
@@ -207,6 +204,25 @@ class FeatureStore:
                 f"`project.get_feature_store(name='{shared_store}')"
                 f".get_feature_group('{name}', version={version})`."
             )
+        return None
+
+    def _get_feature_group_in_store(
+        self, name: str, version: int
+    ) -> (
+        feature_group.FeatureGroup
+        | feature_group.ExternalFeatureGroup
+        | feature_group.SpineGroup
+        | None
+    ):
+        """Get this store's version without searching stores shared with the project."""
+        feature_group_object = self._feature_group_api._get(self.id, name, version)
+        if feature_group_object:
+            feature_group_object.feature_store = self
+            util._check_missing_mandatory_tags(
+                feature_group_object.missing_mandatory_tags
+            )
+            return feature_group_object
+
         return None
 
     def _find_in_shared_stores(self, name: str, version: int) -> str | None:
@@ -522,15 +538,19 @@ class FeatureStore:
         Returns:
             `DataSource`. Data source object.
         """
-        return ds.DataSource(
-            storage_connector=self._storage_connector_api._get(self._id, name)
+        connector = self._storage_connector_api._get(
+            self._id, name, with_mandatory_tags=True
         )
+        if connector is not None:
+            util._check_missing_mandatory_tags(connector.missing_mandatory_tags)
+        return ds.DataSource(storage_connector=connector)
 
     @public
     @usage._method_logger
     def create_data_source(
         self,
         connector: storage_connector.StorageConnector,
+        tags: tag.Tag | dict[str, Any] | list[tag.Tag | dict[str, Any]] | None = None,
     ) -> ds.DataSource:
         """Create a new data source in the feature store from a storage connector.
 
@@ -557,12 +577,22 @@ class FeatureStore:
 
         Parameters:
             connector: Storage connector to persist and wrap as a data source.
+            tags:
+                Tags to attach to the data source as it is created, in the same request.
+                Each tag names its tag schema and carries a value that the schema validates.
+                Tags that are mandatory for data sources must be passed here, since the data source is not created without them.
 
         Returns:
             `DataSource`. Data source wrapping the created storage connector.
+
+        Raises:
+            hopsworks.client.exceptions.FeatureStoreException: If `tags` are passed to a Hopsworks backend older than 5.3, which cannot store data source tags.
+                Also if an S3 data source has an endpoint, which such a backend cannot store: the request is not sent, or, when the backend's version is unknown, the data source is stored without the endpoint and targets AWS S3.
+            hopsworks.client.exceptions.RestAPIError: If a tag that is mandatory for data sources is missing from `tags`, if a tag value does not match its schema, or if the backend encounters another error when handling the request.
         """
         connector._featurestore_id = self._id
-        saved = self._storage_connector_api._create(connector)
+        saved = self._storage_connector_api._create(connector, tags)
+        connector._check_stored(saved)
         return ds.DataSource(storage_connector=saved)
 
     @public
@@ -786,7 +816,7 @@ class FeatureStore:
         ttl_enabled: bool | None = None,
         online_disk: bool | None = None,
         sink_enabled: bool | None = False,
-        sink_job_conf: dict[str, Any] | None = None,
+        sink_job_conf: SinkJobConfiguration | dict[str, Any] | None = None,
         sink_job: Job | MultiTableIngestionJob | dict[str, Any] | None = None,
         tags: tag.Tag | dict[str, Any] | list[tag.Tag | dict[str, Any]] | None = None,
         partitioned_by: list[str] | None = None,
@@ -937,6 +967,7 @@ class FeatureStore:
                 Defaults to using cluster wide configuration 'featurestore_online_tablespace' to identify tablespace for disk storage.
             sink_enabled:
                 Enable automatic ingestion from the configured data source using a sink job.
+                A SQL data source names either a table or a SQL query to ingest, not both.
             sink_job_conf:
                 Optional configuration describing the sink job to create when `sink_enabled` is True.
                 Accepts either a job configuration object or a dictionary.
@@ -1075,7 +1106,7 @@ class FeatureStore:
         ttl_enabled: bool | None = None,
         online_disk: bool | None = None,
         sink_enabled: bool | None = False,
-        sink_job_conf: dict[str, Any] | None = None,
+        sink_job_conf: SinkJobConfiguration | dict[str, Any] | None = None,
         sink_job: Job | MultiTableIngestionJob | dict[str, Any] | None = None,
         tags: tag.Tag | dict[str, Any] | list[tag.Tag | dict[str, Any]] | None = None,
         partitioned_by: list[str] | None = None,
@@ -1220,6 +1251,7 @@ class FeatureStore:
                 Defaults to using cluster wide configuration 'featurestore_online_tablespace' to identify tablespace for disk storage.
             sink_enabled:
                 Enable copying data from the configured data source to the feature group.
+                A SQL data source names either a table or a SQL query to ingest, not both.
             sink_job_conf:
                 Optional configuration describing the sink job to create when `sink_enabled` is True.
             sink_job:
@@ -1325,9 +1357,6 @@ class FeatureStore:
             # ingestion job now, so a rerun still registers it as a target (a new
             # feature group attaches on save instead). Other sink_job types are
             # only wired at creation time and are ignored here.
-            from hopsworks_common.core.sink_job_configuration import (
-                SinkJobConfiguration,
-            )
             from hsfs.core.multi_table_ingestion import MultiTableIngestionJob
 
             if isinstance(sink_job, MultiTableIngestionJob):
@@ -1729,6 +1758,7 @@ class FeatureStore:
         feature_group_object.feature_store = self
         return feature_group_object
 
+    @deprecated("hsfs.feature_view.FeatureView.get_batch_data")
     @public
     @usage._method_logger
     def get_or_create_spine_group(
@@ -1749,6 +1779,13 @@ class FeatureStore:
         ) = None,
     ) -> feature_group.SpineGroup:
         """Create a spine group metadata object.
+
+        Warning: Deprecated
+            Spine groups are superseded by the `spine_df` argument on `get_batch_data` and on
+            every training-data method, which anchors an existing feature view on rows you
+            supply without the view having to be created with a spine group up front. A spine
+            group has to be decided when the view is created and cannot be added later, which
+            is the limitation `spine_df` removes.
 
         Instead of using a feature group to save a label/prediction target, you can use a spine together with a dataframe containing the labels.
         A Spine is essentially a metadata object similar to a feature group, however, the data is not materialized in the feature store.
@@ -2160,8 +2197,11 @@ class FeatureStore:
             list[TransformationFunction | HopsworksUdf] | None
         ) = None,
         logging_enabled: bool | None = False,
+        max_feature_age: timedelta | None = None,
         extra_log_columns: list[feature.Feature] | list[dict[str, str]] | None = None,
         tags: tag.Tag | dict[str, Any] | list[tag.Tag | dict[str, Any]] | None = None,
+        logging_materialization_interval: str | None = None,
+        logging_transport: str | None = None,
     ) -> feature_view.FeatureView:
         """Create a feature view metadata object and saved it to hopsworks.
 
@@ -2247,6 +2287,12 @@ class FeatureStore:
                 Chained transformations are automatically organized into a DAG where independent transformations run in parallel.
                 Use [`FeatureView.visualize_transformations`][hsfs.feature_view.FeatureView.visualize_transformations] to inspect the execution order.
             logging_enabled: If true, enable feature logging for the feature view.
+            max_feature_age: How stale a looked-up row may be, relative to the time it is
+                looked up as of, for reads anchored on a `spine_df`. A feature group whose
+                newest row at or before that time is older than this returns `NULL` instead of
+                a stale value. One `timedelta` for the whole view. Set here rather than per
+                call, so a training set and an inference read cannot be built with different
+                bounds. Unbounded by default.
             extra_log_columns:
                 Extra columns to be logged in addition to the features used in the feature view.
                 It can be a list of Feature objects or list a dictionaries that contains the the name and type of the columns as keys.
@@ -2258,6 +2304,9 @@ class FeatureStore:
                 - A list of Tag objects
                 - A list of dictionaries with 'name' and 'value' keys
                 Tags will be attached to the feature view after it is saved.
+            logging_materialization_interval: How often the logs are written to the offline store, `"hour"` or `"day"`.
+            logging_transport: How logged rows reach the logging feature group, `"realtime"` or `"job"`; `None` keeps the platform default.
+                Only used when `logging_enabled` is true; `None` keeps the platform default.
 
         Returns:
             The feature view metadata object.
@@ -2275,11 +2324,23 @@ class FeatureStore:
             training_helper_columns=training_helper_columns or [],
             transformation_functions=transformation_functions or {},
             featurestore_name=self._name,
-            logging_enabled=logging_enabled,
-            extra_log_columns=extra_log_columns,
+            # The backend enables logging on the platform transport while it
+            # saves the view; a view that names its transport enables it after.
+            logging_enabled=logging_enabled and logging_transport is None,
+            max_feature_age=max_feature_age,
+            extra_log_columns=extra_log_columns if logging_transport is None else None,
             tags=normalized_tags,
         )
-        return self._feature_view_engine._save(feat_view)
+        feat_view = self._feature_view_engine._save(feat_view)
+        if (logging_enabled or extra_log_columns) and logging_transport is not None:
+            feat_view.enable_logging(
+                extra_log_columns=extra_log_columns,
+                materialization_interval=logging_materialization_interval,
+                transport=logging_transport,
+            )
+        elif logging_enabled and logging_materialization_interval is not None:
+            feat_view.set_log_materialization_interval(logging_materialization_interval)
+        return feat_view
 
     @public
     @usage._method_logger
@@ -2294,8 +2355,11 @@ class FeatureStore:
         training_helper_columns: list[str] | None = None,
         transformation_functions: dict[str, TransformationFunction] | None = None,
         logging_enabled: bool | None = False,
+        max_feature_age: timedelta | None = None,
         extra_log_columns: list[feature.Feature] | list[dict[str, str]] | None = None,
         tags: tag.Tag | dict[str, Any] | list[tag.Tag | dict[str, Any]] | None = None,
+        logging_materialization_interval: str | None = None,
+        logging_transport: str | None = None,
     ) -> feature_view.FeatureView:
         """Get feature view metadata object or create a new one if it doesn't exist.
 
@@ -2345,6 +2409,12 @@ class FeatureStore:
                 Chained transformations are automatically organized into a DAG where independent transformations run in parallel.
                 Use [`FeatureView.visualize_transformations`][hsfs.feature_view.FeatureView.visualize_transformations] to inspect the execution order.
             logging_enabled: If true, enable feature logging for the feature view.
+            max_feature_age: How stale a looked-up row may be, relative to the time it is
+                looked up as of, for reads anchored on a `spine_df`. A feature group whose
+                newest row at or before that time is older than this returns `NULL` instead of
+                a stale value. One `timedelta` for the whole view. Set here rather than per
+                call, so a training set and an inference read cannot be built with different
+                bounds. Unbounded by default.
             extra_log_columns:
                 Extra columns to be logged in addition to the features used in the feature view.
                 It can be a list of Feature objects or list a dictionaries that contains the the name and type of the columns as keys.
@@ -2357,6 +2427,9 @@ class FeatureStore:
                 - A list of Tag objects
                 - A list of dictionaries with 'name' and 'value' keys
                 Tags will be attached to the feature view after it is saved.
+            logging_materialization_interval: How often the logs are written to the offline store, `"hour"` or `"day"`.
+            logging_transport: How logged rows reach the logging feature group, `"realtime"` or `"job"`; `None` keeps the platform default.
+                Only used when `logging_enabled` is true; `None` keeps the platform default.
 
         Returns:
             The feature view metadata object.
@@ -2373,8 +2446,11 @@ class FeatureStore:
                 training_helper_columns=training_helper_columns or [],
                 transformation_functions=transformation_functions or [],
                 logging_enabled=logging_enabled,
+                max_feature_age=max_feature_age,
                 extra_log_columns=extra_log_columns,
                 tags=tags,
+                logging_materialization_interval=logging_materialization_interval,
+                logging_transport=logging_transport,
             )
         return fv_object
 

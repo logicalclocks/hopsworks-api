@@ -15,6 +15,7 @@
 #
 from __future__ import annotations
 
+import asyncio
 import collections
 import concurrent.futures
 import decimal
@@ -23,6 +24,7 @@ import logging
 import numbers
 import threading
 import warnings
+import weakref
 from base64 import b64decode
 from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
@@ -34,7 +36,8 @@ from typing import (
 )
 
 import pandas as pd
-from hopsworks_common import client
+from hopsworks_common import client, tracing
+from hopsworks_common.core import native
 from hopsworks_common.core.constants import (
     HAS_AVRO,
     HAS_FAST_AVRO,
@@ -51,6 +54,7 @@ from hsfs.core import (
     online_store_rest_client_api,
     online_store_rest_client_engine,
     online_store_sql_engine,
+    transformation_telemetry,
 )
 from hsfs.core import (
     transformation_execution_dag as tf_exec_dag_mod,
@@ -92,9 +96,87 @@ if TYPE_CHECKING:
 _logger = logging.getLogger(__name__)
 
 
+def _with_entry_values(
+    request_parameters: dict[str, Any] | list[dict[str, Any]] | None,
+    entries: dict[str, Any] | list[dict[str, Any]] | None,
+) -> dict[str, Any] | list[dict[str, Any]] | None:
+    """Request parameters backed by the entry's own values, in new dictionaries.
+
+    The entry's values stand in for the on-demand features a retrieved vector
+    does not carry, which happens when the serving key is not in the online
+    store yet. An explicitly passed parameter always wins.
+
+    The result is request-local. The caller's dictionaries are read and never
+    written, so one request cannot leave its parameters behind in the next, and
+    two concurrent requests through one feature view cannot see each other's.
+    """
+    if not request_parameters or not entries:
+        return request_parameters
+    if isinstance(request_parameters, dict):
+        if isinstance(entries, dict):
+            return {**entries, **request_parameters}
+        if len(entries) == 1:
+            return {**entries[0], **request_parameters}
+        return request_parameters
+    if isinstance(entries, list) and len(entries) == len(request_parameters):
+        return [
+            {**entry, **parameters}
+            for entry, parameters in zip(entries, request_parameters, strict=True)
+        ]
+    return request_parameters
+
+
+def _resume(steps, fetched):
+    """Hand a fetch back to a suspended lookup and take its result.
+
+    The body returns through StopIteration, which is how a generator carries a value
+    out; anything else means it yielded twice and the driver is out of step with it.
+    """
+    try:
+        steps.send(fetched)
+    except StopIteration as finished:
+        return finished.value
+    raise RuntimeError("the feature vector body suspended more than once")
+
+
+def _supplies_values(supplied: Any) -> bool:
+    """True when the caller supplied feature values alongside the entries.
+
+    Both shapes the serving calls use are accepted: one mapping for a single vector, or one per entry for a batch.
+    A batch commonly carries an empty mapping per entry, which supplies nothing.
+    """
+    if not supplied:
+        return False
+    if isinstance(supplied, dict):
+        return True
+    return any(item for item in supplied)
+
+
+async def _bounded(awaitable, timeout: float | None):
+    """Await a lookup within `timeout` seconds, raising the `TimeoutError` the blocking path raises."""
+    try:
+        return await asyncio.wait_for(awaitable, timeout)
+    except asyncio.TimeoutError:
+        # Before Python 3.11 asyncio's TimeoutError is not the builtin one.
+        raise TimeoutError(f"Online feature read took longer than {timeout}s") from None
+
+
+def _close_sql_client_off_thread(
+    sql_client: online_store_sql_engine.OnlineStoreSqlClient,
+) -> None:
+    """Close the SQL client of a server that was garbage collected, without waiting for it.
+
+    Collection can run on any thread, the client's own task thread included, and closing from there would block the event loop the close has to run on.
+    """
+    threading.Thread(
+        target=sql_client._close, name="online-store-sql-client-close", daemon=True
+    ).start()
+
+
 class VectorServer:
     DEFAULT_REST_CLIENT = "rest"
     DEFAULT_SQL_CLIENT = "sql"
+    _telemetry: transformation_telemetry._Telemetry | None = None
     # Compatibility with 3.7
     DEFAULT_CLIENT_KEY = "default_online_store_client"
     REST_CLIENT_CONFIG_OPTIONS_KEY = "config_online_store_rest_client"
@@ -173,6 +255,8 @@ class VectorServer:
             tf_exec_dag_mod.TransformationExecutionDAG | None
         ) = None
         self._sql_client = None
+        # The task thread keeps the SQL client reachable, so only this server's own collection can release a pool that nobody closed.
+        self._sql_client_finalizer: weakref.finalize | None = None
 
         self._rest_client_engine = None
         self._init_rest_client: bool | None = None
@@ -185,6 +269,12 @@ class VectorServer:
         self._serving_initialized: bool = False
         self._parent_feature_groups: list[FeatureGroup] = []
         self.__all_features_on_demand: bool | None = None
+        self.__required_feature_names: set[str] | None = None
+        # One prepared projection per output shape, which the transform and on-demand flags select between.
+        self.__rest_projections: dict[tuple[bool, bool], tuple[int, ...] | None] = {}
+        self.__native_reads: dict[
+            tuple[bool, bool], online_store_rest_client_engine._NativeRead | None
+        ] = {}
         self.__all_feature_groups_online: bool | None = None
         self._feature_view_logging_enabled: bool = False
         self._skip_feature_decoding_fg_ids = skip_feature_decoding_fg_ids or set()
@@ -203,6 +293,10 @@ class VectorServer:
         config_rest_client: dict[str, Any] | None = None,
         default_client: Literal["rest", "sql"] | None = None,
     ):
+        # A failed re-init must not leave the previous state marked usable, or the next read would skip the automatic re-init and find no SQL client.
+        self._serving_initialized = False
+        # Closed before anything else can fail, so a failed re-init leaves no pool open and connections never double while two clients exist.
+        self._release_sql_client()
         self._training_dataset_version = training_dataset_version
 
         self._parent_feature_groups = entity.get_parent_feature_groups().accessible
@@ -246,7 +340,7 @@ class VectorServer:
             external = client._is_external()
         # `init_prepared_statement` should be the last because other initialisations
         # has to be done successfully before it is able to fetch feature vectors.
-        self._init_transformation(entity)
+        self._init_transformation(entity, timed=True)
         self._set_return_feature_value_handlers(features=entity.features)
 
         if self._init_rest_client and self.__all_feature_groups_online:
@@ -297,6 +391,7 @@ class VectorServer:
     def _init_transformation(
         self,
         entity: feature_view.FeatureView,
+        timed: bool = False,
     ):
         # attach transformation functions
         model_dependent_transformations = tf_engine_mod.TransformationFunctionEngine._get_ready_to_use_transformation_fns(
@@ -322,6 +417,10 @@ class VectorServer:
             for feature in entity.features
             if feature.on_demand_transformation_function
         ]
+        # Built from the names above, so it cannot outlive them.
+        self.__required_feature_names = None
+        self.__rest_projections = {}
+        self.__native_reads = {}
 
         self._fetch_inference_helpers_for_transformations = (
             self._requires_inference_helpers_for_transformations()
@@ -337,6 +436,20 @@ class VectorServer:
             tf_exec_dag_mod.TransformationExecutionDAG(
                 self._model_dependent_transformation_functions
             )
+        )
+        # Built only for serving, where the model server set tracing up: a batch scoring server of the same feature view version would replace its series.
+        # The hot paths also skip it while tracing is switched off.
+        self._telemetry = (
+            transformation_telemetry._Telemetry(
+                self._feature_view_name,
+                self._feature_view_version,
+                {
+                    transformation_telemetry.KIND_ON_DEMAND: self._on_demand_transformation_functions_execution_graph,
+                    transformation_telemetry.KIND_MODEL_DEPENDENT: self._model_dependent_transformation_functions_execution_graph,
+                },
+            )
+            if timed and tracing._is_available()
+            else None
         )
 
     def _requires_inference_helpers_for_transformations(self) -> bool:
@@ -371,19 +484,41 @@ class VectorServer:
     ) -> None:
         if _logger.isEnabledFor(logging.DEBUG):
             _logger.debug("Initialising Online Store SQL client")
-        self._sql_client = online_store_sql_engine.OnlineStoreSqlClient(
+        sql_client = online_store_sql_engine.OnlineStoreSqlClient(
             feature_store_id=self._feature_store_id,
             skip_fg_ids=self._skip_fg_ids,
             serving_keys=self.serving_keys,
             external=external,
         )
-        self.sql_client._init_prepared_statements(
-            entity,
-            inference_helper_columns,
-            with_logging_meta_data=self._feature_view_logging_enabled,
-            feature_vector_with_inference_helpers=self._fetch_inference_helpers_for_transformations,
+        try:
+            sql_client._init_prepared_statements(
+                entity,
+                inference_helper_columns,
+                with_logging_meta_data=self._feature_view_logging_enabled,
+                feature_vector_with_inference_helpers=self._fetch_inference_helpers_for_transformations,
+            )
+            sql_client._init_async_mysql_connection(options=options)
+        except BaseException:
+            # The task thread may already be running with its pool open.
+            sql_client._close()
+            raise
+        # An overlapping init_serving would otherwise leave the first client's pool open until this server is collected.
+        self._release_sql_client()
+        self._sql_client = sql_client
+        self._sql_client_finalizer = weakref.finalize(
+            self, _close_sql_client_off_thread, sql_client
         )
-        self.sql_client._init_async_mysql_connection(options=options)
+        # At interpreter exit the sockets close with the process; a clean close would only delay the exit.
+        self._sql_client_finalizer.atexit = False
+
+    def _release_sql_client(self) -> None:
+        """Close the SQL client now, if there is one, instead of when this server is collected."""
+        if self._sql_client_finalizer is not None:
+            self._sql_client_finalizer.detach()
+            self._sql_client_finalizer = None
+        if self._sql_client is not None:
+            self._sql_client._close()
+            self._sql_client = None
 
     def _setup_rest_client_and_engine(
         self,
@@ -402,6 +537,9 @@ class VectorServer:
                 features=entity.features,
             )
         )
+        # Prepared against the engine's view of the row, so it belongs to the engine that was just built.
+        self.__rest_projections = {}
+        self.__native_reads = {}
         # server-dependent verdict state must not survive a client reset (review X13):
         # EXPLAIN outcomes, rejected templates, and the collect-metadata refusal all
         # describe the PREVIOUS server (a reset can point at an upgraded or different
@@ -506,10 +644,146 @@ class VectorServer:
             )
             raise exceptions.FeatureStoreException(error)
 
+    def _single_lookup_arguments(self, rondb_entry, online_client_choice):
+        """Whether this lookup needs a fetch at all, and from which client."""
+        if len(rondb_entry) == 0:
+            if _logger.isEnabledFor(logging.DEBUG):
+                _logger.debug("Empty entry for rondb, skipping fetching.")
+            return None
+        return online_client_choice == self.DEFAULT_REST_CLIENT
+
+    def _serves_ronsql_overlay(self) -> bool:
+        """Whether collect, aggregate or snowflake features complete this view's REST reads.
+
+        Rejected statements count too: the overlay serves them via /scan or fails loudly instead of silently omitting their features.
+        """
+        return bool(
+            self._get_ronsql_statements() or getattr(self, "_ronsql_rejected", [])
+        )
+
+    def _read_rest_vector(
+        self,
+        rondb_entry: dict[str, Any],
+        allow_missing: bool,
+        projection: tuple[int, ...] | None,
+        native_read: online_store_rest_client_engine._NativeRead | None,
+        timeout: float | None = None,
+    ) -> Any:
+        """One vector from the REST client, blocking; the async driver runs it on a worker thread.
+
+        The /feature_store point read cannot serve a collect feature group (its full primary key includes the order column, which is not a serving key), so those features come from RonSQL and /scan overlays.
+        Their fetches are submitted before the point read so they run concurrently with it.
+        They are not in the response row, so such a view is never read by position.
+
+        `timeout` bounds the point read, not the overlay fetches.
+        """
+        self._raise_if_collect_metadata_known_unservable()
+        overlaid = self._serves_ronsql_overlay()
+        if overlaid:
+            projection = native_read = None
+        if native_read is not None:
+            vector = self.rest_client_engine._native_read(
+                rondb_entry, not allow_missing, native_read, timeout=timeout
+            )
+            if vector is not online_store_rest_client_engine._NOT_NATIVE:
+                return vector
+        defer_overlays = overlaid and self._defer_overlays_until_base_proven()
+        overlay_pairs = (
+            self._begin_ronsql_overlay(rondb_entry)
+            if overlaid and not defer_overlays
+            else []
+        )
+        try:
+            vector = self.rest_client_engine._get_single_feature_vector(
+                rondb_entry,
+                drop_missing=not allow_missing,
+                return_type=self.rest_client_engine.RETURN_TYPE_FEATURE_VALUE_DICT,
+                timeout=timeout,
+                projection=projection,
+            )
+        except Exception as err:
+            # the overlay results will never be applied: stop the queued work
+            self._cancel_ronsql_overlay(overlay_pairs)
+            if isinstance(err, exceptions.RestAPIError):
+                self._raise_if_collect_unservable_metadata(err)
+            raise
+        if not overlaid:
+            return vector
+        self._collect_base_read_proven = True
+        if defer_overlays:
+            overlay_pairs = self._begin_ronsql_overlay(rondb_entry)
+        return self._finish_ronsql_overlay(vector, rondb_entry, overlay_pairs)
+
     def _get_feature_vector(
+        self, *args: Any, timeout: float | None = None, **kwargs: Any
+    ) -> Any:
+        """Assemble a single serving vector, looking it up on this thread.
+
+        `timeout` bounds the online read in seconds, as a deadline for the whole of it.
+        """
+        steps = self._feature_vector_steps(*args, **kwargs)
+        rondb_entry, choice, allow_missing, logging_data, projection, native_read = (
+            next(steps)
+        )
+        use_rest = self._single_lookup_arguments(rondb_entry, choice)
+        if use_rest is None:
+            serving_vector = {}
+        elif use_rest:
+            if _logger.isEnabledFor(logging.DEBUG):
+                _logger.debug("_get_feature_vector Online REST client")
+            serving_vector = self._read_rest_vector(
+                rondb_entry, allow_missing, projection, native_read, timeout
+            )
+        else:
+            if _logger.isEnabledFor(logging.DEBUG):
+                _logger.debug("_get_feature_vector Online SQL client")
+            serving_vector = self.sql_client._get_single_feature_vector(
+                rondb_entry,
+                logging_data=logging_data,
+                feature_vector_with_inference_helpers=self._fetch_inference_helpers_for_transformations,
+                timeout=timeout,
+            )
+        return _resume(steps, serving_vector)
+
+    async def _get_feature_vector_async(
+        self, *args: Any, timeout: float | None = None, **kwargs: Any
+    ) -> Any:
+        """The same vector, with the online lookup awaited on the caller's event loop.
+
+        `timeout` bounds the read in seconds, as for [`_get_feature_vector`][].
+        """
+        steps = self._feature_vector_steps(*args, **kwargs)
+        rondb_entry, choice, allow_missing, logging_data, projection, native_read = (
+            next(steps)
+        )
+        use_rest = self._single_lookup_arguments(rondb_entry, choice)
+        if use_rest is None:
+            serving_vector = {}
+        elif use_rest:
+            # The REST client blocks, for up to the whole timeout when every connection is taken, so it runs on a worker thread rather than on the caller's loop.
+            serving_vector = await asyncio.to_thread(
+                self._read_rest_vector,
+                rondb_entry,
+                allow_missing,
+                projection,
+                native_read,
+                timeout,
+            )
+        else:
+            serving_vector = await _bounded(
+                self.sql_client._get_single_feature_vector_async(
+                    rondb_entry,
+                    logging_data=logging_data,
+                    feature_vector_with_inference_helpers=self._fetch_inference_helpers_for_transformations,
+                ),
+                timeout,
+            )
+        return _resume(steps, serving_vector)
+
+    def _feature_vector_steps(
         self,
         entry: dict[str, Any],
-        return_type: Literal["list", "numpy", "pandas", "polars"],
+        return_type: Literal["list", "numpy", "pandas", "polars"] = "list",
         passed_features: dict[str, Any] | None = None,
         vector_db_features: dict[str, Any] | None = None,
         allow_missing: bool = False,
@@ -553,15 +827,15 @@ class VectorServer:
             else None
         )
 
-        # Make a copy of request parameters to be stored in logging meta data since it might be updated below.
+        # What the caller sent, for the log. Only the log reads it, and only a
+        # copy is safe to keep: the log is written after this call returns.
         request_parameters_copy = (
-            request_parameters.copy() if request_parameters else {}
+            request_parameters.copy()
+            if logging_meta_data is not None and request_parameters
+            else {}
         )
 
-        # Adding values in entry to request_parameters if it is not explicitly mentioned so that on-demand feature can be computed using the values in entry if they are not present in retrieved feature vector. This happens when no features can be retrieved from the feature view since the serving key is not yet there.
-        if request_parameters and entry:
-            for key, value in entry.items():
-                request_parameters.setdefault(key, value)
+        request_parameters = _with_entry_values(request_parameters, entry)
 
         rondb_entry = self._validate_entry(
             entry=entry,
@@ -569,52 +843,59 @@ class VectorServer:
             passed_features=passed_features,
             vector_db_features=vector_db_features,
         )
-        if len(rondb_entry) == 0:
-            if _logger.isEnabledFor(logging.DEBUG):
-                _logger.debug("Empty entry for rondb, skipping fetching.")
-            serving_vector = {}  # updated below with vector_db_features and passed_features
-        elif online_client_choice == self.DEFAULT_REST_CLIENT:
-            if _logger.isEnabledFor(logging.DEBUG):
-                _logger.debug("_get_feature_vector Online REST client")
-            # v3 online path: for a collect feature view, the /feature_store point read
-            # cannot serve the collect feature group (its full PK includes the order
-            # column, which is not a serving key) — those rows come from RonSQL/scan
-            # overlays. Their fetches are submitted BEFORE the point read so they run
-            # concurrently with it instead of after it.
-            self._raise_if_collect_metadata_known_unservable()
-            defer_overlays = self._defer_overlays_until_base_proven()
-            overlay_pairs = (
-                [] if defer_overlays else self._begin_ronsql_overlay(rondb_entry)
-            )
-            try:
-                serving_vector = self.rest_client_engine._get_single_feature_vector(
-                    rondb_entry,
-                    drop_missing=not allow_missing,
-                    return_type=self.rest_client_engine.RETURN_TYPE_FEATURE_VALUE_DICT,
-                )
-            except exceptions.RestAPIError as err:
-                # the overlay results will never be applied: stop the queued work
-                self._cancel_ronsql_overlay(overlay_pairs)
-                self._raise_if_collect_unservable_metadata(err)
-                raise
-            self._collect_base_read_proven = True
-            if defer_overlays:
-                overlay_pairs = self._begin_ronsql_overlay(rondb_entry)
-            serving_vector = self._finish_ronsql_overlay(
-                serving_vector, rondb_entry, overlay_pairs
-            )
-        else:
-            if _logger.isEnabledFor(logging.DEBUG):
-                _logger.debug("_get_feature_vector Online SQL client")
-            serving_vector = self.sql_client._get_single_feature_vector(
-                rondb_entry,
-                logging_data=logging_data,
-                feature_vector_with_inference_helpers=self._fetch_inference_helpers_for_transformations,
-            )
+        reads_rest = (
+            len(rondb_entry) > 0 and online_client_choice == self.DEFAULT_REST_CLIENT
+        )
+        projection_arguments = {
+            "transform": transform,
+            "on_demand_features": on_demand_features,
+            "passed_features": passed_features,
+            "vector_db_features": vector_db_features,
+            "logging_meta_data": logging_meta_data,
+        }
+        projection = (
+            self._prepared_rest_projection(**projection_arguments)
+            if reads_rest
+            else None
+        )
+        # With allow_missing only where the projection above reads by position too: for a view whose timestamps keep it out, the general assembly fills a missing row's serving keys from the entry (`_echo_entry_keys`), and the native read by position would leave them null.
+        native_read = (
+            self._prepared_native_read(**projection_arguments)
+            if reads_rest and (projection is not None or not allow_missing)
+            else None
+        )
+        # The one suspension point, as for the batch: the driver fetches and hands the
+        # rows back, and everything below assembles them. What goes out is everything the
+        # fetch needs, which the driver would otherwise have to recover from the call.
+        serving_vector = yield (
+            rondb_entry,
+            online_client_choice,
+            allow_missing,
+            logging_data,
+            projection,
+            native_read,
+        )
+        # A projection the engine could not use comes back as the usual mapping, which the general assembly below completes.
+        projected = (
+            projection is not None or native_read is not None
+        ) and not isinstance(serving_vector, dict)
 
         self._raise_transformation_warnings(
             transform=transform, on_demand_features=on_demand_features
         )
+
+        if projected:
+            # The row was read by position and already is the caller's vector.
+            # Nothing the general assembly does is left to do for it.
+            return self._handle_feature_vector_return_type(
+                serving_vector,
+                batch=False,
+                inference_helper=False,
+                return_type=return_type,
+                transform=transform,
+                on_demand_feature=on_demand_features,
+                logging_meta_data=None,
+            )
 
         vector = self._assemble_feature_vector(
             result_dict=serving_vector,
@@ -628,6 +909,7 @@ class VectorServer:
             transformation_context=transformation_context,
             logging_meta_data=logging_meta_data,
             n_processes=n_processes,
+            entry=rondb_entry,
         )
         if logging_meta_data is not None:
             logging_meta_data.serving_keys.append(entry)
@@ -656,7 +938,147 @@ class VectorServer:
             logging_meta_data=logging_meta_data,
         )
 
+    def _batch_lookup_arguments(self, rondb_entries, online_client_choice):
+        """Whether this batch needs a fetch at all, and from which client."""
+        if not rondb_entries:
+            if _logger.isEnabledFor(logging.DEBUG):
+                _logger.debug("Empty entries for rondb, skipping fetching.")
+            return None
+        return online_client_choice == self.DEFAULT_REST_CLIENT
+
+    def _read_rest_vectors(
+        self,
+        rondb_entries: list[dict[str, Any]],
+        allow_missing: bool,
+        projection: tuple[int, ...] | None,
+        native_read: online_store_rest_client_engine._NativeRead | None,
+        arrow: bool,
+        timeout: float | None = None,
+    ) -> Any:
+        """The batch counterpart of [`_read_rest_vector`][].
+
+        The grouped RonSQL wave is submitted before the base read so the two overlap (review SQL-PERF-4); the base read runs on this thread, never on the RonSQL pool.
+        """
+        self._raise_if_collect_metadata_known_unservable()
+        overlaid = self._serves_ronsql_overlay()
+        if overlaid:
+            projection = native_read = None
+        if native_read is not None:
+            vectors = self.rest_client_engine._native_read(
+                rondb_entries,
+                not allow_missing,
+                native_read,
+                arrow=arrow,
+                timeout=timeout,
+            )
+            if vectors is not online_store_rest_client_engine._NOT_NATIVE:
+                return vectors
+        overlay_begun = (
+            self._begin_overlay_ronsql_collect_batch(rondb_entries)
+            if overlaid
+            else None
+        )
+        try:
+            vectors = self.rest_client_engine._get_batch_feature_vectors(
+                entries=rondb_entries,
+                drop_missing=not allow_missing,
+                return_type=self.rest_client_engine.RETURN_TYPE_FEATURE_VALUE_DICT,
+                timeout=timeout,
+                projection=projection,
+            )
+        except exceptions.RestAPIError as err:
+            self._raise_if_collect_unservable_metadata(err)
+            raise
+        if overlay_begun is None:
+            return vectors
+        return self._finish_overlay_ronsql_collect_batch(
+            overlay_begun, vectors, rondb_entries
+        )
+
     def _get_feature_vectors(
+        self, *args: Any, timeout: float | None = None, **kwargs: Any
+    ) -> Any:
+        """Assemble a batch of serving vectors, looking them up on this thread.
+
+        `timeout` bounds the online read in seconds, as a deadline for the whole of it.
+        """
+        steps = self._feature_vectors_steps(*args, **kwargs)
+        (
+            rondb_entries,
+            choice,
+            allow_missing,
+            logging_data,
+            projection,
+            native_read,
+            arrow,
+        ) = next(steps)
+        use_rest = self._batch_lookup_arguments(rondb_entries, choice)
+        if use_rest is None:
+            batch_results = []
+        elif use_rest:
+            if _logger.isEnabledFor(logging.DEBUG):
+                _logger.debug("get_batch_feature_vector Online REST client")
+            batch_results = self._read_rest_vectors(
+                rondb_entries, allow_missing, projection, native_read, arrow, timeout
+            )
+        else:
+            if _logger.isEnabledFor(logging.DEBUG):
+                _logger.debug("_get_batch_feature_vectors through SQL client")
+            batch_results, _ = self.sql_client._get_batch_feature_vectors(
+                rondb_entries,
+                logging_data=logging_data,
+                feature_vector_with_inference_helpers=self._fetch_inference_helpers_for_transformations,
+                timeout=timeout,
+            )
+        return _resume(steps, batch_results)
+
+    async def _get_feature_vectors_async(
+        self, *args: Any, timeout: float | None = None, **kwargs: Any
+    ) -> Any:
+        """The same batch, with the online lookup awaited on the caller's event loop.
+
+        One body prepares and assembles for both drivers; only the fetch differs.
+        The SQL lookup is awaited against a connection pool of this loop's own, so several are in flight at once instead of queueing on the client's task thread.
+        The REST client has no awaitable path, so its blocking call runs on a worker thread and the loop keeps serving.
+
+        `timeout` bounds the read in seconds, as for [`_get_feature_vectors`][].
+        """
+        steps = self._feature_vectors_steps(*args, **kwargs)
+        (
+            rondb_entries,
+            choice,
+            allow_missing,
+            logging_data,
+            projection,
+            native_read,
+            arrow,
+        ) = next(steps)
+        use_rest = self._batch_lookup_arguments(rondb_entries, choice)
+        if use_rest is None:
+            batch_results = []
+        elif use_rest:
+            # Off the loop, as for the single vector: the REST client blocks.
+            batch_results = await asyncio.to_thread(
+                self._read_rest_vectors,
+                rondb_entries,
+                allow_missing,
+                projection,
+                native_read,
+                arrow,
+                timeout,
+            )
+        else:
+            batch_results, _ = await _bounded(
+                self.sql_client._get_batch_feature_vectors_async(
+                    rondb_entries,
+                    logging_data=logging_data,
+                    feature_vector_with_inference_helpers=self._fetch_inference_helpers_for_transformations,
+                ),
+                timeout,
+            )
+        return _resume(steps, batch_results)
+
+    def _feature_vectors_steps(
         self,
         entries: list[dict[str, Any]],
         return_type: Literal["list", "numpy", "pandas", "polars"] | None = None,
@@ -726,20 +1148,14 @@ class VectorServer:
             else None
         )
 
+        # Deep-copied only for the log, which is its only reader and is written
+        # after this call returns. A batch that logs nothing pays nothing.
         request_parameters_copy = (
-            deepcopy(request_parameters) if request_parameters else None
+            deepcopy(request_parameters)
+            if logging_meta_data is not None and request_parameters
+            else None
         )
-        # Adding values in entry to request_parameters if it is not explicitly mentioned so that on-demand feature can be computed using the values in entry if they are not present in retrieved feature vector.
-        if request_parameters and entries:
-            if isinstance(request_parameters, list) and len(entries) == len(
-                request_parameters
-            ):
-                for idx, entry in enumerate(entries):
-                    for key, value in entry.items():
-                        request_parameters[idx].setdefault(key, value)
-            elif isinstance(request_parameters, dict) and len(entries) == 1:
-                for key, value in entries[0].items():
-                    request_parameters.setdefault(key, value)
+        request_parameters = _with_entry_values(request_parameters, entries)
 
         online_client_choice = self._which_client_and_ensure_initialised(
             force_rest_client=force_rest_client, force_sql_client=force_sql_client
@@ -774,52 +1190,63 @@ class VectorServer:
             else:
                 skipped_empty_entries.append(idx)
 
-        if online_client_choice == self.DEFAULT_REST_CLIENT and len(rondb_entries) > 0:
-            if _logger.isEnabledFor(logging.DEBUG):
-                _logger.debug("get_batch_feature_vector Online REST client")
-            self._raise_if_collect_metadata_known_unservable()
-            # v3 online path: collect/aggregate feature groups are served via RonSQL.
-            # The grouped wave is SUBMITTED before the base read so the two overlap
-            # (review SQL-PERF-4); the base read runs on this thread, never on the
-            # pool. Rejected statements count too: the overlay serves them via /scan
-            # or fails loudly instead of silently omitting their features.
-            overlay_begun = None
-            if self._get_ronsql_statements() or getattr(self, "_ronsql_rejected", []):
-                overlay_begun = self._begin_overlay_ronsql_collect_batch(rondb_entries)
-            try:
-                batch_results = self.rest_client_engine._get_batch_feature_vectors(
-                    entries=rondb_entries,
-                    drop_missing=not allow_missing,
-                    return_type=self.rest_client_engine.RETURN_TYPE_FEATURE_VALUE_DICT,
-                )
-            except exceptions.RestAPIError as err:
-                self._raise_if_collect_unservable_metadata(err)
-                raise
-            if overlay_begun is not None:
-                batch_results = self._finish_overlay_ronsql_collect_batch(
-                    overlay_begun, batch_results, rondb_entries
-                )
-        elif len(rondb_entries) > 0:
-            # get result row
-            if _logger.isEnabledFor(logging.DEBUG):
-                _logger.debug("_get_batch_feature_vectors through SQL client")
-            batch_results, _ = self.sql_client._get_batch_feature_vectors(
-                rondb_entries,
-                logging_data=logging_data,
-                feature_vector_with_inference_helpers=self._fetch_inference_helpers_for_transformations,
-            )
-        else:
-            if _logger.isEnabledFor(logging.DEBUG):
-                _logger.debug("Empty entries for rondb, skipping fetching.")
-            batch_results = []
+        reads_rest = (
+            len(rondb_entries) > 0 and online_client_choice == self.DEFAULT_REST_CLIENT
+        )
+        projection_arguments = {
+            "transform": transform,
+            "on_demand_features": on_demand_features,
+            "passed_features": passed_features,
+            "vector_db_features": vector_db_features,
+            "logging_meta_data": logging_meta_data,
+        }
+        projection = (
+            self._prepared_rest_projection(**projection_arguments)
+            if reads_rest
+            else None
+        )
+        # With allow_missing only where the projection above reads by position too: for a view whose timestamps keep it out, the general assembly fills a missing row's serving keys from the entry (`_echo_entry_keys`), and the native read by position would leave them null.
+        native_read = (
+            self._prepared_native_read(**projection_arguments)
+            if reads_rest and (projection is not None or not allow_missing)
+            else None
+        )
+        # Arrow only when every entry is looked up, so the batch is the result as it stands.
+        arrow = (
+            native_read is not None
+            and not skipped_empty_entries
+            and (return_type or "").lower() in ("pandas", "polars")
+            and (HAS_POLARS or return_type.lower() == "pandas")
+        )
+        # The one suspension point. Everything above prepares the lookup and everything
+        # below assembles its rows; only the fetch itself differs between the blocking
+        # driver and the awaiting one. What goes out with it is everything the fetch
+        # needs, so a driver never has to work out from the call what the body already
+        # has in hand.
+        batch_results = yield (
+            rondb_entries,
+            online_client_choice,
+            allow_missing,
+            logging_data,
+            projection,
+            native_read,
+            arrow,
+        )
+        if arrow and not isinstance(batch_results, list):
+            return self._frame_from_arrow(batch_results, return_type.lower())
+        # The engine drops the projection for the whole batch when any row could not be read by position, so one row answers for all.
+        projected = (projection is not None or native_read is not None) and not (
+            batch_results and isinstance(batch_results[0], dict)
+        )
 
         if _logger.isEnabledFor(logging.DEBUG):
             _logger.debug("Assembling feature vectors from batch results")
-        # iterators, not list.pop(0): popping the head shifts every remaining element,
-        # making assembly O(batch_size^2) (review SQL-PERF-6)
-        skipped_iter = iter(skipped_empty_entries)
-        results_iter = iter(batch_results)
-        next_skipped = next(skipped_iter, None)
+        # Consumed with iterators: `pop(0)` shifts the whole list on every row,
+        # which makes assembling a batch cost the square of its size.
+        skipped = iter(skipped_empty_entries)
+        results = iter(batch_results)
+        looked_up_entries = iter(rondb_entries)
+        next_skipped = next(skipped, None)
         vectors = []
 
         # If request parameter is a dictionary then copy it to list with the same length as that of entires
@@ -843,7 +1270,13 @@ class VectorServer:
             if not request_parameters_copy:
                 request_parameters_copy = [{} for _ in entries]
             logging_meta_data.serving_keys.extend(entries)
-            logging_meta_data.request_parameters.extend(request_parameters_copy)
+            # These two lists are parallel and accumulate across calls, so a view
+            # with no request parameters still contributes one empty entry per row.
+            logging_meta_data.request_parameters.extend(
+                request_parameters_copy
+                if request_parameters_copy is not None
+                else [{} for _ in entries]
+            )
         for (
             idx,
             passed_values,
@@ -859,24 +1292,42 @@ class VectorServer:
             if next_skipped == idx:
                 if _logger.isEnabledFor(logging.DEBUG):
                     _logger.debug("Entry %d was skipped, setting to empty dict.", idx)
-                next_skipped = next(skipped_iter, None)
+                next_skipped = next(skipped, None)
                 result_dict = {}
+                vector = self._assemble_feature_vector(
+                    result_dict=result_dict,
+                    passed_values=passed_values,
+                    vector_db_result=vector_db_result,
+                    allow_missing=allow_missing,
+                    client=online_client_choice,
+                    transform=transform,
+                    on_demand_features=on_demand_features,
+                    request_parameters=request_parameter,
+                    transformation_context=transformation_context,
+                    logging_meta_data=logging_meta_data,
+                    n_processes=n_processes,
+                )
+            elif projected:
+                # Read by position, so the row already is the caller's vector.
+                result_dict = {}
+                next(looked_up_entries)
+                vector = next(results)
             else:
-                result_dict = next(results_iter)
-
-            vector = self._assemble_feature_vector(
-                result_dict=result_dict,
-                passed_values=passed_values,
-                vector_db_result=vector_db_result,
-                allow_missing=allow_missing,
-                client=online_client_choice,
-                transform=transform,
-                on_demand_features=on_demand_features,
-                request_parameters=request_parameter,
-                transformation_context=transformation_context,
-                logging_meta_data=logging_meta_data,
-                n_processes=n_processes,
-            )
+                result_dict = next(results)
+                vector = self._assemble_feature_vector(
+                    result_dict=result_dict,
+                    passed_values=passed_values,
+                    vector_db_result=vector_db_result,
+                    allow_missing=allow_missing,
+                    client=online_client_choice,
+                    transform=transform,
+                    on_demand_features=on_demand_features,
+                    request_parameters=request_parameter,
+                    transformation_context=transformation_context,
+                    logging_meta_data=logging_meta_data,
+                    n_processes=n_processes,
+                    entry=next(looked_up_entries),
+                )
 
             if logging_meta_data is not None:
                 logging_meta_data.event_time.append(
@@ -906,6 +1357,169 @@ class VectorServer:
             logging_meta_data=logging_meta_data,
         )
 
+    def _rest_row_projection(self, target_columns: list[str]) -> tuple[int, ...] | None:
+        """Where each output column sits in a REST wire row, or `None` when one does not.
+
+        The RDRS response is an ordered row, which the general path turns into a dictionary and then reads back into an ordered list.
+        When every output column is a served feature the row carries, the same list can be taken straight from the row by position.
+        Prepared once per output shape, because the view's schema is what decides it.
+
+        A name that occupies more than one position resolves to its last, which is the position a dictionary built from the row would have kept.
+        """
+        engine = self._rest_client_engine
+        if engine is None:
+            return None
+        positions = {}
+        for index, (name, is_helper) in enumerate(
+            zip(
+                engine.ordered_feature_names,
+                engine.is_inference_helpers_list,
+                strict=False,
+            )
+        ):
+            if is_helper is False:
+                positions[name] = index
+        try:
+            return tuple(positions[name] for name in target_columns)
+        except KeyError:
+            # An output column the response does not carry: the general path knows where to find it, this one does not.
+            return None
+
+    def _prepared_rest_projection(
+        self,
+        transform: bool,
+        on_demand_features: bool,
+        passed_features: Any,
+        vector_db_features: Any,
+        logging_meta_data: LoggingMetaData | None,
+    ) -> tuple[int, ...] | None:
+        """The projection to read this request's vectors with, if it can be read that way.
+
+        Returns `None` whenever anything between the response row and the caller's vector needs the feature name to value mapping: values merged in from elsewhere, a transformation that has something to do, a return value handler for a column being returned, or the logging of a served vector.
+        Those are what the general path exists for.
+
+        What decides it is whether there is work to do, not whether the caller left `transform` and `on_demand_features` at their defaults.
+        Both default to true, so asking about the flags alone excluded every ordinary call: a view with no transformation functions has nothing to apply whatever they say, and that is the common case.
+        """
+        if (
+            _supplies_values(passed_features)
+            or _supplies_values(vector_db_features)
+            or logging_meta_data is not None
+            or (transform and self._model_dependent_transformation_functions)
+            # `transform` computes on-demand features too, as `_assemble_feature_vector` does.
+            or (
+                (transform or on_demand_features)
+                and self._on_demand_transformation_functions
+            )
+        ):
+            return None
+        target_columns = self._output_columns(transform, on_demand_features)
+        if any(name in self._return_feature_value_handlers for name in target_columns):
+            # A handler rewrites the value of the feature it is registered for.
+            # One registered for a feature this call does not return changes nothing about what it returns.
+            return None
+        shape = (bool(transform), bool(on_demand_features))
+        if shape not in self.__rest_projections:
+            self.__rest_projections[shape] = self._rest_row_projection(target_columns)
+        return self.__rest_projections[shape]
+
+    def _prepared_native_read(
+        self,
+        transform: bool,
+        on_demand_features: bool,
+        passed_features: Any,
+        vector_db_features: Any,
+        logging_meta_data: LoggingMetaData | None,
+    ) -> online_store_rest_client_engine._NativeRead | None:
+        """What hopsworks-native needs to read this request's vectors by position, or `None` when they are not read through it.
+
+        The requests `_prepared_rest_projection` takes, and also those it refuses only because a returned feature is a timestamp: hopsworks-native parses the timestamps the REST server sends, as the timestamp handler does.
+        """
+        if (
+            native._module("read") is None
+            or self._rest_client_engine is None
+            or _supplies_values(passed_features)
+            or _supplies_values(vector_db_features)
+            or logging_meta_data is not None
+            or (transform and self._model_dependent_transformation_functions)
+            # `transform` computes on-demand features too, as `_assemble_feature_vector` does.
+            or (
+                (transform or on_demand_features)
+                and self._on_demand_transformation_functions
+            )
+        ):
+            return None
+        shape = (bool(transform), bool(on_demand_features))
+        if shape not in self.__native_reads:
+            self.__native_reads[shape] = self._native_read_plan(
+                self._output_columns(transform, on_demand_features)
+            )
+        return self.__native_reads[shape]
+
+    def _native_read_plan(
+        self, target_columns: list[str]
+    ) -> online_store_rest_client_engine._NativeRead | None:
+        """The positions, types and names of `target_columns`, or `None` when a value handler other than the timestamp one applies to one of them."""
+        timestamps = {f.name for f in self._features if f.type == "timestamp"}
+        handled = self.feature_to_handle_if_rest
+        if any(name in handled and name not in timestamps for name in target_columns):
+            return None
+        positions = self._rest_row_projection(target_columns)
+        if positions is None:
+            return None
+        types = self._rest_client_engine.response_types
+        if any(types[p] is None for p in positions):
+            # A feature built without its optional type, which the Python engine decodes as it comes.
+            return None
+        return online_store_rest_client_engine._NativeRead(
+            positions=positions,
+            types=tuple(types[p] for p in positions),
+            names=tuple(target_columns),
+        )
+
+    @staticmethod
+    def _frame_from_arrow(batch: Any, return_type: str) -> Any:
+        """The DataFrame `_handle_feature_vector_return_type` builds from the same vectors, from their Arrow columns.
+
+        Complex features stay Python lists and dicts in pandas, as they are in a frame built from rows, rather than the arrays pyarrow would make of them.
+        """
+        import pyarrow as pa
+
+        if return_type == "polars":
+            # Older polars (0.20) takes a table but not a record batch.
+            return pl.from_arrow(pa.Table.from_batches([batch]))
+        try:
+            frame = batch.to_pandas(coerce_temporal_nanoseconds=True)
+        except pa.ArrowInvalid:
+            # A timestamp beyond the nanosecond range, which a frame built from rows keeps.
+            # By position, so that columns of the same name all stay.
+            columns = [batch.column(i).to_pylist() for i in range(batch.num_columns)]
+            return pd.DataFrame(
+                list(zip(*columns, strict=True)), columns=batch.schema.names
+            )
+        for i, field in enumerate(batch.schema):
+            if pa.types.is_nested(field.type):
+                values = pd.Series(
+                    batch.column(i).to_pylist(), dtype=object, index=frame.index
+                )
+                # pandas 1.5 added isetitem.
+                if hasattr(frame, "isetitem"):
+                    frame.isetitem(i, values)
+                else:
+                    frame.iloc[:, i] = values
+        return frame
+
+    def _output_columns(self, transform: bool, on_demand_features: bool) -> list[str]:
+        """The columns a call with these flags returns, in order.
+
+        The same choice `_assemble_feature_vector` makes when it reads its result back into a list, so the projection describes the same vector.
+        """
+        if transform:
+            return self.transformed_feature_vector_col_name
+        if on_demand_features:
+            return self._on_demand_feature_vector_col_name
+        return self._untransformed_feature_vector_col_name
+
     def _assemble_feature_vector(
         self,
         result_dict: dict[str, Any],
@@ -919,6 +1533,7 @@ class VectorServer:
         transformation_context: dict[str, Any] = None,
         logging_meta_data: LoggingMetaData = None,
         n_processes: int | None = None,
+        entry: dict[str, Any] | None = None,
     ) -> list[Any] | None:
         """Assemble a single serving vector from fetched and passed feature values.
 
@@ -934,6 +1549,7 @@ class VectorServer:
             transformation_context: Contextual objects passed to transformation functions.
             logging_meta_data: Metadata object for logging, if logging is enabled.
             n_processes: Number of processes for parallel transformation execution.
+            entry: Serving key values the lookup was made with; a key the lookup did not return is filled from it.
 
         Returns:
             The assembled feature vector as a list, or None if the result was null.
@@ -963,12 +1579,6 @@ class VectorServer:
                 )
             result_dict.update(passed_values)
 
-        missing_features = (
-            set(self.feature_vector_col_name)
-            .difference(result_dict.keys())
-            .difference(self._on_demand_feature_names)
-        )
-
         # for backward compatibility, before 3.4, if result is empty,
         # instead of throwing error, it skips the result
         # Maybe we drop this behaviour for 4.0
@@ -979,15 +1589,22 @@ class VectorServer:
         ):
             return None
 
-        if not allow_missing and len(missing_features) > 0:
-            raise exceptions.FeatureStoreException(
-                f"Feature(s) {str(missing_features)} is missing from vector."
-                "Possible reasons: "
-                "1. There is no match in the given entry."
-                " Please check if the entry exists in the online feature store"
-                " or provide the feature as passed_feature. "
-                f"2. Required entries [{', '.join(self.required_serving_keys)}] are not provided."
+        self._echo_entry_keys(result_dict, entry, passed_values)
+        if not allow_missing:
+            # Only this branch reads it, and the names it is built from are fixed by the schema.
+            # Building the set per row cost a batch two set constructions for every vector it assembled.
+            missing_features = self._required_feature_names.difference(
+                result_dict.keys()
             )
+            if missing_features:
+                raise exceptions.FeatureStoreException(
+                    f"Feature(s) {str(missing_features)} is missing from vector."
+                    "Possible reasons: "
+                    "1. There is no match in the given entry."
+                    " Please check if the entry exists in the online feature store"
+                    " or provide the feature as passed_feature. "
+                    f"2. Required entries [{', '.join(self.required_serving_keys)}] are not provided."
+                )
         if len(self.return_feature_value_handlers) > 0:
             self._apply_return_value_handlers(result_dict, client=client)
         feature_dict, encoded_feature_dict = result_dict, result_dict
@@ -1022,6 +1639,28 @@ class VectorServer:
             result_dict.get(fname)
             for fname in self._untransformed_feature_vector_col_name
         ]
+
+    def _echo_entry_keys(
+        self,
+        result_dict: dict[str, Any],
+        entry: dict[str, Any] | None,
+        passed_values: dict[str, Any] | None,
+    ) -> None:
+        """Fill the vector slot of each serving key the caller supplied and the lookup did not return.
+
+        The row that carries a key can be missing while the caller still asked about that key's value.
+        A REST lookup of a missing row returns every feature as null, so a null result counts as not returned.
+        A passed value is never overwritten, even with a null, and a null key value in the entry is not echoed.
+        """
+        passed_values = passed_values or {}
+        for key, value in (entry or {}).items():
+            if (
+                value is not None
+                and key not in passed_values
+                and result_dict.get(key) is None
+                and key in self._required_feature_names
+            ):
+                result_dict[key] = value
 
     def _validate_input_features(
         self,
@@ -1157,14 +1796,33 @@ class VectorServer:
         # sequential; with n_processes > 1 independent transformations in the
         # DAG run concurrently in the shared worker pool for each row.
         for feature_vector in feature_vectors:
-            transformed_feature_vector = tf_engine_mod.TransformationFunctionEngine._apply_transformation_functions(
-                execution_graph=self._model_dependent_transformation_functions_execution_graph,
-                data=feature_vector,
-                online=True,
-                transformation_context=transformation_context,
-                n_processes=n_processes,
-                expected_features=set(self.transformed_feature_vector_col_name),
-            )
+            if self._telemetry is None or not tracing._enabled:
+                transformed_feature_vector = tf_engine_mod.TransformationFunctionEngine._apply_transformation_functions(
+                    execution_graph=self._model_dependent_transformation_functions_execution_graph,
+                    data=feature_vector,
+                    online=True,
+                    transformation_context=transformation_context,
+                    n_processes=n_processes,
+                    expected_features=set(self.transformed_feature_vector_col_name),
+                )
+            else:
+                with (
+                    self._transformation_row(
+                        self._model_dependent_transformation_functions_execution_graph
+                    ) as traced,
+                    self._transformation_phase(
+                        transformation_telemetry.KIND_MODEL_DEPENDENT, traced
+                    ) as observer,
+                ):
+                    transformed_feature_vector = tf_engine_mod.TransformationFunctionEngine._apply_transformation_functions(
+                        execution_graph=self._model_dependent_transformation_functions_execution_graph,
+                        data=feature_vector,
+                        online=True,
+                        transformation_context=transformation_context,
+                        n_processes=n_processes,
+                        expected_features=set(self.transformed_feature_vector_col_name),
+                        observer=observer,
+                    )
             transformed_feature_vectors.append(
                 [
                     transformed_feature_vector.get(fname, None)
@@ -1245,15 +1903,35 @@ class VectorServer:
         for feature_vector, request_parameter in zip(
             feature_vectors, request_parameters, strict=False
         ):
-            on_demand_feature_vector = tf_engine_mod.TransformationFunctionEngine._apply_transformation_functions(
-                execution_graph=self._on_demand_transformation_functions_execution_graph,
-                data=feature_vector,
-                online=True,
-                transformation_context=transformation_context,
-                request_parameters=request_parameter,
-                expected_features=set(self._on_demand_feature_vector_col_name),
-                n_processes=n_processes,
-            )
+            if self._telemetry is None or not tracing._enabled:
+                on_demand_feature_vector = tf_engine_mod.TransformationFunctionEngine._apply_transformation_functions(
+                    execution_graph=self._on_demand_transformation_functions_execution_graph,
+                    data=feature_vector,
+                    online=True,
+                    transformation_context=transformation_context,
+                    request_parameters=request_parameter,
+                    expected_features=set(self._on_demand_feature_vector_col_name),
+                    n_processes=n_processes,
+                )
+            else:
+                with (
+                    self._transformation_row(
+                        self._on_demand_transformation_functions_execution_graph
+                    ) as traced,
+                    self._transformation_phase(
+                        transformation_telemetry.KIND_ON_DEMAND, traced
+                    ) as observer,
+                ):
+                    on_demand_feature_vector = tf_engine_mod.TransformationFunctionEngine._apply_transformation_functions(
+                        execution_graph=self._on_demand_transformation_functions_execution_graph,
+                        data=feature_vector,
+                        online=True,
+                        transformation_context=transformation_context,
+                        request_parameters=request_parameter,
+                        expected_features=set(self._on_demand_feature_vector_col_name),
+                        n_processes=n_processes,
+                        observer=observer,
+                    )
             on_demand_feature_vectors.append(
                 [
                     on_demand_feature_vector.get(fname, None)
@@ -1373,10 +2051,12 @@ class VectorServer:
                 rows = [[None] * len(column_names)]
             else:
                 rows = feature_vectorz if batch else [feature_vectorz]
+            # Not strict: the REST server writes a whole-number double inside an array without a fraction, so a column of doubles can hold ints.
             feature_vector = pl.DataFrame(
                 rows,
                 schema=column_names if not inference_helper else None,
                 orient="row",
+                strict=False,
             )
         else:
             raise ValueError(
@@ -3508,6 +4188,16 @@ class VectorServer:
             logging_meta_data: Metadata object for logging, if logging is enabled.
             n_processes: Number of processes for parallel transformation execution.
         """
+        if self._telemetry is not None and tracing._enabled:
+            return self._apply_transformation_traced(
+                row_dict,
+                request_parameter,
+                transformation_context,
+                transform,
+                on_demand_features,
+                logging_meta_data,
+                n_processes,
+            )
         feature_dict = row_dict
         encoded_feature_dict = None
 
@@ -3545,6 +4235,113 @@ class VectorServer:
                 expected_features=set(self.transformed_feature_vector_col_name),
                 n_processes=n_processes,
             )
+            if logging_meta_data:
+                logging_meta_data.transformed_features.append(
+                    [
+                        encoded_feature_dict.get(fname, None)
+                        for fname in self.transformed_feature_vector_col_name
+                    ]
+                )
+
+        return feature_dict, encoded_feature_dict
+
+    def _apply_transformation_traced(
+        self,
+        row_dict,
+        request_parameter,
+        transformation_context,
+        transform,
+        on_demand_features,
+        logging_meta_data,
+        n_processes,
+    ):
+        """[`_apply_transformation`][] with each phase and function timed, for a vector server with telemetry; the plain path stays free of it."""
+        with self._transformation_row(
+            self._on_demand_transformation_functions_execution_graph
+            if transform or on_demand_features or logging_meta_data
+            else None,
+            self._model_dependent_transformation_functions_execution_graph
+            if transform or logging_meta_data
+            else None,
+        ) as traced:
+            return self._apply_transformation_phases(
+                row_dict,
+                request_parameter,
+                transformation_context,
+                transform,
+                on_demand_features,
+                logging_meta_data,
+                n_processes,
+                traced,
+            )
+
+    def _transformation_row(self, *execution_graphs):
+        return self._telemetry._row(*execution_graphs)
+
+    def _transformation_phase(self, kind: str, traced: bool):
+        execution_graph = (
+            self._on_demand_transformation_functions_execution_graph
+            if kind == transformation_telemetry.KIND_ON_DEMAND
+            else self._model_dependent_transformation_functions_execution_graph
+        )
+        return self._telemetry._phase(kind, execution_graph, traced)
+
+    def _apply_transformation_phases(
+        self,
+        row_dict,
+        request_parameter,
+        transformation_context,
+        transform,
+        on_demand_features,
+        logging_meta_data,
+        n_processes,
+        traced,
+    ):
+        feature_dict = row_dict
+        encoded_feature_dict = None
+
+        if transform or on_demand_features or logging_meta_data:
+            # Check for any missing request parameters
+            self._check_missing_request_parameters(
+                features=row_dict, request_parameters=request_parameter
+            )
+
+            # Apply on-demand transformations
+            with self._transformation_phase(
+                transformation_telemetry.KIND_ON_DEMAND, traced
+            ) as observer:
+                feature_dict = tf_engine_mod.TransformationFunctionEngine._apply_transformation_functions(
+                    data=feature_dict,
+                    online=True,
+                    transformation_context=transformation_context,
+                    request_parameters=request_parameter,
+                    execution_graph=self._on_demand_transformation_functions_execution_graph,
+                    expected_features=set(self._on_demand_feature_vector_col_name),
+                    n_processes=n_processes,
+                    observer=observer,
+                )
+            if logging_meta_data:
+                logging_meta_data.untransformed_features.append(
+                    [
+                        feature_dict.get(fname, None)
+                        for fname in self._on_demand_feature_vector_col_name
+                    ]
+                )
+
+        if transform or logging_meta_data:
+            # Apply model dependent transformations
+            with self._transformation_phase(
+                transformation_telemetry.KIND_MODEL_DEPENDENT, traced
+            ) as observer:
+                encoded_feature_dict = tf_engine_mod.TransformationFunctionEngine._apply_transformation_functions(
+                    execution_graph=self._model_dependent_transformation_functions_execution_graph,
+                    data=feature_dict,
+                    online=True,
+                    transformation_context=transformation_context,
+                    expected_features=set(self.transformed_feature_vector_col_name),
+                    n_processes=n_processes,
+                    observer=observer,
+                )
             if logging_meta_data:
                 logging_meta_data.transformed_features.append(
                     [
@@ -3915,8 +4712,7 @@ class VectorServer:
         Serving can be initialised again afterwards; a fresh client is built.
         """
         if self._sql_client is not None:
-            self._sql_client._close()
-            self._sql_client = None
+            self._release_sql_client()
             self._serving_initialized = False
 
     @property
@@ -4119,6 +4915,19 @@ class VectorServer:
             ]
             self._transformed_feature_vector_col_name.extend(output_column_names)
         return self._transformed_feature_vector_col_name
+
+    @property
+    def _required_feature_names(self) -> set[str]:
+        """The features a vector must carry for it to be complete.
+
+        On-demand features are excluded because they are computed rather than fetched.
+        The schema fixes the answer, so it is built once instead of once per assembled vector.
+        """
+        if self.__required_feature_names is None:
+            self.__required_feature_names = set(
+                self.feature_vector_col_name
+            ).difference(self._on_demand_feature_names)
+        return self.__required_feature_names
 
     @property
     def _all_features_on_demand(self) -> bool:

@@ -61,7 +61,9 @@
             "bucket": "test_bucket",
             "session_token": "test_session_token",
             "iam_role": "test_iam_role",
-            "arguments": [{"name":"test_name", "value":"test_value"}]
+            "arguments": [{"name":"test_name", "value":"test_value"}],
+            "endpoint": "https://s3.example.com:9021",
+            "pathStyleAccess": true
         },
         "method": "GET",
         "path_params": [
@@ -320,7 +322,7 @@
     },
     "get_adls": {
         "response": {
-            "type": "featurestoreAdlsConnectorDTO",
+            "type": "featurestoreADLSConnectorDTO",
             "description": "Adls connector description",
             "featurestoreId": 67,
             "id": 1,
@@ -350,7 +352,7 @@
     },
     "get_adls_basic_info": {
         "response": {
-            "type": "featurestoreAdlsConnectorDTO",
+            "type": "featurestoreADLSConnectorDTO",
             "featurestoreId": 67,
             "id": 1,
             "name": "test_adls",
@@ -544,7 +546,7 @@
     },
     "get_kafka": {
         "response": {
-            "type": "featurestoreKafkaConnectorDTO",
+            "type": "featureStoreKafkaConnectorDTO",
             "description": "Kafka connector description",
             "featurestoreId": 67,
             "id": 1,
@@ -576,7 +578,7 @@
     },
     "get_kafka_internal": {
         "response": {
-            "type": "featurestoreKafkaConnectorDTO",
+            "type": "featureStoreKafkaConnectorDTO",
             "description": "Kafka connector description",
             "featurestoreId": 67,
             "id": 1,
@@ -609,7 +611,7 @@
     },
     "get_kafka_external": {
         "response": {
-            "type": "featurestoreKafkaConnectorDTO",
+            "type": "featureStoreKafkaConnectorDTO",
             "description": "Kafka connector description",
             "featurestoreId": 67,
             "id": 1,
@@ -642,7 +644,7 @@
     },
     "get_kafka_basic_info": {
         "response": {
-            "type": "featurestoreKafkaConnectorDTO",
+            "type": "featureStoreKafkaConnectorDTO",
             "featurestoreId": 67,
             "id": 1,
             "name": "test_kafka",
@@ -892,6 +894,72 @@
         },
         "headers": null
     },
+    "get_oracle_provided": {
+        "response": {
+            "type": "featurestoreSqlConnectorDTO",
+            "description": "Oracle data source with provided credentials",
+            "featurestoreId": 67,
+            "id": 2,
+            "name": "oracle-sales",
+            "storageConnectorType": "SQL",
+            "databaseType": "ORACLE",
+            "host": "test_host",
+            "port": 1521,
+            "database": "test_database",
+            "credentialsMode": "PROVIDED",
+            "userCredentials": {
+                "status": "VALID",
+                "usernameEnvVar": "DS_ORACLE_SALES_67_USER",
+                "passwordSecretName": "ds_oracle_sales_67_password",
+                "walletPath": "/Projects/test_project/Users/scott/.datasources/oracle-sales/wallet.zip",
+                "walletPasswordSecretName": "ds_oracle_sales_67_wallet_password",
+                "validatedAt": "2026-10-07T10:00:00Z"
+            }
+        },
+        "method": "GET",
+        "path_params": [
+            "project",
+            "119",
+            "featurestores",
+            67,
+            "storageconnectors",
+            "oracle-sales"
+        ],
+        "query_params": {
+            "temporaryCredentials": true
+        },
+        "headers": null
+    },
+    "get_oracle_provided_missing": {
+        "response": {
+            "type": "featurestoreSqlConnectorDTO",
+            "featurestoreId": 67,
+            "id": 2,
+            "name": "oracle-sales",
+            "storageConnectorType": "SQL",
+            "databaseType": "ORACLE",
+            "host": "test_host",
+            "port": 1521,
+            "database": "test_database",
+            "credentialsMode": "PROVIDED",
+            "userCredentials": {
+                "status": "MISSING"
+            }
+        },
+        "method": "GET",
+        "path_params": [
+            "project",
+            "119",
+            "featurestores",
+            67,
+            "storageconnectors",
+            "oracle-sales"
+        ],
+        "query_params": {
+            "temporaryCredentials": true
+        },
+        "headers": null
+    },
     "get_mongodb": {
         "response": {
             "type": "featurestoreMongoConnectorDTO",
@@ -939,6 +1007,266 @@
             67,
             "storageconnectors",
             "test_mongodb"
+        ],
+        "query_params": {
+            "temporaryCredentials": true
+        },
+        "headers": null
+    },
+    "get_elasticsearch": {
+        "response": {
+            "type": "featurestoreElasticsearchConnectorDTO",
+            "description": "Elasticsearch connector description",
+            "featurestoreId": 67,
+            "id": 1,
+            "name": "test_elasticsearch",
+            "storageConnectorType": "ELASTICSEARCH",
+            "host": "es.example.com",
+            "port": 9243,
+            "scheme": "https",
+            "verify": true,
+            "authType": "BASIC",
+            "username": "elastic",
+            "password": "test_password",
+            "defaultIndex": "events",
+            "arguments": [{"name": "page_size", "value": "500"}, {"name": "es.read.field.as.array.include", "value": "tags"}]
+        },
+        "method": "GET",
+        "path_params": [
+            "project",
+            "119",
+            "featurestores",
+            67,
+            "storageconnectors",
+            "test_elasticsearch"
+        ],
+        "query_params": {
+            "temporaryCredentials": true
+        },
+        "headers": null
+    },
+    "get_elasticsearch_basic_info": {
+        "response": {
+            "type": "featurestoreElasticsearchConnectorDTO",
+            "featurestoreId": 67,
+            "id": 1,
+            "name": "test_elasticsearch",
+            "storageConnectorType": "ELASTICSEARCH"
+        },
+        "method": "GET",
+        "path_params": [
+            "project",
+            "119",
+            "featurestores",
+            67,
+            "storageconnectors",
+            "test_elasticsearch"
+        ],
+        "query_params": {
+            "temporaryCredentials": true
+        },
+        "headers": null
+    },
+    "get_hopsworks": {
+        "response": {
+            "type": "featurestoreHopsworksConnectorDTO",
+            "description": "Hopsworks connector description",
+            "featurestoreId": 67,
+            "id": 1,
+            "name": "test_hopsworks",
+            "storageConnectorType": "HOPSWORKS",
+            "host": "hopsworks.example.com",
+            "port": 443,
+            "project": "Sales",
+            "verify": true
+        },
+        "method": "GET",
+        "path_params": [
+            "project",
+            "119",
+            "featurestores",
+            67,
+            "storageconnectors",
+            "test_hopsworks"
+        ],
+        "query_params": {
+            "temporaryCredentials": true
+        },
+        "headers": null
+    },
+    "get_hopsworks_basic_info": {
+        "response": {
+            "type": "featurestoreHopsworksConnectorDTO",
+            "featurestoreId": 67,
+            "id": 1,
+            "name": "test_hopsworks",
+            "storageConnectorType": "HOPSWORKS"
+        },
+        "method": "GET",
+        "path_params": [
+            "project",
+            "119",
+            "featurestores",
+            67,
+            "storageconnectors",
+            "test_hopsworks"
+        ],
+        "query_params": {
+            "temporaryCredentials": true
+        },
+        "headers": null
+    },
+    "get_sharepoint": {
+        "response": {
+            "type": "featurestoreSharePointConnectorDTO",
+            "description": "SharePoint connector description",
+            "featurestoreId": 67,
+            "id": 1,
+            "name": "test_sharepoint",
+            "storageConnectorType": "SHAREPOINT",
+            "cloud": "GLOBAL",
+            "authMode": "APP",
+            "tenantId": "tenant-1",
+            "clientId": "client-1",
+            "clientSecretSet": true,
+            "siteUrl": "https://contoso.sharepoint.com/sites/Finance",
+            "siteId": null,
+            "pinned": true,
+            "scriptPath": "/Projects/finance/DataSources/test_sharepoint/sharepoint_sync.py",
+            "scriptTemplateVersion": 1,
+            "scriptModified": false,
+            "currentTemplateVersion": 1
+        },
+        "method": "GET",
+        "path_params": [
+            "project",
+            "119",
+            "featurestores",
+            67,
+            "storageconnectors",
+            "test_sharepoint"
+        ],
+        "query_params": {
+            "temporaryCredentials": true
+        },
+        "headers": null
+    },
+    "get_sharepoint_basic_info": {
+        "response": {
+            "type": "featurestoreSharePointConnectorDTO",
+            "featurestoreId": 67,
+            "id": 1,
+            "name": "test_sharepoint",
+            "storageConnectorType": "SHAREPOINT"
+        },
+        "method": "GET",
+        "path_params": [
+            "project",
+            "119",
+            "featurestores",
+            67,
+            "storageconnectors",
+            "test_sharepoint"
+        ],
+        "query_params": {
+            "temporaryCredentials": true
+        },
+        "headers": null
+    },
+    "get_sftp": {
+        "response": {
+            "type": "featurestoreSftpConnectorDTO",
+            "description": "SFTP connector description",
+            "featurestoreId": 67,
+            "id": 1,
+            "name": "test_sftp",
+            "storageConnectorType": "SFTP",
+            "host": "sftp.example.com",
+            "port": 2222,
+            "username": "hopsworks",
+            "path": "/outgoing",
+            "authType": "PRIVATE_KEY",
+            "credentialsSet": true
+        },
+        "method": "GET",
+        "path_params": [
+            "project",
+            "119",
+            "featurestores",
+            67,
+            "storageconnectors",
+            "test_sftp"
+        ],
+        "query_params": {
+            "temporaryCredentials": true
+        },
+        "headers": null
+    },
+    "get_sftp_basic_info": {
+        "response": {
+            "type": "featurestoreSftpConnectorDTO",
+            "featurestoreId": 67,
+            "id": 1,
+            "name": "test_sftp",
+            "storageConnectorType": "SFTP"
+        },
+        "method": "GET",
+        "path_params": [
+            "project",
+            "119",
+            "featurestores",
+            67,
+            "storageconnectors",
+            "test_sftp"
+        ],
+        "query_params": {
+            "temporaryCredentials": true
+        },
+        "headers": null
+    },
+    "get_google_drive": {
+        "response": {
+            "type": "featurestoreGoogleDriveConnectorDTO",
+            "description": "Google Drive connector description",
+            "featurestoreId": 67,
+            "id": 1,
+            "name": "test_google_drive",
+            "storageConnectorType": "GOOGLE_DRIVE",
+            "keyPath": "/Projects/test/Resources/drive-sa.json",
+            "folderId": "1AbCdEfGhIjKlMnOpQrStUvWxYz",
+            "folderName": "Handbook",
+            "serviceAccountEmail": "drive@test.iam.gserviceaccount.com"
+        },
+        "method": "GET",
+        "path_params": [
+            "project",
+            "119",
+            "featurestores",
+            67,
+            "storageconnectors",
+            "test_google_drive"
+        ],
+        "query_params": {
+            "temporaryCredentials": true
+        },
+        "headers": null
+    },
+    "get_google_drive_basic_info": {
+        "response": {
+            "type": "featurestoreGoogleDriveConnectorDTO",
+            "featurestoreId": 67,
+            "id": 1,
+            "name": "test_google_drive",
+            "storageConnectorType": "GOOGLE_DRIVE"
+        },
+        "method": "GET",
+        "path_params": [
+            "project",
+            "119",
+            "featurestores",
+            67,
+            "storageconnectors",
+            "test_google_drive"
         ],
         "query_params": {
             "temporaryCredentials": true

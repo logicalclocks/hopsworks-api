@@ -33,7 +33,7 @@ import avro.schema
 import hsfs.expectation_suite
 import humps
 from hopsworks_apigen import deprecated, deprecation, public
-from hopsworks_common import client, job
+from hopsworks_common import client, job, spark_connect_utils
 from hopsworks_common.client.exceptions import FeatureStoreException, RestAPIError
 from hopsworks_common.core import alerts_api
 from hopsworks_common.core.constants import (
@@ -72,6 +72,7 @@ from hsfs.core import (
     feature_store_api,
     great_expectation_engine,
     job_api,
+    kafka_engine,
     online_ingestion,
     online_ingestion_api,
     partition_transforms,
@@ -110,6 +111,7 @@ if TYPE_CHECKING:
     from hopsworks_common.alert import FeatureGroupAlert
     from hsfs.constructor.filter import Filter, Logic
     from hsfs.core.job import Job
+    from hsfs.core.multi_table_ingestion import MultiTableIngestionJob
     from hsfs.ge_validation_result import ValidationResult
     from hsfs.hopsworks_udf import HopsworksUdf
     from hsfs.statistics import Statistics
@@ -562,7 +564,12 @@ class FeatureGroupBase:
             )
 
     @public
-    def delete(self, force: bool = False, delete_feature_views: bool = False) -> None:
+    def delete(
+        self,
+        force: bool = False,
+        delete_feature_views: bool = False,
+        delete_data: bool = True,
+    ) -> None:
         """Drop the entire feature group along with its feature data.
 
         Example:
@@ -578,18 +585,37 @@ class FeatureGroupBase:
 
             # delete the feature group
             fg.delete()
+
+            # or delete it and keep its offline data on its S3, GCS or Glue data source
+            fg.delete(delete_data=False)
             ```
 
         Danger: Potentially dangerous operation
             This operation drops all metadata associated with **this version** of the feature group **and** all the feature data in offline and online storage associated with it.
+            With `delete_data=False`, a feature group on an S3, GCS or Glue data source keeps its offline data: the objects under its path, and its Glue table.
+            Its online data, commits, statistics and jobs are deleted either way.
+            So is its Kafka topic, unless it is the project's shared topic, or another feature group or a model deployment uses it.
+
+        Note: Recreating a feature group whose data was kept
+            A feature group created later at the same table location, with the original table format, schema, primary key, event time and partition key, reads and writes the kept table; an upsert matches kept rows on those keys.
+            A Hudi table also needs the original name, version and `hudi_precombine_key`, since Hudi refuses a write whose table name or precombine field differs from the ones the table was created with.
+            On S3 or GCS the same name and version reach that location only when the original feature group used the default path; otherwise pass the original `path`.
+            On Glue the location of an existing catalog table wins over the path, so the same database and table name reach it.
+            Another table name starts empty only with no `path` or an unused one, since a `path` you pass is used when the catalog has no table of that name.
+            Hopsworks commit history, statistics and online data are not restored: `commit_details()` starts empty, and `as_of` and incremental reads fail until an insert registers a commit.
+            `insert()` upserts into the kept table, and `insert(overwrite=True)` deletes it with its history.
 
         Parameters:
             force: When True, delete the feature group even if feature views depend on it, leaving those feature views in place (degraded) rather than failing.
                 When False, deletion fails if the feature group is used by a feature view.
             delete_feature_views: When True, also delete the feature views that depend on this feature group, along with their training data.
+            delete_data: When False, keep the offline data the feature group stores on its S3, GCS or Glue data source.
+                A feature group whose offline data is in Hopsworks cannot keep it, so the deletion fails.
+                Requires Hopsworks 5.3 or later.
 
         Raises:
-            hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
+            hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request, including `delete_data=False` on a feature group whose offline data is in Hopsworks.
+            hopsworks.client.exceptions.FeatureStoreException: If `delete_data` is False and the backend predates Hopsworks 5.3.
         """
         warnings.warn(
             f"All jobs associated to feature group `{self._name}`, version `{self._version}` will be removed.",
@@ -597,7 +623,10 @@ class FeatureGroupBase:
             stacklevel=1,
         )
         self._feature_group_engine._delete(
-            self, force=force, delete_feature_views=delete_feature_views
+            self,
+            force=force,
+            delete_feature_views=delete_feature_views,
+            delete_data=delete_data,
         )
 
     @public
@@ -880,6 +909,97 @@ class FeatureGroupBase:
                 feature_store_id=self._feature_store_id,
             )
         return self.select_all()
+
+    @staticmethod
+    def _distinct_rows(frame: Any) -> Any:
+        """Drop duplicate rows, in whichever dataframe the engine returned.
+
+        Spark is checked before pandas, and by type: a Spark DataFrame carries
+        `drop_duplicates` too, so a capability check would take the pandas branch and fail on
+        its `ignore_index` keyword.
+        """
+        if spark_connect_utils._is_spark_dataframe(frame):
+            return frame.distinct()
+        if HAS_POLARS:
+            import polars as pl
+
+            if isinstance(frame, pl.DataFrame):
+                return frame.unique(maintain_order=True)
+        if hasattr(frame, "drop_duplicates"):  # pandas
+            return frame.drop_duplicates(ignore_index=True)
+        raise FeatureStoreException(
+            f"Cannot take distinct rows of a {type(frame).__name__}. Read the primary keys as"
+            " a dataframe: `dataframe_type` must be one of 'default', 'spark', 'pandas' or"
+            " 'polars'."
+        )
+
+    @public
+    def read_primary_keys(
+        self,
+        online: bool = False,
+        dataframe_type: Literal["default", "spark", "pandas", "polars"] = "default",
+        read_options: dict[str, Any] | None = None,
+    ) -> pd.DataFrame | pl.DataFrame | TypeVar("pyspark.sql.DataFrame"):
+        """Read the distinct primary key values of this feature group, one row per entity.
+
+        A feature group holds one row per entity per event time, so its key columns repeat.
+        This reads only those columns and returns each combination once, which is the set of
+        entities the feature group knows about.
+
+        The result is a frame of entities with no time in it, so it is not yet a `spine_df`:
+        `get_batch_data` needs a prediction time per row. Cross it with the time to compute
+        features as of.
+
+        Example: the latest feature values for every entity
+            ```python
+            import datetime
+            from hsfs.constructor.prediction_times import PredictionTimes
+
+            fg = feature_view.get_root_fg()
+            now = datetime.datetime.now(datetime.timezone.utc)
+
+            spine_df = PredictionTimes.of([now]).cross(
+                fg.read_primary_keys(), event_time=fg.event_time
+            )
+            latest = feature_view.get_batch_data(spine_df=spine_df)
+            ```
+
+        Parameters:
+            online:
+                Read from the online storage rather than the offline storage. Defaults to
+                `False`.
+            dataframe_type:
+                One of `"default"`, `"spark"`, `"pandas"` or `"polars"`, as on
+                [`read`][hsfs.feature_group.FeatureGroup.read]. `"default"` maps to a Spark
+                dataframe under the Spark engine and a Pandas dataframe under the Python
+                engine. `"pandas"` works on both. `"polars"` is a Python-engine type; the Spark
+                engine's converter rejects it, as it does for `read`. Types with no notion of a
+                distinct row, such as `"numpy"` and `"python"`, are refused here even though
+                `read` returns them.
+            read_options:
+                Additional options as key/value pairs to pass to the execution engine.
+
+        Returns:
+            A dataframe of the primary key columns with duplicate rows removed.
+
+        Raises:
+            hopsworks.client.exceptions.FeatureStoreException: If the feature group has no
+                primary key, or `dataframe_type` is one that cannot carry distinct rows.
+        """
+        if not self.primary_key:
+            raise FeatureStoreException(
+                f"Feature group `{self.name}` has no primary key, so it has no entities to"
+                " return."
+            )
+        # Deliberately not self.read(): that path applies the scheduler's HOPS_START_TIME /
+        # HOPS_END_TIME window, which would silently narrow the entity population to whatever
+        # interval a job happens to be processing.
+        frame = self.select(self.primary_key).read(
+            online=online,
+            dataframe_type=dataframe_type,
+            read_options=read_options or {},
+        )
+        return self._distinct_rows(frame)
 
     @public
     def filter(self, f: filter_module.Filter | filter_module.Logic) -> query.Query:
@@ -2386,6 +2506,7 @@ class FeatureGroupBase:
         start_date_time: int | str | datetime | date | pd.Timestamp | None = None,
         end_date_time: int | str | datetime | date | pd.Timestamp | None = None,
         cron_expression: str | None = "0 0 12 ? * * *",
+        event_time: str | bool | None = None,
     ) -> fmc.FeatureMonitoringConfig:
         """Create a job to compute statistics on snapshot of feature data on a schedule.
 
@@ -2424,13 +2545,18 @@ class FeatureGroupBase:
                 Cron expression to use to schedule the job.
                 The cron expression must be in UTC and follow the Quartz specification.
                 The default value means "every day at 12pm UTC".
+            event_time:
+                The feature the detection window is sliced by.
+                When `None`, uses this feature group's own event-time feature if one is defined, otherwise commit time.
+                Pass a feature name to slice by a different feature instead; it must exist on this feature group and have an offline type of TIMESTAMP, DATE or BIGINT.
+                Pass `False` to force commit-time windows even when this feature group declares an event-time feature.
 
         Returns:
             Configuration with minimal information about the feature monitoring.
             Additional information are required before feature monitoring is enabled.
 
         Raises:
-            hopsworks.client.exceptions.FeatureStoreException: If feature group is not registered with Hopsworks.
+            hopsworks.client.exceptions.FeatureStoreException: If feature group is not registered with Hopsworks, or if event_time names a feature that does not exist or has an unsupported type.
         """
         if not self._id:
             raise FeatureStoreException(
@@ -2446,6 +2572,14 @@ class FeatureGroupBase:
         elif not isinstance(feature_names, list):
             feature_names = [feature_names]
 
+        resolved_event_time = (
+            self._feature_monitoring_config_engine._resolve_event_time(
+                event_time=event_time,
+                default_event_time=self.event_time,
+                valid_features=valid_features,
+            )
+        )
+
         return self._feature_monitoring_config_engine._build_default_scheduled_statistics_config(
             name=name,
             feature_names=feature_names,
@@ -2455,6 +2589,7 @@ class FeatureGroupBase:
             end_date_time=end_date_time,
             cron_expression=cron_expression,
             valid_features=valid_features,
+            event_time=resolved_event_time,
         )
 
     @public
@@ -2465,6 +2600,7 @@ class FeatureGroupBase:
         start_date_time: int | str | datetime | date | pd.Timestamp | None = None,
         end_date_time: int | str | datetime | date | pd.Timestamp | None = None,
         cron_expression: str | None = "0 0 12 ? * * *",
+        event_time: str | bool | None = None,
     ) -> fmc.FeatureMonitoringConfig:
         """Enable feature monitoring to compare statistics on snapshots of feature data over time.
 
@@ -2507,13 +2643,18 @@ class FeatureGroupBase:
                 Cron expression to use to schedule the job.
                 The cron expression must be in UTC and follow the Quartz specification.
                 The default value means "every day at 12pm UTC".
+            event_time:
+                The feature the detection and reference windows are sliced by.
+                When `None`, uses this feature group's own event-time feature if one is defined, otherwise commit time.
+                Pass a feature name to slice by a different feature instead; it must exist on this feature group and have an offline type of TIMESTAMP, DATE or BIGINT.
+                Pass `False` to force commit-time windows even when this feature group declares an event-time feature.
 
         Returns:
             Configuration with minimal information about the feature monitoring.
             Additional information are required before feature monitoring is enabled.
 
         Raises:
-            hopsworks.client.exceptions.FeatureStoreException: If feature group is not registered with Hopsworks.
+            hopsworks.client.exceptions.FeatureStoreException: If feature group is not registered with Hopsworks, or if event_time names a feature that does not exist or has an unsupported type.
         """
         if not self._id:
             raise FeatureStoreException(
@@ -2521,6 +2662,13 @@ class FeatureGroupBase:
             )
 
         valid_features = {feat.name: feat.type for feat in self._features}
+        resolved_event_time = (
+            self._feature_monitoring_config_engine._resolve_event_time(
+                event_time=event_time,
+                default_event_time=self.event_time,
+                valid_features=valid_features,
+            )
+        )
         return self._feature_monitoring_config_engine._build_default_feature_monitoring_config(
             name=name,
             description=description,
@@ -2529,6 +2677,7 @@ class FeatureGroupBase:
             end_date_time=end_date_time,
             cron_expression=cron_expression,
             valid_features=valid_features,
+            event_time=resolved_event_time,
         )
 
     def __getattr__(self, name: str) -> Any:
@@ -2816,7 +2965,7 @@ class FeatureGroupBase:
     def compute_statistics(self) -> None:
         """Recompute the statistics for the feature group and save them to the feature store.
 
-        Statistics are only computed for data in the offline storage of the feature group.
+        Statistics are computed on the offline storage of the feature group, or on the external source for external feature groups.
 
         Example:
             ```python
@@ -2917,6 +3066,9 @@ class FeatureGroupBase:
         Parameters:
             receiver: The receiver of the alert.
             status: The status that will trigger the alert.
+                A validation status fires when a validation report is saved as ingested or rejected, whatever the expectation suite's `validation_ingestion_policy`: `feature_validation_success` when the report passes, `feature_validation_failure` when it fails.
+                A report saved with any other ingestion result fires no alert, such as one saved by [`FeatureGroup.save_validation_report`][hsfs.feature_group.FeatureGroup.save_validation_report] with its default `ingestion_result`.
+                `feature_validation_warning` is accepted, but no validation outcome fires it.
                 The names feature_monitor_shift_undetected and
                 feature_monitor_shift_detected are deprecated since ~=3.8.1 and will
                 be removed in a future release.
@@ -3155,9 +3307,11 @@ class FeatureGroupBase:
         """
         return [f.name for f in self.columns if f.is_complex()]
 
-    def _get_encoded_avro_schema(self) -> str:
-        complex_features = self.get_complex_features()
-        schema = json.loads(self.avro_schema)
+    def _get_encoded_avro_schema(self, schema: dict | None = None) -> str:
+        """Replace complex fields in a freshly decoded Avro schema with nullable bytes."""
+        complex_features = set(self.get_complex_features())
+        if schema is None:
+            schema = json.loads(self.avro_schema)
 
         for field in schema["fields"]:
             if field["name"] in complex_features:
@@ -3223,31 +3377,19 @@ class FeatureGroupBase:
             return False
         if statistics is None:
             return True
-        if (
-            self.statistics_config.histograms
-            or self.statistics_config.correlations
-            or self.statistics_config.exact_uniqueness
-        ):
-            # if statistics are missing, recompute and update statistics.
-            # We need to check for missing statistics because the statistics config can have been modified
-            for fds in statistics.feature_descriptive_statistics:
-                if fds.feature_type in ["Integral", "Fractional"]:
-                    if self.statistics_config.histograms and (
-                        fds.extended_statistics is None
-                        or "histogram" not in fds.extended_statistics
-                    ):
-                        return True
-
-                    if self.statistics_config.correlations and (
-                        fds.extended_statistics is None
-                        or "correlations" not in fds.extended_statistics
-                    ):
-                        return True
-
-                if self.statistics_config.exact_uniqueness and fds.uniqueness is None:
-                    return True
-
-        return False
+        # The statistics configuration can have changed since these statistics were computed.
+        # The row can also hold features another configuration profiled, which a job for this one would not profile again.
+        columns = self.statistics_config.columns
+        return any(
+            fds._lacks_statistics(
+                histograms=self.statistics_config.histograms,
+                correlations=self.statistics_config.correlations,
+                kll=self.statistics_config.kll,
+                exact_uniqueness=self.statistics_config.exact_uniqueness,
+            )
+            for fds in statistics.feature_descriptive_statistics or []
+            if not columns or fds.feature_name in columns
+        )
 
     def _are_statistics_supported(self) -> bool:
         """Whether statistics are supported or not for the current Feature Group type."""
@@ -3467,7 +3609,7 @@ class FeatureGroup(FeatureGroupBase):
         online_disk: bool | None = None,
         sink_enabled: bool | None = False,
         sink_job_conf: SinkJobConfiguration | dict[str, Any] | None = None,
-        sink_job: job.Job | dict[str, Any] | None = None,
+        sink_job: job.Job | MultiTableIngestionJob | dict[str, Any] | None = None,
         missing_mandatory_tags: list[dict[str, Any]] | None = None,
         tags: list[tag.Tag] | None = None,
         partitioned_by: list[str] | None = None,
@@ -3754,6 +3896,9 @@ class FeatureGroup(FeatureGroupBase):
                 sc.SqlConnector.MYSQL,
                 sc.SqlConnector.POSTGRESQL,
                 sc.SqlConnector.ORACLE,
+                sc.SqlConnector.CLICKHOUSE,
+                sc.SqlConnector.TERADATA,
+                sc.SqlConnector.SQLSERVER,
             ]
         )
         supported_sink_connector = (
@@ -3767,6 +3912,8 @@ class FeatureGroup(FeatureGroupBase):
                 sc.StorageConnector.REDSHIFT,
                 sc.StorageConnector.BIGQUERY,
                 sc.StorageConnector.MONGODB,
+                sc.StorageConnector.HOPSWORKS,
+                sc.StorageConnector.SAP_HANA,
             ]
         ) or supported_sql_connector
 
@@ -3790,8 +3937,8 @@ class FeatureGroup(FeatureGroupBase):
             raise FeatureStoreException(
                 f"Sink cannot be enabled for storage connector type '{connector_type}'. "
                 "Supported connector types: CRM, GOOGLE_SHEETS, REST, SNOWFLAKE, REDSHIFT, "
-                "BIGQUERY, MONGODB, and SQL connectors with database_type MYSQL, POSTGRESQL, "
-                "or ORACLE."
+                "BIGQUERY, MONGODB, HOPSWORKS, SAP_HANA, and SQL connectors with database_type "
+                "MYSQL, POSTGRESQL, ORACLE, CLICKHOUSE, TERADATA, or SQLSERVER."
             )
 
         # CRM/Google Sheets/REST connectors always have sink enabled.
@@ -3888,6 +4035,9 @@ class FeatureGroup(FeatureGroupBase):
         read_options: dict | None = None,
         start_time: str | int | datetime | date | None = None,
         end_time: str | int | datetime | date | None = None,
+        limit: int | None = None,
+        *,
+        all_rows: bool | None = None,
     ) -> (
         pd.DataFrame
         | np.ndarray
@@ -3918,6 +4068,12 @@ class FeatureGroup(FeatureGroupBase):
             fg.read("2020-10-20 07:34:11")
             ```
 
+        Example: Reading the first rows of a large feature group
+            ```python
+            fg = fs.get_or_create_feature_group(...)
+            fg.read(limit=50)
+            ```
+
         Example: Reading feature group with time-based filtering on event_time:
             ```python
             fg = fs.get_or_create_feature_group(...)
@@ -3943,6 +4099,14 @@ class FeatureGroup(FeatureGroupBase):
             # No explicit time args — falls back to HOPS_START_TIME / HOPS_END_TIME
             # (scheduler-supplied) if set, otherwise reads the whole feature group.
             fg.read()
+            ```
+
+        Example: Read the whole feature group in a scheduled or backfill job
+            A job that needs every row, such as a lookup table or the full entity population, ignores the scheduler's window with `all_rows=True`:
+
+            ```python
+            # Reads every row, even when HOPS_START_TIME or HOPS_END_TIME is set.
+            fg.read(all_rows=True)
             ```
 
         Parameters:
@@ -3975,6 +4139,7 @@ class FeatureGroup(FeatureGroupBase):
                 skipped — wallclock_time takes precedence. An explicit `start_time` always
                 wins over both. If neither `start_time` nor `HOPS_START_TIME` is set, no
                 lower bound is applied (the whole feature group is read).
+                The env-var fallback is also skipped when `all_rows` is `True`.
                 Can be a `datetime`, `date`, Unix timestamp (int), pandas `Timestamp`, or a string formatted as
                 `%Y-%m-%d`, `%Y-%m-%d %H`, `%Y-%m-%d %H:%M`, `%Y-%m-%d %H:%M:%S`, `%Y-%m-%d %H:%M:%S.%f`,
                 or ISO-8601 UTC `%Y-%m-%dT%H:%M:%S.%fZ` (e.g. `2026-01-01T00:00:00.000000Z`).
@@ -3989,10 +4154,22 @@ class FeatureGroup(FeatureGroupBase):
                 skipped — wallclock_time takes precedence. An explicit `end_time` always
                 wins over both. If neither `end_time` nor `HOPS_END_TIME` is set, no upper
                 bound is applied (the whole feature group is read).
+                The env-var fallback is also skipped when `all_rows` is `True`.
                 Can be a `datetime`, `date`, Unix timestamp (int), pandas `Timestamp`, or a string formatted as
                 `%Y-%m-%d`, `%Y-%m-%d %H`, `%Y-%m-%d %H:%M`, `%Y-%m-%d %H:%M:%S`, `%Y-%m-%d %H:%M:%S.%f`,
                 or ISO-8601 UTC `%Y-%m-%dT%H:%M:%S.%fZ` (e.g. `2026-01-01T00:00:00.000000Z`).
                 Scheduler-injected `HOPS_START_TIME` / `HOPS_END_TIME` use the ISO-8601 form.
+
+            limit:
+                The most rows to read; `None` reads them all.
+                The Hopsworks Query Service stops after this many rows, so reading the first rows of a large feature group stays fast.
+            all_rows:
+                Whether to skip the scheduler's event-time window.
+                `True` ignores both `HOPS_START_TIME` and `HOPS_END_TIME`, whether one or both are set; it cannot be combined with `start_time` or `end_time`.
+                `False` fills each bound not passed as `start_time` or `end_time` from its environment variable.
+                Left unset, it acts as `True` when neither environment variable is set and as `False` when either is, and an explicit `start_time` or `end_time` still applies.
+                `wallclock_time` and `limit` still apply when `all_rows` is `True`.
+                An online read of a feature group with an embedding index is a single vector database search, so without `limit` it returns at most the index's maximum result size.
 
         Returns:
             A dataframe in the requested format containing the feature group data.
@@ -4002,14 +4179,21 @@ class FeatureGroup(FeatureGroupBase):
             hopsworks.client.exceptions.RestAPIError: No data is available for feature group with this commit date, if time travel enabled.
             hopsworks.client.exceptions.FeatureStoreException: If start_time or end_time is specified but no event_time column is defined for the feature group.
             hopsworks.client.exceptions.FeatureStoreException: If wallclock_time is used together with start_time or end_time.
+            hopsworks.client.exceptions.FeatureStoreException: If all_rows is True and start_time or end_time is specified.
         """
+        if all_rows and (start_time is not None or end_time is not None):
+            raise FeatureStoreException(
+                "Cannot use all_rows=True together with start_time/end_time. "
+                "all_rows=True reads the feature group without an event_time window, "
+                "while start_time/end_time set one."
+            )
         # Scheduler env-var defaults apply only on the start_time/end_time path. If the caller
         # asked for time-travel via wallclock_time, leaving scheduler injection in place would
         # populate start/end behind their back and then raise the mutually-exclusive guard
         # below — even though they never set those args themselves. Likewise, if the FG has
         # no event_time column there is nothing to filter on, so the env vars must stay a
         # no-op rather than be promoted into args that then trip the no-event_time guard.
-        if wallclock_time is None and self.event_time is not None:
+        if not all_rows and wallclock_time is None and self.event_time is not None:
             start_time, end_time = util._apply_scheduler_time_defaults(
                 start_time, end_time
             )
@@ -4059,6 +4243,8 @@ class FeatureGroup(FeatureGroupBase):
             )
             query = query.filter(time_filter)
 
+        if limit is not None:
+            query = query.limit(limit)
         return query.read(online, dataframe_type, read_options or {})
 
     @public
@@ -4119,6 +4305,13 @@ class FeatureGroup(FeatureGroupBase):
         k: int | None = 10,
         filter: Filter | Logic | None = None,
         options: dict | None = None,
+        *,
+        ef_search: int | None = None,
+        max_distance: float | None = None,
+        min_score: float | None = None,
+        rescore: bool | None = None,
+        oversample_factor: float | None = None,
+        exact: bool = False,
     ) -> list[tuple[float, list[Any]]]:
         """Finds the nearest neighbors for a given embedding in the vector database.
 
@@ -4126,19 +4319,49 @@ class FeatureGroup(FeatureGroupBase):
         Try using a large value of k and extract the top k items from the results if needed.
 
         Parameters:
-            embedding: The target embedding for which neighbors are to be found.
+            embedding:
+                The target embedding for which neighbors are to be found.
+                For a `byte` embedding feature, integers from -128 to 127; for a `binary` one, its bits packed 8 to each such integer.
             col:
                 The column name used to compute similarity score.
                 Required only if there are multiple embeddings.
             k: The number of nearest neighbors to retrieve.
             filter: A filter expression to restrict the search space.
+                Build it from features read by name, as in `fg["subject"] == "physics"`.
+                `fg.subject` is the feature group's own attribute when a feature shares its name, and comparing that gives a `bool`, which is refused.
             options:
                 The options used for the request to the vector database.
                 The keys are attribute values of the `hsfs.core.opensearch.OpensearchRequestOption` class.
+            ef_search:
+                How many candidates the approximate search keeps while walking the HNSW graph; higher finds more of the true nearest neighbors and is slower.
+                It replaces, for this search, the `ef_search` the embedding feature was created with, or OpenSearch's default of 100.
+            max_distance:
+                Return the neighbors within this distance instead of the `k` nearest, still at most `k` of them.
+                With `exact=True` they are every row within it; the approximate search can miss rows its graph walk does not reach, and OpenSearch runs it only on vectors compressed at most `2x` (not `on_disk`).
+                The distance is OpenSearch's: the squared L2 distance for `L2`, one minus the cosine similarity for `COSINE`, the negated dot product for `DOT_PRODUCT`, and the number of differing bits for `HAMMING`.
+                For `L2` and `HAMMING` it is the score this method returns.
+                OpenSearch takes no bound on a binary embedding feature unless `exact` is set.
+            min_score:
+                Return the neighbors whose OpenSearch k-NN score is at least this value instead of the `k` nearest, still at most `k` of them, with the same limits as `max_distance`.
+                Pass either `max_distance` or `min_score`.
+            rescore:
+                Whether to rescore the candidates of a compressed embedding feature with its full-precision vectors.
+                OpenSearch rescores `on_disk` features by default; `False` skips it for speed.
+                It applies to the `k` nearest and cannot be combined with `max_distance` or `min_score`.
+            oversample_factor:
+                Rescore this many times `k` candidates of a compressed embedding feature, to find more of the true nearest neighbors.
+                It cannot be combined with `max_distance` or `min_score`.
+            exact:
+                Score every row that passes `filter` instead of searching the HNSW graph.
+                It returns the true nearest neighbors, which makes it the reference for the recall of the approximate search, and it is faster when `filter` leaves few rows.
+                It cannot be combined with `ef_search`, `rescore` or `oversample_factor`.
+                It needs every shard of the index, and raises when one is unavailable rather than answering from the rest.
 
         Returns:
             A list of tuples representing the nearest neighbors.
             Each tuple contains: `(The similarity score, A list of feature values)`
+            The score is `1 / OpenSearch score - 1`, so smaller is nearer, and is the squared distance for `L2`.
+            A neighbor with an OpenSearch score of 0, such as a vector opposite to the query under `COSINE`, gets `math.inf`.
 
         Example:
             ```
@@ -4163,6 +4386,9 @@ class FeatureGroup(FeatureGroupBase):
                 k=5,
                 filter=(fg.id1 > 10) & (fg.id1 < 30)
             )
+            # trade speed for recall, or bound the distance instead of taking the k nearest
+            fg.find_neighbors([0.1, 0.2, 0.3], k=5, ef_search=200)
+            fg.find_neighbors([0.1, 0.2, 0.3], k=100, max_distance=0.5)
             ```
         """
         if self._vector_db_client is None and self._embedding_index:
@@ -4173,9 +4399,16 @@ class FeatureGroup(FeatureGroupBase):
             k=k,
             filter=filter,
             options=options,
+            ef_search=ef_search,
+            max_distance=max_distance,
+            min_score=min_score,
+            rescore=rescore,
+            oversample_factor=oversample_factor,
+            exact=exact,
         )
         return [
-            (result[0], [result[1][f.name] for f in self.columns]) for result in results
+            (result[0], VectorDbClient._row(result[1], self.columns))
+            for result in results
         ]
 
     @public
@@ -4764,8 +4997,9 @@ class FeatureGroup(FeatureGroupBase):
             Note that the first call to `multi_part_insert` initiates the context and be sure to finalize it.
             The `finalize_multi_part_insert` is a blocking call that returns once all rows have been transmitted.
         """
+        # Cleared only once the flush succeeds, so that a failed or interrupted one can be retried.
         if self._kafka_producer is not None:
-            self._kafka_producer.flush()
+            kafka_engine._flush_producer(self._kafka_producer)
             self._kafka_producer = None
         self._feature_writers = None
         self._writer = None
@@ -5050,6 +5284,170 @@ class FeatureGroup(FeatureGroupBase):
         # Offline only, whatever the feature group: this exists for callers written before
         # the online delete, and remove_rows is where the choice lives now.
         return self.remove_rows(delete_df, write_options, "offline")
+
+    @public
+    def delta_optimize(
+        self,
+        after_ingest_date: str | None = None,
+        max_concurrent_tasks: int = 1,
+        target_size: int | None = None,
+    ) -> dict | None:
+        """Rewrite this feature group's small Delta files into larger ones.
+
+        A table that is only appended to gains a file per commit, and every reader then
+        opens all of them, so compaction is what keeps the file count flat.
+
+        This method can only be used on feature groups stored as DELTA; it returns None
+        for any other format.
+
+        Example:
+            ```python
+            # connect to the Feature Store
+            fs = ...
+
+            # get the Feature Group instance
+            fg = fs.get_or_create_feature_group(...)
+
+            # compact everything
+            fg.delta_optimize()
+
+            # compact only the partitions from a date onwards
+            fg.delta_optimize(after_ingest_date="2026-09-10")
+            ```
+
+        Parameters:
+            after_ingest_date:
+                Restrict the rewrite to partitions at or after this date, as `YYYY-MM-DD`.
+                Requires the feature group to be partitioned by a date column, because only
+                a partition column can select files without reading them.
+                Defaults to None, which compacts the whole table.
+            max_concurrent_tasks:
+                Rewrite tasks to run at once.
+                Defaults to 1, so a compaction running beside a writer does not take the
+                whole CPU budget.
+            target_size:
+                Size in bytes to compact towards.
+                Defaults to None, which takes the engine's own target.
+
+        Returns:
+            The engine's optimize metrics, or None when the feature group is not stored as
+            DELTA.
+
+        Raises:
+            hopsworks.client.exceptions.FeatureStoreException: If `after_ingest_date` is given
+                and the feature group has no date partition column.
+        """
+        return self._feature_group_engine._delta_optimize(
+            self, after_ingest_date, max_concurrent_tasks, target_size
+        )
+
+    @public
+    def delta_compact(
+        self,
+        after_ingest_date: str | None = None,
+        max_concurrent_tasks: int = 1,
+        target_size: int | None = None,
+    ) -> dict | None:
+        """[`delta_optimize`][hsfs.feature_group.FeatureGroup.delta_optimize] under the other name the engines use.
+
+        Delta's SQL calls this OPTIMIZE and delta-rs calls it `optimize.compact`, so both
+        words are the right one to reach for depending on which you last read.
+
+        Parameters:
+            after_ingest_date: Rewrite only the partitions at or after this date, as `YYYY-MM-DD`.
+            max_concurrent_tasks: Rewrite tasks to run at once.
+            target_size: Size in bytes the rewritten files aim for.
+
+        Returns:
+            The engine's compaction metrics, or `None` when nothing was rewritten.
+        """
+        return self.delta_optimize(
+            after_ingest_date=after_ingest_date,
+            max_concurrent_tasks=max_concurrent_tasks,
+            target_size=target_size,
+        )
+
+    @public
+    def delta_checkpoint(self) -> dict | None:
+        """Write a Delta checkpoint for this feature group.
+
+        A reader opening a Delta table replays every commit since the last checkpoint, so
+        without one the cost of opening the table grows with the number of commits.
+        Spark writes checkpoints on its own every `delta.checkpointInterval` commits;
+        delta-rs writes none, so on a table only ever written from Python this is the only
+        thing that bounds the replay.
+
+        Expiring the log entries a checkpoint covers is a separate call,
+        [`delta_cleanup_metadata`][hsfs.feature_group.FeatureGroup.delta_cleanup_metadata].
+
+        This method can only be used on feature groups stored as DELTA; it returns None
+        for any other format.
+
+        Example:
+            ```python
+            # connect to the Feature Store
+            fs = ...
+
+            # get the Feature Group instance
+            fg = fs.get_or_create_feature_group(...)
+
+            fg.delta_checkpoint()
+            ```
+
+        Returns:
+            The version checkpointed, or None when the feature group is not stored as DELTA.
+
+        """
+        return self._feature_group_engine._delta_checkpoint(self)
+
+    def _delta_has_data(self) -> bool:
+        """Whether the Delta table holds a data file; False for a table no write has reached, and for another format."""
+        return self._feature_group_engine._delta_has_data(self)
+
+    def _delta_transaction_commit(
+        self, app_id: str, version: int, search: int
+    ) -> int | None:
+        """The Delta version of the commit carrying the application transaction `(app_id, version)`, searching `search` versions back from the head, or None when it is not found."""
+        return self._feature_group_engine._delta_transaction_commit(
+            self, app_id, version, search
+        )
+
+    @public
+    def delta_cleanup_metadata(self) -> dict | None:
+        """Expire the Delta log entries an existing checkpoint already covers.
+
+        The Delta log grows by one entry per commit. A checkpoint stops readers replaying
+        those entries, and this deletes them, which is what stops the log directory itself
+        growing without bound.
+
+        Run it after
+        [`delta_checkpoint`][hsfs.feature_group.FeatureGroup.delta_checkpoint] and never
+        instead of it: the checkpoint is the state a reader falls back to once the
+        individual commits are gone. What may be deleted is bounded by the table's own
+        `delta.logRetentionDuration`, 30 days by default, so recent history and time travel
+        inside that window keep working.
+
+        This method can only be used on feature groups stored as DELTA; it returns None
+        for any other format.
+
+        Example:
+            ```python
+            # connect to the Feature Store
+            fs = ...
+
+            # get the Feature Group instance
+            fg = fs.get_or_create_feature_group(...)
+
+            fg.delta_checkpoint()
+            fg.delta_cleanup_metadata()
+            ```
+
+        Returns:
+            The version the log was pruned against, or None when the feature group is not
+            stored as DELTA.
+
+        """
+        return self._feature_group_engine._delta_cleanup_metadata(self)
 
     @public
     def delta_vacuum(
@@ -5490,9 +5888,9 @@ class FeatureGroup(FeatureGroupBase):
         if self.statistics_config.enabled and (
             self._is_time_travel_enabled() or wallclock_time is not None
         ):
-            wallclock_time = wallclock_time or datetime.now()
             # Retrieve fg commit id related to this wall clock time and recompute statistics. It will throw
             # exception if its not time travel enabled feature group.
+            # Without a wallclock time this is the latest commit, whatever the client's clock and time zone.
             fg_commit_id = list(
                 self._feature_group_engine._commit_details(
                     self, wallclock_time, 1
@@ -6049,8 +6447,12 @@ class FeatureGroup(FeatureGroupBase):
 
     @public
     @property
-    def sink_job(self) -> job.Job | None:
-        """Return the sink job created for this feature group, if any."""
+    def sink_job(self) -> job.Job | MultiTableIngestionJob | None:
+        """Return the sink job created for this feature group, if any.
+
+        A feature group attached to a shared multi-table ingestion job holds that job's builder here, a [`MultiTableIngestionJob`][hsfs.core.multi_table_ingestion.MultiTableIngestionJob], also after the group is saved.
+        The job on the server is what [`MultiTableIngestionJob.save`][hsfs.core.multi_table_ingestion.MultiTableIngestionJob.save] returns.
+        """
         return self._sink_job
 
     @public
@@ -6121,6 +6523,7 @@ class ExternalFeatureGroup(FeatureGroupBase):
         ttl_enabled: bool | None = None,
         online_disk: bool | None = None,
         missing_mandatory_tags: list[dict[str, Any]] | None = None,
+        data_source_access: dict[str, Any] | None = None,
         **kwargs,
     ) -> None:
         super().__init__(
@@ -6150,6 +6553,7 @@ class ExternalFeatureGroup(FeatureGroupBase):
         self._created = created
         self._creator = user.User.from_response_json(creator)
         self._data_format = data_format.upper() if data_format else None
+        self._data_source_access = data_source_access
 
         self._features = [
             feature.Feature.from_response_json(feat) if isinstance(feat, dict) else feat
@@ -6382,8 +6786,10 @@ class ExternalFeatureGroup(FeatureGroupBase):
         read_options: dict[str, Any] | None = None,
         start_time: str | int | datetime | date | None = None,
         end_time: str | int | datetime | date | None = None,
+        limit: int | None = None,
         *,
         force_vended: bool = False,
+        all_rows: bool | None = None,
     ) -> (
         TypeVar("pyspark.sql.DataFrame")
         | TypeVar("pyspark.RDD")
@@ -6429,6 +6835,12 @@ class ExternalFeatureGroup(FeatureGroupBase):
             fg.read()
             ```
 
+        Example: Read the whole feature group in a scheduled or backfill job
+            ```python
+            # Reads every row, even when HOPS_START_TIME or HOPS_END_TIME is set.
+            fg.read(all_rows=True)
+            ```
+
         Warning: Engine Support
             **Spark only**
 
@@ -6442,8 +6854,8 @@ class ExternalFeatureGroup(FeatureGroupBase):
             read_options: Additional options as key/value pairs to pass to the spark engine.
             start_time:
                 Inclusive lower bound on the `event_time` column (`event_time >= start_time`).
-                If not provided, defaults to the `HOPS_START_TIME` environment variable when set
-                (scheduler-supplied data-interval start). An explicit value always takes precedence.
+                If not provided, defaults to the `HOPS_START_TIME` environment variable when set (scheduler-supplied data-interval start), unless `all_rows` is `True`.
+                An explicit value always takes precedence.
                 Can be a `datetime`, `date`, Unix timestamp (int), pandas `Timestamp`, or a string formatted as
                 `%Y-%m-%d`, `%Y-%m-%d %H`, `%Y-%m-%d %H:%M`, `%Y-%m-%d %H:%M:%S`, `%Y-%m-%d %H:%M:%S.%f`,
                 or ISO-8601 UTC `%Y-%m-%dT%H:%M:%S.%fZ` (e.g. `2026-01-01T00:00:00.000000Z`).
@@ -6452,12 +6864,14 @@ class ExternalFeatureGroup(FeatureGroupBase):
                 Exclusive upper bound on the `event_time` column (`event_time < end_time`). Combined
                 with the inclusive `start_time`, back-to-back scheduled windows partition the
                 timeline — events at the boundary are read exactly once and never dropped.
-                If not provided, defaults to the `HOPS_END_TIME` environment variable when set
-                (scheduler-supplied data-interval end). An explicit value always takes precedence.
+                If not provided, defaults to the `HOPS_END_TIME` environment variable when set (scheduler-supplied data-interval end), unless `all_rows` is `True`.
+                An explicit value always takes precedence.
                 Can be a `datetime`, `date`, Unix timestamp (int), pandas `Timestamp`, or a string formatted as
                 `%Y-%m-%d`, `%Y-%m-%d %H`, `%Y-%m-%d %H:%M`, `%Y-%m-%d %H:%M:%S`, `%Y-%m-%d %H:%M:%S.%f`,
                 or ISO-8601 UTC `%Y-%m-%dT%H:%M:%S.%fZ` (e.g. `2026-01-01T00:00:00.000000Z`).
                 Scheduler-injected `HOPS_START_TIME` / `HOPS_END_TIME` use the ISO-8601 form.
+            limit:
+                The most rows to read; `None` reads them all.
             force_vended:
                 For Unity Catalog-backed external feature groups read with Spark: skip the
                 Databricks-runtime auto-detection and always resolve vended S3 credentials
@@ -6465,6 +6879,13 @@ class ExternalFeatureGroup(FeatureGroupBase):
                 Use when the Databricks cluster's identity lacks UC grants the connector's
                 service principal has, or to force the Hopsworks read path in tests.
                 Ignored for non-UC feature groups and for non-Spark dataframe types.
+            all_rows:
+                Whether to skip the scheduler's event-time window.
+                `True` ignores both `HOPS_START_TIME` and `HOPS_END_TIME`, whether one or both are set; it cannot be combined with `start_time` or `end_time`.
+                `False` fills each bound not passed as `start_time` or `end_time` from its environment variable.
+                Left unset, it acts as `True` when neither environment variable is set and as `False` when either is, and an explicit `start_time` or `end_time` still applies.
+                `limit` still applies when `all_rows` is `True`.
+                An online read of a feature group with an embedding index is a single vector database search, so without `limit` it returns at most the index's maximum result size.
 
         Returns:
             A dataframe in the requested format containing the feature group data.
@@ -6474,13 +6895,20 @@ class ExternalFeatureGroup(FeatureGroupBase):
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
             hopsworks.client.exceptions.FeatureStoreException: If trying to read an external feature group directly in.
             hopsworks.client.exceptions.FeatureStoreException: If start_time or end_time is specified but no event_time column is defined for the feature group.
+            hopsworks.client.exceptions.FeatureStoreException: If all_rows is True and start_time or end_time is specified.
         """
+        if all_rows and (start_time is not None or end_time is not None):
+            raise FeatureStoreException(
+                "Cannot use all_rows=True together with start_time/end_time. "
+                "all_rows=True reads the feature group without an event_time window, "
+                "while start_time/end_time set one."
+            )
         # Fall back to scheduler-injected HOPS_START_TIME / HOPS_END_TIME env vars when
         # the caller didn't supply explicit values. Explicit args always win. If the FG
         # has no event_time column there is nothing to filter on, so the env vars must
         # stay a no-op rather than be promoted into args that then trip the no-event_time
         # guard below.
-        if self.event_time is not None:
+        if not all_rows and self.event_time is not None:
             start_time, end_time = util._apply_scheduler_time_defaults(
                 start_time, end_time
             )
@@ -6499,7 +6927,7 @@ class ExternalFeatureGroup(FeatureGroupBase):
         ):
             uc_df = self._maybe_read_unity_catalog_via_spark(force_vended=force_vended)
             if uc_df is not None:
-                return uc_df
+                return uc_df if limit is None else uc_df.limit(limit)
 
         if (
             engine._get_type() == "python"
@@ -6538,6 +6966,8 @@ class ExternalFeatureGroup(FeatureGroupBase):
             )
             query = query.filter(time_filter)
 
+        if limit is not None:
+            query = query.limit(limit)
         return query.read(
             dataframe_type=dataframe_type,
             online=online,
@@ -6581,6 +7011,13 @@ class ExternalFeatureGroup(FeatureGroupBase):
         k: int | None = 10,
         filter: Filter | Logic | None = None,
         options: dict | None = None,
+        *,
+        ef_search: int | None = None,
+        max_distance: float | None = None,
+        min_score: float | None = None,
+        rescore: bool | None = None,
+        oversample_factor: float | None = None,
+        exact: bool = False,
     ) -> list[tuple[float, list[Any]]]:
         """Finds the nearest neighbors for a given embedding in the vector database.
 
@@ -6588,19 +7025,49 @@ class ExternalFeatureGroup(FeatureGroupBase):
         Try using a large value of k and extract the top k items from the results if needed.
 
         Parameters:
-            embedding: The target embedding for which neighbors are to be found.
+            embedding:
+                The target embedding for which neighbors are to be found.
+                For a `byte` embedding feature, integers from -128 to 127; for a `binary` one, its bits packed 8 to each such integer.
             col:
                 The column name used to compute similarity score.
                 Required only if there are multiple embeddings.
             k: The number of nearest neighbors to retrieve.
             filter: A filter expression to restrict the search space.
+                Build it from features read by name, as in `fg["subject"] == "physics"`.
+                `fg.subject` is the feature group's own attribute when a feature shares its name, and comparing that gives a `bool`, which is refused.
             options:
                 The options used for the request to the vector database.
                 The keys are attribute values of the `hsfs.core.opensearch.OpensearchRequestOption` class.
+            ef_search:
+                How many candidates the approximate search keeps while walking the HNSW graph; higher finds more of the true nearest neighbors and is slower.
+                It replaces, for this search, the `ef_search` the embedding feature was created with, or OpenSearch's default of 100.
+            max_distance:
+                Return the neighbors within this distance instead of the `k` nearest, still at most `k` of them.
+                With `exact=True` they are every row within it; the approximate search can miss rows its graph walk does not reach, and OpenSearch runs it only on vectors compressed at most `2x` (not `on_disk`).
+                The distance is OpenSearch's: the squared L2 distance for `L2`, one minus the cosine similarity for `COSINE`, the negated dot product for `DOT_PRODUCT`, and the number of differing bits for `HAMMING`.
+                For `L2` and `HAMMING` it is the score this method returns.
+                OpenSearch takes no bound on a binary embedding feature unless `exact` is set.
+            min_score:
+                Return the neighbors whose OpenSearch k-NN score is at least this value instead of the `k` nearest, still at most `k` of them, with the same limits as `max_distance`.
+                Pass either `max_distance` or `min_score`.
+            rescore:
+                Whether to rescore the candidates of a compressed embedding feature with its full-precision vectors.
+                OpenSearch rescores `on_disk` features by default; `False` skips it for speed.
+                It applies to the `k` nearest and cannot be combined with `max_distance` or `min_score`.
+            oversample_factor:
+                Rescore this many times `k` candidates of a compressed embedding feature, to find more of the true nearest neighbors.
+                It cannot be combined with `max_distance` or `min_score`.
+            exact:
+                Score every row that passes `filter` instead of searching the HNSW graph.
+                It returns the true nearest neighbors, which makes it the reference for the recall of the approximate search, and it is faster when `filter` leaves few rows.
+                It cannot be combined with `ef_search`, `rescore` or `oversample_factor`.
+                It needs every shard of the index, and raises when one is unavailable rather than answering from the rest.
 
         Returns:
             A list of tuples representing the nearest neighbors.
             Each tuple contains: `(The similarity score, A list of feature values)`.
+            The score is `1 / OpenSearch score - 1`, so smaller is nearer, and is the squared distance for `L2`.
+            A neighbor with an OpenSearch score of 0, such as a vector opposite to the query under `COSINE`, gets `math.inf`.
 
         Example:
             ```
@@ -6625,6 +7092,9 @@ class ExternalFeatureGroup(FeatureGroupBase):
                 k=5,
                 filter=(fg.id1 > 10) & (fg.id1 < 30)
             )
+            # trade speed for recall, or bound the distance instead of taking the k nearest
+            fg.find_neighbors([0.1, 0.2, 0.3], k=5, ef_search=200)
+            fg.find_neighbors([0.1, 0.2, 0.3], k=100, max_distance=0.5)
             ```
         """
         if self._vector_db_client is None and self._embedding_index:
@@ -6635,9 +7105,16 @@ class ExternalFeatureGroup(FeatureGroupBase):
             k=k,
             filter=filter,
             options=options,
+            ef_search=ef_search,
+            max_distance=max_distance,
+            min_score=min_score,
+            rescore=rescore,
+            oversample_factor=oversample_factor,
+            exact=exact,
         )
         return [
-            (result[0], [result[1][f.name] for f in self.columns]) for result in results
+            (result[0], VectorDbClient._row(result[1], self.columns))
+            for result in results
         ]
 
     @classmethod
@@ -6756,11 +7233,61 @@ class ExternalFeatureGroup(FeatureGroupBase):
         """Name of the feature store in which the feature group is located."""
         return self._feature_store_name
 
+    @public
+    @property
+    def data_source_access(self) -> dict[str, Any] | None:
+        """Whether you can read the table behind this feature group with your own credentials.
+
+        Set only for feature groups mounted from a data source with provided credentials; `None` otherwise.
+        Carries `status` (`PENDING`, `OK`, `NO_CREDENTIALS`, `INVALID_CREDENTIALS`, `NO_ACCESS` or `ERROR`), `error_code`, `message` and `checked_at`.
+        The state informs you and does not gate reads: a read in `NO_ACCESS` still goes to the source and fails there.
+        """
+        return self._data_source_access
+
+    @public
+    def test_data_source_access(self) -> dict[str, Any]:
+        """Check now whether your credentials can read the table behind this feature group.
+
+        The check runs synchronously as you, with a limit of one row, and may take up to a minute.
+        For a data source with provided credentials the result is stored and shown in the catalog; for one with shared credentials the shared credentials are tested and nothing is stored.
+        Add your credentials with `set_credentials()` on the data source first when the state is `NO_CREDENTIALS`.
+
+        Example:
+            ```python
+            fg = fs.get_feature_group("sales_external", version=1)
+            access = fg.test_data_source_access()
+            if access["status"] != "OK":
+                print(access["status"], access["message"])
+            ```
+
+        Returns:
+            The access state: `status`, `error_code`, `message` and `checked_at`.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
+        """
+        self._data_source_access = humps.decamelize(
+            self._feature_group_engine._test_data_source_access(self)
+        )
+        return self._data_source_access
+
 
 @public
 @typechecked
 class SpineGroup(FeatureGroupBase):
-    # TODO: Add docstring
+    """A dataframe of labels or entities, joined point-in-time with a feature view's features.
+
+    Warning: Deprecated
+        Superseded by the `spine_df` argument on `FeatureView.get_batch_data` and on every
+        training-data method. `spine_df` anchors an existing feature view on rows you supply,
+        so nothing has to be decided when the view is created; a spine group has to be chosen
+        up front and cannot be added to a view afterwards. Create these with
+        `FeatureStore.get_or_create_spine_group`, which carries the same deprecation.
+
+    The metadata is stored in the feature store, the rows are not: the dataframe lives on the
+    object and is supplied again on every read through `spine=`.
+    """
+
     SPINE_GROUP = "ON_DEMAND_FEATURE_GROUP"
     ENTITY_TYPE = "featuregroups"
 

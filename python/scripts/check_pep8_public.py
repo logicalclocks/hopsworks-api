@@ -58,7 +58,7 @@ from hopsworks_apigen.griffe import HopsworksApigenGriffe
 
 
 # The four packages whose public surface is governed by the invariant.
-PACKAGES = ["hopsworks_common", "hopsworks", "hsfs", "hsml"]
+PACKAGES = ["hopsworks_common", "hopsworks", "hsfs", "hsml", "hopsworks_agents"]
 
 # Path fragments (relative to the python root, using "/" separators) whose
 # subtrees are excluded from the check entirely. ``istio`` is vendored from
@@ -95,7 +95,19 @@ SERIALIZATION_NAMES = {
 }
 
 # importlib loader protocol hooks.
-IMPORTLIB_HOOK_NAMES = {"create_module", "exec_module", "find_spec"}
+# Finder and loader hooks: a finder's find_spec, a loader's create_module / exec_module, and
+# the SourceLoader protocol a recording loader overrides (get_code, get_data).
+IMPORTLIB_HOOK_NAMES = {
+    "create_module",
+    "exec_module",
+    "find_spec",
+    "get_code",
+    "get_data",
+}
+
+# prometheus_client custom collector protocol: the registry calls these by name on
+# any class whose name marks it as a collector.
+PROMETHEUS_COLLECTOR_HOOK_NAMES = {"collect", "describe"}
 
 # Fallback allowlist of fully-qualified ``Class.method`` overrides that are part
 # of a public interface but whose base method cannot be resolved structurally
@@ -107,7 +119,34 @@ IMPORTLIB_HOOK_NAMES = {"create_module", "exec_module", "find_spec"}
 # genuine public override ever starts showing up as a false positive — never
 # bare method names, which would mask unrelated internal helpers (e.g.
 # ``VectorDbClient.read``, ``TrainingDatasetEngine.read``).
-POLYMORPHISM_FALLBACK_QUALNAMES: set[str] = set()
+POLYMORPHISM_FALLBACK_QUALNAMES: set[str] = {
+    # The A2A executor implements ``a2a.server.agent_execution.AgentExecutor``,
+    # an abstract base in a third-party package griffe does not load. Keyed as
+    # ``Class.method``, which is what the rule below compares against.
+    "HopsworksAgentExecutor.execute",
+    "HopsworksAgentExecutor.cancel",
+    # The bounded task store implements the SDK's ``TaskStore`` the same way.
+    "_BoundedTaskStore.save",
+    "_BoundedTaskStore.get",
+    "_BoundedTaskStore.list",
+    "_BoundedTaskStore.delete",
+    # The request checks extend the SDK's ``SimpleRequestContextBuilder``.
+    "_RequestChecks.build",
+    # The timed handler overrides two methods of the SDK's ``RequestHandler``.
+    "_TimedRequestHandler.on_message_send",
+    "_TimedRequestHandler.on_message_send_stream",
+    # The spilling store implements the SDK's ``VersionedTaskStore``, and the
+    # push sender its ``PushNotificationSender``.
+    "_SpillingStore.save",
+    "_SpillingStore.get",
+    "_SpillingStore.list",
+    "_SpillingStore.delete",
+    "_PushSender.send_notification",
+    # The gRPC binding: a context builder extending the SDK's
+    # ``DefaultGrpcServerCallContextBuilder``, and a ``grpc.aio.ServerInterceptor``.
+    "_MetadataContextBuilder.build",
+    "_PrincipalInterceptor.intercept_service",
+}
 
 # Third-party-API-mirroring re-exports: symbols that intentionally mirror an
 # external library's public name (renaming would diverge from upstream and break
@@ -305,6 +344,14 @@ def _compliance(
 
     # Rule 8: importlib protocol hooks.
     if name in IMPORTLIB_HOOK_NAMES:
+        return None
+
+    # Rule 8b: prometheus_client collector protocol hooks.
+    if (
+        cls is not None
+        and cls.name.endswith("Collector")
+        and name in PROMETHEUS_COLLECTOR_HOOK_NAMES
+    ):
         return None
 
     # Rule 9: warnings formatwarning hook (module-level function).

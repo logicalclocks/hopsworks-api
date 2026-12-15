@@ -69,6 +69,8 @@ class JobApi:
         Parameters:
             name: Name of the job.
             config: Configuration of the job.
+                Set the optional `llm` key to `{"source": "PROJECT" | "SHARED" | "EXTERNAL", "id": ...}`, a model listed by [`ModelServing.get_llm_models`][hsml.model_serving.ModelServing.get_llm_models], to choose the model the job gets in `HOPSWORKS_LLM_MODEL`; leave it out to follow the project default model.
+                The backend refuses a model the project cannot use.
 
         Returns:
             The created job.
@@ -189,6 +191,8 @@ class JobApi:
     def _delete(self, job):
         """Delete the job and all executions.
 
+        Only the job with the object's id is deleted: the backend answers 404 when another job has taken its name since the object was read.
+
         Parameters:
             job: Metadata object of job to delete.
         """
@@ -199,7 +203,33 @@ class JobApi:
             "jobs",
             str(job.name),
         ]
-        _client._send_request("DELETE", path_params)
+        job_id = getattr(job, "id", None)
+        _client._send_request(
+            "DELETE",
+            path_params,
+            query_params={"jobId": job_id} if job_id is not None else None,
+        )
+
+    def _delete_files_job(
+        self, name: str, delete_files: bool = False, delete_index: bool = False
+    ) -> None:
+        """Delete a files ingestion job, optionally with its dataset and index feature group.
+
+        Parameters:
+            name: Name of the job.
+            delete_files: Also delete the dataset the files were copied into.
+            delete_index: Also delete the index feature group the job created.
+        """
+        _client = client._get_instance()
+        path_params = ["project", _client._project_id, "jobs", name]
+        _client._send_request(
+            "DELETE",
+            path_params,
+            query_params={
+                "deleteFiles": bool(delete_files),
+                "deleteIndex": bool(delete_index),
+            },
+        )
 
     def _update_job(self, name: str, config: dict) -> job.Job:
         """Update the job.
@@ -356,7 +386,7 @@ class JobApi:
             name,
         ]
         headers = {"content-type": "application/json"}
-        json_value = json.dumps(value)
+        json_value = tag.Tag._encode(value)
         _client._send_request("PUT", path_params, headers=headers, data=json_value)
 
     def _delete_tag(self, job: job.Job, name: str) -> None:

@@ -15,10 +15,13 @@
 #
 from __future__ import annotations
 
+import contextlib
 import datetime
 import json
 import logging
+import os
 import sys
+import threading
 from unittest.mock import MagicMock, PropertyMock, call, mock_open
 
 import hopsworks_common
@@ -57,6 +60,7 @@ from hsfs.training_dataset_feature import TrainingDatasetFeature
 from hsfs.transformation_function import TransformationType
 from hsfs.transformation_statistics import TransformationStatistics
 from pyspark.sql import DataFrame, Window
+from pyspark.sql import functions as F
 from pyspark.sql.functions import (
     lit,
     monotonically_increasing_id,
@@ -90,6 +94,11 @@ hopsworks_common.connection._hsfs_engine_type = "spark"
 _PANDAS_UNSUPPORTED_BY_PYSPARK = tuple(
     int(part) for part in pd.__version__.split(".")[:2]
 ) < (2, 2)
+
+
+@pytest.fixture(autouse=True)
+def fresh_s3_bucket_registry(monkeypatch):
+    monkeypatch.setattr(spark, "_S3_BUCKET_STORES", {})
 
 
 @pytest.mark.skipif(
@@ -1983,6 +1992,9 @@ class TestSpark:
         mocker.patch.object(spark_engine, "_jvm", jvm_mock)
         mocker.patch.object(spark_engine, "_spark_context", mocker.MagicMock())
         mocker.patch.object(spark_engine, "_is_connect", False)
+        mock_sync = mocker.patch(
+            "hsfs.core.iceberg_engine.IcebergEngine._sync_metastore"
+        )
 
         table_mock = jvm_mock.org.apache.iceberg.hadoop.HadoopTables.return_value.load.return_value
         existing_field = mocker.Mock()
@@ -2013,6 +2025,7 @@ class TestSpark:
         ]
         assert added_columns == ["col_1", "col_2"]
         update_schema_mock.commit.assert_called_once()
+        mock_sync.assert_called_once()
 
     def test_add_cols_to_iceberg_table_no_new_columns(self, mocker):
         # Arrange
@@ -2021,6 +2034,9 @@ class TestSpark:
         mocker.patch.object(spark_engine, "_jvm", jvm_mock)
         mocker.patch.object(spark_engine, "_spark_context", mocker.MagicMock())
         mocker.patch.object(spark_engine, "_is_connect", False)
+        mock_sync = mocker.patch(
+            "hsfs.core.iceberg_engine.IcebergEngine._sync_metastore"
+        )
 
         table_mock = jvm_mock.org.apache.iceberg.hadoop.HadoopTables.return_value.load.return_value
         existing_field = mocker.Mock()
@@ -2036,6 +2052,7 @@ class TestSpark:
 
         # Assert
         table_mock.updateSchema.assert_not_called()
+        mock_sync.assert_not_called()
 
     def test_save_online_dataframe(self, mocker, backend_fixtures):
         # Arrange
@@ -2131,6 +2148,101 @@ class TestSpark:
             == 1
         )
 
+    def _mock_online_ingestion_wait(self, mocker, backend_fixtures):
+        mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch("hopsworks_common.client._is_external", return_value=False)
+        mocker.patch("hsfs.engine.spark.Engine._serialize_to_avro")
+        mock_engine_get_instance = mocker.patch("hsfs.engine._get_instance")
+        mock_engine_get_instance.return_value._get_spark_version.return_value = "3.1.0"
+        mock_storage_connector_api = mocker.patch(
+            "hsfs.core.storage_connector_api.StorageConnectorApi"
+        )
+        json = backend_fixtures["storage_connector"]["get_kafka_external"]["response"]
+        mock_storage_connector_api.return_value._get_kafka_connector.return_value = (
+            storage_connector.StorageConnector.from_response_json(json)
+        )
+        mocker.patch(
+            "hsfs.core.online_ingestion_api.OnlineIngestionApi._create_online_ingestion",
+            return_value=online_ingestion.OnlineIngestion(id=123),
+        )
+        mock_get_online_ingestion = mocker.patch(
+            "hsfs.feature_group.FeatureGroup.get_online_ingestion"
+        )
+        mock_get_latest_online_ingestion = mocker.patch(
+            "hsfs.feature_group.FeatureGroup.get_latest_online_ingestion"
+        )
+
+        fg = feature_group.FeatureGroup(
+            name="test",
+            version=1,
+            featurestore_id=99,
+            primary_key=[],
+            partition_key=[],
+            id=10,
+            online_topic_name="test_online_topic_name",
+            online_enabled=True,
+        )
+        fg.feature_store = mocker.Mock()
+        fg._subject = {"id": 823}
+        return fg, mock_get_online_ingestion, mock_get_latest_online_ingestion
+
+    def test_save_online_dataframe_waits_on_its_own_online_ingestion(
+        self, mocker, backend_fixtures
+    ):
+        # Arrange
+        fg, mock_get_online_ingestion, mock_get_latest_online_ingestion = (
+            self._mock_online_ingestion_wait(mocker, backend_fixtures)
+        )
+        spark_engine = spark.Engine()
+        spark_df = spark_engine._spark_session.createDataFrame(
+            pd.DataFrame(data={"col_0": [1, 2]})
+        )
+
+        # Act
+        spark_engine._save_online_dataframe(
+            feature_group=fg,
+            dataframe=spark_df,
+            write_options={
+                "wait_for_online_ingestion": True,
+                "online_ingestion_options": {"mark_online_rows": False},
+            },
+        )
+
+        # Assert: the wait follows the ingestion this write created, not whichever one the
+        # backend reports as latest.
+        mock_get_online_ingestion.assert_called_once_with(123)
+        mock_get_online_ingestion.return_value.wait_for_completion.assert_called_once()
+        mock_get_latest_online_ingestion.assert_not_called()
+
+    def test_save_stream_dataframe_waits_on_its_own_online_ingestion(
+        self, mocker, backend_fixtures
+    ):
+        # Arrange
+        fg, mock_get_online_ingestion, mock_get_latest_online_ingestion = (
+            self._mock_online_ingestion_wait(mocker, backend_fixtures)
+        )
+        spark_engine = spark.Engine()
+        spark_df = spark_engine._spark_session.createDataFrame(
+            pd.DataFrame(data={"col_0": [1, 2]})
+        )
+
+        # Act
+        spark_engine._save_stream_dataframe(
+            feature_group=fg,
+            dataframe=spark_df,
+            query_name="test_query",
+            output_mode="append",
+            await_termination=True,
+            timeout=1,
+            checkpoint_dir="test_checkpoint_dir",
+            write_options={"wait_for_online_ingestion": True},
+        )
+
+        # Assert
+        mock_get_online_ingestion.assert_called_once_with(123)
+        mock_get_online_ingestion.return_value.wait_for_completion.assert_called_once()
+        mock_get_latest_online_ingestion.assert_not_called()
+
     def test_save_online_dataframe_sends_num_entries_by_default(
         self, mocker, backend_fixtures
     ):
@@ -2140,7 +2252,9 @@ class TestSpark:
         mock_spark_engine_serialize_to_avro = mocker.patch(
             "hsfs.engine.spark.Engine._serialize_to_avro"
         )
-        mock_get_headers = mocker.patch("hsfs.engine.spark.Engine._get_headers")
+        mock_get_headers = mocker.patch(
+            "hsfs.core.kafka_engine._get_headers", return_value={}
+        )
 
         mock_engine_get_instance = mocker.patch("hsfs.engine._get_instance")
         mock_engine_get_instance.return_value._get_spark_version.return_value = "3.1.0"
@@ -2216,7 +2330,9 @@ class TestSpark:
         mock_spark_engine_serialize_to_avro = mocker.patch(
             "hsfs.engine.spark.Engine._serialize_to_avro"
         )
-        mock_get_headers = mocker.patch("hsfs.engine.spark.Engine._get_headers")
+        mock_get_headers = mocker.patch(
+            "hsfs.core.kafka_engine._get_headers", return_value={}
+        )
 
         mock_engine_get_instance = mocker.patch("hsfs.engine._get_instance")
         mock_engine_get_instance.return_value._get_spark_version.return_value = "3.1.0"
@@ -2367,7 +2483,9 @@ class TestSpark:
         mocker.patch("hopsworks_common.client._get_instance")
         mocker.patch("hopsworks_common.client._is_external", return_value=False)
         mocker.patch("hsfs.engine.spark.Engine._serialize_to_avro")
-        mock_get_headers = mocker.patch("hsfs.engine.spark.Engine._get_headers")
+        mock_get_headers = mocker.patch(
+            "hsfs.core.kafka_engine._get_headers", return_value={}
+        )
 
         mock_engine_get_instance = mocker.patch("hsfs.engine._get_instance")
         mock_engine_get_instance.return_value._get_spark_version.return_value = "3.1.0"
@@ -2844,6 +2962,133 @@ class TestSpark:
         # Assert
         args = mock_spark_engine_write_training_dataset_single.call_args[0]
         assert args[0] is transformed_dataset
+
+    @pytest.mark.parametrize("to_df", [False, True])
+    def test_write_training_dataset_caches_the_query_result_for_the_fit(
+        self, mocker, to_df
+    ):
+        # Fitting statistics and writing both read the query result.
+        mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch("hsfs.engine.spark.Engine._write_options")
+        dataset = mocker.Mock()
+        mocker.patch(
+            "hsfs.engine.spark.Engine._convert_to_default_dataframe",
+            return_value=dataset,
+        )
+        mocker.patch("hsfs.engine.spark.Engine._write_training_dataset_single")
+        mock_fit_and_transform = mocker.patch(
+            "hsfs.core.transformation_function_engine.TransformationFunctionEngine._fit_and_transform"
+        )
+        feature_view_obj = mocker.Mock()
+        feature_view_obj.transformation_functions = [
+            mocker.Mock(**{"hopsworks_udf.statistics_required": True})
+        ]
+        td = training_dataset.TrainingDataset(
+            name="test",
+            version=1,
+            data_format="CSV",
+            featurestore_id=99,
+            splits={},
+            location="",
+        )
+
+        spark.Engine()._write_training_dataset(
+            training_dataset=td,
+            query_obj=mocker.Mock(spec=query.Query),
+            user_write_options={},
+            save_mode=None,
+            read_options={},
+            feature_view_obj=feature_view_obj,
+            to_df=to_df,
+        )
+
+        if to_df:
+            # The caller would have no handle to release a cache.
+            dataset.cache.assert_not_called()
+            assert mock_fit_and_transform.call_args[0][2] is dataset
+        else:
+            cached = dataset.cache.return_value
+            assert mock_fit_and_transform.call_args[0][2] is cached
+            cached.unpersist.assert_called_once()
+
+    def test_write_training_dataset_releases_the_cache_when_the_fit_fails(self, mocker):
+        mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch("hsfs.engine.spark.Engine._write_options")
+        dataset = mocker.Mock()
+        mocker.patch(
+            "hsfs.engine.spark.Engine._convert_to_default_dataframe",
+            return_value=dataset,
+        )
+        mocker.patch(
+            "hsfs.core.transformation_function_engine.TransformationFunctionEngine._fit_and_transform",
+            side_effect=RuntimeError("fit failed"),
+        )
+        feature_view_obj = mocker.Mock()
+        feature_view_obj.transformation_functions = [
+            mocker.Mock(**{"hopsworks_udf.statistics_required": True})
+        ]
+        td = training_dataset.TrainingDataset(
+            name="test",
+            version=1,
+            data_format="CSV",
+            featurestore_id=99,
+            splits={},
+            location="",
+        )
+
+        with pytest.raises(RuntimeError):
+            spark.Engine()._write_training_dataset(
+                training_dataset=td,
+                query_obj=mocker.Mock(spec=query.Query),
+                user_write_options={},
+                save_mode=None,
+                read_options={},
+                feature_view_obj=feature_view_obj,
+            )
+
+        dataset.cache.return_value.unpersist.assert_called_once()
+
+    @pytest.mark.parametrize("fit_fails", [False, True])
+    def test_write_training_dataset_splits_releases_the_split_caches(
+        self, mocker, fit_fails
+    ):
+        mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch("hsfs.engine.spark.Engine._write_options")
+        mocker.patch("hsfs.engine.spark.Engine._write_training_dataset_splits")
+        splits = {"train": mocker.Mock(), "test": mocker.Mock()}
+        mocker.patch("hsfs.engine.spark.Engine._split_df", return_value=dict(splits))
+        mocker.patch(
+            "hsfs.core.transformation_function_engine.TransformationFunctionEngine._fit_and_transform",
+            side_effect=RuntimeError("fit failed") if fit_fails else None,
+        )
+        td = training_dataset.TrainingDataset(
+            name="test",
+            version=1,
+            data_format="CSV",
+            featurestore_id=99,
+            splits={"train": 0.8, "test": 0.2},
+            train_split="train",
+            location="",
+        )
+
+        raised = (
+            pytest.raises(RuntimeError, match="fit failed")
+            if fit_fails
+            else contextlib.nullcontext()
+        )
+        with raised:
+            spark.Engine()._write_training_dataset(
+                training_dataset=td,
+                query_obj=mocker.Mock(spec=query.Query),
+                user_write_options={},
+                save_mode=None,
+                read_options={},
+                feature_view_obj=mocker.Mock(),
+                to_df=False,
+            )
+
+        for split in splits.values():
+            split.cache.return_value.unpersist.assert_called_once()
 
     def test_write_training_dataset_splits_writes_fit_and_transform_result(
         self, mocker
@@ -3574,6 +3819,45 @@ class TestSpark:
             assert result[column].schema == spark_df.schema
             sum_rows += result[column].count()
         assert sum_rows == 6
+
+    def test_random_split_is_the_same_whatever_the_partitioning_and_extra_columns(
+        self, mocker
+    ):
+        # A re-read comes back in another order and partitioning, and may carry columns
+        # the first read did not ask for; neither may move a row to another split.
+        mocker.patch("hopsworks_common.client._get_instance")
+        spark_engine = spark.Engine()
+        td = training_dataset.TrainingDataset(
+            name="test",
+            version=1,
+            data_format="CSV",
+            featurestore_id=99,
+            splits={"train": 0.8, "test": 0.2},
+            seed=1,
+        )
+        df = pd.DataFrame(
+            {"col_0": list(range(1000)), "label": [i % 2 for i in range(1000)]}
+        )
+        first_read = spark_engine._spark_session.createDataFrame(df)
+        reread = (
+            spark_engine._spark_session.createDataFrame(
+                df.sample(frac=1, random_state=4)
+            )
+            .repartition(7)
+            .withColumn("pk", F.col("col_0") * 10)
+        )
+
+        identity = [("col_0", "bigint"), ("label", "bigint")]
+        first = spark_engine._random_split(first_read, td, identity)
+        # the backend lists splits in no fixed order
+        td._splits = list(reversed(td.splits))
+        second = spark_engine._random_split(reread, td, identity)
+
+        for name in ("train", "test"):
+            assert sorted(r["col_0"] for r in first[name].collect()) == sorted(
+                r["col_0"] for r in second[name].collect()
+            )
+        assert 700 < first["train"].count() < 900
 
     def test_random_split_is_reproducible_with_seed(self, mocker):
         # A user-provided seed must make the random split reproducible across
@@ -4792,6 +5076,23 @@ class TestSpark:
             mock_add_file.assert_called_once_with("hdfs://test_file")
             mock_pyspark_files_get.assert_called_once_with("test_file")
 
+    def test_add_file_external_downloads_to_temp_dir(self, mocker):
+        # Arrange
+        mock_dataset_api = mocker.patch("hsfs.core.dataset_api.DatasetApi")
+        mock_dataset_api.return_value.read_content.return_value.content = b""
+        mocker.patch("hopsworks_common.client._is_external", return_value=True)
+
+        spark_engine = spark.Engine()
+        mock_open_file = mocker.patch("builtins.open", mocker.mock_open())
+
+        # Act
+        path = spark_engine._add_file(file="test_file", distribute=False)
+
+        # Assert
+        expected = os.path.join(constants._temp_dir(), "test_file")
+        assert path == expected
+        mock_open_file.assert_called_once_with(expected, "wb")
+
     def test_add_file_if_present_in_job_configuration(self, mocker):
         # Arrange
         mocker.patch(
@@ -4814,6 +5115,75 @@ class TestSpark:
         # Assert
         assert path == "/tmp/materialisation_dir/test_file"
         mock_add_file.assert_not_called()
+
+    def test_add_file_as_url_is_relative_to_the_driver_jvm(self, mocker, tmp_path):
+        downloaded = tmp_path / "ts.jks"
+        downloaded.write_bytes(b"truststore")
+        jvm_cwd = tmp_path / "work-dir"
+        jvm_cwd.mkdir()
+        spark_engine = spark.Engine()
+        mocker.patch.object(spark_engine, "_add_file", return_value=str(downloaded))
+        spark_engine._spark_context = MagicMock()
+        spark_engine._spark_context._jvm.java.lang.System.getProperty.return_value = (
+            str(jvm_cwd)
+        )
+
+        url = spark_engine._add_file_as_url("/Projects/p/Resources/ts.jks")
+        again = spark_engine._add_file_as_url("/Projects/p/Resources/ts.jks")
+
+        spark_engine._add_file.assert_called_with(
+            "/Projects/p/Resources/ts.jks", distribute=False
+        )
+        name = url[len("file:") :]
+        assert url == again
+        assert name.startswith(".hopsworks-") and name.endswith("-ts.jks")
+        assert (jvm_cwd / name).read_bytes() == b"truststore"
+        spark_engine._spark_context.addFile.assert_called_with(str(jvm_cwd / name))
+
+    def test_add_file_as_url_keeps_a_job_attached_file_in_place(self, mocker):
+        mocker.patch(
+            "os.environ",
+            {
+                "APP_FILES": "/Projects/test_file",
+                "MATERIALISATION_DIR": "/tmp/materialisation_dir",
+            },
+        )
+        mock_add_file = mocker.patch("pyspark.SparkContext.addFile")
+
+        url = spark.Engine()._add_file_as_url("/Projects/test_file")
+
+        assert url == "file:///tmp/materialisation_dir/test_file"
+        mock_add_file.assert_not_called()
+
+    def test_add_file_as_url_refuses_spark_connect(self, mocker):
+        spark_engine = spark.Engine()
+        spark_engine._is_connect = True
+        mock_add_file = mocker.patch.object(spark_engine, "_add_file")
+
+        with pytest.raises(exceptions.FeatureStoreException, match="Spark Connect"):
+            spark_engine._add_file_as_url("/Projects/p/Resources/ts.jks")
+
+        mock_add_file.assert_not_called()
+
+    def test_run_where_spark_runs_calls_in_process_without_spark_connect(self):
+        spark_engine = spark.Engine()
+        spark_engine._is_connect = False
+
+        assert spark_engine._run_where_spark_runs(lambda: (200, "{}"), "unused") == (
+            200,
+            "{}",
+        )
+
+    def test_run_where_spark_runs_uses_a_spark_task_under_spark_connect(self):
+        spark_engine = spark.Engine()
+        spark_engine._is_connect = True
+        spark_engine._spark_session = pyspark.sql.SparkSession.builder.getOrCreate()
+
+        status, text = spark_engine._run_where_spark_runs(
+            lambda: (200, "{}"), "struct<status:int,text:string>"
+        )
+
+        assert (status, text) == (200, "{}")
 
     def test_profile(self, mocker):
         # Arrange
@@ -5591,6 +5961,24 @@ class TestSpark:
         assert mock_spark_engine_setup_adls_hadoop_conf.call_count == 0
         assert mock_spark_engine_setup_gcp_hadoop_conf.call_count == 0
 
+    @pytest.mark.parametrize(
+        "connector_class",
+        [storage_connector.S3Connector, storage_connector.GlueConnector],
+    )
+    @pytest.mark.parametrize("path", [None, "s3://existing-tables/table"])
+    def test_s3_connector_sets_default_filesystem_mapping(self, connector_class, path):
+        engine = spark.Engine.__new__(spark.Engine)
+        engine._is_connect = False
+        engine._spark_context = MagicMock()
+        connector = connector_class(id=1, name="existing_tables", featurestore_id=1)
+
+        engine._setup_storage_connector(connector, path)
+
+        conf = engine._spark_context._jsc.hadoopConfiguration.return_value
+        conf.setIfUnset.assert_called_once_with(
+            "fs.s3.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem"
+        )
+
     def test_setup_s3_hadoop_conf_legacy(self, mocker):
         # Arrange
         mock_spark_context = MagicMock()
@@ -5824,6 +6212,494 @@ class TestSpark:
             "fs.s3a.bucket.bucket-name.endpoint",
             s3_connector.arguments.get("fs.s3a.endpoint"),
         )
+
+    @pytest.mark.parametrize(
+        ("endpoint", "path_style", "ssl", "path_style_value"),
+        [
+            ("https://s3.example.com:9021", True, "true", "true"),
+            ("http://minio.example.com:9000", None, "false", "false"),
+        ],
+    )
+    def test_setup_s3_hadoop_conf_endpoint_at_bucket_scope_only(
+        self, mocker, endpoint, path_style, ssl, path_style_value
+    ):
+        mock_spark_context = MagicMock()
+        mocker.patch.object(
+            pyspark.sql.SparkSession,
+            "sparkContext",
+            new_callable=PropertyMock,
+            return_value=mock_spark_context,
+        )
+        spark_engine = spark.Engine()
+        s3_connector = storage_connector.S3Connector(
+            id=1,
+            name="ecs",
+            featurestore_id=99,
+            bucket="landing",
+            region="us-east-1",
+            access_key="1",
+            secret_key="2",
+            endpoint=endpoint,
+            path_style_access=path_style,
+        )
+
+        spark_engine._setup_s3_hadoop_conf(
+            storage_connector=s3_connector, path="s3://landing/fg"
+        )
+
+        hadoop_set = mock_spark_context._jsc.hadoopConfiguration.return_value.set
+        hadoop_set.assert_any_call("fs.s3a.bucket.landing.endpoint", endpoint)
+        hadoop_set.assert_any_call(
+            "fs.s3a.bucket.landing.path.style.access", path_style_value
+        )
+        hadoop_set.assert_any_call("fs.s3a.bucket.landing.connection.ssl.enabled", ssl)
+        hadoop_set.assert_any_call("fs.s3a.bucket.landing.endpoint.region", "us-east-1")
+        global_keys = {call.args[0] for call in hadoop_set.call_args_list}
+        assert "fs.s3a.endpoint" not in global_keys
+        assert "fs.s3a.path.style.access" not in global_keys
+        assert "fs.s3a.connection.ssl.enabled" not in global_keys
+
+    def test_setup_s3_hadoop_conf_endpoint_wins_over_spark_option_at_bucket_scope(
+        self, mocker
+    ):
+        mock_spark_context = MagicMock()
+        mocker.patch.object(
+            pyspark.sql.SparkSession,
+            "sparkContext",
+            new_callable=PropertyMock,
+            return_value=mock_spark_context,
+        )
+        spark_engine = spark.Engine()
+        s3_connector = storage_connector.S3Connector(
+            id=1,
+            name="ecs",
+            featurestore_id=99,
+            bucket="landing",
+            region="us-east-1",
+            endpoint="https://s3.example.com:9021",
+            arguments=[
+                {"name": "fs.s3a.endpoint", "value": "s3.eu-west-1.amazonaws.com"},
+                {"name": "fs.s3a.endpoint.region", "value": "eu-west-1"},
+            ],
+        )
+
+        spark_engine._setup_s3_hadoop_conf(
+            storage_connector=s3_connector, path="s3://landing/fg"
+        )
+
+        hadoop_set = mock_spark_context._jsc.hadoopConfiguration.return_value.set
+
+        def last_bucket_value(key):
+            return [
+                call.args[1]
+                for call in hadoop_set.call_args_list
+                if call.args[0] == f"fs.s3a.bucket.landing.{key}"
+            ][-1]
+
+        assert last_bucket_value("endpoint") == "https://s3.example.com:9021"
+        assert last_bucket_value("endpoint.region") == "us-east-1"
+
+    @pytest.mark.parametrize(
+        ("session_token", "arguments", "expected"),
+        [
+            (None, [], "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider"),
+            (
+                "token",
+                [],
+                "org.apache.hadoop.fs.s3a.TemporaryAWSCredentialsProvider",
+            ),
+            (
+                None,
+                [
+                    {
+                        "name": "fs.s3a.aws.credentials.provider",
+                        "value": "com.example.Provider",
+                    }
+                ],
+                "com.example.Provider",
+            ),
+        ],
+    )
+    def test_setup_s3_hadoop_conf_endpoint_bucket_has_its_own_credentials_provider(
+        self, mocker, session_token, arguments, expected
+    ):
+        mock_spark_context = MagicMock()
+        mocker.patch.object(
+            pyspark.sql.SparkSession,
+            "sparkContext",
+            new_callable=PropertyMock,
+            return_value=mock_spark_context,
+        )
+        spark_engine = spark.Engine()
+        s3_connector = storage_connector.S3Connector(
+            id=1,
+            name="ecs",
+            featurestore_id=99,
+            bucket="landing",
+            region="us-east-1",
+            access_key="1",
+            secret_key="2",
+            session_token=session_token,
+            endpoint="https://s3.example.com:9021",
+            arguments=arguments,
+        )
+
+        spark_engine._setup_s3_hadoop_conf(
+            storage_connector=s3_connector, path="s3://landing/fg"
+        )
+
+        hadoop_set = mock_spark_context._jsc.hadoopConfiguration.return_value.set
+        providers = [
+            call.args[1]
+            for call in hadoop_set.call_args_list
+            if call.args[0] == "fs.s3a.bucket.landing.aws.credentials.provider"
+        ]
+        assert providers[-1] == expected
+
+    def test_setup_s3_hadoop_conf_aws_bucket_keeps_the_global_provider(self, mocker):
+        mock_spark_context = MagicMock()
+        mocker.patch.object(
+            pyspark.sql.SparkSession,
+            "sparkContext",
+            new_callable=PropertyMock,
+            return_value=mock_spark_context,
+        )
+        spark_engine = spark.Engine()
+        s3_connector = storage_connector.S3Connector(
+            id=1,
+            name="aws",
+            featurestore_id=99,
+            bucket="landing",
+            access_key="1",
+            secret_key="2",
+        )
+
+        spark_engine._setup_s3_hadoop_conf(
+            storage_connector=s3_connector, path="s3://landing/fg"
+        )
+
+        hadoop_set = mock_spark_context._jsc.hadoopConfiguration.return_value.set
+        keys = {call.args[0] for call in hadoop_set.call_args_list}
+        assert "fs.s3a.bucket.landing.aws.credentials.provider" not in keys
+
+    @pytest.mark.parametrize(
+        ("first", "second", "refused"),
+        [
+            ("https://ecs.example.com:9021", None, True),
+            (None, "https://ecs.example.com:9021", True),
+            ("https://ecs.example.com:9021", "http://minio.example.com:9000", True),
+            ("https://ecs.example.com:9021", "https://ecs.example.com:9021", False),
+            (None, None, False),
+        ],
+    )
+    def test_setup_s3_hadoop_conf_one_store_per_bucket_name(
+        self, mocker, first, second, refused
+    ):
+        mocker.patch.object(
+            pyspark.sql.SparkSession,
+            "sparkContext",
+            new_callable=PropertyMock,
+            return_value=MagicMock(),
+        )
+        spark_engine = spark.Engine()
+
+        def connector(name, endpoint):
+            return storage_connector.S3Connector(
+                id=1,
+                name=name,
+                featurestore_id=99,
+                bucket="landing",
+                region="us-east-1",
+                access_key="1",
+                secret_key="2",
+                endpoint=endpoint,
+            )
+
+        spark_engine._setup_s3_hadoop_conf(
+            storage_connector=connector("first", first), path="s3://landing/a"
+        )
+        if refused:
+            with pytest.raises(
+                exceptions.FeatureStoreException, match="already uses that bucket name"
+            ):
+                spark_engine._setup_s3_hadoop_conf(
+                    storage_connector=connector("second", second),
+                    path="s3://landing/b",
+                )
+        else:
+            spark_engine._setup_s3_hadoop_conf(
+                storage_connector=connector("second", second), path="s3://landing/b"
+            )
+
+    def test_setup_s3_hadoop_conf_bucket_claim_outlives_a_reconnect(self, mocker):
+        mocker.patch.object(
+            pyspark.sql.SparkSession,
+            "sparkContext",
+            new_callable=PropertyMock,
+            return_value=MagicMock(),
+        )
+        endpoint_connector = storage_connector.S3Connector(
+            id=1,
+            name="ecs",
+            featurestore_id=99,
+            bucket="landing",
+            endpoint="https://ecs.example.com:9021",
+        )
+        aws_connector = storage_connector.S3Connector(
+            id=2, name="aws", featurestore_id=99, bucket="landing"
+        )
+
+        spark.Engine()._setup_s3_hadoop_conf(endpoint_connector, "s3://landing/a")
+
+        with pytest.raises(
+            exceptions.FeatureStoreException, match="already uses that bucket name"
+        ):
+            spark.Engine()._setup_s3_hadoop_conf(aws_connector, "s3://landing/b")
+
+    @pytest.mark.parametrize("glue_first", [True, False])
+    def test_setup_s3_hadoop_conf_glue_claims_the_bucket_of_its_path(
+        self, mocker, glue_first
+    ):
+        mocker.patch.object(
+            pyspark.sql.SparkSession,
+            "sparkContext",
+            new_callable=PropertyMock,
+            return_value=MagicMock(),
+        )
+        spark_engine = spark.Engine()
+        endpoint_connector = storage_connector.S3Connector(
+            id=1,
+            name="ecs",
+            featurestore_id=99,
+            bucket="landing",
+            endpoint="https://ecs.example.com:9021",
+        )
+        glue_connector = storage_connector.GlueConnector(
+            id=2, name="glue", featurestore_id=99, region="eu-west-1"
+        )
+        setups = [
+            (glue_connector, "s3://landing/db/table"),
+            (endpoint_connector, "s3://landing/fg"),
+        ]
+        if not glue_first:
+            setups.reverse()
+
+        spark_engine._setup_s3_hadoop_conf(*setups[0])
+        with pytest.raises(
+            exceptions.FeatureStoreException, match="already uses that bucket name"
+        ):
+            spark_engine._setup_s3_hadoop_conf(*setups[1])
+
+    def test_setup_s3_hadoop_conf_glue_and_aws_share_a_bucket(self, mocker):
+        mocker.patch.object(
+            pyspark.sql.SparkSession,
+            "sparkContext",
+            new_callable=PropertyMock,
+            return_value=MagicMock(),
+        )
+        spark_engine = spark.Engine()
+        glue_connector = storage_connector.GlueConnector(
+            id=2, name="glue", featurestore_id=99, region="eu-west-1"
+        )
+        aws_connector = storage_connector.S3Connector(
+            id=1, name="aws", featurestore_id=99, bucket="landing"
+        )
+
+        spark_engine._setup_s3_hadoop_conf(glue_connector, "s3://landing/db/table")
+        spark_engine._setup_s3_hadoop_conf(aws_connector, "s3://landing/fg")
+        spark_engine._setup_s3_hadoop_conf(glue_connector, None)
+
+    @pytest.mark.parametrize("endpoint_first", [True, False])
+    def test_setup_s3_hadoop_conf_aws_path_claims_the_bucket_it_reads(
+        self, mocker, endpoint_first
+    ):
+        mock_spark_context = MagicMock()
+        mocker.patch.object(
+            pyspark.sql.SparkSession,
+            "sparkContext",
+            new_callable=PropertyMock,
+            return_value=mock_spark_context,
+        )
+        spark_engine = spark.Engine()
+        endpoint_connector = storage_connector.S3Connector(
+            id=1,
+            name="ecs",
+            featurestore_id=99,
+            bucket="landing",
+            access_key="ecs-key",
+            secret_key="ecs-secret",
+            endpoint="https://ecs.example.com:9021",
+        )
+        aws_connector = storage_connector.S3Connector(
+            id=2,
+            name="aws",
+            featurestore_id=99,
+            bucket="other",
+            access_key="aws-key",
+            secret_key="aws-secret",
+        )
+        hadoop_set = mock_spark_context._jsc.hadoopConfiguration.return_value.set
+        setups = [
+            (endpoint_connector, "s3a://landing/fg"),
+            (aws_connector, "s3://landing/data"),
+        ]
+        if not endpoint_first:
+            setups.reverse()
+
+        spark_engine._setup_s3_hadoop_conf(*setups[0])
+        hadoop_set.reset_mock()
+        with pytest.raises(
+            exceptions.FeatureStoreException, match="already uses that bucket name"
+        ):
+            spark_engine._setup_s3_hadoop_conf(*setups[1])
+
+        hadoop_set.assert_not_called()
+        # Nothing is claimed for a refused data source, its own bucket included.
+        assert ("other" in spark._S3_BUCKET_STORES) == (not endpoint_first)
+
+    def test_claim_s3_buckets_admits_one_store_under_concurrent_claims(
+        self, mocker, monkeypatch
+    ):
+        mocker.patch.object(
+            pyspark.sql.SparkSession,
+            "sparkContext",
+            new_callable=PropertyMock,
+            return_value=MagicMock(),
+        )
+        first_checked = threading.Event()
+        release_first = threading.Event()
+
+        class PausingRegistry(dict):
+            # The first lookup stops after reading, between the first claim's check and its record.
+            paused = False
+
+            def get(self, key, default=None):
+                value = super().get(key, default)
+                if not PausingRegistry.paused:
+                    PausingRegistry.paused = True
+                    first_checked.set()
+                    release_first.wait(5)
+                return value
+
+        monkeypatch.setattr(spark, "_S3_BUCKET_STORES", PausingRegistry())
+        outcomes = {}
+
+        def claim(name, endpoint):
+            connector = storage_connector.S3Connector(
+                id=1, name=name, featurestore_id=99, bucket="landing", endpoint=endpoint
+            )
+            try:
+                spark.Engine()._claim_s3_buckets(connector, ["landing"])
+                outcomes[name] = "claimed"
+            except exceptions.FeatureStoreException:
+                outcomes[name] = "refused"
+
+        first = threading.Thread(
+            target=claim, args=("ecs", "https://ecs.example.com:9021")
+        )
+        first.start()
+        assert first_checked.wait(5)
+        second = threading.Thread(
+            target=claim, args=("minio", "https://minio.example.com:9000")
+        )
+        second.start()
+        # Without the lock the second claim completes here, inside the first one's window.
+        second.join(0.3)
+        release_first.set()
+        first.join(5)
+        second.join(5)
+
+        assert outcomes == {"ecs": "claimed", "minio": "refused"}
+
+    def test_setup_s3_hadoop_conf_aws_path_in_another_bucket_in_a_clean_session(
+        self, mocker
+    ):
+        mocker.patch.object(
+            pyspark.sql.SparkSession,
+            "sparkContext",
+            new_callable=PropertyMock,
+            return_value=MagicMock(),
+        )
+        aws_connector = storage_connector.S3Connector(
+            id=2, name="aws", featurestore_id=99, bucket="other"
+        )
+
+        spark.Engine()._setup_s3_hadoop_conf(aws_connector, "s3://landing/data")
+
+        assert spark._S3_BUCKET_STORES == {"other": None, "landing": None}
+
+    def test_setup_s3_hadoop_conf_endpoint_refuses_a_path_in_another_bucket(
+        self, mocker
+    ):
+        mock_spark_context = MagicMock()
+        mocker.patch.object(
+            pyspark.sql.SparkSession,
+            "sparkContext",
+            new_callable=PropertyMock,
+            return_value=mock_spark_context,
+        )
+        spark_engine = spark.Engine()
+        endpoint_connector = storage_connector.S3Connector(
+            id=1,
+            name="ecs",
+            featurestore_id=99,
+            bucket="landing",
+            access_key="ecs-key",
+            secret_key="ecs-secret",
+            endpoint="https://ecs.example.com:9021",
+        )
+        aws_connector = storage_connector.S3Connector(
+            id=2, name="aws", featurestore_id=99, bucket="aws-landing"
+        )
+        hadoop_set = mock_spark_context._jsc.hadoopConfiguration.return_value.set
+
+        with pytest.raises(
+            exceptions.FeatureStoreException, match="cannot use s3://archive/data"
+        ):
+            spark_engine._setup_s3_hadoop_conf(endpoint_connector, "s3://archive/data")
+        hadoop_set.assert_not_called()
+
+        spark_engine._setup_s3_hadoop_conf(endpoint_connector, "s3a://landing/data")
+        spark_engine._setup_s3_hadoop_conf(aws_connector, "s3://archive/data")
+
+    def test_setup_s3_hadoop_conf_refused_data_source_leaves_the_conf(self, mocker):
+        mock_spark_context = MagicMock()
+        mocker.patch.object(
+            pyspark.sql.SparkSession,
+            "sparkContext",
+            new_callable=PropertyMock,
+            return_value=mock_spark_context,
+        )
+        spark_engine = spark.Engine()
+        spark_engine._setup_s3_hadoop_conf(
+            storage_connector.S3Connector(
+                id=1,
+                name="ecs",
+                featurestore_id=99,
+                bucket="landing",
+                access_key="ecs-key",
+                secret_key="ecs-secret",
+                endpoint="https://ecs.example.com:9021",
+            ),
+            "s3://landing/a",
+        )
+        hadoop_set = mock_spark_context._jsc.hadoopConfiguration.return_value.set
+        hadoop_set.reset_mock()
+
+        with pytest.raises(exceptions.FeatureStoreException):
+            spark_engine._setup_s3_hadoop_conf(
+                storage_connector.S3Connector(
+                    id=2,
+                    name="aws",
+                    featurestore_id=99,
+                    bucket="landing",
+                    access_key="aws-key",
+                    secret_key="aws-secret",
+                ),
+                "s3://landing/b",
+            )
+
+        hadoop_set.assert_not_called()
 
     def test_setup_adls_hadoop_conf(self, mocker):
         # Arrange

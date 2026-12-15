@@ -83,6 +83,7 @@ class TestModel:
             ("get_tensorflow", MODEL.FRAMEWORK_TENSORFLOW),
             ("get_torch", MODEL.FRAMEWORK_TORCH),
             ("get_llm", MODEL.FRAMEWORK_LLM),
+            ("get_triton", MODEL.FRAMEWORK_TRITON),
         ],
     )
     def test_from_response_json_framework_subclass(
@@ -250,7 +251,7 @@ class TestModel:
             scaling_configuration=scaling_configuration,
             transformer=transformer,
             api_protocol=p_json["api_protocol"],
-            environment=p_json["environment_dto"]["name"],
+            environment=p_json["predictor_environment"]["name"],
         )
 
         # Assert
@@ -267,7 +268,7 @@ class TestModel:
             scaling_configuration=scaling_configuration,
             transformer=transformer,
             api_protocol=p_json["api_protocol"],
-            environment=p_json["environment_dto"]["name"],
+            environment=p_json["predictor_environment"]["name"],
             env_vars=None,
             vllm_variant=None,
             vllm_image_tag=None,
@@ -275,7 +276,47 @@ class TestModel:
             schema=None,
             passed_features=None,
             default_predictor=None,
+            feature_logging=None,
             knative_mode=None,
+            tracing=None,
+            triton_image_tag=None,
+            loading_strategy=None,
+        )
+        mock_predictor.deploy.assert_called_once()
+
+    def test_deploy_forwards_loading_strategy(self, mocker, backend_fixtures):
+        # Arrange
+        m_json = backend_fixtures["model"]["get_triton"]["response"]["items"][0]
+        mock_predictor = mocker.Mock()
+        mock_predictor_for_model = mocker.patch(
+            "hsml.predictor.Predictor.for_model", return_value=mock_predictor
+        )
+
+        # Act
+        m = model.Model.from_response_json(m_json)
+        m.deploy(name="test", loading_strategy="DOWNLOAD")
+
+        # Assert
+        assert mock_predictor_for_model.call_args.kwargs["loading_strategy"] == (
+            "DOWNLOAD"
+        )
+        mock_predictor.deploy.assert_called_once()
+
+    def test_deploy_forwards_triton_image_tag(self, mocker, backend_fixtures):
+        # Arrange
+        m_json = backend_fixtures["model"]["get_triton"]["response"]["items"][0]
+        mock_predictor = mocker.Mock()
+        mock_predictor_for_model = mocker.patch(
+            "hsml.predictor.Predictor.for_model", return_value=mock_predictor
+        )
+
+        # Act
+        m = model.Model.from_response_json(m_json)
+        m.deploy(name="test", triton_image_tag="26.09-py3")
+
+        # Assert
+        assert mock_predictor_for_model.call_args.kwargs["triton_image_tag"] == (
+            "26.09-py3"
         )
         mock_predictor.deploy.assert_called_once()
 

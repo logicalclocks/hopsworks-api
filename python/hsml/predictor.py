@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ast
 import json
+import logging
 import os
 import re
 from typing import Any
@@ -33,6 +34,8 @@ from hopsworks_common.constants import (
 )
 from hsml import deployment
 from hsml.deployable_component import DeployableComponent
+from hsml.deployment_logging_config import DeploymentLoggingConfig
+from hsml.deployment_memory_config import DeploymentMemoryConfig
 from hsml.deployment_schema import (
     OUTPUT_FEATURE_VECTORS,
     DeploymentSchema,
@@ -50,6 +53,9 @@ from hsml.scaling_config import (
     PredictorScalingConfig,
 )
 from hsml.transformer import Transformer
+
+
+_logger = logging.getLogger(__name__)
 
 
 @public
@@ -93,7 +99,10 @@ class Predictor(DeployableComponent):
         env_vars: dict[str, str] | None = None,
         vllm_variant: str | None = None,
         vllm_image_tag: str | None = None,
+        triton_image_tag: str | None = None,
         tracing: DeploymentTracingConfig | dict | Default | None = None,
+        memory: DeploymentMemoryConfig | dict | Default | None = None,
+        feature_logging: DeploymentLoggingConfig | dict | Default | None = None,
         git_url: str | None = None,
         git_provider: str | None = None,
         git_branch: str | None = None,
@@ -105,6 +114,14 @@ class Predictor(DeployableComponent):
         schema: DeploymentSchema | dict | None = None,
         default_predictor: bool | None = None,
         knative_mode: bool | None = None,
+        llm_gateway: bool | None = None,
+        # Appended rather than inserted, so a caller passing the arguments above by
+        # position keeps its bindings.
+        agent_framework: str | None = None,
+        chat_config: dict[str, Any] | None = None,
+        loading_strategy: str | None = None,
+        a2a_public_card: bool | None = None,
+        llm: dict[str, str] | None = None,
         **kwargs,
     ):
         self._missing_mandatory_tags = missing_mandatory_tags or []
@@ -164,12 +181,19 @@ class Predictor(DeployableComponent):
         self._validate_script_file(
             self._model_framework, self._script_file, self._default_predictor
         )
-        self._api_protocol = api_protocol
+        self._api_protocol = api_protocol or INFERENCE_ENDPOINTS.API_PROTOCOL_REST
         self._environment = environment
         self._project_namespace = project_namespace
         self._project_name = None
         self._env_vars = env_vars
         self._tracing = util._get_obj_from_json(tracing, DeploymentTracingConfig)
+        self._memory = util._get_obj_from_json(memory, DeploymentMemoryConfig)
+        self._agent_framework = agent_framework
+        self._chat_config = chat_config
+        self._a2a_public_card = a2a_public_card
+        self._feature_logging = util._get_obj_from_json(
+            feature_logging, DeploymentLoggingConfig
+        )
         self._git_url = git_url
         self._git_provider = git_provider
         self._git_branch = git_branch
@@ -178,7 +202,16 @@ class Predictor(DeployableComponent):
         self._git_resolved_branch = git_resolved_branch
         self._vllm_variant = vllm_variant
         self._vllm_image_tag = vllm_image_tag
+        self._triton_image_tag = triton_image_tag
         self._knative_mode = knative_mode
+        self._llm_gateway = llm_gateway
+        self._llm = util._normalize_llm_pick(llm, allow_default=True)
+        # Only a pick the caller set is sent: a stored pick resent on every save would be validated again and
+        # refused once its model is gone, failing unrelated updates.
+        self._llm_changed = self._llm is not None
+        self._loading_strategy = self._validate_loading_strategy(
+            loading_strategy, model_server
+        )
 
     @public
     def deploy(self) -> deployment.Deployment:
@@ -246,6 +279,33 @@ class Predictor(DeployableComponent):
         return serving_tool
 
     @classmethod
+    def _validate_loading_strategy(cls, loading_strategy, model_server):
+        if loading_strategy is None:
+            return None
+        strategies = sorted(util._get_members(PREDICTOR, prefix="LOADING_STRATEGY"))
+        if loading_strategy not in strategies:
+            raise ValueError(
+                "Loading strategy '{}' is not valid. Possible values are '{}'".format(
+                    loading_strategy, ", ".join(strategies)
+                )
+            )
+        if model_server is None:
+            return loading_strategy
+        # Every model server reads mounted files in place; only vLLM streams them.
+        unsupported = PREDICTOR.LOADING_STRATEGY_RUNAI_STREAMER
+        if (
+            model_server != PREDICTOR.MODEL_SERVER_VLLM
+            and loading_strategy == unsupported
+        ):
+            allowed = [s for s in strategies if s != unsupported]
+            raise ValueError(
+                "Loading strategy '{}' is not supported by the '{}' model server. Possible values are '{}'".format(
+                    loading_strategy, model_server, ", ".join(allowed)
+                )
+            )
+        return loading_strategy
+
+    @classmethod
     def _validate_script_file(
         cls, model_framework, script_file, default_predictor=False
     ):
@@ -264,6 +324,8 @@ class Predictor(DeployableComponent):
             return PREDICTOR.MODEL_SERVER_TF_SERVING
         if model_framework == MODEL.FRAMEWORK_LLM:
             return PREDICTOR.MODEL_SERVER_VLLM
+        if model_framework == MODEL.FRAMEWORK_TRITON:
+            return PREDICTOR.MODEL_SERVER_TRITON
         return PREDICTOR.MODEL_SERVER_PYTHON
 
     @classmethod
@@ -280,11 +342,12 @@ class Predictor(DeployableComponent):
         """Resolve the effective Knative mode used for client-side scaling defaults.
 
         An explicit `knative_mode` value always wins.
-        Otherwise, every model server defaults to Knative mode except vLLM, which defaults to Standard.
+        Otherwise every model server defaults to Standard mode, which KEDA scales (with scale-to-zero when idle) wherever KEDA is installed.
+        Knative mode is deprecated and is never the default.
         """
         if knative_mode is not None:
             return knative_mode
-        return model_server != PREDICTOR.MODEL_SERVER_VLLM
+        return False
 
     @classmethod
     def _validate_resources(cls, resources, serving_tool, effective_knative_mode=True):
@@ -315,6 +378,8 @@ class Predictor(DeployableComponent):
     @public
     @classmethod
     def for_model(cls, model, **kwargs):
+        if kwargs.get("knative_mode"):
+            util._warn_knative_mode_deprecated(direct_calls_only=True)
         kwargs["model_name"] = model.name
         kwargs["model_path"] = model.model_path
         kwargs["model_version"] = model.version
@@ -332,6 +397,7 @@ class Predictor(DeployableComponent):
             model, default_predictor, kwargs, passed_features
         )
         kwargs["default_predictor"] = use_default
+        _mark_feature_logging(kwargs, feature_view)
         kwargs["schema"] = _resolve_model_schema(
             model, feature_view, use_default, schema, passed_features
         )
@@ -376,6 +442,8 @@ class Predictor(DeployableComponent):
         Returns:
             The predictor, with the schema pending until the deployment is saved.
         """
+        if kwargs.get("knative_mode"):
+            util._warn_knative_mode_deprecated(direct_calls_only=True)
         from hsml.python.feature_view_endpoint import FeatureViewEndpoint
 
         _reject_reserved_env_vars(kwargs.get("env_vars"))
@@ -418,6 +486,9 @@ class Predictor(DeployableComponent):
         )
         env_vars[MODEL_SERVING.FEATURE_VIEW_NAME_ENV_VAR] = feature_view.name
         env_vars[MODEL_SERVING.FEATURE_VIEW_VERSION_ENV_VAR] = str(feature_view.version)
+        kwargs["env_vars"] = env_vars
+        _mark_feature_logging(kwargs, feature_view)
+        env_vars = kwargs.pop("env_vars")
         if training_dataset_version is not None:
             env_vars[MODEL_SERVING.TRAINING_DATASET_VERSION_ENV_VAR] = str(
                 training_dataset_version
@@ -434,6 +505,8 @@ class Predictor(DeployableComponent):
     @public
     @classmethod
     def for_server(cls, name: str, script_file: str, **kwargs):
+        if kwargs.get("knative_mode"):
+            util._warn_knative_mode_deprecated(direct_calls_only=True)
         # get predictor for a HTTP server without model
         return util._get_predictor_for_server(
             name=name, script_file=script_file, **kwargs
@@ -441,7 +514,7 @@ class Predictor(DeployableComponent):
 
     @classmethod
     def from_response_json(cls, json_dict):
-        json_decamelized = humps.decamelize(json_dict)
+        json_decamelized = _decamelize_servings(json_dict)
         if isinstance(json_decamelized, list):
             if len(json_decamelized) == 0:
                 return []
@@ -454,7 +527,12 @@ class Predictor(DeployableComponent):
 
     @classmethod
     def from_json(cls, json_decamelized):
-        predictor = Predictor(**cls.extract_fields_from_json(json_decamelized))
+        fields = cls.extract_fields_from_json(json_decamelized)
+        predictor = Predictor(**{**fields, "loading_strategy": None, "llm": None})
+        # The backend's strategy and llm as they are: a newer backend can have values this client does not know.
+        predictor._loading_strategy = fields["loading_strategy"]
+        predictor._llm = fields["llm"]
+        predictor._llm_changed = False
         predictor._set_state(PredictorState.from_response_json(json_decamelized))
         return predictor
 
@@ -502,6 +580,26 @@ class Predictor(DeployableComponent):
             ["tracing", "tracing_config"],
             as_instance_of=DeploymentTracingConfig,
         )
+        kwargs["memory"] = util._extract_field_from_json(
+            json_decamelized,
+            ["memory", "memory_config"],
+            as_instance_of=DeploymentMemoryConfig,
+        )
+        kwargs["agent_framework"] = util._extract_field_from_json(
+            json_decamelized, "agent_framework"
+        )
+        kwargs["chat_config"] = util._extract_field_from_json(
+            json_decamelized, "chat_config"
+        )
+        # humps splits the digit off: a2aPublicCard decamelizes to a_2a_public_card
+        kwargs["a2a_public_card"] = util._extract_field_from_json(
+            json_decamelized, ["a2a_public_card", "a_2a_public_card"]
+        )
+        kwargs["feature_logging"] = util._extract_field_from_json(
+            json_decamelized,
+            ["feature_logging", "feature_logging_config"],
+            as_instance_of=DeploymentLoggingConfig,
+        )
         kwargs["git_url"] = util._extract_field_from_json(json_decamelized, "git_url")
         kwargs["git_provider"] = util._extract_field_from_json(
             json_decamelized, "git_provider"
@@ -522,8 +620,11 @@ class Predictor(DeployableComponent):
         kwargs["created_at"] = json_decamelized.pop("created")
         kwargs["creator"] = json_decamelized.pop("creator")
         kwargs["api_protocol"] = json_decamelized.pop("api_protocol")
-        if "environment_dto" in json_decamelized:
-            environment = json_decamelized.pop("environment_dto")
+        # environment_dto is what a backend that predates per-component environments sends.
+        environment = json_decamelized.pop(
+            "predictor_environment", None
+        ) or json_decamelized.pop("environment_dto", None)
+        if environment is not None:
             kwargs["environment"] = environment["name"]
         if "predictor_env_vars" in json_decamelized:
             env_vars = json_decamelized.pop("predictor_env_vars")
@@ -540,17 +641,32 @@ class Predictor(DeployableComponent):
         kwargs["vllm_image_tag"] = util._extract_field_from_json(
             json_decamelized, "vllm_image_tag"
         )
+        kwargs["triton_image_tag"] = util._extract_field_from_json(
+            json_decamelized, "triton_image_tag"
+        )
         kwargs["missing_mandatory_tags"] = util._extract_field_from_json(
             json_decamelized, "missing_mandatory_tags"
         )
         kwargs["knative_mode"] = util._extract_field_from_json(
             json_decamelized, "knative_mode"
         )
+        kwargs["llm_gateway"] = util._extract_field_from_json(
+            json_decamelized, "llm_gateway"
+        )
+        kwargs["loading_strategy"] = util._extract_field_from_json(
+            json_decamelized, "loading_strategy"
+        )
+        kwargs["llm"] = util._extract_field_from_json(json_decamelized, "llm")
         return kwargs
 
     def update_from_response_json(self, json_dict):
-        json_decamelized = humps.decamelize(json_dict)
-        self.__init__(**self.extract_fields_from_json(json_decamelized))
+        json_decamelized = _decamelize_servings(json_dict)
+        fields = self.extract_fields_from_json(json_decamelized)
+        self.__init__(**{**fields, "loading_strategy": None, "llm": None})
+        # The backend's strategy and llm as they are, as in from_json
+        self._loading_strategy = fields["loading_strategy"]
+        self._llm = fields["llm"]
+        self._llm_changed = False
         self._set_state(PredictorState.from_response_json(json_decamelized))
         return self
 
@@ -571,12 +687,19 @@ class Predictor(DeployableComponent):
             "configFile": self._config_file,
             "apiProtocol": self._api_protocol,
             "projectNamespace": self._project_namespace,
+            # None lets the backend choose on create and keeps the stored value on update.
+            "loadingStrategy": self._loading_strategy,
         }
         if self._model_server == PREDICTOR.MODEL_SERVER_VLLM:
             predictor_dict = {
                 **predictor_dict,
                 "vllmVariant": self._vllm_variant,
                 "vllmImageTag": self._vllm_image_tag,
+            }
+        if self._model_server == PREDICTOR.MODEL_SERVER_TRITON:
+            predictor_dict = {
+                **predictor_dict,
+                "tritonImageTag": self._triton_image_tag,
             }
         if self.model_name is not None:
             predictor_dict = {**predictor_dict, "modelName": self._model_name}
@@ -594,6 +717,9 @@ class Predictor(DeployableComponent):
         if self.environment is not None:
             predictor_dict = {
                 **predictor_dict,
+                "predictorEnvironment": {"name": self._environment},
+                # Deprecated, sent alongside so a backend that predates per-component environments
+                # still applies it. A current backend prefers predictorEnvironment and ignores this.
                 "environmentDTO": {"name": self._environment},
             }
         if self._resources is not None:
@@ -610,6 +736,31 @@ class Predictor(DeployableComponent):
             predictor_dict = {**predictor_dict, **self._transformer.to_dict()}
         if self._tracing is not None:
             predictor_dict = {**predictor_dict, "tracing": self._tracing.to_dict()}
+        if self._memory is not None:
+            # memoryConfig because the deployment carries it under that name; the keys
+            # inside stay as the agent SDK reads them
+            predictor_dict = {
+                **predictor_dict,
+                "memoryConfig": self._memory.to_dict(),
+            }
+        if self._agent_framework is not None:
+            predictor_dict = {**predictor_dict, "agentFramework": self._agent_framework}
+        if self._a2a_public_card is not None:
+            predictor_dict = {**predictor_dict, "a2aPublicCard": self._a2a_public_card}
+        if self._chat_config is not None:
+            # Only the contract's own field names are camelized; the keys inside extraQuery and
+            # extraBody are the agent's and go out as given.
+            predictor_dict = {
+                **predictor_dict,
+                "chatConfig": {
+                    humps.camelize(k): v for k, v in self._chat_config.items()
+                },
+            }
+        if self._feature_logging is not None:
+            predictor_dict = {
+                **predictor_dict,
+                "featureLogging": self._feature_logging.to_dict(),
+            }
         if self._git_url is not None:
             predictor_dict = {**predictor_dict, "gitUrl": self._git_url}
         if self._git_provider is not None:
@@ -627,6 +778,13 @@ class Predictor(DeployableComponent):
             predictor_dict = {**predictor_dict, **self._scaling_configuration.to_dict()}
         if self._knative_mode is not None:
             predictor_dict = {**predictor_dict, "knativeMode": self._knative_mode}
+        if self._llm_gateway is not None:
+            predictor_dict = {
+                **predictor_dict,
+                "llmGateway": self._llm_gateway,
+            }
+        if self._llm_changed and self._llm is not None:
+            predictor_dict = {**predictor_dict, "llm": self._llm}
         tags_dict = tag.Tag._tags_to_dict(self._tags)
         if tags_dict:
             predictor_dict = {**predictor_dict, "tags": tags_dict}
@@ -651,7 +809,7 @@ class Predictor(DeployableComponent):
     @public
     @property
     def version(self):
-        """Version of the predictor."""
+        """Number of the active configuration version of the deployment."""
         return self._version
 
     @public
@@ -735,10 +893,8 @@ class Predictor(DeployableComponent):
     @public
     @property
     def artifact_path(self):
-        """Path of the model artifact deployed by the predictor. Resolves to /Projects/{project_name}/Models/{name}/{version}/Artifacts/{artifact_version}/{name}_{version}_{artifact_version}.zip."""
-        # TODO: Deprecated
-        artifact_name = f"{self._model_name}_{str(self._model_version)}_{str(self._artifact_version)}.zip"
-        return f"{self._model_path}/{str(self._model_version)}/Artifacts/{str(self._artifact_version)}/{artifact_name}"
+        """Path of the artifact files deployed by the predictor, the same as `artifact_files_path`."""
+        return self.artifact_files_path
 
     @public
     @property
@@ -809,6 +965,74 @@ class Predictor(DeployableComponent):
     @tracing.setter
     def tracing(self, tracing: DeploymentTracingConfig | dict | Default | None):
         self._tracing = util._get_obj_from_json(tracing, DeploymentTracingConfig)
+
+    @public
+    @property
+    def memory(self):
+        """Memory the deployment gives an agent that configures none itself."""
+        return self._memory
+
+    @memory.setter
+    def memory(self, memory: DeploymentMemoryConfig | dict | Default | None):
+        self._memory = util._get_obj_from_json(memory, DeploymentMemoryConfig)
+
+    @public
+    @property
+    def agent_framework(self):
+        """Framework an agent is built with, which picks its tracing instrumentation.
+
+        One of `langgraph`, `llamaindex`, `openai_agents`, `claude_agents` or `custom`; `None` when the deployment names none.
+        It is injected into the agent's container as `AGENT_FRAMEWORK`, and it also selects the model provider of the agent's failure analysis and whether the agent may receive the Claude login.
+        """
+        return self._agent_framework
+
+    @agent_framework.setter
+    def agent_framework(self, agent_framework: str | None):
+        self._agent_framework = agent_framework
+
+    @public
+    @property
+    def chat_config(self):
+        """Chat contract of an agent: how the chat panel and chat clients talk to it.
+
+        A dict whose `protocol` is `hopsworks` (the Hopsworks agent protocol), `openai` (OpenAI-compatible), or `simple`/`generic` (a custom endpoint, with `path`, `message_field_in` and `message_field_name`).
+        `None` means the chat panel detects the contract from the running agent.
+        """
+        return self._chat_config
+
+    @chat_config.setter
+    def chat_config(self, chat_config: dict[str, Any] | None):
+        self._chat_config = chat_config
+
+    @public
+    @property
+    def a2a_public_card(self) -> bool | None:
+        """Whether anyone may read the agent's A2A Agent Card without a credential.
+
+        When `True`, the agent's hostname answers `GET /.well-known/agent-card.json` without authentication, so a client can discover the agent before it holds an API key; every other request still needs one, and the card served anonymously is the public card, never the extended one.
+        A cluster administrator decides whether deployments may opt in (`agents.publicCards.allowed`); the backend refuses `True` otherwise.
+        It takes effect on a cluster that serves agent hostnames.
+        `None` means the deployment does not say, which the backend stores as `False`; it is only meaningful for agent deployments.
+        """
+        return self._a2a_public_card
+
+    @a2a_public_card.setter
+    def a2a_public_card(self, a2a_public_card: bool | None):
+        self._a2a_public_card = a2a_public_card
+
+    @public
+    @property
+    def feature_logging(self):
+        """Feature logging configuration attached to the predictor."""
+        return self._feature_logging
+
+    @feature_logging.setter
+    def feature_logging(
+        self, feature_logging: DeploymentLoggingConfig | dict | Default | None
+    ):
+        self._feature_logging = util._get_obj_from_json(
+            feature_logging, DeploymentLoggingConfig
+        )
 
     @public
     @property
@@ -902,13 +1126,18 @@ class Predictor(DeployableComponent):
         """
         if self._schema is not None or self._schema_loaded:
             return self._schema
-        self._schema_loaded = True
         schema_id = self.schema_id
         if schema_id is None:
+            self._schema_loaded = True
             return None
         from hsml.engine import serving_engine
 
-        self._schema = serving_engine.ServingEngine()._read_schema(self, schema_id)
+        schema = serving_engine.ServingEngine()._read_schema(self, schema_id)
+        # Marked loaded only once the read has answered. A download that failed
+        # used to leave the object permanently schema-less, because the flag was
+        # set before the call it guards.
+        self._schema = schema
+        self._schema_loaded = True
         return self._schema
 
     @schema.setter
@@ -1011,6 +1240,33 @@ class Predictor(DeployableComponent):
 
     @public
     @property
+    def loading_strategy(self) -> str | None:
+        """How the model server reads the model files.
+
+        - `'MOUNT'` lets any model server read the files in place from a read-only HopsFS mount.
+          For plain vLLM, Hopsworks adds `--safetensors-load-strategy eager` by default, so each safetensors file is read into host memory before its tensors are loaded.
+          Hopsworks skips this flag for vLLM-Omni, when the vLLM configuration file sets `safetensors-load-strategy` or enables `enable_multithread_load` in `model-loader-extra-config`, or when Hopsworks cannot read the file.
+        - `'RUNAI_STREAMER'` uses the same mount and loads weights with the Run:ai Model Streamer, which can be faster on several GPUs.
+          It requires plain vLLM on GPUs and safetensors weights at the top level of the model's files.
+        - `'DOWNLOAD'` copies the files to the pod's local disk before the model server starts and works with every model server.
+
+        Both mount strategies require the HopsFS CSI driver on the cluster.
+        The values are also available as `PREDICTOR.LOADING_STRATEGY_*` constants in `hsml.constants`.
+
+        On creation, `None` selects `'RUNAI_STREAMER'` when its requirements are met and `'DOWNLOAD'` otherwise.
+        On update, `None` keeps the stored strategy.
+        A saved model deployment reports the strategy in effect. A deployment without a model reports `None`.
+        """
+        return self._loading_strategy
+
+    @loading_strategy.setter
+    def loading_strategy(self, loading_strategy: str | None):
+        self._loading_strategy = self._validate_loading_strategy(
+            loading_strategy, self._model_server
+        )
+
+    @public
+    @property
     def vllm_image_tag(self):
         """VLLM image tag override; None means use the cluster default."""
         return self._vllm_image_tag
@@ -1021,14 +1277,31 @@ class Predictor(DeployableComponent):
 
     @public
     @property
+    def triton_image_tag(self):
+        """Triton Inference Server image tag of this predictor; see [`ModelServing.get_triton_image_tags`][hsml.model_serving.ModelServing.get_triton_image_tags]."""
+        return self._triton_image_tag
+
+    @triton_image_tag.setter
+    def triton_image_tag(self, triton_image_tag: str | None):
+        self._triton_image_tag = triton_image_tag
+
+    @public
+    @property
     def knative_mode(self):
         """Whether this deployment runs in KServe Knative mode.
 
+        Knative mode is deprecated since 5.3 and removed in 5.4.
+        A 5.3 cluster refuses to create a Knative deployment or switch one to Knative mode unless an administrator allows it; existing Knative deployments keep working.
+        Convert one with `deployment.knative_mode = False; deployment.save()` while it is stopped.
+        Stop a running one first with `deployment.stop()` and start it again with `deployment.start()`, so it restarts once; a stopped one stays stopped.
+        Knative-only scaling settings are dropped and Standard defaults fill the gaps.
+
         `True` selects Knative mode, which supports scale-to-zero and Knative-only autoscaling.
-        `False` selects Standard mode, which requires at least one instance and autoscales on a CPU/memory metric between the minimum and maximum instances, or runs a fixed replica count when they are equal.
-        `None` leaves the mode for the backend to decide: LLM (vLLM) deployments default to Standard, every other deployment defaults to Knative mode.
+        `False` selects Standard mode, which autoscales on a CPU/memory metric between the minimum and maximum instances, or runs a fixed replica count when they are equal.
+        `None` leaves the mode for the backend to decide, which is Standard for a new deployment and the stored mode on an update.
         Read the current mode from a saved deployment via this property.
         Setting it to `None` before a save call keeps the stored mode unchanged.
+        Setting it to `True` warns.
 
         Info: Adds Knative mode selection, ~=5.1.0
             Deployments can now select between KServe Knative and Standard mode.
@@ -1037,7 +1310,46 @@ class Predictor(DeployableComponent):
 
     @knative_mode.setter
     def knative_mode(self, knative_mode: bool | None):
+        if knative_mode:
+            util._warn_knative_mode_deprecated()
         self._knative_mode = knative_mode
+
+    @public
+    @property
+    def llm_gateway(self) -> bool:
+        """The LLM gateway switch of this deployment, as stored by the backend.
+
+        The LLM gateway is the OpenAI-compatible URL shared by the vLLM deployments of a project.
+        Only Standard-mode vLLM deployments are served by it; for other deployments the value has no effect.
+        The switch is on by default and while the backend does not report the field.
+        Setting it before a save call sends the value with the deployment.
+        """
+        return True if self._llm_gateway is None else self._llm_gateway
+
+    @llm_gateway.setter
+    def llm_gateway(self, llm_gateway: bool):
+        self._llm_gateway = llm_gateway
+
+    @public
+    @property
+    def llm(self) -> dict[str, str] | None:
+        """The model of the project's LLM gateway that code running in this deployment gets by default.
+
+        A dict `{"source": "PROJECT" | "SHARED" | "EXTERNAL", "id": ...}` naming a model listed by [`ModelServing.get_llm_models`][hsml.model_serving.ModelServing.get_llm_models], or `None` when the deployment follows the project default model.
+        Code in the deployment reads the choice from the `HOPSWORKS_LLM_MODEL` environment variable, see [`ModelServing.get_workload_llm_client`][hsml.model_serving.ModelServing.get_workload_llm_client].
+
+        The value is what the backend reports.
+        A save sends the choice only when it was set on this object, so saving other changes keeps the stored choice as it is.
+        `None` before a save call, on a deployment you are about to save, means the saved choice stays as it is.
+        To go back to following the project default, set `{"source": "DEFAULT"}` and save the deployment; the property reads `None` again once the backend has answered.
+        A choice the project cannot use is refused by the backend when the deployment is saved.
+        """
+        return self._llm
+
+    @llm.setter
+    def llm(self, llm: dict[str, str] | None) -> None:
+        self._llm = util._normalize_llm_pick(llm, allow_default=True)
+        self._llm_changed = True
 
     @public
     def get_endpoint_url(self) -> str | None:
@@ -1083,7 +1395,7 @@ class Predictor(DeployableComponent):
 
         Examples:
             ```python
-            url = predictor.get_openai_compatible_url()
+            url = predictor.get_openai_url()
             # url = "https://host:port/v1/project/name/v1"
             # Then use: url + "/chat/completions"
             ```
@@ -1102,6 +1414,7 @@ class Predictor(DeployableComponent):
         """Get the KServe inference URL for standard model deployments and feature view deployments.
 
         Returns the full URL with `:predict` suffix for KServe inference protocol.
+        A Triton deployment speaks Open Inference Protocol v2 instead, so its URL ends in `/v2/models/<name>/infer`, or in `:infer` through the Hopsworks REST API.
         This method only returns a URL for standard model deployments (non-vLLM,
         with a model attached) and for feature view deployments.
 
@@ -1178,6 +1491,86 @@ def _reject_reserved_env_vars(env_vars: dict[str, str] | None) -> None:
         )
 
 
+def _current_feature_logging(feature_view):
+    """The view's logging metadata as the backend has it now.
+
+    A model keeps the view object it was registered with, whose cached metadata predates a `delete_log(transport=...)` made since; the transport check has to see the current layout.
+    """
+    engine = getattr(feature_view, "_feature_view_engine", None)
+    if engine is not None:
+        try:
+            return engine._get_feature_logging(feature_view)
+        except Exception:  # noqa: BLE001 - the cached copy is the fallback
+            # Worth saying out loud: the cached copy is what produced the wrong
+            # transport decision this fetch exists to prevent.
+            _logger.warning(
+                "Could not read the current feature logging of feature view %s v%s; "
+                "falling back to the copy cached on the model, which may name the "
+                "transport it had before a delete_log(transport=...).",
+                getattr(feature_view, "name", "?"),
+                getattr(feature_view, "version", "?"),
+                exc_info=True,
+            )
+    return getattr(feature_view, "feature_logging", None)
+
+
+def _mark_feature_logging(kwargs, feature_view) -> None:
+    """Record the logging transport in the predictor env when the served view logs.
+
+    The deployment page shows feature logging metrics for a deployment that
+    carries this variable, and the predictor reads the same value at startup.
+    """
+    if feature_view is None or not getattr(feature_view, "logging_enabled", False):
+        return
+    logging = _current_feature_logging(feature_view)
+    view_transport = getattr(logging, "transport", None)
+    if view_transport not in ("realtime", "job"):
+        view_transport = "realtime"
+    config = kwargs.get("feature_logging")
+    transport = None
+    if isinstance(config, dict):
+        # A dictionary has not been through DeploymentLoggingConfig yet, so it
+        # still carries whatever spelling the caller wrote.
+        raw = config.get("transport")
+        transport = None if raw is None else str(raw).strip().lower()
+    elif config is not None:
+        transport = getattr(config, "transport", None)
+    # The view owns the transport: its logging group has one layout, so a
+    # deployment cannot log through the other path.
+    if transport is not None and transport != view_transport:
+        raise ValueError(
+            f"Deployment feature logging transport {transport!r} conflicts with "
+            f"feature view '{feature_view.name}' v{feature_view.version}, which logs "
+            f"through {view_transport!r}; a feature view logs through one transport."
+        )
+    # The job-only fields are silently inert on a realtime view. The constructor
+    # can only refuse them when the caller spelled transport="realtime" itself;
+    # here the view's transport is known, so this is where the rest are caught.
+    if view_transport == "realtime":
+        job_only = DeploymentLoggingConfig._JOB_ONLY_FIELDS
+        if isinstance(config, dict):
+            set_job_fields = [n for n in job_only if config.get(n) is not None]
+        elif config is not None:
+            set_job_fields = [
+                n for n in job_only if getattr(config, n, None) is not None
+            ]
+        else:
+            set_job_fields = []
+        if set_job_fields:
+            raise ValueError(
+                f"Feature view '{feature_view.name}' v{feature_view.version} logs "
+                "through the 'realtime' transport, which has no file buffer, so "
+                f"these fields would do nothing: {', '.join(set_job_fields)}."
+            )
+    if isinstance(config, dict):
+        config.setdefault("transport", view_transport)
+    elif config is not None and transport is None:
+        config.transport = view_transport
+    env_vars = dict(kwargs.get("env_vars") or {})
+    env_vars.setdefault(MODEL_SERVING.FEATURE_LOGGING_ENV_VAR, view_transport)
+    kwargs["env_vars"] = env_vars
+
+
 def _resolve_feature_view(model):
     feature_view = getattr(model, "_feature_view", None)
     # A model fetched from the registry carries the backend's feature view
@@ -1213,8 +1606,11 @@ def _resolve_default_predictor(model, default_predictor, kwargs, passed_features
     """Decide whether the default predictor serves `model`, per the resolution table of the spec.
 
     Returns `(use_default, feature_view)`. Automatic mode only turns on for
-    `PYTHON` models with a feature view, no script, no transformer, REST, and
-    KServe; forced mode raises on the first unmet condition.
+    `PYTHON` models with a feature view, no script, no transformer, and KServe;
+    forced mode raises on the first unmet condition. Either API protocol is
+    served: the default predictor owns both ends of the wire, so a deployment
+    created with `api_protocol="GRPC"` reads the v2 tensors of a request and
+    answers in kind.
     """
     if default_predictor is False:
         return False, None
@@ -1225,13 +1621,17 @@ def _resolve_default_predictor(model, default_predictor, kwargs, passed_features
     transformer = kwargs.get("transformer")
     api_protocol = kwargs.get("api_protocol") or INFERENCE_ENDPOINTS.API_PROTOCOL_REST
     serving_tool = kwargs.get("serving_tool") or Predictor._get_default_serving_tool()
+    protocols = (
+        INFERENCE_ENDPOINTS.API_PROTOCOL_REST,
+        INFERENCE_ENDPOINTS.API_PROTOCOL_GRPC,
+    )
 
     if default_predictor is None:
         eligible = (
             framework == MODEL.FRAMEWORK_PYTHON
             and script_file is None
             and transformer is None
-            and api_protocol == INFERENCE_ENDPOINTS.API_PROTOCOL_REST
+            and api_protocol in protocols
             and serving_tool == PREDICTOR.SERVING_TOOL_KSERVE
         )
         if not eligible:
@@ -1246,8 +1646,10 @@ def _resolve_default_predictor(model, default_predictor, kwargs, passed_features
         )
     if transformer is not None:
         problems.append("a transformer is configured")
-    if api_protocol != INFERENCE_ENDPOINTS.API_PROTOCOL_REST:
-        problems.append(f"the API protocol is {api_protocol}, only REST is supported")
+    if api_protocol not in protocols:
+        problems.append(
+            f"the API protocol is {api_protocol}, only REST and GRPC are supported"
+        )
     if serving_tool != PREDICTOR.SERVING_TOOL_KSERVE:
         problems.append(f"the serving tool is {serving_tool}, only KSERVE is supported")
     feature_view = None
@@ -1389,3 +1791,32 @@ def _calls_run_kserve_wrapper(node: ast.AST) -> bool:
 
 
 # endregion
+
+
+def _decamelize_servings(json_dict):
+    """Decamelize a serving response, leaving the agent's own keys in its chat contract alone.
+
+    The keys under a contract's `extraBody` and `extraQuery` are the field names the agent reads, so a blanket decamelize would turn `conversationId` into `conversation_id`, and the next save would store that.
+    Only the contract's own field names are converted.
+    """
+
+    def one(serving):
+        if not isinstance(serving, dict) or not isinstance(
+            serving.get("chatConfig"), dict
+        ):
+            return humps.decamelize(serving)
+        serving = dict(serving)
+        contract = serving.pop("chatConfig")
+        decamelized = humps.decamelize(serving)
+        decamelized["chat_config"] = {
+            humps.decamelize(k): v for k, v in contract.items()
+        }
+        return decamelized
+
+    if isinstance(json_dict, list):
+        return [one(serving) for serving in json_dict]
+    if isinstance(json_dict, dict) and isinstance(json_dict.get("items"), list):
+        items = json_dict["items"]
+        rest = humps.decamelize({k: v for k, v in json_dict.items() if k != "items"})
+        return {**rest, "items": [one(serving) for serving in items]}
+    return one(json_dict)

@@ -317,6 +317,55 @@ class TestRonsqlCollectOverlay:
         assert server._overlay_ronsql_collect(original, {"user_id": 7}) == {"a": 1}
 
 
+class TestOverlaidRestReads:
+    """A view with overlay features is never read by position, since they are not in the response row."""
+
+    def _server(self):
+        server = TestRonsqlCollectOverlay().make_ronsql_server(
+            make_statement(), [{"user_id": 7, "amount": 10.0, "event_time": "t1"}]
+        )
+        reads = []
+
+        class _Engine(_StubRestEngine):
+            RETURN_TYPE_FEATURE_VALUE_DICT = "dict"
+
+            def _native_read(self, *_args, **_kwargs):
+                raise AssertionError("an overlaid view must not be read natively")
+
+            def _get_single_feature_vector(self, entry, **kwargs):
+                reads.append(kwargs)
+                return dict(entry)
+
+            def _get_batch_feature_vectors(self, entries, **kwargs):
+                reads.append(kwargs)
+                return [dict(entry) for entry in entries]
+
+        server._rest_client_engine = _Engine({1: ["user_id", "amount", "event_time"]})
+        return server, reads
+
+    def test_a_single_read_is_by_name_and_overlaid(self):
+        server, reads = self._server()
+
+        vector = server._read_rest_vector({"user_id": 7}, False, (0,), object(), 2.5)
+
+        assert vector["transactions_collect"] == [{"amount": 10.0, "event_time": "t1"}]
+        assert reads[0]["projection"] is None
+        assert reads[0]["timeout"] == 2.5
+
+    def test_a_batch_read_is_by_name_and_overlaid(self):
+        server, reads = self._server()
+
+        vectors = server._read_rest_vectors(
+            [{"user_id": 7}], False, (0,), object(), True, 2.5
+        )
+
+        assert vectors[0]["transactions_collect"] == [
+            {"amount": 10.0, "event_time": "t1"}
+        ]
+        assert reads[0]["projection"] is None
+        assert reads[0]["timeout"] == 2.5
+
+
 class TestRonsqlAggregateWindow:
     @staticmethod
     def window_statement(**overrides):

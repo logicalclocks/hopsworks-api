@@ -15,13 +15,26 @@
 #
 
 import base64
+import json
 import os
 from pathlib import WindowsPath
 
 import pytest
+from hopsworks_common.client.exceptions import FeatureStoreException, RestAPIError
+from hopsworks_common.tag import Tag
 from hsfs import engine, storage_connector
+from hsfs.core import storage_connector_api
 from hsfs.engine import python, spark
 from hsfs.storage_connector import BigQueryConnector
+
+
+def _client(mocker, response=None, side_effect=None):
+    client_mock = mocker.Mock()
+    client_mock._project_id = 119
+    client_mock._send_request.return_value = response
+    client_mock._send_request.side_effect = side_effect
+    mocker.patch("hopsworks_common.client._get_instance", return_value=client_mock)
+    return client_mock
 
 
 class TestHopsfsConnector:
@@ -79,6 +92,8 @@ class TestS3Connector:
         assert sc.session_token == "test_session_token"
         assert sc.iam_role == "test_iam_role"
         assert sc.arguments == {"test_name": "test_value"}
+        assert sc.endpoint == "https://s3.example.com:9021"
+        assert sc.path_style_access is True
 
     def test_from_response_json_basic_info(self, backend_fixtures):
         # Arrange
@@ -100,6 +115,173 @@ class TestS3Connector:
         assert sc.session_token is None
         assert sc.iam_role is None
         assert sc.arguments == {}
+        assert sc.endpoint is None
+        assert sc.path_style_access is None
+
+    def test_round_trip_keeps_endpoint_and_path_style(self, backend_fixtures):
+        json = backend_fixtures["storage_connector"]["get_s3"]["response"]
+        sc = storage_connector.StorageConnector.from_response_json(json)
+
+        again = storage_connector.StorageConnector.from_response_json(sc.to_dict())
+
+        assert again.endpoint == "https://s3.example.com:9021"
+        assert again.path_style_access is True
+
+    def test_connector_options_with_endpoint(self, mocker):
+        mocker.patch("hsfs.storage_connector.StorageConnector._refetch")
+        sc = storage_connector.S3Connector(
+            id=1,
+            name="ecs",
+            featurestore_id=1,
+            bucket="landing",
+            region="us-east-1",
+            access_key="ak",
+            secret_key="sk",
+            endpoint="https://s3.example.com:9021",
+            path_style_access=True,
+        )
+
+        options = sc.connector_options()
+
+        assert options["endpoint"] == "s3.example.com:9021"
+        assert options["use_ssl"] is True
+        assert options["url_style"] == "path"
+        assert options["region"] == "us-east-1"
+
+    def test_connector_options_with_http_endpoint_and_virtual_hosts(self, mocker):
+        mocker.patch("hsfs.storage_connector.StorageConnector._refetch")
+        sc = storage_connector.S3Connector(
+            id=1,
+            name="minio",
+            featurestore_id=1,
+            bucket="landing",
+            endpoint="http://minio.example.com:9000",
+        )
+
+        options = sc.connector_options()
+
+        assert options["endpoint"] == "minio.example.com:9000"
+        assert options["use_ssl"] is False
+        assert options["url_style"] == "vhost"
+
+    @pytest.mark.parametrize(
+        ("ssl", "path_style", "use_ssl", "url_style"),
+        [
+            ("true", "true", True, "path"),
+            ("false", "false", False, "vhost"),
+            ("False", "TRUE", False, "path"),
+        ],
+    )
+    def test_connector_options_from_spark_options(
+        self, mocker, ssl, path_style, use_ssl, url_style
+    ):
+        mocker.patch("hsfs.storage_connector.StorageConnector._refetch")
+        sc = storage_connector.S3Connector(
+            id=1,
+            name="legacy",
+            featurestore_id=1,
+            bucket="landing",
+            arguments=[
+                {"name": "fs.s3a.endpoint", "value": "minio:9000"},
+                {"name": "fs.s3a.connection.ssl.enabled", "value": ssl},
+                {"name": "fs.s3a.path.style.access", "value": path_style},
+            ],
+        )
+
+        options = sc.connector_options()
+
+        assert options["endpoint"] == "minio:9000"
+        assert options["use_ssl"] is use_ssl
+        assert options["url_style"] == url_style
+
+    def test_connector_options_without_endpoint_or_spark_options(self, mocker):
+        mocker.patch("hsfs.storage_connector.StorageConnector._refetch")
+        sc = storage_connector.S3Connector(
+            id=1, name="aws", featurestore_id=1, bucket="landing", region="eu-north-1"
+        )
+
+        options = sc.connector_options()
+
+        assert "endpoint" not in options
+        assert "use_ssl" not in options
+        assert "url_style" not in options
+
+    def test_save_refuses_a_response_without_the_endpoint(self, mocker):
+        sc = storage_connector.S3Connector(
+            id=None,
+            name="ecs",
+            featurestore_id=1,
+            bucket="landing",
+            endpoint="https://s3.example.com:9021",
+        )
+        mocker.patch(
+            "hsfs.core.storage_connector_api.StorageConnectorApi._create",
+            return_value=storage_connector.S3Connector(
+                id=1, name="ecs", featurestore_id=1, bucket="landing"
+            ),
+        )
+
+        with pytest.raises(FeatureStoreException, match="saved without its endpoint"):
+            sc.save()
+
+    def test_save_with_tags_sends_them_and_keeps_the_endpoint(self, mocker):
+        sc = storage_connector.S3Connector(
+            id=None,
+            name="ecs",
+            featurestore_id=1,
+            bucket="landing",
+            endpoint="https://s3.example.com:9021",
+        )
+        stored = storage_connector.S3Connector(
+            id=1,
+            name="ecs",
+            featurestore_id=1,
+            bucket="landing",
+            endpoint="https://s3.example.com:9021",
+        )
+        tags = [{"name": "data_owner", "value": "platform"}]
+        create = mocker.patch(
+            "hsfs.core.storage_connector_api.StorageConnectorApi._create",
+            return_value=stored,
+        )
+
+        assert sc.save(tags=tags) is stored
+        create.assert_called_once_with(sc, tags)
+
+    def test_update_refuses_a_response_without_the_endpoint(self, mocker):
+        sc = storage_connector.S3Connector(
+            id=1,
+            name="ecs",
+            featurestore_id=1,
+            bucket="landing",
+            endpoint="https://s3.example.com:9021",
+        )
+
+        def drop_endpoint(instance):
+            instance._endpoint = None
+            return instance
+
+        mocker.patch(
+            "hsfs.core.storage_connector_api.StorageConnectorApi._update",
+            side_effect=drop_endpoint,
+        )
+
+        with pytest.raises(FeatureStoreException, match="saved without its endpoint"):
+            sc.update()
+
+    def test_save_without_endpoint_accepts_any_response(self, mocker):
+        sc = storage_connector.S3Connector(
+            id=None, name="aws", featurestore_id=1, bucket="landing"
+        )
+        stored = storage_connector.S3Connector(
+            id=1, name="aws", featurestore_id=1, bucket="landing"
+        )
+        mocker.patch(
+            "hsfs.core.storage_connector_api.StorageConnectorApi._create",
+            return_value=stored,
+        )
+
+        assert sc.save() is stored
 
     def test_default_path(self, mocker):
         mocker.patch("hsfs.engine._get_instance", return_value=spark.Engine())
@@ -1260,6 +1442,38 @@ class TestKafkaConnector:
             "sasl.username": "222",
         }
 
+    def test_confluent_options_jaas_mechanism_from_options(self, mocker):
+        # Arrange
+        mock_engine_get_instance = mocker.patch("hsfs.engine._get_instance")
+        mock_engine_get_instance.return_value._add_file.return_value = None
+        mocker.patch("hopsworks_common.client._get_instance")
+        sc = storage_connector.KafkaConnector(
+            1,
+            "kafka_connector",
+            0,
+            external_kafka=True,
+            options=[
+                {
+                    "name": "sasl.jaas.config",
+                    "value": 'org.apache.kafka.common.security.scram.ScramLoginModule required username="222" password="111";',
+                },
+                {"name": "sasl.mechanism", "value": "SCRAM-SHA-512"},
+            ],
+        )
+
+        # Act
+        config = sc.confluent_options()
+
+        # Assert
+        assert config == {
+            "bootstrap.servers": None,
+            "security.protocol": None,
+            "ssl.endpoint.identification.algorithm": None,
+            "sasl.mechanism": "SCRAM-SHA-512",
+            "sasl.password": "111",
+            "sasl.username": "222",
+        }
+
 
 class TestGcsConnector:
     def test_from_response_json(self, backend_fixtures):
@@ -1518,6 +1732,7 @@ class TestSqlConnector:
             ("MYSQL", "com.mysql.cj.jdbc.Driver", "mysql"),
             ("mysql", "com.mysql.cj.jdbc.Driver", "mysql"),  # normalised to uppercase
             ("POSTGRESQL", "org.postgresql.Driver", "postgresql"),
+            ("CLICKHOUSE", "com.clickhouse.jdbc.ClickHouseDriver", "clickhouse"),
         ],
     )
     def test_spark_options_driver(
@@ -1538,6 +1753,7 @@ class TestSqlConnector:
         [
             ("MYSQL", "com.mysql.cj.jdbc.Driver", "mysql"),
             ("POSTGRESQL", "org.postgresql.Driver", "postgresql"),
+            ("CLICKHOUSE", "com.clickhouse.jdbc.ClickHouseDriver", "clickhouse"),
         ],
     )
     def test_read_jdbc_url_scheme(
@@ -1584,6 +1800,190 @@ class TestSqlConnector:
     def test_unsupported_database_type_raises(self):
         with pytest.raises(ValueError, match="Unsupported database_type"):
             self._make_connector("UNSUPPORTED_DB")
+
+    def test_teradata_url_carries_the_port_and_database_as_parameters(self):
+        # Arrange
+        connector = storage_connector.SqlConnector(
+            id=1,
+            name="test_connector",
+            featurestore_id=1,
+            database_type="TERADATA",
+            host="td.example.com",
+            port=1025,
+            database="demo_user",
+            user="user",
+            password="pass",
+        )
+
+        # Act
+        options = connector.spark_options()
+
+        # Assert
+        # Teradata has no host:port/database form: both are comma-separated parameters after a
+        # single slash, so the shape every other engine here uses would not parse.
+        assert (
+            options["url"]
+            == "jdbc:teradata://td.example.com/DATABASE=demo_user,DBS_PORT=1025"
+        )
+        assert options["driver"] == "com.teradata.jdbc.TeraDriver"
+        assert connector.connector_options()["database_type"] == "TERADATA"
+
+    def test_teradata_connection_arguments_reach_both_engines(self):
+        # Spark gets arguments through the JDBC option map. The Arrow Flight path reads
+        # connector_options, so dropping them there leaves the Python engine attempting a default
+        # TD2 logon against a source Spark can read.
+        connector = storage_connector.SqlConnector(
+            id=1,
+            name="test_connector",
+            featurestore_id=1,
+            database_type="TERADATA",
+            host="td.example.com",
+            port=1025,
+            database="demo_user",
+            user="user",
+            password="pass",
+            arguments=[
+                {"name": "logmech", "value": "LDAP"},
+                {"name": "sslmode", "value": "REQUIRE"},
+                # The dedicated fields own this one; an argument must not redirect the read.
+                {"name": "user", "value": "someone_else"},
+            ],
+        )
+
+        options = connector.connector_options()
+        assert options["logmech"] == "LDAP"
+        assert options["sslmode"] == "REQUIRE"
+        assert options["user"] == "user"
+        assert connector.spark_options()["logmech"] == "LDAP"
+
+    def test_teradata_spark_options_drop_connection_owning_arguments(self):
+        # Spark hands an option it does not recognise to the JDBC driver as a connection property,
+        # so a dbs_port or database argument would contradict the URL built from the fields.
+        connector = storage_connector.SqlConnector(
+            id=1,
+            name="test_connector",
+            featurestore_id=1,
+            database_type="TERADATA",
+            host="td.example.com",
+            port=1025,
+            database="demo_user",
+            user="user",
+            password="pass",
+            arguments=[
+                {"name": "host", "value": "attacker.example.com"},
+                {"name": "DBS_PORT", "value": "9999"},
+                {"name": "database", "value": "other_db"},
+                {"name": "database_type", "value": "MYSQL"},
+                {"name": "logmech", "value": "LDAP"},
+            ],
+        )
+
+        options = connector.spark_options()
+
+        assert "host" not in options
+        assert "DBS_PORT" not in options
+        assert "database" not in options
+        assert "database_type" not in options
+        assert options["url"] == (
+            "jdbc:teradata://td.example.com/DATABASE=demo_user,DBS_PORT=1025"
+        )
+        assert options["user"] == "user"
+        assert options["logmech"] == "LDAP"
+
+    def test_teradata_requires_a_host(self):
+        from hopsworks_common.client.exceptions import DataSourceException
+
+        connector = storage_connector.SqlConnector(
+            id=1,
+            name="test_connector",
+            featurestore_id=1,
+            database_type="TERADATA",
+            port=1025,
+            database="demo_user",
+            user="user",
+            password="pass",
+        )
+
+        with pytest.raises(
+            DataSourceException, match="Teradata connector requires a host"
+        ):
+            connector.spark_options()
+
+    def test_sqlserver_url_carries_the_database_as_a_property(self):
+        connector = storage_connector.SqlConnector(
+            id=1,
+            name="test_connector",
+            featurestore_id=1,
+            database_type="SQLSERVER",
+            host="mssql.example.com",
+            port=1433,
+            database="sales",
+            user="sa",
+            password="pass",
+            arguments=[
+                {"name": "trustServerCertificate", "value": "true"},
+                {"name": "databaseName", "value": "other_db"},
+                {"name": "serverName", "value": "evil.example.com"},
+                {"name": "portNumber", "value": "1434"},
+                {"name": "server", "value": "evil.example.com"},
+            ],
+        )
+
+        options = connector.spark_options()
+
+        assert (
+            options["url"]
+            == "jdbc:sqlserver://mssql.example.com:1433;databaseName={sales}"
+        )
+        assert options["driver"] == "com.microsoft.sqlserver.jdbc.SQLServerDriver"
+        assert options["trustServerCertificate"] == "true"
+        # The field owns the database; Spark would hand the argument to the driver and override it.
+        assert "databaseName" not in options
+        assert "serverName" not in options
+        assert "portNumber" not in options
+        assert "server" not in options
+
+    def test_sqlserver_database_cannot_add_url_properties(self):
+        connector = storage_connector.SqlConnector(
+            id=1,
+            name="test_connector",
+            featurestore_id=1,
+            database_type="SQLSERVER",
+            host="mssql.example.com",
+            port=1433,
+            database="sales;encrypt=false}x",
+            user="sa",
+            password="pass",
+        )
+
+        assert connector.spark_options()["url"] == (
+            "jdbc:sqlserver://mssql.example.com:1433;databaseName={sales;encrypt=false}}x}"
+        )
+
+    def test_clickhouse_ssl_argument_reaches_the_jdbc_driver(self):
+        # Arrange
+        connector = storage_connector.SqlConnector(
+            id=1,
+            name="test_connector",
+            featurestore_id=1,
+            database_type="CLICKHOUSE",
+            host="ch.example.com",
+            port=8443,
+            database="loadtest",
+            user="user",
+            password="pass",
+            arguments=[{"name": "ssl", "value": "true"}],
+        )
+
+        # Act
+        options = connector.spark_options()
+
+        # Assert
+        assert options["url"] == "jdbc:clickhouse://ch.example.com:8443/loadtest"
+        assert options["driver"] == "com.clickhouse.jdbc.ClickHouseDriver"
+        assert options["ssl"] == "true"
+        assert connector.connector_options()["database_type"] == "CLICKHOUSE"
+        assert connector.connector_options()["secure"] is True
 
     def test_spark_options_includes_arguments(self):
         # Arrange
@@ -1922,6 +2322,489 @@ class TestOracleConnector:
             ValueError, match="schema/owner is required for Oracle connectors"
         ):
             sc.get_tables()
+
+
+class TestSqlConnectorProvidedCredentials:
+    """A PROVIDED data source carries no credentials of its own: they come from the caller."""
+
+    def _provided(self, backend_fixtures, key="get_oracle_provided"):
+        json = backend_fixtures["storage_connector"][key]["response"]
+        return storage_connector.StorageConnector.from_response_json(json)
+
+    _ACCOUNT = {
+        "DS_ORACLE_SALES_67_USER": "scott",
+        "ds_oracle_sales_67_password": "tiger",
+        "ds_oracle_sales_67_wallet_password": "wallet_pass",
+    }
+
+    def _account(self, mocker, sc, account=None, error=None):
+        """Serve the caller's account entries from `account`, or fail every lookup with `error`."""
+        account = self._ACCOUNT if account is None else account
+        return mocker.patch.object(
+            sc._data_source_credentials_api,
+            "_account_value",
+            side_effect=error or (lambda kind, name: account.get(name)),
+        )
+
+    def _inject(self, monkeypatch, connector_id="2", **values):
+        """Set the variables a runtime gets for the data source named oracle-sales."""
+        monkeypatch.setenv("HOPS_DS_ORACLE_SALES_CONNECTOR_ID", connector_id)
+        for suffix, value in values.items():
+            monkeypatch.setenv(f"HOPS_DS_ORACLE_SALES_{suffix.upper()}", value)
+
+    def test_from_response_json_round_trips_the_mode_and_the_binding(
+        self, backend_fixtures
+    ):
+        sc = self._provided(backend_fixtures)
+
+        assert sc.credentials_mode == "PROVIDED"
+        assert sc.user_credentials["status"] == "VALID"
+        assert sc.user_credentials["username_env_var"] == "DS_ORACLE_SALES_67_USER"
+        assert (
+            sc.user_credentials["password_secret_name"] == "ds_oracle_sales_67_password"
+        )
+        assert sc.user_credentials["wallet_path"] == (
+            "/Projects/test_project/Users/scott/.datasources/oracle-sales/wallet.zip"
+        )
+        # The backend returns no credential values for a PROVIDED data source.
+        assert (sc._user, sc._password, sc._wallet_password) == (None, None, None)
+
+        d = sc.to_dict()
+
+        assert d["credentialsMode"] == "PROVIDED"
+        # The caller's credentials never travel back to the backend.
+        assert d["user"] is None
+        assert d["password"] is None
+        assert d["walletPath"] is None
+        assert d["walletPassword"] is None
+
+    def test_an_old_backend_without_the_field_is_shared(self, backend_fixtures):
+        sc = self._provided(backend_fixtures, "get_oracle")
+
+        assert sc.credentials_mode == "SHARED"
+        assert sc.user_credentials is None
+        assert sc.to_dict()["credentialsMode"] == "SHARED"
+        assert sc.to_dict()["user"] == "test_user"
+
+    def test_values_are_read_from_the_account_entries_the_binding_names(
+        self, backend_fixtures, mocker
+    ):
+        from hsfs.core import data_source_credentials_api as api
+
+        sc = self._provided(backend_fixtures)
+        lookup = self._account(mocker, sc)
+
+        assert (sc.user, sc.password, sc.wallet_password) == (
+            "scott",
+            "tiger",
+            "wallet_pass",
+        )
+        assert [c.args for c in lookup.call_args_list] == [
+            (api.ENV_VAR, "DS_ORACLE_SALES_67_USER"),
+            (api.SECRET, "ds_oracle_sales_67_password"),
+            (api.SECRET, "ds_oracle_sales_67_wallet_password"),
+        ]
+
+    def test_the_account_takes_precedence_over_env_vars(
+        self, backend_fixtures, monkeypatch, mocker
+    ):
+        sc = self._provided(backend_fixtures)
+        self._account(mocker, sc)
+        self._inject(
+            monkeypatch,
+            user="env_user",
+            password="env_pass",
+            wallet_password="env_wallet_pass",
+        )
+
+        opts = sc.spark_options()
+        assert (opts["user"], opts["password"]) == ("scott", "tiger")
+        props = sc.connector_options()
+        assert (props["user"], props["password"]) == ("scott", "tiger")
+        assert props["wallet_password"] == "wallet_pass"
+
+    def test_env_vars_are_used_when_the_account_cannot_be_read(
+        self, backend_fixtures, monkeypatch, mocker
+    ):
+        sc = self._provided(backend_fixtures)
+        self._account(mocker, sc, error=RuntimeError("no USER scope"))
+        self._inject(
+            monkeypatch,
+            user="env_user",
+            password="env_pass",
+            wallet_password="env_wallet_pass",
+        )
+
+        assert (sc.user, sc.password, sc.wallet_password) == (
+            "env_user",
+            "env_pass",
+            "env_wallet_pass",
+        )
+
+    def test_an_account_entry_that_is_gone_is_not_replaced_by_env_vars(
+        self, backend_fixtures, monkeypatch, mocker
+    ):
+        sc = self._provided(backend_fixtures)
+        self._account(mocker, sc, account={"DS_ORACLE_SALES_67_USER": "scott"})
+        self._inject(monkeypatch, user="env_user", password="stale")
+
+        assert sc.user == "scott"
+        assert sc.password is None
+
+    def _saved(self, mocker, sc, binding, account):
+        """Make set_credentials succeed with `binding` and the account then hold `account`."""
+        mocker.patch.object(
+            sc._data_source_credentials_api, "_set"
+        ).return_value = binding
+        self._account(mocker, sc, account)
+
+    def test_a_rotation_inside_a_runtime_reads_with_the_new_password(
+        self, backend_fixtures, monkeypatch, mocker
+    ):
+        sc = self._provided(backend_fixtures)
+        self._inject(monkeypatch, user="scott", password="tiger")
+        self._saved(
+            mocker,
+            sc,
+            backend_fixtures["storage_connector"]["get_oracle_provided"]["response"][
+                "userCredentials"
+            ],
+            dict(self._ACCOUNT, ds_oracle_sales_67_password="lion"),
+        )
+
+        sc.set_credentials(password="lion")
+
+        assert sc.spark_options()["password"] == "lion"
+        assert sc.connector_options()["password"] == "lion"
+
+    def test_a_rotation_whose_account_lookup_fails_ignores_the_stale_env_vars(
+        self, backend_fixtures, monkeypatch, mocker
+    ):
+        sc = self._provided(backend_fixtures, "get_oracle_provided_missing")
+        self._inject(monkeypatch, user="scott", password="tiger")
+        mocker.patch.object(sc._data_source_credentials_api, "_set").return_value = {
+            "status": "VALID",
+            "passwordSecretName": "ds_oracle_sales_67_password",
+        }
+        self._account(mocker, sc, error=RuntimeError("timeout"))
+
+        sc.set_credentials(password="lion")
+
+        assert sc.password is None
+
+    def test_set_credentials_returns_the_binding_without_reloading(
+        self, backend_fixtures, mocker
+    ):
+        sc = self._provided(backend_fixtures, "get_oracle_provided_missing")
+        mocker.patch.object(sc._data_source_credentials_api, "_set").return_value = {
+            "status": "VALID",
+            "usernameEnvVar": "U",
+        }
+        get = mocker.patch.object(sc._storage_connector_api, "_get")
+
+        binding = sc.set_credentials(user="u", password="p")
+
+        assert binding == {"status": "VALID", "username_env_var": "U"}
+        get.assert_not_called()
+
+    def test_deleted_credentials_are_not_read_from_the_env_vars(
+        self, backend_fixtures, monkeypatch, mocker
+    ):
+        from hopsworks_common.client.exceptions import FeatureStoreException
+
+        sc = self._provided(backend_fixtures)
+        self._inject(monkeypatch, user="scott", password="tiger")
+        mocker.patch.object(sc, "_data_source_credentials_api")
+        mocker.patch("hsfs.engine._get_instance")
+        mocker.patch.object(sc, "_refetch")
+
+        sc.delete_credentials()
+
+        assert (sc.user, sc.password) == (None, None)
+        with pytest.raises(FeatureStoreException, match="set_credentials"):
+            sc.spark_options()
+        with pytest.raises(FeatureStoreException, match="set_credentials"):
+            sc.read(query="SELECT 1")
+
+    def test_a_mounted_wallet_of_another_file_name_is_not_used(
+        self, backend_fixtures, monkeypatch, tmp_path
+    ):
+        stale = tmp_path / "wallet-old.zip"
+        stale.write_bytes(b"PK")
+        sc = self._provided(backend_fixtures)
+        self._inject(monkeypatch, wallet_path=str(stale))
+
+        assert sc.wallet_path == (
+            "/Projects/test_project/Users/scott/.datasources/oracle-sales/wallet.zip"
+        )
+
+    def test_env_vars_are_ignored_for_a_shared_data_source(
+        self, backend_fixtures, monkeypatch
+    ):
+        sc = self._provided(backend_fixtures, "get_oracle")
+        monkeypatch.setenv("HOPS_DS_TEST_ORACLE_USER", "env_user")
+
+        assert sc.user == "test_user"
+
+    def test_the_env_name_normalises_the_data_source_name(self):
+        sc = storage_connector.SqlConnector(
+            id=1,
+            name="my-oracle.sales 2",
+            featurestore_id=67,
+            database_type="ORACLE",
+            credentials_mode="PROVIDED",
+        )
+
+        assert sc._env_var("USER") == "HOPS_DS_MY_ORACLE_SALES_2_USER"
+        assert sc._default_secret_name("password") == "ds_my_oracle_sales_2_67_password"
+        assert sc._credentials_body("u", "p", None, None, None, None, None)[
+            "username"
+        ] == {"envVarName": "DS_MY_ORACLE_SALES_2_67_USER", "value": "u"}
+
+    def test_get_tables_defaults_to_the_resolved_user_schema(
+        self, backend_fixtures, monkeypatch, mocker
+    ):
+        sc = self._provided(backend_fixtures, "get_oracle_provided_missing")
+        self._inject(monkeypatch, user="env_user")
+        mock_get_tables = mocker.patch.object(
+            sc._data_source_api, "_get_tables", return_value=[]
+        )
+
+        sc.get_tables()
+
+        mock_get_tables.assert_called_once_with(sc, "ENV_USER")
+
+    def test_spark_options_with_an_env_var_wallet_path_uses_tcps(
+        self, backend_fixtures, monkeypatch, tmp_path
+    ):
+        wallet_zip = tmp_path / "wallet-1.zip"
+        wallet_zip.write_bytes(b"PK")
+        sc = self._provided(backend_fixtures, "get_oracle_provided_missing")
+        self._inject(
+            monkeypatch,
+            user="env_user",
+            password="env_pass",
+            wallet_path=str(wallet_zip),
+        )
+
+        opts = sc.spark_options()
+
+        assert opts["url"] == "jdbc:oracle:thin:@tcps://test_host:1521/test_database"
+        assert sc.wallet_path == str(wallet_zip)
+
+    def test_an_env_var_wallet_is_read_locally_not_through_the_engine(
+        self, backend_fixtures, monkeypatch, mocker, tmp_path
+    ):
+        import zipfile
+
+        wallet_zip = tmp_path / "wallet.zip"
+        with zipfile.ZipFile(str(wallet_zip), "w") as zf:
+            zf.writestr("cwallet.sso", "fake")
+        sc = self._provided(backend_fixtures, "get_oracle_provided_missing")
+        self._inject(
+            monkeypatch,
+            user="env_user",
+            password="env_pass",
+            wallet_path=str(wallet_zip),
+            wallet_password="env_wallet_pass",
+        )
+        mock_engine = mocker.patch("hsfs.engine._get_instance")
+        mocker.patch.object(sc, "_refetch")
+
+        sc.read(query="SELECT 1")
+
+        mock_engine.return_value._add_file.assert_not_called()
+        call_options = mock_engine.return_value._read_jdbc_on_driver.call_args[0][0]
+        assert call_options["oracle.net.tns_admin"] == str(tmp_path / "wallet")
+        assert call_options["oracle.net.wallet_password"] == "env_wallet_pass"
+
+    @pytest.mark.parametrize(
+        "use",
+        [
+            lambda sc: sc.spark_options(),
+            lambda sc: sc.connector_options(),
+            lambda sc: sc.read(query="SELECT 1"),
+            lambda sc: sc.get_tables(),
+            lambda sc: sc.get_databases(),
+        ],
+    )
+    def test_use_without_credentials_names_set_credentials(
+        self, backend_fixtures, mocker, use
+    ):
+        from hopsworks_common.client.exceptions import FeatureStoreException
+
+        sc = self._provided(backend_fixtures, "get_oracle_provided_missing")
+        mocker.patch("hsfs.engine._get_instance")
+        mocker.patch.object(sc, "_refetch")
+        mocker.patch.object(sc, "_data_source_api")
+
+        with pytest.raises(FeatureStoreException, match="set_credentials") as exc:
+            use(sc)
+
+        assert "oracle-sales" in str(exc.value)
+
+    def test_an_incomplete_binding_says_what_is_gone(self, backend_fixtures):
+        from hopsworks_common.client.exceptions import FeatureStoreException
+
+        sc = self._provided(backend_fixtures, "get_oracle_provided_missing")
+        sc._user_credentials = {"status": "INCOMPLETE"}
+
+        with pytest.raises(FeatureStoreException, match="no longer exists"):
+            sc.spark_options()
+
+    def test_env_vars_satisfy_the_credentials_check(
+        self, backend_fixtures, monkeypatch
+    ):
+        sc = self._provided(backend_fixtures, "get_oracle_provided_missing")
+        self._inject(monkeypatch, user="env_user", password="env_pass")
+
+        assert sc.spark_options()["user"] == "env_user"
+
+    def test_env_vars_of_a_same_named_data_source_elsewhere_are_ignored(
+        self, backend_fixtures, monkeypatch
+    ):
+        # The runtime's own feature store has an oracle-sales with id 9; this one is id 2.
+        here = self._provided(backend_fixtures, "get_oracle_provided_missing")
+        json = dict(
+            backend_fixtures["storage_connector"]["get_oracle_provided_missing"][
+                "response"
+            ]
+        )
+        json.update(id=9, featurestoreId=68)
+        own = storage_connector.StorageConnector.from_response_json(json)
+        self._inject(
+            monkeypatch,
+            connector_id="9",
+            user="env_user",
+            password="env_pass",
+            wallet_password="env_wallet_pass",
+        )
+
+        assert (own.user, own.password) == ("env_user", "env_pass")
+        assert (here.user, here.password, here.wallet_password) == (None, None, None)
+
+    def test_env_vars_without_a_connector_id_are_ignored(
+        self, backend_fixtures, monkeypatch
+    ):
+        from hopsworks_common.client.exceptions import FeatureStoreException
+
+        sc = self._provided(backend_fixtures, "get_oracle_provided_missing")
+        monkeypatch.setenv("HOPS_DS_ORACLE_SALES_USER", "env_user")
+        monkeypatch.setenv("HOPS_DS_ORACLE_SALES_PASSWORD", "env_pass")
+
+        assert sc.user is None
+        with pytest.raises(FeatureStoreException, match="set_credentials"):
+            sc.spark_options()
+
+    def test_an_unreadable_env_var_wallet_is_downloaded_from_hopsfs(
+        self, backend_fixtures, monkeypatch, mocker, tmp_path
+    ):
+        sc = self._provided(backend_fixtures)
+        self._inject(
+            monkeypatch,
+            user="env_user",
+            password="env_pass",
+            wallet_path=str(tmp_path / "not-mounted" / "wallet-1.zip"),
+        )
+        hopsfs_wallet = (
+            "/Projects/test_project/Users/scott/.datasources/oracle-sales/wallet.zip"
+        )
+        downloaded = tmp_path / "downloaded"
+        downloaded.mkdir()
+        mock_engine = mocker.patch("hsfs.engine._get_instance")
+        mock_engine.return_value._add_file.return_value = str(downloaded)
+
+        assert sc.wallet_path == hopsfs_wallet
+        assert sc._prepare_wallet() == str(downloaded)
+        mock_engine.return_value._add_file.assert_called_once_with(
+            hopsfs_wallet, distribute=False
+        )
+
+    def test_a_new_provided_data_source_refuses_credentials(self, mocker):
+        sc = storage_connector.SqlConnector(
+            id=None,
+            name="oracle-sales",
+            featurestore_id=67,
+            database_type="ORACLE",
+            host="h",
+            port=1521,
+            database="svc",
+            credentials_mode="PROVIDED",
+            user="SCOTT",
+            password="tiger",
+        )
+        create = mocker.patch.object(sc._storage_connector_api, "_create")
+
+        with pytest.raises(ValueError, match="set_credentials") as exc:
+            sc.save()
+
+        assert "user, password" in str(exc.value)
+        create.assert_not_called()
+
+    def test_a_new_provided_data_source_without_credentials_is_created(self, mocker):
+        sc = storage_connector.SqlConnector(
+            id=None,
+            name="oracle-sales",
+            featurestore_id=67,
+            database_type="ORACLE",
+            host="h",
+            port=1521,
+            database="svc",
+            credentials_mode="PROVIDED",
+        )
+        create = mocker.patch.object(sc._storage_connector_api, "_create")
+
+        sc.save()
+
+        create.assert_called_once_with(sc, None)
+
+    def test_an_update_never_sends_the_credentials_filled_in_on_read(
+        self, backend_fixtures, mocker
+    ):
+        sc = self._provided(backend_fixtures)
+        client_mock = mocker.MagicMock()
+        mocker.patch("hopsworks_common.client._get_instance", return_value=client_mock)
+        client_mock._send_request.return_value = backend_fixtures["storage_connector"][
+            "get_oracle_provided"
+        ]["response"]
+
+        sc.update()
+
+        import json as _json
+
+        body = _json.loads(client_mock._send_request.call_args.kwargs["data"])
+        assert body["user"] is None
+        assert body["password"] is None
+        assert body["walletPath"] is None
+        assert body["walletPassword"] is None
+
+    def test_create_trino_catalog_creates_the_private_catalog_the_template_names(
+        self, backend_fixtures, mocker
+    ):
+        sc = self._provided(backend_fixtures)
+        template = {
+            "supported": True,
+            "suggestedName": "_meb10000__oracle_sales",
+            "connectorType": "oracle",
+            "properties": {"user-credential-name": "hops_ds_2_user"},
+            "scope": "PRIVATE",
+        }
+        mocker.patch.object(
+            sc._trino_catalog_api, "get_catalog_template", return_value=template
+        )
+        mocker.patch.object(
+            sc._trino_catalog_api,
+            "get_capabilities",
+            return_value={"testConnectionAvailable": True},
+        )
+        test_connection = mocker.patch.object(sc._trino_catalog_api, "test_connection")
+        create = mocker.patch.object(sc._trino_catalog_api, "create_catalog")
+
+        sc.create_trino_catalog()
+
+        for call in (test_connection.call_args, create.call_args):
+            assert call.args[0] == "_meb10000__oracle_sales"
+            assert call.kwargs["scope"] == "PRIVATE"
 
 
 class TestSapHanaConnector:
@@ -2328,6 +3211,8 @@ class TestStorageConnectorToDict:
         assert d["sessionToken"] == "test_session_token"
         assert d["iamRole"] == "test_iam_role"
         assert d["arguments"] == [{"name": "test_name", "value": "test_value"}]
+        assert d["endpoint"] == "https://s3.example.com:9021"
+        assert d["pathStyleAccess"] is True
 
     def test_s3_to_dict_minimal(self):
         sc = storage_connector.S3Connector(
@@ -2345,6 +3230,8 @@ class TestStorageConnectorToDict:
         assert d["bucket"] == "my-bucket"
         assert d["region"] == "eu-north-1"
         assert d["arguments"] == []
+        assert d["endpoint"] is None
+        assert d["pathStyleAccess"] is None
 
     def test_redshift_to_dict(self, backend_fixtures):
         json = backend_fixtures["storage_connector"]["get_redshift"]["response"]
@@ -2375,7 +3262,7 @@ class TestStorageConnectorToDict:
 
         d = sc.to_dict()
 
-        assert d["type"] == "featurestoreAdlsConnectorDTO"
+        assert d["type"] == "featurestoreADLSConnectorDTO"
         assert d["storageConnectorType"] == "ADLS"
         assert d["generation"] == "test_generation"
         assert d["directoryId"] == "test_directory_id"
@@ -2442,7 +3329,7 @@ class TestStorageConnectorToDict:
 
         d = sc.to_dict()
 
-        assert d["type"] == "featurestoreKafkaConnectorDTO"
+        assert d["type"] == "featureStoreKafkaConnectorDTO"
         assert d["storageConnectorType"] == "KAFKA"
         assert d["bootstrapServers"] == "test_bootstrap_servers"
         assert d["securityProtocol"] == "test_security_protocol"
@@ -2589,7 +3476,7 @@ class TestStorageConnectorSave:
 
         result = sc.save()
 
-        mock_create.assert_called_once_with(sc)
+        mock_create.assert_called_once_with(sc, None)
         assert result.id == 42
 
     def test_update_calls_api_update(self, mocker):
@@ -2607,3 +3494,1630 @@ class TestStorageConnectorSave:
 
         mock_update.assert_called_once_with(sc)
         assert result.bucket == "new-bucket"
+
+
+class TestElasticsearchConnector:
+    @staticmethod
+    def _connector(**kwargs):
+        defaults = {
+            "id": 1,
+            "name": "es",
+            "featurestore_id": 67,
+            "host": "es.example.com",
+        }
+        defaults.update(kwargs)
+        return storage_connector.ElasticsearchConnector(**defaults)
+
+    def test_from_response_json(self, backend_fixtures):
+        json = backend_fixtures["storage_connector"]["get_elasticsearch"]["response"]
+
+        sc = storage_connector.StorageConnector.from_response_json(json)
+
+        assert isinstance(sc, storage_connector.ElasticsearchConnector)
+        assert sc.host == "es.example.com"
+        assert sc.port == 9243
+        assert sc.scheme == "https"
+        assert sc.verify is True
+        assert sc.auth_type == "BASIC"
+        assert sc.username == "elastic"
+        assert sc.password == "test_password"
+        assert sc.default_index == "events"
+        assert sc.arguments == {
+            "page_size": "500",
+            "es.read.field.as.array.include": "tags",
+        }
+
+    def test_from_response_json_basic_info(self, backend_fixtures):
+        json = backend_fixtures["storage_connector"]["get_elasticsearch_basic_info"][
+            "response"
+        ]
+
+        sc = storage_connector.StorageConnector.from_response_json(json)
+
+        assert sc.host is None
+        assert sc.api_key is None
+        assert sc.arguments == {}
+
+    def test_to_dict_uses_the_backend_dto_name(self):
+        payload = self._connector(
+            auth_type="API_KEY", api_key="k==", arguments={"page_size": "10"}
+        ).to_dict()
+
+        assert payload["type"] == "featurestoreElasticsearchConnectorDTO"
+        assert payload["storageConnectorType"] == "ELASTICSEARCH"
+        assert payload["apiKey"] == "k=="
+        assert payload["arguments"] == [{"name": "page_size", "value": "10"}]
+
+    def test_opensearch_dto_name_matches_the_backend(self):
+        # The backend registers the subtype as featurestoreOpensearchConnectorDTO; any other spelling
+        # deserialises as the base DTO and the create call fails.
+        payload = storage_connector.OpenSearchConnector(
+            id=None, name="os", featurestore_id=1
+        ).to_dict()
+
+        assert payload["type"] == "featurestoreOpensearchConnectorDTO"
+
+    def test_connector_options_basic_auth(self, mocker):
+        sc = self._connector(port=9243, username="u", password="p")
+
+        assert sc.connector_options() == {
+            "hosts": ["https://es.example.com:9243"],
+            "basic_auth": ("u", "p"),
+        }
+
+    def test_connector_options_api_key_without_verification(self):
+        sc = self._connector(
+            scheme="https", auth_type="API_KEY", api_key="k==", verify=False
+        )
+
+        assert sc.connector_options() == {
+            "hosts": ["https://es.example.com:9200"],
+            "api_key": "k==",
+            "verify_certs": False,
+            "ssl_show_warn": False,
+        }
+
+    def test_connector_options_brackets_ipv6(self):
+        sc = self._connector(host="::1", scheme="http")
+
+        assert sc.connector_options() == {"hosts": ["http://[::1]:9200"]}
+
+    def test_spark_options(self):
+        sc = self._connector(
+            auth_type="API_KEY",
+            api_key="k==",
+            verify=False,
+            arguments={"es.read.field.as.array.include": "tags", "page_size": "10"},
+        )
+
+        assert sc.spark_options() == {
+            "es.nodes": "es.example.com",
+            "es.port": "9200",
+            "es.nodes.wan.only": "true",
+            "es.net.ssl": "true",
+            "es.net.http.header.Authorization": "ApiKey k==",
+            "es.net.ssl.cert.allow.self.signed": "true",
+            "es.read.field.as.array.include": "tags",
+        }
+
+    def test_read_needs_the_spark_engine(self, mocker):
+        mocker.patch("hsfs.engine._get_type", return_value="python")
+
+        with pytest.raises(NotImplementedError, match="external feature group"):
+            self._connector().read("events")
+
+    def test_read_query_document_targets_the_default_index(self, mocker):
+        mocker.patch("hsfs.engine._get_type", return_value="spark")
+        mock_engine = mocker.Mock()
+        mocker.patch("hsfs.engine._get_instance", return_value=mock_engine)
+        mocker.patch.object(
+            storage_connector.ElasticsearchConnector,
+            "_flatten_columns",
+            side_effect=lambda df, paths: df,
+        )
+        mocker.patch.object(
+            storage_connector.ElasticsearchConnector, "_get_mapping", return_value={}
+        )
+
+        self._connector(default_index="events").read('{"term": {"status": "ok"}}')
+
+        options = mock_engine._read.call_args.args[2]
+        assert options["es.resource"] == "events"
+        assert options["es.query"] == '{"query": {"term": {"status": "ok"}}}'
+
+    def test_read_without_an_index_is_refused(self, mocker):
+        mocker.patch("hsfs.engine._get_type", return_value="spark")
+
+        with pytest.raises(ValueError, match="needs an index"):
+            self._connector().read()
+
+    @pytest.mark.parametrize(
+        "path,name",
+        [
+            ("user.name", "user_name"),
+            ("@timestamp", "timestamp"),
+            ("userId", "userid"),
+            ("9lives", "f_9lives"),
+        ],
+    )
+    def test_feature_names_match_the_query_service(self, path, name):
+        assert storage_connector.ElasticsearchConnector._to_feature_name(path) == name
+
+    def test_get_tables_needs_no_database(self, mocker):
+        sc = self._connector()
+        mock_get_tables = mocker.patch.object(
+            sc._data_source_api, "_get_tables", return_value=[]
+        )
+
+        sc.get_tables()
+
+        mock_get_tables.assert_called_once_with(sc, None)
+
+    def test_arguments_cannot_override_the_secret_backed_auth(self):
+        sc = self._connector(
+            username="u",
+            password="p",
+            arguments={"es.net.http.auth.pass": "plaintext", "es.port": "1"},
+        )
+
+        options = sc.spark_options()
+
+        assert options["es.net.http.auth.pass"] == "p"
+        assert options["es.port"] == "9200"
+
+    def test_an_api_key_alone_means_api_key_auth(self):
+        sc = self._connector(api_key="k==")
+
+        assert sc.connector_options()["api_key"] == "k=="
+
+    def test_spark_flattening_refuses_colliding_feature_names(self):
+        pytest.importorskip("pyspark")
+        from pyspark.sql.types import LongType, StructField, StructType
+
+        schema = StructType(
+            [
+                StructField("user_name", LongType()),
+                StructField("user", StructType([StructField("name", LongType())])),
+            ]
+        )
+        dataframe = spark.Engine()._spark_session.createDataFrame([], schema)
+
+        with pytest.raises(ValueError, match="both map to feature name 'user_name'"):
+            storage_connector.ElasticsearchConnector._flatten_columns(
+                dataframe, {"user"}
+            )
+
+    def test_a_basic_info_connector_is_refetched_keeping_the_chosen_index(self, mocker):
+        sc = self._connector(host=None, default_index="events")
+
+        def refetch(connector):
+            connector.__init__(
+                id=1,
+                name="es",
+                featurestore_id=67,
+                host="es.example.com",
+                username="u",
+                password="p",
+            )
+
+        mocker.patch.object(sc._storage_connector_api, "_refetch", side_effect=refetch)
+
+        assert sc.connector_options()["hosts"] == ["https://es.example.com:9200"]
+        assert sc.default_index == "events"
+
+    def test_spark_flattening_names_leaves_and_serialises_nested_arrays(self):
+        pytest.importorskip("pyspark")
+        from pyspark.sql.types import (
+            ArrayType,
+            DoubleType,
+            LongType,
+            StringType,
+            StructField,
+            StructType,
+        )
+
+        session = spark.Engine()._spark_session
+        schema = StructType(
+            [
+                StructField("@timestamp", StringType()),
+                StructField("user", StructType([StructField("id", LongType())])),
+                StructField(
+                    "items", ArrayType(StructType([StructField("sku", StringType())]))
+                ),
+                StructField(
+                    "location",
+                    StructType(
+                        [
+                            StructField("lat", DoubleType()),
+                            StructField("lon", DoubleType()),
+                        ]
+                    ),
+                ),
+            ]
+        )
+        dataframe = session.createDataFrame(
+            [("2026-01-01", (7,), [("a",), ("b",)], (1.5, 2.5))], schema
+        )
+
+        # items is mapped nested and location geo_point: neither is an object the Query Service flattens.
+        flat = storage_connector.ElasticsearchConnector._flatten_columns(
+            dataframe, {"user"}
+        )
+
+        assert flat.columns == ["timestamp", "user_id", "items", "location"]
+        row = flat.collect()[0]
+        assert row["user_id"] == 7
+        assert row["items"] == '[{"sku":"a"},{"sku":"b"}]'
+        assert row["location"] == '{"lat":1.5,"lon":2.5}'
+
+    def test_spark_flattening_turns_object_arrays_into_leaf_arrays(self):
+        pytest.importorskip("pyspark")
+        from pyspark.sql.types import ArrayType, StringType, StructField, StructType
+
+        session = spark.Engine()._spark_session
+        group = StructType(
+            [
+                StructField("name", StringType()),
+                StructField("tags", ArrayType(StringType())),
+            ]
+        )
+        schema = StructType(
+            [
+                StructField(
+                    "users",
+                    ArrayType(
+                        StructType(
+                            [
+                                StructField("name", StringType()),
+                                StructField("groups", ArrayType(group)),
+                            ]
+                        )
+                    ),
+                )
+            ]
+        )
+        dataframe = session.createDataFrame(
+            [
+                (
+                    [
+                        ("a", [("g1", ["x"]), ("g2", ["y", "z"])]),
+                        ("b", [("g3", ["w"])]),
+                    ],
+                )
+            ],
+            schema,
+        )
+
+        flat = storage_connector.ElasticsearchConnector._flatten_columns(
+            dataframe, {"users", "users.groups"}
+        )
+
+        assert flat.columns == ["users_name", "users_groups_name", "users_groups_tags"]
+        row = flat.collect()[0]
+        assert row["users_name"] == ["a", "b"]
+        assert row["users_groups_name"] == ["g1", "g2", "g3"]
+        assert row["users_groups_tags"] == ["x", "y", "z", "w"]
+
+    def test_spark_flattening_keeps_values_when_an_element_lacks_the_array(self):
+        pytest.importorskip("pyspark")
+        from pyspark.sql.types import ArrayType, StringType, StructField, StructType
+
+        session = spark.Engine()._spark_session
+        schema = StructType(
+            [
+                StructField(
+                    "users",
+                    ArrayType(
+                        StructType([StructField("tags", ArrayType(StringType()))])
+                    ),
+                )
+            ]
+        )
+        dataframe = session.createDataFrame(
+            [
+                ([(["x", None],), (None,)],),
+                ([([None],)],),
+                ([(None,), (None,)],),
+                (None,),
+            ],
+            schema,
+        )
+
+        flat = storage_connector.ElasticsearchConnector._flatten_columns(
+            dataframe, {"users"}
+        )
+
+        assert [row["users_tags"] for row in flat.collect()] == [
+            ["x", None],
+            [None],
+            None,
+            None,
+        ]
+
+    def test_spark_flattening_skips_object_array_elements_without_the_leaf(self):
+        pytest.importorskip("pyspark")
+        from pyspark.sql.types import ArrayType, StringType, StructField, StructType
+
+        session = spark.Engine()._spark_session
+        schema = StructType(
+            [
+                StructField(
+                    "users",
+                    ArrayType(StructType([StructField("name", StringType())])),
+                )
+            ]
+        )
+        dataframe = session.createDataFrame(
+            [([("a",), (None,)],), ([(None,)],)], schema
+        )
+
+        flat = storage_connector.ElasticsearchConnector._flatten_columns(
+            dataframe, {"users"}
+        )
+
+        assert [row["users_name"] for row in flat.collect()] == [["a"], None]
+
+    def test_object_paths_follow_the_query_service_flattening(self):
+        mapping = {
+            "a": {
+                "mappings": {
+                    "properties": {
+                        "user": {"properties": {"name": {"type": "keyword"}}},
+                        "items": {
+                            "type": "nested",
+                            "properties": {"sku": {"type": "keyword"}},
+                        },
+                        "location": {"type": "geo_point"},
+                        "meta": {"type": "object"},
+                    }
+                }
+            },
+            "b": {
+                "mappings": {
+                    "properties": {
+                        "org": {
+                            "type": "object",
+                            "properties": {
+                                "unit": {"properties": {"id": {"type": "long"}}}
+                            },
+                        }
+                    }
+                }
+            },
+        }
+
+        paths = storage_connector.ElasticsearchConnector._object_paths(mapping)
+
+        assert paths == {"user", "org", "org.unit"}
+
+    @pytest.fixture
+    def local_engine(self, mocker):
+        mock_engine = mocker.Mock()
+        mock_engine._run_where_spark_runs.side_effect = lambda func, _: func()
+        mocker.patch("hsfs.engine._get_instance", return_value=mock_engine)
+        return mock_engine
+
+    def test_get_mapping_connects_as_the_spark_reader(self, mocker, local_engine):
+        response = mocker.Mock(status_code=200, text='{"events": {"mappings": {}}}')
+        mock_get = mocker.patch("requests.get", return_value=response)
+        sc = self._connector(auth_type="API_KEY", api_key="k==", verify=False)
+        options = {
+            **sc.spark_options(),
+            "es.nodes.path.prefix": "/es/",
+            "es.net.http.header.X-Tenant": "t1",
+        }
+
+        assert sc._get_mapping("logs-*,other", options) == {"events": {"mappings": {}}}
+
+        assert (
+            mock_get.call_args.args[0]
+            == "https://es.example.com:9200/es/logs-*,other/_mapping"
+        )
+        headers = mock_get.call_args.kwargs["headers"]
+        assert headers["Authorization"] == "ApiKey k=="
+        assert headers["X-Tenant"] == "t1"
+        assert mock_get.call_args.kwargs["verify"] is False
+        assert mock_get.call_args.kwargs["auth"] is None
+
+    @pytest.mark.parametrize(
+        "nodes,port,ssl,url",
+        [
+            ("es.example.com", "9243", "true", "https://es.example.com:9243"),
+            (
+                "a.example.com:9300,b.example.com",
+                "9200",
+                "false",
+                "http://a.example.com:9300",
+            ),
+            ("::1", "9200", "false", "http://[::1]:9200"),
+            ("[::1]:9201", "9200", "false", "http://[::1]:9201"),
+            (
+                "https://proxy.example.com",
+                "9200",
+                "true",
+                "https://proxy.example.com:9200",
+            ),
+            (
+                "https://proxy.example.com:443/",
+                "9200",
+                "true",
+                "https://proxy.example.com:443",
+            ),
+        ],
+    )
+    def test_get_mapping_resolves_the_spark_node_address(
+        self, mocker, local_engine, nodes, port, ssl, url
+    ):
+        mock_api = mocker.patch.object(
+            storage_connector.elasticsearch_api.ElasticsearchApi, "_get_mapping"
+        )
+        sc = self._connector(username="u", password="p")
+
+        sc._get_mapping(
+            "events",
+            {
+                "es.nodes": nodes,
+                "es.port": port,
+                "es.net.ssl": ssl,
+                "es.net.http.auth.user": "u",
+                "es.net.http.auth.pass": "p",
+            },
+        )
+
+        base_url, index, auth, headers, verify, _ = mock_api.call_args.args
+        assert (base_url, index, auth, headers) == (url, "events", ("u", "p"), {})
+        assert verify is True
+
+    def test_get_mapping_is_requested_where_spark_runs(self, mocker):
+        mock_engine = mocker.Mock()
+        mock_engine._run_where_spark_runs.return_value = (200, '{"events": {}}')
+        mocker.patch("hsfs.engine._get_instance", return_value=mock_engine)
+        mock_get = mocker.patch("requests.get")
+        sc = self._connector(username="u", password="p")
+
+        assert sc._get_mapping("events", sc.spark_options()) == {"events": {}}
+
+        mock_get.assert_not_called()
+        assert (
+            mock_engine._run_where_spark_runs.call_args.args[1]
+            == "struct<status:int,text:string>"
+        )
+
+    @pytest.mark.parametrize(
+        "options,arguments",
+        [
+            ({"es.net.ssl.truststore.location": "file:other.jks"}, None),
+            (None, {"es.net.ssl.truststore.pass": "secret"}),
+        ],
+    )
+    def test_read_refuses_a_truststore_besides_the_connectors(
+        self, mocker, options, arguments
+    ):
+        mocker.patch("hsfs.engine._get_type", return_value="spark")
+        mock_engine = mocker.patch("hsfs.engine._get_instance").return_value
+        sc = self._connector(default_index="events", arguments=arguments)
+
+        with pytest.raises(ValueError, match="trust_store_path"):
+            sc.read(options=options)
+
+        mock_engine._read.assert_not_called()
+
+    def test_get_mapping_reports_the_cluster_error(self, mocker, local_engine):
+        mocker.patch(
+            "requests.get",
+            return_value=mocker.Mock(status_code=404, text="index_not_found"),
+        )
+        sc = self._connector(username="u", password="p")
+
+        with pytest.raises(FeatureStoreException, match="HTTP 404.*index_not_found"):
+            sc._get_mapping("missing", sc.spark_options())
+
+    def test_spark_truststore_is_a_url_every_executor_resolves(self, mocker):
+        mock_engine = mocker.Mock()
+        mock_engine._add_file_as_url.return_value = "file:.hopsworks-ab-ts.jks"
+        mocker.patch("hsfs.engine._get_instance", return_value=mock_engine)
+        sc = self._connector(trust_store_path="/Projects/p/Resources/ts.jks")
+
+        options = sc.spark_options()
+
+        mock_engine._add_file_as_url.assert_called_once_with(
+            "/Projects/p/Resources/ts.jks"
+        )
+        assert options["es.net.ssl.truststore.location"] == "file:.hopsworks-ab-ts.jks"
+
+
+class TestHopsworksConnector:
+    @staticmethod
+    def _connector(**kwargs):
+        defaults = {
+            "id": 1,
+            "name": "remote",
+            "featurestore_id": 67,
+            "host": "hopsworks.example.com",
+            "project": "Sales",
+            "api_key": "k",
+        }
+        defaults.update(kwargs)
+        return storage_connector.HopsworksConnector(**defaults)
+
+    def test_from_response_json(self, backend_fixtures):
+        json = backend_fixtures["storage_connector"]["get_hopsworks"]["response"]
+
+        sc = storage_connector.StorageConnector.from_response_json(json)
+
+        assert isinstance(sc, storage_connector.HopsworksConnector)
+        assert sc.host == "hopsworks.example.com"
+        assert sc.port == 443
+        assert sc.project == "Sales"
+        assert sc.api_key is None
+        assert sc.verify is True
+        assert sc.to_dict()["apiKey"] is None
+
+    def test_from_response_json_basic_info(self, backend_fixtures):
+        json = backend_fixtures["storage_connector"]["get_hopsworks_basic_info"][
+            "response"
+        ]
+
+        sc = storage_connector.StorageConnector.from_response_json(json)
+
+        assert isinstance(sc, storage_connector.HopsworksConnector)
+        assert sc.host is None
+        assert sc.api_key is None
+
+    def test_to_dict_uses_the_backend_dto_name(self):
+        payload = self._connector(port=8181, verify=False).to_dict()
+
+        assert payload["type"] == "featurestoreHopsworksConnectorDTO"
+        assert payload["storageConnectorType"] == "HOPSWORKS"
+        assert {k: payload[k] for k in ("host", "port", "project", "apiKey")} == {
+            "host": "hopsworks.example.com",
+            "port": 8181,
+            "project": "Sales",
+            "apiKey": "k",
+        }
+        assert payload["verify"] is False
+
+    def test_get_tables_defaults_to_the_remote_project_feature_store(self, mocker):
+        sc = self._connector()
+        mock_get_tables = mocker.patch.object(
+            sc._data_source_api, "_get_tables", return_value=[]
+        )
+
+        sc.get_tables()
+
+        mock_get_tables.assert_called_once_with(sc, "sales_featurestore")
+
+    def test_get_tables_takes_a_shared_feature_store(self, mocker):
+        sc = self._connector()
+        mock_get_tables = mocker.patch.object(
+            sc._data_source_api, "_get_tables", return_value=[]
+        )
+
+        sc.get_tables("marketing_featurestore")
+
+        mock_get_tables.assert_called_once_with(sc, "marketing_featurestore")
+
+    def test_get_tables_without_project_needs_a_database(self, mocker):
+        sc = self._connector(project=None)
+        mocker.patch.object(sc, "_refetch")
+
+        with pytest.raises(ValueError, match="remote feature store name"):
+            sc.get_tables()
+
+    def test_read_points_to_an_external_feature_group(self):
+        with pytest.raises(NotImplementedError, match="external feature group"):
+            self._connector().read()
+
+
+class TestSharePointConnector:
+    _BASE = [
+        "project",
+        119,
+        "featurestores",
+        67,
+        "storageconnectors",
+        "test_sharepoint",
+        "sharepoint",
+    ]
+
+    @staticmethod
+    def _connector(backend_fixtures):
+        return storage_connector.StorageConnector.from_response_json(
+            backend_fixtures["storage_connector"]["get_sharepoint"]["response"]
+        )
+
+    def test_from_response_json(self, backend_fixtures):
+        sc = self._connector(backend_fixtures)
+
+        assert isinstance(sc, storage_connector.SharePointConnector)
+        assert sc.cloud == "GLOBAL"
+        assert sc.auth_mode == "APP"
+        assert sc.tenant_id == "tenant-1"
+        assert sc.client_id == "client-1"
+        assert sc.client_secret is None
+        assert sc.client_secret_set is True
+        assert sc.site_url == "https://contoso.sharepoint.com/sites/Finance"
+        assert sc.site_id is None
+        assert sc.pinned is True
+        assert sc.script_path.endswith(
+            "/DataSources/test_sharepoint/sharepoint_sync.py"
+        )
+        assert sc.script_template_version == 1
+        assert sc.script_modified is False
+        assert sc.current_template_version == 1
+
+    def test_from_response_json_basic_info(self, backend_fixtures):
+        sc = storage_connector.StorageConnector.from_response_json(
+            backend_fixtures["storage_connector"]["get_sharepoint_basic_info"][
+                "response"
+            ]
+        )
+
+        assert isinstance(sc, storage_connector.SharePointConnector)
+        assert sc.tenant_id is None
+        assert sc.script_path is None
+
+    def test_to_dict_sends_the_secret_and_the_backend_dto_name(self):
+        sc = storage_connector.SharePointConnector(
+            id=None,
+            name="sp",
+            featurestore_id=67,
+            tenant_id="t",
+            client_id="c",
+            site_url="https://contoso.sharepoint.com/sites/Finance",
+        )
+        sc.client_secret = "s3cret"
+
+        payload = sc.to_dict()
+
+        assert payload["type"] == "featurestoreSharePointConnectorDTO"
+        assert payload["storageConnectorType"] == "SHAREPOINT"
+        assert payload["tenantId"] == "t"
+        assert payload["clientId"] == "c"
+        assert payload["clientSecret"] == "s3cret"
+        assert payload["siteUrl"] == "https://contoso.sharepoint.com/sites/Finance"
+        assert "clientSecretSet" not in payload
+        assert "scriptPath" not in payload
+
+    def test_round_trip(self, backend_fixtures):
+        sc = self._connector(backend_fixtures)
+
+        again = storage_connector.StorageConnector.from_response_json(sc.to_dict())
+
+        assert isinstance(again, storage_connector.SharePointConnector)
+        assert again.site_url == sc.site_url
+        assert again.tenant_id == sc.tenant_id
+
+    def test_is_not_read_through_spark(self, backend_fixtures):
+        sc = self._connector(backend_fixtures)
+
+        with pytest.raises(NotImplementedError, match="not read through Spark"):
+            sc.spark_options()
+        with pytest.raises(NotImplementedError):
+            sc.read()
+        with pytest.raises(ValueError, match="tables"):
+            sc.get_tables()
+        with pytest.raises(ValueError, match="databases"):
+            sc.get_databases()
+
+    def test_list_drives(self, mocker, backend_fixtures):
+        sc = self._connector(backend_fixtures)
+        client = _client(
+            mocker,
+            {
+                "count": 1,
+                "items": [{"id": "b!1", "name": "Documents", "webUrl": "https://x"}],
+            },
+        )
+
+        drives = sc.list_drives()
+
+        assert drives == [{"id": "b!1", "name": "Documents", "web_url": "https://x"}]
+        assert client._send_request.call_args.args == ("GET", [*self._BASE, "drives"])
+
+    def test_list_folders(self, mocker, backend_fixtures):
+        sc = self._connector(backend_fixtures)
+        client = _client(
+            mocker,
+            {
+                "count": 1,
+                "items": [{"id": "f1", "name": "2026", "path": "Reports/2026"}],
+            },
+        )
+
+        folders = sc.list_folders("b!1", "Reports")
+
+        assert folders == [{"id": "f1", "name": "2026", "path": "Reports/2026"}]
+        call = client._send_request.call_args
+        assert call.args == ("GET", [*self._BASE, "drives", "b!1", "folders"])
+        assert call.kwargs["query_params"] == {"path": "Reports"}
+
+    def test_create_sync_posts_the_sync_dto(self, mocker, backend_fixtures):
+        sc = self._connector(backend_fixtures)
+        client = _client(mocker, {"id": 5, "datasetName": "reports", "state": "IDLE"})
+
+        sync = sc.create_sync(
+            drive_id="b!1",
+            folder_path="Reports/2026",
+            dataset_name="reports",
+            include=["*.pdf"],
+            exclude=["drafts/**"],
+            alert_receiver="ops",
+        )
+
+        call = client._send_request.call_args
+        assert call.args == ("POST", [*self._BASE, "syncs"])
+        assert json.loads(call.kwargs["data"]) == {
+            "driveId": "b!1",
+            "folderPath": "Reports/2026",
+            "datasetName": "reports",
+            "cronExpression": "0 0 * ? * *",
+            "includePatterns": ["*.pdf"],
+            "excludePatterns": ["drafts/**"],
+            "maxFileSizeMb": 1024,
+            "mirrorDeletions": True,
+            "verifyChecksums": False,
+            "checksumEvery": 24,
+            "transfers": None,
+            "alertReceiver": "ops",
+            "runNow": True,
+            "indexFiles": False,
+            "indexFeatureGroup": None,
+        }
+        assert sync.id == 5
+        assert sync.connector_name == "test_sharepoint"
+        assert sync.dataset_name == "reports"
+
+    def test_an_unscheduled_sync_does_not_mirror_deletions_by_default(
+        self, mocker, backend_fixtures
+    ):
+        sc = self._connector(backend_fixtures)
+        client = _client(mocker, {"id": 5})
+
+        sc.create_sync(drive_id="b!1", schedule=None)
+
+        body = json.loads(client._send_request.call_args.kwargs["data"])
+        assert body["cronExpression"] is None
+        assert body["mirrorDeletions"] is False
+
+    def test_copy_folder_is_an_unscheduled_copy_run_now(self, mocker, backend_fixtures):
+        sc = self._connector(backend_fixtures)
+        client = _client(mocker, {"id": 6})
+
+        sc.copy_folder(drive_id="b!1", folder_path="Reports/2026")
+
+        body = json.loads(client._send_request.call_args.kwargs["data"])
+        assert body["cronExpression"] is None
+        assert body["mirrorDeletions"] is False
+        assert body["runNow"] is True
+        assert body["datasetName"] == "sharepoint"
+        assert body["folderPath"] == "Reports/2026"
+
+    def test_get_syncs(self, mocker, backend_fixtures):
+        sc = self._connector(backend_fixtures)
+        client = _client(
+            mocker, {"count": 2, "items": [{"id": 1}, {"id": 2, "paused": True}]}
+        )
+
+        syncs = sc.get_syncs()
+
+        assert [s.id for s in syncs] == [1, 2]
+        assert syncs[1].paused is True
+        assert client._send_request.call_args.args == ("GET", [*self._BASE, "syncs"])
+
+    def test_get_sync(self, mocker, backend_fixtures):
+        sc = self._connector(backend_fixtures)
+        client = _client(mocker, {"id": 3, "auditPath": "/Projects/p/a"})
+
+        sync = sc.get_sync(3)
+
+        assert sync.audit_path == "/Projects/p/a"
+        assert client._send_request.call_args.args == (
+            "GET",
+            [*self._BASE, "syncs", 3],
+        )
+
+    def test_reset_script_takes_the_returned_connector(self, mocker, backend_fixtures):
+        response = {
+            **backend_fixtures["storage_connector"]["get_sharepoint"]["response"],
+            "scriptTemplateVersion": 2,
+            "currentTemplateVersion": 2,
+        }
+        sc = self._connector(backend_fixtures)
+        client = _client(mocker, response)
+
+        sc.reset_script()
+
+        assert client._send_request.call_args.args == (
+            "POST",
+            [*self._BASE, "script", "reset"],
+        )
+        assert sc.script_template_version == 2
+        assert sc.current_template_version == 2
+
+
+class TestStorageConnectorList:
+    def test_an_unknown_type_in_a_list_is_skipped_with_a_warning(
+        self, backend_fixtures
+    ):
+        sharepoint = backend_fixtures["storage_connector"]["get_sharepoint"]["response"]
+        unknown = {
+            "type": "featurestoreFutureConnectorDTO",
+            "storageConnectorType": "FUTURE",
+            "id": 9,
+            "name": "from_the_future",
+            "featurestoreId": 67,
+        }
+
+        with pytest.warns(UserWarning, match="from_the_future"):
+            connectors = storage_connector.StorageConnector.from_response_json(
+                {"count": 2, "items": [unknown, sharepoint]}
+            )
+
+        assert [type(c) for c in connectors] == [storage_connector.SharePointConnector]
+
+    def test_a_plain_list_is_accepted(self, backend_fixtures):
+        hopsfs = backend_fixtures["storage_connector"]["get_hopsfs"]["response"]
+
+        connectors = storage_connector.StorageConnector.from_response_json([hopsfs])
+
+        assert isinstance(connectors[0], storage_connector.HopsFSConnector)
+
+    def test_an_unknown_type_fetched_alone_still_raises(self):
+        with pytest.raises(ValueError, match="FUTURE"):
+            storage_connector.StorageConnector.from_response_json(
+                {"storageConnectorType": "FUTURE", "id": 9, "name": "x"}
+            )
+
+
+class TestCRMAndAnalyticsConnector:
+    @pytest.mark.parametrize(
+        "source,expected",
+        [
+            (storage_connector.CRMSource.HUBSPOT, "HUBSPOT"),
+            (storage_connector.CRMSource.FACEBOOK_ADS, "FACEBOOK_ADS"),
+            (storage_connector.CRMSource.SALESFORCE, "SALESFORCE"),
+            (storage_connector.CRMSource.PIPEDRIVE, "PIPEDRIVE"),
+            (storage_connector.CRMSource.FRESHDESK, "FRESHDESK"),
+            (storage_connector.CRMSource.GOOGLE_ADS, "GOOGLE_ADS"),
+            (storage_connector.CRMSource.GOOGLE_ANALYTICS, "GOOGLE_ANALYTICS"),
+            (storage_connector.CRMSource.SHOPIFY, "SHOPIFY"),
+        ],
+    )
+    @pytest.mark.parametrize("input_form", ["enum", "lowercase", "uppercase"])
+    def test_crm_type_uses_backend_subtype_id(self, source, expected, input_form):
+        crm_type = {
+            "enum": source,
+            "lowercase": source.value,
+            "uppercase": expected,
+        }[input_form]
+        sc = storage_connector.CRMAndAnalyticsConnector(
+            id=None, name="crm", featurestore_id=67, crm_type=crm_type
+        )
+
+        payload = sc.to_dict()
+
+        assert payload["type"] == "featurestoreCRMConnectorDTO"
+        assert payload["storageConnectorType"] == "CRM"
+        assert payload["crmType"] == expected
+        assert sc.crm_type == crm_type
+        assert source.value == expected.lower()
+
+    @pytest.mark.parametrize(
+        "crm_type,expected",
+        [
+            (storage_connector.CRMSource.HUBSPOT, "HUBSPOT"),
+            (storage_connector.CRMSource.SHOPIFY, "SHOPIFY"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "operation,http_method", [("save", "POST"), ("update", "PUT")]
+    )
+    def test_persist_sends_backend_subtype_id(
+        self, mocker, crm_type, expected, operation, http_method
+    ):
+        client = mocker.patch("hsfs.core.storage_connector_api.client._get_instance")
+        client.return_value._send_request.return_value = {
+            "type": "featurestoreCRMConnectorDTO",
+            "storageConnectorType": "CRM",
+            "id": 11,
+            "name": "crm",
+            "featurestoreId": 67,
+            "crmType": expected,
+        }
+        sc = storage_connector.CRMAndAnalyticsConnector(
+            id=None if operation == "save" else 11,
+            name="crm",
+            featurestore_id=67,
+            crm_type=crm_type,
+        )
+
+        saved = getattr(sc, operation)()
+
+        request = client.return_value._send_request
+        request.assert_called_once()
+        assert request.call_args.args[0] == http_method
+        assert json.loads(request.call_args.kwargs["data"])["crmType"] == expected
+        assert saved.crm_type == expected
+        assert saved.to_dict()["crmType"] == expected
+
+
+class TestCRMShopifyConnector:
+    @pytest.mark.parametrize("crm_type", ["shopify", "SHOPIFY"])
+    def test_shopify_client_credentials_round_trip(self, crm_type):
+        sc = storage_connector.StorageConnector.from_response_json(
+            {
+                "type": "featurestoreCRMConnectorDTO",
+                "storageConnectorType": "CRM",
+                "id": 11,
+                "name": "shop",
+                "featurestoreId": 67,
+                "crmType": crm_type,
+                "shopUrl": "https://s.myshopify.com",
+                "clientId": "id",
+                "clientSecret": "secret",
+            }
+        )
+        assert isinstance(sc, storage_connector.CRMAndAnalyticsConnector)
+        assert (sc.shop_url, sc.client_id, sc.client_secret) == (
+            "https://s.myshopify.com",
+            "id",
+            "secret",
+        )
+        payload = sc.to_dict()
+        assert payload["crmType"] == "SHOPIFY"
+        assert (payload["shopUrl"], payload["clientId"], payload["clientSecret"]) == (
+            "https://s.myshopify.com",
+            "id",
+            "secret",
+        )
+        assert payload["privateAppPassword"] is None
+
+
+class TestSftpConnector:
+    def test_from_response_json(self, backend_fixtures):
+        sc = storage_connector.StorageConnector.from_response_json(
+            backend_fixtures["storage_connector"]["get_sftp"]["response"]
+        )
+
+        assert isinstance(sc, storage_connector.SftpConnector)
+        assert sc.type == "SFTP"
+        assert sc.host == "sftp.example.com"
+        assert sc.port == 2222
+        assert sc.username == "hopsworks"
+        assert sc.path == "/outgoing"
+        assert sc.auth_type == "PRIVATE_KEY"
+        assert sc.credentials_set is True
+        assert sc._password is None
+        assert sc._private_key is None
+        assert sc._passphrase is None
+        assert sc.description == "SFTP connector description"
+
+    def test_from_response_json_basic_info(self, backend_fixtures):
+        sc = storage_connector.StorageConnector.from_response_json(
+            backend_fixtures["storage_connector"]["get_sftp_basic_info"]["response"]
+        )
+
+        assert isinstance(sc, storage_connector.SftpConnector)
+        assert sc.host is None
+        assert sc.port == 22
+        assert sc.path == "/"
+        assert sc.auth_type is None
+        assert sc.credentials_set is None
+
+    def test_a_read_round_trips_without_secrets(self, backend_fixtures):
+        sc = storage_connector.StorageConnector.from_response_json(
+            backend_fixtures["storage_connector"]["get_sftp"]["response"]
+        )
+
+        assert sc.to_dict() == {
+            "id": 1,
+            "name": "test_sftp",
+            "description": "SFTP connector description",
+            "featurestoreId": 67,
+            "storageConnectorType": "SFTP",
+            "type": "featurestoreSftpConnectorDTO",
+            "host": "sftp.example.com",
+            "port": 2222,
+            "username": "hopsworks",
+            "path": "/outgoing",
+            "authType": "PRIVATE_KEY",
+            "credentialsSet": True,
+        }
+
+    def test_to_dict_sends_the_password_and_derives_the_auth_type(self):
+        sc = storage_connector.SftpConnector(
+            id=None,
+            name="partner",
+            featurestore_id=67,
+            host="sftp.example.com",
+            username="hopsworks",
+            password="pw",
+        )
+
+        payload = sc.to_dict()
+
+        assert payload["type"] == "featurestoreSftpConnectorDTO"
+        assert payload["storageConnectorType"] == "SFTP"
+        assert payload["authType"] == "PASSWORD"
+        assert payload["password"] == "pw"
+        assert payload["port"] == 22 and payload["path"] == "/"
+        assert "privateKey" not in payload and "passphrase" not in payload
+        assert "credentialsSet" not in payload
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"password": "pw", "private_key": "k"},
+            {"passphrase": "pp"},
+            {"password": "pw", "passphrase": "pp"},
+        ],
+    )
+    def test_the_constructor_refuses_inconsistent_credentials(self, kwargs):
+        with pytest.raises(ValueError):
+            storage_connector.SftpConnector(
+                None, "partner", 67, host="h", username="u", **kwargs
+            )
+
+    def test_to_dict_sends_the_private_key_and_its_passphrase(self):
+        sc = storage_connector.SftpConnector(
+            id=None,
+            name="partner",
+            featurestore_id=67,
+            host="sftp.example.com",
+            port=2222,
+            username="hopsworks",
+            path="/outgoing",
+            private_key="-----BEGIN OPENSSH PRIVATE KEY-----\nk\n-----END OPENSSH PRIVATE KEY-----",
+            passphrase="pp",
+        )
+
+        payload = sc.to_dict()
+
+        assert payload["authType"] == "PRIVATE_KEY"
+        assert payload["privateKey"].startswith("-----BEGIN OPENSSH PRIVATE KEY-----")
+        assert payload["passphrase"] == "pp"
+        assert "password" not in payload
+
+    def test_set_credentials_switches_the_auth_type(self, backend_fixtures):
+        sc = storage_connector.StorageConnector.from_response_json(
+            backend_fixtures["storage_connector"]["get_sftp"]["response"]
+        )
+
+        sc.set_credentials(password="pw")
+
+        payload = sc.to_dict()
+        assert payload["authType"] == "PASSWORD" and payload["password"] == "pw"
+        assert "privateKey" not in payload
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {},
+            {"password": "pw", "private_key": "k"},
+            {"passphrase": "pp"},
+            {"password": "pw", "passphrase": "pp"},
+        ],
+    )
+    def test_set_credentials_refuses_inconsistent_credentials(self, kwargs):
+        sc = storage_connector.SftpConnector(
+            None, "partner", 67, host="h", username="u"
+        )
+
+        with pytest.raises(ValueError):
+            sc.set_credentials(**kwargs)
+
+    def test_repr_never_shows_credentials(self):
+        sc = storage_connector.SftpConnector(
+            None,
+            "partner",
+            67,
+            host="h",
+            username="u",
+            private_key="key-value",
+            passphrase="pp-value",
+        )
+
+        assert "key-value" not in repr(sc) and "pp-value" not in repr(sc)
+        assert "PRIVATE_KEY" in repr(sc)
+
+    def test_not_readable_through_spark(self, backend_fixtures):
+        sc = storage_connector.StorageConnector.from_response_json(
+            backend_fixtures["storage_connector"]["get_sftp"]["response"]
+        )
+
+        with pytest.raises(NotImplementedError, match="ingest_files"):
+            sc.read()
+        with pytest.raises(NotImplementedError, match="not read through Spark"):
+            sc.spark_options()
+        with pytest.raises(NotImplementedError, match="not read through Spark"):
+            sc.prepare_spark("x")
+
+    def test_ingest_files_is_accepted(self, backend_fixtures, mocker):
+        sc = storage_connector.StorageConnector.from_response_json(
+            backend_fixtures["storage_connector"]["get_sftp"]["response"]
+        )
+        save = mocker.patch("hsfs.core.files_ingestion.FilesIngestionJob.save")
+
+        job = sc.ingest_files(dataset="partner_drop", prefix="2026/")
+
+        save.assert_called_once_with()
+        assert job.dataset_name == "partner_drop"
+        assert job.name == "test_sftp_partner_drop_files"
+
+
+class TestGoogleDriveConnector:
+    def test_from_response_json(self, backend_fixtures):
+        sc = storage_connector.StorageConnector.from_response_json(
+            backend_fixtures["storage_connector"]["get_google_drive"]["response"]
+        )
+
+        assert isinstance(sc, storage_connector.GoogleDriveConnector)
+        assert sc.type == "GOOGLE_DRIVE"
+        assert sc.key_path == "/Projects/test/Resources/drive-sa.json"
+        assert sc.folder_id == "1AbCdEfGhIjKlMnOpQrStUvWxYz"
+        assert sc.folder_name == "Handbook"
+        assert sc.service_account_email == "drive@test.iam.gserviceaccount.com"
+        assert sc.description == "Google Drive connector description"
+
+    def test_from_response_json_basic_info(self, backend_fixtures):
+        sc = storage_connector.StorageConnector.from_response_json(
+            backend_fixtures["storage_connector"]["get_google_drive_basic_info"][
+                "response"
+            ]
+        )
+
+        assert isinstance(sc, storage_connector.GoogleDriveConnector)
+        assert sc.key_path is None
+        assert sc.folder_id is None
+        assert sc.service_account_email is None
+
+    def test_to_dict_round_trip(self, backend_fixtures):
+        sc = storage_connector.StorageConnector.from_response_json(
+            backend_fixtures["storage_connector"]["get_google_drive"]["response"]
+        )
+
+        assert sc.to_dict() == {
+            "id": 1,
+            "name": "test_google_drive",
+            "description": "Google Drive connector description",
+            "featurestoreId": 67,
+            "storageConnectorType": "GOOGLE_DRIVE",
+            "type": "featurestoreGoogleDriveConnectorDTO",
+            "keyPath": "/Projects/test/Resources/drive-sa.json",
+            "folderId": "1AbCdEfGhIjKlMnOpQrStUvWxYz",
+            "folderName": "Handbook",
+            "serviceAccountEmail": "drive@test.iam.gserviceaccount.com",
+        }
+
+    def test_to_dict_of_a_new_connector(self):
+        sc = storage_connector.GoogleDriveConnector(
+            id=None,
+            name="shared_docs",
+            featurestore_id=67,
+            key_path="/Projects/p/Resources/sa.json",
+            folder_id="1abc",
+        )
+
+        payload = sc.to_dict()
+
+        assert payload["type"] == "featurestoreGoogleDriveConnectorDTO"
+        assert payload["storageConnectorType"] == "GOOGLE_DRIVE"
+        assert payload["keyPath"] == "/Projects/p/Resources/sa.json"
+        assert payload["folderId"] == "1abc"
+        assert payload["folderName"] is None
+        assert "serviceAccountEmail" not in payload
+
+    def test_not_readable_through_spark(self, backend_fixtures):
+        sc = storage_connector.StorageConnector.from_response_json(
+            backend_fixtures["storage_connector"]["get_google_drive"]["response"]
+        )
+
+        with pytest.raises(NotImplementedError, match="ingest_files"):
+            sc.read()
+        with pytest.raises(NotImplementedError, match="not read through Spark"):
+            sc.spark_options()
+        with pytest.raises(NotImplementedError, match="not read through Spark"):
+            sc.prepare_spark()
+
+    def test_ingest_files_is_accepted(self, backend_fixtures, mocker):
+        sc = storage_connector.StorageConnector.from_response_json(
+            backend_fixtures["storage_connector"]["get_google_drive"]["response"]
+        )
+        save = mocker.patch("hsfs.core.files_ingestion.FilesIngestionJob.save")
+
+        job = sc.ingest_files(dataset="shared_docs", include=["**/*.pdf"])
+
+        save.assert_called_once_with()
+        assert job.include == ["**/*.pdf"]
+        assert job.name == "test_google_drive_shared_docs_files"
+
+
+class TestFilesOnlyConnectorList:
+    def test_the_list_keeps_both_files_only_types(self, backend_fixtures):
+        items = [
+            backend_fixtures["storage_connector"]["get_sftp"]["response"],
+            backend_fixtures["storage_connector"]["get_google_drive"]["response"],
+        ]
+
+        connectors = storage_connector.StorageConnector.from_response_json(
+            {"items": items}
+        )
+
+        assert [type(c).__name__ for c in connectors] == [
+            "SftpConnector",
+            "GoogleDriveConnector",
+        ]
+
+
+class TestStorageConnectorTags:
+    _BASE = [
+        "project",
+        119,
+        "featurestores",
+        67,
+        "storageconnectors",
+        "test_s3",
+        "tags",
+    ]
+
+    @staticmethod
+    def _connector(backend_fixtures):
+        return storage_connector.StorageConnector.from_response_json(
+            backend_fixtures["storage_connector"]["get_s3"]["response"]
+        )
+
+    @staticmethod
+    def _error(mocker, status_code, error_code):
+        response = mocker.Mock()
+        response.status_code = status_code
+        response.json.return_value = {"errorCode": error_code}
+        return RestAPIError("url", response)
+
+    @staticmethod
+    def _tags(*items):
+        return {"count": len(items), "items": list(items)}
+
+    def test_add_tag_puts_json_value_under_connector_name(
+        self, mocker, backend_fixtures
+    ):
+        client = _client(mocker)
+
+        self._connector(backend_fixtures).add_tag("owner", {"team": "risk"})
+
+        call = client._send_request.call_args
+        assert call.args == ("PUT", [*self._BASE, "owner"])
+        assert call.kwargs["headers"] == {"content-type": "application/json"}
+        assert json.loads(call.kwargs["data"]) == {"team": "risk"}
+        assert call.kwargs["timeout"] == 60
+
+    def test_add_tag_refuses_none_before_the_request(self, mocker, backend_fixtures):
+        client = _client(mocker)
+
+        with pytest.raises(ValueError, match="cannot be None"):
+            self._connector(backend_fixtures).add_tag("owner", None)
+
+        client._send_request.assert_not_called()
+
+    def test_delete_tag_path(self, mocker, backend_fixtures):
+        client = _client(mocker)
+
+        self._connector(backend_fixtures).delete_tag("owner")
+
+        assert client._send_request.call_args.args == (
+            "DELETE",
+            [*self._BASE, "owner"],
+        )
+        assert client._send_request.call_args.kwargs["timeout"] == 60
+
+    def test_get_tags_returns_values(self, mocker, backend_fixtures):
+        client = _client(
+            mocker,
+            self._tags(
+                {"name": "owner", "value": '{"team": "risk"}'},
+                {"name": "tier", "value": "3"},
+            ),
+        )
+
+        tags = self._connector(backend_fixtures).get_tags()
+
+        assert tags == {"owner": {"team": "risk"}, "tier": 3}
+        assert client._send_request.call_args.args == ("GET", self._BASE)
+        assert client._send_request.call_args.kwargs["timeout"] == 60
+
+    def test_get_tag_reads_the_named_tag(self, mocker, backend_fixtures):
+        client = _client(
+            mocker, self._tags({"name": "owner", "value": '{"team": "risk"}'})
+        )
+
+        value = self._connector(backend_fixtures).get_tag("owner")
+
+        assert value == {"team": "risk"}
+        assert client._send_request.call_args.args == ("GET", [*self._BASE, "owner"])
+
+    def test_get_tag_missing_returns_none(self, mocker, backend_fixtures):
+        _client(mocker, side_effect=self._error(mocker, 404, 370002))
+        sc = self._connector(backend_fixtures)
+
+        assert sc.get_tag("owner") is None
+        assert sc.get_tag_metadata("owner") is None
+        assert sc.get_tags() == {}
+        assert sc.get_tags_metadata() == {}
+
+    def test_a_missing_tags_result_is_not_shared_between_calls(
+        self, mocker, backend_fixtures
+    ):
+        _client(mocker, side_effect=self._error(mocker, 404, 370002))
+        sc = self._connector(backend_fixtures)
+
+        sc.get_tags_metadata()["owner"] = "added by the caller"
+
+        assert sc.get_tags_metadata() == {}
+
+    def test_get_tags_metadata_keeps_created_on(self, mocker, backend_fixtures):
+        _client(
+            mocker,
+            self._tags(
+                {"name": "owner", "value": '"risk"', "createdOn": 1700000000000}
+            ),
+        )
+
+        attached = self._connector(backend_fixtures).get_tags_metadata()["owner"]
+
+        assert attached.value == "risk"
+        assert attached.created_on is not None
+        assert attached.created_on.timestamp() == 1700000000
+
+    def test_connector_not_found_is_not_swallowed(self, mocker, backend_fixtures):
+        _client(mocker, side_effect=self._error(mocker, 404, 270042))
+
+        with pytest.raises(RestAPIError):
+            self._connector(backend_fixtures).get_tags()
+
+
+class TestStorageConnectorMandatoryTags:
+    @staticmethod
+    def _s3_json(backend_fixtures, **extra):
+        return {**backend_fixtures["storage_connector"]["get_s3"]["response"], **extra}
+
+    @pytest.mark.parametrize(
+        "tags",
+        [
+            {"name": "owner", "value": {"team": "risk"}},
+            [{"name": "owner", "value": {"team": "risk"}}],
+            Tag("owner", {"team": "risk"}),
+            [Tag("owner", {"team": "risk"})],
+        ],
+    )
+    def test_save_sends_tags_with_their_values_as_json(
+        self, mocker, backend_fixtures, tags
+    ):
+        client = _client(mocker, self._s3_json(backend_fixtures))
+        sc = storage_connector.StorageConnector.from_response_json(
+            self._s3_json(backend_fixtures)
+        )
+
+        sc.save(tags=tags)
+
+        call = client._send_request.call_args
+        assert call.args == (
+            "POST",
+            ["project", 119, "featurestores", 67, "storageconnectors"],
+        )
+        assert json.loads(call.kwargs["data"])["tags"] == {
+            "count": 1,
+            "items": [{"name": "owner", "value": '{"team": "risk"}'}],
+        }
+
+    @pytest.mark.parametrize(
+        "value", ["risk", "123", "false", "null", ["eu", "us"], 3, True]
+    )
+    def test_save_encodes_a_tag_value_as_add_tag_does(
+        self, mocker, backend_fixtures, value
+    ):
+        client = _client(mocker, self._s3_json(backend_fixtures))
+        sc = storage_connector.StorageConnector.from_response_json(
+            self._s3_json(backend_fixtures)
+        )
+
+        sc.save(tags=[{"name": "owner", "value": value}])
+        created = json.loads(client._send_request.call_args.kwargs["data"])["tags"]
+        sc.add_tag("owner", value)
+        attached = client._send_request.call_args.kwargs["data"]
+
+        assert created["items"][0]["value"] == attached
+        # What get_tags makes of the stored text: a string that looks like JSON stays a string.
+        assert Tag.from_response_json(created)[0].value == value
+
+    def test_save_without_tags_sends_no_tags_key(self, mocker, backend_fixtures):
+        client = _client(mocker, self._s3_json(backend_fixtures))
+        sc = storage_connector.StorageConnector.from_response_json(
+            self._s3_json(backend_fixtures)
+        )
+
+        sc.save()
+
+        body = json.loads(client._send_request.call_args.kwargs["data"])
+        assert "tags" not in body
+        assert body["name"] == "test_s3"
+
+    def test_missing_mandatory_tags_read_from_the_response(self, backend_fixtures):
+        sc = storage_connector.StorageConnector.from_response_json(
+            self._s3_json(
+                backend_fixtures,
+                missingMandatoryTags=[{"name": "owner", "dataSourceSpecific": True}],
+            )
+        )
+
+        assert sc.missing_mandatory_tags == [
+            {"name": "owner", "data_source_specific": True}
+        ]
+
+    def test_missing_mandatory_tags_default_to_empty(self, backend_fixtures):
+        sc = storage_connector.StorageConnector.from_response_json(
+            self._s3_json(backend_fixtures)
+        )
+
+        assert sc.missing_mandatory_tags == []
+
+    def test_refetch_with_the_expansion_refreshes_missing_mandatory_tags(
+        self, backend_fixtures
+    ):
+        sc = storage_connector.StorageConnector.from_response_json(
+            self._s3_json(backend_fixtures, missingMandatoryTags=[{"name": "owner"}])
+        )
+
+        sc.update_from_response_json(
+            self._s3_json(backend_fixtures, missingMandatoryTags=[])
+        )
+
+        assert sc.missing_mandatory_tags == []
+
+    def test_get_asks_for_missing_mandatory_tags_when_told_to(
+        self, mocker, backend_fixtures
+    ):
+        client = _client(mocker, self._s3_json(backend_fixtures))
+
+        storage_connector_api.StorageConnectorApi()._get(
+            67, "test_s3", with_mandatory_tags=True
+        )
+
+        assert client._send_request.call_args.args == (
+            "GET",
+            ["project", 119, "featurestores", 67, "storageconnectors", "test_s3"],
+        )
+        assert client._send_request.call_args.kwargs["query_params"] == {
+            "temporaryCredentials": True,
+            "expand": "mandatorytags",
+        }
+
+    def test_get_response_without_credentials_does_not_ask_for_them(
+        self, mocker, backend_fixtures
+    ):
+        """Vending them assumes the connector's IAM role, which a user may not be allowed to."""
+        client = _client(mocker, self._s3_json(backend_fixtures))
+
+        storage_connector_api.StorageConnectorApi()._get_response(
+            67, "test_s3", temporary_credentials=False
+        )
+
+        assert client._send_request.call_args.kwargs["query_params"] == {}
+
+    # The refetch runs on every Spark read of an S3 external feature group, among others, and none of them reads the mandatory tags.
+    def test_get_and_refetch_do_not_ask_for_mandatory_tags_by_default(
+        self, mocker, backend_fixtures
+    ):
+        client = _client(mocker, self._s3_json(backend_fixtures))
+        api = storage_connector_api.StorageConnectorApi()
+
+        sc = api._get(67, "test_s3")
+        api._refetch(sc)
+
+        for call in client._send_request.call_args_list:
+            assert call.kwargs["query_params"] == {"temporaryCredentials": True}
+
+    def test_refetch_without_the_expansion_keeps_the_missing_mandatory_tags(
+        self, backend_fixtures
+    ):
+        sc = storage_connector.StorageConnector.from_response_json(
+            self._s3_json(backend_fixtures, missingMandatoryTags=[{"name": "owner"}])
+        )
+
+        sc.update_from_response_json(self._s3_json(backend_fixtures))
+
+        assert sc.missing_mandatory_tags == [{"name": "owner"}]
+
+    @staticmethod
+    def _backend(mocker, version):
+        mocker.patch(
+            "hopsworks_common.client._get_connection",
+            return_value=mocker.Mock(backend_version=version),
+        )
+
+    def test_save_with_tags_refuses_a_backend_older_than_5_3(
+        self, mocker, backend_fixtures
+    ):
+        client = _client(mocker, self._s3_json(backend_fixtures))
+        self._backend(mocker, "5.2.4")
+        sc = storage_connector.StorageConnector.from_response_json(
+            self._s3_json(backend_fixtures)
+        )
+
+        with pytest.raises(FeatureStoreException, match="5.3 or later"):
+            sc.save(tags=[{"name": "owner", "value": "risk"}])
+
+        client._send_request.assert_not_called()
+
+    def test_save_without_tags_still_creates_on_an_older_backend(
+        self, mocker, backend_fixtures
+    ):
+        # Without an endpoint too, which such a backend cannot store either.
+        aws_json = self._s3_json(backend_fixtures, endpoint=None, pathStyleAccess=None)
+        client = _client(mocker, aws_json)
+        self._backend(mocker, "5.2.4")
+        sc = storage_connector.StorageConnector.from_response_json(aws_json)
+
+        sc.save()
+
+        assert client._send_request.call_args.args[0] == "POST"
+        assert "tags" not in json.loads(client._send_request.call_args.kwargs["data"])
+
+    @pytest.mark.parametrize("version", ["5.3.0", "5.3.0.dev1", "6.0.0"])
+    def test_save_with_tags_sends_them_on_5_3_and_later(
+        self, mocker, backend_fixtures, version
+    ):
+        client = _client(mocker, self._s3_json(backend_fixtures))
+        self._backend(mocker, version)
+        sc = storage_connector.StorageConnector.from_response_json(
+            self._s3_json(backend_fixtures)
+        )
+
+        sc.save(tags=[{"name": "owner", "value": "risk"}])
+
+        body = json.loads(client._send_request.call_args.kwargs["data"])
+        assert body["tags"]["items"] == [{"name": "owner", "value": '"risk"'}]
+
+    def test_save_with_endpoint_refuses_a_backend_older_than_5_3(
+        self, mocker, backend_fixtures
+    ):
+        client = _client(mocker, self._s3_json(backend_fixtures))
+        self._backend(mocker, "5.2.4")
+        sc = storage_connector.StorageConnector.from_response_json(
+            self._s3_json(backend_fixtures)
+        )
+        sc._endpoint = "https://s3.example.com:9021"
+
+        with pytest.raises(FeatureStoreException, match="target AWS S3"):
+            sc.save()
+
+        client._send_request.assert_not_called()
+
+    def test_update_with_endpoint_refuses_a_backend_older_than_5_3(
+        self, mocker, backend_fixtures
+    ):
+        client = _client(mocker, self._s3_json(backend_fixtures))
+        self._backend(mocker, "5.2.4")
+        sc = storage_connector.StorageConnector.from_response_json(
+            self._s3_json(backend_fixtures)
+        )
+        sc._endpoint = "https://s3.example.com:9021"
+
+        with pytest.raises(FeatureStoreException, match="target AWS S3"):
+            sc.update()
+
+        client._send_request.assert_not_called()
+
+    @pytest.mark.parametrize("endpoint", [None, "", "  "])
+    def test_update_without_endpoint_still_runs_on_an_older_backend(
+        self, mocker, backend_fixtures, endpoint
+    ):
+        client = _client(mocker, self._s3_json(backend_fixtures))
+        self._backend(mocker, "5.2.4")
+        sc = storage_connector.StorageConnector.from_response_json(
+            self._s3_json(backend_fixtures)
+        )
+        sc._endpoint = endpoint
+
+        sc.update()
+
+        assert client._send_request.call_args.args[0] == "PUT"

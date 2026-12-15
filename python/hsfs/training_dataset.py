@@ -49,6 +49,7 @@ if TYPE_CHECKING:
 
 
 class TrainingDatasetBase:
+    REPRODUCIBILITY_PROTOCOL = 1
     NOT_FOUND_ERROR_CODE = 270012
     # NOTE: This class is exposed to users with the only purpose of providing information about a Training Dataset
     # and, therefore, it should not implement any functionality and remain with as minimal as possible
@@ -90,11 +91,33 @@ class TrainingDatasetBase:
         data_source=None,
         missing_mandatory_tags=None,
         tags=None,
+        spine_anchored=False,
+        reproducibility_protocol=None,
+        feature_group_commits=None,
+        reproducible=None,
+        not_reproducible_reasons=None,
         **kwargs,
     ):
         self._name = name
+        # A training dataset made here, not yet created on the backend, asks it to record the
+        # feature group snapshots; one read back keeps what the backend recorded.
+        self._reproducibility_protocol = (
+            self.REPRODUCIBILITY_PROTOCOL
+            if created is None
+            else reproducibility_protocol
+        )
+        self._feature_group_commits = feature_group_commits or []
+        if created is not None and reproducible is None:
+            # a backend that predates reproducible training data reports neither field
+            reproducible = False
+            not_reproducible_reasons = [
+                "The Hopsworks backend does not record feature group snapshots, so every read uses the latest data."
+            ]
+        self._reproducible = reproducible
+        self._not_reproducible_reasons = not_reproducible_reasons or []
         self._version = version
         self._description = description
+        self._spine_anchored = bool(spine_anchored)
         self._data_format = data_format
         self._validation_size = validation_size
         self._test_size = test_size
@@ -261,6 +284,7 @@ class TrainingDatasetBase:
             "eventStartTime": self._start_time,
             "eventEndTime": self._end_time,
             "extraFilter": self._extra_filter,
+            "spineAnchored": self._spine_anchored,
         }
         if self._data_source:
             td_meta_dict["dataSource"] = self._data_source.to_dict()
@@ -306,6 +330,50 @@ class TrainingDatasetBase:
     @data_format.setter
     def data_format(self, data_format):
         self._data_format = data_format
+
+    @property
+    def spine_anchored(self) -> bool:
+        """Whether the dataset was built from a `spine_df` rather than from the feature view's rows.
+
+        The frame itself is not recorded, only that there was one, so reading or recreating such a
+        version means passing the same `spine_df` again.
+        """
+        return self._spine_anchored
+
+    @spine_anchored.setter
+    def spine_anchored(self, spine_anchored: bool) -> None:
+        self._spine_anchored = bool(spine_anchored)
+
+    @public
+    @property
+    def reproducible(self) -> bool | None:
+        """Whether every read of this version returns the rows of its first read.
+
+        A reproducible version reads each feature group at the snapshot recorded when it was created, so rows ingested, updated or deleted later do not change it.
+        It stays reproducible until table maintenance (vacuum, log cleanup, snapshot expiry) removes a recorded snapshot; a read then raises an error naming it.
+        None until the version is created.
+        """
+        return self._reproducible
+
+    @public
+    @property
+    def not_reproducible_reasons(self) -> list[str]:
+        """Why re-reading this version can return other rows than its first read; empty when it cannot."""
+        return self._not_reproducible_reasons
+
+    @public
+    @property
+    def feature_group_commits(self) -> list[dict]:
+        """The snapshot of each feature group this version reads.
+
+        One entry per feature group: `feature_group_id`, `feature_group_name`, `feature_group_version`, `commit_id`, `committed_on` (epoch milliseconds) and `table_version` (the Delta version, Iceberg snapshot id or Hudi instant).
+        A feature group without a snapshot has `unpinned_reason` instead.
+        """
+        return self._feature_group_commits
+
+    @property
+    def reproducibility_protocol(self) -> int | None:
+        return self._reproducibility_protocol
 
     @property
     def coalesce(self) -> bool:
@@ -591,6 +659,7 @@ class TrainingDataset(TrainingDatasetBase):
         missing_mandatory_tags=None,
         tags=None,
         lookback=None,
+        spine_anchored=False,
         **kwargs,
     ):
         super().__init__(
@@ -621,9 +690,11 @@ class TrainingDataset(TrainingDatasetBase):
             train_split=train_split,
             time_split_size=time_split_size,
             extra_filter=extra_filter,
+            spine_anchored=spine_anchored,
             data_source=data_source,
             missing_mandatory_tags=missing_mandatory_tags,
             tags=tags,
+            **kwargs,
         )
 
         self._id = id
@@ -1001,6 +1072,8 @@ class TrainingDataset(TrainingDatasetBase):
             "eventStartTime": self._start_time,
             "eventEndTime": self._end_time,
             "extraFilter": self._extra_filter,
+            "spineAnchored": self._spine_anchored,
+            "reproducibilityProtocol": self._reproducibility_protocol,
             "type": "trainingDatasetDTO",
         }
         if self._lookback is not None:

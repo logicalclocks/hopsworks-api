@@ -14,6 +14,8 @@
 #   limitations under the License.
 
 import inspect
+import os
+import tempfile
 
 from hsml import constants
 
@@ -39,6 +41,7 @@ class TestConstants:
             "FRAMEWORK_PYTHON": "PYTHON",
             "FRAMEWORK_SKLEARN": "SKLEARN",
             "FRAMEWORK_LLM": "LLM",
+            "FRAMEWORK_TRITON": "TRITON",
         }
 
         # Assert
@@ -58,7 +61,11 @@ class TestConstants:
             "HOPSFS_MOUNT_PREFIX": "/hopsfs/",
             "MODELS_DATASET": "Models",
             "MODEL_FILES_DIR_NAME": "Files",
-            "MODEL_CACHE_DIR_DEFAULT": "/tmp/hopsworks/models",
+            "MODEL_CACHE_DIR_DEFAULT": os.path.join(
+                tempfile.gettempdir(), "hopsworks", "models"
+            )
+            if os.name == "nt"
+            else "/tmp/hopsworks/models",
         }
 
         # Assert
@@ -75,6 +82,7 @@ class TestConstants:
         reserved = (
             "SERVING_SCHEMA_ID",
             "SERVING_FEATURE_VIEW_NAME",
+            "SERVING_FEATURE_LOGGING",
             "SERVING_FEATURE_VIEW_VERSION",
             "SERVING_TRAINING_DATASET_VERSION",
             "SERVING_SCRIPT_KIND",
@@ -92,6 +100,7 @@ class TestConstants:
             "DEFAULT_PREDICTOR_SCRIPT": "default_predictor.py",
             "DEPLOYMENT_SCHEMA_ID_ENV_VAR": "SERVING_SCHEMA_ID",
             "FEATURE_VIEW_NAME_ENV_VAR": "SERVING_FEATURE_VIEW_NAME",
+            "FEATURE_LOGGING_ENV_VAR": "SERVING_FEATURE_LOGGING",
             "FEATURE_VIEW_VERSION_ENV_VAR": "SERVING_FEATURE_VIEW_VERSION",
             "TRAINING_DATASET_VERSION_ENV_VAR": "SERVING_TRAINING_DATASET_VERSION",
             "MAX_BATCH_ROWS_ENV_VAR": "SERVING_MAX_BATCH_ROWS",
@@ -220,6 +229,7 @@ class TestConstants:
             "MODEL_SERVER_PYTHON": "PYTHON",
             "MODEL_SERVER_TF_SERVING": "TENSORFLOW_SERVING",
             "MODEL_SERVER_VLLM": "VLLM",
+            "MODEL_SERVER_TRITON": "TRITON",
         }
 
         # Assert
@@ -243,6 +253,22 @@ class TestConstants:
             num_values=len(serving_tools),
             expected_constants=serving_tools,
             prefix="SERVING_TOOL",
+        )
+
+    def test_predictor_loading_strategy_constants(self):
+        # Arrange
+        loading_strategies = {
+            "LOADING_STRATEGY_MOUNT": "MOUNT",
+            "LOADING_STRATEGY_RUNAI_STREAMER": "RUNAI_STREAMER",
+            "LOADING_STRATEGY_DOWNLOAD": "DOWNLOAD",
+        }
+
+        # Assert
+        self._check_added_modified_or_removed_values(
+            constants.PREDICTOR,
+            num_values=len(loading_strategies),
+            expected_constants=loading_strategies,
+            prefix="LOADING_STRATEGY",
         )
 
     # PREDICTOR_STATE

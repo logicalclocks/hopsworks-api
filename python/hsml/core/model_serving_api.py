@@ -14,6 +14,8 @@
 #   limitations under the License.
 #
 
+from __future__ import annotations
+
 import socket
 
 from hopsworks_common.client.exceptions import ModelRegistryException
@@ -29,8 +31,11 @@ class ModelServingApi:
         self._dataset_api = dataset_api.DatasetApi()
         self._serving_api = serving_api.ServingApi()
 
-    def _get(self) -> ModelServing:
+    def _get(self, project_namespace: str | None = None) -> ModelServing:
         """Get model serving for specific project.
+
+        Parameters:
+            project_namespace: Kubernetes namespace of the project.
 
         Returns:
             the model serving metadata
@@ -43,7 +48,11 @@ class ModelServingApi:
                 f"No Models dataset exists in project {_client._project_name}, Please enable the Serving service or create the dataset manually."
             )
 
-        return ModelServing(_client._project_name, _client._project_id)
+        return ModelServing(
+            _client._project_name,
+            _client._project_id,
+            project_namespace=project_namespace,
+        )
 
     def _load_default_configuration(self):
         """Load default configuration and set istio client for model serving."""
@@ -97,17 +106,24 @@ class ModelServingApi:
 
                 if endpoint is not None:
                     # if load balancer (external ip) available
-                    https_port = endpoint._get_port(INFERENCE_ENDPOINTS.PORT_NAME_HTTPS)
-                    port = https_port or endpoint._get_port(
-                        INFERENCE_ENDPOINTS.PORT_NAME_HTTP
-                    )
+                    # the protocol is the one Hopsworks states for the endpoint,
+                    # and its port the one named after it
+                    scheme = endpoint._get_scheme()
+                    port = endpoint._get_scheme_port()
+                    if port is None:
+                        raise ValueError(
+                            f"The inference endpoint {endpoint.type} at "
+                            f"{endpoint.hosts} has no {scheme} port"
+                        )
                     _client = client._get_instance()
                     client.istio.init(
                         endpoint._get_any_host(),
                         port.number,
                         _client._project_name,
                         _client._auth._token,  # reuse hopsworks client token
-                        scheme="https" if https_port else "http",
+                        scheme=scheme,
+                        # the base URL as Hopsworks states it, when it does
+                        url=endpoint.url,
                     )
                     return
 

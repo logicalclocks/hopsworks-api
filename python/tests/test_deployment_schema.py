@@ -630,6 +630,20 @@ class TestInference:
         assert schema.inferred is True
         assert schema.output == {"kind": "predictions", "columns": None}
 
+    def test_shared_join_key_is_one_serving_key(self):
+        # Two feature groups joined on the same key: the view reports the key
+        # once per group, a request carries one value for it.
+        key = SimpleNamespace(
+            required_serving_key="cc_num",
+            feature_name="cc_num",
+            feature_group=SimpleNamespace(features=[]),
+        )
+        schema = ds._infer_deployment_schema(
+            _fv(serving_keys=[key, key]), training_dataset_version=3
+        )
+
+        assert [(f.name, f.type) for f in schema.serving_keys] == [("cc_num", "bigint")]
+
     def test_rejects_unknown_and_label_passed_features(self):
         with pytest.raises(ValueError, match="not a feature of feature view 'fv' v2"):
             ds._infer_deployment_schema(_fv(), passed_features=["nope"])
@@ -1036,3 +1050,214 @@ class TestTimestampCoercion:
         rows = self._schema().rows([{"user_id": 7, "event_time": None}])
 
         assert rows[0]["event_time"] is None
+
+
+class TestCompiledChecks:
+    """The compiled checks must say exactly what the interpreted chain said.
+
+    The reason strings are part of the contract: they reach the caller in the
+    structured 400 the pod answers and in `DeploymentSchemaError`.
+    """
+
+    @pytest.mark.parametrize(
+        "type_, value, reason",
+        [
+            # integers
+            ("int", 1, None),
+            ("int", True, "must be an integer (int)"),
+            ("int", 1.0, "must be an integer (int)"),
+            ("smallint", "1", "must be an integer (smallint)"),
+            ("bigint", 1, None),
+            ("bigint", "12", None),
+            ("bigint", "x", "must be an integer or a decimal string (bigint)"),
+            ("bigint", True, "must be an integer (bigint)"),
+            # floats
+            ("double", 1.5, None),
+            ("double", 2, None),
+            ("double", True, "must be a number (double)"),
+            ("double", float("nan"), "must be a finite number"),
+            ("double", float("inf"), "must be a finite number"),
+            ("double", float("-inf"), "must be a finite number"),
+            ("double", 1e308, None),
+            ("float", "1.5", "must be a number (float)"),
+            ("decimal(10,2)", 1.5, None),
+            ("decimal(10,2)", "1.50", None),
+            ("decimal(10,2)", True, "must be a number (decimal)"),
+            ("decimal(10,2)", "x", "must be a number or a decimal string (decimal)"),
+            # strings and booleans
+            ("string", "a", None),
+            ("string", 1, "must be a string"),
+            ("varchar(10)", "a", None),
+            ("boolean", True, None),
+            ("boolean", 1, "must be a boolean"),
+            # temporal and binary
+            ("timestamp", 1700000000000, None),
+            ("timestamp", "2026-09-13T10:00:00Z", None),
+            (
+                "timestamp",
+                "nope",
+                "must be an RFC 3339 string or epoch milliseconds (timestamp)",
+            ),
+            ("date", "2026-09-13", None),
+            ("date", 20000, None),
+            (
+                "date",
+                "13-09-2026",
+                "must be a YYYY-MM-DD string or days since epoch (date)",
+            ),
+            ("binary", "aGk=", None),
+            ("binary", "!!", "must be a base64 string (binary)"),
+            # complex
+            ("array<int>", [1, 2], None),
+            ("array<int>", [1, None], None),
+            ("array<int>", 1, "must be an array (array<int>)"),
+            ("array<int>", [1, "x"], "element 1 must be an integer (int)"),
+            ("map<string,int>", {"a": 1}, None),
+            ("map<string,int>", {"a": "x"}, "value of 'a' must be an integer (int)"),
+            ("map<string,int>", [], "must be an object (map<string,int>)"),
+            ("struct<a:int,b:string>", {"a": 1, "b": "x"}, None),
+            ("struct<a:int,b:string>", {"a": 1}, "is missing field 'b'"),
+            (
+                "struct<a:int,b:string>",
+                {"a": 1, "b": "x", "c": 2},
+                "has unknown fields ['c']",
+            ),
+            (
+                "struct<a:int,b:string>",
+                {"a": "x", "b": "y"},
+                "field 'a' must be an integer (int)",
+            ),
+            ("struct<a:int,b:string>", 1, "must be an object (struct<a:int,b:string>)"),
+            # unknown and unresolved types accept anything
+            (None, object(), None),
+            ("unresolved", object(), None),
+        ],
+    )
+    def test_reason_for(self, type_, value, reason):
+        assert ds._check_value(type_, value) == reason
+
+    def test_an_int_subclass_is_still_an_integer(self):
+        class Counter(int):
+            pass
+
+        assert ds._check_value("int", Counter(3)) is None
+
+    def test_a_str_subclass_is_still_a_string(self):
+        class Name(str):
+            pass
+
+        assert ds._check_value("string", Name("a")) is None
+
+    def test_a_numpy_float_keeps_its_finite_check(self):
+        numpy = pytest.importorskip("numpy")
+
+        assert ds._check_value("double", numpy.float64(1.5)) is None
+        assert (
+            ds._check_value("double", numpy.float64("nan")) == "must be a finite number"
+        )
+
+    def test_a_changed_field_type_gets_the_check_for_its_new_type(self):
+        """The checks are cached on the type string, so nothing has to be invalidated."""
+        field = SchemaField("v", "int", True)
+        schema = DeploymentSchema(passed_features=[field])
+        assert schema.validate_instances([{"v": "x"}])[0]["reason"] == (
+            "must be an integer (int)"
+        )
+
+        field.type = "string"
+        assert schema.validate_instances([{"v": "x"}]) == []
+
+
+class TestEncodeDoesNotCopyWhatItCannotChange:
+    def test_a_json_native_row_is_returned_as_it_is(self):
+        rows = [{"a": 1, "b": "x", "c": None, "d": 1.5, "e": True}]
+
+        encoded = ds._encode_instances(rows)
+
+        assert encoded[0] is rows[0]
+
+    def test_a_row_that_needs_encoding_is_copied_not_mutated(self):
+        rows = [{"when": datetime.datetime(2026, 9, 13, tzinfo=datetime.timezone.utc)}]
+        original = dict(rows[0])
+
+        encoded = ds._encode_instances(rows)
+
+        assert encoded[0] == {"when": "2026-09-13T00:00:00Z"}
+        assert rows[0] == original, "the caller's row must not be touched"
+
+    def test_a_nested_list_is_returned_as_it_is_when_native(self):
+        value = [1, 2, None, 3]
+
+        assert ds._encode_value(value) is value
+
+    def test_a_tuple_is_still_converted_to_a_list(self):
+        assert ds._encode_value((1, 2)) == [1, 2]
+
+
+class TestTensors:
+    """The v2 tensors of the gRPC protocol give back what was put in."""
+
+    def test_integer_predictions_stay_integers(self):
+        (tensor,) = ds._encode_outputs({"predictions": [2**60 + 1, 2]})
+
+        assert tensor["datatype"] == "INT64"
+        assert ds._decode_outputs([tensor]) == {"predictions": [2**60 + 1, 2]}
+
+    def test_values_no_typed_tensor_holds_exactly_travel_as_json(self):
+        beyond_int64 = [2**63, 1]
+        mixed = [1.5, 2**60 + 1]
+        for values in (beyond_int64, mixed):
+            (tensor,) = ds._encode_outputs(values)
+            assert tensor["datatype"] == ds.JSON_DATATYPE
+            assert ds._decode_outputs([tensor]) == {"predictions": values}
+        (tensor,) = ds._encode_outputs([1.5, 2])
+        assert tensor["datatype"] == "FP64"
+
+    def test_booleans_and_scalars_keep_their_type(self):
+        (flags,) = ds._encode_outputs({"flags": [True, False]})
+        (scalar,) = ds._encode_outputs(3)
+
+        assert flags["datatype"] == "BOOL"
+        assert (scalar["datatype"], scalar["shape"]) == ("INT64", [])
+        assert ds._decode_outputs([scalar]) == {"predictions": 3}
+
+    def test_a_bigint_input_beyond_int64_travels_as_json(self):
+        schema = DeploymentSchema(serving_keys=[{"name": "id", "type": "bigint"}])
+
+        (tensor,) = ds._encode_rows(schema, [{"id": 2**70}])
+
+        assert tensor["datatype"] == ds.JSON_DATATYPE
+        assert ds._decode_rows([tensor]) == [{"id": 2**70}]
+
+    def test_rows_that_differ_in_optional_fields_arrive_as_sent(self):
+        # Omitting an optional non-nullable field is valid; a column of the field
+        # would give the row that omitted it a null, which is not.
+        schema = DeploymentSchema(
+            serving_keys=[{"name": "id", "type": "bigint"}],
+            extra_logging_features=[
+                {"name": "trace", "type": "string", "nullable": False}
+            ],
+        )
+        rows = [{"id": 1, "trace": "first"}, {"id": 2}]
+        assert schema.validate_instances(rows) == []
+
+        tensors = ds._encode_rows(schema, rows)
+        decoded = ds._decode_rows(tensors)
+
+        assert [t["name"] for t in tensors] == [ds.ROWS_TENSOR]
+        assert decoded == rows
+        assert schema.validate_instances(decoded) == []
+
+    def test_rows_carrying_the_same_fields_stay_one_tensor_per_field(self):
+        schema = DeploymentSchema(
+            serving_keys=[{"name": "id", "type": "bigint"}],
+            extra_logging_features=[
+                {"name": "trace", "type": "string", "nullable": False}
+            ],
+        )
+        rows = [{"id": 1}, {"id": 2}]
+
+        tensors = ds._encode_rows(schema, rows)
+
+        assert [(t["name"], t["datatype"]) for t in tensors] == [("id", "INT64")]
+        assert ds._decode_rows(tensors) == rows

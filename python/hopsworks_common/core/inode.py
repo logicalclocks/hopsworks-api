@@ -38,6 +38,7 @@ class Inode:
         self._permission = attributes.get("permission")
         self._modification_time = attributes.get("modification_time")
         self._under_construction = attributes.get("under_construction")
+        self._size = attributes.get("size")
 
     @classmethod
     def from_response_json(cls, json_dict: dict[str, Any]) -> list[Inode]:

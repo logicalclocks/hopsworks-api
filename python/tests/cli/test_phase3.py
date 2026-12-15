@@ -8,8 +8,10 @@ it for raw REST calls (connector create/delete).
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from unittest import mock
 
+import pytest
 from click.testing import CliRunner
 from hopsworks.cli.main import cli
 
@@ -72,9 +74,24 @@ def test_deployment_logs_download_calls_download_logs(mock_project):
     mock_project.get_model_serving.return_value = ms
     result = CliRunner().invoke(cli, ["deployment", "logs", "fraud", "--download"])
     assert result.exit_code == 0, result.output
-    deployment.download_logs.assert_called_once_with()
+    deployment.download_logs.assert_called_once_with(path=None)
     deployment.read_logs.assert_not_called()
     assert "/tmp/a.log" in result.output
+
+
+def test_deployment_logs_download_goes_to_the_given_dir(mock_project, tmp_path):
+    ms = mock.MagicMock()
+    deployment = mock.MagicMock()
+    deployment.download_logs.return_value = []
+    ms.get_deployment.return_value = deployment
+    mock_project.get_model_serving.return_value = ms
+    logs = tmp_path / "Logs" / "factory" / "churn"
+    result = CliRunner().invoke(
+        cli, ["deployment", "logs", "fraud", "--download", "--dir", str(logs)]
+    )
+    assert result.exit_code == 0, result.output
+    deployment.download_logs.assert_called_once_with(path=str(logs))
+    assert logs.is_dir()
 
 
 def test_deployment_logs_download_conflicts_with_follow_and_source(mock_project):
@@ -117,6 +134,95 @@ def test_deployment_create_via_model_deploy(mock_project):
     model.deploy.assert_called_once()
 
 
+def test_deployment_create_sets_the_cores_and_memory_it_is_given(mock_project):
+    mr = mock.MagicMock()
+    model = mock.MagicMock()
+    model.version = 1
+    model.deploy.return_value = mock.MagicMock()
+    mr.get_models.return_value = [model]
+    mock_project.get_model_registry.return_value = mr
+    result = CliRunner().invoke(cli, ["deployment", "create", "fraud", "--cores", "2"])
+    assert result.exit_code == 0, result.output
+    resources = model.deploy.call_args.kwargs["resources"]
+    assert (resources.limits.cores, resources.limits.memory) == (2, 1024)
+    assert (resources.requests.cores, resources.requests.memory) == (1, 1024)
+    assert resources.num_instances == 1
+
+    model.deploy.reset_mock()
+    result = CliRunner().invoke(cli, ["deployment", "create", "fraud"])
+    assert result.exit_code == 0, result.output
+    assert model.deploy.call_args.kwargs["resources"] is None
+
+
+def test_deployment_create_requests_the_gpus_it_is_given(mock_project):
+    mr = mock.MagicMock()
+    model = mock.MagicMock()
+    model.version = 1
+    model.deploy.return_value = mock.MagicMock()
+    mr.get_models.return_value = [model]
+    mock_project.get_model_registry.return_value = mr
+    result = CliRunner().invoke(
+        cli,
+        [
+            "deployment",
+            "create",
+            "llm",
+            "--gpus",
+            "2",
+            "--loading-strategy",
+            "runai_streamer",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    kwargs = model.deploy.call_args.kwargs
+    resources = kwargs["resources"]
+    assert (resources.limits.gpus, resources.requests.gpus) == (2, 2)
+    assert (resources.limits.cores, resources.limits.memory) == (1, 1024)
+    assert kwargs["loading_strategy"] == "RUNAI_STREAMER"
+
+    result = CliRunner().invoke(cli, ["deployment", "create", "llm", "--gpus", "-1"])
+    assert result.exit_code != 0
+
+
+def test_deployment_create_forwards_the_loading_strategy(mock_project):
+    mr = mock.MagicMock()
+    model = mock.MagicMock()
+    model.version = 1
+    model.deploy.return_value = mock.MagicMock()
+    mr.get_models.return_value = [model]
+    mock_project.get_model_registry.return_value = mr
+    result = CliRunner().invoke(
+        cli, ["deployment", "create", "fraud", "--loading-strategy", "download"]
+    )
+    assert result.exit_code == 0, result.output
+    assert model.deploy.call_args.kwargs["loading_strategy"] == "DOWNLOAD"
+
+    model.deploy.reset_mock()
+    result = CliRunner().invoke(cli, ["deployment", "create", "fraud"])
+    assert result.exit_code == 0, result.output
+    assert model.deploy.call_args.kwargs["loading_strategy"] is None
+
+
+def test_deployment_create_deploys_the_latest_version_whatever_the_order(mock_project):
+    # The registry lists versions newest first, so the last one is version 1.
+    versions = []
+    for number in (3, 1, 2):
+        model = mock.MagicMock()
+        model.version = number
+        model.deploy.return_value = mock.MagicMock()
+        versions.append(model)
+    mr = mock.MagicMock()
+    mr.get_models.return_value = versions
+    mock_project.get_model_registry.return_value = mr
+    result = CliRunner().invoke(
+        cli, ["deployment", "create", "fraud", "--name", "fraud"]
+    )
+    assert result.exit_code == 0, result.output
+    versions[0].deploy.assert_called_once()
+    versions[1].deploy.assert_not_called()
+    versions[2].deploy.assert_not_called()
+
+
 # --- job -------------------------------------------------------------------
 
 
@@ -131,14 +237,71 @@ def test_job_run_with_wait(mock_project):
     result = CliRunner().invoke(cli, ["job", "run", "etl", "--wait"])
     assert result.exit_code == 0, result.output
     job.run.assert_called_with(
-        args=None, await_termination=True, start_time=None, end_time=None
+        args=None,
+        await_termination=True,
+        start_time=None,
+        end_time=None,
+        resources=None,
     )
+
+
+def test_job_run_passes_the_resources_of_the_execution(mock_project):
+    api = mock.MagicMock()
+    job = mock.MagicMock()
+    job.run.return_value = mock.MagicMock(id=6, state="INITIALIZING")
+    api.get_job.return_value = job
+    mock_project.get_job_api.return_value = api
+    result = CliRunner().invoke(
+        cli,
+        ["job", "run", "etl", "--resources", '{"resourceConfig": {"memory": 16384}}'],
+    )
+    assert result.exit_code == 0, result.output
+    assert job.run.call_args.kwargs["resources"] == {
+        "resourceConfig": {"memory": 16384}
+    }
+
+
+@pytest.mark.parametrize("value", ["{not json", "[1, 2]"])
+def test_job_run_rejects_resources_that_are_not_a_json_object(mock_project, value):
+    api = mock.MagicMock()
+    job = mock.MagicMock()
+    api.get_job.return_value = job
+    mock_project.get_job_api.return_value = api
+    result = CliRunner().invoke(cli, ["job", "run", "etl", "--resources", value])
+    assert result.exit_code != 0
+    assert "--resources" in result.output
+    job.run.assert_not_called()
+
+
+def test_job_backfill_reads_a_timestamp_without_offset_as_utc(mock_project):
+    api = mock.MagicMock()
+    job = mock.MagicMock()
+    job.run.return_value = mock.MagicMock(id=7, state="INITIALIZING")
+    api.get_job.return_value = job
+    mock_project.get_job_api.return_value = api
+    result = CliRunner().invoke(
+        cli,
+        [
+            "job",
+            "backfill",
+            "etl",
+            "--start-time",
+            "2026-03-26",
+            "--end-time",
+            "2026-10-24T09:08:33+0000",
+            "--no-wait",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    kwargs = job.run.call_args.kwargs
+    assert kwargs["start_time"] == datetime(2026, 3, 26, tzinfo=timezone.utc)
+    assert kwargs["end_time"] == datetime(2026, 10, 24, 9, 8, 33, tzinfo=timezone.utc)
 
 
 def test_job_schedule(mock_project):
     api = mock.MagicMock()
     job = mock.MagicMock()
-    job.schedule.return_value = mock.MagicMock()
+    job.schedule.return_value = mock.MagicMock(next_execution_date_time=None)
     api.get_job.return_value = job
     mock_project.get_job_api.return_value = api
     result = CliRunner().invoke(cli, ["job", "schedule", "etl", "0 0 * * * ?"])
@@ -167,9 +330,11 @@ def test_job_history(mock_project):
     e1 = mock.MagicMock()
     e1.id, e1.state, e1.final_status = 1, "FINISHED", "SUCCEEDED"
     e1.submission_time = "2026-04-01"
+    e1.duration = 41_400
     e2 = mock.MagicMock()
     e2.id, e2.state, e2.final_status = 2, "RUNNING", "-"
     e2.submission_time = "2026-04-02"
+    e2.duration = None
     job.get_executions.return_value = [e1, e2]
     api.get_job.return_value = job
     mock_project.get_job_api.return_value = api
@@ -178,6 +343,9 @@ def test_job_history(mock_project):
     # Most recent first
     lines = [ln for ln in result.output.splitlines() if ln.startswith(("1", "2"))]
     assert lines and lines[0].startswith("2")
+    # The finished run's duration in seconds; a running one has none yet.
+    assert lines[1].split()[-1] == "41"
+    assert lines[0].split()[-1] == "-"
 
 
 def test_job_logs(mock_project):
@@ -206,7 +374,7 @@ def test_job_logs_stdout(mock_project):
         fd.write("warn: something\n")
     api = mock.MagicMock()
     job = mock.MagicMock()
-    execution = mock.MagicMock()
+    execution = mock.MagicMock(state="FINISHED")
     execution.download_logs.return_value = (out, err)
     job.get_executions.return_value = [execution]
     api.get_job.return_value = job
@@ -371,7 +539,52 @@ def test_datasource_delete_calls_rest(mock_project):
     assert result.exit_code == 0, result.output
     call = fake_client._send_request.call_args
     assert call.args[0] == "DELETE"
-    assert "mydb" in call.args[1]
+    assert call.args[1][-2:] == ["storageconnectors", "mydb"]
+
+
+@pytest.mark.parametrize("backend_version", ["5.3.0", None])
+def test_datasource_delete_keeps_data(mock_project, backend_version):
+    fs = mock_project.get_feature_store.return_value
+    fs.id = 67
+    fake_client = mock.MagicMock()
+    fake_client._project_id = 119
+    with (
+        mock.patch("hopsworks_common.client._get_instance", return_value=fake_client),
+        mock.patch(
+            "hopsworks_common.client._get_connection",
+            return_value=mock.MagicMock(backend_version=backend_version),
+        ),
+    ):
+        result = CliRunner().invoke(
+            cli, ["datasource", "delete", "mydb", "--yes", "--keep-data"]
+        )
+    assert result.exit_code == 0, result.output
+    call = fake_client._send_request.call_args
+    assert call.args[1][-3:] == ["storageconnectors", "mydb", "keepdata"]
+    assert call.kwargs["query_params"] is None
+
+
+@pytest.mark.parametrize("backend_version", ["5.2.4", "v5.2.4"])
+def test_datasource_delete_keeping_data_refuses_an_older_backend(
+    mock_project, backend_version
+):
+    fs = mock_project.get_feature_store.return_value
+    fs.id = 67
+    fake_client = mock.MagicMock()
+    fake_client._project_id = 119
+    with (
+        mock.patch("hopsworks_common.client._get_instance", return_value=fake_client),
+        mock.patch(
+            "hopsworks_common.client._get_connection",
+            return_value=mock.MagicMock(backend_version=backend_version),
+        ),
+    ):
+        result = CliRunner().invoke(
+            cli, ["datasource", "delete", "mydb", "--yes", "--keep-data"]
+        )
+    assert result.exit_code != 0
+    assert backend_version in result.output
+    fake_client._send_request.assert_not_called()
 
 
 def test_datasource_databases_delegates_to_sdk(mock_project):
@@ -403,6 +616,14 @@ def test_superset_dashboard_list(mock_project):
     result = CliRunner().invoke(cli, ["superset", "dashboard", "list"])
     assert result.exit_code == 0, result.output
     assert "Ops" in result.output
+
+
+def test_superset_outside_the_cluster_fails_with_a_reason(mock_project):
+    with mock.patch("hopsworks_common.client._is_external", return_value=True):
+        result = CliRunner().invoke(cli, ["superset", "dashboard", "list"])
+    assert result.exit_code != 0
+    assert "only inside the cluster" in result.output
+    mock_project.get_superset_api.assert_not_called()
 
 
 def test_superset_dashboard_create(mock_project):

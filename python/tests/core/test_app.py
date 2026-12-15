@@ -117,6 +117,7 @@ class TestApp:
 
     def test_app_url_when_serving(self, mocker):
         mock_client = mocker.patch("hopsworks_common.client._get_instance")
+        mock_client.return_value._replace_public_host.side_effect = lambda url: url
         mock_client.return_value._base_url = "https://myhost:443"
 
         app = App(
@@ -130,6 +131,7 @@ class TestApp:
 
     def test_app_url_when_serving_with_prefixed_path(self, mocker):
         mock_client = mocker.patch("hopsworks_common.client._get_instance")
+        mock_client.return_value._replace_public_host.side_effect = lambda url: url
         mock_client.return_value._base_url = "https://myhost:443"
 
         app = App(
@@ -161,7 +163,9 @@ class TestApp:
         assert app.app_url is None
 
     def test_run_waits_for_serving(self, mocker):
-        mocker.patch("hopsworks_common.client._get_instance")
+        mock_client = mocker.patch("hopsworks_common.client._get_instance")
+        mock_client.return_value._base_url = "https://myhost:443"
+        mock_client.return_value._replace_public_host.side_effect = lambda url: url
         mocker.patch("hopsworks_common.app.time.sleep")
         mock_api = mocker.patch(
             "hopsworks_common.core.app_api.AppApi",
@@ -203,7 +207,9 @@ class TestApp:
         assert "App failed to start" in str(e_info.value)
 
     def test_redeploy_waits_for_serving(self, mocker):
-        mocker.patch("hopsworks_common.client._get_instance")
+        mock_client = mocker.patch("hopsworks_common.client._get_instance")
+        mock_client.return_value._base_url = "https://myhost:443"
+        mock_client.return_value._replace_public_host.side_effect = lambda url: url
         mocker.patch("hopsworks_common.app.time.sleep")
         mock_api = mocker.patch(
             "hopsworks_common.core.app_api.AppApi",
@@ -249,12 +255,12 @@ class TestApp:
             "hopsworks_common.core.app_api.AppApi",
         )
 
-        app = App(name="my_app", state="STOPPED")
+        app = App(job_id=17, name="my_app", state="STOPPED")
         app._app_api = mock_api.return_value
 
         app.delete()
 
-        mock_api.return_value._delete.assert_called_once_with("my_app")
+        mock_api.return_value._delete.assert_called_once_with("my_app", 17)
 
     def test_get_logs(self, mocker):
         mocker.patch("hopsworks_common.client._get_instance")
@@ -266,6 +272,9 @@ class TestApp:
 
         app = App(name="my_app", state="KILLED", execution_id=10)
         app._app_api = mock_api.return_value
+        mock_api.return_value.get_app.return_value = App(
+            name="my_app", state="KILLED", execution_id=10
+        )
 
         logs = app.get_logs()
 
@@ -287,6 +296,9 @@ class TestApp:
 
         app = App(name="my_app", state="KILLED", execution_id=10)
         app._app_api = mock_api.return_value
+        mock_api.return_value.get_app.return_value = App(
+            name="my_app", state="KILLED", execution_id=10
+        )
 
         assert app.get_logs() == {"stdout": "", "stderr": ""}
 
@@ -297,6 +309,9 @@ class TestApp:
 
         app = App(name="my_app", state="KILLED", execution_id=10)
         app._app_api = mock_api.return_value
+        mock_api.return_value.get_app.return_value = App(
+            name="my_app", state="KILLED", execution_id=10
+        )
 
         assert app.get_logs() == {"stdout": "", "stderr": ""}
 
@@ -307,6 +322,9 @@ class TestApp:
 
         app = App(name="my_app", state="KILLED", execution_id=10)
         app._app_api = mock_api.return_value
+        mock_api.return_value.get_app.return_value = App(
+            name="my_app", state="KILLED", execution_id=10
+        )
 
         assert app.get_logs() == {"stdout": "", "stderr": ""}
 
@@ -329,6 +347,8 @@ class TestApp:
         mocker.patch("hopsworks_common.client._get_instance")
 
         app = App(name="my_app", state="STOPPED", execution_id=None)
+        app._app_api = mocker.Mock()
+        app._app_api.get_app.return_value = App(name="my_app", state="STOPPED")
 
         with pytest.raises(exceptions.JobExecutionException) as e_info:
             app.get_logs()
@@ -443,6 +463,7 @@ class TestApp:
 
     def test_public_url_built_from_client_and_token(self, mocker):
         mock_client = mocker.patch("hopsworks_common.client._get_instance")
+        mock_client.return_value._replace_public_host.side_effect = lambda url: url
         mock_client.return_value._base_url = "https://myhost:443"
         mock_client.return_value._project_name = "proj"
 
@@ -456,6 +477,7 @@ class TestApp:
 
     def test_make_public_sets_state_and_returns_url(self, mocker):
         mock_client = mocker.patch("hopsworks_common.client._get_instance")
+        mock_client.return_value._replace_public_host.side_effect = lambda url: url
         mock_client.return_value._base_url = "https://myhost:443"
         mock_client.return_value._project_name = "proj"
         mock_api = mocker.patch("hopsworks_common.core.app_api.AppApi")
@@ -485,3 +507,187 @@ class TestApp:
         mock_api.return_value._set_public.assert_called_once_with("my_app", False)
         assert app.public_access is False
         assert app.public_url is None
+
+
+class TestAppTables:
+    def _app(self, mocker, **extra):
+        mocker.patch("hopsworks_common.client._get_instance")
+        return App.from_response_json(
+            {"jobId": 7, "name": "reviews", "state": "RUNNING", **extra}
+        )
+
+    def test_managed_fields_from_response(self, mocker):
+        app = self._app(
+            mocker, managedDb=True, tablePrefix="app_reviews__", tableCount=2
+        )
+        assert app.managed_db is True
+        assert app.table_prefix == "app_reviews__"
+        assert app.table_count == 2
+
+    def test_identity_signing_from_response(self, mocker):
+        assert self._app(mocker, signIdentity=True).sign_identity is True
+        assert self._app(mocker).sign_identity is False
+
+    def test_older_app_is_not_managed(self, mocker):
+        app = self._app(mocker)
+        assert app.managed_db is False
+        assert app.table_prefix is None
+        assert app.table_count == 0
+
+    def test_register_table_adds_missing_prefix(self, mocker):
+        app = self._app(mocker, managedDb=True, tablePrefix="app_reviews__")
+        register = mocker.patch.object(
+            AppApi, "_register_table", return_value={"name": "app_reviews__notes"}
+        )
+        assert app.register_table("notes") == "app_reviews__notes"
+        register.assert_called_once_with("reviews", "app_reviews__notes")
+
+    def test_register_table_keeps_a_prefixed_name(self, mocker):
+        app = self._app(mocker, managedDb=True, tablePrefix="app_reviews__")
+        register = mocker.patch.object(
+            AppApi, "_register_table", return_value={"name": "app_reviews__notes"}
+        )
+        app.register_table("app_reviews__notes")
+        register.assert_called_once_with("reviews", "app_reviews__notes")
+
+    def test_get_table_decamelizes_columns(self, mocker):
+        app = self._app(mocker, managedDb=True, tablePrefix="app_reviews__")
+        mocker.patch.object(
+            AppApi,
+            "_get_table",
+            return_value={
+                "name": "app_reviews__notes",
+                "columns": [{"name": "id", "defaultValue": None, "primary": True}],
+            },
+        )
+        table = app.get_table("app_reviews__notes")
+        assert table["columns"][0]["default_value"] is None
+        assert table["columns"][0]["primary"] is True
+
+    def test_get_tables_delegates(self, mocker):
+        app = self._app(mocker, managedDb=True, tablePrefix="app_reviews__")
+        get_tables = mocker.patch.object(
+            AppApi, "_get_tables", return_value=[{"name": "app_reviews__notes"}]
+        )
+        assert app.get_tables() == [{"name": "app_reviews__notes"}]
+        get_tables.assert_called_once_with("reviews")
+
+    def test_get_tables_says_where_each_table_is_stored(self, mocker):
+        app = self._app(mocker, managedDb=True, tablePrefix="app_reviews__")
+        mocker.patch.object(
+            AppApi,
+            "_get_tables",
+            return_value=[
+                {"name": "app_reviews__notes", "onDisk": True, "inMemory": False},
+                {"name": "app_reviews__settings", "onDisk": False, "inMemory": True},
+                {"name": "app_reviews__later", "created": False},
+            ],
+        )
+        notes, settings, later = app.get_tables()
+        assert (notes["on_disk"], notes["in_memory"]) == (True, False)
+        assert (settings["on_disk"], settings["in_memory"]) == (False, True)
+        assert "in_memory" not in later
+        assert (notes["onDisk"], settings["onDisk"]) == (True, False)
+        assert "onDisk" not in later
+
+    def test_get_tables_keeps_on_disk_under_its_earlier_key(self, mocker):
+        app = self._app(mocker, managedDb=True, tablePrefix="app_reviews__")
+        # A backend from before in-memory app tables sends onDisk only.
+        mocker.patch.object(
+            AppApi,
+            "_get_tables",
+            return_value=[
+                {
+                    "name": "app_reviews__notes",
+                    "registered": "2026-11-01T10:00:00Z",
+                    "created": True,
+                    "rows": 3,
+                    "onDisk": True,
+                }
+            ],
+        )
+        (notes,) = app.get_tables()
+        assert notes["onDisk"] is True
+        assert notes["on_disk"] is True
+        assert "in_memory" not in notes
+
+    def test_get_table_says_where_the_table_is_stored(self, mocker):
+        app = self._app(mocker, managedDb=True, tablePrefix="app_reviews__")
+        mocker.patch.object(
+            AppApi,
+            "_get_table",
+            return_value={
+                "name": "app_reviews__settings",
+                "onDisk": False,
+                "inMemory": True,
+                "columns": [{"name": "name", "primary": True, "onDisk": False}],
+            },
+        )
+        table = app.get_table("app_reviews__settings")
+        assert table["in_memory"] is True
+        assert table["on_disk"] is False
+        assert table["columns"][0]["on_disk"] is False
+
+    def test_preview_table_delegates_with_limit(self, mocker):
+        app = self._app(mocker, managedDb=True, tablePrefix="app_reviews__")
+        preview = mocker.patch.object(
+            AppApi, "_preview_table", return_value={"columns": ["id"], "rows": [["1"]]}
+        )
+        assert app.preview_table("app_reviews__notes", limit=5)["rows"] == [["1"]]
+        preview.assert_called_once_with("reviews", "app_reviews__notes", 5)
+
+    def test_refresh_copies_table_metadata(self, mocker):
+        app = self._app(mocker, managedDb=True, tablePrefix="app_reviews__")
+        assert app.table_count == 0
+        mocker.patch.object(
+            AppApi,
+            "get_app",
+            return_value=App.from_response_json(
+                {
+                    "jobId": 7,
+                    "name": "reviews",
+                    "state": "RUNNING",
+                    "managedDb": True,
+                    "tablePrefix": "app_reviews__",
+                    "tableCount": 1,
+                }
+            ),
+        )
+        app._refresh()
+        assert app.table_count == 1
+        assert app.managed_db is True
+        assert app.table_prefix == "app_reviews__"
+
+    def test_create_table_sends_the_definition_with_the_prefixed_name(self, mocker):
+        app = self._app(mocker, managedDb=True, tablePrefix="app_reviews__")
+        register = mocker.patch.object(
+            AppApi, "_register_table", return_value={"name": "app_reviews__notes"}
+        )
+        name = app.create_table("notes", "id BIGINT PRIMARY KEY, note TEXT")
+        assert name == "app_reviews__notes"
+        register.assert_called_once_with(
+            app.name,
+            "app_reviews__notes",
+            "id BIGINT PRIMARY KEY, note TEXT",
+            in_memory=False,
+        )
+
+    def test_create_table_in_memory_passes_the_flag_not_sql(self, mocker):
+        app = self._app(mocker, managedDb=True, tablePrefix="app_reviews__")
+        register = mocker.patch.object(
+            AppApi, "_register_table", return_value={"name": "app_reviews__settings"}
+        )
+        definition = "name VARCHAR(100) PRIMARY KEY, value TEXT"
+        name = app.create_table("settings", definition, in_memory=True)
+        assert name == "app_reviews__settings"
+        register.assert_called_once_with(
+            app.name, "app_reviews__settings", definition, in_memory=True
+        )
+
+    def test_alter_table_sends_the_alteration(self, mocker):
+        app = self._app(mocker, managedDb=True, tablePrefix="app_reviews__")
+        alter = mocker.patch.object(AppApi, "_alter_table", return_value={})
+        app.alter_table("notes", "ADD COLUMN score DOUBLE")
+        alter.assert_called_once_with(
+            app.name, "app_reviews__notes", "ADD COLUMN score DOUBLE"
+        )

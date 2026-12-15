@@ -19,6 +19,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import weakref
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
@@ -53,6 +54,59 @@ if HAS_AIOMYSQL and HAS_SQLALCHEMY:
 
 
 _logger = logging.getLogger(__name__)
+
+
+def _is_connection_error(error: BaseException) -> bool:
+    """Whether a failed read means its pooled connection is gone.
+
+    aiomysql raises the pymysql errors, and `InterfaceError` and
+    `OperationalError` are the two that cover a connection closed by the server,
+    a dropped socket and a failed reconnect. Named by string so this stays
+    usable when the driver is absent, and so a driver that wraps them in its own
+    class is still recognised.
+    """
+    for klass in type(error).__mro__:
+        if klass.__name__ in ("InterfaceError", "OperationalError"):
+            return True
+    return False
+
+
+# Longest an explicit close waits for a loop to release its pool's connections.
+_POOL_CLOSE_SECONDS = 10.0
+
+
+def _terminate_pool(pool) -> None:
+    """Close what can still be closed of a pool whose loop is gone.
+
+    A pool is closed properly by `close()` and an awaited `wait_closed()` on its own
+    loop, which also releases the idle connections; once that loop is closed nothing
+    can be awaited on it, `terminate()` drops the connections that were in use, and the
+    idle ones go with the loop when it is collected.
+    """
+    with contextlib.suppress(Exception):
+        pool.terminate()
+
+
+def _opened(opening):
+    """The `(pool, lifetime)` a pool-opening task produced, `None` while it has not."""
+    if not opening.done() or opening.cancelled() or opening.exception() is not None:
+        return None
+    return opening.result()
+
+
+def _scan_specs(scan_executions: dict[int, tuple]) -> dict[int, tuple]:
+    """What `_execute_batch_reads` needs of each per-entry scan: its statement and its binds."""
+    return {
+        index: (statement, unique_binds)
+        for index, (statement, unique_binds, _) in scan_executions.items()
+    }
+
+
+def _running_loop():
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None
 
 
 class OnlineStoreSqlClient:
@@ -136,6 +190,8 @@ class OnlineStoreSqlClient:
         self._connection_options = None
 
         self._async_task_thread = None
+        # Keyed by event loop: a pool belongs to the loop that created it.
+        self._loop_connection_pools = weakref.WeakKeyDictionary()
 
     def _close(self) -> None:
         """Release the online store connection pool held by this client.
@@ -148,7 +204,11 @@ class OnlineStoreSqlClient:
         reachable is never finalized. Each pool holds one connection per feature
         group in the view, so a process that initialises serving repeatedly can
         exhaust the online store's `max_connections`.
+
+        Both kinds of pool go: the task thread's, and the per-loop ones the awaited
+        lookups build, each closed on its own loop where that loop can still run.
         """
+        self._close_loop_connection_pools()
         thread = self._async_task_thread
         if thread is not None:
             if thread._shutdown():
@@ -379,10 +439,9 @@ class OnlineStoreSqlClient:
                     query_online = self._parametrize_query(param.name, query_online)
             else:
                 query_online = self._parametrize_query("batch_ids", query_online)
-            if (
-                getattr(prepared_statement, "aggregate_window", None) is not None
-                and self._has_unquoted_placeholder(query_online)
-            ):
+            if getattr(
+                prepared_statement, "aggregate_window", None
+            ) is not None and self._has_unquoted_placeholder(query_online):
                 # pushdown aggregation (FSTORE-2059): the trailing ? is the window's
                 # lower bound, bound at read time as now - window from the client's
                 # UTC clock — the same reference the RonSQL path substitutes, so the
@@ -394,10 +453,9 @@ class OnlineStoreSqlClient:
                 self._aggregate_window_by_serving_index[
                     prepared_statement.prepared_statement_index
                 ] = prepared_statement.aggregate_window
-            if (
-                getattr(prepared_statement, "collect_n", None) is not None
-                and self._has_unquoted_placeholder(query_online)
-            ):
+            if getattr(
+                prepared_statement, "collect_n", None
+            ) is not None and self._has_unquoted_placeholder(query_online):
                 # collect (most recent N rows per entity): the trailing ? caps the
                 # rank filter. Vector folds bind the full collect N; scan_vectors
                 # narrows it to min(limit, N) so MySQL stops returning rows the
@@ -459,26 +517,48 @@ class OnlineStoreSqlClient:
 
         if not self._async_task_thread:
             # Create the async event thread if it is not already running and start it.
-            # The pool minimum is one connection per statement (the single-vector
-            # fan-out); collect statements add per-entry batch scans, so the pool
-            # MAXIMUM is raised to let those run concurrently instead of serializing
-            # on a one-connection pool (review X9). User minsize/maxsize options win.
-            statement_count = len(self._prepared_statements[self.SINGLE_VECTOR_KEY])
-            pool_max = statement_count
-            if self._collect_n_by_serving_index:
-                pool_max = max(statement_count, self._COLLECT_SCAN_POOL_SIZE)
             self._async_task_thread = AsyncTaskThread(
                 connection_pool_initializer=self._get_connection_pool,
                 connection_test=self._test_connection,
-                connection_pool_params=(statement_count, pool_max),
+                connection_pool_params=self._connection_pool_params(),
+                # One in-flight read per pooled connection: queueing more only
+                # moves the wait from the loop to the pool. It is the pool's own
+                # size, not the number of prepared statements, because a caller
+                # that asked for a larger pool asked to read more at once. Those
+                # coincide only when the pool is left at its default, and a view
+                # over one feature group would otherwise read one at a time no
+                # matter what the connection options said.
+                max_concurrent_tasks=self._connection_pool_size(
+                    self._connection_pool_params()[-1]
+                ),
+                is_connection_error=_is_connection_error,
             )
             self._async_task_thread.start()
+
+    def _connection_pool_params(self) -> tuple[int, ...]:
+        """The pool's default minimum size and, when it differs, its default maximum.
+
+        The minimum is one connection per statement (the single-vector fan-out).
+        Collect statements add per-entry batch scans, so the maximum is raised to let
+        those run concurrently instead of serializing on a one-connection pool (review
+        X9). User minsize/maxsize options win.
+        """
+        statements = len(self._prepared_statements[self.SINGLE_VECTOR_KEY])
+        if self._collect_n_by_serving_index:
+            return statements, max(statements, self._COLLECT_SCAN_POOL_SIZE)
+        return (statements,)
+
+    def _connection_pool_size(self, default_size: int) -> int:
+        """How many connections the pool will hold, which is how many reads can run."""
+        options = self._connection_options or {}
+        return max(int(options.get("maxsize", default_size) or default_size), 1)
 
     def _get_single_feature_vector(
         self,
         entry: dict[str, Any],
         logging_data: bool = False,
         feature_vector_with_inference_helpers: bool = False,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
         """Retrieve single vector with parallel queries using aiomysql engine.
 
@@ -491,6 +571,7 @@ class OnlineStoreSqlClient:
             entry: Primary key values used to look up the feature vector.
             logging_data: Whether to include inference helper columns for logging.
             feature_vector_with_inference_helpers: Whether to include inference helper columns with regular features.
+            timeout: Seconds to wait for the read, covering the wait for a free connection as well as the query.
 
         Returns:
             A dictionary mapping feature names to their values.
@@ -507,6 +588,30 @@ class OnlineStoreSqlClient:
             # collect statements execute the label's direct scan when the backend
             # provides one, bounding the read at N instead of ranking all history
             scan_statements=self._scan_prepared_statements.get(key),
+            timeout=timeout,
+        )
+
+    async def _get_single_feature_vector_async(
+        self,
+        entry: dict[str, Any],
+        logging_data: bool = False,
+        feature_vector_with_inference_helpers: bool = False,
+    ) -> dict[str, Any]:
+        """[`_get_single_feature_vector`][] awaited on the caller's own event loop.
+
+        Same arguments, same result; the statements are awaited here rather than handed
+        to the task thread.
+        """
+        if logging_data:
+            key = self.SINGLE_LOGGING_VECTOR_KEY
+        elif feature_vector_with_inference_helpers:
+            key = self.SINGLE_VECTOR_WITH_INFERENCE_HELPERS_KEY
+        else:
+            key = self.SINGLE_VECTOR_KEY
+        return await self._single_vector_result_async(
+            entry,
+            self.parametrised_prepared_statements[key],
+            scan_statements=self._scan_prepared_statements.get(key),
         )
 
     def _get_batch_feature_vectors(
@@ -514,6 +619,7 @@ class OnlineStoreSqlClient:
         entries: list[dict[str, Any]],
         logging_data: bool = False,
         feature_vector_with_inference_helpers: bool = False,
+        timeout: float | None = None,
     ) -> list[dict[str, Any]]:
         """Retrieve batch vector with parallel queries using aiomysql engine.
 
@@ -526,6 +632,7 @@ class OnlineStoreSqlClient:
             entries: List of primary key value dicts used to look up each feature vector.
             logging_data: Whether to include inference helper columns for logging.
             feature_vector_with_inference_helpers: Whether to include inference helper columns with regular features.
+            timeout: Seconds to wait for the read, covering the wait for a free connection as well as the queries.
 
         Returns:
             A list of dictionaries, each mapping feature names to their values.
@@ -547,6 +654,33 @@ class OnlineStoreSqlClient:
             # ranks the WHOLE history of every entity in the list. The scan
             # statement is single-entity, so it lives under the matching
             # single-vector label (statement indexes align across labels).
+            scan_statements=self._scan_prepared_statements.get(scan_label),
+            timeout=timeout,
+        )
+
+    async def _get_batch_feature_vectors_async(
+        self,
+        entries: list[dict[str, Any]],
+        logging_data: bool = False,
+        feature_vector_with_inference_helpers: bool = False,
+    ) -> list[dict[str, Any]]:
+        """[`_get_batch_feature_vectors`][] awaited on the caller's own event loop.
+
+        Same arguments, same result. What differs is that the statements are awaited
+        here rather than handed to the task thread, so several lookups overlap.
+        """
+        if logging_data:
+            key = self.BATCH_LOGGING_VECTOR_KEY
+            scan_label = self.SINGLE_LOGGING_VECTOR_KEY
+        elif feature_vector_with_inference_helpers:
+            key = self.BATCH_VECTOR_WITH_INFERENCE_HELPERS_KEY
+            scan_label = self.SINGLE_VECTOR_WITH_INFERENCE_HELPERS_KEY
+        else:
+            key = self.BATCH_VECTOR_KEY
+            scan_label = self.SINGLE_VECTOR_KEY
+        return await self._batch_vector_results_async(
+            entries,
+            self.parametrised_prepared_statements[key],
             scan_statements=self._scan_prepared_statements.get(scan_label),
         )
 
@@ -617,9 +751,7 @@ class OnlineStoreSqlClient:
             )
         # prefer the direct scan statements (backward ordered-index read stopping
         # at the cap) over the windowed plan, which ranks the whole entity history
-        scan_statements = self._scan_prepared_statements.get(
-            self.SINGLE_VECTOR_KEY, {}
-        )
+        scan_statements = self._scan_prepared_statements.get(self.SINGLE_VECTOR_KEY, {})
         direct = {
             index: scan_statements[index]
             for index in collect_statements
@@ -639,24 +771,19 @@ class OnlineStoreSqlClient:
                     rows = list(reversed(rows))
         return rows[:limit] if limit is not None else rows
 
-    def _single_vector_result(
+    def _single_statements(
         self,
         entry: dict[str, Any],
         prepared_statement_objects: dict[int, sql.text],
-        raw_rows: bool = False,
         scan_limit: int | None = None,
         scan_statements: dict[int, sql.text] | None = None,
-    ) -> dict[str, Any] | list[dict[str, Any]]:
-        """Retrieve single vector with parallel queries using aiomysql engine.
+    ):
+        """Bind the entry to the prepared statements this lookup needs.
 
-        When `raw_rows` is True, return the collect feature group's rows as a list of dicts
-        (the un-folded scan result) instead of the assembled single feature vector.
         `scan_limit` narrows the collect statements' rank-cap bind to min(scan_limit, N).
         `scan_statements` substitutes the direct single-entity scan for the matching
         statement indexes: the backward ordered-index read stops at the rank cap
         instead of ranking the entity's whole history, and the rows fold identically.
-        The scan returns newest-first, so an ascending collect is reversed before
-        folding (the windowed statement carries its output order server-side).
         """
         if all(isinstance(val, list) for val in entry.values()):
             raise ValueError(
@@ -718,22 +845,20 @@ class OnlineStoreSqlClient:
                 statement = scan_statements[prepared_statement_index]
             prepared_statement_execution[prepared_statement_index] = statement
 
-        # run all the prepared statements in parallel using aiomysql engine
         if _logger.isEnabledFor(logging.DEBUG):
             _logger.debug(
                 f"Executing prepared statements {sorted(prepared_statement_execution)} "
                 f"binding {[sorted(binds) for binds in bind_entries.values()]}"
             )
-        results_dict = self._async_task_thread._submit(
-            AsyncTask(
-                task_function=self._execute_prep_statements,
-                task_args=(
-                    prepared_statement_execution,
-                    bind_entries,
-                ),
-                requires_connection_pool=True,
-            )
-        )
+        return serving_vector, bind_entries, prepared_statement_execution
+
+    def _stitch_single_result(
+        self, serving_vector, results_dict, raw_rows=False, scan_statements=None
+    ):
+        """Fold the rows the statements returned into one serving vector.
+
+        The direct scans in `scan_statements` return newest-first, so an ascending collect is reversed before folding (the windowed statement carries its output order server-side).
+        """
         if _logger.isEnabledFor(logging.DEBUG):
             _logger.debug(
                 "Retrieved rows per statement: %s",
@@ -790,9 +915,7 @@ class OnlineStoreSqlClient:
                 continue
             for row in results_dict[key]:
                 # row values are feature data: never logged, even at DEBUG
-                result_dict = dict(row)
-                serving_vector.update(result_dict)
-
+                serving_vector.update(dict(row))
         return serving_vector
 
     def _fold_collect_rows(
@@ -827,9 +950,7 @@ class OnlineStoreSqlClient:
                 if col in pk_names:
                     folded[col] = val
                     continue
-                field = (
-                    col[len(prefix):] if prefix and col.startswith(prefix) else col
-                )
+                field = col[len(prefix) :] if prefix and col.startswith(prefix) else col
                 if collect_feature_name is None:
                     folded.setdefault(field, []).append(val)
                 else:
@@ -840,13 +961,75 @@ class OnlineStoreSqlClient:
             folded[collect_feature_name] = structs
         return folded
 
-    def _batch_vector_results(
+    def _single_vector_result(
+        self,
+        entry: dict[str, Any],
+        prepared_statement_objects: dict[int, sql.text],
+        timeout: float | None = None,
+        raw_rows: bool = False,
+        scan_limit: int | None = None,
+        scan_statements: dict[int, sql.text] | None = None,
+    ) -> dict[str, Any] | list[dict[str, Any]]:
+        """Retrieve single vector with parallel queries using aiomysql engine.
+
+        When `raw_rows` is True, return the collect feature group's rows as a list of dicts
+        (the un-folded scan result) instead of the assembled single feature vector.
+        `scan_limit` and `scan_statements` are described on [`_single_statements`][].
+        """
+        serving_vector, bind_entries, prepared = self._single_statements(
+            entry,
+            prepared_statement_objects,
+            scan_limit=scan_limit,
+            scan_statements=scan_statements,
+        )
+        results_dict = self._async_task_thread._submit(
+            AsyncTask(
+                task_function=self._execute_prep_statements,
+                task_args=(prepared, bind_entries),
+                requires_connection_pool=True,
+                # A feature read is a SELECT, so repeating it after a dead
+                # pooled connection returns the same rows.
+                retry_on_connection_error=True,
+            ),
+            timeout=timeout,
+        )
+        return self._stitch_single_result(
+            serving_vector,
+            results_dict,
+            raw_rows=raw_rows,
+            scan_statements=scan_statements,
+        )
+
+    async def _single_vector_result_async(
+        self,
+        entry: dict[str, Any],
+        prepared_statement_objects: dict[int, sql.text],
+        scan_statements: dict[int, sql.text] | None = None,
+    ) -> dict[str, Any]:
+        """The same single vector, awaited on the caller's own event loop.
+
+        As for the batch: the statements are awaited here against a pool belonging to
+        this loop, rather than queued on the task thread that serves one lookup at a
+        time.
+        """
+        serving_vector, bind_entries, prepared = self._single_statements(
+            entry, prepared_statement_objects, scan_statements=scan_statements
+        )
+        pool = await self._loop_connection_pool()
+        results_dict = await self._execute_prep_statements(
+            prepared, bind_entries, connection_pool=pool
+        )
+        return self._stitch_single_result(
+            serving_vector, results_dict, scan_statements=scan_statements
+        )
+
+    def _batch_statements(
         self,
         entries: list[dict[str, Any]],
         prepared_statement_objects: dict[int, sql.text],
         scan_statements: dict[int, sql.text] | None = None,
     ):
-        """Execute prepared statements in parallel using aiomysql engine.
+        """Bind the entries to the prepared statements this batch needs.
 
         Collect statements with a direct scan statement in `scan_statements` run one
         backward-index scan per entry (concurrency bounded by the connection pool)
@@ -865,7 +1048,6 @@ class OnlineStoreSqlClient:
         # expect that backend will return correctly ordered vectors.
         batch_results = [{} for _ in range(len(entries))]
         entry_values = {}
-        serving_keys_all_fg = []
         prepared_stmts_to_execute = {}
         scan_executions = {}
         # one UTC reference for every aggregation window in this read, shared with
@@ -877,9 +1059,7 @@ class OnlineStoreSqlClient:
         )
         # construct the list of entry values for binding to query
         if _logger.isEnabledFor(logging.DEBUG):
-            _logger.debug(
-                f"Parametrize prepared statements for {len(entries)} entries"
-            )
+            _logger.debug(f"Parametrize prepared statements for {len(entries)} entries")
         for prepared_statement_index in prepared_statement_objects:
             # prepared_statement_index include fg with label only
             # But _serving_key_by_serving_index include the index when the join_index is 0 (left side)
@@ -966,30 +1146,25 @@ class OnlineStoreSqlClient:
                 sorted(entry_values),
                 len(scan_executions),
             )
-        # ONE wave: the batch IN statements and every per-entry collect scan share the
-        # bounded pool concurrently instead of running in sequential waves (review X9)
-        parallel_results, scan_results = (
-            self._async_task_thread._submit(
-                AsyncTask(
-                    task_function=self._execute_batch_reads,
-                    task_args=(
-                        prepared_stmts_to_execute,
-                        entry_values,
-                        {
-                            index: (statement, unique_binds)
-                            for index, (
-                                statement,
-                                unique_binds,
-                                _,
-                            ) in scan_executions.items()
-                        },
-                    ),
-                    requires_connection_pool=True,
-                )
-            )
-            if prepared_stmts_to_execute or scan_executions
-            else ({}, {})
+        return (
+            batch_results,
+            entry_values,
+            prepared_stmts_to_execute,
+            scan_executions,
         )
+
+    def _stitch_batch_results(
+        self,
+        entries,
+        batch_results,
+        prepared_statement_objects,
+        prepared_stmts_to_execute,
+        parallel_results,
+        scan_executions,
+        scan_results,
+    ):
+        """Assemble the rows the statements and the per-entry scans returned into one vector per entry."""
+        serving_keys_all_fg = []
         if _logger.isEnabledFor(logging.DEBUG):
             _logger.debug(
                 "Retrieved rows per statement: %s; stitching.",
@@ -1178,9 +1353,7 @@ class OnlineStoreSqlClient:
             return {}
 
         statement_results, *scan_results = await asyncio.gather(
-            self._execute_prep_statements(
-                prepared_statements, entries, connection_pool
-            )
+            self._execute_prep_statements(prepared_statements, entries, connection_pool)
             if prepared_statements
             else _no_statements(),
             *[
@@ -1191,6 +1364,164 @@ class OnlineStoreSqlClient:
         return statement_results, dict(
             zip(scan_specs.keys(), scan_results, strict=False)
         )
+
+    def _batch_vector_results(
+        self,
+        entries: list[dict[str, Any]],
+        prepared_statement_objects: dict[int, sql.text],
+        timeout: float | None = None,
+        scan_statements: dict[int, sql.text] | None = None,
+    ):
+        """Execute prepared statements in parallel using aiomysql engine."""
+        batch_results, entry_values, prepared, scan_executions = self._batch_statements(
+            entries, prepared_statement_objects, scan_statements=scan_statements
+        )
+        parallel_results, scan_results = (
+            self._async_task_thread._submit(
+                AsyncTask(
+                    task_function=self._execute_batch_reads,
+                    task_args=(prepared, entry_values, _scan_specs(scan_executions)),
+                    requires_connection_pool=True,
+                    retry_on_connection_error=True,
+                ),
+                timeout=timeout,
+            )
+            if prepared or scan_executions
+            else ({}, {})
+        )
+        return self._stitch_batch_results(
+            entries,
+            batch_results,
+            prepared_statement_objects,
+            prepared,
+            parallel_results,
+            scan_executions,
+            scan_results,
+        )
+
+    async def _batch_vector_results_async(
+        self,
+        entries: list[dict[str, Any]],
+        prepared_statement_objects: dict[int, sql.text],
+        scan_statements: dict[int, sql.text] | None = None,
+    ):
+        """The same batch, awaited on the caller's own event loop.
+
+        The blocking twin hands the work to `AsyncTaskThread`, which takes one task off
+        its queue, awaits it to completion and only then takes the next, so lookups
+        serialise however many callers there are. A caller that already runs a loop does
+        not need that bridge: it awaits the statements itself, against a pool of its own,
+        and several lookups are then genuinely in flight at once.
+        """
+        batch_results, entry_values, prepared, scan_executions = self._batch_statements(
+            entries, prepared_statement_objects, scan_statements=scan_statements
+        )
+        parallel_results, scan_results = {}, {}
+        if prepared or scan_executions:
+            parallel_results, scan_results = await self._execute_batch_reads(
+                prepared,
+                entry_values,
+                _scan_specs(scan_executions),
+                connection_pool=await self._loop_connection_pool(),
+            )
+        return self._stitch_batch_results(
+            entries,
+            batch_results,
+            prepared_statement_objects,
+            prepared,
+            parallel_results,
+            scan_executions,
+            scan_results,
+        )
+
+    async def _loop_connection_pool(self):
+        """This event loop's own connection pool, created once and kept while the loop lives.
+
+        aiomysql binds a pool to the loop that created it, so a pool made on the
+        `AsyncTaskThread` cannot be awaited from anywhere else. Keying them by loop is
+        what lets a caller await its own.
+
+        Callers that arrive before the pool is open share one opening task rather than
+        each opening a pool of their own. Each pool holds one connection per feature
+        group in the view, so a cold burst of requests would otherwise open that many
+        pools, keep one, and leave the others' connections to the online store's limit.
+        The await is shielded: a caller cancelled while the pool opens does not cancel
+        the opening for the callers behind it.
+
+        The pool closes when its loop shuts down. asyncio has no hook for that, but
+        `asyncio.run` and `asyncio.Runner` finalize the loop's async generators before
+        closing it, so the pool's lifetime is one such generator, suspended on the loop
+        and closing the pool from its `finally`, on the loop, while it still runs. A
+        script that calls `asyncio.run` per lookup builds a loop each time, and without
+        this every one of them would leave its connections open behind it.
+        """
+        loop = asyncio.get_running_loop()
+        self._forget_closed_loops()
+        opening = self._loop_connection_pools.get(loop)
+        if opening is None:
+            opening = loop.create_task(self._open_loop_connection_pool(loop))
+            self._loop_connection_pools[loop] = opening
+        try:
+            pool, _lifetime = await asyncio.shield(opening)
+        except BaseException:
+            if opening.done() and self._loop_connection_pools.get(loop) is opening:
+                # Failed or cancelled while opening: the next caller tries again.
+                del self._loop_connection_pools[loop]
+            raise
+        return pool
+
+    async def _open_loop_connection_pool(self, loop):
+        pool = await self._get_connection_pool(*self._connection_pool_params())
+        lifetime = self._pool_lifetime(loop, pool, asyncio.current_task())
+        # Iterated once so that it is suspended, registered with the loop, and finalized
+        # by `loop.shutdown_asyncgens()`; kept in this task's result so that nothing
+        # collects it, and with it the pool, before then.
+        await lifetime.__anext__()
+        return pool, lifetime
+
+    async def _pool_lifetime(self, loop, pool, opening):
+        """Suspended for as long as the loop runs; closing it closes the pool, on the loop."""
+        try:
+            yield
+        finally:
+            if self._loop_connection_pools.get(loop) is opening:
+                del self._loop_connection_pools[loop]
+            pool.close()
+            await pool.wait_closed()
+
+    def _forget_closed_loops(self) -> None:
+        """Drop the pools of loops closed without finalizing their async generators.
+
+        Nothing can be awaited on such a loop any more, so the connections still in use
+        are dropped and the idle ones are collected with the loop.
+        """
+        for loop, opening in list(self._loop_connection_pools.items()):
+            if not loop.is_closed():
+                continue
+            del self._loop_connection_pools[loop]
+            opened = _opened(opening)
+            if opened is not None:
+                _terminate_pool(opened[0])
+
+    def _close_loop_connection_pools(self) -> None:
+        """Close every loop's pool now, each on its own loop where that loop can still run."""
+        for loop, opening in list(self._loop_connection_pools.items()):
+            del self._loop_connection_pools[loop]
+            opened = _opened(opening)
+            if opened is None:
+                opening.cancel()
+                continue
+            pool, lifetime = opened
+            if loop.is_closed():
+                _terminate_pool(pool)
+            elif not loop.is_running():
+                loop.run_until_complete(lifetime.aclose())
+            elif _running_loop() is loop:
+                loop.create_task(lifetime.aclose())
+            else:
+                future = asyncio.run_coroutine_threadsafe(lifetime.aclose(), loop)
+                with contextlib.suppress(Exception):
+                    future.result(timeout=_POOL_CLOSE_SECONDS)
 
     def _refresh_mysql_connection(self):
         if _logger.isEnabledFor(logging.DEBUG):
@@ -1277,9 +1608,7 @@ class OnlineStoreSqlClient:
         primary_keys: list[str], result_dict: dict[str, str]
     ) -> tuple[str]:
         if _logger.isEnabledFor(logging.DEBUG):
-            _logger.debug(
-                f"Get result key for primary keys {primary_keys}"
-            )
+            _logger.debug(f"Get result key for primary keys {primary_keys}")
         result_key = []
         for pk in primary_keys:
             result_key.append(result_dict.get(pk))
@@ -1302,9 +1631,7 @@ class OnlineStoreSqlClient:
         cls, serving_keys: list[ServingKey], result_dict: dict[str, dict[str, Any]]
     ) -> tuple[str]:
         if _logger.isEnabledFor(logging.DEBUG):
-            _logger.debug(
-                "Get result key for serving keys"
-            )
+            _logger.debug("Get result key for serving keys")
         result_key = []
         for sk in serving_keys:
             if _logger.isEnabledFor(logging.DEBUG):
@@ -1410,16 +1737,16 @@ class OnlineStoreSqlClient:
                 if key not in entries:
                     prepared_statements.pop(key)
 
+        tasks = [
+            asyncio.create_task(
+                self._query_async_sql(
+                    prepared_statements[key], entries[key], connection_pool
+                ),
+                name="query_prep_statement_key" + str(key),
+            )
+            for key in prepared_statements
+        ]
         try:
-            tasks = [
-                asyncio.create_task(
-                    self._query_async_sql(
-                        prepared_statements[key], entries[key], connection_pool
-                    ),
-                    name="query_prep_statement_key" + str(key),
-                )
-                for key in prepared_statements
-            ]
             # Run the queries in parallel using asyncio.gather
             results = await asyncio.wait_for(
                 asyncio.gather(*tasks),
@@ -1427,14 +1754,19 @@ class OnlineStoreSqlClient:
                 if self.connection_options
                 else 120,
             )
-        except asyncio.CancelledError as e:
-            if _logger.isEnabledFor(logging.ERROR):
-                _logger.error(f"Failed executing prepared statements: {e}")
-            raise e
-        except asyncio.TimeoutError as e:
-            if _logger.isEnabledFor(logging.ERROR):
+        except BaseException as e:
+            if isinstance(e, asyncio.TimeoutError):
                 _logger.error(f"Query timed out: {e}")
-            raise e
+            elif isinstance(e, asyncio.CancelledError):
+                _logger.error(f"Failed executing prepared statements: {e}")
+            # gather does not cancel the other queries when one fails, and each
+            # holds a pooled connection. Settle them before the failure reaches
+            # a retry, which would otherwise queue behind them for the same
+            # connections.
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
 
         # Create a dict of results with the prepared statement index as key
         results_dict = {}

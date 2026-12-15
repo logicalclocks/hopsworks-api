@@ -16,8 +16,11 @@
 from __future__ import annotations
 
 import base64
+import contextlib
+import inspect
 import json
 import logging
+import re
 import warnings
 from functools import wraps
 from typing import TYPE_CHECKING, Any
@@ -36,12 +39,15 @@ from hopsworks_common import client
 from hopsworks_common.client.exceptions import FeatureStoreException
 from hopsworks_common.core.constants import HAS_POLARS, polars_not_installed_message
 from hsfs import feature_group
+from hsfs.core import training_snapshot
 from hsfs.core.variable_api import VariableApi
 from hsfs.storage_connector import StorageConnector
 from pyarrow.flight import FlightServerError
 
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from hsfs.constructor import query
     from hsfs.constructor.fs_query import FsQuery
 
@@ -91,6 +97,11 @@ def _is_no_commits_found_error(exception):
     ) and "No commits found" in str(exception)
 
 
+_ORACLE_ERROR = re.compile(r"ORA-\d{5}")
+# The tail of Arrow Flight's refusal of an S3 endpoint; the host it names stays in the server's message and log.
+_ENDPOINT_REFUSAL = "resolves to a loopback, link-local or unspecified address"
+
+
 def _is_no_metadata_found_error(exception):
     return isinstance(exception, pyarrow._flight.FlightServerError) and any(
         msg in str(exception)
@@ -103,6 +114,22 @@ def _is_no_data_found_error(exception):
     return isinstance(
         exception, pyarrow._flight.FlightServerError
     ) and "No data found" in str(exception)
+
+
+def _data_source_error(exception) -> str | None:
+    """The data source's own refusal as one line: an Oracle error such as a missing grant, or Arrow Flight's refusal of an S3 endpoint.
+
+    A member reading through their own credentials needs the database's reason to tell a missing grant from a wrong password.
+    A user whose endpoint is refused needs to know that the endpoint failed, not the store.
+    """
+    if not isinstance(exception, pyarrow._flight.FlightServerError):
+        return None
+    if _ENDPOINT_REFUSAL in str(exception):
+        return f"The data source's S3 endpoint {_ENDPOINT_REFUSAL}, which Hopsworks does not connect to."
+    match = _ORACLE_ERROR.search(str(exception))
+    if match is None:
+        return None
+    return str(exception)[match.start() :].splitlines()[0].split(". Detail:")[0]
 
 
 def _should_retry_healthcheck(exception):
@@ -129,24 +156,41 @@ def _is_data_format_supported(data_format: str, read_options: dict[str, Any] | N
     return _get_instance()._should_be_used()
 
 
+def _is_pinned(query: query.Query) -> bool:
+    """Whether the query reads its feature group at a recorded commit, as a reproducible training read does."""
+    return (
+        getattr(query, "_left_feature_group_end_commit_id", None) is not None
+        and not query._left_feature_group_start_time
+    )
+
+
+def _has_pinned_node(query: query.Query) -> bool:
+    return _is_pinned(query) or any(_has_pinned_node(j._query) for j in query._joins)
+
+
 def _is_query_supported_rec(query: query.Query):
-    hudi_no_time_travel = (
-        isinstance(query._left_feature_group, feature_group.FeatureGroup)
-        and query._left_feature_group.time_travel_format in ["HUDI", "DELTA", "ICEBERG"]
-        and (
+    latest_or_pinned = (
+        (
             query._left_feature_group_start_time is None
             or query._left_feature_group_start_time == 0
         )
         and query._left_feature_group_end_time is None
+    ) or _is_pinned(query)
+    hudi_no_time_travel = (
+        isinstance(query._left_feature_group, feature_group.FeatureGroup)
+        and query._left_feature_group.time_travel_format in ["HUDI", "DELTA", "ICEBERG"]
+        and latest_or_pinned
     )
     supported_connector = (
         isinstance(query._left_feature_group, feature_group.ExternalFeatureGroup)
         and query._left_feature_group.data_source.storage_connector.type
         in ArrowFlightClient.SUPPORTED_EXTERNAL_CONNECTORS
     )
+    # Without the latest_or_pinned check an as_of here reached the Query Service, which read the latest data.
     delta_data_sources = (
         isinstance(query._left_feature_group, feature_group.FeatureGroup)
         and query._left_feature_group.time_travel_format == "DELTA"
+        and latest_or_pinned
         and query._left_feature_group.data_source.storage_connector
         and (
             query._left_feature_group.data_source.storage_connector.type
@@ -169,7 +213,16 @@ def _is_query_supported(query: query.Query, read_options: dict[str, Any] | None)
         or not _is_query_supported_rec(query)
     ):
         return False
-    return _get_instance()._should_be_used()
+    instance = _get_instance()
+    if not instance._should_be_used():
+        return False
+    if _has_pinned_node(query) and not instance._reads_snapshots:
+        raise FeatureStoreException(
+            "This training dataset reads feature groups at recorded snapshots, which the"
+            " Hopsworks Query Service of this cluster cannot open. Upgrade Hopsworks, or read"
+            " it with the Spark engine."
+        )
+    return True
 
 
 class ArrowFlightClient:
@@ -183,6 +236,8 @@ class ArrowFlightClient:
         StorageConnector.UNITY_CATALOG,
         StorageConnector.SAP_HANA,
         StorageConnector.MONGODB,
+        StorageConnector.ELASTICSEARCH,
+        StorageConnector.HOPSWORKS,
         StorageConnector.S3,
         StorageConnector.GLUE,
     ]
@@ -207,6 +262,7 @@ class ArrowFlightClient:
         )
 
         self._enabled_on_cluster: bool = False
+        self._reads_snapshots: bool = False
         self._host_url: str | None = None
         self._connection: pyarrow.flight.FlightClient | None = None
         if disabled_for_session:
@@ -243,9 +299,10 @@ class ArrowFlightClient:
 
         try:
             self._health_check()
-            if "get-version" in [
-                action.type for action in self._connection.list_actions()
-            ]:
+            actions = [action.type for action in self._connection.list_actions()]
+            # a Query Service that can open a feature group at a recorded snapshot lists this action
+            self._reads_snapshots = "read-snapshots" in actions
+            if "get-version" in actions:
                 self._server_version = self._get_server_version()
             else:
                 self._server_version = None
@@ -427,32 +484,79 @@ class ArrowFlightClient:
         _logger.debug("Client certificates registered.")
 
     def _handle_afs_exception(user_message="None"):
+        def _needs_certificates(instance, error) -> bool:
+            return instance._server_version is None and (
+                isinstance(error, FlightServerError)
+                and "Please register client certificates first." in str(error)
+            )
+
+        def _translated(error, func_name):
+            """The exception a caller should see, or None to re-raise as is."""
+            _logger.debug("Caught exception in %s: %s", func_name, str(error))
+            _logger.exception(error)
+            if isinstance(error, training_snapshot.MissingSnapshotError):
+                return error
+            missing = training_snapshot._from_query_service(str(error))
+            if missing is not None:
+                return missing
+            refused = training_snapshot._refused_by_query_service(str(error))
+            if refused is not None:
+                return refused
+            if _is_feature_query_service_queue_full_error(error):
+                return FeatureStoreException(
+                    "Hopsworks Query Service is busy right now. Please try again later."
+                )
+            if (
+                _is_no_commits_found_error(error)
+                or _is_no_metadata_found_error(error)
+                or _is_no_data_found_error(error)
+            ):
+                return FeatureStoreException(str(error).split("Details:")[0])
+            refusal = _data_source_error(error)
+            if refusal is not None:
+                return FeatureStoreException(f"{user_message} {refusal}")
+            return FeatureStoreException(user_message)
+
         def decorator(func):
+            if inspect.isgeneratorfunction(func):
+                # A plain wrapper returns the generator before its body runs, so
+                # everything that fails while the caller iterates, which is the
+                # flight info lookup, the do_get and every read_chunk, would
+                # escape this handler unmapped. Iterating here is what puts them
+                # inside it.
+                @wraps(func)
+                def afs_stream_error_handler_wrapper(instance, *args, **kw):
+                    produced = False
+                    try:
+                        for item in func(instance, *args, **kw):
+                            produced = True
+                            yield item
+                        return
+                    except Exception as e:
+                        # Certificates are registered before the first batch, so
+                        # a stream that has already produced one is not retried:
+                        # starting it again would repeat the rows already read.
+                        if produced or not _needs_certificates(instance, e):
+                            raise _translated(e, func.__name__) from e
+                        instance._register_certificates()
+                    # Registered, and nothing has been handed to the caller yet,
+                    # so starting again repeats no rows.
+                    try:
+                        yield from func(instance, *args, **kw)
+                    except Exception as e:
+                        raise _translated(e, func.__name__) from e
+
+                return afs_stream_error_handler_wrapper
+
             @wraps(func)
             def afs_error_handler_wrapper(instance, *args, **kw):
                 try:
                     return func(instance, *args, **kw)
                 except Exception as e:
-                    message = str(e)
-                    _logger.debug("Caught exception in %s: %s", func.__name__, message)
-                    _logger.exception(e)
-                    if instance._server_version is None and (
-                        isinstance(e, FlightServerError)
-                        and "Please register client certificates first." in message
-                    ):
+                    if _needs_certificates(instance, e):
                         instance._register_certificates()
                         return func(instance, *args, **kw)
-                    if _is_feature_query_service_queue_full_error(e):
-                        raise FeatureStoreException(
-                            "Hopsworks Query Service is busy right now. Please try again later."
-                        ) from e
-                    if (
-                        _is_no_commits_found_error(e)
-                        or _is_no_metadata_found_error(e)
-                        or _is_no_data_found_error(e)
-                    ):
-                        raise FeatureStoreException(str(e).split("Details:")[0]) from e
-                    raise FeatureStoreException(user_message) from e
+                    raise _translated(e, func.__name__) from e
 
             return afs_error_handler_wrapper
 
@@ -496,7 +600,50 @@ class ArrowFlightClient:
             if not HAS_POLARS:
                 raise ModuleNotFoundError(polars_not_installed_message)
             return pl.from_arrow(reader.read_all())
+        from hsfs.engine import _pandas_export
+
+        if _pandas_export._enabled.get():
+            return reader.read_pandas(types_mapper=_pandas_export._map_dtype)
         return reader.read_pandas()
+
+    @_handle_afs_exception(user_message=READ_ERROR)
+    def _stream_dataset(
+        self, descriptor, timeout=None, headers=None
+    ) -> Iterator[pyarrow.RecordBatch]:
+        """Yield the record batches of a dataset as the server sends them.
+
+        `_get_dataset` materialises the whole result before the caller sees any
+        of it, so a read costs the memory of its result and its first row waits
+        for its last. This reads the stream a batch at a time instead. Every
+        endpoint the flight info names is consumed, since a partitioned result
+        is not all on the first one.
+
+        The reader is closed when the caller stops, whether it ran out of
+        batches, left early or raised, so a cancelled read does not leave the
+        connection consuming a result nobody will take.
+        """
+        if timeout is None:
+            timeout = self.timeout
+        info = self._get_flight_info(descriptor)
+        if headers is None:
+            headers = self._certificates_headers()
+        options = pyarrow.flight.FlightCallOptions(timeout=timeout, headers=headers)
+
+        for endpoint in info.endpoints:
+            reader = self._connection.do_get(endpoint.ticket, options)
+            try:
+                while True:
+                    try:
+                        chunk = reader.read_chunk()
+                    except StopIteration:
+                        break
+                    if chunk.data is not None and chunk.data.num_rows:
+                        yield chunk.data
+            finally:
+                # cancel() is what tells the server to stop producing; close()
+                # alone waits for the rest of a result the caller walked away from.
+                with contextlib.suppress(Exception):
+                    reader.cancel()
 
     # retry is handled in get_dataset
     @_handle_afs_exception(user_message=READ_ERROR)
@@ -521,6 +668,31 @@ class ArrowFlightClient:
                 else None
             ),
             dataframe_type=dataframe_type,
+        )
+
+    def _stream_query(
+        self, query_object: FsQuery, arrow_flight_config
+    ) -> Iterator[pyarrow.RecordBatch]:
+        """The record batches of a query, as the server produces them."""
+        query_encoded = query_object.hqs_payload.encode("ascii")
+        descriptor = pyarrow.flight.FlightDescriptor.for_command(query_encoded)
+        return self._stream_dataset(
+            descriptor,
+            (
+                arrow_flight_config.get("timeout", self.timeout)
+                if arrow_flight_config
+                else self.timeout
+            ),
+            headers=(
+                [
+                    (
+                        b"hopsworks-signature",
+                        query_object.hqs_payload_signature.encode("ascii"),
+                    )
+                ]
+                if query_object.hqs_payload_signature
+                else None
+            ),
         )
 
     # retry is handled in get_dataset
@@ -578,7 +750,13 @@ class ArrowFlightClient:
         except pyarrow.lib.ArrowIOError as e:
             _logger.debug("Caught ArrowIOError in create_training_dataset: %s", str(e))
             _logger.exception(e)
-            print("Error calling action:", e)
+            # a failed write must not pass for a written training dataset
+            missing = training_snapshot._from_query_service(str(e))
+            if missing is not None:
+                raise missing from e
+            raise FeatureStoreException(
+                f"Hopsworks Query Service could not write the training dataset: {e}"
+            ) from e
 
     def _is_enabled(self):
         return not (self._disabled_for_session or not self._enabled_on_cluster)

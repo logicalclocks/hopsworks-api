@@ -9,10 +9,12 @@ reject after the request.
 
 from __future__ import annotations
 
+import json
 from unittest import mock
 
 import pytest
 from click.testing import CliRunner
+from hopsworks.cli import output
 from hopsworks.cli.commands import datasource as ds
 from hopsworks.cli.main import cli
 
@@ -73,6 +75,7 @@ _MINIMAL: dict[str, list[str]] = {
         "m",
     ],
     "opensearch": ["--host", "h", "--port", "9200"],
+    "elasticsearch": ["--host", "h"],
     "sql": [
         "--database-type",
         "MYSQL",
@@ -90,8 +93,56 @@ _MINIMAL: dict[str, list[str]] = {
     "sap-hana": ["--host", "h", "--user", "u", "--password", "p"],
     "unity-catalog": ["--workspace-url", "https://w", "--access-token", "t"],
     "mongodb": ["--connection-string", "mongodb://h", "--database", "d"],
+    "hopsworks": ["--host", "h", "--project", "p", "--api-key", "k"],
     "glue": ["--database", "d", "--region", "eu-north-1"],
     "google-sheets": ["--key-path", "/Projects/p/k.json"],
+    "sharepoint": [
+        "--tenant-id",
+        "t",
+        "--client-id",
+        "c",
+        "--client-secret",
+        "s",
+        "--site-url",
+        "https://contoso.sharepoint.com/sites/Finance",
+    ],
+    "gmail": [
+        "--mailbox",
+        "a@example.com",
+        "--auth-type",
+        "SERVICE_ACCOUNT",
+        "--key-path",
+        "/Projects/p/sa.json",
+    ],
+    "outlook": [
+        "--mailbox",
+        "a@contoso.com",
+        "--auth-type",
+        "CLIENT_CREDENTIALS",
+        "--tenant-id",
+        "contoso.com",
+        "--client-id",
+        "app",
+        "--client-secret",
+        "s",
+    ],
+    "sftp": ["--host", "sftp.example.com", "--username", "u", "--password", "p"],
+    "google-drive": [
+        "--key-path",
+        "/Projects/p/Resources/sa.json",
+        "--folder-id",
+        "1abc",
+    ],
+    "confluence": [
+        "--deployment",
+        "CLOUD",
+        "--url",
+        "https://example.atlassian.net",
+        "--username",
+        "sync@example.com",
+        "--token",
+        "t",
+    ],
 }
 
 # The Jackson subtype name and the FeaturestoreConnectorType each command sends.
@@ -106,14 +157,22 @@ _DTOS: dict[str, tuple[str, str]] = {
     "gcs": ("featureStoreGcsConnectorDTO", "GCS"),
     "bigquery": ("featurestoreBigqueryConnectorDTO", "BIGQUERY"),
     "opensearch": ("featurestoreOpensearchConnectorDTO", "OPENSEARCH"),
+    "elasticsearch": ("featurestoreElasticsearchConnectorDTO", "ELASTICSEARCH"),
     "sql": ("featurestoreSqlConnectorDTO", "SQL"),
     "crm": ("featurestoreCRMConnectorDTO", "CRM"),
     "rest": ("featurestoreRESTConnectorDTO", "REST"),
     "sap-hana": ("featureStoreSapHanaConnectorDTO", "SAP_HANA"),
     "unity-catalog": ("featurestoreUnityCatalogConnectorDTO", "UNITY_CATALOG"),
     "mongodb": ("featurestoreMongoConnectorDTO", "MONGODB"),
+    "hopsworks": ("featurestoreHopsworksConnectorDTO", "HOPSWORKS"),
     "glue": ("featurestoreGlueConnectorDTO", "GLUE"),
     "google-sheets": ("featurestoreGoogleSheetsConnectorDTO", "GOOGLE_SHEETS"),
+    "sharepoint": ("featurestoreSharePointConnectorDTO", "SHAREPOINT"),
+    "gmail": ("featurestoreGmailConnectorDTO", "GMAIL"),
+    "outlook": ("featurestoreOutlookConnectorDTO", "OUTLOOK"),
+    "sftp": ("featurestoreSftpConnectorDTO", "SFTP"),
+    "google-drive": ("featurestoreGoogleDriveConnectorDTO", "GOOGLE_DRIVE"),
+    "confluence": ("featurestoreConfluenceConnectorDTO", "CONFLUENCE"),
 }
 
 
@@ -166,6 +225,61 @@ def test_each_option_of_the_minimal_command_is_needed(kind, flag):
     output = _refused([kind, "n", *_without(_MINIMAL[kind], flag)])
 
     assert flag in output
+
+
+def test_s3_without_endpoint_sends_no_endpoint_fields():
+    body = _create(["s3", "aws", "--bucket", "b", "--region", "eu-north-1"])
+
+    assert "endpoint" not in body
+    assert "pathStyleAccess" not in body
+
+
+def test_s3_compatible_store_sends_endpoint_and_path_style():
+    body = _create(
+        [
+            "s3",
+            "ecs",
+            "--bucket",
+            "landing",
+            "--region",
+            "us-east-1",
+            "--access-key",
+            "ak",
+            "--secret-key",
+            "sk",
+            "--endpoint",
+            "https://s3.example.com:9021",
+            "--path-style-access",
+        ]
+    )
+
+    assert body["endpoint"] == "https://s3.example.com:9021"
+    assert body["pathStyleAccess"] is True
+    assert body["region"] == "us-east-1"
+
+
+@pytest.mark.parametrize(
+    ("stored", "refused"),
+    [
+        ({"name": "ecs"}, True),
+        ({"name": "ecs", "endpoint": "https://s3.example.com:9021"}, False),
+    ],
+)
+def test_s3_create_refuses_a_cluster_that_dropped_the_endpoint(stored, refused):
+    body = {"name": "ecs", "endpoint": "https://s3.example.com:9021"}
+    with (
+        mock.patch.object(ds.session, "get_feature_store"),
+        mock.patch("hopsworks_common.core.rest._project_path"),
+        mock.patch("hopsworks_common.core.rest._send_request", return_value=stored),
+        mock.patch.object(output, "success") as success,
+    ):
+        if refused:
+            with pytest.raises(ds.click.ClickException, match="targets AWS S3"):
+                ds._create_connector(mock.Mock(), body)
+            success.assert_not_called()
+        else:
+            ds._create_connector(mock.Mock(), body)
+            success.assert_called_once()
 
 
 def test_rest_nests_the_auth_and_client_config():
@@ -240,6 +354,38 @@ def test_crm_shopify_needs_its_shop_and_app_password():
     assert "--private-app-password" in output
 
 
+@pytest.mark.parametrize(
+    ("extra", "named"),
+    [
+        (["--client-id", "i"], "--client-secret"),
+        (["--client-secret", "s"], "--client-id"),
+        (
+            ["--client-id", "i", "--client-secret", "s", "--private-app-password", "p"],
+            "--private-app-password",
+        ),
+    ],
+)
+def test_crm_shopify_takes_a_password_or_a_whole_client_credential(extra, named):
+    shop = [
+        "crm",
+        "n",
+        "--crm-type",
+        "SHOPIFY",
+        "--shop-url",
+        "https://s.myshopify.com",
+    ]
+
+    assert named in _refused([*shop, *extra])
+
+
+def test_crm_client_credentials_are_for_shopify_only():
+    output = _refused(
+        ["crm", "n", "--crm-type", "HUBSPOT", "--api-key", "k", "--client-id", "i"]
+    )
+
+    assert "--client-id" in output
+
+
 def test_options_that_were_not_given_are_left_out():
     body = _create(["opensearch", "os", *_MINIMAL["opensearch"]])
 
@@ -307,6 +453,52 @@ def test_secrets_are_read_from_the_connector_scoped_environment_variable():
     )
 
     assert body["password"] == "from-env"
+
+
+def test_a_secret_is_read_from_an_account_variable_without_a_shell():
+    var = mock.Mock(value="s3cret")
+    with (
+        mock.patch.object(ds.session, "get_project"),
+        mock.patch(
+            "hopsworks_common.core.env_var_api.EnvVarsApi.get_env_var",
+            return_value=var,
+        ) as get,
+    ):
+        body = _create(
+            ["sap-hana", "n", "--host", "h", "--user", "u"],
+            env={"HOPSWORKS_DS_SAP_HANA_PASSWORD": "account:CRM_PASSWORD"},
+        )
+
+    get.assert_called_once_with("CRM_PASSWORD")
+    assert body["password"] == "s3cret"
+
+
+def test_a_missing_account_variable_is_an_error():
+    with (
+        mock.patch.object(ds.session, "get_project"),
+        mock.patch(
+            "hopsworks_common.core.env_var_api.EnvVarsApi.get_env_var",
+            return_value=None,
+        ),
+    ):
+        result = CliRunner().invoke(
+            cli,
+            [
+                "datasource",
+                "create",
+                "sap-hana",
+                "n",
+                "--host",
+                "h",
+                "--user",
+                "u",
+                "--password",
+                "account:NOPE",
+            ],
+        )
+
+    assert result.exit_code != 0
+    assert "no variable NOPE" in result.output
 
 
 def test_secret_options_name_their_environment_variable_and_stdin_in_help():
@@ -547,6 +739,78 @@ def test_sql_oracle_takes_a_wallet_instead_of_a_host():
     assert "exactly one of --host, --wallet-path" in _refused(base)
 
 
+def test_sql_clickhouse_is_a_database_type_of_the_sql_connector():
+    body = _create(
+        [
+            "sql",
+            "n",
+            "--database-type",
+            "CLICKHOUSE",
+            "--host",
+            "ch",
+            "--port",
+            "8123",
+            "--database",
+            "loadtest",
+            "--user",
+            "u",
+            "--argument",
+            "ssl=true",
+        ]
+    )
+
+    assert body["type"] == "featurestoreSqlConnectorDTO"
+    assert body["databaseType"] == "CLICKHOUSE"
+    assert body["port"] == 8123
+    assert body["arguments"] == [{"name": "ssl", "value": "true"}]
+
+
+def test_sql_teradata_is_a_database_type_of_the_sql_connector():
+    body = _create(
+        [
+            "sql",
+            "n",
+            "--database-type",
+            "TERADATA",
+            "--host",
+            "td",
+            "--port",
+            "1025",
+            "--database",
+            "demo_user",
+            "--user",
+            "u",
+        ]
+    )
+
+    assert body["type"] == "featurestoreSqlConnectorDTO"
+    assert body["databaseType"] == "TERADATA"
+    assert body["port"] == 1025
+
+
+def test_sql_sqlserver_is_a_database_type_of_the_sql_connector():
+    body = _create(
+        [
+            "sql",
+            "n",
+            "--database-type",
+            "SQLSERVER",
+            "--host",
+            "mssql",
+            "--port",
+            "1433",
+            "--database",
+            "sales",
+            "--user",
+            "u",
+        ]
+    )
+
+    assert body["type"] == "featurestoreSqlConnectorDTO"
+    assert body["databaseType"] == "SQLSERVER"
+    assert body["port"] == 1433
+
+
 def test_unity_catalog_defaults_to_a_personal_access_token():
     body = _create(["unity-catalog", "n", *_MINIMAL["unity-catalog"]])
 
@@ -703,3 +967,1592 @@ def test_an_unknown_choice_is_refused_before_any_request():
             "SQLITE",
         ]
     )
+
+
+def test_sql_provided_credentials_refuse_the_owner_credentials():
+    base = [
+        "sql",
+        "n",
+        "--database-type",
+        "ORACLE",
+        "--host",
+        "h",
+        "--port",
+        "1522",
+        "--database",
+        "svc",
+        "--credentials-mode",
+        "provided",
+    ]
+
+    body = _create(base)
+    assert body["credentialsMode"] == "PROVIDED"
+    assert "user" not in body and "password" not in body
+
+    assert "does not take --user" in _refused([*base, "--user", "u"])
+    assert "does not take --password" in _refused([*base, "--password", "p"])
+    assert "does not take --wallet-path" in _refused([*base, "--wallet-path", "/w"])
+
+
+def test_sql_provided_oracle_takes_a_host_only_or_nothing():
+    base = [
+        "sql",
+        "n",
+        "--database-type",
+        "ORACLE",
+        "--port",
+        "1522",
+        "--database",
+        "svc",
+        "--credentials-mode",
+        "PROVIDED",
+    ]
+
+    assert "host" not in _create(base)
+    assert _create([*base, "--host", "h"])["host"] == "h"
+
+
+def test_sql_provided_credentials_are_oracle_only():
+    output = _refused(
+        [
+            "sql",
+            "n",
+            *_without(_MINIMAL["sql"], "--user"),
+            "--credentials-mode",
+            "provided",
+        ]
+    )
+    assert "ORACLE only" in output
+
+
+def test_sql_shared_credentials_still_need_a_user():
+    body = _create(["sql", "n", *_MINIMAL["sql"]])
+    assert body["credentialsMode"] == "SHARED"
+    assert body["user"] == "u"
+
+    assert "--credentials-mode SHARED needs --user" in _refused(
+        ["sql", "n", *_without(_MINIMAL["sql"], "--user")]
+    )
+
+
+@pytest.mark.parametrize(
+    "argv,message",
+    [
+        (
+            ["--auth-type", "NONE", "--api-key", "k"],
+            "--auth-type NONE does not take --api-key",
+        ),
+        (
+            [
+                "--auth-type",
+                "API_KEY",
+                "--api-key",
+                "k",
+                "--user",
+                "u",
+                "--password",
+                "p",
+            ],
+            "--auth-type API_KEY does not take --user, --password",
+        ),
+        (
+            ["--user", "u", "--password", "p", "--api-key", "k"],
+            "basic authentication does not take --api-key",
+        ),
+        (["--user", "u"], "basic authentication needs --password"),
+    ],
+)
+def test_elasticsearch_auth_modes_are_exclusive(argv, message):
+    output = _refused(["elasticsearch", "n", "--host", "h", *argv])
+    assert message in output
+
+
+def test_hopsworks_sends_the_remote_project_and_api_key():
+    body = _create(
+        [
+            "hopsworks",
+            "n",
+            "--host",
+            "hopsworks.example.com",
+            "--port",
+            "8181",
+            "--project",
+            "sales",
+            "--no-tls-verify",
+        ],
+        env={"HOPSWORKS_DS_HOPSWORKS_API_KEY": "from-env"},
+    )
+
+    assert (body["host"], body["port"], body["project"], body["apiKey"]) == (
+        "hopsworks.example.com",
+        8181,
+        "sales",
+        "from-env",
+    )
+    assert body["verify"] is False
+
+
+def test_gmail_oauth_reads_its_secrets_from_the_environment():
+    body = _create(
+        [
+            "gmail",
+            "n",
+            "--mailbox",
+            "a@example.com",
+            "--auth-type",
+            "OAUTH",
+            "--client-id",
+            "cid",
+        ],
+        env={
+            "HOPSWORKS_DS_GMAIL_CLIENT_SECRET": "cs",
+            "HOPSWORKS_DS_GMAIL_REFRESH_TOKEN": "rt",
+        },
+    )
+    assert (
+        body["authType"],
+        body["clientId"],
+        body["clientSecret"],
+        body["refreshToken"],
+    ) == (
+        "OAUTH",
+        "cid",
+        "cs",
+        "rt",
+    )
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (
+            ["--auth-type", "OAUTH", "--client-id", "c"],
+            "--auth-type OAUTH needs --client-secret",
+        ),
+        (
+            ["--auth-type", "SERVICE_ACCOUNT", "--key-path", "k", "--client-id", "c"],
+            "--auth-type SERVICE_ACCOUNT does not take --client-id",
+        ),
+    ],
+)
+def test_gmail_credentials_follow_the_auth_type(argv, message):
+    assert message in _refused(["gmail", "n", "--mailbox", "a@example.com", *argv])
+
+
+@pytest.mark.parametrize(
+    "host", ["https://hopsworks.example.com", "hopsworks.example.com/hopsworks-api"]
+)
+def test_hopsworks_host_is_a_bare_host_name(host):
+    output = _refused(
+        ["hopsworks", "n", "--host", host, "--project", "p", "--api-key", "k"]
+    )
+    assert "--host takes the bare host name" in output
+
+
+def _tested(response: dict) -> tuple:
+    """Run ``datasource create sql ... --test`` against a mocked REST call."""
+    from hopsworks_common.core import rest
+
+    with (
+        mock.patch.object(ds.session, "get_feature_store") as fs,
+        mock.patch.object(rest, "_project_path", side_effect=lambda *p: list(p)),
+        mock.patch.object(rest, "_send_request", return_value=response) as send,
+        mock.patch.object(ds, "_create_connector") as create,
+    ):
+        fs.return_value.id = 7
+        result = CliRunner().invoke(
+            cli, ["datasource", "create", "sql", "n", *_MINIMAL["sql"], "--test"]
+        )
+    return result, send, create
+
+
+def test_test_only_checks_the_connection_and_creates_nothing():
+    result, send, create = _tested({"statusCode": 0, "connectionOutput": "OK"})
+
+    assert result.exit_code == 0, result.output
+    create.assert_not_called()
+    assert send.call_args.args[1][-1] == "testConnection"
+    assert send.call_args.kwargs["json_body"]["storageConnectorType"] == "SQL"
+
+
+def test_a_failed_test_exits_with_the_checkers_output():
+    result, _, _ = _tested({"statusCode": 1, "connectionOutput": "refused"})
+
+    assert result.exit_code == 1
+    assert "refused" in result.output
+
+
+def test_labels_lists_the_gmail_labels_by_id():
+    fs = mock.MagicMock()
+    fs.get_data_source.return_value.storage_connector.get_labels.return_value = {
+        "INBOX": "INBOX",
+        "Label_7": "receipts",
+    }
+    with mock.patch.object(ds.session, "get_feature_store", return_value=fs):
+        result = CliRunner().invoke(cli, ["datasource", "labels", "inbox"])
+
+    assert result.exit_code == 0, result.output
+    assert "Label_7" in result.output and "receipts" in result.output
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (["--auth-type", "OAUTH"], "--auth-type OAUTH needs --refresh-token"),
+        (
+            ["--auth-type", "CLIENT_CREDENTIALS", "--client-secret", "s"],
+            "--auth-type CLIENT_CREDENTIALS needs --tenant-id",
+        ),
+        (
+            [
+                "--auth-type",
+                "CLIENT_CREDENTIALS",
+                "--tenant-id",
+                "Common",
+                "--client-secret",
+                "s",
+            ],
+            "--auth-type CLIENT_CREDENTIALS needs --tenant-id",
+        ),
+        (
+            ["--auth-type", "CLIENT_CREDENTIALS", "--tenant-id", "contoso.com"],
+            "--auth-type CLIENT_CREDENTIALS needs --client-secret",
+        ),
+    ],
+)
+def test_outlook_credentials_follow_the_auth_type(argv, message):
+    assert message in _refused(
+        ["outlook", "n", "--mailbox", "a@contoso.com", "--client-id", "app", *argv]
+    )
+
+
+def test_labels_lists_the_outlook_folders_by_id():
+    from hsfs.storage_connector import OutlookConnector
+
+    fs = mock.MagicMock()
+    sc = mock.MagicMock(spec=OutlookConnector)
+    sc.get_folders.return_value = {"f1": "Inbox/Projects"}
+    fs.get_data_source.return_value.storage_connector = sc
+    with mock.patch.object(ds.session, "get_feature_store", return_value=fs):
+        result = CliRunner().invoke(cli, ["datasource", "labels", "outlook"])
+
+    assert result.exit_code == 0, result.output
+    assert "Inbox/Projects" in result.output
+
+
+def test_sync_passes_outlook_labels_as_folders_and_refuses_a_query():
+    from hsfs.storage_connector import OutlookConnector
+
+    fs = mock.MagicMock()
+    data_source = fs.get_data_source.return_value
+    data_source.storage_connector = mock.MagicMock(spec=OutlookConnector)
+    data_source.sync.return_value.name = "outlook_outlook_sync"
+    with mock.patch.object(ds.session, "get_feature_store", return_value=fs):
+        refused = CliRunner().invoke(
+            cli, ["datasource", "sync", "outlook", "--query", "from:bob"]
+        )
+        result = CliRunner().invoke(
+            cli, ["datasource", "sync", "outlook", "--label", "f1", "--no-start"]
+        )
+
+    assert refused.exit_code != 0 and "Gmail only" in refused.output
+    assert result.exit_code == 0, result.output
+    assert data_source.sync.call_args.kwargs["folders"] == ["f1"]
+    assert "query" not in data_source.sync.call_args.kwargs
+
+
+def test_confluence_data_center_takes_a_token_from_the_environment():
+    body = _create(
+        [
+            "confluence",
+            "n",
+            "--deployment",
+            "data_center",
+            "--url",
+            "https://wiki.example.com/confluence",
+        ],
+        env={"HOPSWORKS_DS_CONFLUENCE_TOKEN": "pat"},
+    )
+    assert (body["deployment"], body["baseUrl"], body["token"]) == (
+        "DATA_CENTER",
+        "https://wiki.example.com/confluence",
+        "pat",
+    )
+    assert "username" not in body
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (
+            ["--deployment", "CLOUD", "--url", "https://example.atlassian.net"],
+            "--deployment CLOUD needs --username",
+        ),
+        (
+            [
+                "--deployment",
+                "DATA_CENTER",
+                "--url",
+                "https://wiki.example.com",
+                "--username",
+                "u",
+            ],
+            "--deployment DATA_CENTER does not take --username",
+        ),
+        (
+            ["--deployment", "CLOUD", "--url", "http://example.atlassian.net"],
+            "--url takes the https:// URL",
+        ),
+    ],
+)
+def test_confluence_options_follow_the_deployment(argv, message):
+    assert message in _refused(["confluence", "n", *argv, "--token", "t"])
+
+
+def test_spaces_lists_the_confluence_spaces():
+    from hsfs.storage_connector import ConfluenceConnector
+
+    fs = mock.MagicMock()
+    sc = mock.MagicMock(spec=ConfluenceConnector)
+    sc.get_spaces.return_value = [
+        {"id": "1", "key": "ENG", "name": "Engineering", "type": "global"}
+    ]
+    fs.get_data_source.return_value.storage_connector = sc
+    with mock.patch.object(ds.session, "get_feature_store", return_value=fs):
+        result = CliRunner().invoke(
+            cli, ["datasource", "spaces", "wiki", "--key", "ENG"]
+        )
+
+    assert result.exit_code == 0, result.output
+    assert "Engineering" in result.output
+    sc.get_spaces.assert_called_once_with(key="ENG")
+
+
+def test_spaces_refuses_another_data_source_type():
+    from hsfs.storage_connector import OutlookConnector
+
+    fs = mock.MagicMock()
+    fs.get_data_source.return_value.storage_connector = mock.MagicMock(
+        spec=OutlookConnector
+    )
+    with mock.patch.object(ds.session, "get_feature_store", return_value=fs):
+        result = CliRunner().invoke(cli, ["datasource", "spaces", "outlook"])
+
+    assert result.exit_code != 0 and "not a Confluence data source" in result.output
+
+
+def _sync(connector_class, argv):
+    fs = mock.MagicMock()
+    data_source = fs.get_data_source.return_value
+    data_source.storage_connector = mock.MagicMock(spec=connector_class)
+    data_source.sync.return_value.name = "job"
+    with mock.patch.object(ds.session, "get_feature_store", return_value=fs):
+        result = CliRunner().invoke(cli, ["datasource", "sync", "src", *argv])
+    return result, data_source.sync
+
+
+def test_sync_passes_confluence_spaces_and_options():
+    from hsfs.storage_connector import ConfluenceConnector
+
+    result, sync = _sync(
+        ConfluenceConnector,
+        [
+            "--space",
+            "ENG",
+            "--space",
+            "OPS",
+            "--no-blog-posts",
+            "--full-load",
+            "--full-refresh-days",
+            "3",
+            "--no-start",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    kwargs = sync.call_args.kwargs
+    assert kwargs["spaces"] == ["ENG", "OPS"]
+    assert (
+        kwargs["include_blog_posts"],
+        kwargs["include_attachments"],
+        kwargs["sync_mode"],
+        kwargs["full_refresh_days"],
+    ) == (False, True, "FULL_LOAD", 3)
+    assert "loading_strategy" not in kwargs and "query" not in kwargs
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--space", "ENG", "--query", "x"],
+        ["--space", "ENG", "--label", "INBOX"],
+        ["--space", "ENG", "--start-date", "2026-01-01"],
+        ["--space", "ENG", "--strategy", "FULL_LOAD"],
+        [],
+    ],
+)
+def test_sync_refuses_mail_options_for_confluence(argv):
+    from hsfs.storage_connector import ConfluenceConnector
+
+    result, sync = _sync(ConfluenceConnector, argv)
+
+    assert result.exit_code != 0
+    sync.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "argv", [["--space", "ENG"], ["--full-load"], ["--full-refresh-days", "3"]]
+)
+def test_sync_refuses_confluence_options_for_mail(argv):
+    from hsfs.storage_connector import GmailConnector
+
+    result, sync = _sync(GmailConnector, argv)
+
+    assert result.exit_code != 0 and "only applies to Confluence" in result.output
+    sync.assert_not_called()
+
+
+def test_sharepoint_sends_the_site_and_the_secret():
+    body = _create(
+        [
+            "sharepoint",
+            "n",
+            *_MINIMAL["sharepoint"],
+            "--cloud",
+            "US_GOV",
+            "--site-id",
+            "sid",
+        ]
+    )
+
+    assert body["tenantId"] == "t"
+    assert body["clientId"] == "c"
+    assert body["clientSecret"] == "s"
+    assert body["siteUrl"] == "https://contoso.sharepoint.com/sites/Finance"
+    assert body["siteId"] == "sid"
+    assert body["cloud"] == "US_GOV"
+
+
+def test_sharepoint_secret_is_read_from_its_scoped_environment_variable():
+    argv = _without(_MINIMAL["sharepoint"], "--client-secret")
+    body = _create(
+        ["sharepoint", "n", *argv],
+        env={"HOPSWORKS_DS_SHAREPOINT_CLIENT_SECRET": "from-env"},
+    )
+
+    assert body["clientSecret"] == "from-env"
+
+
+# region hops datasource sharepoint
+
+
+def _sharepoint(argv: list[str], connector_type: str = "SHAREPOINT"):
+    """Run ``datasource sharepoint ...`` against a mocked connector; return (result, connector)."""
+    from hsfs.storage_connector import SharePointConnector
+
+    sc = mock.create_autospec(SharePointConnector, instance=True)
+    sc.type = connector_type
+    sc.script_path = "/Projects/p/DataSources/n/sharepoint_sync.py"
+    with mock.patch.object(ds.session, "get_feature_store") as fs:
+        fs.return_value.get_data_source.return_value.storage_connector = sc
+        result = CliRunner().invoke(cli, ["datasource", "sharepoint", *argv])
+    return result, sc
+
+
+def _a_sync(**fields):
+    sync = mock.Mock()
+    sync.configure_mock(
+        id=5,
+        dataset_name="sharepoint",
+        drive_id="b!1",
+        drive_name="Documents",
+        folder_path="Reports",
+        cron_expression="0 0 * ? * *",
+        paused=False,
+        state="IDLE",
+        last_run_finished=None,
+        files_total=3,
+        bytes_total=30,
+        audit_path="/Projects/p/DataSources/n/audit/sharepoint",
+        **fields,
+    )
+    return sync
+
+
+def test_sharepoint_commands_refuse_another_type_of_data_source():
+    result, sc = _sharepoint(["drives", "n"], connector_type="S3")
+
+    assert result.exit_code == 1
+    assert "not SHAREPOINT" in result.output
+    sc.list_drives.assert_not_called()
+
+
+def test_sharepoint_drives_and_folders():
+    result, sc = _sharepoint(["drives", "n"])
+    assert result.exit_code == 0, result.output
+    sc.list_drives.assert_called_once_with()
+
+    result, sc = _sharepoint(["folders", "n", "--drive", "b!1", "--path", "Reports"])
+    assert result.exit_code == 0, result.output
+    sc.list_folders.assert_called_once_with("b!1", "Reports")
+
+
+def test_sharepoint_copy_is_a_copy_folder():
+    result, sc = _sharepoint(["copy", "n", "--drive", "b!1", "--folder", "Reports"])
+
+    assert result.exit_code == 0, result.output
+    sc.copy_folder.assert_called_once_with(
+        drive_id="b!1",
+        folder_path="Reports",
+        dataset_name="sharepoint",
+        alert_receiver=None,
+        index_files=False,
+    )
+
+
+def test_sharepoint_sync_create_defaults_to_an_hourly_mirror_run_now():
+    result, sc = _sharepoint(["sync", "create", "n", "--drive", "b!1"])
+
+    assert result.exit_code == 0, result.output
+    sc.create_sync.assert_called_once_with(
+        drive_id="b!1",
+        folder_path="",
+        dataset_name="sharepoint",
+        schedule="0 0 * ? * *",
+        include=[],
+        exclude=[],
+        max_file_size_mb=1024,
+        mirror_deletions=True,
+        alert_receiver=None,
+        run_now=True,
+        index_files=False,
+        index_feature_group=None,
+    )
+
+
+def test_sharepoint_sync_create_passes_every_option():
+    result, sc = _sharepoint(
+        [
+            "sync",
+            "create",
+            "n",
+            "--drive",
+            "b!1",
+            "--folder",
+            "Reports",
+            "--dataset",
+            "reports",
+            "--cron",
+            "0 0 2 ? * *",
+            "--include",
+            "*.pdf",
+            "--include",
+            "*.xlsx",
+            "--exclude",
+            "drafts/**",
+            "--max-file-size-mb",
+            "0",
+            "--no-mirror-deletions",
+            "--alert-receiver",
+            "ops",
+            "--no-run-now",
+            "--index-feature-group",
+            "reports_index",
+        ]
+    )
+
+    assert result.exit_code == 0, result.output
+    kwargs = sc.create_sync.call_args.kwargs
+    assert kwargs["schedule"] == "0 0 2 ? * *"
+    assert kwargs["include"] == ["*.pdf", "*.xlsx"]
+    assert kwargs["exclude"] == ["drafts/**"]
+    assert kwargs["max_file_size_mb"] == 0
+    assert kwargs["mirror_deletions"] is False
+    assert kwargs["alert_receiver"] == "ops"
+    assert kwargs["run_now"] is False
+    assert kwargs["index_feature_group"] == "reports_index"
+
+
+def test_sharepoint_sync_list():
+    result, sc = _sharepoint(["sync", "list", "n"])
+    assert result.exit_code == 0, result.output
+    sc.get_syncs.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    ("command", "method"),
+    [
+        ("run", "run"),
+        ("pause", "pause"),
+        ("resume", "resume"),
+        ("resync", "force_full_resync"),
+        ("status", "status"),
+    ],
+)
+def test_sharepoint_sync_actions_call_the_sync(command, method):
+    sync = _a_sync()
+    sync.status.return_value = {"state": "IDLE"}
+    with mock.patch.object(ds, "_sync", return_value=sync) as get:
+        result = CliRunner().invoke(
+            cli, ["datasource", "sharepoint", "sync", command, "n", "5"]
+        )
+
+    assert result.exit_code == 0, result.output
+    assert get.call_args.args[1:] == ("n", 5)
+    getattr(sync, method).assert_called_once_with()
+
+
+_EXECUTION = mock.Mock(
+    spec=["id", "state", "final_status", "submission_time"],
+    id=901,
+    state="INITIALIZING",
+    final_status="UNDEFINED",
+    submission_time=None,
+)
+
+
+@pytest.mark.parametrize(
+    ("returned", "expected"),
+    [(_EXECUTION, {"id": 901, "state": "INITIALIZING"}), (None, None)],
+)
+def test_sharepoint_sync_resync_prints_the_execution_as_json(
+    monkeypatch, returned, expected
+):
+    monkeypatch.setattr(output, "JSON_MODE", False)
+    sync = _a_sync()
+    sync.force_full_resync.return_value = returned
+    with mock.patch.object(ds, "_sync", return_value=sync):
+        result = CliRunner().invoke(
+            cli, ["--json", "datasource", "sharepoint", "sync", "resync", "n", "5"]
+        )
+
+    assert result.exit_code == 0, result.output
+    printed = json.loads(result.output)
+    if expected is None:
+        assert printed is None
+    else:
+        assert printed.items() >= expected.items()
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [(["--cron", "0 0 2 ? * *"], "0 0 2 ? * *"), (["--none"], None)],
+)
+def test_sharepoint_sync_schedule(argv, expected):
+    sync = _a_sync()
+    with mock.patch.object(ds, "_sync", return_value=sync):
+        result = CliRunner().invoke(
+            cli, ["datasource", "sharepoint", "sync", "schedule", "n", "5", *argv]
+        )
+
+    assert result.exit_code == 0, result.output
+    sync.set_schedule.assert_called_once_with(expected)
+
+
+@pytest.mark.parametrize("argv", [[], ["--cron", "0 0 2 ? * *", "--none"]])
+def test_sharepoint_sync_schedule_takes_exactly_one_of_cron_and_none(argv):
+    sync = _a_sync()
+    with mock.patch.object(ds, "_sync", return_value=sync):
+        result = CliRunner().invoke(
+            cli, ["datasource", "sharepoint", "sync", "schedule", "n", "5", *argv]
+        )
+
+    assert result.exit_code == 2
+    sync.set_schedule.assert_not_called()
+
+
+def test_sharepoint_sync_set_folder():
+    sync = _a_sync()
+    with mock.patch.object(ds, "_sync", return_value=sync):
+        result = CliRunner().invoke(
+            cli,
+            [
+                "datasource",
+                "sharepoint",
+                "sync",
+                "set-folder",
+                "n",
+                "5",
+                "--folder",
+                "R",
+            ],
+        )
+
+    assert result.exit_code == 0, result.output
+    sync.set_folder.assert_called_once_with("R")
+
+
+@pytest.mark.parametrize(
+    "argv,fields",
+    [
+        (["--on"], {"index_files": True}),
+        (
+            ["--on", "--feature-group", "docs"],
+            {"index_files": True, "index_feature_group": "docs"},
+        ),
+        (["--off"], {"index_files": False}),
+    ],
+)
+def test_sharepoint_sync_index(argv, fields):
+    sync = _a_sync()
+    with mock.patch.object(ds, "_sync", return_value=sync):
+        result = CliRunner().invoke(
+            cli, ["datasource", "sharepoint", "sync", "index", "n", "5", *argv]
+        )
+
+    assert result.exit_code == 0, result.output
+    sync.update.assert_called_once_with(**fields)
+
+
+def test_sharepoint_sync_delete_confirms_and_passes_its_flags():
+    sync = _a_sync()
+    with mock.patch.object(ds, "_sync", return_value=sync):
+        aborted = CliRunner().invoke(
+            cli, ["datasource", "sharepoint", "sync", "delete", "n", "5"], input="n\n"
+        )
+        result = CliRunner().invoke(
+            cli,
+            [
+                "datasource",
+                "sharepoint",
+                "sync",
+                "delete",
+                "n",
+                "5",
+                "--keep-files",
+                "--force",
+                "--yes",
+            ],
+        )
+
+    assert aborted.exit_code == 1
+    assert result.exit_code == 0, result.output
+    sync.delete.assert_called_once_with(keep_files=True, force=True)
+    assert "Deleted sync 5" in result.output
+
+
+def test_sharepoint_sync_delete_reports_a_pending_delete():
+    sync = _a_sync()
+    sync.delete.return_value = False
+    with mock.patch.object(ds, "_sync", return_value=sync):
+        result = CliRunner().invoke(
+            cli,
+            [
+                "datasource",
+                "sharepoint",
+                "sync",
+                "delete",
+                "n",
+                "5",
+                "--force",
+                "--yes",
+            ],
+        )
+
+    assert result.exit_code == 0, result.output
+    assert "Deleted sync" not in result.output
+    assert "still DELETING" in result.output
+    assert "hops datasource sharepoint sync delete n 5 --force --yes" in result.output
+
+
+@pytest.mark.parametrize("deleted", [True, False])
+def test_sharepoint_sync_delete_json_says_whether_it_finished(monkeypatch, deleted):
+    monkeypatch.setattr(output, "JSON_MODE", False)
+    sync = _a_sync()
+    sync.delete.return_value = deleted
+    with mock.patch.object(ds, "_sync", return_value=sync):
+        result = CliRunner().invoke(
+            cli,
+            [
+                "--json",
+                "datasource",
+                "sharepoint",
+                "sync",
+                "delete",
+                "n",
+                "5",
+                "--force",
+            ],
+        )
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == {"id": 5, "deleted": deleted}
+
+
+def test_sharepoint_sync_audit_prints_the_rows():
+    sync = _a_sync()
+    sync.get_audit.return_value = [
+        {
+            "execution_id": 812,
+            "op": "renamed",
+            "kind": "file",
+            "path": "new.csv",
+            "src_path": "old.csv",
+        }
+    ]
+    with mock.patch.object(ds, "_sync", return_value=sync):
+        result = CliRunner().invoke(
+            cli,
+            [
+                "datasource",
+                "sharepoint",
+                "sync",
+                "audit",
+                "n",
+                "5",
+                "--day",
+                "2026-10-20",
+            ],
+        )
+
+    assert result.exit_code == 0, result.output
+    sync.get_audit.assert_called_once_with(day="2026-10-20")
+    assert "old.csv" in result.output
+
+
+def test_sharepoint_reset_script():
+    result, sc = _sharepoint(["reset-script", "n", "--yes"])
+
+    assert result.exit_code == 0, result.output
+    sc.reset_script.assert_called_once_with()
+
+
+# endregion
+
+
+# region sftp and google-drive create
+
+
+_PEM = "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n"
+_SA_KEY = {
+    "type": "service_account",
+    "client_email": "drive@p.iam.gserviceaccount.com",
+    "private_key": "-----BEGIN PRIVATE KEY-----\nx\n-----END PRIVATE KEY-----\n",
+}
+
+
+def test_sftp_password_sends_the_defaults_and_derives_the_auth_type():
+    body = _create(["sftp", "n", *_MINIMAL["sftp"]])
+
+    assert body == {
+        "type": "featurestoreSftpConnectorDTO",
+        "name": "n",
+        "storageConnectorType": "SFTP",
+        "description": "",
+        "host": "sftp.example.com",
+        "port": 22,
+        "username": "u",
+        "path": "/",
+        "password": "p",
+        "authType": "PASSWORD",
+    }
+
+
+def test_sftp_private_key_file_is_read_and_sent_as_the_key(tmp_path):
+    key = tmp_path / "id_ed25519"
+    key.write_text(_PEM)
+
+    body = _create(
+        [
+            "sftp",
+            "n",
+            "--host",
+            "sftp.example.com",
+            "--port",
+            "2222",
+            "--username",
+            "u",
+            "--path",
+            "/outgoing",
+            "--private-key-file",
+            str(key),
+            "--passphrase",
+            "pp",
+            "--description",
+            "partner drop",
+        ]
+    )
+
+    assert body["port"] == 2222 and body["path"] == "/outgoing"
+    assert body["authType"] == "PRIVATE_KEY"
+    assert body["privateKey"] == _PEM
+    assert body["passphrase"] == "pp"
+    assert body["description"] == "partner drop"
+    assert "password" not in body
+
+
+def test_sftp_secrets_are_read_from_the_environment():
+    body = _create(
+        ["sftp", "n", "--host", "h", "--username", "u"],
+        env={"HOPSWORKS_DS_SFTP_PASSWORD": "from-env"},
+    )
+
+    assert body["password"] == "from-env" and body["authType"] == "PASSWORD"
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        ([], "exactly one of --password, --private-key-file"),
+        (
+            ["--password", "p", "--passphrase", "pp"],
+            "--passphrase needs --private-key-file",
+        ),
+        (["--password", "p", "--host", "sftp://h"], "--host takes the bare host name"),
+        (["--password", "p", "--host", "h/data"], "--host takes the bare host name"),
+        (["--password", "p", "--host", "user@h"], "--host takes the bare host name"),
+        (["--password", "p", "--host", "h:22"], "--host takes the bare host name"),
+        (["--password", "p", "--host", "h example"], "--host takes the bare host name"),
+        (["--password", "p", "--port", "70000"], "--port is between 1 and 65535"),
+        (["--password", "p", "--port", "0"], "--port is between 1 and 65535"),
+        (["--password", "p", "--path", "data"], "--path is an absolute path"),
+        (["--password", "p", "--path", "/a/../b"], "--path is an absolute path"),
+        (["--password", "p", "--path", "/.."], "--path is an absolute path"),
+        (["--password", "p", "--path", "/../x"], "--path is an absolute path"),
+    ],
+)
+def test_sftp_refuses_inconsistent_options(argv, message):
+    assert message in _refused(["sftp", "n", "--host", "h", "--username", "u", *argv])
+
+
+def test_sftp_refuses_a_password_together_with_a_key_file(tmp_path):
+    key = tmp_path / "k.pem"
+    key.write_text(_PEM)
+
+    output = _refused(
+        [
+            "sftp",
+            "n",
+            "--host",
+            "h",
+            "--username",
+            "u",
+            "--password",
+            "p",
+            "--private-key-file",
+            str(key),
+        ]
+    )
+
+    assert "exactly one of --password, --private-key-file" in output
+
+
+def test_sftp_refuses_a_key_file_that_is_not_pem(tmp_path):
+    key = tmp_path / "k.json"
+    key.write_text(json.dumps(_SA_KEY))
+
+    output = _refused(
+        ["sftp", "n", "--host", "h", "--username", "u", "--private-key-file", str(key)]
+    )
+
+    assert "not a PEM private key" in output
+
+
+def test_sftp_path_may_contain_dots_inside_a_segment():
+    body = _create(
+        [
+            "sftp",
+            "n",
+            "--host",
+            "h",
+            "--username",
+            "u",
+            "--password",
+            "p",
+            "--path",
+            "/a..b/.hidden",
+        ]
+    )
+
+    assert body["path"] == "/a..b/.hidden"
+
+
+def test_sftp_refuses_a_binary_key_file(tmp_path):
+    key = tmp_path / "id_rsa.bin"
+    key.write_bytes(b"\xff\xfe\x00binary")
+
+    result, create = _invoke(
+        ["sftp", "n", "--host", "h", "--username", "u", "--private-key-file", str(key)]
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "not UTF-8 text" in result.output
+    create.assert_not_called()
+
+
+def test_sftp_refuses_a_missing_key_file():
+    result, create = _invoke(
+        [
+            "sftp",
+            "n",
+            "--host",
+            "h",
+            "--username",
+            "u",
+            "--private-key-file",
+            "/nonexistent.pem",
+        ]
+    )
+
+    assert result.exit_code == 2
+    assert "does not exist" in result.output
+    create.assert_not_called()
+
+
+def _create_google_drive(
+    argv: list[str], *, create_fails: bool = False, existing: tuple[str, ...] = ()
+):
+    """Run ``create google-drive`` with the upload and the request mocked.
+
+    ``existing`` lists the project paths the dataset API reports as present.
+    """
+    project = mock.Mock()
+    project.name = "p"
+    dataset_api = project.get_dataset_api.return_value
+    dataset_api.exists.side_effect = lambda path: path in existing
+    with (
+        mock.patch.object(ds.session, "get_project", return_value=project),
+        mock.patch.object(ds, "_create_connector") as create,
+    ):
+        if create_fails:
+            create.side_effect = ds.click.ClickException("Create failed: refused")
+        result = CliRunner().invoke(
+            cli, ["datasource", "create", "google-drive", *argv]
+        )
+    return result, create, dataset_api
+
+
+def test_google_drive_uploads_the_key_file_and_sends_its_path(tmp_path):
+    key = tmp_path / "drive-sa.json"
+    key.write_text(json.dumps(_SA_KEY))
+
+    result, create, dataset_api = _create_google_drive(
+        [
+            "n",
+            "--key-file",
+            str(key),
+            "--folder-id",
+            "1AbC_-x",
+            "--folder-name",
+            "Handbook",
+        ]
+    )
+
+    assert result.exit_code == 0, result.output
+    dataset_api.mkdir.assert_has_calls(
+        [mock.call("Resources/datasources"), mock.call("Resources/datasources/n")]
+    )
+    dataset_api.upload.assert_called_once_with(
+        str(key), "Resources/datasources/n", overwrite=False
+    )
+    dataset_api.remove.assert_not_called()
+    assert create.call_args.args[1] == {
+        "type": "featurestoreGoogleDriveConnectorDTO",
+        "name": "n",
+        "storageConnectorType": "GOOGLE_DRIVE",
+        "description": "",
+        "folderId": "1AbC_-x",
+        "folderName": "Handbook",
+        "keyPath": "/Projects/p/Resources/datasources/n/drive-sa.json",
+    }
+
+
+def test_google_drive_removes_the_uploaded_key_when_the_create_fails(tmp_path):
+    key = tmp_path / "drive-sa.json"
+    key.write_text(json.dumps(_SA_KEY))
+
+    result, _, dataset_api = _create_google_drive(
+        ["n", "--key-file", str(key), "--folder-id", "1abc"], create_fails=True
+    )
+
+    assert result.exit_code == 1
+    assert "refused" in result.output
+    # The file goes first, then the directory this run created; not its parent.
+    assert dataset_api.remove.call_args_list == [
+        mock.call("Resources/datasources/n/drive-sa.json"),
+        mock.call("Resources/datasources/n"),
+    ]
+
+
+def test_google_drive_undo_keeps_a_directory_that_already_existed(tmp_path):
+    key = tmp_path / "drive-sa.json"
+    key.write_text(json.dumps(_SA_KEY))
+
+    result, _, dataset_api = _create_google_drive(
+        ["n", "--key-file", str(key), "--folder-id", "1abc"],
+        create_fails=True,
+        existing=("Resources/datasources", "Resources/datasources/n"),
+    )
+
+    assert result.exit_code == 1
+    dataset_api.mkdir.assert_not_called()
+    dataset_api.remove.assert_called_once_with("Resources/datasources/n/drive-sa.json")
+
+
+def test_google_drive_never_replaces_an_existing_key(tmp_path):
+    """The key of a data source of the same name stays, and is not deleted by the undo."""
+    key = tmp_path / "drive-sa.json"
+    key.write_text(json.dumps(_SA_KEY))
+
+    result, create, dataset_api = _create_google_drive(
+        ["n", "--key-file", str(key), "--folder-id", "1abc"],
+        existing=(
+            "Resources/datasources",
+            "Resources/datasources/n",
+            "Resources/datasources/n/drive-sa.json",
+        ),
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "already exists" in result.output
+    assert (
+        "--key-path /Projects/p/Resources/datasources/n/drive-sa.json" in result.output
+    )
+    dataset_api.upload.assert_not_called()
+    dataset_api.remove.assert_not_called()
+    create.assert_not_called()
+
+
+def test_google_drive_test_removes_only_what_it_uploaded(tmp_path):
+    key = tmp_path / "drive-sa.json"
+    key.write_text(json.dumps(_SA_KEY))
+    project = mock.Mock()
+    project.name = "p"
+    dataset_api = project.get_dataset_api.return_value
+    dataset_api.exists.side_effect = lambda path: path == "Resources/datasources"
+    with (
+        mock.patch.object(ds.session, "get_project", return_value=project),
+        mock.patch.object(ds, "_test_connector") as test,
+        mock.patch.object(ds, "_create_connector") as create,
+    ):
+        result = CliRunner().invoke(
+            cli,
+            [
+                "datasource",
+                "create",
+                "google-drive",
+                "n",
+                "--key-file",
+                str(key),
+                "--folder-id",
+                "1abc",
+                "--test",
+            ],
+        )
+
+    assert result.exit_code == 0, result.output
+    test.assert_called_once()
+    create.assert_not_called()
+    assert dataset_api.remove.call_args_list == [
+        mock.call("Resources/datasources/n/drive-sa.json"),
+        mock.call("Resources/datasources/n"),
+    ]
+
+
+@pytest.mark.parametrize("name", ["../Jupyter", "a/b", "a b", "n.json"])
+def test_google_drive_upload_needs_a_plain_name(tmp_path, name):
+    key = tmp_path / "drive-sa.json"
+    key.write_text(json.dumps(_SA_KEY))
+
+    result, create, dataset_api = _create_google_drive(
+        [name, "--key-file", str(key), "--folder-id", "1abc"]
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "letters, digits, - and _" in result.output
+    dataset_api.upload.assert_not_called()
+    dataset_api.mkdir.assert_not_called()
+    create.assert_not_called()
+
+
+def test_google_drive_key_path_takes_any_name():
+    result, create, _ = _create_google_drive(["../Jupyter", *_MINIMAL["google-drive"]])
+
+    assert result.exit_code == 0, result.output
+    assert create.call_args.args[1]["name"] == "../Jupyter"
+
+
+def test_google_drive_key_path_uses_an_uploaded_key_without_uploading():
+    result, create, dataset_api = _create_google_drive(["n", *_MINIMAL["google-drive"]])
+
+    assert result.exit_code == 0, result.output
+    dataset_api.upload.assert_not_called()
+    body = create.call_args.args[1]
+    assert body["keyPath"] == "/Projects/p/Resources/sa.json"
+    assert body["folderId"] == "1abc"
+    assert "folderName" not in body
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (["--folder-id", "1abc"], "exactly one of --key-file, --key-path"),
+        (
+            ["--key-path", "/Projects/p/k.json", "--folder-id", "bad id"],
+            "--folder-id is the folder's Drive ID",
+        ),
+        (
+            [
+                "--key-path",
+                "/Projects/p/k.json",
+                "--folder-id",
+                "https://drive.google.com/drive/folders/1abc",
+            ],
+            "--folder-id is the folder's Drive ID",
+        ),
+    ],
+)
+def test_google_drive_refuses_inconsistent_options(argv, message):
+    assert message in _refused(["google-drive", "n", *argv])
+
+
+def test_google_drive_refuses_a_key_file_that_is_not_a_service_account_key(tmp_path):
+    not_json = tmp_path / "k.pem"
+    not_json.write_text(_PEM)
+    no_email = tmp_path / "k.json"
+    no_email.write_text(json.dumps({"private_key": "x"}))
+
+    assert "is not JSON" in _refused(
+        ["google-drive", "n", "--key-file", str(not_json), "--folder-id", "1abc"]
+    )
+    assert "not a service account key" in _refused(
+        ["google-drive", "n", "--key-file", str(no_email), "--folder-id", "1abc"]
+    )
+
+
+def test_google_drive_refuses_a_key_file_with_a_key_path(tmp_path):
+    key = tmp_path / "k.json"
+    key.write_text(json.dumps(_SA_KEY))
+
+    output = _refused(
+        [
+            "google-drive",
+            "n",
+            "--key-file",
+            str(key),
+            "--key-path",
+            "/Projects/p/k.json",
+            "--folder-id",
+            "1abc",
+        ]
+    )
+
+    assert "exactly one of --key-file, --key-path" in output
+
+
+def _info(sc, *flags: str) -> str:
+    with mock.patch.object(ds.session, "get_feature_store") as fs:
+        fs.return_value.get_data_source.return_value.storage_connector = sc
+        result = CliRunner().invoke(cli, ["datasource", "info", sc.name, *flags])
+    assert result.exit_code == 0, result.output
+    return result.output
+
+
+def test_info_json_carries_the_read_only_fields_and_no_secret(monkeypatch):
+    from hsfs.storage_connector import GoogleDriveConnector, SftpConnector
+
+    sftp = SftpConnector(
+        3,
+        "partner",
+        67,
+        host="h",
+        username="u",
+        auth_type="PASSWORD",
+        credentials_set=True,
+        password="never-shown",
+    )
+    drive = GoogleDriveConnector(
+        4,
+        "drive",
+        67,
+        key_path="/Projects/p/k.json",
+        folder_id="1abc",
+        service_account_email="drive@p.iam.gserviceaccount.com",
+    )
+
+    sftp_json = json.loads(_info(sftp, "--json"))
+    monkeypatch.setattr(output, "JSON_MODE", False)
+    drive_json = json.loads(_info(drive, "--json"))
+    monkeypatch.setattr(output, "JSON_MODE", False)
+
+    assert sftp_json["credentialsSet"] is True
+    assert "password" not in sftp_json and "never-shown" not in json.dumps(sftp_json)
+    assert drive_json["serviceAccountEmail"] == "drive@p.iam.gserviceaccount.com"
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["set", "--password", "p"],
+        ["show"],
+        ["validate", "--password", "p"],
+        ["delete", "--yes"],
+    ],
+)
+def test_credentials_commands_refuse_an_sftp_data_source(argv):
+    from hsfs.storage_connector import SftpConnector
+
+    sc = SftpConnector(3, "partner", 67, host="h", username="u", credentials_set=True)
+    with mock.patch.object(ds.session, "get_feature_store") as fs:
+        fs.return_value.get_data_source.return_value.storage_connector = sc
+        result = CliRunner().invoke(
+            cli, ["datasource", "credentials", argv[0], "partner", *argv[1:]]
+        )
+
+    assert result.exit_code == 1, result.output
+    assert "does not take member credentials" in result.output
+    assert "set_credentials()" in result.output
+    assert "TypeError" not in result.output
+
+
+def test_info_renders_the_sftp_fields_without_credentials():
+    from hsfs.storage_connector import SftpConnector
+
+    sc = SftpConnector(
+        3,
+        "partner",
+        67,
+        host="sftp.example.com",
+        port=2222,
+        username="u",
+        path="/outgoing",
+        auth_type="PRIVATE_KEY",
+        credentials_set=True,
+        private_key="never-shown",
+    )
+
+    output = _info(sc)
+
+    for value in ("sftp.example.com", "2222", "/outgoing", "PRIVATE_KEY", "True"):
+        assert value in output
+    assert "never-shown" not in output
+
+
+def test_info_renders_the_google_drive_fields():
+    from hsfs.storage_connector import GoogleDriveConnector
+
+    sc = GoogleDriveConnector(
+        4,
+        "drive",
+        67,
+        key_path="/Projects/p/Resources/sa.json",
+        folder_id="1abc",
+        folder_name="Handbook",
+        service_account_email="drive@p.iam.gserviceaccount.com",
+    )
+
+    output = _info(sc)
+
+    for value in (
+        "/Projects/p/Resources/sa.json",
+        "1abc",
+        "Handbook",
+        "drive@p.iam.gserviceaccount.com",
+    ):
+        assert value in output
+
+
+# endregion
+
+
+# region ingest-files
+
+
+def _files_source(argv: list[str], connector_type: str = "S3"):
+    """Run ``datasource <argv>`` against a mocked S3/GCS/ADLS connector; return (result, connector)."""
+    from hsfs.storage_connector import S3Connector
+
+    sc = mock.create_autospec(S3Connector, instance=True)
+    sc.type = connector_type
+    job = mock.Mock()
+    job.configure_mock(
+        name="my_s3_docs_files",
+        dataset_name="docs",
+        prefix="handbook/",
+        include=["**/*.pdf"],
+        exclude=[],
+        mirror_deletions=False,
+        index_feature_group=None,
+        max_file_size_mb=None,
+        copy_workers=4,
+        transform_script=None,
+        keep_original=False,
+        schedule=None,
+    )
+    job.run.return_value.id = 4711
+    sc.ingest_files.return_value = job
+    sc.get_files_ingestion_jobs.return_value = [job]
+    with mock.patch.object(ds.session, "get_feature_store") as fs:
+        fs.return_value.get_data_source.return_value.storage_connector = sc
+        result = CliRunner().invoke(cli, ["datasource", *argv])
+    return result, sc
+
+
+def test_ingest_files_creates_and_runs_with_defaults():
+    result, sc = _files_source(["ingest-files", "my_s3", "--dataset", "docs"])
+
+    assert result.exit_code == 0, result.output
+    sc.ingest_files.assert_called_once_with(
+        dataset="docs",
+        prefix="",
+        include=[],
+        exclude=[],
+        mirror_deletions=False,
+        index=False,
+        max_file_size_mb=None,
+        copy_workers=4,
+        transform_script=None,
+        keep_original=False,
+        schedule=None,
+        name=None,
+    )
+    job = sc.ingest_files.return_value
+    job.run.assert_called_once_with(await_termination=False)
+    assert "my_s3_docs_files" in result.output
+    assert "docs" in result.output
+    assert "4711" in result.output
+
+
+def test_ingest_files_passes_every_option_and_skips_the_run():
+    result, sc = _files_source(
+        [
+            "ingest-files",
+            "my_s3",
+            "--dataset",
+            "docs",
+            "--prefix",
+            "handbook/2026/",
+            "--include",
+            "**/*.pdf",
+            "--include",
+            "**/*.docx",
+            "--exclude",
+            "**/~$*",
+            "--mirror-deletions",
+            "--index",
+            "--max-file-size-mb",
+            "512",
+            "--copy-workers",
+            "8",
+            "--transform-script",
+            "Resources/transform.py",
+            "--keep-original",
+            "--cron",
+            "0 0 2 ? * *",
+            "--name",
+            "handbook_files",
+            "--no-run",
+        ]
+    )
+
+    assert result.exit_code == 0, result.output
+    sc.ingest_files.assert_called_once_with(
+        dataset="docs",
+        prefix="handbook/2026/",
+        include=["**/*.pdf", "**/*.docx"],
+        exclude=["**/~$*"],
+        mirror_deletions=True,
+        index=True,
+        max_file_size_mb=512,
+        copy_workers=8,
+        transform_script="Resources/transform.py",
+        keep_original=True,
+        schedule="0 0 2 ? * *",
+        name="handbook_files",
+    )
+    sc.ingest_files.return_value.run.assert_not_called()
+    assert "4711" not in result.output
+
+
+def test_ingest_files_index_name_implies_index():
+    result, sc = _files_source(
+        ["ingest-files", "my_s3", "--dataset", "docs", "--index-name", "docs_idx"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert sc.ingest_files.call_args.kwargs["index"] == "docs_idx"
+
+
+def test_ingest_files_keep_original_needs_a_transform_script():
+    result, sc = _files_source(
+        ["ingest-files", "my_s3", "--dataset", "docs", "--keep-original"]
+    )
+
+    assert result.exit_code == 1
+    assert "--keep-original needs --transform-script" in result.output
+    sc.ingest_files.assert_not_called()
+
+
+def test_ingest_files_requires_a_dataset():
+    result, sc = _files_source(["ingest-files", "my_s3"])
+
+    assert result.exit_code == 2
+    assert "--dataset" in result.output
+    sc.ingest_files.assert_not_called()
+
+
+def test_ingest_files_refuses_other_types_of_data_source():
+    result, sc = _files_source(
+        ["ingest-files", "sp", "--dataset", "docs"], connector_type="SHAREPOINT"
+    )
+
+    assert result.exit_code == 1
+    assert "not S3, GCS, ADLS, SFTP or Google Drive" in result.output
+    sc.ingest_files.assert_not_called()
+
+
+def test_ingest_files_accepts_an_sftp_data_source():
+    result, sc = _files_source(
+        ["ingest-files", "partner", "--dataset", "drop", "--prefix", "2026/"],
+        connector_type="SFTP",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert sc.ingest_files.call_args.kwargs["prefix"] == "2026/"
+    sc.ingest_files.return_value.run.assert_called_once_with(await_termination=False)
+
+
+def test_files_jobs_accepts_a_google_drive_data_source():
+    result, sc = _files_source(["files-jobs", "drive"], connector_type="GOOGLE_DRIVE")
+
+    assert result.exit_code == 0, result.output
+    sc.get_files_ingestion_jobs.assert_called_once_with()
+
+
+def test_ingest_files_json_output(monkeypatch):
+    result, _ = _files_source(["ingest-files", "my_s3", "--dataset", "docs", "--json"])
+    monkeypatch.setattr(output, "JSON_MODE", False)
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["job"] == "my_s3_docs_files"
+    assert payload["dataset"] == "docs"
+    assert payload["executionId"] == 4711
+
+
+def test_ingest_files_reports_a_failed_create():
+    from hsfs.storage_connector import S3Connector
+
+    sc = mock.create_autospec(S3Connector, instance=True)
+    sc.type = "GCS"
+    sc.ingest_files.side_effect = RuntimeError("dataset owned by another job")
+    with mock.patch.object(ds.session, "get_feature_store") as fs:
+        fs.return_value.get_data_source.return_value.storage_connector = sc
+        result = CliRunner().invoke(
+            cli, ["datasource", "ingest-files", "g", "--dataset", "docs"]
+        )
+
+    assert result.exit_code == 1
+    assert "Create failed: dataset owned by another job" in result.output
+
+
+def test_files_jobs_lists_the_jobs():
+    result, sc = _files_source(["files-jobs", "my_s3"], connector_type="ADLS")
+
+    assert result.exit_code == 0, result.output
+    sc.get_files_ingestion_jobs.assert_called_once_with()
+    assert "my_s3_docs_files" in result.output
+    assert "handbook/" in result.output
+
+
+# endregion

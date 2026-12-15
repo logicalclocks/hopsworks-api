@@ -23,7 +23,7 @@ class Project(BaseModel):
     name: str
     id: int
     owner: str
-    description: str
+    description: str | None = None
     created: str
 
 

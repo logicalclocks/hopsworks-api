@@ -16,9 +16,13 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import re
+import shutil
+import threading
+import urllib.parse
 import uuid
 import warnings
 from datetime import date, datetime, timezone
@@ -26,6 +30,8 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import great_expectations
     from hsfs.constructor import hudi_feature_group_alias
     from hsfs.constructor.filter import Filter, Logic
@@ -122,11 +128,12 @@ from hsfs.core import (
     hudi_engine,
     iceberg_engine,
     kafka_engine,
+    seeded_split,
     transformation_execution_dag,
     transformation_function_engine,
 )
 from hsfs.core.constants import GE_MAJOR, HAS_AVRO, HAS_GREAT_EXPECTATIONS
-from hsfs.core.feature_logging import LoggingMetaData
+from hsfs.core.feature_logging import FeatureLogging, LoggingMetaData
 from hsfs.decorators import _uses_great_expectations
 from hsfs.storage_connector import StorageConnector
 from hsfs.training_dataset_split import TrainingDatasetSplit
@@ -139,6 +146,20 @@ if HAS_AVRO:
     import avro
 
 _logger = logging.getLogger(__name__)
+
+# Bucket name to the endpoint of the store this process uses it with, None for AWS S3.
+# Kept for the process rather than per Engine or per SparkContext: reconnecting builds a new Engine, and every
+# SparkContext of a PySpark process runs in the same JVM, whose Hadoop filesystem cache outlives a stopped context.
+_S3_BUCKET_STORES: dict[str, str | None] = {}
+# Held across checking and recording a data source's buckets, so concurrent reads cannot both claim one bucket.
+_S3_BUCKET_LOCK = threading.Lock()
+
+
+def _s3_path_bucket(path):
+    if not path:
+        return None
+    parts = urllib.parse.urlsplit(path)
+    return parts.netloc if parts.scheme in ("s3", "s3a") else None
 
 
 class Engine:
@@ -310,6 +331,52 @@ class Engine:
         view = f"{self.PUSHDOWN_RESULT_VIEW_PREFIX}_{uuid.uuid4().hex}"
         dataframe.createOrReplaceTempView(view)
         return f"SELECT * FROM {view}"
+
+    def _register_spine_temporary_view(self, spine, alias):
+        # A per-request alias, not a fixed name: two reads in one SparkSession would otherwise
+        # overwrite each other's view between registration and analysis, the same race
+        # _register_pushdown_query avoids.
+        #
+        # The schema is declared from the same types the Python engine writes to Parquet rather
+        # than inferred by Spark from the frame. Inference refused a key column that is entirely
+        # NULL, which is a legitimate spine whose lookups all come back NULL, and typed an integer
+        # column with missing values as double. Both engines now read one schema.
+        #
+        # A pandas frame with a declared schema, not the Arrow table: PySpark localises Arrow
+        # timestamps through pyarrow's timezone database, which the cluster's Python image does
+        # not ship ("Cannot locate or parse timezone 'UTC'"), while the pandas route converts
+        # tz-aware values itself. Missing values in pandas' nullable extension columns become
+        # None first, since the row converter accepts None and not pd.NA.
+        schema = StructType(
+            [
+                StructField(
+                    column["name"],
+                    Engine._convert_offline_type_to_spark_type(column["type"]),
+                    True,
+                )
+                for column in spine.to_dict()["columns"]
+            ]
+        )
+        frame = spine.dataframe.copy()
+        for column in frame.columns:
+            dtype = frame[column].dtype
+            if pd.api.types.is_extension_array_dtype(dtype) and not isinstance(
+                dtype, pd.DatetimeTZDtype
+            ):
+                frame[column] = (
+                    frame[column].astype(object).where(frame[column].notna(), None)
+                )
+        self._spark_session.createDataFrame(
+            frame, schema=schema
+        ).createOrReplaceTempView(alias)
+
+    def _drop_spine_temporary_view(self, alias):
+        # Called from a finally block: a read that already failed must not be masked by a cleanup
+        # error, and an unregistered view is the state we wanted anyway.
+        try:
+            self._spark_session.catalog.dropTempView(alias)
+        except Exception as e:
+            _logger.warning("Could not drop the inference spine view %s: %s", alias, e)
 
     def _register_external_temporary_table(self, external_fg, alias):
         if not isinstance(external_fg, fg_mod.SpineGroup):
@@ -699,13 +766,11 @@ class Engine:
                 f"_{feature_group.name}_{feature_group.version}_onlinefs"
             )
 
+        # No storage header: the topic is the only source of both stores here, so OnlineFS
+        # and the offline materialization job both read these records.
+        headers = kafka_engine._get_headers(feature_group, options=write_options)
         query = (
-            serialized_df.withColumn(
-                # No storage header: the topic is the only source of both stores here, so
-                # OnlineFS and the offline materialization job both read these records.
-                "headers",
-                self._get_headers(feature_group, options=write_options),
-            )
+            serialized_df.withColumn("headers", self._headers_column(headers))
             .writeStream.outputMode(output_mode)
             .format(self.KAFKA_FORMAT)
             .option(
@@ -726,14 +791,9 @@ class Engine:
 
         if await_termination:
             query.awaitTermination(timeout)
-
-            # wait for online ingestion
-            if feature_group.online_enabled and write_options.get(
-                "wait_for_online_ingestion", False
-            ):
-                feature_group.get_latest_online_ingestion().wait_for_completion(
-                    options=write_options.get("online_ingestion_options", {})
-                )
+            kafka_engine._wait_for_online_ingestion(
+                feature_group, headers, write_options
+            )
 
         return query
 
@@ -848,24 +908,22 @@ class Engine:
             dataframe = self._filter_online_dataframe(feature_group, dataframe)
         serialized_df = self._serialize_to_avro(feature_group, dataframe)
 
-        (
-            serialized_df.withColumn(
-                "headers",
-                self._get_headers(
-                    feature_group,
-                    None
-                    if write_options.get("online_ingestion_options", {}).get(
-                        "disable_online_ingestion_count", False
-                    )
-                    else dataframe.count(),
-                    write_options,
-                    operation=operation,
-                    # Spark writes the offline leg straight to the table, so these records
-                    # are for OnlineFS alone: without the header the materialization job
-                    # would write them to the offline table a second time.
-                    storage=kafka_engine._STORAGE_ONLINE,
-                ),
+        headers = kafka_engine._get_headers(
+            feature_group,
+            None
+            if write_options.get("online_ingestion_options", {}).get(
+                "disable_online_ingestion_count", False
             )
+            else dataframe.count(),
+            write_options,
+            operation=operation,
+            # Spark writes the offline leg straight to the table, so these records are for
+            # OnlineFS alone: without the header the materialization job would write them to
+            # the offline table a second time.
+            storage=kafka_engine._STORAGE_ONLINE,
+        )
+        (
+            serialized_df.withColumn("headers", self._headers_column(headers))
             .write.format(self.KAFKA_FORMAT)
             .options(**write_options)
             .option("topic", feature_group._online_topic_name)
@@ -874,12 +932,7 @@ class Engine:
 
         # wait for online ingestion. On a delete this keeps callers that set
         # wait_for_online_ingestion from returning before OnlineFS has applied it.
-        if feature_group.online_enabled and write_options.get(
-            "wait_for_online_ingestion", False
-        ):
-            feature_group.get_latest_online_ingestion().wait_for_completion(
-                options=write_options.get("online_ingestion_options", {})
-            )
+        kafka_engine._wait_for_online_ingestion(feature_group, headers, write_options)
 
     def _delete_online_dataframe(self, feature_group, dataframe, write_options):
         # Produce an online delete tombstone for every row in `dataframe`. Each message
@@ -908,20 +961,12 @@ class Engine:
             ],
         )
 
-    def _get_headers(
-        self,
-        feature_group: fg_mod.FeatureGroup | fg_mod.ExternalFeatureGroup,
-        num_entries: int | None = None,
-        options: dict | None = None,
-        operation: str | None = None,
-        storage: str | None = None,
-    ) -> array:
+    @staticmethod
+    def _headers_column(headers: dict[str, bytes]) -> array:
         return array(
             *[
                 struct(lit(key).alias("key"), lit(value).alias("value"))
-                for key, value in kafka_engine._get_headers(
-                    feature_group, num_entries, options, operation, storage
-                ).items()
+                for key, value in headers.items()
             ]
         )
 
@@ -1168,59 +1213,97 @@ class Engine:
             else:
                 raise ValueError("Dataset should be a query.")
 
-            # Statistics are always refit (training_dataset_version not
-            # passed): an unsplit in-memory training dataset retrieved by
-            # version is not consistent.
-            # coalesce(1) must land between the fit and the transformations
-            # (FSTORE-2109), so the engine applies it.
-            dataset = transformation_function_engine.TransformationFunctionEngine._fit_and_transform(
-                training_dataset,
-                feature_view_obj,
-                dataset,
-                transformation_context=transformation_context,
-                pre_transform=(
-                    (lambda frame: frame.coalesce(1))
-                    if training_dataset.coalesce
-                    else None
-                ),
+            # A reproducible version reads the rows it was created from, so the statistics stored
+            # with it still apply; any other version refits them on the rows read now.
+            statistics_version = (
+                training_dataset_version if training_dataset.reproducible else None
             )
+            # Fitting statistics reads the query result and writing reads it again, so without
+            # the cache the query runs twice.
+            # A returned dataframe is not cached, as before: the caller would have no handle to
+            # release the cache.
+            fits_statistics = (
+                not to_df
+                and statistics_version is None
+                and feature_view_obj is not None
+                and any(
+                    tf.hopsworks_udf.statistics_required
+                    for tf in feature_view_obj.transformation_functions
+                )
+            )
+            if fits_statistics:
+                dataset = dataset.cache()
+            try:
+                # coalesce(1) must land between the fit and the transformations,
+                # so the engine applies it.
+                transformed = transformation_function_engine.TransformationFunctionEngine._fit_and_transform(
+                    training_dataset,
+                    feature_view_obj,
+                    dataset,
+                    transformation_context=transformation_context,
+                    training_dataset_version=statistics_version,
+                    pre_transform=(
+                        (lambda frame: frame.coalesce(1))
+                        if training_dataset.coalesce
+                        else None
+                    ),
+                )
 
-            path = training_dataset.location + "/" + training_dataset.name
-            return self._write_training_dataset_single(
-                dataset,
-                training_dataset.data_source.storage_connector,
-                training_dataset.data_format,
-                write_options,
-                save_mode,
-                path,
-                to_df=to_df,
-            )
+                path = training_dataset.location + "/" + training_dataset.name
+                return self._write_training_dataset_single(
+                    transformed,
+                    training_dataset.data_source.storage_connector,
+                    training_dataset.data_format,
+                    write_options,
+                    save_mode,
+                    path,
+                    to_df=to_df,
+                )
+            finally:
+                if fits_statistics:
+                    dataset.unpersist()
         split_dataset = self._split_df(
-            query_obj, training_dataset, read_options=read_options
+            query_obj,
+            training_dataset,
+            read_options=read_options,
+            identity=seeded_split._identity(feature_view_obj),
         )
         for key in split_dataset:
             if training_dataset.coalesce:
                 split_dataset[key] = split_dataset[key].coalesce(1)
 
             split_dataset[key] = split_dataset[key].cache()
+        cached_splits = list(split_dataset.values())
 
-        split_dataset = transformation_function_engine.TransformationFunctionEngine._fit_and_transform(
-            training_dataset,
-            feature_view_obj,
-            split_dataset,
-            transformation_context=transformation_context,
-            training_dataset_version=training_dataset_version,
-        )
+        # The writer unpersists the transformed splits, which were never cached; the caches
+        # are on the splits as read.
+        # Returned dataframes still read from them.
+        released = not to_df
+        try:
+            split_dataset = transformation_function_engine.TransformationFunctionEngine._fit_and_transform(
+                training_dataset,
+                feature_view_obj,
+                split_dataset,
+                transformation_context=transformation_context,
+                training_dataset_version=training_dataset_version,
+            )
 
-        return self._write_training_dataset_splits(
-            training_dataset,
-            split_dataset,
-            write_options,
-            save_mode,
-            to_df=to_df,
-        )
+            return self._write_training_dataset_splits(
+                training_dataset,
+                split_dataset,
+                write_options,
+                save_mode,
+                to_df=to_df,
+            )
+        except Exception:
+            released = True
+            raise
+        finally:
+            if released:
+                for split in cached_splits:
+                    split.unpersist()
 
-    def _split_df(self, query_obj, training_dataset, read_options=None):
+    def _split_df(self, query_obj, training_dataset, read_options=None, identity=None):
         if read_options is None:
             read_options = {}
         if (
@@ -1265,14 +1348,29 @@ class Engine:
                 event_time,
             )
         return self._random_split(
-            query_obj.read(read_options=read_options), training_dataset
+            query_obj.read(read_options=read_options), training_dataset, identity
         )
 
-    def _random_split(self, dataset, training_dataset):
+    def _random_split(self, dataset, training_dataset, identity=None):
         splits = [(split.name, split.percentage) for split in training_dataset.splits]
+        if training_dataset.reproducibility_protocol:
+            # The backend lists splits in no fixed order, and each split's interval follows from the order.
+            splits.sort()
         split_weights = [split[1] for split in splits]
-        split_dataset = dataset.randomSplit(split_weights, training_dataset.seed)
-        return {split[0]: split_dataset[i] for i, split in enumerate(splits)}
+        if not training_dataset.reproducibility_protocol:
+            # a training dataset created before reproducible splits keeps its old split
+            split_dataset = dataset.randomSplit(split_weights, training_dataset.seed)
+            return {split[0]: split_dataset[i] for i, split in enumerate(splits)}
+        # randomSplit depends on how the input is partitioned, which a re-read does not keep;
+        # a point from a seeded hash of the row's content does not.
+        point = seeded_split._spark_point(dataset, identity, training_dataset.seed)
+        result, lower = {}, 0.0
+        for (name, _), upper in zip(
+            splits, seeded_split._upper_bounds(split_weights), strict=True
+        ):
+            result[name] = dataset.where((point >= lower) & (point < upper))
+            lower = upper
+        return {split.name: result[split.name] for split in training_dataset.splits}
 
     def _time_series_split(
         self, training_dataset, dataset, event_time, drop_event_time=False
@@ -1657,7 +1755,7 @@ class Engine:
         # for external clients, download the file using the dataset API
         # also if the client is internal, but we only need the files on the driver
         if client._is_external() or not distribute or self._is_connect:
-            tmp_file = f"/tmp/{file_name}"
+            tmp_file = os.path.join(constants._temp_dir(), file_name)
             _logger.info("Reading key file from storage connector.")
             response = self._dataset_api.read_content(
                 file, util._get_dataset_type(file)
@@ -1680,6 +1778,51 @@ class Engine:
         # Remove the 'file://' prefix for local file paths
         return file[7:]
 
+    def _add_file_as_url(self, file: str) -> str:
+        """Distribute `file` and return a `file:` URL that opens it on the driver and on every executor.
+
+        `SparkFiles.get` is the driver's own copy, an absolute path executors do not have, while executors keep added files in their working directory.
+        So the file is added under a content-derived name and copied into the driver JVM's working directory, where the same relative URL finds it.
+        """
+        shared = "APP_FILES" in os.environ and file in os.environ["APP_FILES"]
+        if self._is_connect and not shared:
+            raise FeatureStoreException(
+                f"Spark Connect cannot distribute '{file}' to the remote Spark driver and executors; "
+                "attach it to the job instead, or read without it."
+            )
+        local = self._add_file(file, distribute=False)
+        if shared:
+            return "file://" + local
+        with open(local, "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()[:16]
+        name = f".hopsworks-{digest}-{os.path.basename(local)}"
+        jvm_cwd = self._spark_context._jvm.java.lang.System.getProperty("user.dir")
+        target = os.path.join(jvm_cwd, name)
+        try:
+            if not os.path.exists(target):
+                shutil.copyfile(local, target)
+        except OSError as e:
+            raise FeatureStoreException(
+                f"Could not copy '{file}' into the Spark driver's working directory {jvm_cwd}, "
+                f"from where executors and the driver both read it: {e}"
+            ) from e
+        self._spark_context.addFile(target)
+        return "file:" + name
+
+    def _run_where_spark_runs(self, func: Callable[[], Any], return_type: str) -> Any:
+        """Return `func()`, called in a Spark task under Spark Connect, where this process may not reach what Spark reaches.
+
+        `func` must be self-contained, since Spark Connect pickles it by value; `return_type` is the Spark DDL type of its result.
+        """
+        if not self._is_connect:
+            return func()
+        from pyspark.sql import functions as F
+
+        task = F.udf(lambda _: func(), return_type)
+        return (
+            self._spark_session.range(1).select(task("id").alias("result")).first()[0]
+        )
+
     def _profile(
         self,
         dataframe,
@@ -1689,6 +1832,7 @@ class Engine:
         exact_uniqueness=True,
         kll=False,
         histogram_bins=None,
+        mergeable_state=False,
     ):
         """Profile a dataframe with Deequ.
 
@@ -1703,6 +1847,8 @@ class Engine:
             exact_uniqueness: Whether to compute exact uniqueness metrics.
             kll: Whether to compute KLL sketches for percentile estimates.
             histogram_bins: Number of histogram bins. None falls back to the Deequ default (20).
+            mergeable_state: Also emit the sketches and moments a later profile is merged into this one with.
+                Incremental statistics use it.
         """
         if self._is_connect:
             _logger.warning(
@@ -1728,6 +1874,19 @@ class Engine:
         jvm_spark_engine = (
             self._jvm.com.logicalclocks.hsfs.spark.engine.SparkEngine.getInstance()
         )
+        if mergeable_state:
+            # The mergeable state is the sketches and moments a later profile is merged
+            # into this one with, for incremental statistics.
+            return jvm_spark_engine.profile(
+                dataframe._jdf,
+                relevant_columns,
+                correlations,
+                histograms,
+                exact_uniqueness,
+                bool(kll),
+                int(histogram_bins) if histogram_bins is not None else 20,
+                True,
+            )
         # py4j cannot disambiguate Java method overloads when a trailing arg is None
         # (the Integer param on the 7-arg overload). Route to the 5-arg overload when
         # neither kll nor histogram_bins was set — keeps the common path working and
@@ -1857,6 +2016,20 @@ class Engine:
             options.update(provided_options)
         return options
 
+    @staticmethod
+    def _widen_integer_arrays(dataframe, names: set[str]):
+        """Cast the columns in `names` that are arrays of 8- or 16-bit integers to arrays of 32-bit integers."""
+        for field in dataframe.schema:
+            if (
+                util._autofix_feature_name(field.name) in names
+                and isinstance(field.dataType, ArrayType)
+                and isinstance(field.dataType.elementType, (ByteType, ShortType))
+            ):
+                dataframe = dataframe.withColumn(
+                    field.name, col(field.name).cast(ArrayType(IntegerType()))
+                )
+        return dataframe
+
     def _parse_schema_feature_group(
         self,
         dataframe,
@@ -1952,6 +2125,34 @@ class Engine:
     def _setup_s3_hadoop_conf(self, storage_connector, path):
         FS_S3_GLOBAL_CONF = "fs.s3a.global-conf"
 
+        # Before any configuration changes, so a refused data source leaves the session as it was.
+        path_bucket = _s3_path_bucket(path)
+        endpoint = getattr(storage_connector, "endpoint", None)
+        # The endpoint is set for the data source's own bucket only, so another bucket would reach AWS or another store.
+        if (
+            endpoint
+            and path_bucket
+            and storage_connector.bucket
+            and path_bucket != storage_connector.bucket
+        ):
+            raise FeatureStoreException(
+                f"Data source '{storage_connector.name}' uses its endpoint for bucket '{storage_connector.bucket}' only, "
+                f"so it cannot use {path} in bucket '{path_bucket}'."
+            )
+        # A Glue data source has no bucket of its own, and an AWS data source may read an absolute path in another
+        # bucket, which Spark opens with whatever that bucket is configured for: the path's bucket is claimed too.
+        self._claim_s3_buckets(
+            storage_connector,
+            [b for b in (storage_connector.bucket, path_bucket) if b],
+        )
+
+        # Iceberg opens s3:// manifest paths even when the top-level location uses s3a://.
+        # Spark Connect and already initialized Iceberg catalogs need the mapping at server or driver startup.
+        if not self._is_connect:
+            self._set_hadoop_conf_if_unset(
+                "fs.s3.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem"
+            )
+
         # The argument arrive here as strings
         if storage_connector.arguments.get(FS_S3_GLOBAL_CONF, "True").lower() == "true":
             # For legacy behaviour set the S3 values at global level
@@ -1965,7 +2166,65 @@ class Engine:
             self._set_s3_hadoop_conf(
                 storage_connector, f"fs.s3a.bucket.{storage_connector.bucket}"
             )
+            self._set_s3_endpoint_hadoop_conf(
+                storage_connector, f"fs.s3a.bucket.{storage_connector.bucket}"
+            )
         return path.replace("s3://", "s3a://", 1) if path is not None else None
+
+    def _claim_s3_buckets(self, storage_connector, buckets):
+        """Record which store this process uses the bucket names with, all or none of them.
+
+        s3a keeps one filesystem per bucket name, and Hadoop's filesystem cache outlives a stopped SparkContext, so a
+        second store under the same bucket name in the same process would silently read and write the first one.
+
+        Raises:
+            FeatureStoreException: The process already uses one of the bucket names with another store.
+        """
+        endpoint = getattr(storage_connector, "endpoint", None) or None
+        with _S3_BUCKET_LOCK:
+            for bucket in buckets:
+                known = _S3_BUCKET_STORES.get(bucket, endpoint)
+                if known != endpoint:
+                    raise FeatureStoreException(
+                        f"Data source '{storage_connector.name}' uses bucket '{bucket}' on {endpoint or 'AWS S3'}, "
+                        f"but this Spark application already uses that bucket name on {known or 'AWS S3'}. "
+                        "Spark keeps one S3 client per bucket name for as long as its process runs, "
+                        "so use this data source in a new Spark application process, such as a new job run."
+                    )
+            for bucket in buckets:
+                _S3_BUCKET_STORES[bucket] = endpoint
+
+    def _set_s3_endpoint_hadoop_conf(self, storage_connector, prefix):
+        # Bucket scope only, and after the forwarded Spark options so it wins over them:
+        # at global scope it would redirect later data sources on AWS in the same session.
+        endpoint = getattr(storage_connector, "endpoint", None)
+        if not endpoint:
+            return
+        # Without a provider of its own the bucket inherits a global temporary-credentials
+        # provider and session token that an IAM-role data source set earlier in the session,
+        # and would send that token to this store.
+        if (
+            not storage_connector.session_token
+            and "fs.s3a.aws.credentials.provider"
+            not in storage_connector.spark_options()
+        ):
+            self._set_hadoop_conf(
+                f"{prefix}.aws.credentials.provider",
+                "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider",
+            )
+        self._set_hadoop_conf(f"{prefix}.endpoint", endpoint)
+        self._set_hadoop_conf(
+            f"{prefix}.path.style.access",
+            "true" if storage_connector.path_style_access else "false",
+        )
+        self._set_hadoop_conf(
+            f"{prefix}.connection.ssl.enabled",
+            "true" if endpoint.startswith("https://") else "false",
+        )
+        # The backend and the Java SDK sign with the typed region, so a forwarded
+        # fs.s3a.endpoint.region must not override it here.
+        if storage_connector.region:
+            self._set_hadoop_conf(f"{prefix}.endpoint.region", storage_connector.region)
 
     def _set_s3_hadoop_conf(self, storage_connector, prefix):
         if storage_connector.access_key:
@@ -2147,6 +2406,7 @@ class Engine:
             )
             update_schema.addColumn(_feature.name, iceberg_type)
         update_schema.commit()
+        iceberg_engine_instance._sync_metastore()
 
     def _shallow_copy_dataframe(self, dataframe: DataFrame) -> DataFrame:
         return dataframe.copy(deep=False)
@@ -2743,13 +3003,17 @@ class Engine:
                     col for col in df.columns if col != TEMP_JOIN_KEY
                 ]
 
-        # Renaming prediction columns
+        # Renaming prediction columns to the name they take in the logging feature group
+        # (predicted_<label>, or the bare label name for legacy pre-FSTORE-1871 feature groups).
         _, predictions_feature_names, _ = predictions
-        for prediction_feature_name in predictions_feature_names:
-            logging_df = logging_df.withColumnRenamed(
-                prediction_feature_name,
-                constants.FEATURE_LOGGING.PREFIX_PREDICTIONS + prediction_feature_name,
-            )
+        prediction_column_names = FeatureLogging._prediction_column_names(
+            predictions_feature_names or [], logging_feature_group_feature_names
+        )
+        for prediction_feature_name, target_name in prediction_column_names.items():
+            if target_name != prediction_feature_name:
+                logging_df = logging_df.withColumnRenamed(
+                    prediction_feature_name, target_name
+                )
 
         # Creating a json column for request parameters
         missing_request_parameters = []
@@ -2804,10 +3068,13 @@ class Engine:
         logging_df = logging_df.withColumn(
             model_col_name, lit(model_name).cast(StringType())
         )
-        logging_df = logging_df.withColumn(
-            constants.FEATURE_LOGGING.MODEL_VERSION_COLUMN_NAME,
-            lit(model_version).cast(StringType()),
-        )
+        # Legacy (pre-FSTORE-1871) logging feature groups carry the version inside the
+        # hsml_model value and have no model_version column to receive it.
+        if model_col_name != constants.FEATURE_LOGGING.LEGACY_MODEL_COLUMN_NAME:
+            logging_df = logging_df.withColumn(
+                constants.FEATURE_LOGGING.MODEL_VERSION_COLUMN_NAME,
+                lit(model_version).cast(StringType()),
+            )
         now = datetime.now()
         logging_df = logging_df.withColumn(
             time_col_name, lit(now).cast(TimestampType())
@@ -2868,8 +3135,8 @@ class Engine:
         )
 
     @staticmethod
-    def _read_feature_log(query, time_col):
-        df = query.read()
+    def _read_feature_log(query, time_col, online: bool = False):
+        df = query.read(online=online)
         return df.drop("log_id", time_col)
 
     def _get_spark_version(self):

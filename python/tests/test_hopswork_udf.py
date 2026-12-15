@@ -14,10 +14,14 @@
 #   limitations under the License.
 #
 
+import multiprocessing
+import sys
+import threading
 from datetime import date, datetime, time
 
 import pandas as pd
 import pytest
+from hsfs import hopsworks_udf
 from hsfs.client.exceptions import FeatureStoreException
 from hsfs.hopsworks_udf import (
     HopsworksUdf,
@@ -142,6 +146,24 @@ class TestHopsworksUdf:
             "import pandas as pd",
             "from hsfs.transformation_statistics import TransformationStatistics",
         ]
+
+    @pytest.mark.parametrize(
+        ("header", "city", "encoding"),
+        [
+            ("", "Łódź", "utf-8"),
+            ("# -*- coding: latin-1 -*-\n", "Malmö", "latin-1"),
+        ],
+        ids=["utf-8", "declared"],
+    )
+    def test_get_module_imports_reads_the_file_as_python_does(
+        self, tmp_path, header, city, encoding
+    ):
+        # Not in the locale's encoding: on Windows that is a code page such as cp1252,
+        # which has no character for the second byte of Ł in UTF-8.
+        path = tmp_path / "udf.py"
+        text = f"{header}import pandas as pd\n\n\ndef city():\n    return '{city}'\n"
+        path.write_bytes(text.encode(encoding))
+        assert HopsworksUdf._get_module_imports(str(path)) == ["import pandas as pd"]
 
     def test_extract_source_code(self):
         from .test_helpers.transformation_test_helper import test_function
@@ -1527,12 +1549,12 @@ def test_function():
         print(scope)
 
         assert scope["_output_col_names"] == ["test_func_feature_"]
-        assert scope["context"] == {"test_value": 100}
+        assert scope["_transformation_context"]() == {"test_value": 100}
         assert all(
             value in scope
             for value in {
                 "_output_col_names",
-                "context",
+                "_transformation_context",
             }
         )
 
@@ -1549,10 +1571,11 @@ def test_function():
         scope = test_func._prepare_transformation_function_scope()
 
         assert scope["_output_col_names"] == ["test_func_feature_"]
-        assert scope["context"] == {"test_value": 100}
+        assert scope["_transformation_context"]() == {"test_value": 100}
         assert scope["statistics"] == 10
         assert all(
-            value in scope for value in {"_output_col_names", "context", "statistics"}
+            value in scope
+            for value in {"_output_col_names", "_transformation_context", "statistics"}
         )
 
     def test_prepare_transformation_function_scope_kwargs_statistics_context(self):
@@ -1568,13 +1591,48 @@ def test_function():
         scope = test_func._prepare_transformation_function_scope(test="values")
 
         assert scope["_output_col_names"] == ["test_func_feature_"]
-        assert scope["context"] == {"test_value": 100}
+        assert scope["_transformation_context"]() == {"test_value": 100}
         assert scope["statistics"] == 10
         assert scope["test"] == "values"
         assert all(
             value in scope
-            for value in {"_output_col_names", "context", "statistics", "test"}
+            for value in {
+                "_output_col_names",
+                "_transformation_context",
+                "statistics",
+                "test",
+            }
         )
+
+    def test_prepare_transformation_function_scope_leaves_out_spark_functions_shadowing_builtins(
+        self, monkeypatch
+    ):
+        spark_functions = pytest.importorskip("pyspark.sql.functions")
+
+        def round(value):  # A user's own function stays in the scope.
+            return value
+
+        # What `from pyspark.sql.functions import *` binds in a job's or notebook's __main__.
+        main = sys.modules["__main__"]
+        monkeypatch.setattr(main, "max", spark_functions.max, raising=False)
+        monkeypatch.setattr(main, "col", spark_functions.col, raising=False)
+        monkeypatch.setattr(main, "round", round, raising=False)
+        # A pyspark object the user binds to a builtin's name is the user's value, so it stays.
+        bounds = pytest.importorskip("pyspark.sql").Row(lo=0, hi=10)
+        monkeypatch.setattr(main, "range", bounds, raising=False)
+
+        @udf(int)
+        def test_func(feature):
+            return feature + 1
+
+        test_func._output_column_names = ["test_func_feature_"]
+
+        scope = test_func._prepare_transformation_function_scope()
+
+        assert "max" not in scope
+        assert scope["col"] is spark_functions.col
+        assert scope["round"] is round
+        assert scope["range"] is bounds
 
     @pytest.mark.parametrize("execution_mode", ["python", "pandas", "default"])
     def test_execute(self, mocker, execution_mode):
@@ -1744,3 +1802,213 @@ class TestUdfSourceExtraction:
         )
         # The real symptom: the imports block on its own must compile.
         compile(module_imports + "\nimport pandas as pd\n", "<test>", "exec")
+
+
+class TestTransformationContextIsRequestLocal:
+    """A feature view holds one set of UDF objects and every caller shares them.
+
+    The context of a request therefore belongs to the request, not to the
+    object: writing it onto the UDF let one caller's transformations run under
+    another's context as soon as two of them overlapped.
+    """
+
+    def _udf(self):
+        @udf(int)
+        def add_context(feature):
+            return feature
+
+        return add_context
+
+    def test_the_request_context_wins_over_the_objects(self):
+        function = self._udf()
+        function.transformation_context = {"scope": "object"}
+
+        with hopsworks_udf._serving_transformation_context({"scope": "request"}):
+            assert function.transformation_context == {"scope": "request"}
+
+        assert function.transformation_context == {"scope": "object"}
+
+    def test_two_threads_do_not_see_each_other(self):
+        function = self._udf()
+        seen = {}
+        both_inside = threading.Barrier(2)
+
+        def serve(name):
+            with hopsworks_udf._serving_transformation_context({"caller": name}):
+                both_inside.wait(timeout=5)
+                seen[name] = function.transformation_context
+
+        threads = [threading.Thread(target=serve, args=(n,)) for n in ("a", "b")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+
+        assert seen == {"a": {"caller": "a"}, "b": {"caller": "b"}}
+
+    def test_the_object_is_not_written_to(self):
+        function = self._udf()
+
+        with hopsworks_udf._serving_transformation_context({"scope": "request"}):
+            pass
+
+        assert function._transformation_context == {}
+
+    def test_an_empty_request_context_falls_back_to_the_object(self):
+        function = self._udf()
+        function.transformation_context = {"scope": "object"}
+
+        with hopsworks_udf._serving_transformation_context(None):
+            assert function.transformation_context == {"scope": "object"}
+        with hopsworks_udf._serving_transformation_context({}):
+            assert function.transformation_context == {"scope": "object"}
+
+
+def _read_context_in_worker(transformation_context):
+    """Runs in the worker: what the UDF reports as its context for one job."""
+    from hsfs.core.transformation_function_engine import TransformationFunctionEngine
+
+    @udf(int)
+    def read_context(feature):
+        return feature
+
+    read_context.transformation_context = {"scope": "object"}
+    seen = {}
+    TransformationFunctionEngine._execute_udf_in_context = staticmethod(
+        lambda **kwargs: seen.update(kwargs["udf"].transformation_context or {})
+    )
+    TransformationFunctionEngine._execute_udf(
+        udf=read_context, data={}, transformation_context=transformation_context
+    )
+    return seen
+
+
+class TestForkedWorkersDoNotInheritAContext:
+    """A pool built during one request must not transform later requests under it.
+
+    A forked worker is a memory copy of the process that forked it, context
+    variables included, and the request context wins over the UDF's own. A pool
+    built while one request held the context therefore answered every later
+    request with that request's context, which is a different tenant's.
+    """
+
+    def _udf(self):
+        @udf(int)
+        def read_context(feature):
+            return feature
+
+        return read_context
+
+    @pytest.mark.skipif(
+        "fork" not in multiprocessing.get_all_start_methods(),
+        reason="the inheritance this covers only exists when a worker is forked",
+    )
+    def test_a_pool_forked_under_one_request_serves_the_next_ones_own_context(self):
+        from hsfs.core.transformation_function_engine import (
+            TransformationFunctionEngine,
+        )
+
+        context_seen = multiprocessing.get_context("fork")
+        with hopsworks_udf._serving_transformation_context({"tenant": "request-A"}):
+            # Forked while request A holds the context, which is what a lazily
+            # built or resized pool does on a serving path.
+            pool = context_seen.Pool(
+                processes=1,
+                initializer=TransformationFunctionEngine._init_worker,
+                initargs=("python",),
+            )
+        try:
+            for tenant in ("request-B", "request-C"):
+                seen = pool.apply(_read_context_in_worker, ({"tenant": tenant},), {})
+                assert seen == {"tenant": tenant}, (
+                    f"{tenant} was transformed under {seen}"
+                )
+            # No context supplied returns the worker to the UDF's own, rather
+            # than to whatever the previous job left behind.
+            assert pool.apply(_read_context_in_worker, (None,), {}) == {
+                "scope": "object"
+            }
+        finally:
+            pool.terminate()
+            pool.join()
+
+
+class TestACachedWrapperDoesNotShareOneRequestsContext:
+    """The wrapper's scope is shared; the context in it must not be.
+
+    `_get_udf()` returns a cached wrapper and its scope, and the caller runs the
+    wrapper afterwards. Writing the request's context into that scope on the way
+    out is a race: another request can overwrite the entry in between, and the
+    first is then transformed under the second's context.
+    """
+
+    def _udf(self):
+        @udf(int)
+        def uses_context(feature, context):
+            return feature + context["offset"]
+
+        return uses_context
+
+    def test_the_scope_resolves_the_reading_requests_context(self):
+        function = self._udf()
+        function._get_udf(online=True, engine_type="python")
+        scope = next(iter(function._udf_cache.values()))[1]
+        resolve = scope["_transformation_context"]
+
+        with hopsworks_udf._serving_transformation_context({"offset": 1}):
+            assert resolve()["offset"] == 1
+        with hopsworks_udf._serving_transformation_context({"offset": 2}):
+            assert resolve()["offset"] == 2
+
+    @pytest.mark.parametrize("mode", ["python", "pandas"])
+    def test_the_udf_is_handed_a_real_dict(self, mode):
+        """A read-only view broke UDFs that copy, extend or serialise their context."""
+        import pandas as pd
+
+        @udf(int, mode=mode)
+        def uses_dict(feature, context):
+            import json
+
+            assert isinstance(context, dict)
+            extended = context.copy()
+            extended.setdefault("extra", 1)
+            json.dumps(context | {"more": 2})
+            return feature + extended["offset"] + extended["extra"]
+
+        uses_dict.output_column_names = ["out"]
+        wrapper = uses_dict._get_udf(online=(mode == "python"), engine_type="python")
+        with hopsworks_udf._serving_transformation_context({"offset": 10}):
+            if mode == "python":
+                assert wrapper(1) == 12
+            else:
+                assert wrapper(pd.Series([1])).tolist() == [12]
+
+    def test_a_request_context_that_is_not_a_dict_is_refused(self):
+        with pytest.raises(FeatureStoreException, match="as dictionary"):  # noqa: SIM117
+            with hopsworks_udf._serving_transformation_context(["not", "a", "dict"]):
+                pass
+
+    def test_two_threads_running_the_cached_wrapper_keep_their_own(self):
+        function = self._udf()
+        seen = {}
+        both_ready = threading.Barrier(2)
+
+        def serve(name, offset):
+            with hopsworks_udf._serving_transformation_context({"offset": offset}):
+                wrapper = function._get_udf(online=True, engine_type="python")
+                # Both callers have now taken the wrapper and written whatever
+                # they were going to write; running it afterwards is the window.
+                both_ready.wait(timeout=5)
+                seen[name] = wrapper(1)
+
+        threads = [
+            threading.Thread(target=serve, args=args) for args in (("a", 10), ("b", 20))
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5)
+
+        assert seen == {"a": 11, "b": 21}, (
+            f"one request was transformed under the other's context: {seen}"
+        )

@@ -1,8 +1,9 @@
-// Java/Scala build for the hsfs SDK jars. Split out of the `hopsworks` freestyle job because
-// main and branch-5.1 need JDK 17 (Spark 4.1, avro 1.12.x) while branch-4.* and branch-5.0
-// stay on the controller's Java 8. The controller has no JDK 17 installation, so the build
-// runs in a container the way clusterj-onlinefs and hopsworks-ee already do; the publish step
-// has to run back on `local`, because /opt/repository is the controller's filesystem.
+// Java/Scala build for the hsfs SDK jars, and the Python SDK's wheels (rust/packaging/). Split out
+// of the `hopsworks` freestyle job because main and branch-5.1 need JDK 17 (Spark 4.1, avro
+// 1.12.x) while branch-4.* and branch-5.0 stay on the controller's Java 8. The controller has no
+// JDK 17 installation, so the build runs in a container the way clusterj-onlinefs and
+// hopsworks-ee already do; the publish step has to run back on `local`, because /opt/repository
+// is the controller's filesystem.
 pipeline {
     agent none
 
@@ -64,16 +65,26 @@ pipeline {
             }
         }
 
+        // The SNAPSHOT SDK wheels, which images and loadtests install from repo.hops.works.
+        stage('python wheels') {
+            agent { label 'local' }
+            steps {
+                sh 'rm -rf dist && CACHE_SCOPE=branches rust/packaging/build.sh dist'
+                stash name: 'wheels', includes: 'dist/*'
+            }
+        }
+
         stage('publish') {
             agent { label 'local' }
             options { skipDefaultCheckout() }
             steps {
                 deleteDir()
                 unstash 'artifacts'
+                unstash 'wheels'
                 sh '''
                     set -eu
                     DEST=/opt/repository/master
-                    mkdir -p "$DEST/hsfs/$POM_VERSION" "$DEST/hsfs_utils"
+                    mkdir -p "$DEST/hsfs/$POM_VERSION" "$DEST/hsfs_utils" "$DEST/hopsworks/$POM_VERSION"
 
                     JAR="java/spark/target/hsfs-spark-$SPARK_FLAVOUR-$POM_VERSION-jar-with-dependencies.jar"
                     # Fatal, not a soft `if`. The old job skipped silently when the name did not
@@ -84,6 +95,8 @@ pipeline {
                     cp "utils/java/target/hsfs-utils-$POM_VERSION-jar-with-dependencies.jar" \
                        "$DEST/hsfs_utils/hsfs-utils-$POM_VERSION.jar"
                     cp utils/python/hsfs_utils.py "$DEST/hsfs_utils/hsfs_utils-$POM_VERSION.py"
+
+                    cp dist/* "$DEST/hopsworks/$POM_VERSION/"
                 '''
             }
         }

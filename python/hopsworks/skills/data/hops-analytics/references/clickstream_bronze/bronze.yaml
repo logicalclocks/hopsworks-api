@@ -1,0 +1,39 @@
+# The clickstream example, read by `hops factory run analytics-bronze` into system.yaml: its
+# generator, and the semantic layer and dashboard on the fact tables the generator keeps.
+program: clickstream.py
+environment: python-feature-pipeline
+backfill:
+  args: --mode backfill
+tables:
+  - {name: clickstream_customers, version: 1, primary_key: [customer_id], event_time: updated_at, cadence: daily, rows: 10000}
+  - {name: clickstream_products, version: 1, primary_key: [product_id], event_time: updated_at, cadence: daily, rows: 1000}
+  - {name: clickstream_orders, version: 1, primary_key: [order_id], event_time: updated_at, cadence: daily, rows: 20000}
+  - {name: clickstream_clicks, version: 1, primary_key: [ingest_id], event_time: event_ts, partition_key: [event_date], cadence: hourly, rows: 1000010}
+  - {name: clickstream_fct_sessions, version: 1, layer: gold, primary_key: [session_id], cadence: hourly}
+  - {name: clickstream_fct_product_activity, version: 1, layer: gold, primary_key: [product_id, hour], cadence: hourly}
+  - {name: clickstream_fct_order_lines, version: 1, layer: gold, primary_key: [order_id, line_number], cadence: daily}
+cadences:
+  hourly:
+    cron: 0 0 * * * ?
+    max_catchup_runs: 48
+    args: --mode clicks
+    tables: [clickstream_clicks, clickstream_fct_sessions, clickstream_fct_product_activity]
+  daily:
+    cron: 0 0 0 * * ?
+    max_catchup_runs: 14
+    args: --mode daily
+    tables: [clickstream_customers, clickstream_products, clickstream_orders, clickstream_fct_order_lines]
+semantic:
+  path: dbt               # the dbt project, in the layer's directory
+  time_spine: {start: "2020-01-01", end: "2030-12-31", grains: [day, hour]}
+dashboard:
+  program: clickstream_dashboard.py
+# Metrics whose totals the verify phase compares with SQL over the bronze tables, which must agree
+# to the cent: a click counts once, and an order by its latest version.
+reconcile:
+  clicks: SELECT count(DISTINCT click_id) FROM clickstream_clicks_1
+  sessions: SELECT count(DISTINCT session_id) FROM clickstream_clicks_1
+  purchase_sessions: SELECT count(DISTINCT session_id) FROM clickstream_clicks_1 WHERE event_type = 'purchase'
+  add_to_carts: SELECT count(DISTINCT click_id) FROM clickstream_clicks_1 WHERE event_type = 'add_to_cart'
+  revenue: SELECT sum(total) FROM (SELECT max_by(total_amount, updated_at) AS total, max_by(status, updated_at) AS status FROM clickstream_orders_1 GROUP BY order_id) WHERE status NOT IN ('cancelled', 'returned')
+  all_orders: SELECT count(DISTINCT order_id) FROM clickstream_orders_1
