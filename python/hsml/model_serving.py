@@ -1390,7 +1390,6 @@ class ModelServing:
             llm: A model from [`get_llm_models`][hsml.model_serving.ModelServing.get_llm_models], or its `{"source": "PROJECT" | "SHARED" | "EXTERNAL", "id": ...}`, whose LLM gateway the client calls.
                 Pass its `gateway_name` as `model` in each request.
                 Without it, the client calls the project's own LLM gateway.
-            **kwargs: Passed to `openai.OpenAI`.
 
         Returns:
             The configured OpenAI client.
