@@ -1,4 +1,4 @@
-"""Hopsworks agent evaluation: featurization, runner, and evaluators.
+"""Hopsworks agent evaluation: runner, evaluators and judges.
 
 Runs in a Hopsworks job, never in a serving pod. The one structural rule:
 
@@ -18,7 +18,6 @@ private function has no business in a package's ``__all__``.
 
 from .client import HopsworksAgentClient
 from .evaluator_spec import SpecError
-from .features import TraceCompleteness
 from .judge_config import JudgeConfig, JudgeConfigError
 from .judges import LlmJudgeEvaluator, PairwiseEvaluator
 from .models import (
@@ -48,7 +47,6 @@ __all__ = [
     "Suite",
     "SuiteRefused",
     "Task",
-    "TraceCompleteness",
     "Trial",
     "TrialStatus",
 ]
