@@ -41,7 +41,7 @@ def entity(hsfs_utils, monkeypatch):
     monkeypatch.setattr(hsfs_utils, "_pending_offsets", lambda *_: None)
     monkeypatch.setattr(hsfs_utils.engine, "_get_instance", MagicMock())
     # Column expressions need a live SparkContext.
-    for name in ("col", "expr", "max", "row_number"):
+    for name in ("col", "expr", "spark_max", "row_number"):
         monkeypatch.setattr(hsfs_utils, name, MagicMock())
     return entity
 

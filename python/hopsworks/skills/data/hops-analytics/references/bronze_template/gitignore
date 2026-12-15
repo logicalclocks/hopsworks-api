@@ -1,4 +1,8 @@
 # Copied into the layer directory as .gitignore.
+# The build lease, which holds its token, the record's edit files and the status report.
+.hops.lock
+.system.yaml.*
+status/
 __pycache__/
 *.pyc
 .pytest_cache/

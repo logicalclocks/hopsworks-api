@@ -191,6 +191,8 @@ class JobApi:
     def _delete(self, job):
         """Delete the job and all executions.
 
+        Only the job with the object's id is deleted: the backend answers 404 when another job has taken its name since the object was read.
+
         Parameters:
             job: Metadata object of job to delete.
         """
@@ -201,7 +203,12 @@ class JobApi:
             "jobs",
             str(job.name),
         ]
-        _client._send_request("DELETE", path_params)
+        job_id = getattr(job, "id", None)
+        _client._send_request(
+            "DELETE",
+            path_params,
+            query_params={"jobId": job_id} if job_id is not None else None,
+        )
 
     def _delete_files_job(
         self, name: str, delete_files: bool = False, delete_index: bool = False

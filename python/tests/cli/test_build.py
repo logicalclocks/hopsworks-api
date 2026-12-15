@@ -18,7 +18,7 @@ from hopsworks.cli.commands import analytics, build, mlsystem
 from hopsworks.cli.main import cli
 from hopsworks_common.core import factory_api
 
-from tests.cli.helpers import without_git
+from tests.cli.helpers import llm_models, without_git
 
 
 if TYPE_CHECKING:
@@ -116,37 +116,64 @@ def test_an_example_asks_only_where_the_code_goes(tmp_path, monkeypatch, quiet, 
     assert "hops factory launch -- '/hops-build churn-example'" in done.output
 
 
-def test_the_helpdesk_example_keeps_its_llm_in_account_env_vars(
+def test_the_helpdesk_example_picks_a_model_of_the_llm_gateway(
     tmp_path, monkeypatch, quiet
 ):
-    """The key goes to the account settings, never to the screen or system.yaml."""
+    """No key is asked, saved or recorded: the agent calls the gateway with its own serving key."""
     from hopsworks_common.core import env_var_api
 
-    saved = {}
+    def no_account(*args, **kwargs):
+        raise AssertionError("the account variables were touched")
 
-    class Api:
-        def get_env_vars(self, include_value=True):
-            return []
-
-        def set_env_var(self, name, value=None, visibility=None, **_):
-            saved[name] = (value, visibility)
-
-    monkeypatch.setattr(env_var_api, "EnvVarsApi", Api)
-    key = "not-a-real-key-0123"
-    answers = ["https://llm.example/v1", "", key, "1"]
-    done = _example(tmp_path, monkeypatch, answers, "helpdesk-example")
+    monkeypatch.setattr(env_var_api, "EnvVarsApi", no_account)
+    monkeypatch.setattr(build, "llm_models", lambda ctx: llm_models())
+    # 1 is the project default, 2 gpt-5.4, 3 the stopped qwen; then where the code goes.
+    done = _example(tmp_path, monkeypatch, ["3", "1"], "helpdesk-example")
     assert done.exit_code == 0, done.output
-    assert saved == {
-        "LLM_URL": ("https://llm.example/v1", "PRIVATE"),
-        "LLM_MODEL": ("gpt-6-luna", "PRIVATE"),
-        "LLM_API_KEY": (key, "PRIVATE"),
-    }
-    assert key not in done.output
-    spec = (tmp_path / "helpdesk-example" / "system.yaml").read_text(encoding="utf-8")
-    assert key not in spec
+    assert "text-embedding" not in done.output and "API key" not in done.output
     agent = _doc(tmp_path / "helpdesk-example")["inference"]["agent"]
     assert agent["deployment"] == "helpdeskagent"
-    assert agent["llm"]["api_key_env"] == "LLM_API_KEY"
+    assert agent["llm"] == {"source": "PROJECT", "id": "qwen"}
+
+
+def test_an_agent_cannot_be_asked_for_an_llm_the_project_lacks(
+    tmp_path, monkeypatch, quiet
+):
+    monkeypatch.setattr(
+        build,
+        "llm_models",
+        lambda ctx: llm_models(available=False, reason="not published", models=[]),
+    )
+    done = _example(tmp_path, monkeypatch, ["1"], "helpdesk-example")
+    assert done.exit_code != 0
+    assert "LLM gateway is not available (not published)" in done.output
+    assert "cluster administrator" in done.output
+
+
+def test_a_system_recorded_with_account_variables_resumes_as_it_is(
+    tmp_path, monkeypatch, quiet
+):
+    monkeypatch.setattr(build, "llm_models", lambda ctx: llm_models())
+    first = _example(tmp_path, monkeypatch, ["1", "1"], "helpdesk-example")
+    assert first.exit_code == 0, first.output
+    target = tmp_path / "helpdesk-example"
+    doc = _doc(target)
+    legacy = {
+        "endpoint_env": "LLM_URL",
+        "api_key_env": "LLM_API_KEY",
+        "model_env": "LLM_MODEL",
+    }
+    doc["inference"]["agent"]["llm"] = legacy
+    doc["requirements"]["status"] = "pending"
+    (target / "system.yaml").write_text(yaml.safe_dump(doc), encoding="utf-8")
+
+    def not_listed(ctx):
+        raise AssertionError("a recorded LLM is asked again")
+
+    monkeypatch.setattr(build, "llm_models", not_listed)
+    done = _run(tmp_path, monkeypatch, ["1"], "helpdesk-example")
+    assert done.exit_code == 0, done.output
+    assert _doc(target)["inference"]["agent"]["llm"] == legacy
 
 
 def test_a_hopsworks_home_is_never_the_repository(tmp_path, monkeypatch, quiet):
@@ -332,16 +359,16 @@ def test_the_uis_answers_override_an_example(tmp_path, monkeypatch, quiet):
                 "story": "50 users",
             },
         ],
-        llm="account",
+        llm={"source": "DEFAULT"},
     )
     done = _run(tmp_path, monkeypatch, [], "--answers", path)
     assert done.exit_code == 0, done.output
-    assert "API key" not in done.output
+    assert "Which LLM" not in done.output
     doc = _doc(tmp_path / "my-helpdesk")
     assert doc["system"]["example"] == "helpdesk-example"
     assert doc["requirements"]["description"].startswith("answers questions about")
     assert doc["inference"]["agent"]["deployment"] == "helpdeskagent"
-    assert doc["inference"]["agent"]["llm"]["api_key_env"] == "LLM_API_KEY"
+    assert doc["inference"]["agent"]["llm"] == {"source": "DEFAULT"}
     docs, events = doc["requirements"]["data_sources"]
     assert docs == {"name": "docs", "kind": "file", "status": "needs_download"}
     assert doc["data"]["user_events"]["generator"]["story"] == "50 users"
@@ -472,22 +499,60 @@ def test_a_system_from_an_older_template_still_resumes(tmp_path, monkeypatch, qu
     assert done.exit_code == 0, done.output
 
 
-def test_an_agent_with_data_sources_keeps_its_account_llm(tmp_path, monkeypatch, quiet):
+def test_an_agent_with_data_sources_records_the_uis_llm_pick(
+    tmp_path, monkeypatch, quiet
+):
     path = _answers(
         tmp_path,
         slug="faq-agent",
         system_type="agent",
         description="answers questions about our products",
         data_sources=[{"name": "products", "kind": "feature_group", "version": 2}],
-        llm="account",
+        llm={"source": "EXTERNAL", "id": "openai/gpt-5.4"},
     )
     done = _run(tmp_path, monkeypatch, [], "--answers", path)
     assert done.exit_code == 0, done.output
     doc = _doc(tmp_path / "faq-agent")
-    # The answers chose the account LLM, so the CLI never asks for one.
-    assert "account environment variables" not in done.output
-    assert doc["inference"]["agent"]["llm"]["model_env"] == "LLM_MODEL"
+    # The answers picked the model, so the CLI never asks for one.
+    assert "Which LLM" not in done.output
+    assert doc["inference"]["agent"]["llm"] == {
+        "source": "EXTERNAL",
+        "id": "openai/gpt-5.4",
+    }
     assert doc["requirements"]["data_sources"][0]["kind"] == "feature_group"
+
+
+@pytest.mark.parametrize(
+    ("llm", "said"),
+    [
+        ("account", "clone the current ml-agent factory"),
+        ({"source": "EXTERNAL"}, "source one of"),
+        ({"source": "EXTERNAL", "id": " "}, "its id is empty"),
+        ({"source": "VENDOR", "id": "gpt"}, "source one of"),
+        ({"source": "DEFAULT", "id": "gpt"}, "source one of"),
+        ({"source": "EXTERNAL", "id": "gpt", "api_key": "x"}, "source one of"),
+    ],
+)
+def test_an_llm_answer_that_is_not_a_pick_creates_nothing(
+    tmp_path, monkeypatch, quiet, llm, said
+):
+    answers = {
+        "slug": "faq-agent",
+        "system_type": "agent",
+        "description": "faq",
+        "data_sources": [{"name": "products", "kind": "feature_group", "version": 2}],
+    }
+    done = _run(
+        tmp_path, monkeypatch, [], "--answers", _answers(tmp_path, **answers, llm=llm)
+    )
+    assert done.exit_code != 0
+    assert said in done.output
+    assert not (tmp_path / "faq-agent").exists()
+    # The corrected answers create the system: nothing of the refused run was recorded.
+    fixed = _answers(tmp_path, **answers, llm={"source": "PROJECT", "id": "qwen"})
+    again = _run(tmp_path, monkeypatch, [], "--answers", fixed)
+    assert again.exit_code == 0, again.output
+    assert _doc(tmp_path / "faq-agent")["inference"]["agent"]["llm"]["id"] == "qwen"
 
 
 def test_a_factory_forms_answers_are_normalized():

@@ -6,15 +6,17 @@ A summarizer is any callable::
 
     (previous_summary: str | None, turns: list[Turn]) -> str
 
-sync or async. This module ships four so the common cases are a single line:
+sync or async. This module ships five so the common cases are a single line:
 :func:`anthropic_summarizer` for Claude, :func:`claude_agents_summarizer` for
 Claude through Claude Code on the login a deployment holds (which
 :func:`anthropic_summarizer` falls back to by itself), :func:`openai_summarizer`
 for OpenAI and for anything that speaks its chat-completions API (vLLM, Ollama,
 a LiteLLM proxy, Azure, most hosted models) through ``base_url``, and
 :func:`hopsworks_summarizer` for an LLM deployed in Hopsworks itself, found by
-name with no key to configure. Anything else — a rules-based compactor, a
-provider with its own SDK — is just a function with that shape.
+name with no key to configure, and :func:`gateway_summarizer` for the model the
+project's LLM gateway gives the workload, the one the agent itself answers with.
+Anything else — a rules-based compactor, a provider with its own SDK — is just a
+function with that shape.
 """
 
 from __future__ import annotations
@@ -510,6 +512,121 @@ def hopsworks_summarizer(
         return await _chat_completion(
             client, served, max_tokens, system_prompt, previous, turns
         )
+
+    return summarize
+
+
+def _resolve_gateway(model: str | None) -> tuple[str, str, str, str, object]:
+    """The OpenAI base URL, key, model, model family and TLS verify setting of the workload's LLM.
+
+    The model is ``model``, else the one Hopsworks gave the workload on the project's LLM gateway.
+    The family is the model's own name, which says what parameters it takes: for ``default`` it is the project's default model.
+    Blocking: it logs in (a no-op when already connected) and reads the model serving API, so callers run it in a thread.
+    """
+    import os
+    import ssl
+
+    import hopsworks
+    from hopsworks_common import client as hopsworks_client
+
+    serving = hopsworks.login().get_model_serving()
+    workload, picked = serving.get_workload_llm_client()
+    served = model or picked
+    family = served
+    if served == "default":
+        default = serving.get_llm_models().get("default_model") or {}
+        family = default.get("id") or served
+    verify = hopsworks_client._get_instance()._verify
+    if isinstance(verify, str):
+        # A trust store may be a directory of certificates, which cafile rejects.
+        if os.path.isdir(verify):
+            verify = ssl.create_default_context(capath=verify)
+        else:
+            verify = ssl.create_default_context(cafile=verify)
+    return str(workload.base_url), workload.api_key, served, family, verify
+
+
+@public
+def gateway_summarizer(
+    model: str | None = None,
+    *,
+    max_tokens: int = 1024,
+    system_prompt: str = SYSTEM_PROMPT,
+    **client_kwargs,
+):
+    """An async summarizer on the project's LLM gateway, with the workload's own model and key.
+
+        memory = ManagedMemoryService(summarize=gateway_summarizer())
+
+    Requires ``pip install openai``. Hopsworks gives a job, app or deployment the
+    address of its project's LLM gateway and the model picked for it, or the
+    project's default model, and the workload calls the gateway with its own
+    serving key. So nothing is configured here and no provider key is held: an
+    agent's summaries go to the model the agent answers with. ``model`` names
+    another model the same address routes.
+
+    Everything is resolved on first use, and again after the gateway refuses
+    a call as a bad request or an unknown model, since the model it serves
+    the workload can change while the workload runs. Extra keyword arguments
+    go to the ``AsyncOpenAI`` client, which waits 60 seconds for a call and
+    retries it once unless they say otherwise. A gateway that is off, or a
+    project without a default model, surfaces as a logged, retried summarizer
+    failure like any other: the conversation keeps working, the history just
+    does not fold.
+    """
+    try:
+        import openai  # noqa: F401
+    except ImportError as err:
+        raise ImportError(
+            "gateway_summarizer requires the OpenAI SDK: pip install openai"
+        ) from err
+
+    client = None
+    served = family = None
+
+    async def summarize(previous: str | None, turns) -> str:
+        nonlocal client, served, family
+        if client is None:
+            import asyncio
+
+            import httpx
+            import openai
+
+            base_url, key, served, family, verify = await asyncio.to_thread(
+                _resolve_gateway, model
+            )
+            kwargs = dict(client_kwargs)
+            kwargs.setdefault("http_client", httpx.AsyncClient(verify=verify))
+            # A summary folds behind a turn: the SDK's ten minutes and two
+            # retries would hold the fold far longer than the turn it follows.
+            kwargs.setdefault("timeout", 60.0)
+            kwargs.setdefault("max_retries", 1)
+            # the gateway reads "ApiKey", which replaces the SDK's own Bearer header
+            headers = {"Authorization": "ApiKey " + key}
+            headers.update(kwargs.pop("default_headers", None) or {})
+            client = openai.AsyncOpenAI(
+                base_url=base_url,
+                api_key="hopsworks",  # required by the SDK, never sent
+                default_headers=headers,
+                **kwargs,
+            )
+        try:
+            return await _chat_completion(
+                client,
+                served,
+                max_tokens,
+                system_prompt,
+                previous,
+                turns,
+                token_limit=_openai_token_limit(family),
+                reasoning_effort=_openai_reasoning_effort(family),
+            )
+        except Exception as error:
+            if getattr(error, "status_code", None) in (400, 404):
+                # The model resolved, or the parameters of its family, may be
+                # those of a model the gateway no longer serves the workload.
+                client = None
+            raise
 
     return summarize
 

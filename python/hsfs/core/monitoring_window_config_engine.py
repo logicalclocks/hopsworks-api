@@ -411,12 +411,13 @@ class MonitoringWindowConfigEngine:
             # commit-time window on an entity without a commit history: the backend
             # rejects commit bounds for it and there is no commit to key a reuse on, so
             # the window is always profiled anew.
-            # Only a distribution comparison reads the extended statistics (histograms, KLL);
-            # every other comparison works on the descriptive values, so the extended
-            # statistics files are not read for it.
+            # The extended statistics files (histograms, correlations, KLL) are read only
+            # when the run asks for statistics beyond the descriptive ones: to compare
+            # distributions, to tell whether the row lacks them, and to keep the ones
+            # the row has when it is profiled again.
             with_content = (
                 "content"
-                if profile_flags and profile_flags.get("for_distribution_comparison")
+                if any(self._requested_statistics(profile_flags).values())
                 else "descriptive"
             )
             if event_time_feature is not None:
@@ -455,18 +456,68 @@ class MonitoringWindowConfigEngine:
         # appended to the same row; the ones already there are reused.
         reused_statistics = []
         missing_feature_names = feature_names
+        upgrade_profile_flags = None
         if (
             registered_stats is not None
             and monitoring_window_config.window_config_type
             != mwc.WindowConfigType.TRAINING_DATASET
         ):
             reused_statistics = registered_stats.feature_descriptive_statistics or []
-            reused_names = {fds.feature_name for fds in reused_statistics}
-            missing_feature_names = [
-                name for name in feature_names if name not in reused_names
-            ]
-            if missing_feature_names:
+            requested_statistics = self._requested_statistics(profile_flags)
+            if any(
+                fds._lacks_statistics(**requested_statistics)
+                for fds in reused_statistics
+            ):
+                # The configuration asks for statistics the row was computed without.
+                # Every requested feature is profiled again, since correlations only
+                # span the features profiled together.
+                # The append replaces each feature's statistics whole, so the ones the
+                # row already has are computed again too, or another configuration
+                # sharing the row would lose them.
+                upgraded_statistics = reused_statistics
+                keeps_correlations = self._union_statistics(
+                    requested_statistics, reused_statistics
+                )["correlations"]
+                if feature_names and keeps_correlations:
+                    # The lookup returns the requested features only, but their
+                    # correlations reach the other features profiled with them.
+                    # Those are profiled again with them, or each requested feature
+                    # would be left correlated with the requested ones alone.
+                    whole_row = self._statistics_engine._get_by_time_window(
+                        metadata_instance=entity,
+                        row_percentage=monitoring_window_config.row_percentage,
+                        with_content="content",
+                        **window,
+                    )
+                    correlated_statistics = [
+                        fds
+                        for fds in whole_row.feature_descriptive_statistics or []
+                        if fds.feature_name not in feature_names
+                        and "correlations" in (fds.extended_statistics or {})
+                    ]
+                    upgraded_statistics = reused_statistics + correlated_statistics
+                    missing_feature_names = feature_names + [
+                        fds.feature_name for fds in correlated_statistics
+                    ]
+                upgrade_profile_flags = {
+                    **(profile_flags or {}),
+                    **self._union_statistics(requested_statistics, upgraded_statistics),
+                }
+                if not upgrade_profile_flags.get("histogram_bins"):
+                    # Left to the backend default, the histograms the row already has
+                    # would come back with its bin count instead of their own.
+                    upgrade_profile_flags["histogram_bins"] = self._histogram_bins(
+                        upgraded_statistics
+                    )
+                reused_statistics = []
                 registered_stats = None
+            else:
+                reused_names = {fds.feature_name for fds in reused_statistics}
+                missing_feature_names = [
+                    name for name in feature_names if name not in reused_names
+                ]
+                if missing_feature_names:
+                    registered_stats = None
 
         if registered_stats is None:  # if statistics don't exist
             # TODO: What happens if window is TRAINING_DATASET and the TD statistics were not computed???
@@ -497,8 +548,11 @@ class MonitoringWindowConfigEngine:
             # Statistics of a commit from the previous snapshot's, when the cluster allows it
             # and the window is one whose statistics merge (see IncrementalStatisticsEngine).
             incremental_stats = None
+            # A merged snapshot carries KLL only if the previous snapshot or the new
+            # rows already do, so it cannot be relied on to add statistics a row lacks.
             incremental_applies = (
-                event_time_feature is None
+                upgrade_profile_flags is None
+                and event_time_feature is None
                 and model_filter is None
                 and self._incremental_statistics_engine()._applies(
                     entity,
@@ -544,7 +598,7 @@ class MonitoringWindowConfigEngine:
                 # dispatcher above, not a profile flag accepted by the statistics engine.
                 extra_profile_flags = {
                     k: v
-                    for k, v in (profile_flags or {}).items()
+                    for k, v in (upgrade_profile_flags or profile_flags or {}).items()
                     if k != "for_distribution_comparison"
                 }
                 if incremental_applies:
@@ -598,6 +652,40 @@ class MonitoringWindowConfigEngine:
         return self._select_feature_descriptive_statistics(
             list(by_name.values()), feature_names
         )
+
+    @staticmethod
+    def _requested_statistics(profile_flags: dict | None) -> dict[str, bool]:
+        flags = profile_flags or {}
+        return {
+            name: bool(flags.get(name))
+            for name in ("histograms", "correlations", "kll", "exact_uniqueness")
+        }
+
+    @staticmethod
+    def _union_statistics(
+        requested_statistics: dict[str, bool],
+        statistics: list[FeatureDescriptiveStatistics],
+    ) -> dict[str, bool]:
+        """The requested statistics plus every one the given statistics already carry."""
+        union = dict(requested_statistics)
+        for fds in statistics:
+            extended = fds.extended_statistics or {}
+            union["histograms"] |= "histogram" in extended
+            union["correlations"] |= "correlations" in extended
+            union["kll"] |= "kll" in extended
+            union["exact_uniqueness"] |= fds.uniqueness is not None
+        return union
+
+    @staticmethod
+    def _histogram_bins(
+        statistics: list[FeatureDescriptiveStatistics],
+    ) -> int | None:
+        """The bin count of the numeric histograms the statistics carry, None when they carry none."""
+        for fds in statistics:
+            histogram = (fds.extended_statistics or {}).get("histogram")
+            if fds.feature_type in ("Integral", "Fractional") and histogram:
+                return len(histogram)
+        return None
 
     @staticmethod
     def _profilable_feature_names(

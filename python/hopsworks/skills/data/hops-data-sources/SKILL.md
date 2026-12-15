@@ -265,7 +265,7 @@ fg.add_tag("analytics_table", {"layer": "bronze", "lifecycle": "dev"})
 
 **This is the default whenever more than one table is ingested from the same connector.** The per-feature-group `sink_job` above creates one ingestion job per feature group — use it only for a single table. To copy several source tables under a **single** job — one worker pod per table, at most `table_parallelism` at a time — create the ingestion job first and pass it in as each feature group is created. Only fall back to a loop of per-FG sink jobs when the tables come from different connectors or genuinely need independent schedules.
 
-Create the empty job with `data_source.new_ingestion_job(name)`, then pass it as `sink_job=` to each feature group. Each `.save()` registers that feature group as a target **locally**; nothing is created on the server until you call the job's `.save()`, so a failed or partial set of feature groups never leaves a half-built job behind. It is one job to schedule, run, and monitor instead of N.
+Create the empty job with `data_source.new_ingestion_job(name)`, then pass it as `sink_job=` to each feature group. A new feature group is registered as a target by its `.save()`, and one that exists already when `get_or_create_feature_group` returns it, both **locally**; nothing is created on the server until you call the job's `.save()`, so a failed or partial set of feature groups never leaves a half-built job behind. It is one job to schedule, run, and monitor instead of N.
 
 ```python
 import hopsworks
@@ -284,19 +284,21 @@ job = ds.new_ingestion_job(
 )
 
 # 2. pass it in as each feature group is created
-fs.get_or_create_feature_group(
+accounts = fs.get_or_create_feature_group(
     "accounts", version=1, data_source=ds,
     sink_enabled=True, sink_job=job,
-).save()                                  # local: registers "accounts" as a target
-
-fs.get_or_create_feature_group(
+)                                         # an existing "accounts" is registered as a target here
+contacts = fs.get_or_create_feature_group(
     "contacts", version=1, data_source=ds,
     sink_enabled=True, sink_job=job,
     sink_job_conf=SinkJobConfiguration(write_mode="MERGE"),   # override this table only
-).save()                                  # local: registers "contacts" (with its override)
+)
+for fg in (accounts, contacts):
+    if fg.id is None:                     # a new one is created, and registered, by save();
+        fg.save()                         # saving one that exists is refused, so a rerun skips it
 
 # 3. size each table's worker from the backend estimate (see "Size resources before ingesting")
-for fg in (fs.get_feature_group("accounts", 1), fs.get_feature_group("contacts", 1)):
+for fg in (accounts, contacts):
     est = ds.estimate_ingestion_resources(fg, write_mode="MERGE" if fg.name == "contacts" else "APPEND")
     job.set_resource_config(fg, resource_config={"memory": est["recommendedMemoryMb"], "cores": est["recommendedCpuCores"]})
 
@@ -305,9 +307,9 @@ job.save()   # ONE atomic create with both feature groups as targets
 job.run()    # runs the multi-table job server-side (see hops-job to monitor)
 ```
 
-A feature group's own `sink_job_conf` supplies that target's overrides; only the fields it changes from the defaults are applied, so a feature group with a bare config (or none) inherits the job-level defaults. Each target's column mappings are generated automatically from its feature group's schema — where the SDK sanitized a source column name (e.g. `"Total Amount"` -> `total_amount`), the mapping back to the original source column is added for you, just like a single-table sink job. For REST sources, the endpoint from the feature group's data source is carried onto its target automatically. Attach a schedule with `schedule_config=` on `new_ingestion_job` to run the whole set on a cadence.
+A feature group's own `sink_job_conf` supplies that target's overrides: the settings the config was created with or assigned, whatever their value, so `SinkJobConfiguration(write_mode="APPEND")` appends under a job created with `write_mode="MERGE"`, and a feature group with a bare config (or none) inherits the job-level defaults. Each target's column mappings are generated automatically from its feature group's schema — where the SDK sanitized a source column name (e.g. `"Total Amount"` -> `total_amount`), the mapping back to the original source column is added for you, just like a single-table sink job. For REST sources, the endpoint from the feature group's data source is carried onto its target automatically. Attach a schedule with `schedule_config=` on `new_ingestion_job` to run the whole set on a cadence.
 
-Passing `sink_job=` to `get_or_create_feature_group` registers the feature group whether it is newly created or already exists, so re-running the same script rebuilds the full job. To add a feature group object you already hold (not via `get_or_create`), call `job.add_target(fg)` before `job.save()`.
+Passing `sink_job=` to `get_or_create_feature_group` registers the feature group whether it is newly created or already exists, so re-running the same script rebuilds the full job. To add a feature group object you already hold (not via `get_or_create`), call `job.add_target(fg)` before `job.save()`. `add_target` does not read the feature group's own `sink_job_conf`: give the table's settings as keywords, so `job.add_target(fg, write_mode="APPEND")` appends that table under a job that merges, as `sink_job_conf=SinkJobConfiguration(write_mode="APPEND")` does through `sink_job=`.
 
 ### Control and monitor individual tables
 
@@ -426,8 +428,9 @@ for tab, fg_name in [("Users", "gs_users"), ("Orders", "gs_orders")]:
         data_source=DataSource(storage_connector=connector, table=tab),
         sink_enabled=True,
         sink_job=job,
-    )
-    fg.save()               # local: registers the tab as a target
+    )                       # local: an existing feature group is registered as a target here
+    if fg.id is None:
+        fg.save()           # a new one is created, and registered, by save()
     est = ds.estimate_ingestion_resources(fg)   # size the tab's worker before the first run
     job.set_resource_config(fg, resource_config={"memory": est["recommendedMemoryMb"], "cores": est["recommendedCpuCores"]})
 

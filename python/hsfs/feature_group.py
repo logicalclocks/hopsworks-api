@@ -111,6 +111,7 @@ if TYPE_CHECKING:
     from hopsworks_common.alert import FeatureGroupAlert
     from hsfs.constructor.filter import Filter, Logic
     from hsfs.core.job import Job
+    from hsfs.core.multi_table_ingestion import MultiTableIngestionJob
     from hsfs.ge_validation_result import ValidationResult
     from hsfs.hopsworks_udf import HopsworksUdf
     from hsfs.statistics import Statistics
@@ -3065,6 +3066,9 @@ class FeatureGroupBase:
         Parameters:
             receiver: The receiver of the alert.
             status: The status that will trigger the alert.
+                A validation status fires when a validation report is saved as ingested or rejected, whatever the expectation suite's `validation_ingestion_policy`: `feature_validation_success` when the report passes, `feature_validation_failure` when it fails.
+                A report saved with any other ingestion result fires no alert, such as one saved by [`FeatureGroup.save_validation_report`][hsfs.feature_group.FeatureGroup.save_validation_report] with its default `ingestion_result`.
+                `feature_validation_warning` is accepted, but no validation outcome fires it.
                 The names feature_monitor_shift_undetected and
                 feature_monitor_shift_detected are deprecated since ~=3.8.1 and will
                 be removed in a future release.
@@ -3373,31 +3377,19 @@ class FeatureGroupBase:
             return False
         if statistics is None:
             return True
-        if (
-            self.statistics_config.histograms
-            or self.statistics_config.correlations
-            or self.statistics_config.exact_uniqueness
-        ):
-            # if statistics are missing, recompute and update statistics.
-            # We need to check for missing statistics because the statistics config can have been modified
-            for fds in statistics.feature_descriptive_statistics:
-                if fds.feature_type in ["Integral", "Fractional"]:
-                    if self.statistics_config.histograms and (
-                        fds.extended_statistics is None
-                        or "histogram" not in fds.extended_statistics
-                    ):
-                        return True
-
-                    if self.statistics_config.correlations and (
-                        fds.extended_statistics is None
-                        or "correlations" not in fds.extended_statistics
-                    ):
-                        return True
-
-                if self.statistics_config.exact_uniqueness and fds.uniqueness is None:
-                    return True
-
-        return False
+        # The statistics configuration can have changed since these statistics were computed.
+        # The row can also hold features another configuration profiled, which a job for this one would not profile again.
+        columns = self.statistics_config.columns
+        return any(
+            fds._lacks_statistics(
+                histograms=self.statistics_config.histograms,
+                correlations=self.statistics_config.correlations,
+                kll=self.statistics_config.kll,
+                exact_uniqueness=self.statistics_config.exact_uniqueness,
+            )
+            for fds in statistics.feature_descriptive_statistics or []
+            if not columns or fds.feature_name in columns
+        )
 
     def _are_statistics_supported(self) -> bool:
         """Whether statistics are supported or not for the current Feature Group type."""
@@ -3617,7 +3609,7 @@ class FeatureGroup(FeatureGroupBase):
         online_disk: bool | None = None,
         sink_enabled: bool | None = False,
         sink_job_conf: SinkJobConfiguration | dict[str, Any] | None = None,
-        sink_job: job.Job | dict[str, Any] | None = None,
+        sink_job: job.Job | MultiTableIngestionJob | dict[str, Any] | None = None,
         missing_mandatory_tags: list[dict[str, Any]] | None = None,
         tags: list[tag.Tag] | None = None,
         partitioned_by: list[str] | None = None,
@@ -4415,7 +4407,8 @@ class FeatureGroup(FeatureGroupBase):
             exact=exact,
         )
         return [
-            (result[0], [result[1][f.name] for f in self.columns]) for result in results
+            (result[0], VectorDbClient._row(result[1], self.columns))
+            for result in results
         ]
 
     @public
@@ -5895,9 +5888,9 @@ class FeatureGroup(FeatureGroupBase):
         if self.statistics_config.enabled and (
             self._is_time_travel_enabled() or wallclock_time is not None
         ):
-            wallclock_time = wallclock_time or datetime.now()
             # Retrieve fg commit id related to this wall clock time and recompute statistics. It will throw
             # exception if its not time travel enabled feature group.
+            # Without a wallclock time this is the latest commit, whatever the client's clock and time zone.
             fg_commit_id = list(
                 self._feature_group_engine._commit_details(
                     self, wallclock_time, 1
@@ -6454,8 +6447,12 @@ class FeatureGroup(FeatureGroupBase):
 
     @public
     @property
-    def sink_job(self) -> job.Job | None:
-        """Return the sink job created for this feature group, if any."""
+    def sink_job(self) -> job.Job | MultiTableIngestionJob | None:
+        """Return the sink job created for this feature group, if any.
+
+        A feature group attached to a shared multi-table ingestion job holds that job's builder here, a [`MultiTableIngestionJob`][hsfs.core.multi_table_ingestion.MultiTableIngestionJob], also after the group is saved.
+        The job on the server is what [`MultiTableIngestionJob.save`][hsfs.core.multi_table_ingestion.MultiTableIngestionJob.save] returns.
+        """
         return self._sink_job
 
     @public
@@ -7116,7 +7113,8 @@ class ExternalFeatureGroup(FeatureGroupBase):
             exact=exact,
         )
         return [
-            (result[0], [result[1][f.name] for f in self.columns]) for result in results
+            (result[0], VectorDbClient._row(result[1], self.columns))
+            for result in results
         ]
 
     @classmethod

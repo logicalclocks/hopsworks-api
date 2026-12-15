@@ -1021,7 +1021,11 @@ class IcebergEngine:
                 prefix=self.ICEBERG_DOT_PREFIX,
             )
             iceberg_options = {
-                self.ICEBERG_QUERY_TIME_TRAVEL_AS_OF_VERSION: str(pinned_snapshot)
+                self.ICEBERG_QUERY_TIME_TRAVEL_AS_OF_VERSION: str(
+                    self._equivalent_snapshot(
+                        self._read_snapshots(location), pinned_snapshot
+                    )
+                )
             }
         elif iceberg_fg_alias.left_feature_group_end_timestamp is None and (
             iceberg_fg_alias.left_feature_group_start_timestamp is None
@@ -1178,6 +1182,28 @@ class IcebergEngine:
                 snapshot_id = snapshot["snapshot_id"]
             else:
                 break
+        return snapshot_id
+
+    @staticmethod
+    def _equivalent_snapshot(snapshots: list[dict[str, Any]], snapshot_id: int) -> int:
+        """Id of the newest snapshot that holds the same rows as `snapshot_id`.
+
+        A compaction commits a `replace` snapshot, which registers no feature group commit, so the snapshot a training dataset recorded can precede it and then expire although the table still holds its rows.
+        The Iceberg spec reserves `replace` for files rewritten without changing table data, and a snapshot keeps its parent's id after the parent expires.
+        The `replace` snapshots descending from `snapshot_id` are therefore followed, the newest child when there are several, and the last one is returned: `snapshot_id` itself when it has no such child.
+        """
+        rewrites: dict[int, dict[str, Any]] = {}
+        for snapshot in snapshots:
+            parent = snapshot.get("parent_id")
+            if parent is None or snapshot.get("operation") != "replace":
+                continue
+            newest = rewrites.get(parent)
+            if newest is None or snapshot["committed_at"] > newest["committed_at"]:
+                rewrites[parent] = snapshot
+        followed = set()
+        while snapshot_id in rewrites and snapshot_id not in followed:
+            followed.add(snapshot_id)
+            snapshot_id = rewrites[snapshot_id]["snapshot_id"]
         return snapshot_id
 
     def _get_total_records(self, location: str) -> int:

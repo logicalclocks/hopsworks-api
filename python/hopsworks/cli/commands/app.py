@@ -25,6 +25,8 @@ from typing import Any
 
 import click
 from hopsworks.cli import output, session
+from hopsworks.cli.commands.agent import _llm_pick
+from hopsworks_common.client.exceptions import JobExecutionException, RestAPIError
 
 
 @click.group("app")
@@ -147,13 +149,11 @@ def app_url(ctx: click.Context, name: str) -> None:
 )
 @click.pass_context
 def app_logs(ctx: click.Context, name: str, stream: str) -> None:
-    """Print stdout/stderr logs for the app's latest execution.
+    """Print the logs of the app's latest execution.
 
-    Reads the execution's log file, which the backend writes only when the
-    execution stops. While the app is still running that file does not exist,
-    and the backend rejects the request. A long-running Streamlit app is the
-    case where you most want logs, so this points at the live logs in the
-    Hopsworks UI instead of failing with an opaque error.
+    A running app's logs are read from its pod: the last 1000 lines, stdout
+    and stderr interleaved, printed as stdout. A stopped app's are the stdout
+    and stderr files archived for the execution.
 
     Args:
         ctx: Click context.
@@ -162,18 +162,14 @@ def app_logs(ctx: click.Context, name: str, stream: str) -> None:
     """
     a = _get_app(ctx, name)
 
-    if _app_is_running(a):
-        _report_running(name, a)
-        return
-
     try:
         logs = a.get_logs()
+    except JobExecutionException as exc:
+        # No execution, or a running app whose pod could not be read.
+        raise click.ClickException(
+            f"{exc} The live logs are in the Hopsworks UI: {a.get_url()}"
+        ) from exc
     except Exception as exc:  # noqa: BLE001
-        # Race: the app was running when the backend checked. The log file is
-        # written only on stop, so give the live-logs guidance, not a raw 400.
-        if _is_still_running_error(exc):
-            _report_running(name, a)
-            return
         raise click.ClickException(
             f"Could not read logs for app '{name}': {exc}"
         ) from exc
@@ -188,53 +184,6 @@ def app_logs(ctx: click.Context, name: str, stream: str) -> None:
     if stream in ("stderr", "both"):
         click.echo("=== stderr ===")
         click.echo(logs.get("stderr") or "(empty)")
-
-
-# Execution states in which the log file is not written yet, so the
-# execution-log endpoint returns a "still running" error (RESTCode 130010).
-_RUNNING_APP_STATES = frozenset(
-    {
-        "NEW",
-        "NEW_SAVING",
-        "SUBMITTED",
-        "ACCEPTED",
-        "RUNNING",
-        "INITIALIZING",
-        "STARTING_APP_MASTER",
-        "AGGREGATING_LOGS",
-        "DEPLOYING",
-    }
-)
-
-
-def _app_is_running(a: Any) -> bool:
-    """Whether the app's execution has not reached a final state."""
-    if getattr(a, "serving", False):
-        return True
-    return (getattr(a, "state", None) or "").upper() in _RUNNING_APP_STATES
-
-
-def _is_still_running_error(exc: Exception) -> bool:
-    """Whether ``exc`` is the backend's "execution still running" rejection."""
-    text = str(exc).lower()
-    return (
-        "130010" in text
-        or "still running" in text
-        or "execution state is invalid" in text
-    )
-
-
-def _report_running(name: str, a: Any) -> None:
-    """Explain that file logs wait for stop, and link the UI live logs."""
-    url = a.get_url()
-    msg = (
-        f"App '{name}' is still running; its execution log file is written "
-        f"only after it stops. View live logs in the Hopsworks UI: {url}"
-    )
-    if output.JSON_MODE:
-        output.print_json({"running": True, "message": msg, "url": url})
-        return
-    click.echo(msg)
 
 
 @app_group.command("create")
@@ -351,9 +300,24 @@ def _report_running(name: str, a: Any) -> None:
 )
 @click.option("--cores", type=float, default=1.0, show_default=True, help="CPU cores.")
 @click.option(
+    "--llm",
+    metavar="default|SOURCE:ID",
+    callback=lambda _ctx, _param, value: _llm_pick(value),
+    help="The model of the project's LLM gateway the app's code gets in "
+    "HOPSWORKS_LLM_MODEL: 'default' for the project default model, or SOURCE:ID "
+    "of a model ModelServing.get_llm_models() lists (PROJECT:<deployment>, "
+    "SHARED:<project>/<deployment>, EXTERNAL:<provider>/<model>). When omitted, the "
+    "app follows the project default.",
+)
+@click.option(
     "--start",
     is_flag=True,
     help="Start the app immediately after creation (blocks until serving).",
+)
+@click.option(
+    "--overwrite",
+    is_flag=True,
+    help="Replace the app or job of the same name instead of refusing to create the app.",
 )
 @click.pass_context
 def app_create(
@@ -378,7 +342,9 @@ def app_create(
     environment: str,
     memory: int,
     cores: float,
+    llm: dict[str, str] | None,
     start: bool,
+    overwrite: bool,
 ) -> None:
     """Create a new app.
 
@@ -409,7 +375,10 @@ def app_create(
         environment: Python environment name.
         memory: Memory in MB.
         cores: CPU cores.
+        llm: The model of the project's LLM gateway the app's code gets, or None to follow the project default.
         start: When True, start the app and wait for serving.
+        overwrite: When True, replace the app or job of the same name
+            instead of refusing to create the app.
     """
     app_kind = app_kind.upper()
     git_repo_app = bool(git_url)
@@ -490,11 +459,19 @@ def app_create(
         create_kwargs["idle_cooldown_seconds"] = idle_cooldown_seconds
     if cold_start_timeout_seconds is not None:
         create_kwargs["cold_start_timeout_seconds"] = cold_start_timeout_seconds
+    # The project default is what an app follows without a pick, so only another model is sent.
+    if llm is not None and llm["source"] != "DEFAULT":
+        create_kwargs["llm"] = llm
+    if overwrite:
+        create_kwargs["overwrite"] = True
     create_kwargs = _accepted_kwargs(apps.create_app, create_kwargs)
     try:
         a = apps.create_app(**create_kwargs)
     except Exception as exc:  # noqa: BLE001
-        raise click.ClickException(f"Could not create app: {exc}") from exc
+        message = f"Could not create app: {exc}"
+        if isinstance(exc, RestAPIError) and exc.response.status_code == 412:
+            message += "\n--overwrite replaces the app or job of that name."
+        raise click.ClickException(message) from exc
 
     output.success("✓ Created app %s", getattr(a, "name", name))
     if start:

@@ -1,7 +1,7 @@
 # ruff: noqa: INP001
 """Register NVIDIA's pretrained Kumo Tabular classifier (medium) in the Model Registry.
 
-Run as the job `<slug>-register-kumo` in `<slug>-jobs-env`:
+Run as the job `<slug>-register-kumo` in `torch-training-pipeline`, which ships huggingface_hub:
 
     python register_kumo.py [--system leasing-example]
 

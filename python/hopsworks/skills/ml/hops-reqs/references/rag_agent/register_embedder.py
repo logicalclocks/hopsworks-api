@@ -64,7 +64,7 @@ def main() -> None:
         model = registry.python.create_model(
             args.name,
             metrics={"dimension": dimension},
-            description=f"Sentence embeddings for help desk search: {args.repo}@{revision}",
+            description=f"helpdesk-example: sentence embeddings for help desk search: {args.repo}@{revision}",
         )
         model.save(path)
     _logger.info("registered %s v%s (%d dimensions)", args.name, model.version, dimension)

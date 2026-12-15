@@ -33,16 +33,19 @@ if TYPE_CHECKING:
 def _target_overrides(sink_job_conf: SinkJobConfiguration | None) -> dict:
     """Extract the fields a feature group's sink config overrides on the shared job.
 
-    Only the settings the user actually changed from the library defaults become
-    per-target overrides, so a feature group with a bare config inherits the
-    job-level defaults rather than pinning every field to its default value.
+    A setting becomes a per-target override when the config was created with it or it was assigned afterwards, whatever its value; one cleared with None inherits again.
+    A feature group with a bare config so inherits the job-level defaults rather than pinning every field to its default value, and one created with `write_mode="APPEND"` appends under a job whose default is `MERGE`.
     """
-    from hopsworks_common.core.sink_job_configuration import SinkJobConfiguration
+    from hopsworks_common.core.sink_job_configuration import (
+        LoadingConfig,
+        SinkJobConfiguration,
+    )
 
     if sink_job_conf is None:
         return {}
 
     reference = SinkJobConfiguration()
+    named = getattr(sink_job_conf, "_named", frozenset())
     overrides: dict = {}
     for attr, keyword in (
         ("_write_mode", "write_mode"),
@@ -55,19 +58,27 @@ def _target_overrides(sink_job_conf: SinkJobConfiguration | None) -> dict:
         ("_transform_script_path", "transform_script_path"),
     ):
         value = getattr(sink_job_conf, attr)
-        if value is not None and value != getattr(reference, attr):
+        if value is not None and (
+            keyword in named or value != getattr(reference, attr)
+        ):
             overrides[keyword] = value
 
     if sink_job_conf.column_mappings:
         overrides["column_mappings"] = sink_job_conf.column_mappings
 
     loading_config = sink_job_conf._loading_config
+    if isinstance(loading_config, dict):
+        # Assigned as a dict, which the config keeps as it was given.
+        loading_config = LoadingConfig.from_response_json(loading_config)
     default_loading = reference._loading_config
     if (
         loading_config is not None
         and hasattr(loading_config, "to_dict")
         and hasattr(default_loading, "to_dict")
-        and loading_config.to_dict() != default_loading.to_dict()
+        and (
+            "loading_config" in named
+            or loading_config.to_dict() != default_loading.to_dict()
+        )
     ):
         overrides["loading_config"] = loading_config
 
@@ -173,6 +184,7 @@ class MultiTableIngestionJob:
         Any keyword override accepted by
         [`TableIngestionTarget`][hopsworks_common.core.sink_job_configuration.TableIngestionTarget]
         applies to this target only.
+        The feature group's own sink configuration is not read here: pass the table's settings as keywords.
 
         Parameters:
             feature_group: The feature group to ingest into.

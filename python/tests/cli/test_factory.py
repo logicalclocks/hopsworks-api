@@ -13,9 +13,11 @@ import pytest
 import yaml
 from click.testing import CliRunner
 from hopsworks.cli import factory_spec, session, system_doc
-from hopsworks.cli.commands import analytics, factory, mlsystem
+from hopsworks.cli.commands import analytics, build, factory, mlsystem
 from hopsworks.cli.main import cli
 from hopsworks_common.core import factory_api, ml_system_api
+
+from tests.cli.helpers import llm_models
 
 
 REVIEW = """\
@@ -148,6 +150,132 @@ def test_a_choice_field_at_any_level_may_take_its_default_from_the_browser_langu
     assert factory_spec.text_problems(multi) == [
         "form.sections[1].fields[0].fields[1].default_from is only for a choice field."
     ]
+
+
+# Weeks is required when Kind, a choice of a later section, is b.
+CONDITIONAL = REVIEW.replace(
+    "min: 1}", "min: 1, required_when: {field: kind, equals: b}}"
+).replace(
+    "      collapsed: true\n      fields:\n",
+    "      collapsed: true\n      fields:\n"
+    "        - {id: kind, type: choice, label: Kind, options: [a, {value: b, label: B}]}\n",
+)
+
+
+@pytest.mark.parametrize(
+    ("change", "problem"),
+    [
+        (("equals: b}", "equals: c}"), "required_when.equals must be one of kind's"),
+        (
+            ("field: kind,", "field: weeks,"),
+            "required_when.field must be the id of a choice field of the form",
+        ),
+        (
+            ("field: kind,", "field: nope,"),
+            "required_when.field must be the id of a choice field of the form",
+        ),
+        (
+            ("{field: kind, equals: b}", "{field: kind}"),
+            "required_when must be {field, equals}",
+        ),
+        (
+            ("{field: kind, equals: b}", "{field: kind, equals: b, not: c}"),
+            "required_when must be {field, equals}",
+        ),
+        (("{field: kind, equals: b}", "kind"), "required_when must be {field, equals}"),
+        (
+            (
+                "{id: table, type: feature_group, label: Table, required: true}",
+                "{id: table, type: feature_group, label: Table, required_when: {field: cadence, equals: daily}}",
+            ),
+            "required_when is not supported inside a list",
+        ),
+    ],
+)
+def test_a_field_is_required_when_a_choice_of_the_form_has_a_value(change, problem):
+    assert factory_spec.text_problems(CONDITIONAL) == []
+    found = factory_spec.text_problems(CONDITIONAL.replace(*change))
+    assert any(problem in p for p in found), found
+
+
+LIMITED = REVIEW.replace(
+    "        - {id: weeks,",
+    "        - {id: pick, type: llm, label: LLM, sources: [PROJECT, EXTERNAL]}\n"
+    "        - {id: weeks,",
+)
+
+
+@pytest.mark.parametrize(
+    ("change", "problem"),
+    [
+        *(
+            (("[PROJECT, EXTERNAL]", wrong), "sources must be a non-empty list of")
+            for wrong in (
+                "[]",
+                "[PROJECT, PROJECT]",
+                "[DEFAULT]",
+                "[project]",
+                "PROJECT",
+            )
+        ),
+        (("[PROJECT, EXTERNAL]", "[~]"), "sources must be a non-empty list of"),
+        (("type: llm", "type: text"), "sources is only for an llm field"),
+    ],
+)
+def test_an_llm_field_can_limit_the_sources_of_an_explicit_pick(change, problem):
+    assert factory_spec.text_problems(LIMITED) == []
+    found = factory_spec.text_problems(LIMITED.replace(*change))
+    assert any(problem in p for p in found), found
+
+
+@pytest.mark.parametrize(
+    ("change", "problem"),
+    [
+        (("  sections:\n", "  sections: 42\n  old:\n"), "form.sections must be"),
+        (
+            ("  sections:\n", "  sections:\n    - 42\n"),
+            "form.sections[0] must be a mapping",
+        ),
+        (
+            (
+                "      fields:\n        - {id: name,",
+                "      fields: 42\n      old:\n        - {id: name,",
+            ),
+            "form.sections[0].fields must be a non-empty list",
+        ),
+        (
+            ("        - {id: name,", "        - 42\n        - {id: name,"),
+            "form.sections[0].fields[0] must be a mapping",
+        ),
+        (
+            ("options: [daily, weekly]", "options: 42"),
+            "form.sections[0].fields[2].options must be",
+        ),
+        (
+            ("options: [daily, weekly]", "options: [[daily], {value: [w]}, 3, ~]"),
+            "form.sections[0].fields[2].options must be",
+        ),
+    ],
+)
+def test_a_misshapen_form_is_reported_where_it_is_wrong(change, problem):
+    found = factory_spec.text_problems(CONDITIONAL.replace(*change))
+    assert any(problem in p for p in found), found
+
+
+def test_a_field_is_required_only_while_its_choice_has_the_value_or_defaults_to_it():
+    spec = yaml.safe_load(CONDITIONAL)
+    named = {"name": "q3-review", "question": "why"}
+    assert factory_spec.answer_problems(spec, {**named, "kind": "b"}) == [
+        "Weeks is required."
+    ]
+    assert factory_spec.answer_problems(spec, {**named, "kind": "a"}) == []
+    assert factory_spec.answer_problems(spec, named) == []
+    defaulted = yaml.safe_load(
+        CONDITIONAL.replace(
+            "options: [a, {value: b", "default: b, options: [a, {value: b"
+        )
+    )
+    assert factory_spec.answer_problems(defaulted, named) == ["Weeks is required."]
 
 
 def test_answers_are_checked_as_the_form_checks_them():
@@ -865,6 +993,761 @@ def test_run_offers_the_default_of_a_field_chosen_from_the_browser_language(
     assert "UI language (en, fr, es, de, it) [en]" in done.output
     doc = yaml.safe_load((tmp_path / "wwi-orders" / "system.yaml").read_text())
     assert doc["requirements"]["ui_language"] == "en"
+
+
+LLM_PICK = """\
+apiVersion: hopsworks.ai/factory/v1
+kind: Factory
+name: llm-pick
+title: An agent on the LLM gateway
+form:
+  sections:
+    - id: basics
+      title: Basics
+      fields:
+        - {id: slug, type: slug, label: Name, required: true}
+        - {id: model, type: llm, label: Model, required: true}
+phases:
+  - {key: build, label: Build}
+build:
+  instructions: Build it.
+"""
+
+CHAT = {"chat": True, "messages": True, "responses": False}
+# A model of a provider the project's policy blocks, as the backend lists it.
+BLOCKED = {
+    "source": "EXTERNAL",
+    "id": "acme/big",
+    "name": "big",
+    "apis": CHAT,
+    "status": "UNAVAILABLE",
+    "reason": "PROJECT_PROVIDERS_BLOCKED",
+}
+STOPPED = {
+    "source": "PROJECT",
+    "id": "qwen",
+    "name": "qwen",
+    "apis": CHAT,
+    "status": "STOPPED",
+}
+SHARED = {
+    "source": "SHARED",
+    "id": "other/llama",
+    "name": "llama",
+    "owner": "other",
+    "apis": CHAT,
+    "status": "RUNNING",
+}
+
+
+def test_an_llm_field_is_refused_inside_a_list():
+    nested = REVIEW.replace(
+        "- {id: table, type: feature_group, label: Table, required: true}",
+        "- {id: table, type: feature_group, label: Table, required: true}\n"
+        "            - {id: model, type: llm, label: Model}",
+    )
+    assert factory_spec.text_problems(LLM_PICK) == []
+    assert any(
+        "cannot be a llm inside a list" in p for p in factory_spec.text_problems(nested)
+    )
+
+
+def _llm_pick_run(tmp_path, monkeypatch, models, *args, typed=()):
+    _recording(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        factory_api, "_get", lambda name, version=None: _definition(LLM_PICK)
+    )
+    monkeypatch.setattr(build, "llm_models", lambda ctx: models)
+    return CliRunner().invoke(
+        cli,
+        ["factory", "run", "llm-pick", "--no-launch", *args],
+        input="".join(f"{t}\n" for t in typed),
+    )
+
+
+def test_run_asks_an_llm_field_from_the_projects_chat_models(
+    tmp_path, monkeypatch, logged_in
+):
+    done = _llm_pick_run(tmp_path, monkeypatch, llm_models(), typed=["bot", "2"])
+    assert done.exit_code == 0, done.output
+    assert "gpt-5.4" in done.output and "text-embedding" not in done.output
+    doc = yaml.safe_load((tmp_path / "bot" / "system.yaml").read_text())
+    assert doc["requirements"]["model"] == {
+        "source": "EXTERNAL",
+        "id": "openai/gpt-5.4",
+    }
+
+
+@pytest.mark.parametrize(
+    ("models", "pick", "said"),
+    [
+        (
+            llm_models(default_routable=False),
+            {"source": "DEFAULT"},
+            "default LLM, openai/gpt-5.4, cannot be called now",
+        ),
+        (llm_models(default_model=None), {"source": "DEFAULT"}, "no default LLM"),
+        (
+            llm_models(),
+            {"source": "EXTERNAL", "id": "openai/text-embedding-3-small"},
+            "does not serve the chat API",
+        ),
+        (
+            llm_models(),
+            {"source": "EXTERNAL", "id": "acme/big"},
+            "not one of the project's models",
+        ),
+        (
+            llm_models(available=False, reason="switched off"),
+            {"source": "PROJECT", "id": "qwen"},
+            "a Data Owner switches it on",
+        ),
+    ],
+)
+def test_answers_picking_an_llm_the_project_cannot_call_create_nothing(
+    tmp_path, monkeypatch, logged_in, models, pick, said
+):
+    answers = tmp_path.parent / f"{tmp_path.name}-answers.json"
+    answers.write_text(json.dumps({"slug": "bot", "model": pick}))
+    done = _llm_pick_run(tmp_path, monkeypatch, models, "--answers", str(answers))
+    assert done.exit_code != 0
+    assert "Model: " in done.output and said in done.output
+    assert not (tmp_path / "bot").exists()
+
+
+def test_a_default_that_serves_no_chat_api_is_refused(tmp_path, monkeypatch, logged_in):
+    models = llm_models(
+        default_model={"source": "EXTERNAL", "id": "openai/text-embedding-3-small"}
+    )
+    answers = tmp_path.parent / f"{tmp_path.name}-answers.json"
+    answers.write_text(json.dumps({"slug": "bot", "model": {"source": "DEFAULT"}}))
+    done = _llm_pick_run(tmp_path, monkeypatch, models, "--answers", str(answers))
+    assert done.exit_code != 0
+    assert (
+        "default LLM, openai/text-embedding-3-small, does not serve the chat API"
+        in done.output
+    )
+    assert not (tmp_path / "bot").exists()
+
+
+def test_answers_leaving_a_required_llm_out_take_the_project_default(
+    tmp_path, monkeypatch, logged_in
+):
+    answers = tmp_path.parent / f"{tmp_path.name}-answers.json"
+    answers.write_text(json.dumps({"slug": "bot"}))
+    done = _llm_pick_run(tmp_path, monkeypatch, llm_models(), "--answers", str(answers))
+    assert done.exit_code == 0, done.output
+    doc = yaml.safe_load((tmp_path / "bot" / "system.yaml").read_text())
+    assert doc["requirements"]["model"] == {"source": "DEFAULT"}
+
+
+def test_answers_leaving_a_required_llm_out_start_at_a_configured_model_without_a_default(
+    tmp_path, monkeypatch, logged_in
+):
+    answers = tmp_path.parent / f"{tmp_path.name}-answers.json"
+    answers.write_text(json.dumps({"slug": "bot"}))
+    done = _llm_pick_run(
+        tmp_path,
+        monkeypatch,
+        llm_models(default_model=None),
+        "--answers",
+        str(answers),
+    )
+    assert done.exit_code == 0, done.output
+    doc = yaml.safe_load((tmp_path / "bot" / "system.yaml").read_text())
+    # The running model, before the stopped one the list holds too.
+    assert doc["requirements"]["model"] == {
+        "source": "EXTERNAL",
+        "id": "openai/gpt-5.4",
+    }
+
+
+def test_answers_leaving_a_required_llm_out_need_a_default_or_a_model(
+    tmp_path, monkeypatch, logged_in
+):
+    answers = tmp_path.parent / f"{tmp_path.name}-answers.json"
+    answers.write_text(json.dumps({"slug": "bot"}))
+    done = _llm_pick_run(
+        tmp_path,
+        monkeypatch,
+        llm_models(default_model=None, models=[]),
+        "--answers",
+        str(answers),
+    )
+    assert done.exit_code != 0
+    assert "Model: " in done.output and "no default LLM" in done.output
+    assert not (tmp_path / "bot").exists()
+
+
+def test_an_llm_field_starts_at_the_default_else_the_first_configured_model():
+    assert factory_spec.llm_start(llm_models()) == {"source": "DEFAULT"}
+    stopped_first = llm_models(default_model=None)
+    stopped_first["models"].reverse()
+    assert factory_spec.llm_start(stopped_first) == {
+        "source": "EXTERNAL",
+        "id": "openai/gpt-5.4",
+    }
+    only_stopped = llm_models(default_model=None)
+    only_stopped["models"] = [
+        m for m in only_stopped["models"] if m["status"] != "RUNNING"
+    ]
+    assert factory_spec.llm_start(only_stopped) == {"source": "PROJECT", "id": "qwen"}
+    unusable = llm_models(default_routable=False)
+    assert factory_spec.llm_start(unusable) == {
+        "source": "EXTERNAL",
+        "id": "openai/gpt-5.4",
+    }
+    assert factory_spec.llm_start(llm_models(default_model=None, models=[])) == {
+        "source": "DEFAULT"
+    }
+    assert factory_spec.llm_start(llm_models(available=False)) == {"source": "DEFAULT"}
+
+
+def test_a_routable_default_missing_from_the_list_is_accepted():
+    models = llm_models(default_model={"source": "SHARED", "id": "other/qwen"})
+    assert factory_spec.llm_problem({"source": "DEFAULT"}, models) is None
+
+
+@pytest.mark.parametrize("empty", ["", [], {}])
+def test_an_empty_llm_answer_is_refused_even_when_optional(empty):
+    field = {"id": "model", "type": "llm", "label": "Model"}
+    assert factory_spec._field_problems(field, empty, "Model")
+    assert factory_spec._field_problems(field, None, "Model") == []
+
+
+OPTIONAL_LLM = LLM_PICK.replace(
+    "- {id: model, type: llm, label: Model, required: true}",
+    "- {id: mode, type: choice, label: Mode, default: local, options: [gateway, local]}\n"
+    "        - {id: model, type: llm, label: Model}",
+)
+
+
+def _optional_llm_run(tmp_path, monkeypatch, models, *args, typed=()):
+    _recording(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        factory_api, "_get", lambda name, version=None: _definition(OPTIONAL_LLM)
+    )
+    monkeypatch.setattr(build, "llm_models", lambda ctx: models)
+    return CliRunner().invoke(
+        cli,
+        ["factory", "run", "llm-pick", "--no-launch", *args],
+        input="".join(f"{t}\n" for t in typed),
+    )
+
+
+def test_an_optional_llm_left_at_the_default_needs_no_gateway(
+    tmp_path, monkeypatch, logged_in
+):
+    models = llm_models(available=False, reason="switched off", models=[])
+    answers = tmp_path.parent / f"{tmp_path.name}-answers.json"
+    answers.write_text(
+        json.dumps({"slug": "bot", "mode": "local", "model": {"source": "DEFAULT"}})
+    )
+    done = _optional_llm_run(tmp_path, monkeypatch, models, "--answers", str(answers))
+    assert done.exit_code == 0, done.output
+    (tmp_path / "asked").mkdir()
+    asked = _optional_llm_run(
+        tmp_path / "asked", monkeypatch, models, typed=["bot", "local", "1"]
+    )
+    assert asked.exit_code == 0, asked.output
+    doc = yaml.safe_load((tmp_path / "asked" / "bot" / "system.yaml").read_text())
+    assert doc["requirements"]["model"] == {"source": "DEFAULT"}
+
+
+def test_an_optional_llm_picking_a_model_is_still_checked(
+    tmp_path, monkeypatch, logged_in
+):
+    answers = tmp_path.parent / f"{tmp_path.name}-answers.json"
+    answers.write_text(
+        json.dumps(
+            {
+                "slug": "bot",
+                "mode": "gateway",
+                "model": {"source": "EXTERNAL", "id": "acme/big"},
+            }
+        )
+    )
+    done = _optional_llm_run(
+        tmp_path, monkeypatch, llm_models(), "--answers", str(answers)
+    )
+    assert done.exit_code != 0 and "not one of the project's models" in done.output
+
+
+def test_an_optional_llm_left_out_starts_where_the_page_starts_it(
+    tmp_path, monkeypatch, logged_in
+):
+    answers = tmp_path.parent / f"{tmp_path.name}-answers.json"
+    answers.write_text(json.dumps({"slug": "bot", "mode": "local"}))
+    done = _optional_llm_run(
+        tmp_path, monkeypatch, llm_models(default_model=None), "--answers", str(answers)
+    )
+    assert done.exit_code == 0, done.output
+    doc = yaml.safe_load((tmp_path / "bot" / "system.yaml").read_text())
+    assert doc["requirements"]["model"] == {
+        "source": "EXTERNAL",
+        "id": "openai/gpt-5.4",
+    }
+
+
+def test_an_optional_llm_left_out_stays_at_the_default_when_the_models_cannot_be_listed(
+    tmp_path, monkeypatch, logged_in
+):
+    def unlisted(ctx):
+        raise click.ClickException(
+            "Could not list the models of the project's LLM gateway"
+        )
+
+    answers = tmp_path.parent / f"{tmp_path.name}-answers.json"
+    answers.write_text(json.dumps({"slug": "bot", "mode": "local"}))
+    _recording(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        factory_api, "_get", lambda name, version=None: _definition(OPTIONAL_LLM)
+    )
+    monkeypatch.setattr(build, "llm_models", unlisted)
+    done = CliRunner().invoke(
+        cli, ["factory", "run", "llm-pick", "--no-launch", "--answers", str(answers)]
+    )
+    assert done.exit_code == 0, done.output
+    doc = yaml.safe_load((tmp_path / "bot" / "system.yaml").read_text())
+    assert doc["requirements"]["model"] == {"source": "DEFAULT"}
+
+
+# The models section of the ontology factory: each LLM role on the gateway, the default, or local.
+ONTOLOGY_MODELS = """\
+apiVersion: hopsworks.ai/factory/v1
+kind: Factory
+name: ontology
+title: Ontology
+form:
+  sections:
+    - id: basics
+      title: Basics
+      fields:
+        - {id: slug, type: slug, label: Name, required: true}
+    - id: models
+      title: Models
+      collapsed: true
+      fields:
+        - {id: llm_mode, type: choice, label: LLM, default: gateway, options: [gateway, local]}
+        - id: llm_gateway_model
+          type: llm
+          label: LLM on the LLM gateway
+          required_when: {field: llm_mode, equals: gateway}
+          sources: [PROJECT, EXTERNAL]
+        - {id: llm_fast_mode, type: choice, label: Fast LLM, default: gateway, options: [gateway, local]}
+        - id: llm_fast_gateway_model
+          type: llm
+          label: Fast LLM on the LLM gateway
+          required_when: {field: llm_fast_mode, equals: gateway}
+          sources: [PROJECT, EXTERNAL]
+phases:
+  - {key: build, label: Build}
+build:
+  instructions: Follow hops-ontology/references/auto_ontology/README.md.
+"""
+
+# No default, and only a model the ontology refuses and one the project cannot call.
+NO_USABLE_MODEL = llm_models(default_model=None, models=[SHARED, BLOCKED])
+
+
+def _ontology_run(tmp_path, monkeypatch, models, answers: dict):
+    _recording(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        factory_api, "_get", lambda name, version=None: _definition(ONTOLOGY_MODELS)
+    )
+    monkeypatch.setattr(build, "llm_models", lambda ctx: models)
+    path = tmp_path.parent / f"{tmp_path.name}-answers.json"
+    path.write_text(json.dumps({"slug": "onto", **answers}))
+    return CliRunner().invoke(
+        cli, ["factory", "run", "ontology", "--no-launch", "--answers", str(path)]
+    )
+
+
+def test_an_ontology_on_the_gateway_by_default_needs_a_usable_model_before_anything_is_created(
+    tmp_path, monkeypatch, logged_in
+):
+    assert factory_spec.text_problems(ONTOLOGY_MODELS) == []
+    done = _ontology_run(tmp_path, monkeypatch, NO_USABLE_MODEL, {})
+    assert done.exit_code != 0
+    assert "LLM on the LLM gateway: The project has no default LLM" in done.output
+    assert not (tmp_path / "onto").exists()
+
+
+def test_an_ontology_with_one_role_local_checks_only_the_gateway_one(
+    tmp_path, monkeypatch, logged_in
+):
+    done = _ontology_run(tmp_path, monkeypatch, NO_USABLE_MODEL, {"llm_mode": "local"})
+    assert done.exit_code != 0
+    assert (
+        "Error: Fast LLM on the LLM gateway: The project has no default" in done.output
+    )
+    assert "Error: LLM on the LLM gateway" not in done.output
+    assert not (tmp_path / "onto").exists()
+    (tmp_path / "fast").mkdir()
+    usable = llm_models(default_model=None, models=[SHARED, BLOCKED, STOPPED])
+    fast_local = _ontology_run(
+        tmp_path / "fast",
+        monkeypatch,
+        usable,
+        {"llm_fast_mode": "local", "llm_fast_gateway_model": {"source": "DEFAULT"}},
+    )
+    assert fast_local.exit_code == 0, fast_local.output
+    doc = yaml.safe_load((tmp_path / "fast" / "onto" / "system.yaml").read_text())
+    assert doc["requirements"]["llm_gateway_model"] == {
+        "source": "PROJECT",
+        "id": "qwen",
+    }
+    assert doc["requirements"]["llm_fast_gateway_model"] == {"source": "DEFAULT"}
+
+
+def test_an_all_local_ontology_needs_no_model(tmp_path, monkeypatch, logged_in):
+    local = {"llm_mode": "local", "llm_fast_mode": "local"}
+    done = _ontology_run(tmp_path, monkeypatch, NO_USABLE_MODEL, local)
+    assert done.exit_code == 0, done.output
+    doc = yaml.safe_load((tmp_path / "onto" / "system.yaml").read_text())
+    assert doc["requirements"]["llm_gateway_model"] == {"source": "DEFAULT"}
+    assert doc["requirements"]["llm_fast_gateway_model"] == {"source": "DEFAULT"}
+    (tmp_path / "off").mkdir()
+    off = llm_models(available=False, reason="switched off", models=[])
+    assert _ontology_run(tmp_path / "off", monkeypatch, off, local).exit_code == 0
+
+
+def test_the_definitions_own_llm_answer_is_the_one_checked(
+    tmp_path, monkeypatch, logged_in
+):
+    fixed = LLM_PICK.replace(
+        "build:\n  instructions: Build it.",
+        "build:\n  instructions: Build it.\n  answers:\n    model: {source: EXTERNAL, id: acme/big}",
+    )
+    _recording(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        factory_api, "_get", lambda name, version=None: _definition(fixed)
+    )
+    monkeypatch.setattr(build, "llm_models", lambda ctx: llm_models())
+    answers = tmp_path.parent / f"{tmp_path.name}-answers.json"
+    answers.write_text(json.dumps({"slug": "bot", "model": {"source": "DEFAULT"}}))
+    done = CliRunner().invoke(
+        cli, ["factory", "run", "llm-pick", "--no-launch", "--answers", str(answers)]
+    )
+    assert (
+        done.exit_code != 0
+        and "acme/big is not one of the project's models" in done.output
+    )
+    assert not (tmp_path / "bot").exists()
+
+
+def test_a_retry_of_a_recorded_system_does_not_check_its_picks_again(
+    tmp_path, monkeypatch, logged_in
+):
+    answers = tmp_path.parent / f"{tmp_path.name}-answers.json"
+    answers.write_text(
+        json.dumps({"slug": "bot", "model": {"source": "PROJECT", "id": "qwen"}})
+    )
+    first = _llm_pick_run(
+        tmp_path, monkeypatch, llm_models(), "--answers", str(answers)
+    )
+    assert first.exit_code == 0, first.output
+    gone = llm_models(models=[m for m in llm_models()["models"] if m["id"] != "qwen"])
+    again = _llm_pick_run(tmp_path, monkeypatch, gone, "--answers", str(answers))
+    assert "not one of the project's models" not in again.output
+
+
+def test_answers_picking_a_stopped_model_are_accepted(tmp_path, monkeypatch, logged_in):
+    answers = tmp_path.parent / f"{tmp_path.name}-answers.json"
+    answers.write_text(
+        json.dumps({"slug": "bot", "model": {"source": "PROJECT", "id": "qwen"}})
+    )
+    done = _llm_pick_run(tmp_path, monkeypatch, llm_models(), "--answers", str(answers))
+    assert done.exit_code == 0, done.output
+
+
+def test_an_unavailable_model_is_neither_started_on_nor_accepted_but_a_stopped_one_is():
+    only_blocked = llm_models(default_model=None, models=[BLOCKED])
+    assert factory_spec.llm_start(only_blocked) == {"source": "DEFAULT"}
+    assert factory_spec.llm_problem(
+        {"source": "EXTERNAL", "id": "acme/big"}, only_blocked
+    ) == (
+        "The LLM acme/big is unavailable (PROJECT_PROVIDERS_BLOCKED): pick another model."
+    )
+    with_stopped = llm_models(default_model=None, models=[BLOCKED, STOPPED])
+    assert factory_spec.llm_start(with_stopped) == {"source": "PROJECT", "id": "qwen"}
+    assert (
+        factory_spec.llm_problem({"source": "PROJECT", "id": "qwen"}, with_stopped)
+        is None
+    )
+
+
+def test_answers_leaving_out_or_picking_an_unavailable_only_model_create_nothing(
+    tmp_path, monkeypatch, logged_in
+):
+    models = llm_models(default_model=None, models=[BLOCKED])
+    answers = tmp_path.parent / f"{tmp_path.name}-answers.json"
+    answers.write_text(json.dumps({"slug": "bot"}))
+    left_out = _llm_pick_run(tmp_path, monkeypatch, models, "--answers", str(answers))
+    assert left_out.exit_code != 0 and "no default LLM" in left_out.output
+    answers.write_text(
+        json.dumps({"slug": "bot", "model": {"source": "EXTERNAL", "id": "acme/big"}})
+    )
+    picked = _llm_pick_run(tmp_path, monkeypatch, models, "--answers", str(answers))
+    assert picked.exit_code != 0
+    assert "acme/big is unavailable (PROJECT_PROVIDERS_BLOCKED)" in picked.output
+    assert not (tmp_path / "bot").exists()
+
+
+def test_asking_shows_an_unavailable_model_with_its_reason_and_refuses_it(
+    tmp_path, monkeypatch, logged_in
+):
+    models = llm_models(default_model=None, models=[BLOCKED, STOPPED])
+    # Without a default to follow, 1 is the unavailable model and 2 the stopped qwen.
+    done = _llm_pick_run(tmp_path, monkeypatch, models, typed=["bot", "1", "2"])
+    assert done.exit_code == 0, done.output
+    assert "unavailable: PROJECT_PROVIDERS_BLOCKED" in done.output
+    assert "acme/big is unavailable" in done.output
+    doc = yaml.safe_load((tmp_path / "bot" / "system.yaml").read_text())
+    assert doc["requirements"]["model"] == {"source": "PROJECT", "id": "qwen"}
+
+
+RUNNING = {
+    "source": "EXTERNAL",
+    "id": "openai/gpt-5.4",
+    "name": "gpt-5.4",
+    "apis": CHAT,
+    "status": "RUNNING",
+}
+GPT = {"source": "EXTERNAL", "id": "openai/gpt-5.4"}
+QWEN = {"source": "PROJECT", "id": "qwen"}
+DEFAULT = {"source": "DEFAULT"}
+
+
+def _enter(models: dict, **kwargs) -> tuple[dict, str]:
+    """Answer the LLM question with Enter, and return the pick and what was shown."""
+    with CliRunner().isolation(input="\n") as (out, _err, _both):
+        pick = build.ask_llm(models, **kwargs)
+    return pick, out.getvalue().decode()
+
+
+@pytest.mark.parametrize(
+    ("models", "kwargs", "expected"),
+    [
+        # A stopped project model listed before a running external one, no default.
+        (llm_models(default_model=None, models=[STOPPED, RUNNING]), {}, GPT),
+        (
+            llm_models(default_model=None, models=[STOPPED, RUNNING]),
+            {"required": False},
+            GPT,
+        ),
+        (llm_models(), {}, DEFAULT),
+        (llm_models(), {"default": QWEN}, QWEN),
+        (
+            llm_models(default_model=None, models=[STOPPED, RUNNING]),
+            {"default": DEFAULT},
+            GPT,
+        ),
+        (
+            llm_models(default_model=None, models=[STOPPED, RUNNING]),
+            {"default": {"source": "EXTERNAL", "id": "acme/big"}},
+            GPT,
+        ),
+        (
+            llm_models(default_model=None, models=[SHARED, STOPPED, RUNNING]),
+            {"sources": ("PROJECT",)},
+            QWEN,
+        ),
+    ],
+)
+def test_enter_takes_a_usable_preset_else_the_pick_the_page_starts_on(
+    models, kwargs, expected
+):
+    pick, shown = _enter(models, **kwargs)
+    assert pick == expected
+    sources = kwargs.get("sources", factory_spec.LLM_SOURCES)
+    if kwargs.get("default") != expected:
+        assert pick == factory_spec.llm_start(models, sources)
+    followable = factory_spec.llm_problem(DEFAULT, models) is None
+    assert ("The project default model" in shown) == followable
+    if "SHARED" not in sources:
+        assert "other/llama" not in shown
+
+
+def test_an_optional_llm_with_nothing_to_pick_stays_at_the_default_unasked():
+    models = llm_models(default_model=None, models=[BLOCKED])
+    pick, shown = _enter(models, required=False, question="Model")
+    assert pick == DEFAULT
+    assert "Choose" not in shown and "left at the project default" in shown
+    with pytest.raises(click.ClickException, match="no default LLM"):
+        _enter(models, question="Model")
+
+
+def test_enter_in_the_factory_form_picks_what_an_answers_file_would(
+    tmp_path, monkeypatch, logged_in
+):
+    models = llm_models(default_model=None, models=[STOPPED, RUNNING])
+    done = _llm_pick_run(tmp_path, monkeypatch, models, typed=["bot", ""])
+    assert done.exit_code == 0, done.output
+    doc = yaml.safe_load((tmp_path / "bot" / "system.yaml").read_text())
+    assert doc["requirements"]["model"] == GPT
+    (tmp_path / "optional").mkdir()
+    optional = _optional_llm_run(
+        tmp_path / "optional", monkeypatch, models, typed=["bot", "local", ""]
+    )
+    assert optional.exit_code == 0, optional.output
+    assert "The project default model" not in optional.output
+    doc = yaml.safe_load((tmp_path / "optional" / "bot" / "system.yaml").read_text())
+    assert doc["requirements"]["model"] == GPT
+
+
+OWN_MODELS = LLM_PICK.replace(
+    "label: Model, required: true}",
+    "label: Model, required: true, sources: [PROJECT, EXTERNAL]}",
+)
+
+
+def test_sources_limit_listing_start_and_validation_while_a_shared_default_is_followed():
+    own = ("PROJECT", "EXTERNAL")
+    models = llm_models(default_model=None, models=[SHARED, STOPPED])
+    assert [m["id"] for m in factory_spec.llm_choices(models, own)] == ["qwen"]
+    assert factory_spec.llm_start(models, own) == {"source": "PROJECT", "id": "qwen"}
+    assert factory_spec.llm_start(models) == {"source": "SHARED", "id": "other/llama"}
+    field = yaml.safe_load(OWN_MODELS)["form"]["sections"][0]["fields"][1]
+    assert factory_spec._field_problems(
+        field, {"source": "SHARED", "id": "other/llama"}, "Model"
+    ) == [
+        "Model: other/llama is a SHARED model; pick the project default or a PROJECT or EXTERNAL model."
+    ]
+    followed = llm_models(
+        default_model={"source": "SHARED", "id": "other/llama"}, models=[SHARED]
+    )
+    assert factory_spec.llm_start(followed, own) == {"source": "DEFAULT"}
+    assert factory_spec._field_problems(field, {"source": "DEFAULT"}, "Model") == []
+    assert factory_spec.llm_problem({"source": "DEFAULT"}, followed) is None
+
+
+def _own_models_run(tmp_path, monkeypatch, models, *args, typed=()):
+    _recording(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        factory_api, "_get", lambda name, version=None: _definition(OWN_MODELS)
+    )
+    monkeypatch.setattr(build, "llm_models", lambda ctx: models)
+    return CliRunner().invoke(
+        cli,
+        ["factory", "run", "llm-pick", "--no-launch", *args],
+        input="".join(f"{t}\n" for t in typed),
+    )
+
+
+def test_a_field_limited_to_its_projects_models_never_offers_or_takes_a_shared_one(
+    tmp_path, monkeypatch, logged_in
+):
+    followed = llm_models(
+        default_model={"source": "SHARED", "id": "other/llama"}, models=[SHARED]
+    )
+    asked = _own_models_run(tmp_path, monkeypatch, followed, typed=["bot", ""])
+    assert asked.exit_code == 0, asked.output
+    assert "shared other/llama" not in asked.output
+    doc = yaml.safe_load((tmp_path / "bot" / "system.yaml").read_text())
+    assert doc["requirements"]["model"] == {"source": "DEFAULT"}
+    answers = tmp_path.parent / f"{tmp_path.name}-answers.json"
+    answers.write_text(
+        json.dumps({"slug": "bot2", "model": {"source": "SHARED", "id": "other/llama"}})
+    )
+    refused = _own_models_run(
+        tmp_path, monkeypatch, followed, "--answers", str(answers)
+    )
+    assert refused.exit_code != 0
+    assert "other/llama is a SHARED model" in refused.output
+    assert not (tmp_path / "bot2").exists()
+    no_default = llm_models(default_model=None, models=[SHARED])
+    answers.write_text(json.dumps({"slug": "bot3"}))
+    left_out = _own_models_run(
+        tmp_path, monkeypatch, no_default, "--answers", str(answers)
+    )
+    assert left_out.exit_code != 0 and "no default LLM" in left_out.output
+    assert not (tmp_path / "bot3").exists()
+
+
+def test_a_clone_keeping_the_llm_in_account_variables_is_refused_before_asking(
+    tmp_path, monkeypatch, logged_in
+):
+    from hopsworks_common.core import env_var_api
+
+    def no_account(*args, **kwargs):
+        raise AssertionError("an account variable was asked for")
+
+    monkeypatch.setattr(env_var_api, "EnvVarsApi", no_account)
+    clone = """\
+apiVersion: hopsworks.ai/factory/v1
+kind: Factory
+name: my-agent
+title: My agent
+form:
+  sections:
+    - id: system
+      title: System
+      fields:
+        - {id: slug, type: slug, label: Name, required: true}
+        - {id: llm_api_key, type: account_env, env: LLM_API_KEY, secret: true, label: API key}
+phases:
+  - {key: requirements, label: Requirements}
+build:
+  builtin: mlsystem
+  answers: {system_type: agent, llm: account}
+"""
+    _recording(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        factory_api, "_get", lambda name, version=None: _definition(clone)
+    )
+    done = CliRunner().invoke(
+        cli, ["factory", "run", "my-agent", "--no-launch"], input="bot\nkey\n"
+    )
+    assert done.exit_code != 0
+    assert "clone the current ml-agent factory" in done.output
+    assert "API key" not in done.output
+    assert not (tmp_path / "bot").exists()
+
+
+def test_a_clone_of_the_earlier_semantic_factory_is_refused_before_asking(
+    tmp_path, monkeypatch, logged_in
+):
+    """Its form saves an LLM address, model and key in the account, which the built app no longer reads."""
+    from hopsworks_common.core import env_var_api
+
+    def no_account(*args, **kwargs):
+        raise AssertionError("an account variable was asked for")
+
+    monkeypatch.setattr(env_var_api, "EnvVarsApi", no_account)
+    clone = """\
+apiVersion: hopsworks.ai/factory/v1
+kind: Factory
+name: my-semantic
+title: My semantic layer
+form:
+  sections:
+    - id: layer
+      title: Layer
+      fields:
+        - {id: slug, type: slug, label: Name, required: true}
+    - id: llm
+      title: LLM
+      fields:
+        - {id: llm_url, type: account_env, env: LLM_URL, label: LLM address}
+        - {id: llm_model, type: account_env, env: LLM_MODEL, label: LLM model}
+        - {id: llm_api_key, type: account_env, env: LLM_API_KEY, secret: true, label: API key}
+phases:
+  - {key: requirements, label: Requirements}
+build:
+  builtin: analytics-semantic
+"""
+    _recording(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        factory_api, "_get", lambda name, version=None: _definition(clone)
+    )
+    done = CliRunner().invoke(
+        cli, ["factory", "run", "my-semantic", "--no-launch"], input="shop\nu\nm\nk\n"
+    )
+    assert done.exit_code != 0
+    assert "clone the current analytics-semantic factory" in done.output
+    assert "LLM address" not in done.output and "API key" not in done.output
+    assert not (tmp_path / "shop").exists()
 
 
 PICKER = """\
@@ -1617,6 +2500,7 @@ def test_the_finetune_factory_writes_its_lora_requirements(
     if not resources.is_dir():
         pytest.skip("hopsworks-ee is not beside this checkout")
     registered, launched = _recording(monkeypatch, tmp_path)
+    monkeypatch.setattr(build, "llm_models", lambda ctx: llm_models())
     text = (resources / "ml-finetune.yaml").read_text()
     monkeypatch.setattr(
         factory_api, "_get", lambda name, version=None: _definition(text, version=1)
@@ -1677,6 +2561,7 @@ def test_the_rag_factory_writes_its_directories_and_retrieval(
     if not resources.is_dir():
         pytest.skip("hopsworks-ee is not beside this checkout")
     registered, launched = _recording(monkeypatch, tmp_path)
+    monkeypatch.setattr(build, "llm_models", lambda ctx: llm_models())
     text = (resources / "ml-rag.yaml").read_text()
     monkeypatch.setattr(
         factory_api, "_get", lambda name, version=None: _definition(text, version=1)

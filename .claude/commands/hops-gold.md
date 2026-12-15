@@ -67,20 +67,24 @@ Design the mart's tables in the layer's model: the facts at the declared grain w
 Name each after the standards; no gold table takes the name of an existing feature group (check `hops fg list`).
 Decide each fact's partitioning with **hops-partitioning**.
 Group the tables into jobs, one per cadence the mart needs (`<slug>-<mart>-<cadence>`, usually just the mart's `cadence`; a dimension refreshed more slowly than its fact may get its own), cron from the cadence, catch-up on.
-Write `tables` (`name`, `version: 1`, `kind: fact | dimension`, `grain`, `shared`, `columns`, `metrics`) and `jobs` (`name`, `cadence`, `cron`, `tables`) into the mart before any code, and show the design as a short table; ask only what is unclear.
+Write `tables` (`name`, `version: 1`, `kind: fact | dimension`, `grain`, `shared`, `sources`, `primary_key`, `event_time` on facts, `partition_key` when partitioned, `description` of at most 256 characters, `columns` with `name`, `type` and a `description` of at most 256 characters, and `metrics` with `name`, `formula` and `unit`, the formulas in full: the runner adds those that fit to the feature group's description, Hopsworks taking no more than 256 characters, and the README lists them all) and `jobs` (`name`, `cadence`, `cron`, `tables` in the order to write them, dimensions before facts, and `lookback` when the mart's late data needs more than one interval re-read) into the mart before any code, and record each silver source's `schema` (column names and Trino types, from `hops trino query "describe <table>_<version>"`) under `sources`; show the design as a short table; ask only what is unclear.
 
 ### code
 
-In `marts/<mart>/` of the layer: a dbt project (`sources.yml` over the silver tables, one model per table, tests for keys, not-null foreign keys, accepted values, the `invariants` and the `reconcile` checks), and one runner `run_mart.py --mart <mart> --cadence <cadence>` that passes `HOPS_START_TIME`/`HOPS_END_TIME` as dbt vars, runs `dbt build`, executes each compiled model on Trino and inserts the rows into its gold feature group (hops-dbt, Landing the model output).
-On a failed check the runner does what `on_check_failure` says: `fail` exits non-zero before writing, `quarantine` writes the failing rows to `<table>_quarantine` (listed in the mart's `tables` with `kind: quarantine`) and the rest to the table, `warn` writes and logs the failures.
+The runner is there already, tested: `run_layer.py` at the layer's root runs every job as `run_layer.py --mart <mart> --cadence <cadence>`, from the mart's `tables` and `jobs` in `system.yaml`, so read its docstring rather than writing one.
+It reads the window from `HOPS_START_TIME`/`HOPS_END_TIME` and the job's `lookback` before it, runs the mart's dbt project for the window, and upserts each table into its gold feature group, created on first use (Delta, offline, no statistics job, `event_time` on facts, `parents=` its silver sources, the description with every metric's formula, a description per feature).
+On a failed dbt test it does what `on_check_failure` says: `fail` exits non-zero before writing, `warn` logs and writes; `quarantine` writes the rows of a `<table>_quarantine` model to that table, listed in the mart's `tables` with `kind: quarantine`, `table: <table>` and the columns `reject_key`, `reject_reason`, `record` and `arrival_ts`, and the table's model leaves them out.
+You write the mart's dbt project in `marts/<mart>/`, whose `dbt_project.yml`, `profiles.yml` and `macros/` (`window_filter`, `clean`, `matches`, `record_json`, `reject_key`, `unique_combination`, and `calendar_days(start, end)` for a date dimension; never name a macro `date_spine`, which dbt ships) are there for the layer's first mart; a mart added later copies them from it.
+Write `models/sources.yml` over the silver tables and, in `models/gold/`, one model per table with its name, `{{ config(tags=['<cadence>']) }}` and its columns, filtering each source with `{{ window_filter('<its arrival column>') }}`, and `schema.yml` and `tests/` with the tests for keys, not-null foreign keys, accepted values, the `invariants` and the `reconcile` checks, which gate the write.
 Late data, updates and deletes are processed as `late_data` says; with `restate: true` a correction rewrites the affected published periods, else only later ones.
-Create each gold feature group with `get_or_create_feature_group` (Delta, offline, `statistics_config=False` so an insert from a Python job starts no Spark statistics job, the primary key from the grain, `event_time` on facts, `partition_key` as decided, `parents=` the silver feature groups it reads, a description with every metric's formula, a description per feature).
+Change the runner only when a requirement needs code it does not have, and say so in `decisions`.
 Write `marts/<mart>/README.md` with the tables, grain, metrics, owner and approver, as the standards say.
-Unit-test the models on sample rows (DuckDB) and run the tests.
+Unit-test the models on sample rows (DuckDB): in the layer's `tests/`, `sample.py` holds `DBT = "marts/<mart>"` and the rows, and the tables `conftest.py`'s `full` and `models` fixtures build from them are what the tests check.
+The Terminal has no dbt; run them, from the layer's directory, with `uv run --no-project --python 3.13 --with dbt-duckdb,pandas,pyarrow,pytest,pyyaml python -m pytest -q -p no:cacheprovider tests`.
 
 ### backfill
 
-Deploy the mart's jobs (`hops job deploy <slug>-<mart>-<cadence> marts/<mart>/run_mart.py --env dbt-pipeline --args "--mart <mart> --cadence <cadence>"`, uploading the dbt project with `hops files upload --overwrite`) and run each once without a window (`hops job run <job> --wait`), dimensions before facts.
+Deploy the mart's jobs (`bash deploy.sh <mart>`: it uploads the runner, `marts/` and `system.yaml` and deploys each job the mart lists) and run each once without a window (`hops job run <job> --wait`), dimensions before facts.
 Check each table: row count, no duplicate key at the grain, no null foreign key, and its parents (`hops fg lineage <name>`).
 Then the mart's verification (references/gold-marts.md, Verification): turn each `example_queries` question into SQL over the mart, run it (`hops trino query`), and compare the answer with the expected one in plain English; run each `reconcile` check against its reference.
 Record each check under the mart's `verification` in `system.yaml` as `{check, sql, expected, result, passed: true | false, at}`; ask the user when an expected answer is ambiguous or a mismatch may be a wrong expectation rather than a wrong mart.
@@ -88,7 +92,9 @@ Fix and rerun until the checks pass; record the counts and the reconciliation in
 
 ### schedule
 
-Schedule each job with catch-up (`hops job schedule <job> "<cron>" --start-time <end of the backfill> --catchup --max-catchup-runs <48 hourly, 14 daily, 4 weekly>`) and, with a receiver configured (`hops alert receiver list`), a failure alert (`hops alert job create <job> --receiver <receiver> --status failed --severity critical`).
+Schedule each job with catch-up (`hops job schedule <job> "<cron>" --start-time <when the backfill started> --catchup --max-catchup-runs <48 hourly, 14 daily, 4 weekly>`) and, with a receiver configured (`hops alert receiver list`), a failure alert (`hops alert job create <job> --receiver <receiver> --status failed --severity critical`).
+The start time is the time that job's backfill run started, not rounded: the first run is the first time the cron fires after it, for the cron interval that ends then, so rows that arrived during the backfill are in it.
+The command prints the next run, which with a start in the past is a missed window being replayed; record the first window, in the mart's `jobs`.
 Tag every gold feature group `analytics_table` with `{"layer": "gold", "lifecycle": "<layer.lifecycle>"}`.
 Apply `access` and `share`: share the feature groups with the projects named (`hops files share` of the feature store dataset, or ask how when the requirement names rows or columns rather than projects).
 
@@ -105,7 +111,7 @@ Record its `id` from `hops --json semantic show <layer>_<mart>` in the mart's `s
 
 Build the Superset dashboards the mart's `requirements.dashboards` describes, in the user's words; with it empty, set the phase `done` with the note "no dashboards asked for" and build nothing.
 Load **hops-superset**. For each dashboard: ask with `AskUserQuestion` only what the text leaves open (which metric a chart shows, a filter's default), then write `marts/<mart>/dashboards/<name>.py`, which creates the dashboard or updates it in place and prints its URL, with datasets over the mart's gold tables through Trino (a semantic project's metrics: references/gold-marts.md), charts for the questions it answers and filters on the mart's dimensions; run it, open each chart's data (`hops superset chart info`), and check it is not empty and agrees with the mart's verified numbers.
-Record each in the mart's `dashboards` as `{name, id, url, script, charts}`, and commit the scripts.
+Record each in the mart's `dashboards` as `{name, id, url, script, charts}`, `name` its title in Superset and `id` a number, and commit the scripts: the layer's delete removes a dashboard by its id while it still has that title.
 Set the mart's `applied` to its spec (`name`, `description`, `cadence`, `freshness_hours`, `requirements`), its `status: built`, and report its tables, jobs, schedule, checks and dashboards with their URLs, in a few lines.
 
 ## Changing a mart

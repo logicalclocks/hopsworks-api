@@ -44,6 +44,9 @@ _logger = logging.getLogger(__name__)
 
 MAX_ROWS = 100
 _PROXY_COOKIE = "proxy_session"
+# Hopsworks' error code when it mints no app proxy token for the caller: `hopsable_proxy_enabled` is false, which
+# stops a client with an API key, and on a backend before 5.3 a session too.
+_PROXY_TOKENS_OFF = "120012"
 _SSE_DATA = "data:"
 _SSE_DONE = "[DONE]"
 # A cached token is minted again this long before the backend's expiry.
@@ -64,6 +67,10 @@ _DOCUMENTS_PATH = "api/documents"
 _ITEMS_PATH = "api/documents/items"
 # What a document is read as, the app's DOCUMENT_KINDS; other stands alone: such a document is only indexed for search.
 DOCUMENT_KINDS = ("glossary", "guide", "other")
+# What was extracted from a document, which a deletion of its file takes or leaves.
+DOCUMENT_EXTRACTED = ("passages", "statements")
+# The app's MAX_REMOVE: the documents one deletion names at most.
+DOCUMENTS_DELETE_LIMIT = 200
 _TERMS_BULK_PATH = "api/terms/bulk"
 # The most Terms the app certifies or removes in one write.
 TERMS_BULK_LIMIT = 200
@@ -109,7 +116,7 @@ def _proxy_token(app_name: str) -> str:
     """A proxy token for the app, reused until shortly before it expires.
 
     Raises:
-        hopsworks.client.exceptions.RestAPIError: The app does not exist, the caller is not a Data owner or Data scientist of the project, or the cluster has `hopsable_proxy_enabled` off.
+        hopsworks.client.exceptions.RestAPIError: The app does not exist, the caller is not a Data owner or Data scientist of the project, or the cluster has `hopsable_proxy_enabled` off and the caller holds an API key.
     """
     _client = client._get_instance()
     minted_for_client = _tokens.setdefault(_client, {})
@@ -449,7 +456,7 @@ def _metrics(app_name: str) -> dict[str, Any]:
 def _checkpoint(app_name: str) -> dict[str, Any]:
     """The accepted checkpoint of the ontology graph the app serves, and where it is read with Cypher.
 
-    A member who cannot mint the proxy token, an Observer, gets the newest checkpoint in the project's copy instead, which catches up with the accepted one when a job ends.
+    A member who cannot mint the proxy token, an Observer or a client the cluster mints none for, gets the newest checkpoint in the project's copy instead, which catches up with the accepted one when a job ends.
 
     Returns:
         `checkpoint_id`, `generation` (the one the app serves), `head_generation` (the newest the history accepted, ahead of `generation` while the app installs it), `published_at`, `graph_model`, `owner_path` (the checkpoint's directory in the graph store, which only the owner, in whose home the system is, can read) and `project_copy` (the directory of the project's copies of the graph, which every member reads: the newest `checkpoint-<generation>-<id>` in it).
@@ -463,7 +470,8 @@ def _checkpoint(app_name: str) -> dict[str, Any]:
         graph = _get(app_name, _GRAPH_PATH)
     except RestAPIError as exc:
         status = getattr(exc.response, "status_code", None)
-        if not (_minting(exc) and status == RestAPIError.STATUS_CODE_FORBIDDEN):
+        forbidden = _minting(exc) and status == RestAPIError.STATUS_CODE_FORBIDDEN
+        if not (forbidden or _tokens_off(exc)):
             raise
         return _project_copy(app_name)
     if not graph.get("published") or "generation" not in graph:
@@ -528,7 +536,8 @@ def _documents(app_name: str) -> list[dict[str, Any]]:
 
     Returns:
         One dict per document: `id`, `path`, `name`, `kinds` (an owner's, `kinds_set_by` names who, or its `documents` entry's), `status` (`read` or `failed` with `error`), `format`, `pages`, `pages_with_text`, `pages_scanned`, `pages_skipped`, `pages_failed`, `passages`, `read_at` (each None when the documents feature group cannot be read or the documents job has not read it), `scan_requested`, `scan_requested_by`, `scan_requested_at`, `items`, its statements counted by state, `rejected` only for a member who may certify, `state`, `extracted_at`, `extraction_version` and `link`.
-        `state` is `indexed`, `pending` while a glossary or guide waits for its statements to be extracted, `failed`, or `removing` when the next documents run takes it out; None when the documents feature group cannot be read.
+        `state` is `indexed`, `pending` while a glossary or guide waits for its statements to be extracted, `failed`, `removing` when the next documents run takes it out, `deleting` when the next run deletes its file, or `deleted`; None when the documents feature group cannot be read.
+        A document whose file was asked to be deleted has `delete_requested_by`, `delete_requested_at`, `file_deleted_at` once the job deleted it, and `kept`, what was extracted from it that stays (`passages`, `statements`); it is listed for as long as something of it stays.
         `link` is the file's address in the Hopsworks file browser, relative to the Hopsworks host, `/p/<project id>/settings/fb/path/<folder>?file=<name>`; None when the app cannot read the project id.
 
     Raises:
@@ -561,14 +570,19 @@ def _document_items(
     return _get(app_name, _ITEMS_PATH, params)["data"]
 
 
-def _document(app_name: str, name: str) -> dict[str, Any]:
+def _document(
+    app_name: str, name: str, listed: list[dict[str, Any]] | None = None
+) -> dict[str, Any]:
     """The document `name` names: its id, its project-relative path, or its file name when one document has it, as `_documents` lists it.
+
+    `listed` is that listing when the caller already has it, as when it names several documents.
 
     Raises:
         ValueError: No document, or more than one, has that name.
         hopsworks.client.exceptions.RestAPIError: The app or its proxy refused the listing.
     """
-    listed = _documents(app_name)
+    if listed is None:
+        listed = _documents(app_name)
     for key in ("id", "path"):
         found = [d for d in listed if d.get(key) == name.strip("/")]
         if found:
@@ -629,6 +643,40 @@ def _decide_item(
     """
     path = f"{_ITEMS_PATH}/{quote(kind, safe='')}/{quote(item_id, safe='')}/{decision}"
     return _post(app_name, path)["data"]
+
+
+def _delete_documents(
+    app_name: str,
+    document_ids: list[str],
+    extracted: Iterable[str] = (),
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Ask for the files of up to `DOCUMENTS_DELETE_LIMIT` documents to be deleted from the project, which the documents job does on its next run, started now.
+
+    `extracted` names what was extracted from them that goes with the files: `passages`, their passages in the passages feature group and the vector index with their page counts, and `statements`, what they state in the ontology graph.
+    What it leaves out stays in the system without the file, and a later call can take it too.
+    A certified statement stays in the graph without its source, and a statement other documents state too stays with a source fewer.
+    Only the system's owner, as whom the job deletes the files, may ask, and only while a Data owner of the project.
+
+    Returns:
+        `data` and `job`.
+        `data` has `dry_run`, `extracted`, `files`, each asked id with its `path`, whether it `deletes`, the `reason` when it does not and what is `kept` of it, and, with `dry_run`, `counts`: `files`, `passages`, `removed` (statements leaving the graph by kind), `statements`, `certified`, `shared` and `kept`.
+        `job` is the documents job the deletion started, None with `dry_run` or when no file deletes.
+
+    Raises:
+        hopsworks.client.exceptions.RestAPIError: The app refused: 403 for a member other than the system's owner and for an owner who is not a Data owner, 409 while `ontology.yaml` keeps changing, 422 above the limit or for another name in `extracted`, 423 while one of the system's jobs holds the ontology and a dry run counts statements.
+    """
+    return _request(
+        "POST",
+        app_name,
+        f"{_DOCUMENTS_PATH}/delete",
+        body={
+            "ids": document_ids,
+            "extracted": list(extracted),
+            "dry_run": dry_run,
+        },
+        timeout=_TERMS_BULK_TIMEOUT_S,
+    ).json()
 
 
 def _documents_refusal(exc: RestAPIError, app_name: str) -> str | None:
@@ -819,6 +867,11 @@ def _detail(response: Any) -> str:
 def _minting(exc: RestAPIError) -> bool:
     """Whether Hopsworks refused to mint the proxy token, before the app was asked anything."""
     return "/proxy-token" in str(getattr(exc, "url", ""))
+
+
+def _tokens_off(exc: RestAPIError) -> bool:
+    """Whether Hopsworks mints no proxy token for this kind of client: the cluster has them switched off (`hopsable_proxy_enabled`)."""
+    return _minting(exc) and str(getattr(exc, "error_code", "")) == _PROXY_TOKENS_OFF
 
 
 def _probe(app_name: str, path: str) -> Any:

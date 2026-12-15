@@ -301,7 +301,7 @@ def test_job_backfill_reads_a_timestamp_without_offset_as_utc(mock_project):
 def test_job_schedule(mock_project):
     api = mock.MagicMock()
     job = mock.MagicMock()
-    job.schedule.return_value = mock.MagicMock()
+    job.schedule.return_value = mock.MagicMock(next_execution_date_time=None)
     api.get_job.return_value = job
     mock_project.get_job_api.return_value = api
     result = CliRunner().invoke(cli, ["job", "schedule", "etl", "0 0 * * * ?"])
@@ -374,7 +374,7 @@ def test_job_logs_stdout(mock_project):
         fd.write("warn: something\n")
     api = mock.MagicMock()
     job = mock.MagicMock()
-    execution = mock.MagicMock()
+    execution = mock.MagicMock(state="FINISHED")
     execution.download_logs.return_value = (out, err)
     job.get_executions.return_value = [execution]
     api.get_job.return_value = job

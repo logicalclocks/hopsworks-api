@@ -1,0 +1,21 @@
+analytics:
+  target: hopsworks
+  outputs:
+    hopsworks:
+      type: trino
+      method: ldap
+      host: "{{ env_var('DBT_TRINO_HOST', 'localhost') }}"
+      port: "{{ env_var('DBT_TRINO_PORT', '8443') | int }}"
+      user: "{{ env_var('DBT_TRINO_USER', 'none') }}"
+      password: "{{ env_var('DBT_TRINO_PASSWORD', 'none') }}"
+      database: delta
+      schema: "{{ env_var('DBT_TRINO_SCHEMA', 'none') }}"
+      cert: "{{ env_var('DBT_TRINO_CA', '') }}"
+      http_scheme: https
+      threads: 4
+    # Unit tests: the same models over sample rows in a local DuckDB file.
+    test:
+      type: duckdb
+      path: "{{ env_var('DBT_DUCKDB_PATH', 'test.duckdb') }}"
+      schema: main
+      threads: 1

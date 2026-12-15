@@ -73,9 +73,11 @@ if TYPE_CHECKING:  # pragma: no cover - for type checkers only
         TextContent,
         UrlContent,
     )
+    from .semantic import semantic_tools
     from .summarizers import (
         anthropic_summarizer,
         claude_agents_summarizer,
+        gateway_summarizer,
         hopsworks_summarizer,
         openai_summarizer,
         sentence_transformer_embedder,
@@ -113,10 +115,12 @@ _EXPORTS: dict[str, str] = {
     "memory_from_env": "memory_config",
     "load_sentence_transformer": "embeddings",
     "register_sentence_transformer": "embeddings",
+    "semantic_tools": "semantic",
     "anthropic_summarizer": "summarizers",
     "claude_agents_summarizer": "summarizers",
     "openai_summarizer": "summarizers",
     "hopsworks_summarizer": "summarizers",
+    "gateway_summarizer": "summarizers",
     "sentence_transformer_embedder": "summarizers",
     "HopsworksVectorStore": "vectorstore",
     "vector_store_for": "vectorstore",

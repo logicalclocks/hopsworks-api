@@ -13,8 +13,12 @@ teleport flow calls; the click commands are the user-facing surface.
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
+
 import click
 from hopsworks.cli import output, session
+from hopsworks_common.client.exceptions import RestAPIError
 from hopsworks_common.core import git_provider_api
 
 
@@ -135,6 +139,61 @@ def register_provider(provider: str, username: str, token: str, host: str):
     )
 
 
+# A scope a credential saved for the whole account must not carry: every project, job and terminal of the user acts with it.
+_REFUSED_SCOPE = "delete_repo"
+
+
+def account_wide_refusal(scopes: set[str] | None) -> str | None:
+    """Why a GitHub token with `scopes` is not saved, unasked, as the account's provider, which every project, job and terminal of the user acts with.
+
+    The one rule for every login that is saved automatically: `hops git provider login`, and the GitHub CLI's login that `hops semantic init --repo new` registers.
+    A token the user saves themself, in Account settings or with `hops git provider set`, is their choice and is not checked.
+
+    Args:
+        scopes: The OAuth scopes GitHub lists for the token, None when it lists none.
+
+    Returns:
+        The reason, None for a token that may be saved.
+    """
+    if scopes is None:
+        return (
+            "GitHub does not list what the token may do (a fine-grained token), "
+            "so that it cannot delete repositories is not verified"
+        )
+    if _REFUSED_SCOPE in scopes:
+        return f"the token can delete repositories ({_REFUSED_SCOPE})"
+    return None
+
+
+def register_provider_if_absent(username: str, token: str, host: str) -> bool:
+    """Save a GitHub token as the account's provider for a host unless the account has one, and never replace one.
+
+    The backend decides, so a provider saved meanwhile in Account settings or from another project is kept.
+
+    Args:
+        username: The account the token belongs to.
+        token: The token.
+        host: The GitHub host the token is for.
+
+    Returns:
+        False when the account already had a provider for the host, which is left as it is.
+    """
+    from hopsworks_common.client.exceptions import RestAPIError
+
+    # A backend from before `createOnly` replaces the credential: read first, which leaves it the time of one request.
+    if find_provider("GitHub", host) is not None:
+        return False
+    try:
+        git_provider_api.GitProviderApi()._set_provider(
+            "GitHub", username, token, host, create_only=True
+        )
+    except RestAPIError as exc:
+        if getattr(exc.response, "status_code", None) == 409:
+            return False
+        raise
+    return True
+
+
 @click.group("git")
 def git_group() -> None:
     """Git provider credentials Hopsworks holds for your account."""
@@ -253,6 +312,173 @@ def set_cmd(
     output.success("✓ Registered %s token for %s (username %s)", label, host, username)
 
 
+# What a GitHub login saved for the whole account may do beyond `gh`'s own minimum: push workflow files, as the account's device login asks.
+_ACCOUNT_LOGIN_SCOPES = "workflow"
+
+
+def _gh_config_dir() -> Path:
+    """Where `gh` keeps its configuration, as `gh` itself resolves it."""
+    for var, sub in (("GH_CONFIG_DIR", ""), ("XDG_CONFIG_HOME", "gh")):
+        if os.environ.get(var):
+            return Path(os.environ[var]) / sub
+    if os.name == "nt" and os.environ.get("APPDATA"):
+        return Path(os.environ["APPDATA"]) / "GitHub CLI"
+    return Path.home() / ".config" / "gh"
+
+
+def _keyring_login(host: str) -> bool:
+    """Whether `gh` has a login for `host` that only the system keyring holds.
+
+    A second `gh auth login` for the host clears the host's keyring entry, even one made with another configuration directory, so such a login would be lost.
+    A login `gh` keeps in its `hosts.yml` is not in the keyring, and is safe.
+    When `gh` reports a login and the file cannot be read, it is taken to be in the keyring.
+    """
+    import subprocess
+
+    from hopsworks.cli import github_host
+
+    env = {k: v for k, v in os.environ.items() if k not in github_host.GH_TOKEN_VARS}
+    try:
+        own = subprocess.run(
+            ["gh", "auth", "token", "--hostname", host],
+            env=env,
+            check=False,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+        )
+    except OSError:
+        return False
+    token = own.stdout.strip()
+    if own.returncode != 0 or not token:
+        return False
+    try:
+        return token not in (_gh_config_dir() / "hosts.yml").read_text(
+            encoding="utf-8", errors="replace"
+        )
+    except OSError:
+        return True
+
+
+def _device_login(host: str) -> str:
+    """Log in to GitHub with a browser, as `gh` does, and return the token, without touching the login `gh` has of its own.
+
+    `gh` runs with a configuration directory of its own that is removed afterwards, and keeps the token in it, not in the system keyring.
+    It still clears the keyring entry of the host when it logs in, so no login is made while `gh`'s own login for the host is one only the keyring holds.
+
+    Raises:
+        click.ClickException: When the login would cost `gh` its own, `gh` cannot be run, or the login does not complete.
+    """
+    import subprocess
+    import tempfile
+
+    from hopsworks.cli import github_host
+
+    if _keyring_login(host):
+        raise click.ClickException(
+            f"The GitHub CLI keeps its login for {host} in the system keyring, and a second "
+            "login here would remove it, so none is made. Save a token as your account's "
+            "provider with `hops git provider set`, or under Account settings > Git providers."
+        )
+    with tempfile.TemporaryDirectory() as config:
+        env = {
+            k: v for k, v in os.environ.items() if k not in github_host.GH_TOKEN_VARS
+        }
+        env["GH_CONFIG_DIR"] = config
+        # Every question is answered: gh prints the one-time code and the device page, and waits.
+        env["GH_PROMPT_DISABLED"] = "1"
+        try:
+            done = subprocess.run(
+                [
+                    "gh",
+                    "auth",
+                    "login",
+                    "--hostname",
+                    host,
+                    "--web",
+                    "--insecure-storage",
+                    "--scopes",
+                    _ACCOUNT_LOGIN_SCOPES,
+                ],
+                env=env,
+                check=False,
+            )
+            token = (
+                subprocess.run(
+                    ["gh", "auth", "token", "--hostname", host],
+                    env=env,
+                    check=False,
+                    capture_output=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                if done.returncode == 0
+                else None
+            )
+        except OSError as exc:
+            raise click.ClickException(
+                "The GitHub CLI (`gh`) could not be run to log in."
+            ) from exc
+    if token is None or token.returncode != 0 or not token.stdout.strip():
+        raise click.ClickException(
+            f"The GitHub login for {host} did not complete: nothing is saved."
+        )
+    return token.stdout.strip()
+
+
+@provider_group.command("login")
+@click.option(
+    "--host",
+    help="GitHub host (default: the cluster's GitHub host).",
+)
+@click.pass_context
+def login_cmd(ctx: click.Context, host: str | None) -> None:
+    """Log in to GitHub with a browser and save the login as your account's GitHub provider.
+
+    The saved login is used by every project, job and terminal of your account, as a token saved under Account settings > Git providers is.
+    A provider already registered for the host is left alone: nothing is logged in or saved.
+    The login is made for the account alone, without the right to delete repositories: the GitHub CLI's own login (`gh auth login`, `github-login`) is neither used nor changed.
+
+    Args:
+        ctx: Click context.
+        host: The GitHub host, defaulting to the cluster's.
+    """
+    from hopsworks.cli import github_host
+
+    host = (host or cluster_host("GitHub")).strip().lower()
+    session.get_project(ctx)
+    existing = find_provider("GitHub", host)
+    if existing:
+        output.info(
+            "GitHub token for %s is already registered (username %s): left as it is.",
+            host,
+            existing.username,
+        )
+        return
+    output.info(
+        "The login is saved as your Hopsworks account's GitHub provider for %s: "
+        "every project, job and terminal of yours uses it.",
+        host,
+    )
+    token = _device_login(host)
+    state, username, scopes = github_host.token_check(host, token)
+    if state != "ok":
+        raise click.ClickException(
+            f"{host} did not say whose the new GitHub login is: nothing is saved."
+        )
+    refusal = account_wide_refusal(scopes)
+    if refusal:
+        raise click.ClickException(f"The GitHub login is not saved: {refusal}.")
+    if not register_provider_if_absent(username, token, host):
+        output.info(
+            "A GitHub token for %s was registered meanwhile: it is left as it is, and the new login is not saved.",
+            host,
+        )
+        return
+    output.success("✓ Saved the GitHub login for %s (username %s)", host, username)
+
+
 @provider_group.command("delete")
 @click.option("--provider", default="github", show_default=True)
 @click.option(
@@ -271,10 +497,35 @@ def delete_cmd(ctx: click.Context, provider: str, host: str | None) -> None:
     label = canonical_provider(provider)
     host = (host or cluster_host(label)).strip()
     session.get_project(ctx)
-    if not find_provider(label, host):
-        raise click.ClickException(f"No {label} token registered for {host}.")
-    git_provider_api.GitProviderApi()._delete_provider(label, host)
+    found = find_provider(label, host)
+    # Also when none is listed: the listing leaves out a credential the backend cannot read, or holds half of, which still stands in the way of a login, and the removal is the same request whether or not anything is stored.
+    # Under the host as it is registered: a backend that names the secrets after it may tell its case apart.
+    try:
+        git_provider_api.GitProviderApi()._delete_provider(
+            label, (found.host if found else None) or host
+        )
+    except RestAPIError as exc:
+        # A backend from before the removal of a whole credential says so when there is nothing to remove.
+        if found or getattr(exc.response, "status_code", None) != 404:
+            raise
+        raise click.ClickException(f"No {label} token registered for {host}.") from exc
+    if find_provider(label, host):
+        raise click.ClickException(
+            f"The {label} token for {host} is still registered: remove it under Account "
+            "settings > Git providers."
+        )
     if output.JSON_MODE:
-        output.print_json({"provider": label, "host": host, "deleted": True})
+        output.print_json(
+            {"provider": label, "host": host, "deleted": True}
+            if found
+            else {"provider": label, "host": host, "deleted": True, "listed": False}
+        )
+        return
+    if not found:
+        output.success(
+            "✓ No %s token was listed for %s; anything stored for it is removed",
+            label,
+            host,
+        )
         return
     output.success("✓ Removed the %s token for %s", label, host)
