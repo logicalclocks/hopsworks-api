@@ -13,6 +13,7 @@
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
 #
+import decimal
 import json
 from datetime import datetime
 
@@ -392,6 +393,37 @@ class TestEntityKeysByJoin:
         assert server._entry_value(entry, "id", right) == 0
         assert server._ronsql_feature_type(left, "id") == "string"
         assert server._ronsql_feature_type(right, "id") == "bigint"
+
+    def test_an_unselected_key_does_not_take_another_groups_type(self):
+        server = self._server()
+        server._features = [_Feature("id", "bigint")]
+        right = make_statement(prepared_statement_index=1, prefix="right_")
+
+        assert server._ronsql_feature_type(right, "id") is None
+
+    def test_placeholders_follow_renamed_composite_keys(self):
+        # right.stamp joins left.id and right.id joins left.stamp
+        server = make_server()
+        server._serving_keys = [_Key("stamp", "id", 1), _Key("id", "stamp", 1)]
+        server._features = [
+            _Feature("r_stamp", "bigint"),
+            _Feature("r_id", "timestamp"),
+        ]
+        statement = make_statement(
+            prepared_statement_index=1,
+            prefix="r_",
+            prepared_statement_parameters=[
+                {"name": "stamp", "index": 1},
+                {"name": "id", "index": 2},
+            ],
+            query_ronsql="SELECT `a` FROM `t_1` WHERE `stamp` = ? AND `id` = ?;",
+        )
+
+        query = server._substitute_ronsql_template(
+            statement, server._ronsql_placeholder_entry(statement)
+        )
+
+        assert "`stamp` = 0 AND `id` = '" in query
 
     def test_a_statement_whose_key_is_absent_is_skipped(self):
         server = make_server()
@@ -1473,6 +1505,32 @@ class TestBatchAggregateGrouping:
 
         assert "IN (1)" in calls[0]
         assert results == [{"amount_sum": 10.0}, {"amount_sum": 10.0}]
+
+    @pytest.mark.parametrize(
+        ("type_", "requested", "returned"),
+        [
+            ("decimal(10,2)", "1.00", 1),
+            ("decimal(10,2)", decimal.Decimal("1.00"), 1.0),
+            ("double", -0.0, 0.0),
+            (
+                "timestamp",
+                datetime(2026, 1, 1, 0, 0, 0, 5000),
+                "2026-01-01 00:00:00.005",
+            ),
+            ("boolean", True, 1),
+        ],
+    )
+    def test_a_row_matches_its_request_in_any_spelling(
+        self, monkeypatch, type_, requested, returned
+    ):
+        rows = [{"user_id": returned, "amount_sum": 10.0}]
+        server, _ = self.make_grouping_server(monkeypatch, rows)
+        server._features = [_Feature("user_id", type_)]
+        results = [{}]
+
+        server._overlay_batch_aggregates(results, [{"user_id": requested}])
+
+        assert results == [{"amount_sum": 10.0}]
 
     def test_an_empty_window_counts_zero_over_a_null_base_value(self, monkeypatch):
         # with allow_missing the point read returns the aggregate's name with None

@@ -104,14 +104,14 @@ def _utc_naive(value: Any) -> Any:
     return value
 
 
-async def _gather_or_cancel(*awaitables) -> list[Any]:
-    """`asyncio.gather` that leaves nothing running when one of the reads fails.
+async def _gather_or_cancel(*coroutines, timeout: float | None = None) -> list[Any]:
+    """`asyncio.gather` that leaves nothing running when one of the reads fails or the timeout passes.
 
     The task thread retries a read that lost its connection, and the siblings of the failed attempt would hold the pool's connections against it.
     """
-    tasks = [asyncio.ensure_future(awaitable) for awaitable in awaitables]
+    tasks = [asyncio.ensure_future(coroutine) for coroutine in coroutines]
     try:
-        return await asyncio.gather(*tasks)
+        return await asyncio.wait_for(asyncio.gather(*tasks), timeout=timeout)
     except BaseException:
         for task in tasks:
             task.cancel()
@@ -1349,17 +1349,15 @@ class OnlineStoreSqlClient:
         )
         results: list[Any] = []
         for start in range(0, len(binds_list), self._COLLECT_SCAN_CHUNK):
-            tasks = [
-                asyncio.create_task(
-                    self._query_async_sql(statement, binds, connection_pool),
-                    name="query_collect_scan_" + str(start + i),
-                )
-                for i, binds in enumerate(
-                    binds_list[start : start + self._COLLECT_SCAN_CHUNK]
-                )
-            ]
+            wave = binds_list[start : start + self._COLLECT_SCAN_CHUNK]
             results.extend(
-                await asyncio.wait_for(_gather_or_cancel(*tasks), timeout=timeout)
+                await _gather_or_cancel(
+                    *(
+                        self._query_async_sql(statement, binds, connection_pool)
+                        for binds in wave
+                    ),
+                    timeout=timeout,
+                )
             )
         return results
 

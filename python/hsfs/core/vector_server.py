@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import concurrent.futures
+import contextlib
 import decimal
 import itertools
 import logging
@@ -2385,13 +2386,14 @@ class VectorServer:
             # concurrent chain fetches of one statement may reclassify it together;
             # register it once, before it leaves the accepted list, so that a concurrent
             # read always finds it in one of the two
-            rejected = getattr(self, "_ronsql_rejected", [])
-            if not any(s is statement for s in rejected):
-                self._ronsql_rejected = [*rejected, statement]
-            if hasattr(self, "_ronsql_statements"):
-                self._ronsql_statements = [
-                    s for s in self._ronsql_statements if s is not statement
-                ]
+            with VectorServer._RONSQL_STATEMENTS_LOCK:
+                rejected = getattr(self, "_ronsql_rejected", [])
+                if not any(s is statement for s in rejected):
+                    self._ronsql_rejected = [*rejected, statement]
+                if hasattr(self, "_ronsql_statements"):
+                    self._ronsql_statements = [
+                        s for s in self._ronsql_statements if s is not statement
+                    ]
             return None
 
     # Guidance raised once the REST server has proven it cannot serve collect
@@ -2949,14 +2951,18 @@ class VectorServer:
                 continue
             key_name = statement.prepared_statement_parameters[0].name
             feature_type = self._ronsql_feature_type(statement, key_name)
-            # By literal rather than by value: 1 and "1" are the same BIGINT key.
-            indices_by_literal: dict[str, list[int]] = {}
+            indices_by_key: dict[Any, list[int]] = {}
+            literals: list[str] = []
             for idx, entry in enumerate(entries):
                 value = self._entry_value(entry, key_name, statement)
                 if value is None:
                     continue
-                literal = self._ronsql_literal(value, feature_type)
-                indices_by_literal.setdefault(literal, []).append(idx)
+                indices = indices_by_key.setdefault(
+                    self._entity_key(value, feature_type), []
+                )
+                if not indices:
+                    literals.append(self._ronsql_literal(value, feature_type))
+                indices.append(idx)
             snowflake = bool(getattr(statement, "snowflake_template", None))
             context = {
                 "statement": statement,
@@ -2964,7 +2970,7 @@ class VectorServer:
                 "snowflake": snowflake,
                 "prefix": "" if snowflake else (statement.prefix or ""),
                 "feature_type": feature_type,
-                "indices_by_literal": indices_by_literal,
+                "indices_by_key": indices_by_key,
                 "rows": [],
                 "refused": False,
             }
@@ -2975,7 +2981,7 @@ class VectorServer:
                 else [statement.query_ronsql]
             )
             for template in templates:
-                for chunk in self._chunk_ronsql_literals(list(indices_by_literal)):
+                for chunk in self._chunk_ronsql_literals(literals):
                     tasks.append((context, template, chunk))
         return contexts, tasks
 
@@ -3025,14 +3031,18 @@ class VectorServer:
             statement = context["statement"]
             key_name = context["key_name"]
             prefix = context["prefix"]
-            indices_by_literal = context["indices_by_literal"]
-            keyed = {idx for indices in indices_by_literal.values() for idx in indices}
+            indices_by_key = context["indices_by_key"]
+            keyed = {idx for indices in indices_by_key.values() for idx in indices}
             row_hits: set[int] = set()
             for row in context["rows"]:
-                literal = self._ronsql_literal(
-                    row.get(key_name), context["feature_type"]
+                row_value = row.get(key_name)
+                indices = indices_by_key.get(
+                    self._entity_key(row_value, context["feature_type"])
                 )
-                for idx in indices_by_literal.get(literal, []):
+                if indices is None:
+                    # a key of unknown type, given as a string
+                    indices = indices_by_key.get(str(row_value), [])
+                for idx in indices:
                     row_hits.add(idx)
                     results[idx].update(
                         {
@@ -3187,18 +3197,22 @@ class VectorServer:
         Feature groups can share a primary-key name, so the name alone does not say which field of the entry holds the key.
         The serving key of the statement's join does; the name itself is the fallback, as in the SQL client.
         """
+        sk = self._statement_serving_key(statement, name)
+        if sk is not None and sk.required_serving_key in entry:
+            return entry[sk.required_serving_key]
+        return entry.get(name)
+
+    def _statement_serving_key(self, statement, name: str) -> sk_mod.ServingKey | None:
+        """The serving key that binds the statement's parameter `name`, or None when the view has none for it."""
         index = getattr(statement, "prepared_statement_index", None)
-        aliases = [sk for sk in self._serving_keys if sk.feature_name == name]
-        own = [sk for sk in aliases if index is not None and sk.join_index == index]
-        for sk in own:
-            if sk.required_serving_key in entry:
-                return entry[sk.required_serving_key]
-        if name in entry:
-            return entry[name]
-        for sk in [] if own else aliases:
-            if sk.required_serving_key in entry:
-                return entry[sk.required_serving_key]
-        return None
+        return next(
+            (
+                sk
+                for sk in self._serving_keys
+                if sk.feature_name == name and index in (None, sk.join_index)
+            ),
+            None,
+        )
 
     def _has_entity_keys(self, statement, entry: dict[str, Any]) -> bool:
         """Whether the entry carries the statement's entity key.
@@ -3216,6 +3230,9 @@ class VectorServer:
         The point read returns the helpers of the feature groups it serves; logging and on-demand transformations read those of a nested feature group from its overlay.
         """
         return bool(getattr(self, "_inference_helper_col_name", None))
+
+    # Guards the accepted and rejected statement lists of every server; held for the swap only.
+    _RONSQL_STATEMENTS_LOCK = threading.Lock()
 
     def _get_ronsql_statements(self) -> list[Any]:
         """Fetch and cache the feature view's single-entity statements carrying RonSQL templates.
@@ -3247,9 +3264,12 @@ class VectorServer:
                 ],
                 rejected,
             )
-            # The accepted list is what marks the fetch as done, so it is published last: a concurrent read must not find it without the statements the overlay has to serve another way.
-            self._ronsql_rejected = rejected
-            self._ronsql_statements = accepted
+            with VectorServer._RONSQL_STATEMENTS_LOCK:
+                # A concurrent first read can have published already, and reclassified since.
+                if not hasattr(self, "_ronsql_statements"):
+                    # The accepted list is what marks the fetch as done, so it is published last: a concurrent read must not find it without the statements the overlay has to serve another way.
+                    self._ronsql_rejected = rejected
+                    self._ronsql_statements = accepted
         return self._ronsql_statements
 
     def _get_ronsql_batch_statements(self) -> list[Any]:
@@ -3488,7 +3508,11 @@ class VectorServer:
     def _ronsql_placeholder_entry(self, statement) -> dict[str, Any]:
         """Type-appropriate placeholder entity-key values for template validation."""
         return {
-            param.name: self._ronsql_placeholder_value(
+            (
+                sk.required_serving_key
+                if (sk := self._statement_serving_key(statement, param.name))
+                else param.name
+            ): self._ronsql_placeholder_value(
                 self._ronsql_feature_type(statement, param.name)
             )
             for param in statement.prepared_statement_parameters
@@ -3510,9 +3534,18 @@ class VectorServer:
 
     def _ronsql_feature_type(self, statement, feature_name: str) -> str | None:
         """The feature-view schema type of a serving-key column, if known."""
-        types = {f.name: f.type for f in getattr(self, "_features", None) or []}
         prefixed = (getattr(statement, "prefix", None) or "") + feature_name
-        return types.get(prefixed, types.get(feature_name))
+        # The view does not have to select the key, and a feature of the same bare name can belong to another feature group.
+        sk = self._statement_serving_key(statement, feature_name)
+        own = getattr(getattr(sk, "feature_group", None), "features", None) or []
+        for name, features in (
+            (feature_name, own),
+            (prefixed, getattr(self, "_features", None) or []),
+        ):
+            for feature in features:
+                if feature.name == name and feature.type:
+                    return feature.type
+        return None
 
     @staticmethod
     def _sort_collect_rows(
@@ -3884,6 +3917,24 @@ class VectorServer:
         raise exceptions.FeatureStoreException(
             f"Unsupported entity-key type for RonSQL: {type(value).__name__}."
         )
+
+    @classmethod
+    def _entity_key(cls, value: Any, feature_type: str | None) -> Any:
+        """The value that a request and a returned row share when they name the same entity.
+
+        Both come in several spellings: 1 and "1" for a BIGINT, 1.00 and 1 for a DECIMAL, a datetime and its wire string for a TIMESTAMP.
+        """
+        value = cls._coerce_for_feature_type(value, feature_type)
+        base_type = (feature_type or "").split("(")[0].strip().lower()
+        if isinstance(value, str) and base_type in ("timestamp", "datetime", "date"):
+            with contextlib.suppress(ValueError):
+                value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if isinstance(value, datetime):
+            if value.tzinfo is not None:
+                value = value.astimezone(timezone.utc).replace(tzinfo=None)
+        elif isinstance(value, date):
+            value = datetime(value.year, value.month, value.day)
+        return value
 
     @staticmethod
     def _coerce_for_feature_type(value: Any, feature_type: str | None) -> Any:

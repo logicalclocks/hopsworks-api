@@ -641,30 +641,31 @@ class TestBatchCollectDirectScans:
 
 
 class TestFailedBatchReads:
-    def test_no_scan_outlives_a_failed_batch(self):
-        # the task thread retries the batch, and a leftover scan would hold a connection
+    """The task thread retries a batch, and a leftover scan would hold a connection against it."""
+
+    @pytest.mark.parametrize(
+        ("query_timeout", "error"), [(120, ConnectionError), (0, TimeoutError)]
+    )
+    def test_no_scan_outlives_a_failed_batch(self, query_timeout, error):
         engine = make_engine()
-        engine._connection_options = None
-        running = set()
+        engine._connection_options = {"query_timeout": query_timeout}
 
         async def query(_statement, binds, _pool):
-            running.add(binds["user_id"])
-            try:
-                if binds["user_id"] == 0:
-                    raise ConnectionError("gone")
-                await asyncio.sleep(60)
-            finally:
-                running.discard(binds["user_id"])
+            if binds["user_id"] == 0:
+                raise ConnectionError("gone")
+            await asyncio.sleep(60)
 
         engine._query_async_sql = query
         binds = [{"user_id": i} for i in range(3)]
 
         async def run():
-            with pytest.raises(ConnectionError):
+            before = asyncio.all_tasks()
+            # asyncio's own TimeoutError before Python 3.11
+            with pytest.raises((error, asyncio.TimeoutError)):
                 await engine._execute_batch_reads(
                     {}, {}, {0: ("scan", binds), 1: ("scan", binds[1:])}, None
                 )
-            return set(running)
+            return asyncio.all_tasks() - before
 
         assert asyncio.run(run()) == set()
 
