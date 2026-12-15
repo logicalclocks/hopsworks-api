@@ -6,7 +6,7 @@
 // answer found and shows the passages it cites.
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { useAgentContext, useRenderTool } from "@copilotkit/react-core/v2";
+import { CopilotChatInput, useAgentContext, useRenderTool } from "@copilotkit/react-core/v2";
 import { HopsworksChat, mount } from "@hopsworks/agent-chat/react";
 import "./desk.css";
 
@@ -139,7 +139,9 @@ function CustomerBox() {
     setTyped(null);
   };
   return (
-    <label className="desk-customer">
+    // The composer moves a click anywhere in its bar to the question: a click in
+    // this box stays here.
+    <label className="desk-customer" onClick={(event) => event.stopPropagation()}>
       <span>Customer</span>
       <input
         list="desk-users"
@@ -183,6 +185,20 @@ function CustomerBox() {
     </label>
   );
 }
+
+// The start of the composer bar, before the question and Send: the customer box,
+// then CopilotKit's own add button, which this slot otherwise holds alone.
+function ComposerStart(props) {
+  return (
+    <>
+      <CustomerBox />
+      <CopilotChatInput.AddMenuButton {...props} />
+    </>
+  );
+}
+
+// CopilotKit's <CopilotChat /> props, which <HopsworksChat /> passes on as chatProps.
+const COMPOSER = { input: { addMenuButton: ComposerStart } };
 
 // Tells the agent which customer the question is about, as AG-UI context: the
 // agent reads it as `context["user_id"]`. Rendered only while one is picked.
@@ -410,12 +426,8 @@ function HelpDesk() {
     <div className="desk">
       <HopsworksChat
         apiBase="chat/"
-        headerEnd={
-          <>
-            <CustomerBox />
-            <EventsButton />
-          </>
-        }
+        headerEnd={<EventsButton />}
+        chatProps={COMPOSER}
         onLinkClick={(event, link) => {
           // A citation is a link to its document, labelled with the passage: a
           // plain click reads the passage beside the chat instead.

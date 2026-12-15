@@ -259,12 +259,7 @@ def system_list(ctx: click.Context, factory: str | None) -> None:
 
 
 @system_group.command("register")
-@click.argument(
-    "path",
-    required=False,
-    type=click.Path(exists=True, file_okay=False, path_type=Path),
-    default=".",
-)
+@click.argument("slug_or_dir", required=False, default=".")
 @click.option("--name", help="Display name; defaults to the directory name.")
 @click.option(
     "--factory",
@@ -272,16 +267,19 @@ def system_list(ctx: click.Context, factory: str | None) -> None:
 )
 @click.pass_context
 def system_register(
-    ctx: click.Context, path: Path, name: str | None, factory: str | None
+    ctx: click.Context, slug_or_dir: str, name: str | None, factory: str | None
 ) -> None:
-    """Register the system in PATH (default: the current directory), or refresh its entry.
+    """Register the system SLUG_OR_DIR (default: the current directory), or refresh its entry.
 
     Args:
         ctx: Click context.
-        path: The system's directory, the one holding its system.yaml.
+        slug_or_dir: The system's slug or directory, found as the lease commands find it: a build runs in the system's own directory and names it by slug.
         name: Display name.
         factory: The factory that built it.
     """
+    path = _system_path(slug_or_dir) or Path(slug_or_dir)
+    if not path.is_dir():
+        raise click.ClickException(f"no system {slug_or_dir!r} under {Path.cwd()}")
     entry = register(ctx, path, name, factory)
     output.success(f"Registered {entry.get('name')} at {entry.get('pathToCode')}")
 
@@ -762,6 +760,19 @@ def system_remove(ctx: click.Context, system: str) -> None:
     output.success(f"Removed {entry.get('name')} from the registry")
 
 
+def _matched(deleter: Any, asset: Any) -> tuple[list[str], list[str]]:
+    """The names a `*` job or environment asset matches now, for the plan, and a line for each match that is kept.
+
+    The plan names what a pattern deletes, so a project whose jobs or environments cannot be listed stops the delete before it starts.
+    """
+    try:
+        return deleter.matched(asset)
+    except Exception as exc:
+        raise click.ClickException(
+            f"Could not list what {asset} matches: {exc}. Nothing was deleted."
+        ) from exc
+
+
 def _authored(project: Any, planned: list) -> list[str]:
     """A line for each semantic project of the plan whose root holds definitions members wrote, which the delete takes with it."""
     from hopsworks.cli import teardown
@@ -895,6 +906,8 @@ def system_delete(
             deleter = teardown.Deleter(project, others)
             planned, kept = teardown.plan(doc, slug, others)
             notes = _authored(project, planned)
+            if any(a.kind == "data source" and not a.owned_by for a in planned):
+                notes.append("a data source is kept if other feature groups use it")
             if teardown.held_back(doc, slug, others):
                 waiting_on = teardown.unread(others)
             code_path = (entry.get("pathToCode") or "").rstrip("/")
@@ -914,7 +927,12 @@ def system_delete(
                         f"kept {asset}: it holds the registered system {holder}"
                     )
                     continue
-                steps.append((str(asset), lambda a=asset: deleter.delete(a)))
+                label = str(asset)
+                if asset.kind in ("job", "environment") and "*" in asset.name:
+                    names, unproven = _matched(deleter, asset)
+                    label += ": " + (", ".join(names) or "none found")
+                    kept += unproven
+                steps.append((label, lambda a=asset: deleter.delete(a)))
             if waiting_on:
                 kept.append(
                     "kept the repository, code directory and registry entry: "

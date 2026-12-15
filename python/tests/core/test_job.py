@@ -424,7 +424,9 @@ class TestJob:
 
     def test_run_python_app_waits_for_running(self, mocker, backend_fixtures):
         # Arrange — PYTHON_APP calls _wait_for_running, not _wait_until_finished
-        mocker.patch("hopsworks_common.client._get_instance")
+        mock_client = mocker.patch("hopsworks_common.client._get_instance")
+        mock_client.return_value._base_url = "https://myhost:443"
+        mock_client.return_value._replace_public_host.side_effect = lambda url: url
         mocker.patch("hopsworks_common.execution.Execution.get_url")
         mock_execution_api = mocker.patch(
             "hopsworks_common.core.execution_api.ExecutionApi",
@@ -547,6 +549,7 @@ class TestExecution:
         # Arrange
         mock_client = mocker.patch("hopsworks_common.client._get_instance")
         mock_client.return_value._base_url = "https://myhost:443"
+        mock_client.return_value._replace_public_host.side_effect = lambda url: url
 
         ex = execution.Execution(
             id=1,
@@ -655,6 +658,28 @@ class TestJobDescription:
         j.config = {"appPath": "other.py"}
 
         assert j.config == {"appPath": "other.py"}
+
+
+class TestJobDelete:
+    @pytest.mark.parametrize(("job_id", "query"), [(7, {"jobId": 7}), (None, None)])
+    def test_delete_asks_for_the_job_with_its_own_id(self, mocker, job_id, query):
+        # A job that took the name since this object was read has another id, and stays.
+        client = mocker.patch("hopsworks_common.client._get_instance").return_value
+        client._project_id = 119
+        j = job.Job(
+            id=job_id,
+            name="train",
+            creation_time=None,
+            config={},
+            job_type="PYTHON",
+            creator=None,
+        )
+
+        j.delete()
+
+        client._send_request.assert_called_once_with(
+            "DELETE", ["project", 119, "jobs", "train"], query_params=query
+        )
 
 
 class TestJobTags:

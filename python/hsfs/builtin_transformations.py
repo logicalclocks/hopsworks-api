@@ -34,6 +34,9 @@ feature_statistics = TransformationStatistics("feature")
 def min_max_scaler(
     feature: pd.Series, statistics: TransformationStatistics = feature_statistics
 ) -> pd.Series:
+    # Online, the feature is a single value: a missing one gives NaN, as it does offline.
+    if feature is None:
+        return float("nan")
     min_val = statistics.feature.min
     max_val = statistics.feature.max
     if pd.isna(min_val) or pd.isna(max_val) or max_val == min_val:
@@ -46,6 +49,9 @@ def min_max_scaler(
 def standard_scaler(
     feature: pd.Series, statistics: TransformationStatistics = feature_statistics
 ) -> pd.Series:
+    # Online, the feature is a single value: a missing one gives NaN, as it does offline.
+    if feature is None:
+        return float("nan")
     mean = statistics.feature.mean
     stddev = statistics.feature.std_dev
     if pd.isna(mean):

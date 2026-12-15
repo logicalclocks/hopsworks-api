@@ -23,6 +23,7 @@ import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
@@ -34,7 +35,8 @@ _logger = logging.getLogger("ingest_docs")
 # least MIN_CHARS unless the page ends first, and at most MAX_CHARS, a longer
 # paragraph being cut at sentence ends. Each keeps the 1-based `page` (a PDF
 # page; a page break in a Word or OpenDocument file or a form feed in text; 1
-# otherwise) and the 0-based `offset` of its first paragraph in that page.
+# otherwise) and the 0-based `offset` of its first paragraph in that page, with
+# the `part` of that paragraph it starts at when a long paragraph was cut.
 
 SUFFIXES = (".pdf", ".txt", ".md", ".docx", ".odt")
 MIN_CHARS = 400
@@ -49,11 +51,15 @@ class Chunk:
     page: int
     offset: int
     text: str
+    part: int = 0
 
     @property
     def chunk_id(self) -> str:
         """Stable across runs, so re-ingesting a document overwrites its rows."""
         key = f"{self.doc_name}\0{self.page}\0{self.offset}"
+        # The later parts of a long paragraph; a chunk starting at a paragraph keeps its id.
+        if self.part:
+            key += f"\0{self.part}"
         return hashlib.sha1(key.encode()).hexdigest()[:16]
 
 
@@ -155,20 +161,20 @@ def chunk_pages(doc_name: str, pages: list[list[str]]) -> list[Chunk]:
     """Cut each page's paragraphs into chunks, never across a page."""
     chunks = []
     for page_number, paragraphs in enumerate(pages, start=1):
-        text, first = "", 0
+        text, first, first_part = "", 0, 0
         for offset, paragraph in enumerate(paragraphs):
-            for part in _split_long(paragraph):
+            for number, part in enumerate(_split_long(paragraph)):
                 if text and len(text) + len(part) + 2 > MAX_CHARS:
-                    chunks.append(Chunk(doc_name, page_number, first, text))
+                    chunks.append(Chunk(doc_name, page_number, first, text, first_part))
                     text = ""
                 if not text:
-                    first = offset
+                    first, first_part = offset, number
                 text = f"{text}\n\n{part}" if text else part
                 if len(text) >= MIN_CHARS:
-                    chunks.append(Chunk(doc_name, page_number, first, text))
+                    chunks.append(Chunk(doc_name, page_number, first, text, first_part))
                     text = ""
         if text:
-            chunks.append(Chunk(doc_name, page_number, first, text))
+            chunks.append(Chunk(doc_name, page_number, first, text, first_part))
     return chunks
 
 
@@ -206,7 +212,10 @@ def load_model(project, name: str, version: int | None):
 
 def rows(project, chunks: list, docs_dir: str, encoder) -> pd.DataFrame:
     """One row per chunk; `url` is relative to the Hopsworks UI's origin."""
-    vectors = encoder.encode([c.text for c in chunks], batch_size=32, normalize_embeddings=True)
+    encoded = encoder.encode([c.text for c in chunks], batch_size=32, normalize_embeddings=True)
+    # float32, what an `array<float>` column holds: Python floats are read as `array<double>`,
+    # which a feature group declared with `array<float>` refuses.
+    vectors = np.asarray(encoded, dtype=np.float32)
     folder = f"/p/{project.id}/settings/fb/path/{docs_dir}"
     return pd.DataFrame(
         {
@@ -217,9 +226,29 @@ def rows(project, chunks: list, docs_dir: str, encoder) -> pd.DataFrame:
             "page": [c.page for c in chunks],
             "offset": [c.offset for c in chunks],
             "text": [c.text for c in chunks],
-            "embedding": [list(map(float, v)) for v in vectors],
+            "embedding": list(vectors),
         }
     )
+
+
+FEATURE_DESCRIPTIONS = {
+    "chunk_id": "Stable id of the chunk: document, page and paragraph offset",
+    "doc_name": "File name of the document",
+    "path": "HopsFS path of the document",
+    "url": "File-browser URL of the document's folder, relative to the UI origin",
+    "page": "1-based page of the chunk in the document",
+    "offset": "0-based paragraph of the chunk in its page",
+    "text": "The chunk's text, paragraphs of 400 to 1200 characters",
+    "embedding": "Normalized sentence embedding of the text (cosine)",
+}
+
+
+def describe(fg) -> None:
+    """Give every feature its description, once."""
+    for feature in fg.features:
+        text = FEATURE_DESCRIPTIONS.get(feature.name)
+        if text and not feature.description:
+            fg.update_feature_description(feature.name, text)
 
 
 def main() -> None:
@@ -263,7 +292,7 @@ def main() -> None:
     fg = fs.get_or_create_feature_group(
         args.fg,
         version=args.fg_version,
-        description=f"Help desk document chunks from {args.docs}, embedded with {model.name} v{model.version}",
+        description=f"helpdesk-example: help desk document chunks from {args.docs}, embedded with {model.name} v{model.version}",
         primary_key=["chunk_id"],
         online_enabled=True,
         embedding_index=embedding_index(encoder.get_sentence_embedding_dimension()),
@@ -271,6 +300,7 @@ def main() -> None:
     )
     if chunks:
         fg.insert(rows(project, chunks, args.docs, encoder), wait=True)
+        describe(fg)
 
     # Rows of documents removed from the directory, or chunks a document lost.
     current = {c.chunk_id for c in chunks}

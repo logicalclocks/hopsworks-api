@@ -9,12 +9,12 @@ Chain them as CTEs in one model per silver table, in the order below.
 ```sql
 with bronze as (
   select * from {{ source('bronze', 'crm_customers_1') }}
-  {% if var('start_time', none) %}
-  where {{ arrival }} >= from_iso8601_timestamp('{{ var("start_time") }}')
-    and {{ arrival }} < from_iso8601_timestamp('{{ var("end_time") }}')
-  {% endif %}
+  {{ window_filter('updated_at') }}
 )
 ```
+
+`window_filter` is in the layer's `dbt/macros/analytics.sql`: it reads `[start_time, end_time)`, the lookback included, and everything when the run has no window.
+Its second argument names a bronze partition column that holds `YYYY-MM-DD`, for Trino to prune on.
 
 ```python
 bronze = fs.get_feature_group("crm_customers", version=1).read()  # HOPS_START_TIME/HOPS_END_TIME applied

@@ -10,6 +10,7 @@ from unittest import mock
 
 import pytest
 from hopsworks_common.app import App
+from hopsworks_common.client.exceptions import JobExecutionException
 from hopsworks_common.core.app_api import AppApi
 
 from tests.cli.helpers import invoke
@@ -108,7 +109,7 @@ def test_url_of_an_idle_app_in_json_mode(apps, monkeypatch):
     assert json.loads(result.stdout) == {"url": "https://apps.invalid/dash"}
 
 
-def test_logs_report_a_failure_other_than_still_running(dash):
+def test_logs_report_a_request_failure(dash):
     dash.get_logs.side_effect = RuntimeError("permission denied")
     result = _invoke("logs", "dash")
     assert result.exit_code == 1
@@ -137,13 +138,16 @@ def test_logs_of_stdout_only_mark_an_empty_stream(dash):
     assert result.output == "=== stdout ===\n(empty)\n"
 
 
-def test_logs_of_a_running_app_in_json_mode_point_at_the_ui(apps):
-    apps.get_app.return_value = _app(state="RUNNING", serving=True)
+def test_logs_of_a_running_app_with_an_unreadable_pod_fail_in_json_mode(apps):
+    app = _app(state="RUNNING", serving=True)
+    app.get_logs.side_effect = JobExecutionException(
+        "Cannot read the logs of running app 'dash' from its pod: no."
+    )
+    apps.get_app.return_value = app
     result = _invoke("logs", "dash", "--json")
-    assert result.exit_code == 0, result.output
-    reply = json.loads(result.stdout)
-    assert reply["running"] is True
-    assert reply["url"] == "https://ui.invalid/apps/42"
+    assert result.exit_code == 1
+    assert "from its pod: no." in result.output
+    assert "https://ui.invalid/apps/42" in result.output
 
 
 # endregion
@@ -215,6 +219,38 @@ def test_create_forwards_git_auto_redeploy(apps):
     assert result.exit_code == 0, result.output
     assert apps.create_app.call_args.kwargs["git_auto_redeploy"] is True
     assert "ignoring" not in result.output
+
+
+def test_create_gives_the_app_a_model_of_the_llm_gateway(apps):
+    apps.create_app.return_value = _app()
+
+    picked = _invoke(
+        "create", "dash", "--path", "Resources/a.py", "--llm", "external:openai/gpt-5.4"
+    )
+
+    assert picked.exit_code == 0, picked.output
+    assert apps.create_app.call_args.kwargs["llm"] == {
+        "source": "EXTERNAL",
+        "id": "openai/gpt-5.4",
+    }
+
+
+@pytest.mark.parametrize("llm", [(), ("--llm", "default")])
+def test_create_without_a_pick_follows_the_project_default(apps, llm):
+    apps.create_app.return_value = _app()
+
+    result = _invoke("create", "dash", "--path", "Resources/a.py", *llm)
+
+    assert result.exit_code == 0, result.output
+    assert "llm" not in apps.create_app.call_args.kwargs
+
+
+def test_create_refuses_an_llm_it_cannot_read(apps):
+    result = _invoke("create", "dash", "--path", "Resources/a.py", "--llm", "gpt-5.4")
+
+    assert result.exit_code == 2
+    assert "SOURCE:ID" in result.output
+    apps.create_app.assert_not_called()
 
 
 def test_create_reports_a_failure(apps):

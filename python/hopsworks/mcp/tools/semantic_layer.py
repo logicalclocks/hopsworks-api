@@ -21,9 +21,6 @@ Tabular answers are CSV, cut at `MAX_RESPONSE_CHARS` characters, as dbt-mcp does
 
 from __future__ import annotations
 
-import csv
-import io
-import json
 from typing import TYPE_CHECKING, Any
 
 import hopsworks
@@ -43,58 +40,20 @@ from hopsworks_common.client.exceptions import (
     SemanticBuildException,
     SemanticLayerException,
 )
+from hopsworks_common.core.semantic_layer_text import (
+    _csv,
+    _dimension_values_csv,
+    _dimensions_csv,
+    _entities_csv,
+    _metrics_csv,
+    _query_csv,
+    _saved_queries_csv,
+)
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
-
     from fastmcp import FastMCP
     from hopsworks_common import semantic_layer
-
-
-MAX_RESPONSE_CHARS = 50_000
-
-
-def _cell(value: Any) -> Any:
-    if value is None:
-        return ""
-    if isinstance(value, (list, tuple)):
-        return " ".join(str(v) for v in value)
-    if isinstance(value, dict):
-        return json.dumps(value, default=str) if value else ""
-    return value
-
-
-def _cut_notice() -> str:
-    return (
-        f"... cut at {MAX_RESPONSE_CHARS} characters: "
-        "ask for fewer rows with a limit, filters or fewer group-bys.\n"
-    )
-
-
-def _capped(text: str) -> str:
-    """``text`` cut at the last line within MAX_RESPONSE_CHARS, then a line saying so, when it is longer."""
-    if len(text) <= MAX_RESPONSE_CHARS:
-        return text
-    cut = text.rfind("\n", 0, MAX_RESPONSE_CHARS) + 1
-    return text[:cut] + _cut_notice()
-
-
-def _csv(header: Sequence[str], rows: Iterable[Sequence[Any]]) -> str:
-    """CSV of the whole rows within MAX_RESPONSE_CHARS, then a line saying so when some were left out.
-
-    A quoted cell can hold newlines, so the cut falls between rows, never at a line inside one.
-    """
-    buffer = io.StringIO()
-    writer = csv.writer(buffer, lineterminator="\n")
-    writer.writerow(header)
-    for row in rows:
-        line = io.StringIO()
-        csv.writer(line, lineterminator="\n").writerow([_cell(value) for value in row])
-        if buffer.tell() + len(line.getvalue()) > MAX_RESPONSE_CHARS:
-            return buffer.getvalue() + _cut_notice()
-        buffer.write(line.getvalue())
-    return buffer.getvalue()
 
 
 def _semantic_project(name: str) -> semantic_layer.SemanticProject:
@@ -148,10 +107,8 @@ def _semantic_projects() -> list[SemanticProject]:
     return result
 
 
-def _query_csv(semantic_project: str, **kwargs: Any) -> str:
-    df = _semantic_project(semantic_project).query(dataframe_type="pandas", **kwargs)
-    rows = df.astype(object).where(df.notna(), None)
-    return _csv(list(df.columns), rows.itertuples(index=False, name=None))
+def _query(semantic_project: str, **kwargs: Any) -> str:
+    return _query_csv(_semantic_project(semantic_project), **kwargs)
 
 
 class SemanticLayerTools:
@@ -222,12 +179,8 @@ class SemanticLayerTools:
         """
         if ctx:
             await ctx.info(f"Listing the metrics of {semantic_project}...")
-        metrics = await run_sdk(
-            lambda: _semantic_project(semantic_project).list_metrics(tag=tag)
-        )
-        return _csv(
-            ["name", "type", "label", "description", "tags"],
-            [[m.name, m.type, m.label, m.description, m.tags] for m in metrics],
+        return await run_sdk(
+            lambda: _metrics_csv(_semantic_project(semantic_project), tag=tag)
         )
 
     async def list_saved_queries(
@@ -244,15 +197,8 @@ class SemanticLayerTools:
         """
         if ctx:
             await ctx.info(f"Listing the saved queries of {semantic_project}...")
-        saved_queries = await run_sdk(
-            lambda: _semantic_project(semantic_project).list_saved_queries()
-        )
-        return _csv(
-            ["name", "label", "description", "metrics", "group_by"],
-            [
-                [q.name, q.label, q.description, q.metrics, q.group_by]
-                for q in saved_queries
-            ],
+        return await run_sdk(
+            lambda: _saved_queries_csv(_semantic_project(semantic_project))
         )
 
     async def list_exports(
@@ -352,21 +298,8 @@ class SemanticLayerTools:
         """
         if ctx:
             await ctx.info(f"Listing the dimensions of {', '.join(metrics)}...")
-        dimensions = await run_sdk(
-            lambda: _semantic_project(semantic_project).dimensions(metrics=metrics)
-        )
-        return _csv(
-            ["name", "type", "granularities", "entity_path", "description"],
-            [
-                [
-                    d.name,
-                    d.type,
-                    d.queryable_granularities,
-                    "__".join(d.entity_path or []),
-                    d.description,
-                ]
-                for d in dimensions
-            ],
+        return await run_sdk(
+            lambda: _dimensions_csv(_semantic_project(semantic_project), metrics)
         )
 
     async def get_entities(
@@ -387,12 +320,8 @@ class SemanticLayerTools:
         """
         if ctx:
             await ctx.info(f"Listing the entities of {semantic_project}...")
-        entities = await run_sdk(
-            lambda: _semantic_project(semantic_project).entities(metrics=metrics)
-        )
-        return _csv(
-            ["name", "entity_path", "description"],
-            [[e.name, "__".join(e.entity_path or []), e.description] for e in entities],
+        return await run_sdk(
+            lambda: _entities_csv(_semantic_project(semantic_project), metrics)
         )
 
     async def get_dimension_values(
@@ -417,12 +346,14 @@ class SemanticLayerTools:
         """
         if ctx:
             await ctx.info(f"Reading the values of {dimension}...")
-        values = await run_sdk(
-            lambda: _semantic_project(semantic_project).dimension_values(
-                dimension, metrics=metrics, limit=limit
+        return await run_sdk(
+            lambda: _dimension_values_csv(
+                _semantic_project(semantic_project),
+                dimension,
+                metrics=metrics,
+                limit=limit,
             )
         )
-        return _csv([dimension], [[value] for value in values])
 
     async def query_metrics(
         self,
@@ -453,7 +384,7 @@ class SemanticLayerTools:
         if ctx:
             await ctx.info(f"Querying {', '.join(metrics)} on {semantic_project}...")
         return await run_sdk(
-            _query_csv,
+            _query,
             semantic_project,
             metrics=metrics,
             group_by=group_by,
@@ -489,7 +420,7 @@ class SemanticLayerTools:
         if ctx:
             await ctx.info(f"Running the saved query {name} on {semantic_project}...")
         return await run_sdk(
-            _query_csv,
+            _query,
             semantic_project,
             saved_query=name,
             group_by=group_by,

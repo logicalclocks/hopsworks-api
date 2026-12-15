@@ -8,6 +8,9 @@ from unittest import mock
 from click.testing import CliRunner
 from hopsworks.cli.main import cli
 from hopsworks_common.app import App
+from hopsworks_common.client.exceptions import JobExecutionException
+
+from tests.cli.helpers import rest_error
 
 
 def _fake_app(**overrides):
@@ -76,33 +79,32 @@ def test_app_logs_stderr_only(mock_project):
     assert "hello out" not in result.output
 
 
-def test_app_logs_running_points_to_ui(mock_project):
-    # A running app has no execution log file yet; the CLI must point at the UI
-    # live logs instead of hitting the endpoint that 400s (#11).
+def test_app_logs_reads_a_running_app(mock_project):
+    # A running app's logs come from its pod, through get_logs (HWORKS-4198).
+    apps = mock_project.get_app_api.return_value
+    a = _fake_app(name="dash", state="RUNNING", serving=True)
+    a.get_logs.return_value = {"stdout": "listening on 8080", "stderr": ""}
+    apps.get_app.return_value = a
+    result = CliRunner().invoke(cli, ["app", "logs", "dash"])
+    assert result.exit_code == 0, result.output
+    assert "listening on 8080" in result.output
+    assert "still running" not in result.output
+
+
+def test_app_logs_of_an_unreadable_pod_fail_with_the_reason(mock_project):
+    # Not an empty log with exit code 0: a script must see the read failed.
     apps = mock_project.get_app_api.return_value
     a = _fake_app(name="dash", state="RUNNING", serving=True)
     a.get_url.return_value = "https://hopsworks.ai.local/p/119/apps"
-    apps.get_app.return_value = a
-    result = CliRunner().invoke(cli, ["app", "logs", "dash"])
-    assert result.exit_code == 0, result.output
-    assert "still running" in result.output
-    assert "https://hopsworks.ai.local/p/119/apps" in result.output
-    a.get_logs.assert_not_called()
-
-
-def test_app_logs_handles_still_running_error(mock_project):
-    # Race: state looked final but the backend still rejected with 130010.
-    # Fall back to the same live-logs guidance, not a raw error.
-    apps = mock_project.get_app_api.return_value
-    a = _fake_app(name="dash", state="CREATED", serving=False)
-    a.get_url.return_value = "https://hopsworks.ai.local/p/119/apps"
-    a.get_logs.side_effect = RuntimeError(
-        "errorCode 130010 Job still running. Execution state is invalid."
+    a.get_logs.side_effect = JobExecutionException(
+        "Cannot read the logs of running app 'dash' from its pod: "
+        "Unable to read pod logs right now."
     )
     apps.get_app.return_value = a
     result = CliRunner().invoke(cli, ["app", "logs", "dash"])
-    assert result.exit_code == 0, result.output
-    assert "still running" in result.output
+    assert result.exit_code == 1, result.output
+    assert "Unable to read pod logs right now." in result.output
+    assert "https://hopsworks.ai.local/p/119/apps" in result.output
 
 
 def test_app_create_drops_unsupported_kwargs(mock_project):
@@ -370,6 +372,33 @@ def test_app_create_no_db_access(mock_project):
     )
     assert result.exit_code == 0, result.output
     assert apps.create_app.call_args.kwargs["db_access"] is False
+
+
+def test_app_create_refuses_an_existing_name(mock_project):
+    apps = mock_project.get_app_api.return_value
+    apps.create_app.side_effect = rest_error(
+        412,
+        {"errorCode": 130106, "errorMsg": "A job or app named dash already exists"},
+    )
+    result = CliRunner().invoke(
+        cli, ["app", "create", "dash", "--path", "Resources/dash.py"]
+    )
+    assert result.exit_code == 1
+    assert "already exists" in result.output
+    hint = "--overwrite replaces the app or job of that name."
+    assert hint in result.output.splitlines()
+    assert "overwrite" not in apps.create_app.call_args.kwargs
+
+
+def test_app_create_overwrite(mock_project):
+    apps = mock_project.get_app_api.return_value
+    apps.create_app.return_value = _fake_app(name="dash")
+    result = CliRunner().invoke(
+        cli,
+        ["app", "create", "dash", "--path", "Resources/dash.py", "--overwrite"],
+    )
+    assert result.exit_code == 0, result.output
+    assert apps.create_app.call_args.kwargs["overwrite"] is True
 
 
 def test_app_create_idle_scale_to_zero_forwards_the_timeouts(mock_project):

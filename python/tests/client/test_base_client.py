@@ -20,6 +20,7 @@ import os
 import stat
 import threading
 import time
+from urllib.parse import urlparse
 
 import pytest
 import requests
@@ -577,3 +578,33 @@ class TestBaseClient:
             for name in ("ca_chain", "client_cert", "client_key")
         )
         assert all(os.path.isdir(os.path.dirname(path)) for path in paths)
+
+
+class TestInternalClientPublicHost:
+    @pytest.fixture
+    def internal(self):
+        from hopsworks_common.client import hopsworks as internal_client
+
+        return internal_client.Client.__new__(internal_client.Client)
+
+    def test_the_public_host_replaces_the_service_address(self, internal, monkeypatch):
+        monkeypatch.setenv("HOPSWORKS_PUBLIC_HOST", "hopsworks.example.com")
+        url = urlparse("https://hopsworks.glassfish.service.consul:8182/p/1")
+
+        assert (
+            internal._replace_public_host(url).geturl()
+            == "https://hopsworks.example.com/p/1"
+        )
+
+    @pytest.mark.parametrize("unset", [True, False])
+    def test_without_a_public_host_the_url_stays_usable(
+        self, internal, monkeypatch, unset
+    ):
+        # Not `https:///p/1`: the setting has no default.
+        if unset:
+            monkeypatch.delenv("HOPSWORKS_PUBLIC_HOST", raising=False)
+        else:
+            monkeypatch.setenv("HOPSWORKS_PUBLIC_HOST", "")
+        url = urlparse("https://hopsworks.glassfish.service.consul:8182/p/1")
+
+        assert internal._replace_public_host(url) == url

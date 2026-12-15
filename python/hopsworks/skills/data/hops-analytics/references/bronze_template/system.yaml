@@ -16,10 +16,13 @@ generator:            # the program that writes the bronze tables, copied from t
   environment: ""     # the Python environment the jobs run in
   backfill: {}        # {args}: run once, before the jobs are scheduled
 tables: []            # the bronze feature groups the program writes: {name, version, primary_key, event_time, partition_key, cadence, rows}
+semantic_project: {}  # a generator's metrics: {name, path, time_spine}, the dbt project in the layer's directory, registered by the semantic phase
+reconcile: {}         # metric: SQL over the tables whose total the metric must equal
+dashboard: {}         # a generator's Superset dashboard of the metrics: {program}, run by the dashboard phase
 schedule:
   catchup: true       # replay the windows missed while the scheduler was down
   cadences: {}        # one job per cadence: {hourly: {cron, max_catchup_runs, args, tables}, ...}
-phases:               # each {status: pending | running | done | failed, started, finished, note}
+phases:               # each {status: pending | running | done | failed, started, finished, note}; semantic and dashboard when the generator has them
   code: {status: pending}
   backfill: {status: pending}
   schedule: {status: pending}
@@ -27,7 +30,10 @@ phases:               # each {status: pending | running | done | failed, started
 outputs:
   tables: []          # the bronze feature groups as built: {name, version, cadence, primary_key, event_time, rows}
   jobs: []            # {name, cadence, cron, environment, tables}; the backfill job has no cadence
-  applied_spec: {}    # the spec the layer was last built from: generator, tables, schedule, lifecycle
+  semantic_project: {}  # {name, id, build, metrics, created}
+  reconciled: []      # {metric, semantic, sql, match}
+  dashboards: []      # {name, id, url, script, charts}: name is the title in Superset, id a number
+  applied_spec: {}    # the spec the layer was last built from: generator, tables, schedule, semantic_project, dashboard, lifecycle
 progress:
   now: ""             # what the build is doing, one line
 decisions: []         # append-only: {at, by, what, why}

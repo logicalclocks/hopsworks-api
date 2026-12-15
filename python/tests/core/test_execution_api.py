@@ -208,6 +208,8 @@ class TestExecutionApiPerTable:
 
         _, kwargs = mock_client._send_request.call_args
         assert kwargs["query_params"] == {}
+        # A kubelet read that hangs must not hang the caller.
+        assert kwargs["timeout"] == 60
 
 
 class TestExecutionPodLog:

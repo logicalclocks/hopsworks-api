@@ -201,6 +201,45 @@ class TestGrpcRoundTrip:
 
         run(scenario())
 
+    def test_a_message_over_grpc_is_one_turn_in_the_request_metrics(
+        self, grpc_port, monkeypatch
+    ):
+        # gRPC is a server of its own, which no HTTP middleware sees
+        pytest.importorskip("prometheus_client")
+        parser = pytest.importorskip("prometheus_client.parser")
+        monkeypatch.setenv("DEPLOYMENT_NAME", f"grpc-{grpc_port}")
+        app = echo_app()
+
+        async def scenario():
+            async with _Serving(app):
+                http = httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app), base_url=BASE
+                )
+                card = await A2ACardResolver(http, BASE).get_agent_card()
+                client = ClientFactory(
+                    ClientConfig(
+                        grpc_channel_factory=grpc.aio.insecure_channel,
+                        supported_protocol_bindings=[TransportProtocol.GRPC],
+                        streaming=False,
+                    )
+                ).create(card)
+                events = [e async for e in client.send_message(message("hi"))]
+                await client.get_task(GetTaskRequest(id=events[-1].task.id))
+                await client.close()
+
+        run(scenario())
+        counted = [
+            sample.value
+            for family in parser.text_string_to_metric_families(
+                TestClient(app).get("/metrics").text
+            )
+            if family.name == "request_predict_seconds"
+            for sample in family.samples
+            if sample.name.endswith("_count")
+            and sample.labels["model_name"] == f"grpc-{grpc_port}"
+        ]
+        assert counted == [1]
+
     def test_the_03_service_is_served_too(self, grpc_port):
         from a2a.compat.v0_3 import a2a_v0_3_pb2, a2a_v0_3_pb2_grpc
 

@@ -1,7 +1,7 @@
 """``hops ontology``: ask an ``ontology`` factory system questions about its data and its documents, confirm the metrics it drafts, review what its documents state, certify or remove its Terms, check it can answer, find its ontology graph, and restore an earlier generation of it.
 
-Every command reaches the system's app through the Hopsworks app proxy with a proxy token, which only a Data owner or Data scientist can mint, and only on a cluster with ``hopsable_proxy_enabled``.
-Only ``checkpoint`` also serves a member who cannot mint one, from the project's copy of the graph.
+Every command reaches the system's app through the Hopsworks app proxy with a proxy token, which only a Data owner or Data scientist can mint; a client that logs in with an API key also needs ``hopsable_proxy_enabled`` on the cluster, which a session such as a Terminal's does not.
+Only ``checkpoint`` also serves a member who cannot mint one, and every member on a cluster that mints none, from the project's copy of the graph.
 The app is named after the system's slug.
 """
 
@@ -412,7 +412,7 @@ def ontology_checkpoint(ctx: click.Context, slug: str) -> None:
 
     The owner, in whose home the system's directory is, reads the checkpoint itself.
     Every other member reads the project's copy, the newest `checkpoint-*` directory in it, which leaves out what an Observer may not see and is built when a job ends.
-    An Observer, who cannot mint the app's proxy token, gets the newest copy whose manifest matches its name, without the owner's path or the head generation.
+    An Observer, who cannot mint the app's proxy token, and a client the cluster mints none for (`hopsable_proxy_enabled`), gets the newest copy whose manifest matches its name, without the owner's path or the head generation.
     Open either read-only.
 
     Args:
@@ -445,8 +445,9 @@ def ontology_checkpoint(ctx: click.Context, slug: str) -> None:
             ],
         )
         output.info(
-            "Your role cannot mint a proxy token for %s, so this is the newest checkpoint in the project's copy "
-            "whose manifest matches its name; the owner's path and the head generation are not available to your role.",
+            "No proxy token could be minted for %s (your role cannot mint one, or the cluster has them switched off), "
+            "so this is the newest checkpoint in the project's copy whose manifest matches its name; "
+            "the owner's path and the head generation are not available this way.",
             slug,
         )
         return
@@ -613,7 +614,7 @@ def ontology_status(ctx: click.Context, slug: str) -> None:
 
 @ontology_group.group("documents")
 def documents_group() -> None:
-    """The documents an ontology system reads, and what they state: list them, review the statements, ask for a scan, change what a document is read as."""
+    """The documents an ontology system reads, and what they state: list them, review the statements, ask for a scan, change what a document is read as, delete their files."""
 
 
 def _documents_call(slug: str, call: Any, *args: Any) -> Any:
@@ -722,7 +723,12 @@ def documents_list(ctx: click.Context, slug: str) -> None:
             [
                 d.get("path"),
                 ",".join(d.get("kinds") or []),
-                _cell(d.get("status")),
+                # A file deleted through the app says so in place of how its last read went.
+                _cell(
+                    d["state"]
+                    if d.get("state") in ("deleting", "deleted")
+                    else d.get("status")
+                ),
                 _cell(d.get("pages_with_text")),
                 _cell(d.get("pages_scanned")),
                 _cell(d.get("pages_skipped")),
@@ -745,6 +751,19 @@ def documents_list(ctx: click.Context, slug: str) -> None:
                 d.get("path"),
                 ", ".join(d.get("kinds") or []),
                 d["kinds_set_by"],
+            )
+        if d.get("state") == "deleting":
+            output.info(
+                "%s: the next run of %s-documents deletes its file, as %s asked",
+                d.get("path"),
+                slug,
+                d.get("delete_requested_by") or "its owner",
+            )
+        elif d.get("state") == "deleted":
+            output.info(
+                "%s: its file is deleted; what stays of it: %s",
+                d.get("path"),
+                ", ".join(d.get("kept") or []) or "nothing",
             )
 
 
@@ -890,6 +909,182 @@ def documents_kinds(
         slug,
         ", as its documents entry says" if reset else "",
     )
+
+
+def _n(count: int, one: str, many: str) -> str:
+    return f"{count} {one if count == 1 else many}"
+
+
+def _goes_with(data: dict[str, Any]) -> list[str]:
+    """What a dry run of a deletion says goes with the files, a line each, and what stays in the graph of the statements."""
+    counts, extracted = data.get("counts") or {}, data.get("extracted") or []
+    lines = []
+    if "passages" in extracted:
+        passages = counts.get("passages", 0)
+        lines.append(
+            _n(passages, "passage leaves", "passages leave") + " the search index"
+        )
+    if "statements" in extracted:
+        by_kind = ", ".join(
+            f"{kind} {count}"
+            for kind, count in sorted((counts.get("removed") or {}).items())
+            if count
+        )
+        lines.append(
+            _n(counts.get("statements", 0), "statement leaves", "statements leave")
+            + " the ontology"
+            + (f" ({by_kind})" if by_kind else "")
+        )
+        for key, one, many in (
+            (
+                "certified",
+                "certified statement stays, without its source",
+                "certified statements stay, without their source",
+            ),
+            (
+                "shared",
+                "statement other documents state too stays",
+                "statements other documents state too stay",
+            ),
+            (
+                "kept",
+                "statement a person rejected or edited stays",
+                "statements a person rejected or edited stay",
+            ),
+        ):
+            if counts.get(key):
+                lines.append(_n(counts[key], one, many))
+    return lines
+
+
+@documents_group.command("delete")
+@click.argument("slug")
+@click.argument("documents", nargs=-1, required=True)
+@click.option(
+    "--passages",
+    is_flag=True,
+    help="Also delete the documents' passages from the search index.",
+)
+@click.option(
+    "--statements",
+    is_flag=True,
+    help="Also delete what the documents state from the ontology.",
+)
+@click.option(
+    "--all",
+    "everything",
+    is_flag=True,
+    help="Also delete everything extracted from the documents: --passages and --statements.",
+)
+@click.option("--dry-run", is_flag=True, help="Say what would go, and delete nothing.")
+@click.option("--yes", is_flag=True, help="Skip confirmation prompt.")
+@click.pass_context
+def documents_delete(
+    ctx: click.Context,
+    slug: str,
+    documents: tuple[str, ...],
+    passages: bool,
+    statements: bool,
+    everything: bool,
+    dry_run: bool,
+    yes: bool,
+) -> None:
+    """Delete from the project the files of DOCUMENTS, documents of the ontology system SLUG each named by its id, path or file name.
+
+    The system's documents job, started now, deletes the files, which cannot be undone.
+    What was extracted from them stays in the system unless you name it: `--passages` takes their passages out of the search index, `--statements` takes what they state out of the ontology, and `--all` takes both.
+    A certified statement stays in the ontology without its source, and a statement other documents state too stays.
+    What stays of a deleted file is still listed by `hops ontology documents list`, and naming the document again with more options takes it.
+    Only the system's owner, while a Data owner of the project, may delete files; any Data owner can take a document out of the index in the app instead, which keeps the file.
+
+    Args:
+        ctx: Click context.
+        slug: The system, which is also its app's name.
+        documents: Each document's id, path or file name.
+        passages: Whether the documents' passages go with the files.
+        statements: Whether what the documents state goes with the files.
+        everything: Whether both go.
+        dry_run: Whether to only say what would go.
+        yes: Whether to skip the confirmation.
+    """
+    if len(documents) > ontology_api.DOCUMENTS_DELETE_LIMIT:
+        raise click.UsageError(
+            f"at most {ontology_api.DOCUMENTS_DELETE_LIMIT} documents at a time, not {len(documents)}"
+        )
+    session.get_project(ctx)
+    listed = _documents_call(slug, ontology_api._documents)
+    # In the order named, each once.
+    ids = list(
+        dict.fromkeys(
+            _documents_call(slug, ontology_api._document, name, listed)["id"]
+            for name in documents
+        )
+    )
+    wanted = {"passages": passages, "statements": statements}
+    extracted = [
+        part for part in ontology_api.DOCUMENT_EXTRACTED if everything or wanted[part]
+    ]
+    preview = _documents_call(
+        slug, ontology_api._delete_documents, ids, extracted, True
+    )
+    files = preview["data"]["files"]
+    deleting = [f for f in files if f["deletes"]]
+    if dry_run and output.JSON_MODE:
+        output.print_json(preview)
+        return
+    if not output.JSON_MODE:
+        for found in deleting:
+            kept = ", ".join(found.get("kept") or [])
+            output.info(
+                "%s%s", found["path"], f" (stays in the system: {kept})" if kept else ""
+            )
+        for line in _goes_with(preview["data"]):
+            output.info("%s", line)
+    for found in files:
+        if not found["deletes"]:
+            output.warn(
+                "Not deleted: %s: %s",
+                found.get("path") or found["asked"],
+                found["reason"],
+            )
+    if not deleting:
+        raise click.ClickException(f"no file of {slug} to delete")
+    if dry_run:
+        return
+    if not yes:
+        click.confirm(
+            f"Delete {len(deleting)} of the project's files? This cannot be undone.",
+            abort=True,
+        )
+    result = _documents_call(
+        slug,
+        ontology_api._delete_documents,
+        [f["id"] for f in deleting],
+        extracted,
+        False,
+    )
+    if output.JSON_MODE:
+        output.print_json(result)
+        return
+    job = result.get("job") or {}
+    asked = len([f for f in result["data"]["files"] if f["deletes"]])
+    it = "it" if asked == 1 else "them"
+    output.success(
+        "%s of %s %s to be deleted%s",
+        _n(asked, "file", "files"),
+        slug,
+        "is" if asked == 1 else "are",
+        f": {job['name']} started and deletes {it}"
+        if job.get("started")
+        else f": a documents run is under way and deletes {it} when it is done"
+        if job.get("running")
+        else "",
+    )
+    if job.get("error"):
+        output.warn(
+            "The documents job did not start, and the files stay until it runs: %s",
+            job["error"],
+        )
 
 
 def _decide(

@@ -60,6 +60,12 @@ def agents_started(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def outside_a_terminal(monkeypatch):
+    """No test runs as inside a Hopsworks Terminal unless it sets the variable: a build started in one extends the real Terminal session."""
+    monkeypatch.delenv("TERMINAL_SHARED_SECRET", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def reset_output_mode(monkeypatch):
     """CliRunner shares one process across commands and tests."""
     monkeypatch.setattr(output, "JSON_MODE", False)
