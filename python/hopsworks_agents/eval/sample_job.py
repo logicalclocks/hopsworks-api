@@ -95,6 +95,17 @@ def _evaluators_for(
     )
 
 
+def _clamp_margin_s(retention_seconds: Any) -> float:
+    """How far inside the retention limit Hopsworks opens a monitor's window.
+
+    Mirrors `AgentEvalController.stillKept` in the backend.
+    """
+    try:
+        return min(300.0, float(retention_seconds) // 10)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def _kept_from_ms(retention_seconds: Any) -> float | None:
     """The time before which traces have expired online, in epoch milliseconds.
 
@@ -497,9 +508,12 @@ def _run_sample(
     # oldest trace kept when the run was created, which by the time this job
     # runs is a little before `kept_from_ms`. That is not a window reaching
     # into expired traffic, and it is told apart by where it opens.
-    opened_at_the_limit = (
-        kept_from_ms is not None
-        and abs(start_ms - (end_ms - float(retention) * 1000)) <= 1000
+    # It opens a margin inside the limit, as the rows of a trace at the limit
+    # expire one by one, its tool calls before its root.
+    opened_at_the_limit = kept_from_ms is not None and (
+        -1000
+        <= start_ms - (end_ms - float(retention) * 1000)
+        <= _clamp_margin_s(retention) * 1000 + 1000
     )
     partly_expired = (
         kept_from_ms is not None

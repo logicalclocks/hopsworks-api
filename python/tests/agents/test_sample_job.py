@@ -838,6 +838,19 @@ class TestTheWindowIsTheServersJob:
         )
         assert result.status == "SUCCEEDED"
 
+    def test_a_window_opened_a_margin_inside_the_limit_is_a_quiet_one(self):
+        # Hopsworks opens it five minutes inside, and the job ran ten later
+        session = FakeSession([], {}, count=0, retention_seconds=24 * 3600)
+        result = _run_sample(
+            FakeClient(),
+            session,
+            "https://h",
+            1,
+            sample_run(sampleFrom=ms(24.1 - 5 / 60), sampleTo=ms(0.1)),
+            trace_only(),
+        )
+        assert result.status == "SUCCEEDED"
+
     def test_a_quiet_window_inside_the_retention_is_still_a_success(self):
         session = FakeSession([], {}, count=0, retention_seconds=7 * 24 * 3600)
         result = _run_sample(
