@@ -23,7 +23,6 @@
       <groupId>com.fasterxml.jackson.core</groupId>
       <artifactId>jackson-databind</artifactId>
       <version>${fasterxml.jackson.databind.version}</version>
-      <scope>provided</scope>
     </dependency>
 
     <!-- https://mvnrepository.com/artifact/org.apache.avro/avro -->
@@ -50,6 +49,11 @@
           <groupId>org.apache.httpcomponents</groupId>
           <artifactId>*</artifactId>
         </exclusion>
+        <!-- Async HTTP transport, unused: only the synchronous AWS clients are used. -->
+        <exclusion>
+          <groupId>software.amazon.awssdk</groupId>
+          <artifactId>netty-nio-client</artifactId>
+        </exclusion>
       </exclusions>
     </dependency>
 
@@ -62,6 +66,11 @@
           <groupId>org.apache.httpcomponents</groupId>
           <artifactId>*</artifactId>
         </exclusion>
+        <!-- Async HTTP transport, unused: only the synchronous AWS clients are used. -->
+        <exclusion>
+          <groupId>software.amazon.awssdk</groupId>
+          <artifactId>netty-nio-client</artifactId>
+        </exclusion>
       </exclusions>
     </dependency>
 
@@ -73,6 +82,11 @@
         <exclusion>
           <groupId>org.apache.httpcomponents</groupId>
           <artifactId>*</artifactId>
+        </exclusion>
+        <!-- Async HTTP transport, unused: only the synchronous AWS clients are used. -->
+        <exclusion>
+          <groupId>software.amazon.awssdk</groupId>
+          <artifactId>netty-nio-client</artifactId>
         </exclusion>
       </exclusions>
     </dependency>
@@ -95,7 +109,6 @@
     <dependency>
       <groupId>commons-io</groupId>
       <artifactId>commons-io</artifactId>
-      <version>2.11.0</version>
     </dependency>
 
     <!-- https://mvnrepository.com/artifact/org.apache.kafka/kafka-clients -->

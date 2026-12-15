@@ -32,7 +32,9 @@
         <dependency>
             <groupId>com.fasterxml.jackson.core</groupId>
             <artifactId>jackson-databind</artifactId>
-            <version>2.15.2</version>
+            <version>${spark.jackson.version}</version>
+            <!-- Spark provides Jackson at runtime; bundling a copy only duplicates it in the uber jar. -->
+            <scope>provided</scope>
         </dependency>
 
         <dependency>
@@ -47,7 +49,7 @@
                 </exclusion>
                 <exclusion>
                     <groupId>com.fasterxml.jackson.core</groupId>
-                    <artifactId>jackson-databind</artifactId>
+                    <artifactId>*</artifactId>
                 </exclusion>
             </exclusions>
         </dependency>

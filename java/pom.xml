@@ -26,7 +26,9 @@
         <handy.version>2.1.8</handy.version>
         <lombok.version>1.18.36</lombok.version>
         <lombok.plugin.version>1.18.20.0</lombok.plugin.version>
-        <fasterxml.jackson.databind.version>2.10.0</fasterxml.jackson.databind.version>
+        <fasterxml.jackson.databind.version>2.18.11</fasterxml.jackson.databind.version>
+        <!-- Spark 3.5 ships Jackson 2.15.x and jackson-module-scala rejects any other databind minor. -->
+        <spark.jackson.version>2.15.2</spark.jackson.version>
         <datasketches.version>6.2.0</datasketches.version>
         <spark.version>3.5.5.2</spark.version>
         <hudi.version>1.0.2.2</hudi.version>
@@ -34,7 +36,7 @@
         <scala.version>2.12.10</scala.version>
         <scala-short.version>2.12</scala-short.version>
         <dbutils.version>0.0.5</dbutils.version>
-        <json.version>20231013</json.version>
+        <json.version>20260719</json.version>
         <hoverfly.version>0.12.2</hoverfly.version>
         <junit.version>5.9.1</junit.version>
         <surefire-plugin.version>2.22.0</surefire-plugin.version>
@@ -48,6 +50,27 @@
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <delombok.output>${project.basedir}/delombok</delombok.output>
     </properties>
+
+    <!-- Pins transitive libraries that ship in the jar-with-dependencies artifacts to patched releases. -->
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>commons-io</groupId>
+                <artifactId>commons-io</artifactId>
+                <version>2.18.0</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.commons</groupId>
+                <artifactId>commons-lang3</artifactId>
+                <version>3.18.0</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.commons</groupId>
+                <artifactId>commons-compress</artifactId>
+                <version>1.27.1</version>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
 
     <dependencies>
         <dependency>
@@ -304,7 +327,6 @@
                 <spark.version>3.5.5.2</spark.version>
                 <deequ.version>2.0.7-spark-3.5</deequ.version>
                 <artifact.spark.version>spark3.5</artifact.spark.version>
-                <fasterxml.jackson.databind.version>2.15.2</fasterxml.jackson.databind.version>
                 <kafka.version>3.4.1</kafka.version>
             </properties>
         </profile>
