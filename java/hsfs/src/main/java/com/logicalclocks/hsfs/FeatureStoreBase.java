@@ -66,7 +66,10 @@ public abstract class FeatureStoreBase<T2 extends QueryBase> {
    * @param onlineEnabled whether the feature group should be online enabled
    * @param timeTravelFormat the data format to use to store the offline data
    * @param primaryKeys list of primary keys
-   * @param partitionKeys list of partition keys in partition nesting order, outermost first; fixed at creation
+   * @param partitionKeys list of partition keys in partition nesting order, outermost first; fixed at creation.
+   *                      Every writer must be version 5.4.0 or later: an older client, or a
+   *                      `spark-feature-pipeline` image that contains one, partitions a table it creates in
+   *                      feature order.
    * @param eventTime the feature/column to use as event time
    * @param hudiPrecombineKey if the timeTravelFormat is set to hudi, the feature/column to use as precombine key
    * @param features the list of feature objects if defined explicitly
@@ -103,7 +106,10 @@ public abstract class FeatureStoreBase<T2 extends QueryBase> {
    * @param onlineEnabled whether the feature group should be online enabled
    * @param timeTravelFormat the data format to use to store the offline data
    * @param primaryKeys list of primary keys
-   * @param partitionKeys list of partition keys in partition nesting order, outermost first; fixed at creation
+   * @param partitionKeys list of partition keys in partition nesting order, outermost first; fixed at creation.
+   *                      Every writer must be version 5.4.0 or later: an older client, or a
+   *                      `spark-feature-pipeline` image that contains one, partitions a table it creates in
+   *                      feature order.
    * @param eventTime the feature/column to use as event time
    * @param hudiPrecombineKey if the timeTravelFormat is set to hudi, the feature/column to use as precombine key
    * @param features the list of feature objects if defined explicitly
@@ -134,7 +140,10 @@ public abstract class FeatureStoreBase<T2 extends QueryBase> {
    * @param onlineEnabled whether the feature group should be online enabled
    * @param timeTravelFormat the data format to use to store the offline data
    * @param primaryKeys list of primary keys
-   * @param partitionKeys list of partition keys in partition nesting order, outermost first; fixed at creation
+   * @param partitionKeys list of partition keys in partition nesting order, outermost first; fixed at creation.
+   *                      Every writer must be version 5.4.0 or later: an older client, or a
+   *                      `spark-feature-pipeline` image that contains one, partitions a table it creates in
+   *                      feature order.
    * @param eventTime the feature/column to use as event time
    * @param hudiPrecombineKey if the timeTravelFormat is set to hudi, the feature/column to use as precombine key
    * @param features the list of feature objects if defined explicitly
@@ -173,7 +182,10 @@ public abstract class FeatureStoreBase<T2 extends QueryBase> {
    * @param onlineEnabled whether the feature group should be online enabled
    * @param timeTravelFormat the data format to use to store the offline data
    * @param primaryKeys list of primary keys
-   * @param partitionKeys list of partition keys in partition nesting order, outermost first; fixed at creation
+   * @param partitionKeys list of partition keys in partition nesting order, outermost first; fixed at creation.
+   *                      Every writer must be version 5.4.0 or later: an older client, or a
+   *                      `spark-feature-pipeline` image that contains one, partitions a table it creates in
+   *                      feature order.
    * @param eventTime the feature/column to use as event time
    * @param hudiPrecombineKey if the timeTravelFormat is set to hudi, the feature/column to use as precombine key
    * @param features the list of feature objects if defined explicitly
