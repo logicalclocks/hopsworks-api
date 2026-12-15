@@ -29,8 +29,10 @@ class DeploymentTracingConfig:
 
     Parameters:
         enabled: Whether tracing is enabled.
-        otel_tracing_storage: Where traces are stored. Allowed values are
-            ``online``, ``offline`` and ``both``. Defaults to ``online``.
+        otel_tracing_storage: Where traces are stored: `online`, or `both` for the online and the offline feature store.
+            `None` leaves it to Hopsworks, which stores an agent deployment's traces in both and a model deployment's online.
+            An agent deployment's online traces expire, after seven days unless the cluster is configured otherwise, and only the online ones are shown in the UI and read by evaluation; the offline copy is kept.
+            `offline` is retired and means `both`.
         input_token_price_per_million_tokens: Optional input token price used to
             compute trace cost metrics.
         output_token_price_per_million_tokens: Optional output token price used to
@@ -55,7 +57,7 @@ class DeploymentTracingConfig:
     def __init__(
         self,
         enabled: bool | None = None,
-        otel_tracing_storage: str | None = STORAGE_ONLINE,
+        otel_tracing_storage: str | None = None,
         input_token_price_per_million_tokens: float | None = None,
         output_token_price_per_million_tokens: float | None = None,
         sampling_percentage: float | None = None,
@@ -90,7 +92,7 @@ class DeploymentTracingConfig:
     @classmethod
     def _validate_otel_tracing_storage(cls, otel_tracing_storage: str | None):
         if otel_tracing_storage is None:
-            return cls.STORAGE_ONLINE
+            return None
         if otel_tracing_storage not in cls.VALID_STORAGES:
             raise ValueError(
                 "Tracing storage '{}' is not valid. Possible values are '{}'".format(
@@ -184,7 +186,10 @@ class DeploymentTracingConfig:
         return json.dumps(self, cls=util.Encoder)
 
     def to_dict(self):
-        json = {"otelTracingStorage": self._otel_tracing_storage}
+        json = {}
+        # Left out when not chosen, so Hopsworks picks the store for the kind of deployment.
+        if self._otel_tracing_storage is not None:
+            json["otelTracingStorage"] = self._otel_tracing_storage
         if self._enabled is not None:
             json["enabled"] = self._enabled
         if self._input_token_price_per_million_tokens is not None:
@@ -276,7 +281,7 @@ class DeploymentTracingConfig:
     @public
     @property
     def otel_tracing_storage(self):
-        """Where traces are stored."""
+        """Where traces are stored, or `None` when Hopsworks chooses."""
         return self._otel_tracing_storage
 
     @otel_tracing_storage.setter

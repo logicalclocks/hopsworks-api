@@ -766,8 +766,13 @@ class Tasks:
 
         The tasks promoted from it and the frozen copies of those in any published
         suite, the verdicts people gave on it -- a corrected answer quotes the turn
-        it corrects -- and the proposals the analysis model wrote from those. The
-        trace's own spans go with the tracing store's retention.
+        it corrects -- and the proposals the analysis model wrote from those.
+
+        The trace's own spans are not erased here. Online they expire with the
+        tracing store's retention. The offline copy, which an agent writes
+        unless it traces online only, is kept until the deployment itself is
+        deleted: the messages and the user id of the trace stay readable there
+        until then.
 
         Returns what was removed: ``{"tasks": n, "feedback": n, "triage": n,
         "clusters": n}``, where ``clusters`` counts the recurring failures that

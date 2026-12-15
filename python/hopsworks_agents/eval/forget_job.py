@@ -23,10 +23,9 @@ and this job must not delete from that one.
 So a feature group is cleaned only while the one of that name still has the id
 Hopsworks gave.
 
-Most projects have nothing offline: the agent tables are written online, and a
-Delta copy exists only for a deployment that traces with
-``OTEL_TRACING_STORAGE=both`` or whose memory was exported. A feature group
-with no Delta table is skipped.
+An agent deployment's traces are written offline as well as online unless it
+asks for online only, and its memory is offline once it was exported. A feature
+group with no Delta table is skipped.
 
 An evaluator result names its run and nothing else, so the deployment it was for
 is known only through the run.
@@ -64,7 +63,6 @@ DEPLOYMENT_FGS = (
     "otel_trace_metrics",
     "otel_llm_metrics",
     "otel_tool_metrics",
-    "agent_trace_features",
     "agent_trace_feedback",
     "agent_feedback_triage",
     "agent_feedback_clusters",

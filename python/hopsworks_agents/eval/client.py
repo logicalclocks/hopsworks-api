@@ -469,9 +469,8 @@ def _assemble_trace(trace_id: str, trace: dict[str, Any]) -> Trace | None:
         "root_span_id": next(
             (s.get("spanId") for s in spans if not s.get("parentSpanId")), ""
         ),
-        # The full ordered sequence, repeats included. `agent_trace_features`
-        # stores distinct names instead, which is why retry and
-        # unnecessary-call analysis reads tool_calls and not that row.
+        # The full ordered sequence, repeats included, which is what retry and
+        # unnecessary-call analysis needs.
         "tool_names": [call["name"] for call in tool_calls],
         "tool_calls": tool_calls,
         "tool_error_count": sum(
