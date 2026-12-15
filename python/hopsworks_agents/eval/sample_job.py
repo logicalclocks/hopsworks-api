@@ -491,8 +491,23 @@ def _run_sample(
     # An agent's traces expire in the online store, which is what this reads.
     # Of a window that reaches back past the retention, the part before it is
     # no longer there to grade.
-    kept_from_ms = _kept_from_ms(body.get("retentionSeconds"))
-    if kept_from_ms is not None and start_ms and start_ms < kept_from_ms:
+    retention = body.get("retentionSeconds")
+    kept_from_ms = _kept_from_ms(retention)
+    # A scheduled monitor's window is opened by Hopsworks no earlier than the
+    # oldest trace kept when the run was created, which by the time this job
+    # runs is a little before `kept_from_ms`. That is not a window reaching
+    # into expired traffic, and it is told apart by where it opens.
+    opened_at_the_limit = (
+        kept_from_ms is not None
+        and abs(start_ms - (end_ms - float(retention) * 1000)) <= 1000
+    )
+    partly_expired = (
+        kept_from_ms is not None
+        and bool(start_ms)
+        and start_ms < kept_from_ms
+        and not opened_at_the_limit
+    )
+    if partly_expired:
         log.warning(
             "the window opens at %s and traces written before %s have expired: "
             "only what is left of it is graded",
@@ -500,10 +515,12 @@ def _run_sample(
             kept_from_ms,
         )
     if not recent:
-        # The whole window is older than anything kept: not a quiet night, the
-        # traffic cannot be told from none. Said as a failure, since SUCCEEDED
-        # with no trials reads as "there was nothing to grade".
-        expired = kept_from_ms is not None and end_ms <= kept_from_ms
+        # Nothing to grade in a window some or all of which has expired is not
+        # a quiet night: its traffic cannot be told from none. Said as a
+        # failure, since SUCCEEDED with no trials reads as "there was nothing
+        # to grade".
+        wholly = kept_from_ms is not None and end_ms <= kept_from_ms
+        expired = wholly or partly_expired
         if not expired:
             log.info("no new traces between %s and %s", start_ms, end_ms)
         return RunResult(
@@ -512,9 +529,14 @@ def _run_sample(
             deployment_id=deployment_id,
             status="FAILED" if expired else "SUCCEEDED",
             error_message=(
-                "the window ended before the oldest trace still kept online: "
-                f"traces expire after {body.get('retentionSeconds')} seconds, "
-                "and the traffic of this window can no longer be graded"
+                (
+                    "the window ended before the oldest trace still kept online"
+                    if wholly
+                    else "the window opens before the oldest trace still kept "
+                    "online, and nothing is left in the rest of it"
+                )
+                + f": traces expire after {retention} seconds, and whether "
+                "there was traffic in the expired part can no longer be told"
                 if expired
                 else ""
             ),

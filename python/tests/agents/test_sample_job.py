@@ -808,6 +808,36 @@ class TestTheWindowIsTheServersJob:
         assert result.status == "FAILED"
         assert "expire after 3600 seconds" in result.error_message
 
+    def test_a_partly_expired_window_with_nothing_left_fails(self):
+        # asked for the last three days with traces kept for one: the two days
+        # that expired may have had traffic, and nobody can say
+        session = FakeSession([], {}, count=0, retention_seconds=24 * 3600)
+        result = _run_sample(
+            FakeClient(),
+            session,
+            "https://h",
+            1,
+            sample_run(sampleFrom=ms(72), sampleTo=ms(0)),
+            trace_only(),
+        )
+        assert result.status == "FAILED"
+        assert "opens before the oldest trace" in result.error_message
+
+    def test_a_window_hopsworks_opened_at_the_limit_is_a_quiet_one(self):
+        # a monitor's window is opened no earlier than what was kept when the
+        # run was created; a job that starts a few minutes later must not read
+        # that as traffic lost
+        session = FakeSession([], {}, count=0, retention_seconds=24 * 3600)
+        result = _run_sample(
+            FakeClient(),
+            session,
+            "https://h",
+            1,
+            sample_run(sampleFrom=ms(24.1), sampleTo=ms(0.1)),
+            trace_only(),
+        )
+        assert result.status == "SUCCEEDED"
+
     def test_a_quiet_window_inside_the_retention_is_still_a_success(self):
         session = FakeSession([], {}, count=0, retention_seconds=7 * 24 * 3600)
         result = _run_sample(
