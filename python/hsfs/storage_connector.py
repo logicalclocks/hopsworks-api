@@ -1058,6 +1058,11 @@ class StorageConnector(ABC):
                     "Please provide a database name."
                 )
         if self.type == StorageConnector.CRM:
+            if isinstance(self, CRMAndAnalyticsConnector) and self._is_notion():
+                return [
+                    ds.DataSource(table=database["id"], storage_connector=self)
+                    for database in self._data_source_api._get_notion_databases(self)
+                ]
             data: DataSourceData = self._data_source_api._get_crm_resources(self)
             return [
                 ds.DataSource(table=resource, storage_connector=self)
@@ -5922,6 +5927,7 @@ class CRMSource(Enum):
     SERVICENOW = "servicenow"
     STRIPE = "stripe"
     SLACK = "slack"
+    NOTION = "notion"
 
 
 class CRMAndAnalyticsConnector(StorageConnector):
@@ -6106,6 +6112,35 @@ class CRMAndAnalyticsConnector(StorageConnector):
         The `channels` and `users` resources list every channel and user the token can see, whatever this selects.
         """
         return self._channels
+
+    def _is_notion(self) -> bool:
+        crm_type = getattr(self._crm_type, "value", self._crm_type)
+        return isinstance(crm_type, str) and crm_type.upper() == "NOTION"
+
+    @public
+    def notion_databases(self) -> list[dict[str, str]]:
+        """List the databases shared with a Notion data source's integration.
+
+        A Notion data source ingests a database by its id; `get_tables()` lists the same databases by id only.
+
+        Example:
+            ```python
+            notion = fs.get_storage_connector("notion")
+
+            for database in notion.notion_databases():
+                print(database["id"], database["title"])
+            ```
+
+        Returns:
+            One dict per database, with its `id` and its `title`, which is empty for an untitled database, sorted by title.
+
+        Raises:
+            ValueError: If the data source is not a Notion one.
+            hopsworks.client.exceptions.RestAPIError: If Notion refuses the integration secret or cannot be reached.
+        """
+        if not self._is_notion():
+            raise ValueError("Only a Notion data source lists Notion databases.")
+        return self._data_source_api._get_notion_databases(self)
 
     @property
     def scopes(self) -> str | None:
