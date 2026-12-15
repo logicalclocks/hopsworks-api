@@ -95,6 +95,22 @@ def _evaluators_for(
     )
 
 
+def _kept_from_ms(retention_seconds: Any) -> float | None:
+    """The time before which traces have expired online, in epoch milliseconds.
+
+    None when the listing did not say how long traces are kept: a backend from
+    before they expired, or tables that keep their rows.
+    """
+    if (
+        isinstance(retention_seconds, bool)
+        or not isinstance(retention_seconds, (int, float))
+        or retention_seconds <= 0
+    ):
+        return None
+    now_ms = datetime.now(tz=timezone.utc).timestamp() * 1000
+    return now_ms - retention_seconds * 1000
+
+
 def _summary_ms(summary: dict[str, Any]) -> float | None:
     """When a listed conversation started, in epoch milliseconds.
 
@@ -472,12 +488,36 @@ def _run_sample(
     available = body.get("count")
     if not isinstance(available, int) or available < len(recent):
         available = len(recent)
+    # An agent's traces expire in the online store, which is what this reads.
+    # Of a window that reaches back past the retention, the part before it is
+    # no longer there to grade.
+    kept_from_ms = _kept_from_ms(body.get("retentionSeconds"))
+    if kept_from_ms is not None and start_ms and start_ms < kept_from_ms:
+        log.warning(
+            "the window opens at %s and traces written before %s have expired: "
+            "only what is left of it is graded",
+            start_ms,
+            kept_from_ms,
+        )
     if not recent:
-        log.info("no new traces between %s and %s", start_ms, end_ms)
+        # The whole window is older than anything kept: not a quiet night, the
+        # traffic cannot be told from none. Said as a failure, since SUCCEEDED
+        # with no trials reads as "there was nothing to grade".
+        expired = kept_from_ms is not None and end_ms <= kept_from_ms
+        if not expired:
+            log.info("no new traces between %s and %s", start_ms, end_ms)
         return RunResult(
             run_id=run["runId"],
             suite_id="",
             deployment_id=deployment_id,
+            status="FAILED" if expired else "SUCCEEDED",
+            error_message=(
+                "the window ended before the oldest trace still kept online: "
+                f"traces expire after {body.get('retentionSeconds')} seconds, "
+                "and the traffic of this window can no longer be graded"
+                if expired
+                else ""
+            ),
             started_at=started,
             completed_at=datetime.now(tz=timezone.utc),
         )
