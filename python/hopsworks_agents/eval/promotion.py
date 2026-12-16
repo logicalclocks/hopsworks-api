@@ -118,7 +118,7 @@ def _promote_trace(
     tags: Sequence[str] | None = None,
     auto_redact: bool = True,
 ) -> CandidateTask:
-    """Build a candidate task from one ``agent_trace_features`` row.
+    """Build a candidate task from one trace's summary: its input messages, final output and tool names.
 
     ``expected_output`` is the reviewer's corrected answer when promotion came
     from negative feedback. Falling back to the agent's own ``final_output``
