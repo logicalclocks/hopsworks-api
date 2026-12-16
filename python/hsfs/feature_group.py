@@ -1447,8 +1447,7 @@ class FeatureGroupBase:
             A list of dicts as returned by the backend.
 
         Raises:
-            PermissionError: If the caller lacks Data Owner in the source
-                project.
+            PermissionError: If the caller's role is Feature store restricted.
         """
         from hsfs.core import share_api
 
@@ -1563,7 +1562,7 @@ class FeatureGroupBase:
             A list of dicts as returned by the backend.
 
         Raises:
-            PermissionError: If the caller lacks Data Owner in the project.
+            PermissionError: If the caller's role is Feature store restricted.
         """
         from hsfs.core import restricted_access_api
 
