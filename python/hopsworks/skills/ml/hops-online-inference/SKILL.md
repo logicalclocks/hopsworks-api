@@ -180,6 +180,10 @@ ms = project.get_model_serving()
 client = ms.get_openai_client()                       # LLM gateway, ms.get_openai_url()
 client.chat.completions.create(model="my_llm_deployment", messages=[{"role": "user", "content": "Hello"}])
 
+model = next(m for m in ms.get_llm_models()["models"] if m["source"] == "SHARED")
+client = ms.get_openai_client(llm=model)              # a model another project shares: its owner's gateway serves it, not the project's own
+client.chat.completions.create(model=model["gateway_name"], messages=[{"role": "user", "content": "Hello"}])
+
 client = deployment.get_openai_client()               # this deployment only, deployment.get_openai_url()
 ```
 

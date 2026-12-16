@@ -47,7 +47,8 @@ except ImportError:
 _LLM_BASE_URL_ENV = "HOPSWORKS_LLM_OPENAI_BASE_URL"
 _LLM_MODEL_ENV = "HOPSWORKS_LLM_MODEL"
 _LLM_DEFAULT_MODEL = "default"
-_NO_LLM_MESSAGE = "No LLM is configured for this project: ask a Data Owner of the project or a cluster admin to set the project default model."
+_LLM_LOOKUP_TIMEOUT_SECONDS = 60
+_NO_LLM_MESSAGE = "No LLM is configured for this project: ask a Data Owner of the project to set the project default model in Project settings > LLM Gateway, or a cluster admin to set the cluster default model."
 _DEFAULT_UNAVAILABLE_MESSAGE = (
     "The default LLM of this project is unavailable: its deployment is not running or this project can no longer "
     "reach it. Ask the deployment owner to start it, or a Data Owner of the project or a cluster admin to change the project default model."
@@ -1128,12 +1129,16 @@ class ModelServing:
             # Then use: url + "/chat/completions" with "model": "<deployment name>"
             ```
         """
-        istio_client = client.istio._get_instance()
-        if istio_client is None:
+        if client.istio._get_instance() is None:
             return None
-        path_parts = self._serving_api._get_istio_project_openai_path(
-            self._resolve_project_namespace()
-        )
+        return self._llm_gateway_url(self._resolve_project_namespace())
+
+    def _llm_gateway_url(self, namespace: str | None) -> str | None:
+        """Return the OpenAI-compatible URL of the LLM gateway of the project with this namespace, or `None` without a namespace or an Istio client."""
+        istio_client = client.istio._get_instance()
+        if istio_client is None or not namespace:
+            return None
+        path_parts = self._serving_api._get_istio_project_openai_path(namespace)
         return f"{istio_client._base_url}/{'/'.join(path_parts)}"
 
     @public
@@ -1196,6 +1201,12 @@ class ModelServing:
         To pick a model for a job, app, agent or deployment, pass `{"source": model["source"], "id": model["id"]}` as its `llm`.
         Without a pick, a workload follows the project default model and calls it as `default`.
 
+        Note: A shared model is served by the LLM gateway of its owner
+            The project's own gateway does not serve a `SHARED` model by its name: it answers 404, or with the project's own deployment when that has the same name.
+            Call the model at its `gateway_url`, or with the client of [`get_openai_client(llm=model)`][hsml.model_serving.ModelServing.get_openai_client].
+            Its usage and rate limits are those of the owner project.
+            The project's own gateway serves it only as `default`, when it is the project default model.
+
         Returns:
             The model list and the project default, as a dict with these keys.
 
@@ -1204,7 +1215,7 @@ class ModelServing:
             - `default_model`: the project default model as `{"source", "id"}`, or `None` when the project has none. A deployment another project shares with this one can be the default, as `{"source": "SHARED", "id": "<owner project>/<deployment>"}`.
             - `default_inherited`: whether `default_model` is the cluster default model, which a project without a default of its own follows.
             - `default_routable`: whether a call to the model `default` reaches the default model now.
-            - `models`: one dict per model with the keys `source` (`PROJECT`, `SHARED` or `EXTERNAL`), `id`, `name`, `gateway_name` (the `model` to send in a request), `owner` (the project sharing a `SHARED` deployment, or `None`), `provider` (the provider of an `EXTERNAL` model), `project_owned` (whether the model belongs to a provider the project registered itself), `apis` (whether `chat`, `messages` and `responses` can be called through the gateway), `context_window`, `status` (`RUNNING`, `STOPPED` or `UNAVAILABLE`) and `reason` (why it is not `RUNNING`).
+            - `models`: one dict per model with the keys `source` (`PROJECT`, `SHARED` or `EXTERNAL`), `id`, `name`, `gateway_name` (the `model` to send in a request to `gateway_url`), `gateway_url` (the OpenAI-compatible URL of the LLM gateway that serves the model, or `None` if the Istio client is not available or the backend does not report it), `owner` (the project sharing a `SHARED` deployment, or `None`), `provider` (the provider of an `EXTERNAL` model), `project_owned` (whether the model belongs to a provider the project registered itself), `apis` (whether `chat`, `messages` and `responses` can be called through the gateway), `context_window`, `status` (`RUNNING`, `STOPPED` or `UNAVAILABLE`) and `reason` (why it is not `RUNNING`).
 
         Raises:
             hopsworks.client.exceptions.RestAPIError: In case the backend encounters an issue.
@@ -1224,8 +1235,7 @@ class ModelServing:
             self._serving_api._get_llm_models(self._project_id)
         )
 
-    @staticmethod
-    def _llm_models_from_response(llms: dict[str, Any]) -> dict[str, Any]:
+    def _llm_models_from_response(self, llms: dict[str, Any]) -> dict[str, Any]:
         return {
             "available": llms.get("available", False),
             "reason": llms.get("reason"),
@@ -1238,6 +1248,7 @@ class ModelServing:
                     "id": item["id"],
                     "name": item.get("name"),
                     "gateway_name": item.get("gatewayName"),
+                    "gateway_url": self._llm_gateway_url(item.get("gatewayNamespace")),
                     "owner": item.get("owner"),
                     "provider": item.get("provider"),
                     "project_owned": item.get("projectOwned", False),
@@ -1327,12 +1338,46 @@ class ModelServing:
             )
         return self._project_namespace
 
+    def _get_llm_url(self, llm: dict[str, str] | None) -> str | None:
+        """Return the URL of the LLM gateway that serves the pick, the project's own without one.
+
+        The client sends the caller's API key to this URL, so it comes from the backend's list and never from `llm`.
+        """
+        pick = util._normalize_llm_pick(llm)
+        if pick is None:
+            return self.get_openai_url()
+        llms = self._llm_models_from_response(
+            self._serving_api._get_llm_models(
+                self._project_id, timeout=_LLM_LOOKUP_TIMEOUT_SECONDS
+            )
+        )
+        model = next(
+            (
+                m
+                for m in llms["models"]
+                if m["source"] == pick["source"] and m["id"] == pick["id"]
+            ),
+            None,
+        )
+        if model is None:
+            raise ValueError(
+                f"The project has no LLM {pick['source']} {pick['id']}; get_llm_models() lists the ones it can use."
+            )
+        if model["gateway_url"] is None and client.istio._get_instance() is not None:
+            raise ModelServingException(
+                f"The Hopsworks backend does not report which LLM gateway serves {pick['id']}, so it has to be upgraded to call the model with `llm`."
+            )
+        return model["gateway_url"]
+
     @public
-    def get_openai_client(self, **kwargs: Any) -> openai.OpenAI:
+    def get_openai_client(
+        self, llm: dict[str, str] | None = None, **kwargs: Any
+    ) -> openai.OpenAI:
         """Get an OpenAI client for the LLM gateway, shared by the vLLM deployments of the project.
 
         The client authenticates with the Hopsworks token of the current connection.
         Pass the deployment name as `model` in each request to choose the deployment.
+        A deployment another project shares with this one is served by the LLM gateway of its owner, not by the project's own: pass it as `llm` to get a client of that gateway.
         Requires the `openai` package, installed with `pip install "hopsworks[openai]"`.
         Keyword arguments are passed to `openai.OpenAI`, for example `timeout`, `max_retries` or `http_client`.
         `default_headers` are merged over the authorization header set by Hopsworks.
@@ -1348,13 +1393,19 @@ class ModelServing:
             The LLM gateway serves the Standard-mode vLLM deployments of the project whose LLM gateway switch is on and that do not scale to zero.
             Knative-mode deployments, deployments with a minimum of 0 instances and deployments with the switch off answer 404 here; use [`Deployment.get_openai_client`][hsml.deployment.Deployment.get_openai_client] for them.
 
+        Parameters:
+            llm: A model from [`get_llm_models`][hsml.model_serving.ModelServing.get_llm_models], or its `{"source": "PROJECT" | "SHARED" | "EXTERNAL", "id": ...}`, whose LLM gateway the client calls.
+                Pass its `gateway_name` as `model` in each request.
+                Without it, the client calls the project's own LLM gateway.
+
         Returns:
             The configured OpenAI client.
 
         Raises:
-            hopsworks.client.exceptions.ModelServingException: If no endpoint URL is available, or the Kubernetes namespace of the project is unknown.
-            ValueError: If `base_url` or `api_key` is passed.
+            hopsworks.client.exceptions.ModelServingException: If no endpoint URL is available, the Kubernetes namespace of the project is unknown, or the backend does not report which LLM gateway serves `llm`.
+            ValueError: If `base_url` or `api_key` is passed, or `llm` is not a model the project can use.
             ModuleNotFoundError: If the `openai` package is not installed.
+            hopsworks.client.exceptions.RestAPIError: If the backend fails to list the project's models.
 
         Example: Chat with a deployment through the LLM gateway
             ```python
@@ -1365,8 +1416,19 @@ class ModelServing:
                 messages=[{"role": "user", "content": "Hello"}],
             )
             ```
+
+        Example: Chat with a deployment another project shares
+            ```python
+            ms = project.get_model_serving()
+            shared = [m for m in ms.get_llm_models()["models"] if m["source"] == "SHARED"]
+            openai_client = ms.get_openai_client(llm=shared[0])
+            response = openai_client.chat.completions.create(
+                model=shared[0]["gateway_name"],
+                messages=[{"role": "user", "content": "Hello"}],
+            )
+            ```
         """
-        url = self.get_openai_url()
+        url = self._get_llm_url(llm)
         if url is None:
             raise ModelServingException(
                 "The LLM gateway is not available, because the Istio client is not set up. "
