@@ -23,6 +23,8 @@ from typing import Any
 import requests
 from hopsworks_common import tag
 from hopsworks_common.client.exceptions import ModelServingException, RestAPIError
+from hopsworks_common.constants import INFERENCE_LOGGER
+from hopsworks_common.util import _warn_without_failing
 from hsml import (
     client,
     decorators,
@@ -460,6 +462,8 @@ class ServingApi:
         headers = {"content-type": "application/json"}
         query_params = {"newVersion": "true"} if new_version else None
 
+        # Read before the call: the response re-initialises the predictor.
+        requested_logging = _inference_logging_mode(deployment_instance)
         deployment_instance = deployment_instance.update_from_response_json(
             _client._send_request(
                 "PUT",
@@ -469,6 +473,15 @@ class ServingApi:
                 data=deployment_instance.json(),
             )
         )
+        if (
+            requested_logging is not None
+            and _inference_logging_mode(deployment_instance) is None
+        ):
+            _warn_without_failing(
+                f"Deployment {deployment_instance.name} was saved without the inference logging it asked for ({requested_logging}), "
+                "as the backend does for a project whose Kafka is external, such as a project on a satellite cluster. "
+                "Its predictions are not logged."
+            )
         deployment_instance.model_registry_id = _client._project_id
         deployment_instance.project_name = _client._project_name
         return deployment_instance
@@ -1050,3 +1063,11 @@ class ServingApi:
         if deployment_instance.model_server == PREDICTOR.MODEL_SERVER_TRITON:
             return base_path + ["v2", "models", deployment_instance.name, "infer"]
         return base_path + ["v1", "models", deployment_instance.name + ":predict"]
+
+
+def _inference_logging_mode(deployment_instance: deployment.Deployment) -> str | None:
+    """The inference logging mode of a deployment's predictor, `None` when it logs nothing."""
+    predictor = deployment_instance.predictor
+    inference_logger = predictor.inference_logger if predictor is not None else None
+    mode = inference_logger.mode if inference_logger is not None else None
+    return None if mode == INFERENCE_LOGGER.MODE_NONE else mode

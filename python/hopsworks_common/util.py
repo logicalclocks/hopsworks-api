@@ -639,6 +639,21 @@ def _warn_knative_deployment_loaded(name: str) -> None:
     )
 
 
+def _warn_without_failing(message: str, stacklevel: int = 1) -> None:
+    """Warn about a call that went through, without failing it when warnings are configured to raise.
+
+    Under `-W error` or `warnings.simplefilter("error")` the message is logged instead.
+
+    Parameters:
+        message: The warning text.
+        stacklevel: As for `warnings.warn`, counted from the caller of this function.
+    """
+    try:
+        warnings.warn(message, UserWarning, stacklevel=stacklevel + 1)
+    except Warning:
+        _logger.warning(message)
+
+
 @also_available_as("hopsworks.util.JobWarning")
 class JobWarning(Warning):
     pass

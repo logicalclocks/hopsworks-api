@@ -86,3 +86,38 @@ class TestOnlineStoreRestClient:
         )
         assert online_store_rest_client_instance._auth._token == "provided_api_key"
         assert ping_rdrs_mock.call_count == 1
+
+    def test_default_host_is_tracked_through_resets(self, mocker):
+        online_store_rest_client._online_store_rest_client = None
+        mocker.patch("hopsworks_common.client._is_external", return_value=False)
+        mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch(
+            "hopsworks_common.core.variable_api.VariableApi._get_service_discovery_domain",
+            return_value="consul",
+        )
+        mocker.patch(
+            "hopsworks_common.client.online_store_rest_client.OnlineStoreRestClientSingleton._is_connected",
+        )
+        api_key = {"api_key": "provided_api_key"}
+
+        online_store_rest_client._init_or_reset_online_store_rest_client(
+            optional_config=api_key
+        )
+        assert online_store_rest_client._get_instance()._uses_default_host()
+
+        online_store_rest_client._init_or_reset_online_store_rest_client(
+            optional_config={**api_key, "host": "rdrs-cluster-ip.sat"},
+            reset_client=True,
+        )
+        assert not online_store_rest_client._get_instance()._uses_default_host()
+
+        # A reset without configuration keeps the host it had.
+        online_store_rest_client._init_or_reset_online_store_rest_client(
+            reset_client=True
+        )
+        assert not online_store_rest_client._get_instance()._uses_default_host()
+
+        online_store_rest_client._init_or_reset_online_store_rest_client(
+            optional_config=api_key, reset_client=True
+        )
+        assert online_store_rest_client._get_instance()._uses_default_host()

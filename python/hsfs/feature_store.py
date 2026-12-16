@@ -98,6 +98,8 @@ class FeatureStore:
         num_feature_views: int | None = None,
         online_featurestore_name: str | None = None,
         online_featurestore_size: int | None = None,
+        external_online_store: bool | None = None,
+        satellite: str | None = None,
         **kwargs,
     ) -> None:
         self._id = featurestore_id
@@ -113,6 +115,9 @@ class FeatureStore:
         self._num_training_datasets = num_training_datasets
         self._num_storage_connectors = num_storage_connectors
         self._num_feature_views = num_feature_views
+        # An older backend sends neither: its feature stores use the cluster's own RonDB.
+        self._external_online_store = bool(external_online_store)
+        self._satellite = satellite
 
         self._feature_group_api: feature_group_api.FeatureGroupApi = (
             feature_group_api.FeatureGroupApi()
@@ -2348,6 +2353,15 @@ class FeatureStore:
             tags=normalized_tags,
         )
         feat_view = self._feature_view_engine._save(feat_view)
+        if (
+            logging_enabled
+            and logging_transport is None
+            and self._external_online_store
+        ):
+            # Fetched now, and for an external online store only, because the fetch warns about a transport that loses deployment rows.
+            feat_view._feature_logging = self._feature_view_engine._get_feature_logging(
+                feat_view
+            )
         if (logging_enabled or extra_log_columns) and logging_transport is not None:
             feat_view.enable_logging(
                 extra_log_columns=extra_log_columns,
@@ -2729,6 +2743,12 @@ class FeatureStore:
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
         """
         return DashboardApi()._get_dashboard(dashboard_id)
+
+    def _online_store_location(self) -> str:
+        """Where the online tables of a feature store with an external online store are, for a warning to the user."""
+        if self._satellite:
+            return f"satellite cluster {self._satellite}"
+        return "a RonDB outside this cluster"
 
     @public
     @property
