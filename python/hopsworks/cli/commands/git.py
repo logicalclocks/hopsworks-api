@@ -218,6 +218,13 @@ def list_cmd(ctx: click.Context) -> None:
         {"provider": p.git_provider, "host": p.host or "", "username": p.username}
         for p in list_providers()
     ]
+    for row in rows:
+        if row["provider"] == "GitHub" and (row["host"] or _BACKEND_LOGIN_HOST) == (
+            _BACKEND_LOGIN_HOST
+        ):
+            scopes = _login_scopes_shown()
+            if scopes is not None:
+                row["scopes"] = scopes
     if output.JSON_MODE:
         output.print_json({"providers": rows})
         return
@@ -227,9 +234,25 @@ def list_cmd(ctx: click.Context) -> None:
         )
         return
     output.print_table(
-        ["PROVIDER", "HOST", "USERNAME"],
-        [[r["provider"], r["host"], r["username"]] for r in rows],
+        ["PROVIDER", "HOST", "USERNAME", "SCOPES"],
+        [[r["provider"], r["host"], r["username"], r.get("scopes", "")] for r in rows],
     )
+
+
+def _login_scopes_shown() -> str | None:
+    """What the github.com login may do, as GitHub lists it now: its scopes, or that GitHub refuses it.
+
+    None when it cannot be told: the backend has no such route, GitHub could not be asked, or the token is fine-grained.
+    """
+    try:
+        answer = git_provider_api.GitProviderApi()._get_github_login_scopes()
+    except RestAPIError:
+        return None
+    if answer.get("state") == "REFUSED":
+        return "refused by GitHub: log in again"
+    if answer.get("state") != "OK" or answer.get("scopes") is None:
+        return None
+    return " ".join(answer["scopes"]) or "public information only"
 
 
 @provider_group.command("set")

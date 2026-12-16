@@ -133,10 +133,15 @@ def account_credential(
     Returns:
         Whether the mount is there, so the answer is the account's; and the user name and token, None when the account has none for the host.
     """
-    try:
-        text = ((mount or MOUNT) / "github").read_text(encoding="utf-8")
-    except OSError:
+    mount = mount or MOUNT
+    if not mount.is_dir():
         return False, None
+    try:
+        text = (mount / "github").read_text(encoding="utf-8")
+    except OSError:
+        # Mounted: the file is left out while the account has no GitHub credential. One that cannot be read is
+        # not the account's either, and ~/.git-credentials, a copy that may be stale, must not stand in for it.
+        return True, None
     return True, _credential_in(text, name)
 
 

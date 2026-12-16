@@ -107,6 +107,12 @@ class GitProviderApi:
             )
         )
 
+    def _get_github_login_scopes(self) -> dict:
+        # What the user's github.com login may do, read from GitHub by the backend: the token never leaves it.
+        return client._get_instance()._send_request(
+            "GET", ["users", "git", "provider", "github", "scopes"]
+        )
+
     def _start_github_device_login(self, scopes: list[str]) -> dict:
         # The backend asks GitHub for the device code and keeps it; the handle it returns is what the poll sends back.
         return client._get_instance()._send_request(

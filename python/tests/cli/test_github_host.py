@@ -71,7 +71,12 @@ def test_credential_for_takes_only_the_exact_host(tmp_path):
 
 
 def test_account_credential_reads_the_mount_for_the_exact_host(tmp_path):
-    assert github_host.account_credential("github.com", tmp_path) == (False, None)
+    assert github_host.account_credential("github.com", tmp_path / "absent") == (
+        False,
+        None,
+    )
+    # Mounted without a GitHub file: the account has no GitHub credential.
+    assert github_host.account_credential("github.com", tmp_path) == (True, None)
     (tmp_path / "github").write_text(
         "https://me%40corp:to%2Fken@github.com https://t:tenant@octo.ghe.com",
         encoding="utf-8",

@@ -25,6 +25,9 @@ def registry(authed_config, monkeypatch):
     monkeypatch.setattr(session, "get_project", lambda ctx: mock.sentinel.project)
     monkeypatch.setattr(GitProviderApi, "_get_providers", lambda self: providers)
     monkeypatch.setattr(
+        GitProviderApi, "_get_github_login_scopes", lambda self: {"state": "NONE"}
+    )
+    monkeypatch.setattr(
         GitProviderApi,
         "_set_provider",
         # A save that must not replace a provider is recorded with a trailing True.
@@ -61,6 +64,42 @@ def test_list_tolerates_a_backend_that_answers_none(registry, monkeypatch):
     result = CliRunner().invoke(cli, ["--json", "git", "provider", "list"])
     assert result.exit_code == 0, result.output
     assert json.loads(result.output) == {"providers": []}
+
+
+@pytest.mark.parametrize(
+    ("answer", "shown"),
+    [
+        ({"state": "OK", "scopes": ["read:org", "read:user"]}, "read:org read:user"),
+        ({"state": "OK", "scopes": []}, "public information only"),
+        ({"state": "REFUSED"}, "refused by GitHub: log in again"),
+    ],
+)
+def test_list_shows_what_the_github_com_login_may_do(
+    registry, monkeypatch, answer, shown
+):
+    providers, _, _ = registry
+    providers.append(_provider("GitHub", "octo", "github.com"))
+    providers.append(_provider("GitHub", "octo", "git.corp.example"))
+    monkeypatch.setattr(GitProviderApi, "_get_github_login_scopes", lambda self: answer)
+    result = CliRunner().invoke(cli, ["--json", "git", "provider", "list"])
+    assert result.exit_code == 0, result.output
+    rows = json.loads(result.output)["providers"]
+    assert rows[0]["scopes"] == shown
+    # Another host's token is not the backend's login.
+    assert "scopes" not in rows[1]
+
+
+def test_list_shows_no_scopes_a_backend_cannot_tell(registry, monkeypatch):
+    providers, _, _ = registry
+    providers.append(_provider("GitHub", "octo", "github.com"))
+
+    def gone(self):
+        raise RestAPIError("url", mock.Mock(status_code=404, json=dict))
+
+    monkeypatch.setattr(GitProviderApi, "_get_github_login_scopes", gone)
+    result = CliRunner().invoke(cli, ["--json", "git", "provider", "list"])
+    assert result.exit_code == 0, result.output
+    assert "scopes" not in json.loads(result.output)["providers"][0]
 
 
 def test_list_json_shows_a_missing_host_as_empty(registry):
