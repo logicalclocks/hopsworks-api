@@ -52,6 +52,13 @@
             </exclusions>
         </dependency>
 
+        <!-- Avro needs commons-compress; without this, Spark's older 1.23.0 wins and gets bundled. -->
+        <dependency>
+            <groupId>org.apache.commons</groupId>
+            <artifactId>commons-compress</artifactId>
+            <version>1.26.2</version>
+        </dependency>
+
         <!-- datasketches-java: KllDoublesSketch for mergeable percentile sketches.
              Replaces the Deequ-based profiling path as of Phase 1.5 (FSTORE-1412). -->
         <dependency>
