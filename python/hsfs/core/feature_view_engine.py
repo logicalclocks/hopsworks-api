@@ -719,9 +719,12 @@ class FeatureViewEngine:
                     transformation_context=transformation_context,
                     n_processes=n_processes,
                 )
-            self._compute_training_dataset_statistics(
-                feature_view_obj, td_updated, split_df
-            )
+            if training_dataset_version:
+                self._compute_read_statistics(feature_view_obj, td_updated, split_df)
+            else:
+                self._compute_training_dataset_statistics(
+                    feature_view_obj, td_updated, split_df
+                )
 
         # Set training dataset schema after training dataset has been generated
         td_updated.schema = self._training_schema_for_version(
@@ -1099,6 +1102,17 @@ class FeatureViewEngine:
                 feature_view_obj=feature_view_obj,
             )
         return None
+
+    def _compute_read_statistics(self, feature_view_obj, training_dataset_obj, td_df):
+        """Compute and save the statistics of an existing in-memory training dataset version after reading it.
+
+        When the caller's project role may not save statistics, warns and returns instead of raising, so the read still returns its data.
+        Every other error is raised.
+        """
+        with statistics_engine._warn_if_role_may_not_save(training_dataset_obj.version):
+            self._compute_training_dataset_statistics(
+                feature_view_obj, training_dataset_obj, td_df
+            )
 
     def _get_training_dataset_metadata(
         self, feature_view_obj: feature_view.FeatureView, training_dataset_version
