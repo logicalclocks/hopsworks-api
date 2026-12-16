@@ -34,13 +34,14 @@
         <scala.version>2.12.10</scala.version>
         <scala-short.version>2.12</scala-short.version>
         <dbutils.version>0.0.5</dbutils.version>
-        <json.version>20231013</json.version>
+        <json.version>20260719</json.version>
         <hoverfly.version>0.12.2</hoverfly.version>
         <junit.version>5.9.1</junit.version>
         <surefire-plugin.version>2.22.0</surefire-plugin.version>
         <mockito.version>4.3.1</mockito.version>
         <avro.version>1.11.4</avro.version>
         <commons-text.version>1.13.1</commons-text.version>
+        <commons-lang3.version>3.18.0</commons-lang3.version>
         <skipHops>true</skipHops>
 
         <artifact.spark.version>spark3.5</artifact.spark.version>
@@ -149,6 +150,12 @@
             <groupId>org.apache.commons</groupId>
             <artifactId>commons-text</artifactId>
             <version>${commons-text.version}</version>
+        </dependency>
+
+        <dependency>
+            <groupId>org.apache.commons</groupId>
+            <artifactId>commons-lang3</artifactId>
+            <version>${commons-lang3.version}</version>
         </dependency>
     </dependencies>
 
