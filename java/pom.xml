@@ -26,7 +26,7 @@
         <handy.version>2.1.8</handy.version>
         <lombok.version>1.18.36</lombok.version>
         <lombok.plugin.version>1.18.20.0</lombok.plugin.version>
-        <fasterxml.jackson.databind.version>2.10.0</fasterxml.jackson.databind.version>
+        <fasterxml.jackson.databind.version>2.18.11</fasterxml.jackson.databind.version>
         <datasketches.version>6.2.0</datasketches.version>
         <spark.version>3.5.5.2</spark.version>
         <hudi.version>1.0.2.2</hudi.version>
@@ -304,7 +304,6 @@
                 <spark.version>3.5.5.2</spark.version>
                 <deequ.version>2.0.7-spark-3.5</deequ.version>
                 <artifact.spark.version>spark3.5</artifact.spark.version>
-                <fasterxml.jackson.databind.version>2.15.2</fasterxml.jackson.databind.version>
                 <kafka.version>3.4.1</kafka.version>
             </properties>
         </profile>
