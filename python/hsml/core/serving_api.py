@@ -274,11 +274,14 @@ class ServingApi:
         path_params = ["project", _client._project_id, "serving", "llmGateway"]
         return _client._send_request("GET", path_params)
 
-    def _get_llm_models(self, project_id: int | None = None) -> dict[str, Any]:
+    def _get_llm_models(
+        self, project_id: int | None = None, timeout: float | None = None
+    ) -> dict[str, Any]:
         """Get the models the project's workloads can use through its LLM gateway and the project default model.
 
         Parameters:
             project_id: The project to read, or `None` for the session's project.
+            timeout: Seconds to wait for the connection and for the answer, or `None` for no limit.
 
         Returns:
             The backend's model list, with the keys `available`, `reason`, `items`, `defaultModel` and `defaultRoutable`.
@@ -290,7 +293,7 @@ class ServingApi:
             "llm",
             "models",
         ]
-        return _client._send_request("GET", path_params)
+        return _client._send_request("GET", path_params, timeout=timeout)
 
     def _set_llm_default(
         self, project_id: int, pick: dict[str, str] | None

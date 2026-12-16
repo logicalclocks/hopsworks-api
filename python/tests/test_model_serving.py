@@ -1216,6 +1216,11 @@ class TestOpenAIClientOfAListedModel:
 
         assert client.kwargs["base_url"] == "https://istio.example.com/v1/a-ns/v1"
 
+    def test_bounds_the_lookup_of_the_model(self, listed, stub_openai):
+        listed.get_openai_client(llm={"source": "SHARED", "id": "a/qwen"})
+
+        assert listed._serving_api._get_llm_models.call_args.kwargs["timeout"] == 60
+
     def test_refuses_a_model_the_project_cannot_use(self, listed, stub_openai):
         with pytest.raises(ValueError, match="SHARED c/qwen"):
             listed.get_openai_client(llm={"source": "SHARED", "id": "c/qwen"})

@@ -47,6 +47,7 @@ except ImportError:
 _LLM_BASE_URL_ENV = "HOPSWORKS_LLM_OPENAI_BASE_URL"
 _LLM_MODEL_ENV = "HOPSWORKS_LLM_MODEL"
 _LLM_DEFAULT_MODEL = "default"
+_LLM_LOOKUP_TIMEOUT_SECONDS = 60
 _NO_LLM_MESSAGE = "No LLM is configured for this project: ask a Data Owner of the project to set the project default model in Project settings > LLM Gateway, or a cluster admin to set the cluster default model."
 _DEFAULT_UNAVAILABLE_MESSAGE = (
     "The default LLM of this project is unavailable: its deployment is not running or this project can no longer "
@@ -1201,7 +1202,8 @@ class ModelServing:
         Without a pick, a workload follows the project default model and calls it as `default`.
 
         Note: A shared model is served by the LLM gateway of its owner
-            The project's own gateway answers 404 for the name of a `SHARED` model, so call it at its `gateway_url`, or with the client of [`get_openai_client(llm=model)`][hsml.model_serving.ModelServing.get_openai_client].
+            The project's own gateway does not serve a `SHARED` model by its name: it answers 404, or with the project's own deployment when that has the same name.
+            Call the model at its `gateway_url`, or with the client of [`get_openai_client(llm=model)`][hsml.model_serving.ModelServing.get_openai_client].
             Its usage and rate limits are those of the owner project.
             The project's own gateway serves it only as `default`, when it is the project default model.
 
@@ -1344,10 +1346,15 @@ class ModelServing:
         pick = util._normalize_llm_pick(llm)
         if pick is None:
             return self.get_openai_url()
+        llms = self._llm_models_from_response(
+            self._serving_api._get_llm_models(
+                self._project_id, timeout=_LLM_LOOKUP_TIMEOUT_SECONDS
+            )
+        )
         model = next(
             (
                 m
-                for m in self.get_llm_models()["models"]
+                for m in llms["models"]
                 if m["source"] == pick["source"] and m["id"] == pick["id"]
             ),
             None,
