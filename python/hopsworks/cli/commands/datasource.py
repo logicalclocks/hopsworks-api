@@ -792,6 +792,7 @@ _CRM_NEEDS = {
     "SERVICENOW": ("--instance",),
     "STRIPE": ("--api-key",),
     "SLACK": ("--api-key",),
+    "NOTION": ("--api-key",),
 }
 # Shopify takes a private app password, or an app's client ID and secret (a token is
 # minted at each run).
@@ -1667,7 +1668,8 @@ _SPECS: dict[str, _Spec] = {
                 "apiKey",
                 "API key or token: for SALESFORCE the security token, "
                 "for ZENDESK the API token or OAuth access token, "
-                "for STRIPE the secret key, for SLACK a bot or user token. "
+                "for STRIPE the secret key, for SLACK a bot or user token, "
+                "for NOTION the internal integration secret. "
                 "Required except for GOOGLE_ADS, GOOGLE_ANALYTICS and SHOPIFY, "
                 "for SALESFORCE and ZENDESK except with --auth-method OAUTH_CLIENT_CREDENTIALS, "
                 "and for SERVICENOW only with --auth-method API_KEY.",
@@ -2994,7 +2996,21 @@ def connector_tables(ctx: click.Context, name: str, database: str | None) -> Non
         name: Connector name.
         database: Database name.
     """
+    from hsfs.storage_connector import CRMAndAnalyticsConnector
+
     ds = _data_source(ctx, name)
+    connector = ds.storage_connector
+    if isinstance(connector, CRMAndAnalyticsConnector) and connector._is_notion():
+        try:
+            databases = connector.notion_databases()
+        except Exception as exc:  # noqa: BLE001
+            raise click.ClickException(f"Could not list tables: {exc}") from exc
+        # The id is the table to ingest; the title only helps tell them apart.
+        output.print_table(
+            ["TABLE", "TITLE"],
+            [[d["id"], d["title"] or "(untitled)"] for d in databases],
+        )
+        return
     try:
         tables = ds.get_tables(database=database)
     except Exception as exc:  # noqa: BLE001

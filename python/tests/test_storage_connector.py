@@ -4433,6 +4433,37 @@ class TestStorageConnectorList:
 
 
 class TestCRMAndAnalyticsConnector:
+    @pytest.mark.parametrize("crm_type", [storage_connector.CRMSource.NOTION, "NOTION"])
+    def test_notion_tables_are_the_shared_databases_by_id(self, mocker, crm_type):
+        sc = storage_connector.CRMAndAnalyticsConnector(
+            id=1, name="notion", featurestore_id=67, crm_type=crm_type, api_key="k"
+        )
+        databases = [
+            {"id": "1f2e3d4c-5b6a-4978-8695-a4b3c2d1e0f9", "title": "Roadmap"},
+            {"id": "2a3b4c5d-6e7f-4081-9293-a4b5c6d7e8f9", "title": ""},
+        ]
+        listed = mocker.patch.object(
+            sc._data_source_api, "_get_notion_databases", return_value=databases
+        )
+        resources = mocker.patch.object(sc._data_source_api, "_get_crm_resources")
+
+        tables = sc.get_tables()
+
+        assert [t.table for t in tables] == [d["id"] for d in databases]
+        assert sc.notion_databases() == databases
+        listed.assert_called_with(sc)
+        resources.assert_not_called()
+
+    def test_only_a_notion_data_source_lists_notion_databases(self, mocker):
+        sc = storage_connector.CRMAndAnalyticsConnector(
+            id=1, name="stripe", featurestore_id=67, crm_type="STRIPE", api_key="k"
+        )
+        listed = mocker.patch.object(sc._data_source_api, "_get_notion_databases")
+
+        with pytest.raises(ValueError, match="Only a Notion data source"):
+            sc.notion_databases()
+        listed.assert_not_called()
+
     @pytest.mark.parametrize(
         "source,expected",
         [
@@ -4448,6 +4479,7 @@ class TestCRMAndAnalyticsConnector:
             (storage_connector.CRMSource.SERVICENOW, "SERVICENOW"),
             (storage_connector.CRMSource.STRIPE, "STRIPE"),
             (storage_connector.CRMSource.SLACK, "SLACK"),
+            (storage_connector.CRMSource.NOTION, "NOTION"),
         ],
     )
     @pytest.mark.parametrize("input_form", ["enum", "lowercase", "uppercase"])

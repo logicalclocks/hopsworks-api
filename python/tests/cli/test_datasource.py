@@ -470,6 +470,7 @@ _SERVICENOW = ["crm", "n", "--crm-type", "SERVICENOW", "--instance", "dev12345"]
         ),
         (["crm", "n", "--crm-type", "STRIPE", "--api-key", "k"], {"apiKey": "k"}),
         (["crm", "n", "--crm-type", "SLACK", "--api-key", "k"], {"apiKey": "k"}),
+        (["crm", "n", "--crm-type", "NOTION", "--api-key", "k"], {"apiKey": "k"}),
         (
             [
                 *["crm", "n", "--crm-type", "SLACK", "--api-key", "k"],
@@ -578,6 +579,11 @@ def test_crm_auth_method_types_send_the_contract_fields(argv, sent):
         ([*_SERVICENOW, "--auth-method", "API_TOKEN", "--api-key", "k"], "API_TOKEN"),
         (["crm", "n", "--crm-type", "STRIPE"], "--api-key"),
         (["crm", "n", "--crm-type", "SLACK"], "--api-key"),
+        (["crm", "n", "--crm-type", "NOTION"], "--api-key"),
+        (
+            ["crm", "n", "--crm-type", "NOTION", "--api-key", "k", "--channels", "c"],
+            "--channels",
+        ),
     ],
 )
 def test_crm_auth_method_types_need_exactly_their_method_s_options(argv, named):
@@ -1484,6 +1490,33 @@ def test_outlook_credentials_follow_the_auth_type(argv, message):
     assert message in _refused(
         ["outlook", "n", "--mailbox", "a@contoso.com", "--client-id", "app", *argv]
     )
+
+
+def test_tables_lists_notion_databases_by_id_and_title():
+    from hsfs.storage_connector import CRMAndAnalyticsConnector
+
+    fs = mock.MagicMock()
+    sc = CRMAndAnalyticsConnector(
+        id=1, name="notion", featurestore_id=67, crm_type="NOTION", api_key="k"
+    )
+    fs.get_data_source.return_value.storage_connector = sc
+    databases = [
+        {"id": "1f2e3d4c-5b6a-4978-8695-a4b3c2d1e0f9", "title": "Roadmap"},
+        {"id": "2a3b4c5d-6e7f-4081-9293-a4b5c6d7e8f9", "title": ""},
+    ]
+    with (
+        mock.patch.object(ds.session, "get_feature_store", return_value=fs),
+        mock.patch.object(
+            sc._data_source_api, "_get_notion_databases", return_value=databases
+        ),
+    ):
+        result = CliRunner().invoke(cli, ["datasource", "tables", "notion"])
+
+    assert result.exit_code == 0, result.output
+    assert "TITLE" in result.output
+    assert "1f2e3d4c-5b6a-4978-8695-a4b3c2d1e0f9" in result.output
+    assert "Roadmap" in result.output
+    assert "(untitled)" in result.output
 
 
 def test_labels_lists_the_outlook_folders_by_id():
