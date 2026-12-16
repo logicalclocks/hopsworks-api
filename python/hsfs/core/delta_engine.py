@@ -215,7 +215,52 @@ class DeltaEngine:
                 dataset, write_options=write_options, operation=operation
             )
         fg_commit.validation_id = validation_id
-        return self._feature_group_api._commit(self._feature_group, fg_commit)
+        registered = self._feature_group_api._commit(self._feature_group, fg_commit)
+        # After the registration, so the commit Hopsworks records is the data commit and never the compaction's.
+        small_files = getattr(fg_commit, "small_files", None)
+        if (
+            self._spark_session is None
+            and not (write_options or {}).get(self.REPLACE)
+            and isinstance(small_files, int)
+            and small_files >= self.AUTO_COMPACT_MIN_FILES
+        ):
+            self._auto_compact(small_files)
+        return registered
+
+    # Delta's own property for compaction after writes; delta-rs does not read it, so this engine does.
+    AUTO_COMPACT_PROPERTY = "delta.autoOptimize.autoCompact"
+    AUTO_COMPACT_MIN_FILES = 50
+    SMALL_FILE_BYTES = 16 * 1024 * 1024
+
+    def _auto_compact(self, small_files: int) -> dict | None:
+        """Compact the table's files under `SMALL_FILE_BYTES`, which a delta-rs write left `small_files` of.
+
+        delta-rs never compacts on its own, so a table written in small batches gains files with every write and every
+        reader opens all of them. The target size is the small-file bound, so a larger file is never rewritten.
+        Setting the table property `delta.autoOptimize.autoCompact` to `false` turns it off for that table.
+        A failed compaction, such as a commit conflict with another writer, logs one warning and leaves the write as
+        committed.
+
+        Returns:
+            The compaction metrics, or None when the table property turns it off or the compaction failed.
+        """
+        try:
+            table = self._delta_rs_table()
+            if table is None:
+                return None
+            setting = table.metadata().configuration.get(self.AUTO_COMPACT_PROPERTY)
+            if str(setting).lower() == "false":
+                return None
+            metrics = table.optimize.compact(target_size=self.SMALL_FILE_BYTES)
+            _logger.info(
+                f"Compacted {small_files} small files of feature group {self._feature_group.name} v{self._feature_group.version}: {metrics.get('numFilesRemoved')} removed, {metrics.get('numFilesAdded')} added"
+            )
+            return metrics
+        except Exception as e:
+            _logger.warning(
+                f"Compacting the small files of feature group {self._feature_group.name} v{self._feature_group.version} failed; the write itself is committed: {e}"
+            )
+            return None
 
     def _register_temporary_table(
         self,
@@ -1026,7 +1071,11 @@ class DeltaEngine:
         else:
             fg_source_table.merge(
                 source=delete_df,
-                predicate=merge_query_str,
+                predicate=self._generate_merge_query(
+                    source_alias,
+                    updates_alias,
+                    key_bounds=self._merge_key_bounds(delete_df, fg_source_table),
+                ),
                 source_alias=updates_alias,
                 target_alias=source_alias,
             ).when_matched_delete().execute()
@@ -1643,7 +1692,10 @@ class DeltaEngine:
                     else None
                 )
                 merge_query_str = self._generate_merge_query(
-                    source_alias, updates_alias, partition_values
+                    source_alias,
+                    updates_alias,
+                    partition_values,
+                    self._merge_key_bounds(dataset, fg_source_table),
                 )
                 (
                     fg_source_table.merge(
@@ -2380,11 +2432,83 @@ class DeltaEngine:
             enforce_retention_duration=False,
         )
 
+    @staticmethod
+    def _sql_string(value) -> str:
+        """A SQL string literal of `value`, its quotes doubled."""
+        return "'" + str(value).replace("'", "''") + "'"
+
+    @staticmethod
+    def _bound_type(pa, data_type) -> str | None:
+        """The literal kind a key column of this Arrow type gets bounds of, or None for no bounds."""
+        if pa.types.is_integer(data_type):
+            return "integer"
+        if pa.types.is_string(data_type) or pa.types.is_large_string(data_type):
+            return "string"
+        if pa.types.is_date(data_type):
+            return "date"
+        return None
+
+    def _merge_key_bounds(self, dataset, table) -> dict[str, tuple[str, str]]:
+        """Literal min and max of each merge key column in `dataset`, for delta-rs to skip files by.
+
+        The merge keys are the primary key and the event time. A partition column that is not one of them is left to
+        the partition IN filter. Only integer, string and date columns get bounds, and only when the table's column
+        is of the same kind: a float bound would have to handle NaN, a timestamp literal's time zone would have to
+        match the table's, and a bound of another kind than the table column compares differently from the merge's
+        equality. A column that is absent or only null gets none. A matching target row has the key of a source row,
+        so the bounds never leave out a match.
+        """
+        import pandas as pd
+        import pyarrow as pa
+        import pyarrow.compute as pc
+
+        keys = list(self._feature_group.primary_key)
+        if self._feature_group.event_time is not None:
+            keys.append(self._feature_group.event_time)
+        if isinstance(dataset, pd.DataFrame):
+            present = [k for k in keys if k in dataset.columns]
+            dataset = pa.Table.from_pandas(dataset[present], preserve_index=False)
+        if not isinstance(dataset, pa.Table):
+            return {}
+        try:
+            delta_schema = table.schema()
+            table_schema = pa.schema(
+                delta_schema.to_arrow()
+                if hasattr(delta_schema, "to_arrow")
+                else delta_schema.to_pyarrow()
+            )
+        except Exception as e:
+            _logger.debug(
+                f"No merge key bounds: the table schema could not be read: {e}"
+            )
+            return {}
+        literals = {
+            "integer": str,
+            "string": self._sql_string,
+            "date": lambda v: f"CAST({self._sql_string(v.isoformat())} AS DATE)",
+        }
+        bounds = {}
+        for key in keys:
+            if key not in dataset.column_names or key not in table_schema.names:
+                continue
+            column = dataset.column(key)
+            kind = self._bound_type(pa, column.type)
+            if kind is None or kind != self._bound_type(
+                pa, table_schema.field(key).type
+            ):
+                continue
+            low_high = pc.min_max(column)
+            low, high = low_high["min"].as_py(), low_high["max"].as_py()
+            if low is not None:
+                bounds[key] = (literals[kind](low), literals[kind](high))
+        return bounds
+
     def _generate_merge_query(
         self,
         source_alias,
         updates_alias,
         partition_values: dict[str, list[str]] | None = None,
+        key_bounds: dict[str, tuple[str, str]] | None = None,
     ):
         _logger.debug(
             f"Generating merge query for feature group {self._feature_group.name} v{self._feature_group.version} from source alias {source_alias} and updates alias {updates_alias}"
@@ -2409,8 +2533,16 @@ class DeltaEngine:
         # only a subset of partitions are being updated.
         if partition_values:
             for col, vals in partition_values.items():
-                vals_sql = ", ".join(f"'{v}'" for v in vals)
+                vals_sql = ", ".join(self._sql_string(v) for v in vals)
                 merge_query_str += f" AND {source_alias}.{col} IN ({vals_sql})"
+
+        # Literal bounds on the target's key columns let delta-rs skip every file whose min/max statistics fall
+        # outside them. Without a literal, a merge into an unpartitioned table reads every data file, so each
+        # small write gets slower as the table's file count grows.
+        for col, (low, high) in (key_bounds or {}).items():
+            merge_query_str += (
+                f" AND {source_alias}.{col} >= {low} AND {source_alias}.{col} <= {high}"
+            )
 
         _logger.debug(f"Merge query: {merge_query_str}")
         return merge_query_str
@@ -2426,6 +2558,7 @@ class DeltaEngine:
         data_ops = ["MERGE", "WRITE"]
         _logger.debug(f"Retrieving last commit metadata for Delta table at {base_path}")
         table_size = None
+        small_files = None
 
         # --- Get commit history ---
         if spark_context is not None:
@@ -2515,13 +2648,19 @@ class DeltaEngine:
             )
             history_records = fg_source_table.history()
             _logger.debug(f"history_records for {base_path}: {history_records}")
-            table_size = DeltaEngine._table_size(
-                lambda: sum(
+            sizes = []
+
+            def read_sizes():
+                sizes.extend(
                     fg_source_table.get_add_actions(flatten=True)
                     .column("size_bytes")
                     .to_pylist()
                 )
-            )
+                return sum(sizes)
+
+            table_size = DeltaEngine._table_size(read_sizes)
+            if table_size is not None:
+                small_files = sum(1 for s in sizes if s < DeltaEngine.SMALL_FILE_BYTES)
 
         if not history_records:
             return None
@@ -2542,9 +2681,13 @@ class DeltaEngine:
             f"Last commit: {last_commit['version']} at {last_commit['timestamp']}"
         )
 
-        return DeltaEngine._get_delta_feature_group_commit(
+        commit = DeltaEngine._get_delta_feature_group_commit(
             last_commit, oldest_commit, table_size
         )
+        # Read by _save_delta_fg to decide on a compaction; to_dict does not send it.
+        if isinstance(commit, feature_group_commit.FeatureGroupCommit):
+            commit.small_files = small_files
+        return commit
 
     @staticmethod
     def _table_size(read_size) -> int | None:
