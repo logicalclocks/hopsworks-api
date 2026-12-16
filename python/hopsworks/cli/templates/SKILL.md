@@ -332,6 +332,7 @@ hops session mirror [--write]      # Attach to the live pod terminal
 hops git provider list             # Git provider tokens registered with Hopsworks
 hops git provider set --provider github --username <you>   # Register a personal access token (prompted, hidden)
 hops git provider login            # Browser login saved as the account's GitHub provider (no delete_repo; gh's own login is untouched)
+hops git provider login --minimal  # github.com metadata only (read:org read:user); also --public-only, --no-workflow, --no-org
 ```
 
 Notes:

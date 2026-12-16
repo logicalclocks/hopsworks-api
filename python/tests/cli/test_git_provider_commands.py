@@ -201,6 +201,19 @@ def gh(monkeypatch, registry, tmp_path):
             return SimpleNamespace(returncode=0, stdout="gho_new\n", stderr="")
         return SimpleNamespace(returncode=state.code)
 
+    def not_offered(self, scopes):
+        # A cluster whose admin turned the backend's device login off: the login falls back to gh.
+        raise RestAPIError(
+            "url",
+            mock.Mock(
+                status_code=400,
+                reason="Bad Request",
+                content=b"",
+                json=lambda: {"errorCode": 500042},
+            ),
+        )
+
+    monkeypatch.setattr(GitProviderApi, "_start_github_device_login", not_offered)
     monkeypatch.delenv("GH_CONFIG_DIR", raising=False)
     monkeypatch.setattr(git_cmd, "_gh_config_dir", lambda: state.config)
     monkeypatch.setattr("subprocess.run", run)
@@ -338,3 +351,118 @@ def test_login_keeps_a_provider_the_backend_says_was_saved_meanwhile(
     result = _login()
     assert result.exit_code == 0, result.output
     assert "registered meanwhile" in result.output
+
+
+@pytest.fixture
+def backend(monkeypatch, registry):
+    """The backend's device login: the scopes it was started with, and the answers of its polls."""
+    state = SimpleNamespace(
+        started=[],
+        polls=[{"status": "COMPLETE", "username": "octo", "scopes": None}],
+        sleeps=[],
+    )
+
+    def start(self, scopes):
+        state.started.append(scopes)
+        return {
+            "deviceCode": "handle",
+            "userCode": "BC59-FBEC",
+            "verificationUri": "https://github.com/login/device",
+            "expiresIn": 900,
+            "interval": 5,
+        }
+
+    def poll(self, device_code):
+        assert device_code == "handle"
+        return state.polls.pop(0)
+
+    monkeypatch.setattr(GitProviderApi, "_start_github_device_login", start)
+    monkeypatch.setattr(GitProviderApi, "_poll_github_device_login", poll)
+    monkeypatch.setattr(git_cmd.time, "sleep", state.sleeps.append)
+    monkeypatch.setattr(
+        "subprocess.run",
+        lambda *a, **k: pytest.fail("gh must not be run for the backend's login"),
+    )
+    return state
+
+
+@pytest.mark.parametrize(
+    ("options", "scopes"),
+    [
+        ((), ["repo", "workflow", "read:org"]),
+        (("--minimal",), ["read:org", "read:user"]),
+        (("--public-only", "--no-workflow"), ["public_repo", "read:org"]),
+        (("--no-org",), ["repo", "workflow"]),
+    ],
+)
+def test_login_on_github_com_is_the_clusters_with_the_chosen_scopes(
+    registry, backend, options, scopes
+):
+    _, writes, _ = registry
+    backend.polls = [
+        {"status": "PENDING"},
+        {"status": "PENDING", "interval": 10},
+        {"status": "COMPLETE", "username": "octo", "scopes": scopes},
+    ]
+    result = _login(*options)
+    assert result.exit_code == 0, result.output
+    assert backend.started == [scopes]
+    assert "BC59-FBEC" in result.output
+    assert "https://github.com/login/device" in result.output
+    # The backend saves the login: the CLI never holds the token.
+    assert writes == []
+    assert "Saved the GitHub login for github.com (username octo)" in result.output
+    # At the pace GitHub sets, a second over it.
+    assert backend.sleeps == [6, 6, 11]
+
+
+def test_login_names_the_scopes_github_did_not_grant(registry, backend):
+    backend.polls = [{"status": "COMPLETE", "username": "octo", "scopes": ["repo"]}]
+    result = _login()
+    assert result.exit_code == 0, result.output
+    assert "GitHub did not grant workflow, read:org." in result.output
+
+
+def test_login_keeps_a_provider_saved_while_the_user_approved(registry, backend):
+    backend.polls = [{"status": "EXISTS"}]
+    result = _login()
+    assert result.exit_code == 0, result.output
+    assert "registered meanwhile" in result.output
+    assert "Saved" not in result.output
+
+
+@pytest.mark.parametrize(
+    ("answer", "says"),
+    [
+        ({"status": "DENIED"}, "cancelled on GitHub"),
+        ({"status": "EXPIRED"}, "code expired"),
+    ],
+)
+def test_login_that_ends_without_a_login_saves_nothing(registry, backend, answer, says):
+    backend.polls = [answer]
+    result = _login()
+    assert result.exit_code != 0
+    assert says in result.output
+
+
+@pytest.mark.parametrize(
+    ("options", "says"),
+    [
+        (("--minimal", "--no-org"), "--minimal asks for metadata only"),
+        (("--host", "acme.ghe.com", "--minimal"), "for a github.com login only"),
+    ],
+)
+def test_login_refuses_options_it_cannot_honour(registry, backend, options, says):
+    result = _login(*options)
+    assert result.exit_code != 0
+    assert says in result.output
+    assert backend.started == []
+
+
+def test_login_with_options_on_a_cluster_without_the_login_saves_nothing(registry, gh):
+    _, writes, _ = registry
+    result = _login("--minimal")
+    assert result.exit_code != 0
+    assert "does not offer the GitHub login with a choice" in result.output
+    assert gh.runs == []
+    assert writes == []

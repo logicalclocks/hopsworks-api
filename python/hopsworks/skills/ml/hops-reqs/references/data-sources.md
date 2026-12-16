@@ -131,7 +131,7 @@ Each row is a page of the database; its properties arrive as one JSON column, `p
 Pipedrive custom fields load under their names in snake_case, such as `contract_value`.
 
 GitHub (`--crm-type GITHUB`) reads one repository, `--owner` and `--repository` as in `github.com/<owner>/<repository>`, and takes no token.
-Each run reads GitHub as the GitHub login of the member who runs it: log in once with `hops git provider login --host github.com` or in Account settings > Git providers.
+Each run reads GitHub as the GitHub login of the member who runs it: log in once with `hops git provider login --host github.com` or in Account settings > Git providers. A login with `--minimal` (metadata only) reads public repositories; a private one needs the default login, which can read all repositories.
 A private repository needs a login that may read it.
 Its tables are `issues`, `pull_requests`, `stargazers` and `repo_events`; nested values (authors, comments, reactions, payloads) arrive as JSON text.
 `--period` picks the rows by when they were created: `LAST_30_DAYS`, `LAST_90_DAYS`, `LAST_180_DAYS`, `LAST_1_YEAR` (the default), `PREVIOUS_YEAR`, `THIS_AND_PREVIOUS_YEAR`, `LAST_2_YEARS`, `LAST_5_YEARS` or `LAST_10_YEARS`.
