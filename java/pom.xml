@@ -34,13 +34,13 @@
         <awssdk.version>2.45.1</awssdk.version>
         <scala.version>2.13.17</scala.version>
         <scala-short.version>2.13</scala-short.version>
-        <json.version>20231013</json.version>
+        <json.version>20260719</json.version>
         <hoverfly.version>0.12.2</hoverfly.version>
         <junit.version>5.9.1</junit.version>
         <surefire-plugin.version>2.22.0</surefire-plugin.version>
         <mockito.version>4.3.1</mockito.version>
         <avro.version>1.12.1</avro.version>
-        <commons-text.version>1.13.1</commons-text.version>
+        <commons-text.version>1.15.0</commons-text.version>
         <skipHops>true</skipHops>
 
         <artifact.spark.version>spark4.1</artifact.spark.version>
