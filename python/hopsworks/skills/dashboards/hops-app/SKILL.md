@@ -56,7 +56,16 @@ creates, starts, and waits for serving in one call. It takes a **HopsFS-absolute
 path, while the SDK `create_app(app_path=...)` takes a **project-relative** one
 (`Users/<username>/app.py`); each surface rejects the other's form. Routing and
 readiness are `--app-base-path` and `--readiness-probe-path`. `logs` / `redeploy`
-may be absent on older deployed `hops` binaries.
+may be absent on older deployed `hops` binaries. A name in use is refused with
+HTTP 412; `--overwrite` (SDK `overwrite=True`) replaces that app or job with the
+new options.
+
+An app that calls an LLM uses a model of the project's LLM gateway, never an endpoint
+or API key of its own: `project.get_model_serving().get_workload_llm_client()` returns
+an OpenAI client and the model's name, authenticated with the app's own serving key.
+The app follows the project default model unless it is created with another,
+`--llm <source>:<id>` (SDK: `create_app(llm={"source", "id"})`), a model listed by
+`project.get_model_serving().get_llm_models()`.
 
 ## Ask the user (only when state is ambiguous)
 
@@ -407,13 +416,14 @@ hops app url customer-lookup
 **Smoke tests** go to the app itself, not the proxy URL, which needs a browser
 session (an API key gets a 401). `--start` returning `serving=yes` means the
 readiness probe on `/health` passed. In a Hopsworks terminal, whose `kubectl`
-reaches the project namespace, then call the page and each API route the
-description implies:
+reads the project namespace, then call the page and each API route the
+description implies at the pod's own address
+(a terminal refuses `kubectl port-forward` and `kubectl exec`):
 
 ```bash
-POD=$(kubectl get pods -o name | grep customer-lookup)
-kubectl port-forward "$POD" 18080:8080 &
-curl -s localhost:18080/health; curl -s localhost:18080/ | head; curl -s localhost:18080/api/top
+POD=$(kubectl get pods -o name | grep customer-lookup | head -1)
+B=http://$(kubectl get "$POD" -o jsonpath='{.status.podIP}'):8080    # the app's port
+curl -s $B/health; curl -s $B/ | head; curl -s $B/api/top
 ```
 
 From an external client without `kubectl`, the readiness probe is the smoke
@@ -427,11 +437,16 @@ without asking, at most five attempts:
 1. `hops app logs <name>`: read the error and name the cause in one line.
 2. Change the source. A missing library is an environment fix (a pin in
    `app-requirements.txt` installed into the clone), never a workaround in the
-   code. Out of memory: raise `--memory` once and say so.
+   code. Out of memory: re-run `hops app create` with the same options except
+   `--start`, a higher `--memory` and `--overwrite`, once, and say so; step 4
+   then applies it.
 3. Upload (`hops files upload ... --overwrite`), or push for a git-backed app.
-4. A running app: `hops app redeploy <name>`. An app that failed to start:
-   `hops app start <name>` (redeploy refuses an app that is not running). Wait
-   for `RUNNING` and serving, and rerun the smoke tests.
+4. Go by the state `hops app info <name>` shows. A run that has ended
+   (`STOPPED`, `FINISHED`, `KILLED`, `FAILED`, or another failure such as
+   `INITIALIZATION_FAILED`): `hops app start <name>`. Any other state, such as
+   `RUNNING`, `IDLE` or `REDEPLOYING`: `hops app redeploy <name>`. Start refuses
+   an app whose run has not ended, and redeploy one whose run has. Wait for
+   `RUNNING` and serving, and rerun the smoke tests.
 
 After the fifth attempt, stop with the last lines of the logs and what was tried.
 

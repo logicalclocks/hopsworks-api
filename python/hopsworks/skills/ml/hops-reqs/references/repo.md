@@ -204,7 +204,8 @@ request a review or run `gh release`.
 - **Branches.** Every phase commits straight to `main`: no `hops/<slug>`
   branch and no pull request. Record `system.repo.branch: main`.
 - **Releases.** An annotated tag, `git tag -a v<version> <commit> -m "<system.name> <version>"`,
-  recorded in `system.releases` with the tag in place of a URL.
+  recorded in `system.releases` with the tag in place of a URL: the first is
+  `{version: 0.1.0, kind: initial, tag: v0.1.0, commit: <commit>, at: <date>}`.
 - **Verify** fails a dirty work tree; with no remote there is nothing to push.
 - **Finishing.** Report the system directory and the commit `verify` passed on,
   and say once that `github-login` (or a remote added with `git remote add
@@ -346,7 +347,8 @@ gh release view v<version> --json url --jq .url      # recorded in system.releas
 With `system.repo.push: ssh` there is no API: push an annotated tag instead
 (`git tag -a v<version> <commit> -m "<system.name> <version>"`, `git push origin
 v<version>`), and report that the release page is created from that tag on
-GitHub. Record each release in `system.releases`, one commit `[<slug>] release:
+GitHub. Record each release in `system.releases` as `{version, kind, tag: v<version>, commit, at, url}`,
+the first with `kind: initial` and version `0.1.0`, one commit `[<slug>] release:
 v<version>`, pushed; that commit records the release and leaves `system.version`
 as it is, so it is not released itself. A release is never moved or deleted: a
 mistake is fixed by the next release.

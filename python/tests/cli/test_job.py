@@ -21,6 +21,7 @@ def _project(created: list):
             "type": job_type,
             "environmentName": "default-env",
         },
+        get_job=lambda name: None,
         create_job=lambda name, config: (
             created.append((name, config)) or SimpleNamespace(name=name)
         ),
@@ -89,6 +90,9 @@ def _submit_spark_job(
     writes = []
 
     def send(method, path, **options):
+        if method == "GET" and path[-2:] == ["jobs", "aggregate"]:
+            # The job does not exist yet.
+            return {}
         if method == "GET":
             assert path[-2:] == [kind.lower(), "configuration"]
             return {"type": "sparkJobConfiguration", **defaults}

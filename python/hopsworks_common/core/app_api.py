@@ -144,6 +144,7 @@ class AppApi:
         agent: Any | None = None,
         llm: dict[str, str] | None = None,
         sign_identity: bool = False,
+        overwrite: bool = False,
     ) -> app.App:
         """Create a new app.
 
@@ -229,9 +230,13 @@ class AppApi:
                 A public-link visitor is signed with an empty username.
                 The app should refuse a request whose signature does not verify or whose time is more than a few minutes old.
                 An app created with `agent` is signed regardless.
+            overwrite: Replace the app or job of the same name, if there is one, instead of refusing to create the app.
 
         Returns:
             The created App object.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: With status 412 when a job or app with this name exists and `overwrite` is False (Hopsworks 5.3 and later).
         """
         _client = client._get_instance()
 
@@ -367,6 +372,9 @@ class AppApi:
 
         path_params = ["project", _client._project_id, "jobs", name]
         headers = {"content-type": "application/json"}
+        if not overwrite:
+            # The backend creates or replaces the job; with this header it only creates it.
+            headers["If-None-Match"] = "*"
         _client._send_request(
             "PUT", path_params, headers=headers, data=json.dumps(config)
         )
@@ -526,8 +534,8 @@ class AppApi:
         """Read the log of the pod a running app execution has."""
         return execution_api.ExecutionApi()._get_pod_logs(app_name, execution_id)
 
-    def _delete(self, app_name: str):
-        """Delete an app."""
+    def _delete(self, app_name: str, job_id: int | None = None):
+        """Delete an app; with `job_id`, only the app with that id, answering 404 when one created since took its name."""
         _client = client._get_instance()
         path_params = [
             "project",
@@ -535,7 +543,11 @@ class AppApi:
             "jobs",
             app_name,
         ]
-        _client._send_request("DELETE", path_params)
+        _client._send_request(
+            "DELETE",
+            path_params,
+            query_params={"jobId": job_id} if job_id is not None else None,
+        )
 
     def _trim_to_none(self, value: str | None) -> str | None:
         if value is None:

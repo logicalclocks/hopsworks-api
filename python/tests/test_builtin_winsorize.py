@@ -15,8 +15,10 @@
 #
 
 import math
+import sys
 
 import pandas as pd
+import pytest
 from hsfs import engine as hopsworks_engine
 from hsfs import transformation_function
 from hsfs.builtin_transformations import winsorize
@@ -107,3 +109,33 @@ def test_winsorize_context_override():
         result["winsorize_col_0_"].tolist(), expected.tolist(), strict=False
     ):
         assert math.isnan(got) and math.isnan(want) or got == want
+
+
+def test_winsorize_runs_when_main_binds_pyspark_functions(monkeypatch):
+    # Arrange
+    spark_functions = pytest.importorskip("pyspark.sql.functions")
+    # What `from pyspark.sql.functions import *` binds in a job's or notebook's __main__.
+    main = sys.modules["__main__"]
+    monkeypatch.setattr(main, "max", spark_functions.max, raising=False)
+    monkeypatch.setattr(main, "min", spark_functions.min, raising=False)
+
+    df = pd.DataFrame({"col_0": [0.0, 1.0, 50.0, 99.0, 120.0]})
+    tf = transformation_function.TransformationFunction(
+        hopsworks_udf=winsorize("col_0"),
+        featurestore_id=1,
+        transformation_type=TransformationType.MODEL_DEPENDENT,
+    )
+    tf.transformation_statistics = [
+        FeatureDescriptiveStatistics(
+            feature_name="col_0", percentiles=[float(i) for i in range(101)]
+        )
+    ]
+    hopsworks_engine._set_instance(engine=python_engine.Engine(), engine_type="python")
+
+    # Act
+    result = TransformationFunctionEngine._apply_transformation_functions(
+        execution_graph=TransformationExecutionDAG([tf]), data=df
+    )
+
+    # Assert
+    assert result["winsorize_col_0_"].tolist() == [1.0, 1.0, 50.0, 99.0, 99.0]

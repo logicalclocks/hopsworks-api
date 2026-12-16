@@ -153,6 +153,17 @@ class TestMemoryFromEnv:
         factory.assert_called_once_with("my-llm", None)
         assert svc.call_args.kwargs["summarize"] is factory.return_value
 
+    def test_a_gateway_summarizer_is_the_deployments_own_model(self):
+        with (
+            mock.patch(
+                "hopsworks_agents.protocol.summarizers.gateway_summarizer"
+            ) as factory,
+            mock.patch("hopsworks_agents.protocol.memory.ManagedMemoryService") as svc,
+        ):
+            memory_from_env(env({"summarize": {"provider": "gateway"}}))
+        factory.assert_called_once_with(None)
+        assert svc.call_args.kwargs["summarize"] is factory.return_value
+
     def test_a_hopsworks_summarizer_without_a_deployment_is_skipped(self, caplog):
         with mock.patch("hopsworks_agents.protocol.memory.ManagedMemoryService") as svc:
             memory_from_env(env({"summarize": {"provider": "hopsworks"}}))

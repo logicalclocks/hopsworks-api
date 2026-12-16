@@ -75,6 +75,30 @@ class TestAppApiCreate:
         assert "appPort" not in body
         assert "description" not in body
 
+    def test_create_app_sends_if_none_match(self, mock_client, api, mocker):
+        mocker.patch(
+            "hopsworks_common.core.app_api.util._convert_to_abs",
+            return_value="/Projects/demo/Resources/app.py",
+        )
+
+        api.create_app("my_app", app_path="Resources/app.py")
+
+        headers = mock_client._send_request.call_args.kwargs["headers"]
+        assert headers["If-None-Match"] == "*"
+
+    def test_create_app_with_overwrite_sends_no_if_none_match(
+        self, mock_client, api, mocker
+    ):
+        mocker.patch(
+            "hopsworks_common.core.app_api.util._convert_to_abs",
+            return_value="/Projects/demo/Resources/app.py",
+        )
+
+        api.create_app("my_app", app_path="Resources/app.py", overwrite=True)
+
+        headers = mock_client._send_request.call_args.kwargs["headers"]
+        assert "If-None-Match" not in headers
+
     def test_create_streamlit_app_requires_path(self, mock_client, api):
         with pytest.raises(ValueError, match="app_path is required"):
             api.create_app("my_app")
@@ -664,6 +688,24 @@ class TestAppApiCreateKinds:
     def test_unknown_kind_is_refused(self, mock_client, api):
         with pytest.raises(ValueError, match="Unknown app_kind"):
             api.create_app("web", app_path="Resources/app.py", app_kind="DJANGO")
+
+
+class TestAppApiDelete:
+    @pytest.mark.parametrize(
+        ("job_id", "query_params"), [(17, {"jobId": 17}), (None, None)]
+    )
+    def test_names_the_app_it_means_by_its_id(self, mocker, job_id, query_params):
+        client_mock = mocker.MagicMock(_project_id=7)
+        mocker.patch(
+            "hopsworks_common.core.app_api.client._get_instance",
+            return_value=client_mock,
+        )
+
+        AppApi()._delete("sales-chat", job_id)
+
+        client_mock._send_request.assert_called_once_with(
+            "DELETE", ["project", 7, "jobs", "sales-chat"], query_params=query_params
+        )
 
 
 class TestAppGetLogs:

@@ -10,6 +10,8 @@ from hopsworks.cli.main import cli
 from hopsworks_common.app import App
 from hopsworks_common.client.exceptions import JobExecutionException
 
+from tests.cli.helpers import rest_error
+
 
 def _fake_app(**overrides):
     a = mock.MagicMock(name="App")
@@ -370,6 +372,33 @@ def test_app_create_no_db_access(mock_project):
     )
     assert result.exit_code == 0, result.output
     assert apps.create_app.call_args.kwargs["db_access"] is False
+
+
+def test_app_create_refuses_an_existing_name(mock_project):
+    apps = mock_project.get_app_api.return_value
+    apps.create_app.side_effect = rest_error(
+        412,
+        {"errorCode": 130106, "errorMsg": "A job or app named dash already exists"},
+    )
+    result = CliRunner().invoke(
+        cli, ["app", "create", "dash", "--path", "Resources/dash.py"]
+    )
+    assert result.exit_code == 1
+    assert "already exists" in result.output
+    hint = "--overwrite replaces the app or job of that name."
+    assert hint in result.output.splitlines()
+    assert "overwrite" not in apps.create_app.call_args.kwargs
+
+
+def test_app_create_overwrite(mock_project):
+    apps = mock_project.get_app_api.return_value
+    apps.create_app.return_value = _fake_app(name="dash")
+    result = CliRunner().invoke(
+        cli,
+        ["app", "create", "dash", "--path", "Resources/dash.py", "--overwrite"],
+    )
+    assert result.exit_code == 0, result.output
+    assert apps.create_app.call_args.kwargs["overwrite"] is True
 
 
 def test_app_create_idle_scale_to_zero_forwards_the_timeouts(mock_project):

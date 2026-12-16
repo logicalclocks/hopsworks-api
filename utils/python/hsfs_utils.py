@@ -24,7 +24,10 @@ from hsfs.core import (
 )
 from hsfs.statistics_config import StatisticsConfig
 from pyspark.sql import SparkSession
-from pyspark.sql.functions import col, expr, max, row_number
+from pyspark.sql.functions import col, expr, row_number
+
+# Transformation functions run with the globals of __main__, which is this script, so a name bound here must not shadow a builtin they call.
+from pyspark.sql.functions import max as spark_max
 from pyspark.sql.types import StructField, StructType, _parse_datatype_string
 from pyspark.sql.window import Window
 
@@ -495,7 +498,7 @@ def offline_fg_materialization(
     df_offsets = (
         (df if limit > filtered_count else filtered_df)
         .groupBy("partition")
-        .agg(max("offset").alias("offset"))
+        .agg(spark_max("offset").alias("offset"))
         .collect()
     )
     offset_dict = json.loads(starting_offset_string)

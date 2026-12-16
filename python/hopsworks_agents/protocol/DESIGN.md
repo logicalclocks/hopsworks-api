@@ -25,7 +25,7 @@ agui.py      AG-UI on the wire: a run becomes a turn, a turn becomes AG-UI event
 a2a.py       A2A on the wire: the Agent Card, the executor that runs a message as a turn, the SDK's JSON-RPC and REST routes
 memory.py    ChatMemory abstraction + InMemory/Sql backends + MySQL URL resolver
 tools.py     model-callable remember/recall/forget/search + framework wrapping
-summarizers.py  anthropic_summarizer, openai_summarizer (any OpenAI-compatible endpoint), hopsworks_summarizer (an LLM deployment, by name) + the default local embedder
+summarizers.py  anthropic_summarizer, openai_summarizer (any OpenAI-compatible endpoint), hopsworks_summarizer (an LLM deployment, by name), gateway_summarizer (the workload's model on the project's LLM gateway) + the default local embedder
 embeddings.py   register_sentence_transformer / load_sentence_transformer: the embedding model from the model registry, never downloaded in a pod
 vectorstore.py  embedding feature group behind a VectorStore seam
 tracing.py   env-gated OTel setup + per-framework OpenInference instrumentation

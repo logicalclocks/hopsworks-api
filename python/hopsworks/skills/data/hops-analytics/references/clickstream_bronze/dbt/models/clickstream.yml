@@ -1,0 +1,412 @@
+# The clickstream semantic layer: traffic, conversion and sales of a web shop. It is defined on the
+# three fact tables clickstream.py keeps current, one row per key, and never on the bronze tables:
+# those hold clicks delivered twice and every earlier version of an order, so a metric on them
+# counts things more than once.
+#
+# Sales are in EUR and count an order on the day it was placed, by its latest status. An order that
+# was cancelled or returned counts in no sales metric, so a past day changes when an order of it does.
+# The purchases of a session are clicks on the confirmation page; the data does not link them to orders.
+semantic_models:
+  - name: sessions
+    label: Sessions
+    description: One row per browsing session, with its events of each type.
+    model: ref('clickstream_fct_sessions')
+    defaults:
+      agg_time_dimension: started_at
+    entities:
+      - name: session
+        type: primary
+        expr: session_id
+    dimensions:
+      - name: started_at
+        label: Session start
+        type: time
+        type_params:
+          time_granularity: hour
+      - name: device
+        label: Device
+        description: mobile, desktop or tablet.
+        type: categorical
+      - name: country
+        label: Visitor country
+        description: ISO 3166 code, from the visitor's IP address.
+        type: categorical
+      - name: referrer
+        label: Referrer
+        description: Where the session came from, direct, google, instagram, newsletter, tiktok or affiliate.
+        type: categorical
+      - name: visitor
+        label: Visitor type
+        description: customer when logged in, else anonymous.
+        type: categorical
+    measures:
+      - name: session_count
+        agg: count
+        expr: session_id
+      - name: visitor_count
+        agg: count_distinct
+        expr: anonymous_id
+      - name: click_count
+        agg: sum
+        expr: clicks
+      - name: page_view_count
+        agg: sum
+        expr: page_views
+      - name: duration_seconds
+        agg: sum
+        expr: duration_s
+      - name: sessions_with_product_view
+        agg: sum_boolean
+        expr: product_views > 0
+      - name: sessions_with_cart
+        agg: sum_boolean
+        expr: add_to_carts > 0
+      - name: sessions_with_checkout
+        agg: sum_boolean
+        expr: checkouts > 0
+      - name: sessions_with_purchase
+        agg: sum_boolean
+        expr: purchases > 0
+
+  - name: product_activity
+    label: Product activity
+    description: One row per product and hour, with its views and cart events.
+    model: ref('clickstream_fct_product_activity')
+    defaults:
+      agg_time_dimension: active_at
+    entities:
+      - name: activity
+        type: primary
+        expr: cast(product_id as varchar) || ' ' || cast(hour as varchar)
+      - name: product
+        type: foreign
+        expr: product_id
+    dimensions:
+      - name: active_at
+        label: Hour
+        type: time
+        expr: hour
+        type_params:
+          time_granularity: hour
+      - name: category
+        label: Category viewed
+        type: categorical
+      - name: brand
+        label: Brand viewed
+        type: categorical
+      - name: product_name
+        label: Product viewed
+        type: categorical
+    measures:
+      - name: view_count
+        agg: sum
+        expr: views
+      - name: add_to_cart_count
+        agg: sum
+        expr: add_to_carts
+
+  - name: order_lines
+    label: Order lines
+    description: One row per product in an order, with the order's latest status.
+    model: ref('clickstream_fct_order_lines')
+    defaults:
+      agg_time_dimension: ordered_at
+    entities:
+      - name: order_line
+        type: primary
+        expr: cast(order_id as varchar) || ' ' || cast(line_number as varchar)
+      - name: order
+        type: foreign
+        expr: order_id
+      - name: customer
+        type: foreign
+        expr: customer_id
+      - name: product
+        type: foreign
+        expr: product_id
+    dimensions:
+      - name: ordered_at
+        label: Order date
+        type: time
+        expr: order_ts
+        type_params:
+          time_granularity: hour
+      - name: status
+        label: Order status
+        description: placed, paid, shipped, delivered, cancelled or returned, as it is now.
+        type: categorical
+      - name: payment_method
+        label: Payment method
+        description: card, paypal, klarna or apple_pay.
+        type: categorical
+      - name: customer_country
+        label: Customer country
+        description: ISO 3166 code of the customer's address.
+        type: categorical
+      - name: customer_segment
+        label: Customer segment
+        description: new, regular, loyal or vip.
+        type: categorical
+      - name: category
+        label: Category
+        description: shoes, apparel, electronics, home, beauty or sports.
+        type: categorical
+      - name: brand
+        label: Brand
+        type: categorical
+      - name: product_name
+        label: Product
+        type: categorical
+    measures:
+      - name: line_amount
+        description: Quantity times unit price.
+        agg: sum
+        expr: amount
+      - name: line_units
+        agg: sum
+        expr: quantity
+      - name: order_count
+        agg: count_distinct
+        expr: order_id
+      - name: buyer_count
+        agg: count_distinct
+        expr: customer_id
+
+metrics:
+  # Traffic
+  - name: sessions
+    label: Sessions
+    description: Browsing sessions, counted when they start.
+    type: simple
+    type_params:
+      measure: session_count
+  - name: visitors
+    label: Visitors
+    description: Distinct browsers, by the cookie id.
+    type: simple
+    type_params:
+      measure: visitor_count
+  - name: page_views
+    label: Page views
+    description: Views of pages other than product pages.
+    type: simple
+    type_params:
+      measure: page_view_count
+  - name: clicks
+    label: Clicks
+    description: Events of every type, each counted once however often it was delivered.
+    type: simple
+    type_params:
+      measure: click_count
+  - name: clicks_per_session
+    label: Clicks per session
+    type: ratio
+    type_params:
+      numerator: clicks
+      denominator: sessions
+  - name: session_seconds
+    label: Time in sessions
+    description: Seconds from each session's first event to its last, added up.
+    type: simple
+    type_params:
+      measure: duration_seconds
+  - name: average_session_seconds
+    label: Average session duration
+    description: Seconds from a session's first event to its last, on average.
+    type: ratio
+    type_params:
+      numerator: session_seconds
+      denominator: sessions
+
+  # Conversion: the sessions that reached each step, and their share of all sessions
+  - name: product_view_sessions
+    label: Sessions with a product view
+    type: simple
+    type_params:
+      measure: sessions_with_product_view
+  - name: cart_sessions
+    label: Sessions with an add to cart
+    type: simple
+    type_params:
+      measure: sessions_with_cart
+  - name: checkout_sessions
+    label: Sessions with a checkout
+    type: simple
+    type_params:
+      measure: sessions_with_checkout
+  - name: purchase_sessions
+    label: Sessions with a purchase
+    type: simple
+    type_params:
+      measure: sessions_with_purchase
+  - name: cart_rate
+    label: Cart rate
+    description: Share of sessions that put a product in the cart, from 0 to 1.
+    type: ratio
+    type_params:
+      numerator: cart_sessions
+      denominator: sessions
+  - name: checkout_rate
+    label: Checkout rate
+    description: Share of sessions that began a checkout, from 0 to 1.
+    type: ratio
+    type_params:
+      numerator: checkout_sessions
+      denominator: sessions
+  - name: conversion_rate
+    label: Conversion rate
+    description: Share of sessions that ended in a purchase, from 0 to 1.
+    type: ratio
+    type_params:
+      numerator: purchase_sessions
+      denominator: sessions
+
+  # Interest in products
+  - name: product_views
+    label: Product views
+    type: simple
+    type_params:
+      measure: view_count
+  - name: add_to_carts
+    label: Adds to cart
+    type: simple
+    type_params:
+      measure: add_to_cart_count
+  - name: view_to_cart_rate
+    label: View to cart rate
+    description: Adds to cart per product view, from 0.
+    type: ratio
+    type_params:
+      numerator: add_to_carts
+      denominator: product_views
+
+  # Sales
+  - name: revenue
+    label: Revenue
+    description: Value of the orders placed and neither cancelled nor returned, in EUR.
+    type: simple
+    type_params:
+      measure: line_amount
+    filter: "{{ Dimension('order_line__status') }} NOT IN ('cancelled', 'returned')"
+  - name: units_sold
+    label: Units sold
+    description: Units in orders neither cancelled nor returned.
+    type: simple
+    type_params:
+      measure: line_units
+    filter: "{{ Dimension('order_line__status') }} NOT IN ('cancelled', 'returned')"
+  - name: orders
+    label: Orders
+    description: Orders placed and neither cancelled nor returned.
+    type: simple
+    type_params:
+      measure: order_count
+    filter: "{{ Dimension('order_line__status') }} NOT IN ('cancelled', 'returned')"
+  - name: all_orders
+    label: All orders
+    description: Every order placed, the cancelled and returned ones included.
+    type: simple
+    type_params:
+      measure: order_count
+  - name: cancelled_orders
+    label: Cancelled orders
+    type: simple
+    type_params:
+      measure: order_count
+    filter: "{{ Dimension('order_line__status') }} = 'cancelled'"
+  - name: returned_orders
+    label: Returned orders
+    type: simple
+    type_params:
+      measure: order_count
+    filter: "{{ Dimension('order_line__status') }} = 'returned'"
+  - name: buyers
+    label: Buyers
+    description: Distinct customers with an order neither cancelled nor returned.
+    type: simple
+    type_params:
+      measure: buyer_count
+    filter: "{{ Dimension('order_line__status') }} NOT IN ('cancelled', 'returned')"
+  - name: average_order_value
+    label: Average order value
+    description: Revenue per order, in EUR.
+    type: ratio
+    type_params:
+      numerator: revenue
+      denominator: orders
+  - name: revenue_per_buyer
+    label: Revenue per buyer
+    description: Revenue per distinct buyer, in EUR.
+    type: ratio
+    type_params:
+      numerator: revenue
+      denominator: buyers
+  - name: cancellation_rate
+    label: Cancellation rate
+    description: Cancelled orders as a share of all orders, from 0 to 1.
+    type: ratio
+    type_params:
+      numerator: cancelled_orders
+      denominator: all_orders
+  - name: return_rate
+    label: Return rate
+    description: Returned orders as a share of all orders, from 0 to 1.
+    type: ratio
+    type_params:
+      numerator: returned_orders
+      denominator: all_orders
+  - name: revenue_per_session
+    label: Revenue per session
+    description: Revenue of the orders placed in a period per session started in it, in EUR; group it by metric_time only.
+    type: ratio
+    type_params:
+      numerator: revenue
+      denominator: sessions
+
+  # Trends, each grouped by metric_time
+  - name: revenue_trailing_7d
+    label: Revenue, trailing 7 days
+    description: Revenue over the 7 days up to each day; group it by metric_time.
+    type: cumulative
+    type_params:
+      measure: line_amount
+      cumulative_type_params:
+        window: 7 days
+        period_agg: last
+    filter: "{{ Dimension('order_line__status') }} NOT IN ('cancelled', 'returned')"
+  - name: revenue_growth_wow
+    label: Revenue growth, week over week
+    description: Revenue against the same period 7 days earlier, as a share (0.1 is 10% growth); group it by metric_time.
+    type: derived
+    type_params:
+      expr: (revenue - revenue_a_week_ago) / revenue_a_week_ago
+      metrics:
+        - name: revenue
+        - name: revenue
+          alias: revenue_a_week_ago
+          offset_window: 7 days
+
+saved_queries:
+  - name: daily_overview
+    label: Daily overview
+    description: Sessions, conversion rate, orders, revenue and average order value per day.
+    query_params:
+      metrics: [sessions, conversion_rate, orders, revenue, average_order_value]
+      group_by:
+        - TimeDimension('metric_time', 'day')
+  - name: funnel_by_device_and_referrer
+    label: Conversion by device and referrer
+    description: How many sessions of each device and referrer reached each step, and the conversion rate.
+    query_params:
+      metrics: [sessions, product_view_sessions, cart_sessions, checkout_sessions, purchase_sessions, conversion_rate]
+      group_by:
+        - Dimension('session__device')
+        - Dimension('session__referrer')
+  - name: category_sales_weekly
+    label: Sales by category, weekly
+    description: Revenue, units, orders and average order value per product category and week.
+    query_params:
+      metrics: [revenue, units_sold, orders, average_order_value]
+      group_by:
+        - TimeDimension('metric_time', 'week')
+        - Dimension('order_line__category')
