@@ -399,6 +399,7 @@ def backend(monkeypatch, registry):
         started=[],
         polls=[{"status": "COMPLETE", "username": "octo", "scopes": None}],
         sleeps=[],
+        create_only=[],
     )
 
     def start(self, scopes):
@@ -411,8 +412,9 @@ def backend(monkeypatch, registry):
             "interval": 5,
         }
 
-    def poll(self, device_code):
+    def poll(self, device_code, create_only=True):
         assert device_code == "handle"
+        state.create_only.append(create_only)
         return state.polls.pop(0)
 
     monkeypatch.setattr(GitProviderApi, "_start_github_device_login", start)
@@ -503,5 +505,83 @@ def test_login_with_options_on_a_cluster_without_the_login_saves_nothing(registr
     result = _login("--minimal")
     assert result.exit_code != 0
     assert "does not offer the GitHub login with a choice" in result.output
+    assert gh.runs == []
+    assert writes == []
+
+
+def _scopes_route_missing(self):
+    raise RestAPIError("url", mock.Mock(status_code=404, json=dict))
+
+
+@pytest.mark.parametrize(
+    "options", [("--minimal",), ("--public-only",), ("--no-workflow",), ("--no-org",)]
+)
+def test_login_with_options_asks_for_no_code_from_a_backend_without_the_choice(
+    registry, backend, monkeypatch, options
+):
+    # A backend from before the choice has the device login, and asks GitHub for its own permissions.
+    monkeypatch.setattr(
+        GitProviderApi, "_get_github_login_scopes", _scopes_route_missing
+    )
+    result = _login(*options)
+    assert result.exit_code != 0
+    assert "does not offer the GitHub login with a choice" in result.output
+    assert backend.started == []
+
+
+def test_login_without_options_works_with_a_backend_without_the_choice(
+    registry, backend, monkeypatch
+):
+    monkeypatch.setattr(
+        GitProviderApi, "_get_github_login_scopes", _scopes_route_missing
+    )
+    result = _login()
+    assert result.exit_code == 0, result.output
+    assert backend.started == [["repo", "workflow", "read:org"]]
+
+
+def test_login_replaces_a_github_com_login_github_refuses(
+    registry, backend, monkeypatch
+):
+    providers, writes, _ = registry
+    providers.append(_provider("GitHub", "jim", "github.com"))
+    monkeypatch.setattr(
+        GitProviderApi, "_get_github_login_scopes", lambda self: {"state": "REFUSED"}
+    )
+    result = _login("--minimal")
+    assert result.exit_code == 0, result.output
+    assert "GitHub refuses the login saved for github.com" in result.output
+    assert backend.started == [["read:org", "read:user"]]
+    assert backend.create_only == [False]
+    assert writes == []
+    assert "Saved the GitHub login for github.com (username octo)" in result.output
+
+
+@pytest.mark.parametrize("state", ["OK", "UNAVAILABLE", "NONE"])
+def test_login_leaves_a_github_com_login_github_does_not_refuse(
+    registry, backend, monkeypatch, state
+):
+    providers, _, _ = registry
+    providers.append(_provider("GitHub", "jim", "github.com"))
+    monkeypatch.setattr(
+        GitProviderApi, "_get_github_login_scopes", lambda self: {"state": state}
+    )
+    result = _login()
+    assert result.exit_code == 0, result.output
+    assert "already registered (username jim)" in result.output
+    assert backend.started == []
+
+
+def test_login_does_not_replace_a_refused_login_where_the_cluster_cannot(
+    registry, gh, monkeypatch
+):
+    providers, writes, _ = registry
+    providers.append(_provider("GitHub", "jim", "github.com"))
+    monkeypatch.setattr(
+        GitProviderApi, "_get_github_login_scopes", lambda self: {"state": "REFUSED"}
+    )
+    result = _login()
+    assert result.exit_code != 0
+    assert "hops git provider delete" in result.output
     assert gh.runs == []
     assert writes == []

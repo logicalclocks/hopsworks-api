@@ -23,9 +23,9 @@ Any one of three is enough. Check them in this order and use the first that work
 gh auth status
 
 # 2. A GitHub token registered in Hopsworks (Account Settings, Git providers) for the
-#    cluster's GitHub host. A Hopsworks terminal writes it to ~/.git-credentials for git over
-#    HTTPS; gh takes the same token from GH_TOKEN. Export it in each shell that runs gh, and
-#    never print it.
+#    cluster's GitHub host. A Hopsworks terminal gives it to git over HTTPS through its
+#    credential helper; gh takes the same token from GH_TOKEN. Export it in each shell that
+#    runs gh, and never print it.
 export GH_TOKEN="$(hops factory github-token 2>/dev/null)"
 [ -n "$GH_TOKEN" ] && gh api user --jq .login || unset GH_TOKEN
 #    The command says on stderr what holds a token back: git here would push with another

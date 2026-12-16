@@ -252,6 +252,21 @@ def test_sync_says_so_when_the_credentials_file_cannot_be_written(
     assert not github_host.sync("github.com", ("b", "token-b"), credentials)
 
 
+def test_sync_makes_no_copy_when_the_mounted_helper_sends_the_account(
+    tmp_path, monkeypatch
+):
+    _no_global_helper(monkeypatch, tmp_path)
+    # A helper that reads the mounted credentials, as the Terminal's `hops` does.
+    _other_helper(tmp_path, "https://me:token@github.com")
+    config = (tmp_path / "gitconfig").read_text(encoding="utf-8")
+    credentials = tmp_path / ".git-credentials"
+
+    assert github_host.sync("github.com", ("me", "token"), credentials)
+
+    assert not credentials.exists()
+    assert (tmp_path / "gitconfig").read_text(encoding="utf-8") == config
+
+
 def test_sync_is_true_without_a_credential_whatever_git_holds(tmp_path, monkeypatch):
     _no_global_helper(monkeypatch, tmp_path)
     _other_helper(tmp_path, "https://a:token-a@github.com")

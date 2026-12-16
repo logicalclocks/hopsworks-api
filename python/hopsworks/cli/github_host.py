@@ -151,7 +151,8 @@ def sync(
     """Make git over HTTPS use `credential`, and no other, for the host `name`: the account that `gh` is given.
 
     Only for a Hopsworks Terminal, whose ~/.git-credentials is the platform's to write.
-    The file is changed through `git credential-store`, which locks it as git does, and only when it differs.
+    Nothing is written when git already sends `credential`, as the Terminal's `hops` helper does from the mounted credentials: no copy of the token is made.
+    Otherwise the file is changed through `git credential-store`, which locks it as git does, and only when it differs.
     The credential store is made git's helper when git has none, as the Terminal does when it starts with a credential.
     Git is then asked which credential it would send. When another helper answers for the host with a different one,
     the store is made the helper of this host alone, unless `gh` has a login of its own for the host: then git's helper
@@ -168,6 +169,8 @@ def sync(
     default = Path.home() / ".git-credentials"
     path = path or default
     name = name.lower()
+    if credential is not None and git_credential(name) == credential:
+        return True
     if stored_credential(name, path) != credential:
         target = f"protocol=https\nhost={name}\n"
         store = ["git", "credential-store", "--file", str(path)]

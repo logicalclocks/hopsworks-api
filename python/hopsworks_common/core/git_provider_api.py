@@ -121,13 +121,16 @@ class GitProviderApi:
             query_params={"scopes": " ".join(scopes)},
         )
 
-    def _poll_github_device_login(self, device_code: str) -> dict:
+    def _poll_github_device_login(
+        self, device_code: str, create_only: bool = True
+    ) -> dict:
         # createOnly: a github.com credential saved while the user approves the login is kept, and the status is EXISTS.
+        # Without it the login replaces the credential the account has.
         return client._get_instance()._send_request(
             "POST",
             ["users", "git", "provider", "github", "device", "token"],
             headers={"content-type": "application/json"},
-            data=json.dumps({"deviceCode": device_code, "createOnly": True}),
+            data=json.dumps({"deviceCode": device_code, "createOnly": create_only}),
         )
 
     def _delete_provider(self, provider: str, host: str):

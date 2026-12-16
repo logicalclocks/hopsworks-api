@@ -478,8 +478,29 @@ def _login_scopes(
     return [scope for scope in scopes if scope]
 
 
-def _backend_device_login(scopes: list[str]) -> dict | None:
+def _github_login_state() -> str | None:
+    """What GitHub says of the account's github.com login, as the backend reads it: NONE, OK, REFUSED or UNAVAILABLE.
+
+    Returns:
+        None when the backend predates the read, and with it the choice of permissions.
+
+    Raises:
+        click.ClickException: When the backend fails to answer.
+    """
+    try:
+        return git_provider_api.GitProviderApi()._get_github_login_scopes().get("state")
+    except RestAPIError as exc:
+        if getattr(exc.response, "status_code", None) in (404, 405):
+            return None
+        raise click.ClickException(
+            f"The GitHub login of your account could not be checked: {_reason(exc)}"
+        ) from exc
+
+
+def _backend_device_login(scopes: list[str], replace: bool = False) -> dict | None:
     """Log in to github.com with the backend's device login, which saves the login unless the account has one.
+
+    With `replace`, the login replaces the account's github.com login instead.
 
     Returns:
         The poll's last answer, COMPLETE or EXISTS; None when the cluster does not offer the login.
@@ -511,7 +532,9 @@ def _backend_device_login(scopes: list[str]) -> dict | None:
         # A second over the interval: GitHub slows a client that polls early.
         time.sleep(interval + 1)
         try:
-            login = api._poll_github_device_login(device["deviceCode"])
+            login = api._poll_github_device_login(
+                device["deviceCode"], create_only=not replace
+            )
         except RestAPIError as exc:
             raise click.ClickException(
                 f"The GitHub login failed: {_reason(exc)}"
@@ -578,6 +601,7 @@ def login_cmd(
 
     The saved login is used by every project, job and terminal of your account, as a token saved under Account settings > Git providers is.
     A provider already registered for the host is left alone: nothing is logged in or saved.
+    Only a github.com login that GitHub refuses, such as one that expired, is replaced by the new login.
     On github.com the cluster makes the login, with the permissions the options choose: by default all repositories, Actions workflows and organization membership, as Account settings asks for.
     On another host, or on a cluster that does not offer that login, the GitHub CLI makes it in a configuration of its own, without the right to delete repositories: its own login (`gh auth login`, `github-login`) is neither used nor changed.
 
@@ -600,20 +624,43 @@ def login_cmd(
         )
     session.get_project(ctx)
     existing = find_provider("GitHub", host)
-    if existing:
+    state = (
+        _github_login_state()
+        if host == _BACKEND_LOGIN_HOST and (chosen or existing)
+        else None
+    )
+    replace = bool(existing) and state == "REFUSED"
+    if existing and not replace:
         output.info(
             "GitHub token for %s is already registered (username %s): left as it is.",
             host,
             existing.username,
         )
         return
+    # Asked before a device code is: a backend without the read asks GitHub for its own permissions, whatever the options say.
+    if chosen and state is None:
+        raise click.ClickException(
+            "This cluster does not offer the GitHub login with a choice of permissions: "
+            "log in without the options, or save a token with `hops git provider set`."
+        )
+    if replace:
+        output.info(
+            "GitHub refuses the login saved for %s (username %s): the new login replaces it.",
+            host,
+            existing.username,
+        )
     output.info(
         "The login is saved as your Hopsworks account's GitHub provider for %s: "
         "every project, job and terminal of yours uses it.",
         host,
     )
     if host == _BACKEND_LOGIN_HOST:
-        login = _backend_device_login(scopes)
+        login = _backend_device_login(scopes, replace=replace)
+        if login is None and replace:
+            raise click.ClickException(
+                "This cluster does not offer the GitHub login that replaces a saved one: "
+                "remove it with `hops git provider delete`, then log in again."
+            )
         if login is None and chosen:
             raise click.ClickException(
                 "This cluster does not offer the GitHub login with a choice of permissions: "
