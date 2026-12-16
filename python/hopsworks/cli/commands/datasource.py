@@ -773,6 +773,17 @@ def _check_rest(v: dict[str, Any]) -> str | None:
     )
 
 
+GITHUB_PERIODS = (
+    "LAST_30_DAYS",
+    "LAST_90_DAYS",
+    "LAST_180_DAYS",
+    "LAST_1_YEAR",
+    "PREVIOUS_YEAR",
+    "THIS_AND_PREVIOUS_YEAR",
+    "LAST_2_YEARS",
+    "LAST_5_YEARS",
+    "LAST_10_YEARS",
+)
 _CRM_NEEDS = {
     "HUBSPOT": ("--api-key",),
     "PIPEDRIVE": ("--api-key",),
@@ -793,6 +804,7 @@ _CRM_NEEDS = {
     "STRIPE": ("--api-key",),
     "SLACK": ("--api-key",),
     "NOTION": ("--api-key",),
+    "GITHUB": ("--owner", "--repository"),
 }
 # Shopify takes a private app password, or an app's client ID and secret (a token is
 # minted at each run).
@@ -818,7 +830,7 @@ _CRM_AUTH_NEEDS = {
 }
 # What an --auth-method may also take; the type's other methods refuse it.
 _CRM_AUTH_OPTIONAL = {"ZENDESK": {"OAUTH_CLIENT_CREDENTIALS": ("--scopes",)}}
-_CRM_OPTIONAL = {"SLACK": ("--channels",)}
+_CRM_OPTIONAL = {"SLACK": ("--channels",), "GITHUB": ("--period",)}
 
 
 def _crm_allowed(crm: str) -> set[str]:
@@ -1670,7 +1682,7 @@ _SPECS: dict[str, _Spec] = {
                 "for ZENDESK the API token or OAuth access token, "
                 "for STRIPE the secret key, for SLACK a bot or user token, "
                 "for NOTION the internal integration secret. "
-                "Required except for GOOGLE_ADS, GOOGLE_ANALYTICS and SHOPIFY, "
+                "Required except for GOOGLE_ADS, GOOGLE_ANALYTICS, SHOPIFY and GITHUB, "
                 "for SALESFORCE and ZENDESK except with --auth-method OAUTH_CLIENT_CREDENTIALS, "
                 "and for SERVICENOW only with --auth-method API_KEY.",
                 secret=True,
@@ -1791,6 +1803,25 @@ _SPECS: dict[str, _Spec] = {
                 "Left out, every public channel the token can read; "
                 "a bot token reads only the channels it was added to.",
                 kind="list",
+            ),
+            _Opt(
+                "--owner",
+                "owner",
+                "The user or organization that owns the repository, for GITHUB, "
+                "as in github.com/<owner>/<repository>. A GitHub data source takes no token: "
+                "each run reads GitHub as the GitHub login of the member who runs it "
+                "(hops git provider login).",
+            ),
+            _Opt(
+                "--repository",
+                "repository",
+                "The repository's name, for GITHUB.",
+            ),
+            _Opt(
+                "--period",
+                "period",
+                "Which rows a GITHUB run loads, by when they were created; LAST_1_YEAR if left out.",
+                choices=GITHUB_PERIODS,
             ),
         ),
         check=_check_crm,

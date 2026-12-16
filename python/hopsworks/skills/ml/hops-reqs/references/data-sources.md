@@ -75,7 +75,7 @@ index must be loaded, or the source is an API with no table to mount.
 | adls | Azure Data Lake Storage | `--account-name`, `--generation`, `--directory-id`, `--application-id` | `--service-credential` (`HOPSWORKS_DS_ADLS_SERVICE_CREDENTIAL`) |
 | bigquery | Google BigQuery | `--parent-project`, `--key-path` | none; the key file is uploaded to HopsFS first |
 | confluence | Confluence Cloud or Data Center spaces, mirrored into a Delta feature group by `hops datasource sync --space`; Cloud also needs `--username` | `--deployment`, `--url` | `--token` (`HOPSWORKS_DS_CONFLUENCE_TOKEN`) |
-| crm | CRM and analytics APIs: HubSpot, Salesforce (`--auth-method`, `--user` or `--domain` and `--client-id`), Pipedrive, Freshdesk, Facebook Ads, Google Ads, Google Analytics, Shopify, Zendesk (`--subdomain`, `--auth-method`, `--email`), ServiceNow (`--instance`, `--auth-method`, `--user`, `--client-id`), Stripe, Slack (`--channels`), Notion | `--crm-type` | `--api-key`, `--password`, `--dev-token`, `--refresh-token`, `--private-app-password`, `--client-secret` (`HOPSWORKS_DS_CRM_<OPTION>`) |
+| crm | CRM and analytics APIs: HubSpot, Salesforce (`--auth-method`, `--user` or `--domain` and `--client-id`), Pipedrive, Freshdesk, Facebook Ads, Google Ads, Google Analytics, Shopify, Zendesk (`--subdomain`, `--auth-method`, `--email`), ServiceNow (`--instance`, `--auth-method`, `--user`, `--client-id`), Stripe, Slack (`--channels`), Notion, GitHub (`--owner`, `--repository`, `--period`) | `--crm-type` | `--api-key`, `--password`, `--dev-token`, `--refresh-token`, `--private-app-password`, `--client-secret` (`HOPSWORKS_DS_CRM_<OPTION>`) |
 | elasticsearch | Elasticsearch | `--host` | `--password`, `--api-key`, `--truststore-password` (`HOPSWORKS_DS_ELASTICSEARCH_<OPTION>`) |
 | gcs | Google Cloud Storage | `--bucket`, `--key-path` | `--encryption-key` (`HOPSWORKS_DS_GCS_ENCRYPTION_KEY`) |
 | glue | AWS Glue Data Catalog | `--database`, `--region` | `--secret-key`, `--session-token` (`HOPSWORKS_DS_GLUE_<OPTION>`) |
@@ -130,7 +130,15 @@ Each row is a page of the database; its properties arrive as one JSON column, `p
 
 Pipedrive custom fields load under their names in snake_case, such as `contract_value`.
 
-Zendesk, ServiceNow, Stripe, Slack and Notion load in full, like the other CRM sources: each run reads every selected resource from the start.
+GitHub (`--crm-type GITHUB`) reads one repository, `--owner` and `--repository` as in `github.com/<owner>/<repository>`, and takes no token.
+Each run reads GitHub as the GitHub login of the member who runs it: log in once with `hops git provider login --host github.com` or in Account settings > Git providers.
+A private repository needs a login that may read it.
+Its tables are `issues`, `pull_requests`, `stargazers` and `repo_events`; nested values (authors, comments, reactions, payloads) arrive as JSON text.
+`--period` picks the rows by when they were created: `LAST_30_DAYS`, `LAST_90_DAYS`, `LAST_180_DAYS`, `LAST_1_YEAR` (the default), `PREVIOUS_YEAR`, `THIS_AND_PREVIOUS_YEAR`, `LAST_2_YEARS`, `LAST_5_YEARS` or `LAST_10_YEARS`.
+GitHub keeps at most 300 events of a repository, from the past 30 days.
+An ingestion job uses the GitHub login of the member who saved it, only in the runs that member starts; after another member saves it, its owner saves it again.
+
+Zendesk, ServiceNow, Stripe, Slack, Notion and GitHub load in full, like the other CRM sources: each run reads every selected resource from the start.
 
 After creating the connector, find and inspect the table before deciding how it
 enters the feature store:

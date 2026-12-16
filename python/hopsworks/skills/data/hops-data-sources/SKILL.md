@@ -2,7 +2,7 @@
 name: hops-data-sources
 description: Mount or ingest a table from a supported datasource.
   Mount tables from a datasource as an external feature group or ingest data into a new feature group using DLTHub.
-  Auto-invoke when user works with external data (Snowflake, BigQuery, Redshift, S3, ADLS, GCS, JDBC, SQL, Databricks Unity Catalog, Postgres, MySQL, Oracle, ClickHouse, Teradata, SQL Server, SAP, MongoDB, Elasticsearch, another Hopsworks cluster, CRM, Zendesk, ServiceNow, Stripe, Slack, Notion, REST APIs, Gmail, Outlook, Confluence) or copies files from SharePoint, S3, GCS, ADLS, an SFTP server or a Google Drive folder into a dataset.
+  Auto-invoke when user works with external data (Snowflake, BigQuery, Redshift, S3, ADLS, GCS, JDBC, SQL, Databricks Unity Catalog, Postgres, MySQL, Oracle, ClickHouse, Teradata, SQL Server, SAP, MongoDB, Elasticsearch, another Hopsworks cluster, CRM, Zendesk, ServiceNow, Stripe, Slack, Notion, GitHub, REST APIs, Gmail, Outlook, Confluence) or copies files from SharePoint, S3, GCS, ADLS, an SFTP server or a Google Drive folder into a dataset.
   For searching copied emails use hops-email-search; for searching copied Confluence pages use hops-confluence-search; for searching copied files use hops-files-search.
 ---
 

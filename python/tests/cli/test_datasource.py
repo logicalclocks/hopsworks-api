@@ -472,6 +472,16 @@ _SERVICENOW = ["crm", "n", "--crm-type", "SERVICENOW", "--instance", "dev12345"]
         (["crm", "n", "--crm-type", "SLACK", "--api-key", "k"], {"apiKey": "k"}),
         (["crm", "n", "--crm-type", "NOTION", "--api-key", "k"], {"apiKey": "k"}),
         (
+            ["crm", "n", "--crm-type", "GITHUB", "--owner", "acme"]
+            + ["--repository", "widgets"],
+            {"owner": "acme", "repository": "widgets"},
+        ),
+        (
+            ["crm", "n", "--crm-type", "GITHUB", "--owner", "acme"]
+            + ["--repository", "widgets", "--period", "PREVIOUS_YEAR"],
+            {"owner": "acme", "repository": "widgets", "period": "PREVIOUS_YEAR"},
+        ),
+        (
             [
                 *["crm", "n", "--crm-type", "SLACK", "--api-key", "k"],
                 *["--channels", " general, C0123456789,,salesTeam "],
@@ -496,6 +506,9 @@ def test_crm_auth_method_types_send_the_contract_fields(argv, sent):
         "channels",
         "scopes",
         "domain",
+        "owner",
+        "repository",
+        "period",
     }
     assert body["crmType"] == argv[3]
     assert {k: v for k, v in body.items() if k in crm_fields} == sent
@@ -583,6 +596,18 @@ def test_crm_auth_method_types_send_the_contract_fields(argv, sent):
         (
             ["crm", "n", "--crm-type", "NOTION", "--api-key", "k", "--channels", "c"],
             "--channels",
+        ),
+        (["crm", "n", "--crm-type", "GITHUB", "--owner", "acme"], "--repository"),
+        (["crm", "n", "--crm-type", "GITHUB", "--repository", "widgets"], "--owner"),
+        (
+            ["crm", "n", "--crm-type", "GITHUB", "--owner", "acme"]
+            + ["--repository", "widgets", "--api-key", "k"],
+            "--api-key",
+        ),
+        (
+            ["crm", "n", "--crm-type", "SLACK", "--api-key", "k", "--period"]
+            + ["LAST_1_YEAR"],
+            "--period",
         ),
     ],
 )
