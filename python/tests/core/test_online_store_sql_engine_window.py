@@ -14,6 +14,7 @@
 #   limitations under the License.
 #
 import asyncio
+import gc
 import logging
 from datetime import datetime, timedelta, timezone
 
@@ -25,6 +26,7 @@ from hsfs.core.online_store_sql_engine import OnlineStoreSqlClient
 def make_engine():
     engine = OnlineStoreSqlClient.__new__(OnlineStoreSqlClient)
     engine._skip_fg_ids = set()
+    engine._serving_key_by_serving_index = {}
     engine._aggregate_window_by_serving_index = {}
     engine._rank_cap_by_serving_index = {}
     engine._scan_prepared_statements = {}
@@ -640,6 +642,28 @@ class TestBatchCollectDirectScans:
         assert captured["scan_statements"] == {0: "direct"}
 
 
+class TestStatementsOfLabelOnlyGroups:
+    """A label-only root keeps the keys other joins take from it, which can be part of its own key."""
+
+    def _statements(self, *keys):
+        engine = make_engine()
+        engine._serving_key_by_serving_index = {0: [_ServingKey(key) for key in keys]}
+        statement = ServingPreparedStatement(
+            feature_group_id=1,
+            prepared_statement_index=0,
+            prepared_statement_parameters=[
+                {"name": "id", "index": 1},
+                {"name": "ts", "index": 2},
+            ],
+            query_online="SELECT `id` FROM `t` WHERE (`id`, `ts`) IN ?",
+        )
+        return engine._parametrize_prepared_statements([statement], batch=True)
+
+    def test_a_statement_with_unbound_keys_is_not_prepared(self):
+        assert self._statements("id") == {}
+        assert list(self._statements("id", "ts")) == [0]
+
+
 class TestFailedBatchReads:
     """The task thread retries a batch, and a leftover scan would hold a connection against it."""
 
@@ -657,8 +681,12 @@ class TestFailedBatchReads:
 
         engine._query_async_sql = query
         binds = [{"user_id": i} for i in range(3)]
+        reported = []
 
         async def run():
+            asyncio.get_running_loop().set_exception_handler(
+                lambda _loop, context: reported.append(context)
+            )
             before = asyncio.all_tasks()
             # asyncio's own TimeoutError before Python 3.11
             with pytest.raises((error, asyncio.TimeoutError)):
@@ -668,6 +696,8 @@ class TestFailedBatchReads:
             return asyncio.all_tasks() - before
 
         assert asyncio.run(run()) == set()
+        gc.collect()
+        assert reported == []
 
 
 class TestFalsyServingKeys:

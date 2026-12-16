@@ -110,12 +110,14 @@ async def _gather_or_cancel(*coroutines, timeout: float | None = None) -> list[A
     The task thread retries a read that lost its connection, and the siblings of the failed attempt would hold the pool's connections against it.
     """
     tasks = [asyncio.ensure_future(coroutine) for coroutine in coroutines]
+    gathered = asyncio.gather(*tasks)
     try:
-        return await asyncio.wait_for(asyncio.gather(*tasks), timeout=timeout)
+        return await asyncio.wait_for(gathered, timeout=timeout)
     except BaseException:
         for task in tasks:
             task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        # `gathered` as well: asyncio logs the error of a future that nobody asked for.
+        await asyncio.gather(*tasks, gathered, return_exceptions=True)
         raise
 
 
@@ -456,6 +458,14 @@ class OnlineStoreSqlClient:
         prepared_statements_dict = {}
         for prepared_statement in prepared_statements:
             if prepared_statement.feature_group_id in self._skip_fg_ids:
+                continue
+            serving_keys = self.serving_key_by_serving_index.get(
+                prepared_statement.prepared_statement_index
+            )
+            if serving_keys and not {
+                param.name for param in prepared_statement.prepared_statement_parameters
+            } <= {sk.feature_name for sk in serving_keys}:
+                # A feature group that contributes labels only keeps just the serving keys that other joins take from it, and they do not address a row of its own.
                 continue
             query_online = str(prepared_statement.query_online).replace("\n", " ")
 
@@ -830,6 +840,9 @@ class OnlineStoreSqlClient:
             else None
         )
         for prepared_statement_index in prepared_statement_objects:
+            if prepared_statement_index not in self.serving_key_by_serving_index:
+                # a feature group that contributes labels only, as in the batch
+                continue
             pk_entry = {}
             next_statement = False
             for sk in self.serving_key_by_serving_index[prepared_statement_index]:

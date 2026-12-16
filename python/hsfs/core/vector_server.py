@@ -2952,7 +2952,8 @@ class VectorServer:
             key_name = statement.prepared_statement_parameters[0].name
             feature_type = self._ronsql_feature_type(statement, key_name)
             indices_by_key: dict[Any, list[int]] = {}
-            literals: list[str] = []
+            # for a key of unknown type, which a row can spell differently
+            indices_by_literal: dict[str, list[int]] = {}
             for idx, entry in enumerate(entries):
                 value = self._entry_value(entry, key_name, statement)
                 if value is None:
@@ -2961,7 +2962,8 @@ class VectorServer:
                     self._entity_key(value, feature_type), []
                 )
                 if not indices:
-                    literals.append(self._ronsql_literal(value, feature_type))
+                    literal = self._ronsql_literal(value, feature_type)
+                    indices_by_literal[literal] = indices
                 indices.append(idx)
             snowflake = bool(getattr(statement, "snowflake_template", None))
             context = {
@@ -2971,6 +2973,7 @@ class VectorServer:
                 "prefix": "" if snowflake else (statement.prefix or ""),
                 "feature_type": feature_type,
                 "indices_by_key": indices_by_key,
+                "indices_by_literal": indices_by_literal,
                 "rows": [],
                 "refused": False,
             }
@@ -2981,7 +2984,7 @@ class VectorServer:
                 else [statement.query_ronsql]
             )
             for template in templates:
-                for chunk in self._chunk_ronsql_literals(literals):
+                for chunk in self._chunk_ronsql_literals(list(indices_by_literal)):
                     tasks.append((context, template, chunk))
         return contexts, tasks
 
@@ -3040,9 +3043,12 @@ class VectorServer:
                     self._entity_key(row_value, context["feature_type"])
                 )
                 if indices is None:
-                    # a key of unknown type, given as a string
-                    indices = indices_by_key.get(str(row_value), [])
-                for idx in indices:
+                    indices = indices_by_key.get(str(row_value))
+                if indices is None and row_value is not None:
+                    indices = context["indices_by_literal"].get(
+                        self._ronsql_literal(row_value), []
+                    )
+                for idx in indices or []:
                     row_hits.add(idx)
                     results[idx].update(
                         {

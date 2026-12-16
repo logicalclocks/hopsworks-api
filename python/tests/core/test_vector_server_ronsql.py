@@ -1518,6 +1518,8 @@ class TestBatchAggregateGrouping:
                 "2026-01-01 00:00:00.005",
             ),
             ("boolean", True, 1),
+            (None, datetime(2026, 1, 1), "2026-01-01 00:00:00"),
+            (None, "7", 7),
         ],
     )
     def test_a_row_matches_its_request_in_any_spelling(
