@@ -21,6 +21,10 @@ if TYPE_CHECKING:
 API_VERSION = "hopsworks.ai/factory/v1"
 # Bytes of UTF-8, the size of the cluster's column for a definition.
 MAX_LENGTH = 29000
+# What the Factory page filters its cards by, tools as tags and programming languages as languages: a few short
+# labels each.
+MAX_TAGS = 8
+MAX_TAG_LENGTH = 32
 # The built-in factories; a project factory cannot take their names.
 BUILTINS = (
     "ml-batch",
@@ -177,6 +181,8 @@ def problems(doc: dict) -> list[str]:
         found.append("title must be text of at most 255 characters.")
     if "description" in doc and not isinstance(doc["description"], str):
         found.append("description must be text.")
+    _check_tags(doc.get("tags"), "tags", found)
+    _check_tags(doc.get("languages"), "languages", found)
     if "chat" in doc and not isinstance(doc["chat"], str):
         found.append(
             "chat must be text: what the requirements chat asks about, in prose."
@@ -537,6 +543,8 @@ def _check_presets(presets: Any, ids: set[str], found: list[str]) -> None:
             seen.add(pid)
         if not _text(preset.get("label")):
             found.append(f"{where}.label is required.")
+        _check_tags(preset.get("tags"), f"{where}.tags", found)
+        _check_tags(preset.get("languages"), f"{where}.languages", found)
         answers = preset.get("answers")
         if not isinstance(answers, dict):
             found.append(f"{where}.answers must be a mapping of field ids to answers.")
@@ -545,6 +553,23 @@ def _check_presets(presets: Any, ids: set[str], found: list[str]) -> None:
             f"{where}.answers names {fid}, which is not a field of the form."
             for fid in answers
             if fid not in ids
+        )
+
+
+def _check_tags(tags: Any, where: str, found: list[str]) -> None:
+    if tags is None:
+        return
+    if (
+        not isinstance(tags, list)
+        or len(tags) > MAX_TAGS
+        # The cluster counts UTF-16 code units, two for a character outside the basic plane.
+        or any(
+            not _text(tag) or len(tag.encode("utf-16-le")) // 2 > MAX_TAG_LENGTH
+            for tag in tags
+        )
+    ):
+        found.append(
+            f"{where} must be a list of at most {MAX_TAGS} labels of at most {MAX_TAG_LENGTH} characters each."
         )
 
 
