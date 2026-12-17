@@ -237,11 +237,10 @@ class TestEnabled:
         server = vector_server.VectorServer.__new__(vector_server.VectorServer)
         server._feature_view_name = FEATURE_VIEW
         server._feature_view_version = VERSION
-        server._training_dataset_version = None
 
-        server._init_transformation(entity)
+        server._init_transformation(entity, None)
         assert server._telemetry is None
-        server._init_transformation(entity, timed=True)
+        server._init_transformation(entity, None, timed=True)
         assert server._telemetry is not None
 
     def test_separate_phase_passes_each_trace_the_first_row(

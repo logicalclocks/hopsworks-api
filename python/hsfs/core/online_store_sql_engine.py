@@ -684,12 +684,7 @@ class OnlineStoreSqlClient:
                 map(
                     lambda e, prepared_statement_index=prepared_statement_index: tuple(
                         [
-                            (
-                                e.get(sk.required_serving_key)
-                                # Check if there is any entry matched with feature name,
-                                # if the required serving key is not provided.
-                                or e.get(sk.feature_name)
-                            )
+                            sk._value_in(e)
                             for sk in self.serving_key_by_serving_index[
                                 prepared_statement_index
                             ]
@@ -983,10 +978,7 @@ class OnlineStoreSqlClient:
                 _logger.debug(
                     f"Get result key for serving key {sk.required_serving_key} or {sk.feature_name}"
                 )
-            result_key.append(
-                result_dict.get(sk.required_serving_key)
-                or result_dict.get(sk.feature_name)
-            )
+            result_key.append(sk._value_in(result_dict))
         if _logger.isEnabledFor(logging.DEBUG):
             _logger.debug(f"Result key: {result_key}")
         return tuple(result_key)

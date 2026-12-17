@@ -3360,7 +3360,7 @@ class TestFeatureViewEngine:
         # Verify predictions tuple structure
         predictions_tuple = call_args[1]["predictions"]
         assert predictions_tuple[0] is predictions_data
-        assert predictions_tuple[1] == list(fv._label_column_names)
+        assert predictions_tuple[1] == fv._label_column_names
         assert predictions_tuple[2] == constants.FEATURE_LOGGING.PREDICTIONS
 
         # Verify serving_keys tuple structure
@@ -3603,7 +3603,7 @@ class TestFeatureViewEngine:
         # Verify predictions tuple structure
         predictions_tuple = call_args[1]["predictions"]
         assert predictions_tuple[0] is predictions_data
-        assert predictions_tuple[1] == list(fv._label_column_names)
+        assert predictions_tuple[1] == fv._label_column_names
         assert predictions_tuple[2] == constants.FEATURE_LOGGING.PREDICTIONS
 
         # Verify serving_keys tuple structure
@@ -3878,7 +3878,7 @@ class TestFeatureViewEngine:
         # Verify predictions tuple structure
         predictions_tuple = call_args[1]["predictions"]
         assert predictions_tuple[0] is predictions_data
-        assert predictions_tuple[1] == list(fv._label_column_names)
+        assert predictions_tuple[1] == fv._label_column_names
         assert predictions_tuple[2] == constants.FEATURE_LOGGING.PREDICTIONS
 
         # Verify serving_keys tuple structure
@@ -4838,7 +4838,7 @@ class TestFeatureViewEngine:
             fv, "_get_untransformed_feature_names", return_value=["feature_1"]
         )
         label_names = mocker.patch.object(
-            fv, "_get_label_column_names", return_value={"label"}
+            fv, "_get_label_column_names", return_value=["label"]
         )
 
         # Act

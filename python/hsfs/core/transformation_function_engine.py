@@ -43,8 +43,11 @@ from hsfs import (
     training_dataset,
     transformation_function,
 )
-from hsfs.core import transformation_function_api
-from hsfs.core.transformation_execution_dag import TransformationExecutionDAG
+from hsfs.core import arrow_udf, transformation_function_api
+from hsfs.core.transformation_execution_dag import (
+    TransformationExecutionDAG,
+    _dropped_feature_names,
+)
 from hsfs.hopsworks_udf import (
     _REQUEST_TRANSFORMATION_CONTEXT,
     HopsworksUdf,
@@ -86,6 +89,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     import pyspark.sql as spark_sql
+    from hsfs.core.feature_descriptive_statistics import FeatureDescriptiveStatistics
 
 
 class TransformationFunctionEngine:
@@ -604,20 +608,15 @@ class TransformationFunctionEngine:
         Returns:
             The set of dropped feature names and the ordered list of resulting columns.
         """
-        dropped_features: set[str] = set()
-        tf_output_cols: list[str] = []
-        tf_output_set: set[str] = set()
-        for tf in execution_graph.nodes:
-            udf = tf.hopsworks_udf
-            if udf.dropped_features:
-                dropped_features.update(
-                    {f for f in udf.dropped_features if f not in expected_features}
-                    if expected_features is not None
-                    else udf.dropped_features
-                )
-            for col in udf.output_column_names:
-                tf_output_set.add(col)
-                tf_output_cols.append(col)
+        dropped_features = _dropped_feature_names(execution_graph.nodes)
+        if expected_features is not None:
+            dropped_features -= set(expected_features)
+        tf_output_cols = [
+            col
+            for tf in execution_graph.nodes
+            for col in tf.hopsworks_udf.output_column_names
+        ]
+        tf_output_set = set(tf_output_cols)
         column_order = [
             c for c in data_columns if c not in tf_output_set
         ] + tf_output_cols
@@ -686,6 +685,7 @@ class TransformationFunctionEngine:
                     engine_type=engine_type,
                     # A forked worker inherits whatever context the pool was forked under, and its initializer clears that, so the request's context travels with each task instead.
                     transformation_context=transformation_context,
+                    input_types=execution_graph._input_types(tf),
                 )
 
             if observer is None:
@@ -708,6 +708,7 @@ class TransformationFunctionEngine:
                         data=task_inputs(tf),
                         online=online,
                         engine_type=engine_type,
+                        input_types=execution_graph._input_types(tf),
                     ),
                 )
         else:
@@ -719,6 +720,7 @@ class TransformationFunctionEngine:
                         data=task_inputs(tf),
                         online=online,
                         engine_type=engine_type,
+                        input_types=execution_graph._input_types(tf),
                     )
                 except BaseException as error:
                     observer._finish(tf, started, error)
@@ -875,7 +877,15 @@ class TransformationFunctionEngine:
                     predecessor_columns=predecessor_cols or None,
                 )
             else:
-                udf_kwargs["data"] = data
+                # The outputs of predecessors, which the frame lacks or holds under the same name before the transformation.
+                columns = {
+                    c: column_store[c] if c in column_store else data[c] for c in needed
+                }
+                udf_kwargs["data"] = (
+                    pl.DataFrame(columns)
+                    if HAS_POLARS and isinstance(data, pl.DataFrame)
+                    else pd.DataFrame(columns)
+                )
             return pool.submit(TransformationFunctionEngine._execute_udf, **udf_kwargs)
 
         try:
@@ -897,8 +907,13 @@ class TransformationFunctionEngine:
 
         if isinstance(transformed_data, pd.DataFrame):
             if is_batch:
+                # By position, as for polars and dictionaries: concat aligns on the index.
                 return pd.concat(
-                    [transformed_data, pd.DataFrame(request_parameters)], axis=1
+                    [
+                        transformed_data,
+                        pd.DataFrame(request_parameters, index=transformed_data.index),
+                    ],
+                    axis=1,
                 )
             return transformed_data.assign(**request_parameters)
         if HAS_POLARS and isinstance(transformed_data, pl.DataFrame):
@@ -1110,6 +1125,7 @@ class TransformationFunctionEngine:
         is_polars: bool = False,
         columns: list[str] | None = None,
         predecessor_columns: dict[str, Any] | None = None,
+        input_types: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]] | pd.DataFrame | pl.DataFrame:
         """Execute a single UDF on the given data.
 
@@ -1129,6 +1145,8 @@ class TransformationFunctionEngine:
             columns: Subset of columns to select from the shared-memory DataFrame.
             predecessor_columns: Column values produced by predecessor UDFs that override
                 columns read from shared memory.
+            input_types: Arrow types of the inputs by feature name, for an Arrow UDF on a dict or a list of dicts.
+                An input without one is inferred from its values.
 
         Returns:
             The transformed data in the same container type as the input
@@ -1155,6 +1173,7 @@ class TransformationFunctionEngine:
                 is_polars=is_polars,
                 columns=columns,
                 predecessor_columns=predecessor_columns,
+                input_types=input_types,
             )
 
     @staticmethod
@@ -1168,6 +1187,7 @@ class TransformationFunctionEngine:
         is_polars: bool,
         columns: list[str] | None,
         predecessor_columns: dict[str, Any] | None,
+        input_types: dict[str, Any] | None = None,
     ) -> Any:
         """Run one prepared UDF job, with this job's serving context already bound."""
         if shm_name is not None:
@@ -1186,6 +1206,19 @@ class TransformationFunctionEngine:
         # Check dict/list first: these are the dominant types on the online
         # serving hot path and avoid the multiple isinstance() checks inside
         # _check_supported_dataframe() that all fail for non-DataFrame types.
+        if (
+            isinstance(data, (dict, list))
+            and udf.execution_mode == UDFExecutionMode.ARROW
+        ):
+            rows = [data] if isinstance(data, dict) else data
+            results = TransformationFunctionEngine._apply_arrow_udf_on_rows(
+                udf=udf,
+                rows=rows,
+                online=online,
+                engine_type=engine_type,
+                input_types=input_types,
+            )
+            return results[0] if isinstance(data, dict) else results
         if isinstance(data, dict):
             return TransformationFunctionEngine._apply_udf_on_dict(
                 udf=udf, data=data, online=online, engine_type=engine_type
@@ -1205,6 +1238,77 @@ class TransformationFunctionEngine:
         raise exceptions.FeatureStoreException(
             f"Dataframe type {type(data)} not supported in the engine."
         )
+
+    @staticmethod
+    def _apply_arrow_udf_on_rows(
+        udf: HopsworksUdf,
+        rows: list[dict[str, Any]],
+        online: bool | None = True,
+        engine_type: str | None = None,
+        input_types: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Apply an Arrow UDF to records with one call of the function.
+
+        An input without a known type, such as a request parameter, has the type of its value.
+        Records that differ in the type of such an input get a call for each type, so that a record does not change the result of another: `3` divided by `2` is `1` for an integer and `1.5` for a float.
+
+        Returns:
+            A dictionary per row with the transformed output columns only, as `_apply_udf_on_dict` does.
+        """
+        if not online and engine_type == "spark":
+            raise exceptions.FeatureStoreException(
+                "Cannot apply transformation functions on a dictionary in offline mode when the engine is spark. Please use the python engine or use the online mode."
+            )
+        if not rows:
+            return []
+
+        input_types = input_types or {}
+        # A list, not a dictionary: a feature can be passed to two arguments.
+        inputs = [
+            (name, [row[name] if name in row else row[unprefixed] for row in rows])
+            for name, unprefixed in zip(
+                udf.transformation_features,
+                udf.unprefixed_transformation_features,
+                strict=True,
+            )
+        ]
+
+        untyped = [values for name, values in inputs if input_types.get(name) is None]
+        if untyped and len(rows) > 1:
+            positions: dict[tuple, list[int]] = {}
+            for position, values in enumerate(zip(*untyped, strict=True)):
+                types = tuple(arrow_udf._value_type(value) for value in values)
+                positions.setdefault(types, []).append(position)
+            if len(positions) > 1:
+                results: list[dict[str, Any]] = [{}] * len(rows)
+                for group in positions.values():
+                    outputs = TransformationFunctionEngine._apply_arrow_udf_on_rows(
+                        udf,
+                        [rows[position] for position in group],
+                        online,
+                        engine_type,
+                        input_types,
+                    )
+                    for position, output in zip(group, outputs, strict=True):
+                        results[position] = output
+                return results
+
+        arrays = [
+            arrow_udf._from_values(
+                values, input_types.get(name), name, udf.function_name
+            )
+            for name, values in inputs
+        ]
+
+        # The online wrapper also when online is False: _to_values returns missing numbers as NaN.
+        outputs = udf._get_udf(online=True, engine_type=engine_type)(*arrays)
+        if not isinstance(outputs, dict):
+            outputs = {udf.output_column_names[0]: outputs}
+        columns = [arrow_udf._to_values(array) for array in outputs.values()]
+        return [
+            dict(zip(outputs, values, strict=True))
+            for values in zip(*columns, strict=True)
+        ]
 
     @staticmethod
     def _apply_udf_on_dict(
@@ -1317,15 +1421,33 @@ class TransformationFunctionEngine:
         )
 
     @staticmethod
+    def _bind_statistics(
+        feature_view_obj: feature_view.FeatureView,
+        statistics: list[FeatureDescriptiveStatistics],
+    ) -> None:
+        """Set the statistics that `FeatureView.transform` and new training data apply."""
+        for tf in feature_view_obj.transformation_functions:
+            tf.transformation_statistics = statistics
+        if any(
+            tf.hopsworks_udf.function_name == "one_hot_encoder"
+            for tf in feature_view_obj.transformation_functions
+        ):
+            feature_view_obj._model_dependent_transformation_execution_graph = feature_view_obj._model_dependent_transformation_execution_graph._rebuilt()
+
+    @staticmethod
     def _get_ready_to_use_transformation_fns(
         feature_view: feature_view.FeatureView,
         training_dataset_version: int | None = None,
+        update_feature_view: bool = False,
     ) -> list[transformation_function.TransformationFunction]:
-        """Function that updates statistics required for all transformation functions in the feature view based on training dataset version.
+        """Get the transformation functions of the feature view with the statistics of a training dataset version.
+
+        A function that requires statistics is returned as a copy, so that versions in use at the same time, such as one for serving and one for batch scoring, do not change each other.
 
         Parameters:
             feature_view: The feature view in which the training data is being created.
             training_dataset_version: The training version used to update the statistics used in the transformation functions.
+            update_feature_view: Whether `FeatureView.transform` applies these statistics from now on.
 
         Returns:
             List of transformation functions.
@@ -1360,10 +1482,17 @@ class TransformationFunctionEngine:
             )
 
         if is_stat_required:
-            for transformation_function in feature_view.transformation_functions:
-                transformation_function.transformation_statistics = (
-                    td_tffn_stats.feature_descriptive_statistics
-                )
+            statistics = td_tffn_stats.feature_descriptive_statistics
+            transformation_functions = [
+                tf._with_statistics(statistics)
+                if tf.hopsworks_udf.statistics_required
+                else tf
+                for tf in feature_view.transformation_functions
+            ]
+            # Last, so that statistics a function cannot take leave the feature view as it is.
+            if update_feature_view:
+                TransformationFunctionEngine._bind_statistics(feature_view, statistics)
+            return transformation_functions
         return feature_view.transformation_functions
 
     @staticmethod
@@ -1583,8 +1712,9 @@ class TransformationFunctionEngine:
                 feature_dataframe,
                 feature_view_obj,
             )
-            for tf in feature_view_obj.transformation_functions:
-                tf.transformation_statistics = stats.feature_descriptive_statistics
+            TransformationFunctionEngine._bind_statistics(
+                feature_view_obj, stats.feature_descriptive_statistics
+            )
 
         # statistics are fit on the frame as read; reshape only now
         if pre_transform is not None:
@@ -1679,17 +1809,20 @@ class TransformationFunctionEngine:
                 tf.transformation_statistics = provisional_statistics
             if pre_transform is not None and stage_index == pre_transform_stage:
                 working_dataframe = pre_transform(working_dataframe)
-            # expected_features keeps the already-present columns so a dropping
-            # transformation does not remove inputs later stages still need;
-            # drops are applied once in the final projection below.
+            # expected_features keeps every column, so a dropping transformation
+            # does not remove inputs later stages still need; drops are applied
+            # once in the final projection below.
             stage_graph = TransformationExecutionDAG(stage)
+            stage_columns = set(working_dataframe.columns).union(
+                *(tf.hopsworks_udf.output_column_names for tf in stage)
+            )
             working_dataframe = (
                 TransformationFunctionEngine._apply_transformation_functions(
                     execution_graph=stage_graph,
                     data=working_dataframe,
                     online=False,
                     transformation_context=transformation_context,
-                    expected_features=set(working_dataframe.columns),
+                    expected_features=stage_columns,
                     n_processes=min(n_processes, stage_graph.max_parallelism),
                 )
             )
@@ -1703,15 +1836,16 @@ class TransformationFunctionEngine:
         stats = statistics_engine._save_transformation_fn_statistics(
             provisional_statistics, training_dataset, feature_view_obj
         )
-        for tf in feature_view_obj.transformation_functions:
-            tf.transformation_statistics = stats.feature_descriptive_statistics
+        TransformationFunctionEngine._bind_statistics(
+            feature_view_obj, stats.feature_descriptive_statistics
+        )
 
         # Project to the layout a plain transform pass would have produced:
         # deferred drops applied once, surviving input columns first,
         # transformation outputs appended in topological order.
         dropped_features, column_order = (
             TransformationFunctionEngine._transformed_column_layout(
-                graph, original_columns, None
+                graph._rebuilt(), original_columns, None
             )
         )
         final_columns = [c for c in column_order if c not in dropped_features]
@@ -1843,10 +1977,9 @@ class TransformationFunctionEngine:
                     "No statistics available for initializing transformation functions."
                 )
 
-            for tf in feature_view_obj.transformation_functions:
-                tf.transformation_statistics = (
-                    td_tffn_stats.feature_descriptive_statistics
-                )
+            TransformationFunctionEngine._bind_statistics(
+                feature_view_obj, td_tffn_stats.feature_descriptive_statistics
+            )
 
 
 # Register pool shutdown once at module import. Registering per engine
