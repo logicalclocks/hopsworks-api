@@ -296,8 +296,13 @@ class FeatureViewEngine:
             self._get_training_dataset_metadata(feature_view, training_dataset_version)
         return self._training_schema_for_version(feature_view, training_dataset_version)
 
-    def _training_schema_for_version(self, feature_view, training_dataset_version):
-        """Compute the output schema after the caller has resolved the training dataset."""
+    def _training_schema_for_version(
+        self, feature_view, training_dataset_version, fitted=False
+    ):
+        """Compute the output schema after the caller has resolved the training dataset.
+
+        With `fitted`, the feature view's transformation functions already hold the statistics the data was transformed with, and the stored ones are not read.
+        """
         if not feature_view.transformation_functions:
             # Return the features in the feature view if the no transformation functions in the feature view.
             return feature_view.features
@@ -308,7 +313,7 @@ class FeatureViewEngine:
         # Statistics only required for computing schema if one-hot-encoder in the transformation functions
         statistics_required = feature_view._schema_requires_training_statistics()
 
-        if statistics_required:
+        if statistics_required and not fitted:
             if not training_dataset_version:
                 raise FeatureStoreException(
                     "The feature view includes the one_hot_encoder transformation function. As a result, the schema of the generated training dataset depends on its statistics. Please specify the version of the training dataset for which the schema should be generated."
@@ -727,8 +732,12 @@ class FeatureViewEngine:
                 )
 
         # Set training dataset schema after training dataset has been generated
+        # The stored statistics can differ from the ones an in-memory read just fitted, when the
+        # caller's role may not save them.
         td_updated.schema = self._training_schema_for_version(
-            feature_view_obj, td_updated.version
+            feature_view_obj,
+            td_updated.version,
+            fitted=td_updated.training_dataset_type == td_updated.IN_MEMORY,
         )
         parquet_read = _pandas_export._enabled.get()
         if parquet_read is not None:
