@@ -14,6 +14,7 @@
 #   limitations under the License.
 #
 
+import contextlib
 import json
 from unittest.mock import MagicMock
 
@@ -41,8 +42,10 @@ from hsfs.core import (
 from hsfs.core import data_source as ds
 from hsfs.core.feature_descriptive_statistics import FeatureDescriptiveStatistics
 from hsfs.core.feature_logging import FeatureLogging, LoggingMetaData
+from hsfs.engine import python
 from hsfs.hopsworks_udf import udf
 from hsfs.serving_key import ServingKey
+from hsfs.statistics import Statistics
 from hsfs.storage_connector import BigQueryConnector, StorageConnector
 from hsfs.training_dataset_feature import TrainingDatasetFeature
 from hsfs.transformation_function import TransformationFunction, TransformationType
@@ -5646,6 +5649,94 @@ class TestReadStatistics:
             )
 
         compute.assert_called_once()
+
+    @pytest.mark.parametrize("role_may_save", [True, False])
+    @pytest.mark.parametrize("stored", [["a", "b"], ["a", "b", "c", "d"]])
+    def test_labels_are_the_columns_the_read_encoded(
+        self, mocker, stored, role_may_save
+    ):
+        mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch("hsfs.core.feature_view_api.FeatureViewApi")
+        python_engine = python.Engine()
+        engine._set_instance(engine=python_engine, engine_type="python")
+        saved = [
+            Statistics(
+                computation_time=1,
+                before_transformation=True,
+                feature_descriptive_statistics=[
+                    FeatureDescriptiveStatistics(
+                        feature_name="label",
+                        extended_statistics={"unique_values": stored},
+                    )
+                ],
+            )
+        ]
+
+        def save(*args, stats, **kwargs):
+            if not role_may_save:
+                raise _rest_error(403, 150068)
+            saved.append(stats)
+            return stats
+
+        mocker.patch("hsfs.core.statistics_api.StatisticsApi._post", side_effect=save)
+        mocker.patch(
+            "hsfs.core.statistics_engine.StatisticsEngine._get",
+            side_effect=lambda *args, **kwargs: saved[-1],
+        )
+        fv_engine = feature_view_engine.FeatureViewEngine(feature_store_id=99)
+        fg = feature_group.FeatureGroup(
+            name="t",
+            version=1,
+            featurestore_id=99,
+            primary_key=[],
+            partition_key=[],
+            features=[feature.Feature("amount"), feature.Feature("label")],
+            id=11,
+            stream=False,
+        )
+        fv = feature_view.FeatureView(
+            name="fv_name",
+            version=1,
+            query=fg.select_all(),
+            featurestore_id=99,
+            labels=["label"],
+            transformation_functions=[one_hot_encoder("label")],
+            features=[
+                TrainingDatasetFeature("amount", "double"),
+                TrainingDatasetFeature("label", "string", label=True),
+            ],
+        )
+        td = training_dataset.TrainingDataset(
+            name="fv_name",
+            version=1,
+            data_format="CSV",
+            featurestore_id=99,
+            splits={},
+            statistics_config=False,
+            training_dataset_type=training_dataset.TrainingDataset.IN_MEMORY,
+        )
+        mocker.patch.object(
+            fv_engine, "_get_training_dataset_metadata", return_value=td
+        )
+        mocker.patch.object(fv_engine, "_check_feature_group_accessibility")
+        mocker.patch.object(
+            fv_engine, "_get_batch_query"
+        ).return_value.read.return_value = pd.DataFrame(
+            {"amount": [1.0, 2.0, 3.0], "label": ["a", "b", "c"]}
+        )
+
+        with (
+            contextlib.nullcontext()
+            if role_may_save
+            else pytest.warns(StatisticsWarning)
+        ):
+            _, (features, labels) = fv_engine._get_training_data(
+                feature_view_obj=fv, training_dataset_version=1
+            )
+
+        encoded = [f"one_hot_encoder_label_{i}" for i in range(3)]
+        assert list(features.columns) == ["amount"]
+        assert list(labels.columns) == encoded
 
     def test_creating_a_version_raises_the_refusal(self, mocker):
         fv_engine = self._engine(mocker)
