@@ -870,6 +870,14 @@ class FeatureStore:
             online_enabled: Define whether the feature group should be made available also in the online feature store for low latency access.
             time_travel_format: Format used for time travel, either `"DELTA"`, `"HUDI"`, `"ICEBERG"`, or `None` to disable time travel; when left unset, the format of `data_source` is used if it specifies one, otherwise it falls back to `"DELTA"`.
             partition_key: A list of feature names to be used as partition key when writing the feature data to the offline storage, defaults to empty list `[]`.
+                The list order is the partition nesting order, outermost first, and it is fixed once the feature group is created.
+                For a feature group over an existing table, the list must match that table's partitioning, which it does not change.
+
+                Info: Every writer must support the declared order, ~=5.4.0
+                    A Python or Java client older than this, or a `spark-feature-pipeline` image that contains one, ignores the order of this list.
+                    If such a writer creates the offline table, with the first write or with an overwrite, the data is partitioned in the order of the feature group's features instead.
+                    Upgrade the clients that write to the feature group and the image that runs its materialization job before relying on the order.
+
             primary_key:
                 A list of feature names to be used as primary key for the feature group.
                 This primary key can be a composite key of multiple features and will be used as joining key, if not specified otherwise.
@@ -1154,6 +1162,14 @@ class FeatureStore:
             online_enabled: Define whether the feature group should be made available also in the online feature store for low latency access.
             time_travel_format: Format used for time travel, either `"DELTA"`, `"HUDI"`, `"ICEBERG"`, or `None` to disable time travel; when left unset, the format of `data_source` is used if it specifies one, otherwise it falls back to `"DELTA"`.
             partition_key: A list of feature names to be used as partition key when writing the feature data to the offline storage, defaults to empty list `[]`.
+                The list order is the partition nesting order, outermost first, and it is fixed once the feature group is created.
+                For a feature group over an existing table, the list must match that table's partitioning, which it does not change.
+
+                Info: Every writer must support the declared order, ~=5.4.0
+                    A Python or Java client older than this, or a `spark-feature-pipeline` image that contains one, ignores the order of this list.
+                    If such a writer creates the offline table, with the first write or with an overwrite, the data is partitioned in the order of the feature group's features instead.
+                    Upgrade the clients that write to the feature group and the image that runs its materialization job before relying on the order.
+
             primary_key:
                 A list of feature names to be used as primary key for the feature group.
                 This primary key can be a composite key of multiple features and will be used as joining key, if not specified otherwise.
