@@ -15,6 +15,7 @@
 #
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import warnings
@@ -33,6 +34,32 @@ logger = logging.getLogger(__name__)
 if TYPE_CHECKING:
     import pandas as pd
     from hsfs import feature_group, feature_view, training_dataset
+
+# Hopsworks' error code for a request the caller's project role may not make.
+_PROJECT_ROLE_FORBIDDEN = 150068
+
+
+@contextlib.contextmanager
+def _warn_if_role_may_not_save(training_dataset_version: int):
+    """Warn instead of raising when the caller's project role may not save the version's statistics.
+
+    Every other error is raised.
+    """
+    try:
+        yield
+    except exceptions.RestAPIError as e:
+        status = getattr(e.response, "status_code", None)
+        if not (
+            status == exceptions.RestAPIError.STATUS_CODE_FORBIDDEN
+            and getattr(e, "error_code", None) == _PROJECT_ROLE_FORBIDDEN
+        ):
+            raise
+        warnings.warn(
+            f"The statistics of training dataset version {training_dataset_version} were not saved: "
+            "your project role does not allow saving them.",
+            util.StatisticsWarning,
+            stacklevel=1,
+        )
 
 
 class StatisticsEngine:
@@ -324,6 +351,7 @@ class StatisticsEngine:
         | pd.DataFrame
         | None = None,
         feature_view_obj: feature_view.FeatureView | None = None,
+        is_read: bool = False,
     ) -> statistics.Statistics:
         """Compute statistics for transformation functions.
 
@@ -333,6 +361,7 @@ class StatisticsEngine:
             label_encoder_features: List of label encoded feature names.
             feature_dataframe: Spark or Pandas DataFrame to compute the statistics on. This parameter is optional.
             feature_view_obj: Metadata of the feature view used to create the Training Dataset. This parameter is optional.
+            is_read: Whether an existing version is being read, see `_save_fitted_statistics`.
 
         Returns:
             Statistics metadata containing a list of single feature descriptive statistics.
@@ -340,7 +369,9 @@ class StatisticsEngine:
         stats = self._compute_transformation_fn_statistics_no_save(
             columns, label_encoder_features, feature_dataframe
         )
-        return self._save_statistics(stats, td_metadata_instance, feature_view_obj)
+        return self._save_fitted_statistics(
+            stats, td_metadata_instance, feature_view_obj, is_read
+        )
 
     def _compute_transformation_fn_statistics_no_save(
         self,
@@ -382,6 +413,7 @@ class StatisticsEngine:
         feature_descriptive_statistics: list[FeatureDescriptiveStatistics],
         td_metadata_instance: training_dataset.TrainingDataset,
         feature_view_obj: feature_view.FeatureView,
+        is_read: bool = False,
     ) -> statistics.Statistics:
         """Persist precomputed transformation-function statistics in a single save.
 
@@ -394,12 +426,13 @@ class StatisticsEngine:
             feature_descriptive_statistics: The single-feature descriptive statistics to persist.
             td_metadata_instance: Training Dataset the statistics belong to.
             feature_view_obj: Metadata of the feature view used to create the Training Dataset.
+            is_read: Whether an existing version is being read, see `_save_fitted_statistics`.
 
         Returns:
-            Statistics metadata containing the persisted descriptive statistics.
+            Statistics metadata containing the descriptive statistics.
         """
         computation_time = int(float(datetime.now().timestamp()) * 1000)
-        return self._save_statistics(
+        return self._save_fitted_statistics(
             statistics.Statistics(
                 computation_time=computation_time,
                 feature_descriptive_statistics=feature_descriptive_statistics,
@@ -407,7 +440,28 @@ class StatisticsEngine:
             ),
             td_metadata_instance,
             feature_view_obj,
+            is_read,
         )
+
+    def _save_fitted_statistics(
+        self,
+        stats: statistics.Statistics,
+        td_metadata_instance: training_dataset.TrainingDataset,
+        feature_view_obj: feature_view.FeatureView | None,
+        is_read: bool,
+    ) -> statistics.Statistics:
+        """Save the statistics the transformations were fitted with and return them.
+
+        Reading an existing version needs no right to save its statistics.
+        With `is_read`, a project role that may not save them gets a warning and the unsaved statistics, which the transformations can use as they are.
+        """
+        if is_read:
+            with _warn_if_role_may_not_save(td_metadata_instance.version):
+                return self._save_statistics(
+                    stats, td_metadata_instance, feature_view_obj
+                )
+            return stats
+        return self._save_statistics(stats, td_metadata_instance, feature_view_obj)
 
     @decorators._catch_not_found("hsfs.statistics.Statistics", fallback_return=None)
     def _get(
