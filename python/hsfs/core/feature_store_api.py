@@ -19,9 +19,9 @@ import hsfs.feature_store
 from hopsworks_common import client
 
 
-# Feature stores fetched in this process, by id.
+# Feature stores fetched in this process, by Hopsworks endpoint and id, since a process can log in to several.
 # Only where a store's online tables are is read from them, which does not change while a client runs.
-_fetched_feature_stores: dict[int, hsfs.feature_store.FeatureStore] = {}
+_fetched_feature_stores: dict[tuple[str, int], hsfs.feature_store.FeatureStore] = {}
 
 
 class FeatureStoreApi:
@@ -39,7 +39,7 @@ class FeatureStoreApi:
         feature_store = hsfs.feature_store.FeatureStore.from_response_json(
             _client._send_request("GET", path_params)
         )
-        _fetched_feature_stores[feature_store.id] = feature_store
+        _fetched_feature_stores[(_client._base_url, feature_store.id)] = feature_store
         return feature_store
 
     def _get_fetched(self, feature_store_id: int) -> hsfs.feature_store.FeatureStore:
@@ -53,7 +53,9 @@ class FeatureStoreApi:
         Returns:
             The feature store as last fetched.
         """
-        feature_store = _fetched_feature_stores.get(feature_store_id)
+        feature_store = _fetched_feature_stores.get(
+            (client._get_instance()._base_url, feature_store_id)
+        )
         if feature_store is None:
             feature_store = self._get(feature_store_id)
         return feature_store

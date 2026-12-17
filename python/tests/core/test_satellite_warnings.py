@@ -22,6 +22,7 @@ import warnings
 from types import SimpleNamespace
 
 import pytest
+from hopsworks_common import util
 from hopsworks_common.kafka_topic import KafkaTopic
 from hopsworks_common.util import _warn_without_failing
 from hsfs.core import feature_store_api, feature_view_engine
@@ -99,6 +100,7 @@ class TestFeatureStoreFields:
     def test_a_store_is_fetched_once(self, mocker):
         client_instance = mocker.Mock()
         client_instance._project_id = 67
+        client_instance._base_url = "https://central:443"
         client_instance._send_request.return_value = dict(SATELLITE_STORE)
         mocker.patch(
             "hopsworks_common.client._get_instance", return_value=client_instance
@@ -112,18 +114,40 @@ class TestFeatureStoreFields:
         assert store._satellite == "sat"
         client_instance._send_request.assert_called_once()
 
+    def test_a_store_of_another_endpoint_is_fetched_again(self, mocker):
+        client_instance = mocker.Mock()
+        client_instance._project_id = 67
+        client_instance._base_url = "https://central:443"
+        client_instance._send_request.return_value = dict(SATELLITE_STORE)
+        mocker.patch(
+            "hopsworks_common.client._get_instance", return_value=client_instance
+        )
+        api = feature_store_api.FeatureStoreApi()
+        api._get("sat_project_featurestore")
+
+        # Logged in to another Hopsworks, store 11 is another store.
+        client_instance._base_url = "https://other:443"
+        api._get_fetched(11)
+
+        assert client_instance._send_request.call_count == 2
+
 
 class TestWarnWithoutFailing:
     def test_warns(self):
         with pytest.warns(UserWarning, match="rows are lost"):
             _warn_without_failing("rows are lost")
 
-    def test_logs_instead_of_raising_when_warnings_are_errors(self, caplog):
+    def test_logs_instead_of_raising_when_warnings_are_errors(
+        self, caplog, monkeypatch
+    ):
+        monkeypatch.setattr(util, "_logged_warnings", set())
         with warnings.catch_warnings(), caplog.at_level(logging.WARNING):
             warnings.simplefilter("error")
             _warn_without_failing("rows are lost")
+            _warn_without_failing("rows are lost")
+            _warn_without_failing("other rows are lost")
 
-        assert "rows are lost" in caplog.text
+        assert caplog.text.count("rows are lost") == 2
 
 
 class TestRestHostWarning:
