@@ -345,8 +345,12 @@ class TransformationFunctionEngine:
     @staticmethod
     def _validate_transformation_function_arguments(
         execution_graph: TransformationExecutionDAG,
-        data: spark_sql.DataFrame | pl.DataFrame | pd.DataFrame | dict[str, Any],
-        request_parameters: dict[str, Any] | None = None,
+        data: spark_sql.DataFrame
+        | pl.DataFrame
+        | pd.DataFrame
+        | dict[str, Any]
+        | list[dict[str, Any]],
+        request_parameters: dict[str, Any] | list[dict[str, Any]] | None = None,
     ) -> None:
         """Validate that all arguments required to execute the transformation functions are present in the passed data or request parameters.
 
@@ -380,72 +384,48 @@ class TransformationFunctionEngine:
                     "Request Parameters should be a Dictionary, None, empty or be a list having the same length as the number of rows in the data provided."
                 )
 
-        # Compute available keys per "row" so a feature counts as available
-        # for validation only when it is reachable on every row at execution.
-        # Per-row execution merges request_parameters into the data row
-        # before invoking the UDF, so the effective per-row available keys
-        # are (row data keys) UNION (row request_parameter keys). A feature
-        # missing on some rows but present via request_parameters on others
-        # must still pass validation as long as every row has at least one
-        # source for it.
+        # A function's inputs are resolved for each row, from the row and its own
+        # request parameters, so they are checked for each row as well. Most rows
+        # carry the same keys and are checked once.
         if is_dataframe:
-            data_keys_per_row: list[set[str]] = [set(data.columns)]
-        elif isinstance(data, list):
-            data_keys_per_row = [set(row.keys()) for row in data] or [set()]
+            # _update_request_parameter_data concatenates a list of request
+            # parameters into columns, the union of every row's keys.
+            parameters = (
+                request_parameters
+                if isinstance(request_parameters, list)
+                else [request_parameters or {}]
+            )
+            available_keys = {
+                (
+                    tuple(data.columns),
+                    tuple(dict.fromkeys(k for p in parameters for k in p)),
+                )
+            }
         else:
-            data_keys_per_row = [set(data.keys())]
-
-        if request_parameters:
-            if isinstance(request_parameters, list):
-                rp_keys_per_row: list[set[str]] = [
-                    set(rp.keys()) for rp in request_parameters
-                ] or [set()]
-            else:
-                rp_keys_per_row = [set(request_parameters.keys())]
-        else:
-            rp_keys_per_row = [set()]
-
-        # For DataFrame input, _update_request_parameter_data concatenates
-        # list-shaped request_parameters into a DataFrame with the union of
-        # keys (missing values fill as NaN), so on the DataFrame path the
-        # "available" set is the union of every row's request_parameter
-        # keys, not their intersection.
-        if is_dataframe and len(rp_keys_per_row) > 1:
-            rp_keys_per_row = [set().union(*rp_keys_per_row)]
-
-        # Broadcast singletons to match list lengths, then per-row union and
-        # cross-row intersection.
-        n_rows = max(len(data_keys_per_row), len(rp_keys_per_row))
-        if len(data_keys_per_row) == 1:
-            data_keys_per_row = data_keys_per_row * n_rows
-        if len(rp_keys_per_row) == 1:
-            rp_keys_per_row = rp_keys_per_row * n_rows
-        per_row_available = [
-            d | r for d, r in zip(data_keys_per_row, rp_keys_per_row, strict=False)
-        ]
-        available_features: set[str] = (
-            per_row_available[0].copy() if per_row_available else set()
-        )
-        for row_keys in per_row_available[1:]:
-            available_features.intersection_update(row_keys)
-
-        # Also gather the cross-row available request-parameter keys for the
-        # prefix-fallback step below. Same intersection rule: a prefixed
-        # lookup only counts as resolvable when every row supplies the key.
-        rp_available: set[str] = rp_keys_per_row[0].copy() if rp_keys_per_row else set()
-        for rp in rp_keys_per_row[1:]:
-            rp_available.intersection_update(rp)
+            rows = [data] if isinstance(data, dict) else data or [{}]
+            parameters = (
+                request_parameters
+                if request_parameters and isinstance(request_parameters, list)
+                else [request_parameters or {}] * len(rows)
+            )
+            available_keys = {
+                (tuple(row), tuple(row_parameters))
+                for row, row_parameters in zip(rows, parameters, strict=True)
+            }
+        available_keys = [(set(row), set(rp)) for row, rp in available_keys]
 
         for tf in execution_graph.nodes:
-            missing_features = (
-                set(tf.hopsworks_udf.transformation_features) - available_features
+            prefix = tf.hopsworks_udf.feature_name_prefix
+            required = (
+                set(tf.hopsworks_udf.transformation_features)
+                - transformation_function_output_feature
             )
-            if tf.hopsworks_udf.feature_name_prefix and rp_available:
-                missing_features = missing_features - {
-                    tf.hopsworks_udf.feature_name_prefix + feature
-                    for feature in rp_available
-                }
-            missing_features = missing_features - transformation_function_output_feature
+            missing_features = set()
+            for row_keys, parameter_keys in available_keys:
+                missing = required - row_keys - parameter_keys
+                if missing and prefix:
+                    missing -= {prefix + feature for feature in parameter_keys}
+                missing_features |= missing
 
             if missing_features:
                 raise exceptions.TransformationFunctionException(
@@ -500,7 +480,7 @@ class TransformationFunctionEngine:
         | None = None,
         online: bool = False,
         transformation_context: dict[str, Any] | list[dict[str, Any]] | None = None,
-        request_parameters: dict[str, Any] | None = None,
+        request_parameters: dict[str, Any] | list[dict[str, Any]] | None = None,
         expected_features: set[str] | None = None,
         n_processes: int | None = None,
         observer: Any = None,
@@ -518,7 +498,7 @@ class TransformationFunctionEngine:
             online: Apply the transformations for online or offline usecase.
                 This parameter is applicable when a transformation function is defined using the `default` execution mode.
             transformation_context: Transformation context to be used when applying the transformations.
-            request_parameters: Request parameters to be used when applying the transformations.
+            request_parameters: Request parameters to be used when applying the transformations, one dictionary for every row or a list with one for each.
             expected_features: Expected features to be present in the data.
                 This is required to avoid dropping features with same names that are available from other feature groups in a feature view.
             n_processes: Number of worker processes for applying transformation functions in parallel.

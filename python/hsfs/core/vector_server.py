@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import itertools
 import logging
 import threading
@@ -131,6 +132,13 @@ def _resume(steps, fetched):
     except StopIteration as finished:
         return finished.value
     raise RuntimeError("the feature vector body suspended more than once")
+
+
+_UNTIMED = contextlib.nullcontext()
+
+
+def _untimed_phase(kind: str) -> contextlib.AbstractContextManager[None]:
+    return _UNTIMED
 
 
 def _supplies_values(supplied: Any) -> bool:
@@ -1059,7 +1067,7 @@ class VectorServer:
 
         if not entries:
             entries = (
-                [[] * len(request_parameters)]
+                [[]] * len(request_parameters)
                 if isinstance(request_parameters, list)
                 else [[]]
             )
@@ -1141,7 +1149,11 @@ class VectorServer:
         results = iter(batch_results)
         looked_up_entries = iter(rondb_entries)
         next_skipped = next(skipped, None)
+        # Transformed together at the end, so a function that takes arrays is called once for the batch.
         vectors = []
+        rows = []
+        row_parameters = []
+        positions = []
 
         # If request parameter is a dictionary then copy it to list with the same length as that of entires
         request_parameters = (
@@ -1155,14 +1167,6 @@ class VectorServer:
                 [request_parameters_copy] * len(entries)
                 if isinstance(request_parameters_copy, dict)
                 else request_parameters_copy
-            )
-            logging_meta_data.serving_keys.extend(entries)
-            # These two lists are parallel and accumulate across calls, so a view
-            # with no request parameters still contributes one empty entry per row.
-            logging_meta_data.request_parameters.extend(
-                request_parameters_copy
-                if request_parameters_copy is not None
-                else [{} for _ in entries]
             )
         for (
             idx,
@@ -1180,59 +1184,61 @@ class VectorServer:
                 if _logger.isEnabledFor(logging.DEBUG):
                     _logger.debug("Entry %d was skipped, setting to empty dict.", idx)
                 next_skipped = next(skipped, None)
-                result_dict = {}
-                vector = self._assemble_feature_vector(
-                    result_dict=result_dict,
-                    passed_values=passed_values,
-                    vector_db_result=vector_db_result,
-                    allow_missing=allow_missing,
-                    client=online_client_choice,
-                    transform=transform,
-                    on_demand_features=on_demand_features,
-                    request_parameters=request_parameter,
-                    transformation_context=transformation_context,
-                    logging_meta_data=logging_meta_data,
-                    n_processes=n_processes,
-                )
-            elif projected:
-                # Read by position, so the row already is the caller's vector.
-                result_dict = {}
-                next(looked_up_entries)
-                vector = next(results)
+                result_dict, looked_up_entry = {}, None
             else:
-                result_dict = next(results)
-                vector = self._assemble_feature_vector(
-                    result_dict=result_dict,
-                    passed_values=passed_values,
-                    vector_db_result=vector_db_result,
-                    allow_missing=allow_missing,
-                    client=online_client_choice,
-                    transform=transform,
-                    on_demand_features=on_demand_features,
-                    request_parameters=request_parameter,
-                    transformation_context=transformation_context,
-                    logging_meta_data=logging_meta_data,
-                    n_processes=n_processes,
-                    entry=next(looked_up_entries),
-                )
+                result_dict, looked_up_entry = next(results), next(looked_up_entries)
+                if projected:
+                    # Read by position, so the row already is the caller's vector.
+                    if result_dict is not None:
+                        vectors.append(result_dict)
+                    continue
+
+            row = self._prepare_row(
+                result_dict=result_dict,
+                passed_values=passed_values,
+                vector_db_result=vector_db_result,
+                allow_missing=allow_missing,
+                client=online_client_choice,
+                entry=looked_up_entry,
+            )
+            if row is None:
+                continue
+            positions.append(len(vectors))
+            vectors.append(None)
+            rows.append(row)
+            row_parameters.append(request_parameter or {})
 
             if logging_meta_data is not None:
+                # These lists are parallel to the logged vectors and accumulate across calls, so a dropped entry contributes to none of them, and a view with no request parameters still contributes one empty entry per row.
+                logging_meta_data.serving_keys.append(entries[idx])
+                logging_meta_data.request_parameters.append(
+                    request_parameters_copy[idx]
+                    if request_parameters_copy is not None
+                    else {}
+                )
                 logging_meta_data.event_time.append(
                     [
-                        result_dict.get(
-                            self._root_feature_group.event_time, datetime.now()
-                        )
+                        row.get(self._root_feature_group.event_time, datetime.now())
                     ]  # Use current time if event_time is not present in the retrieved vector. For online inference the features will not be the feature group.
                 )
                 logging_meta_data.inference_helper.append(
-                    [
-                        result_dict.get(col, None)
-                        for col in self._inference_helper_col_name
-                    ]
+                    [row.get(col, None) for col in self._inference_helper_col_name]
                 )
 
-            if vector is not None:
-                vectors.append(vector)
+        for position, vector in zip(
+            positions,
+            self._assemble_rows(
+                rows,
+                row_parameters,
+                transformation_context=transformation_context,
+                transform=transform,
+                on_demand_features=on_demand_features,
+                logging_meta_data=logging_meta_data,
+                n_processes=n_processes,
+            ),
+            strict=True,
+        ):
+            vectors[position] = vector
 
         return self._handle_feature_vector_return_type(
             vectors,
@@ -1240,7 +1246,7 @@ class VectorServer:
             inference_helper=False,
             return_type=return_type,
             transform=transform,
-            on_demand_feature=transform,
+            on_demand_feature=on_demand_features,
             logging_meta_data=logging_meta_data,
         )
 
@@ -1441,6 +1447,39 @@ class VectorServer:
         Returns:
             The assembled feature vector as a list, or None if the result was null.
         """
+        row = self._prepare_row(
+            result_dict=result_dict,
+            passed_values=passed_values,
+            vector_db_result=vector_db_result,
+            allow_missing=allow_missing,
+            client=client,
+            entry=entry,
+        )
+        if row is None:
+            return None
+        return self._assemble_rows(
+            [row],
+            [request_parameters or {}],
+            transformation_context=transformation_context,
+            transform=transform,
+            on_demand_features=on_demand_features,
+            logging_meta_data=logging_meta_data,
+            n_processes=n_processes,
+        )[0]
+
+    def _prepare_row(
+        self,
+        result_dict: dict[str, Any] | None,
+        passed_values: dict[str, Any] | None,
+        vector_db_result: dict[str, Any] | None,
+        allow_missing: bool,
+        client: Literal["rest", "sql"],
+        entry: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """The feature values of one serving vector before its transformations, or `None` when the lookup found nothing to serve.
+
+        The looked-up values are updated in place with the values the caller passed.
+        """
         # Errors in batch requests are returned as None values
         if _logger.isEnabledFor(logging.DEBUG):
             _logger.debug("Assembling serving vector: %s", result_dict)
@@ -1485,39 +1524,73 @@ class VectorServer:
                 )
         if len(self.return_feature_value_handlers) > 0:
             self._apply_return_value_handlers(result_dict, client=client)
-        feature_dict, encoded_feature_dict = result_dict, result_dict
+        return result_dict
+
+    def _assemble_rows(
+        self,
+        rows: list[dict[str, Any]],
+        request_parameters: list[dict[str, Any]],
+        transformation_context: dict[str, Any] | None,
+        transform: bool,
+        on_demand_features: bool,
+        logging_meta_data: LoggingMetaData | None,
+        n_processes: int | None,
+    ) -> list[list[Any]]:
+        """The serving vectors of prepared rows, with the transformations the caller asked for applied."""
+        feature_rows, encoded_rows = rows, rows
         if (
             len(self.model_dependent_transformation_functions) > 0
             or len(self.on_demand_transformation_functions) > 0
             or logging_meta_data is not None
         ):
-            feature_dict, encoded_feature_dict = self._apply_transformation(
-                result_dict.copy(),
-                request_parameters or {},
-                transformation_context,
-                transform=transform,
-                on_demand_features=on_demand_features,
-                logging_meta_data=logging_meta_data,
-                n_processes=n_processes,
-            )
+            feature_rows, encoded_rows = [], []
+            for chunk, parameters in self._chunks(
+                rows,
+                request_parameters,
+                self._on_demand_transformation_functions_execution_graph,
+                self._model_dependent_transformation_functions_execution_graph,
+            ):
+                features, encoded = self._apply_transformation(
+                    [row.copy() for row in chunk],
+                    parameters,
+                    transformation_context,
+                    transform=transform,
+                    on_demand_features=on_demand_features,
+                    logging_meta_data=logging_meta_data,
+                    n_processes=n_processes,
+                )
+                feature_rows.extend(features)
+                encoded_rows.extend(encoded or [])
         if _logger.isEnabledFor(logging.DEBUG):
-            _logger.debug(
-                "Assembled and transformed dict feature vector: %s", result_dict
-            )
+            _logger.debug("Assembled and transformed dict feature vectors: %s", rows)
         if transform:
-            return [
-                encoded_feature_dict.get(fname, None)
-                for fname in self.transformed_feature_vector_col_name
-            ]
+            return self._project(encoded_rows, self.transformed_feature_vector_col_name)
         if on_demand_features:
+            return self._project(feature_rows, self._on_demand_feature_vector_col_name)
+        return self._project(rows, self._untransformed_feature_vector_col_name)
+
+    @staticmethod
+    def _project(rows: list[dict[str, Any]], names: list[str]) -> list[list[Any]]:
+        return [[row.get(name) for name in names] for row in rows]
+
+    @staticmethod
+    def _chunks(
+        rows: list[dict[str, Any]],
+        request_parameters: list[dict[str, Any]],
+        *execution_graphs: tf_exec_dag_mod.TransformationExecutionDAG | None,
+    ) -> list[tuple[list[dict[str, Any]], list[dict[str, Any]]]]:
+        """The rows, with their request parameters, that each run of the transformations takes.
+
+        All of them, or one at a time when a Pandas UDF is attached, which is called once for each feature vector.
+        """
+        if len(rows) > 1 and any(
+            graph is not None and graph._has_pandas_udf for graph in execution_graphs
+        ):
             return [
-                feature_dict.get(fname, None)
-                for fname in self._on_demand_feature_vector_col_name
+                ([row], [parameters])
+                for row, parameters in zip(rows, request_parameters, strict=True)
             ]
-        return [
-            result_dict.get(fname)
-            for fname in self._untransformed_feature_vector_col_name
-        ]
+        return [(rows, request_parameters)] if rows else []
 
     def _echo_entry_keys(
         self,
@@ -1670,44 +1743,27 @@ class VectorServer:
 
         return_type = return_type if return_type else default_return_type
 
-        transformed_feature_vectors = []
-        # Per-row apply. With n_processes <= 1 (the default) this stays
-        # sequential; with n_processes > 1 independent transformations in the
-        # DAG run concurrently in the shared worker pool for each row.
-        for feature_vector in feature_vectors:
-            if self._telemetry is None or not tracing._enabled:
-                transformed_feature_vector = tf_engine_mod.TransformationFunctionEngine._apply_transformation_functions(
-                    execution_graph=self._model_dependent_transformation_functions_execution_graph,
-                    data=feature_vector,
-                    online=True,
-                    transformation_context=transformation_context,
-                    n_processes=n_processes,
-                    expected_features=set(self.transformed_feature_vector_col_name),
+        transformed_rows = []
+        # With n_processes <= 1 (the default) this stays sequential; with
+        # n_processes > 1 independent transformations in the DAG run
+        # concurrently in the shared worker pool.
+        for rows, parameters in self._chunks(
+            feature_vectors,
+            [{}] * len(feature_vectors),
+            self._model_dependent_transformation_functions_execution_graph,
+        ):
+            transformed_rows.extend(
+                self._apply_one_kind(
+                    transformation_telemetry.KIND_MODEL_DEPENDENT,
+                    rows,
+                    parameters,
+                    transformation_context,
+                    n_processes,
                 )
-            else:
-                with (
-                    self._transformation_row(
-                        self._model_dependent_transformation_functions_execution_graph
-                    ) as traced,
-                    self._transformation_phase(
-                        transformation_telemetry.KIND_MODEL_DEPENDENT, traced
-                    ) as observer,
-                ):
-                    transformed_feature_vector = tf_engine_mod.TransformationFunctionEngine._apply_transformation_functions(
-                        execution_graph=self._model_dependent_transformation_functions_execution_graph,
-                        data=feature_vector,
-                        online=True,
-                        transformation_context=transformation_context,
-                        n_processes=n_processes,
-                        expected_features=set(self.transformed_feature_vector_col_name),
-                        observer=observer,
-                    )
-            transformed_feature_vectors.append(
-                [
-                    transformed_feature_vector.get(fname, None)
-                    for fname in self.transformed_feature_vector_col_name
-                ]
             )
+        transformed_feature_vectors = self._project(
+            transformed_rows, self.transformed_feature_vector_col_name
+        )
 
         if len(transformed_feature_vectors) == 1:
             batch = False
@@ -1758,9 +1814,14 @@ class VectorServer:
             )
             return feature_vectors
 
-        feature_vectors = [] if feature_vectors is None else feature_vectors
-
         request_parameters = request_parameters if request_parameters else {}
+        if feature_vectors is None:
+            # A vector for each set of parameters, when all it needs comes with the request
+            feature_vectors = (
+                [[] for _ in request_parameters]
+                if isinstance(request_parameters, list)
+                else []
+            )
         # Convert feature vectors to dictionary
         feature_vectors, default_return_type = (
             self._check_feature_vectors_type_and_convert_to_dict(feature_vectors)
@@ -1775,48 +1836,32 @@ class VectorServer:
             if isinstance(request_parameters, dict)
             else request_parameters
         )
-        self._check_missing_request_parameters(
-            features=feature_vectors[0], request_parameters=request_parameters[0]
-        )
-        on_demand_feature_vectors = []
-        for feature_vector, request_parameter in zip(
-            feature_vectors, request_parameters, strict=False
-        ):
-            if self._telemetry is None or not tracing._enabled:
-                on_demand_feature_vector = tf_engine_mod.TransformationFunctionEngine._apply_transformation_functions(
-                    execution_graph=self._on_demand_transformation_functions_execution_graph,
-                    data=feature_vector,
-                    online=True,
-                    transformation_context=transformation_context,
-                    request_parameters=request_parameter,
-                    expected_features=set(self._on_demand_feature_vector_col_name),
-                    n_processes=n_processes,
-                )
-            else:
-                with (
-                    self._transformation_row(
-                        self._on_demand_transformation_functions_execution_graph
-                    ) as traced,
-                    self._transformation_phase(
-                        transformation_telemetry.KIND_ON_DEMAND, traced
-                    ) as observer,
-                ):
-                    on_demand_feature_vector = tf_engine_mod.TransformationFunctionEngine._apply_transformation_functions(
-                        execution_graph=self._on_demand_transformation_functions_execution_graph,
-                        data=feature_vector,
-                        online=True,
-                        transformation_context=transformation_context,
-                        request_parameters=request_parameter,
-                        expected_features=set(self._on_demand_feature_vector_col_name),
-                        n_processes=n_processes,
-                        observer=observer,
-                    )
-            on_demand_feature_vectors.append(
-                [
-                    on_demand_feature_vector.get(fname, None)
-                    for fname in self._on_demand_feature_vector_col_name
-                ]
+        if len(request_parameters) != len(feature_vectors):
+            raise exceptions.TransformationFunctionException(
+                "Request Parameters should be a Dictionary, None, empty or have the same length as the feature vectors."
             )
+        if feature_vectors:
+            self._check_missing_request_parameters(
+                features=feature_vectors[0], request_parameters=request_parameters[0]
+            )
+        on_demand_rows = []
+        for rows, parameters in self._chunks(
+            feature_vectors,
+            request_parameters,
+            self._on_demand_transformation_functions_execution_graph,
+        ):
+            on_demand_rows.extend(
+                self._apply_one_kind(
+                    transformation_telemetry.KIND_ON_DEMAND,
+                    rows,
+                    parameters,
+                    transformation_context,
+                    n_processes,
+                )
+            )
+        on_demand_feature_vectors = self._project(
+            on_demand_rows, self._on_demand_feature_vector_col_name
+        )
 
         if len(on_demand_feature_vectors) == 1:
             batch = False
@@ -2168,198 +2213,177 @@ class VectorServer:
                 "Model-dependent transformation functions are not applied when `transform=False`. Returning feature vector without model-dependent transformations."
             )
 
+    def _run_transformations(
+        self,
+        kind: str,
+        rows: list[dict[str, Any]],
+        request_parameters: list[dict[str, Any]],
+        transformation_context: dict[str, Any] | None,
+        n_processes: int | None,
+        observer: transformation_telemetry._Phase | None = None,
+    ) -> list[dict[str, Any]]:
+        """Apply the functions of one kind to the rows, each function once for all of them."""
+        expected_features = (
+            self._on_demand_feature_vector_col_name
+            if kind == transformation_telemetry.KIND_ON_DEMAND
+            else self.transformed_feature_vector_col_name
+        )
+        return (
+            tf_engine_mod.TransformationFunctionEngine._apply_transformation_functions(
+                execution_graph=self._execution_graph(kind),
+                data=rows,
+                online=True,
+                transformation_context=transformation_context,
+                request_parameters=request_parameters,
+                expected_features=set(expected_features),
+                n_processes=n_processes,
+                observer=observer,
+            )
+        )
+
+    def _apply_one_kind(
+        self,
+        kind: str,
+        rows: list[dict[str, Any]],
+        request_parameters: list[dict[str, Any]],
+        transformation_context: dict[str, Any] | None,
+        n_processes: int | None,
+    ) -> list[dict[str, Any]]:
+        """[`_run_transformations`][] for a call that applies a single kind, timed when the vector server has telemetry."""
+        arguments = (
+            kind,
+            rows,
+            request_parameters,
+            transformation_context,
+            n_processes,
+        )
+        if self._telemetry is None or not tracing._enabled:
+            return self._run_transformations(*arguments)
+        with (
+            self._transformation_row(self._execution_graph(kind)) as traced,
+            self._transformation_phase(kind, traced) as observer,
+        ):
+            return self._run_transformations(*arguments, observer)
+
     def _apply_transformation(
         self,
-        row_dict: dict | pd.DataFrame,
-        request_parameter: dict[str, Any],
+        rows: list[dict[str, Any]],
+        request_parameters: list[dict[str, Any]],
         transformation_context: dict[str, Any] = None,
         transform: bool = True,
         on_demand_features: bool = True,
         logging_meta_data: LoggingMetaData = None,
         n_processes: int | None = None,
-    ):
-        """Apply both on-demand and model-dependent transformations to the input dictionary.
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None]:
+        """Apply both on-demand and model-dependent transformations to the rows.
 
         Parameters:
-            row_dict: The feature dictionary or dataframe to transform.
-            request_parameter: Parameters required by on-demand transformation functions.
+            rows: The feature values of each vector to transform, which are updated with its request parameters.
+            request_parameters: Parameters required by on-demand transformation functions, for each row.
             transformation_context: Contextual objects passed to transformation functions.
             transform: Whether to apply model-dependent transformations.
             on_demand_features: Whether to compute on-demand features.
             logging_meta_data: Metadata object for logging, if logging is enabled.
             n_processes: Number of processes for parallel transformation execution.
+
+        Returns:
+            The rows with on-demand features, and the rows with model-dependent transformations or `None` when neither the caller nor the log needs them.
         """
-        if self._telemetry is not None and tracing._enabled:
-            return self._apply_transformation_traced(
-                row_dict,
-                request_parameter,
-                transformation_context,
-                transform,
-                on_demand_features,
-                logging_meta_data,
-                n_processes,
+        runs_on_demand = bool(transform or on_demand_features or logging_meta_data)
+        runs_model_dependent = bool(transform or logging_meta_data)
+        arguments = (
+            rows,
+            request_parameters,
+            transformation_context,
+            runs_on_demand,
+            runs_model_dependent,
+            logging_meta_data,
+            n_processes,
+        )
+        if self._telemetry is None or not tracing._enabled:
+            return self._apply_both_kinds(*arguments)
+        with self._transformation_row(
+            self._on_demand_transformation_functions_execution_graph
+            if runs_on_demand
+            else None,
+            self._model_dependent_transformation_functions_execution_graph
+            if runs_model_dependent
+            else None,
+        ) as traced:
+            return self._apply_both_kinds(
+                *arguments,
+                phase=lambda kind: self._transformation_phase(kind, traced),
             )
-        feature_dict = row_dict
-        encoded_feature_dict = None
 
-        if transform or on_demand_features or logging_meta_data:
+    def _apply_both_kinds(
+        self,
+        rows,
+        request_parameters,
+        transformation_context,
+        runs_on_demand,
+        runs_model_dependent,
+        logging_meta_data,
+        n_processes,
+        phase=_untimed_phase,
+    ):
+        encoded_rows = None
+
+        if runs_on_demand:
             # Check for any missing request parameters
-            self._check_missing_request_parameters(
-                features=row_dict, request_parameters=request_parameter
-            )
-
-            # Apply on-demand transformations
-            feature_dict = tf_engine_mod.TransformationFunctionEngine._apply_transformation_functions(
-                data=feature_dict,
-                online=True,
-                transformation_context=transformation_context,
-                request_parameters=request_parameter,
-                execution_graph=self._on_demand_transformation_functions_execution_graph,
-                expected_features=set(self._on_demand_feature_vector_col_name),
-                n_processes=n_processes,
-            )
-            if logging_meta_data:
-                logging_meta_data.untransformed_features.append(
-                    [
-                        feature_dict.get(fname, None)
-                        for fname in self._on_demand_feature_vector_col_name
-                    ]
+            for row, parameters in zip(rows, request_parameters, strict=True):
+                self._check_missing_request_parameters(
+                    features=row, request_parameters=parameters
                 )
 
-        if transform or logging_meta_data:
-            # Apply model dependent transformations
-            encoded_feature_dict = tf_engine_mod.TransformationFunctionEngine._apply_transformation_functions(
-                execution_graph=self._model_dependent_transformation_functions_execution_graph,
-                data=feature_dict,
-                online=True,
-                transformation_context=transformation_context,
-                expected_features=set(self.transformed_feature_vector_col_name),
-                n_processes=n_processes,
-            )
+            with phase(transformation_telemetry.KIND_ON_DEMAND) as observer:
+                rows = self._run_transformations(
+                    transformation_telemetry.KIND_ON_DEMAND,
+                    rows,
+                    request_parameters,
+                    transformation_context,
+                    n_processes,
+                    observer,
+                )
+            if logging_meta_data:
+                logging_meta_data.untransformed_features.extend(
+                    self._project(rows, self._on_demand_feature_vector_col_name)
+                )
+
+        if runs_model_dependent:
+            with phase(transformation_telemetry.KIND_MODEL_DEPENDENT) as observer:
+                encoded_rows = self._run_transformations(
+                    transformation_telemetry.KIND_MODEL_DEPENDENT,
+                    rows,
+                    None,
+                    transformation_context,
+                    n_processes,
+                    observer,
+                )
             if logging_meta_data:
                 # The lookup before this can have waited while the server was initialised again.
                 logging_meta_data.training_dataset_version = (
                     self._training_dataset_version
                 )
-                logging_meta_data.transformed_features.append(
-                    [
-                        encoded_feature_dict.get(fname, None)
-                        for fname in self.transformed_feature_vector_col_name
-                    ]
+                logging_meta_data.transformed_features.extend(
+                    self._project(
+                        encoded_rows, self.transformed_feature_vector_col_name
+                    )
                 )
 
-        return feature_dict, encoded_feature_dict
-
-    def _apply_transformation_traced(
-        self,
-        row_dict,
-        request_parameter,
-        transformation_context,
-        transform,
-        on_demand_features,
-        logging_meta_data,
-        n_processes,
-    ):
-        """[`_apply_transformation`][] with each phase and function timed, for a vector server with telemetry; the plain path stays free of it."""
-        with self._transformation_row(
-            self._on_demand_transformation_functions_execution_graph
-            if transform or on_demand_features or logging_meta_data
-            else None,
-            self._model_dependent_transformation_functions_execution_graph
-            if transform or logging_meta_data
-            else None,
-        ) as traced:
-            return self._apply_transformation_phases(
-                row_dict,
-                request_parameter,
-                transformation_context,
-                transform,
-                on_demand_features,
-                logging_meta_data,
-                n_processes,
-                traced,
-            )
+        return rows, encoded_rows
 
     def _transformation_row(self, *execution_graphs):
         return self._telemetry._row(*execution_graphs)
 
-    def _transformation_phase(self, kind: str, traced: bool):
-        execution_graph = (
+    def _execution_graph(self, kind: str) -> tf_exec_dag_mod.TransformationExecutionDAG:
+        return (
             self._on_demand_transformation_functions_execution_graph
             if kind == transformation_telemetry.KIND_ON_DEMAND
             else self._model_dependent_transformation_functions_execution_graph
         )
-        return self._telemetry._phase(kind, execution_graph, traced)
 
-    def _apply_transformation_phases(
-        self,
-        row_dict,
-        request_parameter,
-        transformation_context,
-        transform,
-        on_demand_features,
-        logging_meta_data,
-        n_processes,
-        traced,
-    ):
-        feature_dict = row_dict
-        encoded_feature_dict = None
-
-        if transform or on_demand_features or logging_meta_data:
-            # Check for any missing request parameters
-            self._check_missing_request_parameters(
-                features=row_dict, request_parameters=request_parameter
-            )
-
-            # Apply on-demand transformations
-            with self._transformation_phase(
-                transformation_telemetry.KIND_ON_DEMAND, traced
-            ) as observer:
-                feature_dict = tf_engine_mod.TransformationFunctionEngine._apply_transformation_functions(
-                    data=feature_dict,
-                    online=True,
-                    transformation_context=transformation_context,
-                    request_parameters=request_parameter,
-                    execution_graph=self._on_demand_transformation_functions_execution_graph,
-                    expected_features=set(self._on_demand_feature_vector_col_name),
-                    n_processes=n_processes,
-                    observer=observer,
-                )
-            if logging_meta_data:
-                logging_meta_data.untransformed_features.append(
-                    [
-                        feature_dict.get(fname, None)
-                        for fname in self._on_demand_feature_vector_col_name
-                    ]
-                )
-
-        if transform or logging_meta_data:
-            # Apply model dependent transformations
-            with self._transformation_phase(
-                transformation_telemetry.KIND_MODEL_DEPENDENT, traced
-            ) as observer:
-                encoded_feature_dict = tf_engine_mod.TransformationFunctionEngine._apply_transformation_functions(
-                    execution_graph=self._model_dependent_transformation_functions_execution_graph,
-                    data=feature_dict,
-                    online=True,
-                    transformation_context=transformation_context,
-                    expected_features=set(self.transformed_feature_vector_col_name),
-                    n_processes=n_processes,
-                    observer=observer,
-                )
-            if logging_meta_data:
-                # The lookup before this can have waited while the server was initialised again.
-                logging_meta_data.training_dataset_version = (
-                    self._training_dataset_version
-                )
-                logging_meta_data.transformed_features.append(
-                    [
-                        encoded_feature_dict.get(fname, None)
-                        for fname in self.transformed_feature_vector_col_name
-                    ]
-                )
-
-        return feature_dict, encoded_feature_dict
+    def _transformation_phase(self, kind: str, traced: bool):
+        return self._telemetry._phase(kind, self._execution_graph(kind), traced)
 
     def _apply_return_value_handlers(
         self, row_dict: dict[str, Any], client: Literal["rest", "sql"]

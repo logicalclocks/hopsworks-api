@@ -23,7 +23,10 @@ With telemetry on, every on-demand and model-dependent transformation, and each 
 
 Each phase also adds its time to the request's `transformations` stage of this feature view, which [`hopsworks_common.request_metrics`][] exports.
 
-Spans are opened only for sampled requests, and only for the first row of each.
+A batch of feature vectors is transformed together and counts as one call of each function.
+A feature view with a Pandas UDF transforms one vector at a time, and counts one call for each.
+
+Spans are opened only for sampled requests, and only for the first call of each phase.
 Each feature view's transformation DAG is exported as one gauge series per edge.
 """
 
@@ -117,10 +120,10 @@ class _Telemetry:
         _register(self)
 
     def _row(self, *execution_graphs: TransformationExecutionDAG | None):
-        """A context manager opening the span that groups the transformation phases of one feature vector, when this row of a sampled request is traced.
+        """A context manager opening the span that groups the transformation phases of one feature vector or batch, when it is the first of a sampled request.
 
         `execution_graphs` are the DAGs the phases inside will run; with none that has a function, no span is opened.
-        It yields whether the phases of this row are traced.
+        It yields whether its phases are traced.
         """
         if not any(graph is not None and graph.nodes for graph in execution_graphs):
             return _UNTRACED_ROW
@@ -147,14 +150,14 @@ class _Telemetry:
         execution_graph: TransformationExecutionDAG | None,
         traced: bool,
     ):
-        """A context manager timing one phase of one feature vector, yielding the observer the DAG executor reports each function to."""
+        """A context manager timing one phase of one feature vector or batch, yielding the observer the DAG executor reports each function to."""
         if execution_graph is None or not execution_graph.nodes:
             return tracing._NO_SPAN
         return _Phase(self, kind, execution_graph, traced)
 
 
 class _Phase:
-    """One on-demand or model-dependent phase of one feature vector: times itself and the functions the DAG executor reports."""
+    """One on-demand or model-dependent phase of one feature vector or batch: times itself and the functions the DAG executor reports."""
 
     __slots__ = (
         "_telemetry",
@@ -265,27 +268,27 @@ class _Collector:
         now_ns = time.perf_counter_ns()
         phase_calls = CounterMetricFamily(
             "hopsworks_transformations_calls",
-            "Feature vectors whose on-demand or model-dependent transformations ran",
+            "Runs of all on-demand or all model-dependent transformations, one per feature vector or batch",
             labels=_PHASE_LABELS,
         )
         phase_seconds = CounterMetricFamily(
             "hopsworks_transformations_seconds",
-            "Time spent applying all on-demand or all model-dependent transformations to feature vectors",
+            "Time spent in all on-demand or all model-dependent transformations",
             labels=_PHASE_LABELS,
         )
         phase_min = GaugeMetricFamily(
             "hopsworks_transformations_window_min_seconds",
-            f"Fastest feature vector's transformations in the last complete {_WINDOW_SECONDS} s window",
+            f"Fastest run of the transformations in the last complete {_WINDOW_SECONDS} s window",
             labels=_PHASE_LABELS,
         )
         phase_max = GaugeMetricFamily(
             "hopsworks_transformations_window_max_seconds",
-            f"Slowest feature vector's transformations in the last complete {_WINDOW_SECONDS} s window",
+            f"Slowest run of the transformations in the last complete {_WINDOW_SECONDS} s window",
             labels=_PHASE_LABELS,
         )
         function_calls = CounterMetricFamily(
             "hopsworks_transformation_function_calls",
-            "Calls of one transformation function, one per feature vector",
+            "Calls of one transformation function, one per feature vector or batch",
             labels=_FUNCTION_LABELS,
         )
         function_seconds = CounterMetricFamily(

@@ -140,11 +140,11 @@ def split(amount, country):
 ```
 - `pa` and `pc` are available inside the function, as `pd` and `np` are.
 - A missing value is null in the arrays, never NaN, and most `pc` functions pass it through. `pc.max_element_wise` and `pc.min_element_wise` ignore it unless given `skip_nulls=False`. Use `pc.fill_null` before a comparison used as a condition. A `None` operand, such as a statistic of an empty column, makes the whole result null.
-- The function must be **row-wise**: the same body gets a Spark batch offline and a single row online, so a `pc.mean(amount)` over the array gives different results in each. Use `TransformationStatistics` for that.
+- The function must be **row-wise**: the same body gets a Spark batch offline and the feature vectors of one request online, so a `pc.mean(amount)` over the array gives different results in each. Use `TransformationStatistics` for that.
 - An input has the type of its feature. A request parameter has the type of the value passed, or `null` when it is `None` in every vector of the call, so cast it: `pc.cast(budget, pa.float64())`.
 - The result is cast to the declared `return_type` with Arrow's casts: a value that does not fit, as `1.5` does not fit `int`, is an error, and a timestamp is cut to microseconds.
 - In PySpark it needs Spark 4.1 and Hopsworks 5.4. `datetime.time` is not a supported return type.
-- For one vector online it is faster than `pandas` and slower than `python`. Keep trivial per-request arithmetic in `default` or `python` mode.
+- `get_feature_vectors` calls it once for the batch, once per type when a request parameter has values of several types, and once per vector when the feature view also has a Pandas UDF. Batched, it is faster than any other mode for most functions. For one vector online it is faster than `pandas` and slower than `python`. Keep trivial per-request arithmetic in `default` or `python` mode.
 
 ### Statistics, context, multiple outputs, alias
 ```python

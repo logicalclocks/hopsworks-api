@@ -89,6 +89,7 @@ class TransformationExecutionDAG:
         # order below and for every streaming sorter handed out at execution.
         self._id_dependencies: dict[int, list[int]] = {}
         self._arrow_input_types: dict[int, dict[str, pa.DataType | None]] = {}
+        self._has_pandas_udf = False
 
         if not transformation_functions:
             return
@@ -189,6 +190,10 @@ class TransformationExecutionDAG:
         self._nodes = [id_to_tf[tf_id] for tf_id in order]
 
         self._dependencies = deps
+        self._has_pandas_udf = any(
+            tf.hopsworks_udf.execution_mode == UDFExecutionMode.PANDAS
+            for tf in transformation_functions
+        )
         self._arrow_input_types = {
             id(tf): self._resolve_input_types(tf, map_output_to_tfs, feature_types)
             for tf in transformation_functions
