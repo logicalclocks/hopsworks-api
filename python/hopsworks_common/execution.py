@@ -82,9 +82,13 @@ class Execution:
         # sends them, so their camelCase keys must survive the decamelization of
         # the rest. The keys of `resources` are names of the job configuration
         # (`resourceConfig`, `spark.executor.memory`), which `Job.run` takes back.
+        # `monitoring` is read by the backend's own keys (`appUrl`).
         files_progress = json_dict.get("filesProgress")
         resources = json_dict.get("resources")
+        monitoring = json_dict.get("monitoring")
         json_decamelized = humps.decamelize(json_dict)
+        if monitoring is not None:
+            json_decamelized["monitoring"] = monitoring
         if files_progress is not None:
             json_decamelized["files_progress"] = files_progress
         if resources is not None:
@@ -293,14 +297,7 @@ class Execution:
             and isinstance(self._monitoring, dict)
             and self._monitoring.get("appUrl")
         ):
-            _client = client._get_instance()
-            base_url = _client._base_url.rstrip("/")
-            app_url = str(self._monitoring["appUrl"]).lstrip("/")
-            if app_url.startswith(("http://", "https://")):
-                return app_url
-            if app_url.startswith("hopsworks-api/"):
-                return base_url + "/" + app_url
-            return base_url + "/hopsworks-api/" + app_url
+            return util._get_app_proxy_url(str(self._monitoring["appUrl"]))
         return None
 
     @public

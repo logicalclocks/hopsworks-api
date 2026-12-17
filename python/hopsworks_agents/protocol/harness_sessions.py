@@ -474,11 +474,19 @@ def _latest(folder: Path) -> _Commit | None:
     Raises:
         SessionUnavailable: The commit exists, or the folder, but could not be read.
     """
-    try:
-        revisions = _revisions(folder)
-    except OSError as err:
-        raise SessionUnavailable(f"{folder}: {err}") from err
-    return _read_commit(folder, revisions[-1]) if revisions else None
+    for _ in range(10):
+        try:
+            revisions = _revisions(folder)
+        except OSError as err:
+            raise SessionUnavailable(f"{folder}: {err}") from err
+        if not revisions:
+            return None
+        commit = _read_commit(folder, revisions[-1])
+        if commit is not None:
+            return commit
+        # Gone since it was listed: a save or an erase published a newer commit
+        # and removed this one. Not a session that was never saved: look again.
+    raise SessionUnavailable(f"{folder}: its commits kept changing while read")
 
 
 def _read_commit(folder: Path, revision: int) -> _Commit | None:

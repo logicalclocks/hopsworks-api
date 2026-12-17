@@ -157,10 +157,18 @@ class Suites:
         )
 
     @public
-    def find(self, name: str) -> Suite | None:
-        """The newest version of the suite with this name, or none."""
-        matches = [s for s in self.list() if s.name == name]
-        return max(matches, key=lambda s: s.version) if matches else None
+    def find(self, name: str, *, published: bool = False) -> Suite | None:
+        """The newest version of the suite with this name, or none.
+
+        The newest version can be a draft, which cannot run: a ``new_version()``
+        that was never published stands in front of the version before it.
+        ``published=True`` returns the newest published version instead, which
+        is the one to hand to ``agent.run()``.
+        """
+        matches = [
+            s for s in self.list() if s.name == name and (s.published or not published)
+        ]
+        return max(matches, key=lambda s: s.version or 0) if matches else None
 
     @public
     def create(
@@ -758,8 +766,13 @@ class Tasks:
 
         The tasks promoted from it and the frozen copies of those in any published
         suite, the verdicts people gave on it -- a corrected answer quotes the turn
-        it corrects -- and the proposals the analysis model wrote from those. The
-        trace's own spans go with the tracing store's retention.
+        it corrects -- and the proposals the analysis model wrote from those.
+
+        The trace's own spans are not erased here. Online they expire with the
+        tracing store's retention. The offline copy, which an agent writes
+        unless it traces online only, is kept until the deployment itself is
+        deleted: the messages and the user id of the trace stay readable there
+        until then.
 
         Returns what was removed: ``{"tasks": n, "feedback": n, "triage": n,
         "clusters": n}``, where ``clusters`` counts the recurring failures that
@@ -1720,6 +1733,9 @@ class Jobs:
         analysis_budget_calls: int | None = None,
         judge_provider: str | None = None,
         judge_model: str | None = None,
+        judge_base_url: str | None = None,
+        judge_api_key_env: str | None = None,
+        llm: dict[str, str] | None = None,
         environment_name: str | None = None,
         cores: int | None = None,
         memory: int | None = None,
@@ -1745,6 +1761,23 @@ class Jobs:
         job where somebody turned analysis off does not quietly turn it back on. The provider is guessed from the agent's framework when
         ``judge_provider`` names none -- an agent on the OpenAI Agents SDK has an OpenAI key
         in its environment, one on the Claude SDK an Anthropic one.
+
+        ``judge_base_url`` is where the judge's API is when not the provider's own.
+        It is refused without ``judge_provider``, which says what protocol it speaks.
+        The ``custom`` provider, any OpenAI-compatible endpoint such as a model served on
+        the cluster, has no address and no default model of its own, so the job is refused
+        without ``judge_base_url`` and ``judge_model``.
+        ``judge_api_key_env`` names the environment variable holding the key when it is
+        not the provider's own; a ``custom`` judge that names none is called without a key.
+
+        The ``hopsworks`` provider is the project's LLM gateway: the deployments and the
+        providers a cluster admin or a Data Owner gave the project.
+        It needs no key, address or ``judge_model``.
+        It grades with the job's ``llm``, a model of the gateway as
+        ``{"source": "PROJECT" | "SHARED" | "EXTERNAL", "id": ...}`` taken from
+        ``project.get_model_serving().get_llm_models()``, and with the project's default
+        model when ``llm`` is left out.
+        The job is refused when the gateway is not available to the project.
         """
         body = {
             "name": name,
@@ -1769,6 +1802,9 @@ class Jobs:
             "analysisBudgetCalls": analysis_budget_calls,
             "judgeProvider": judge_provider,
             "judgeModel": judge_model,
+            "judgeBaseUrl": judge_base_url,
+            "judgeApiKeyEnv": judge_api_key_env,
+            "llm": llm,
             "environmentName": environment_name,
             "cores": cores,
             "memory": memory,
@@ -1800,10 +1836,25 @@ class Jobs:
         analysis_budget_calls: int | None = None,
         judge_provider: str | None = None,
         judge_model: str | None = None,
+        judge_base_url: str | None = None,
+        judge_api_key_env: str | None = None,
+        llm: dict[str, str] | None = None,
         environment_name: str | None = None,
         cores: int | None = None,
         memory: int | None = None,
     ) -> EvalJob:
+        """Change what the evaluation job is configured with.
+
+        Only what is passed is changed; an empty list clears a list, and an empty string
+        clears a judge setting.
+        Changing ``judge_provider`` drops the ``judge_model``, ``judge_base_url`` and
+        ``judge_api_key_env`` of the old provider unless the same call sets them.
+        Changing ``judge_base_url`` to another host drops ``judge_api_key_env`` unless the
+        same call sets it, since the variable names the old host's credential.
+        ``llm`` is the model of the project's LLM gateway the job is given, which the
+        ``hopsworks`` judge provider grades with; ``{"source": "DEFAULT"}`` puts the job
+        back on the project's default model.
+        """
         body: dict[str, Any] = {}
         if suites is not None:
             body["suites"] = [
@@ -1827,6 +1878,9 @@ class Jobs:
             ("analysisBudgetCalls", analysis_budget_calls),
             ("judgeProvider", judge_provider),
             ("judgeModel", judge_model),
+            ("judgeBaseUrl", judge_base_url),
+            ("judgeApiKeyEnv", judge_api_key_env),
+            ("llm", llm),
             ("environmentName", environment_name),
             ("cores", cores),
             ("memory", memory),
@@ -1896,6 +1950,10 @@ class Jobs:
         ``api_key_env``, ``base_url``, ``headers`` (a dict), ``budget_calls``, ``context_turns``,
         ``sources`` (a list or comma-separated text), ``read_source_code``, ``auto_promote`` and its
         thresholds, plus ``name``, ``environment_name``, ``cores``, ``memory``.
+
+        With the provider ``hopsworks`` the analysis reads with the project's LLM gateway: no key,
+        address or ``model`` is needed, and ``llm`` picks the gateway model as
+        ``{"source": ..., "id": ...}``, the project's default model when left out.
         """
         return self._client._bind(
             ReviewJob.from_api(

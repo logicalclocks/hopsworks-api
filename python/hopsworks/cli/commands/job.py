@@ -12,15 +12,16 @@ import json
 import os
 import shutil
 import tempfile
-from datetime import timezone
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 import click
 from hopsworks.cli import output, session
+from hopsworks.cli.commands.agent import _llm_pick
 
 
 if TYPE_CHECKING:
-    from datetime import datetime
+    from collections.abc import Callable
 
 
 def _user_label(value: Any) -> str:
@@ -113,8 +114,11 @@ def job_info(ctx: click.Context, name: str) -> None:
     if job is None:
         raise click.ClickException(f"Job '{name}' not found.")
 
+    schedule = getattr(job, "job_schedule", None)
     if output.JSON_MODE:
-        output.print_json(_job_to_dict(job))
+        info = _job_to_dict(job)
+        info["schedule"] = _schedule_to_dict(schedule) if schedule else None
+        output.print_json(info)
         return
 
     rows = [
@@ -125,8 +129,25 @@ def job_info(ctx: click.Context, name: str) -> None:
         ["Created", _ts_label(getattr(job, "creation_time", None))],
         ["Description", output.first_line(getattr(job, "description", None))],
         ["Tags", output.format_mapping(output.read_tags(job))],
+        ["Schedule", _schedule_label(schedule)],
     ]
     output.print_table(["FIELD", "VALUE"], rows)
+
+
+def _schedule_label(schedule: Any) -> str:
+    if schedule is None:
+        return "-"
+    state = "" if getattr(schedule, "enabled", True) else ", disabled"
+    return f"{getattr(schedule, 'cron_expression', '?')}, next run {_next_run(schedule)}{state}"
+
+
+def _next_run(schedule: Any) -> str:
+    """The schedule's next fire, which with catch-up can be in the past: a missed window not replayed yet."""
+    when = getattr(schedule, "next_execution_date_time", None)
+    if when is None:
+        return "-"
+    behind = when.tzinfo is not None and when < datetime.now(timezone.utc)
+    return f"{_utc(when)}{', catching up on missed runs' if behind else ''}"
 
 
 def _job_to_dict(job: Any) -> dict[str, Any]:
@@ -221,6 +242,76 @@ def _job_config(
     return config
 
 
+def _job_as_deployed(api: Any, name: str, config: dict) -> dict:
+    """The configuration of the job `name` when one of `config`'s type exists, else an empty dict."""
+    try:
+        existing = api.get_job(name)
+    except Exception as exc:  # noqa: BLE001
+        raise click.ClickException(f"Could not read job {name}: {exc}") from exc
+    before = getattr(existing, "config", None)
+    if isinstance(before, dict) and before.get("type") == config.get("type"):
+        return before
+    return {}
+
+
+def _size(
+    config: dict,
+    before: dict,
+    cores: float | None,
+    memory: int | None,
+    gpus: int | None,
+) -> None:
+    """Give `config` the resources named, over those the job has in `before`, over the type's defaults.
+
+    A deploy that names none must not shrink a job someone sized: it would run its next execution on one core.
+    """
+    named = {
+        key: value
+        for key, value in (("cores", cores), ("memory", memory), ("gpus", gpus))
+        if value is not None
+    }
+    if "resourceConfig" not in config:
+        if named:
+            raise click.UsageError(
+                "--cores, --memory and --gpus size a Python or Docker job; "
+                "a Spark job is sized by its spark.* settings."
+            )
+        return
+    config["resourceConfig"] = {
+        **config["resourceConfig"],
+        **(before.get("resourceConfig") or {}),
+        **named,
+    }
+
+
+def _resource_options(command: Any) -> Any:
+    """`--cores`, `--memory` and `--gpus` of a command that creates or updates a job."""
+    for option in reversed(
+        (
+            click.option(
+                "--cores",
+                type=click.FloatRange(min=0, min_open=True),
+                default=None,
+                help="CPU cores of a Python or Docker job. When omitted, an existing job keeps its own.",
+            ),
+            click.option(
+                "--memory",
+                type=click.IntRange(min=1),
+                default=None,
+                help="Memory in MB of a Python or Docker job. When omitted, an existing job keeps its own.",
+            ),
+            click.option(
+                "--gpus",
+                type=click.IntRange(min=0),
+                default=None,
+                help="GPUs of a Python or Docker job. When omitted, an existing job keeps its own.",
+            ),
+        )
+    ):
+        command = option(command)
+    return command
+
+
 @job_group.command("create")
 @click.argument("name")
 @click.option(
@@ -243,6 +334,7 @@ def _job_config(
 )
 @click.option("--args", "app_args", help="Arguments passed to the program.")
 @click.option("--description", help="Free-form description of the job.")
+@_resource_options
 @click.pass_context
 def job_create(
     ctx: click.Context,
@@ -253,8 +345,14 @@ def job_create(
     main_class: str | None,
     app_args: str | None,
     description: str | None,
+    cores: float | None,
+    memory: int | None,
+    gpus: int | None,
 ) -> None:
     """Create a new job from a ``type`` + ``--app-path``.
+
+    A job of that name and type that already exists is updated, and keeps its resources and description unless they are given.
+    It also keeps its LLM gateway model, which ``job deploy --llm`` sets.
 
     Args:
         ctx: Click context.
@@ -265,12 +363,19 @@ def job_create(
         main_class: JVM entry class for a Spark JAR.
         app_args: Optional argument string passed to the job.
         description: Optional free-form description.
+        cores: CPU cores of a Python or Docker job.
+        memory: Memory in MB of a Python or Docker job.
+        gpus: GPUs of a Python or Docker job.
     """
     project = session.get_project(ctx)
     api = project.get_job_api()
     config = _job_config(api, job_type, app_path, environment, main_class, app_args)
-    if description:
-        config["description"] = description
+    before = _job_as_deployed(api, name, config)
+    _size(config, before, cores, memory, gpus)
+    if description or before.get("description"):
+        config["description"] = description or before["description"]
+    if before.get("llm"):
+        config["llm"] = before["llm"]
     try:
         job = api.create_job(name=name, config=config)
     except Exception as exc:  # noqa: BLE001
@@ -317,6 +422,18 @@ def job_create(
     show_default=True,
     help="Overwrite the uploaded script if it exists: a redeploy runs the new script.",
 )
+@click.option("--description", help="Free-form description of the job.")
+@click.option(
+    "--llm",
+    metavar="default|SOURCE:ID",
+    callback=lambda _ctx, _param, value: _llm_pick(value),
+    help="The model of the project's LLM gateway the job's code gets in "
+    "HOPSWORKS_LLM_MODEL: 'default' for the project default model, or SOURCE:ID "
+    "of a model ModelServing.get_llm_models() lists (PROJECT:<deployment>, "
+    "SHARED:<project>/<deployment>, EXTERNAL:<provider>/<model>). When omitted, a "
+    "new job follows the project default and an existing one keeps its model.",
+)
+@_resource_options
 @click.pass_context
 def job_deploy(
     ctx: click.Context,
@@ -331,11 +448,17 @@ def job_deploy(
     wait: bool,
     upload_dir: str | None,
     overwrite: bool,
+    description: str | None,
+    llm: dict[str, str] | None,
+    cores: float | None,
+    memory: int | None,
+    gpus: int | None,
 ) -> None:
     """Deploy a job end to end: upload, set environment, schedule, run.
 
     One-shot for what ``create``, ``schedule`` and ``run`` do separately, plus the local file upload.
     ``SCRIPT`` is either a local file, which is uploaded to HopsFS, or an existing HopsFS path.
+    Deploying a job again, such as with a fixed script, keeps its resources, description and LLM gateway model unless they are given.
 
     Args:
         ctx: Click context.
@@ -350,11 +473,25 @@ def job_deploy(
         wait: With ``do_run``, block until the execution terminates.
         upload_dir: HopsFS directory for a local script upload.
         overwrite: Overwrite an existing uploaded script.
+        description: Free-form description of the job.
+        llm: The model of the project's LLM gateway the job's code gets, or None to keep an existing job's and have a new one follow the project default.
+        cores: CPU cores of a Python or Docker job.
+        memory: Memory in MB of a Python or Docker job.
+        gpus: GPUs of a Python or Docker job.
     """
     project = session.get_project(ctx)
     api = project.get_job_api()
 
     config = _job_config(api, job_type, script, environment, main_class, app_args)
+    before = _job_as_deployed(api, name, config)
+    _size(config, before, cores, memory, gpus)
+    if description or before.get("description"):
+        config["description"] = description or before["description"]
+    # The project default is what a job follows without a pick, so only another model is sent.
+    if llm is None and before.get("llm"):
+        config["llm"] = before["llm"]
+    elif llm is not None and llm["source"] != "DEFAULT":
+        config["llm"] = llm
 
     if os.path.isfile(script):
         dataset = project.get_dataset_api()
@@ -400,7 +537,14 @@ def job_deploy(
         output.print_json({"id": job.id, "name": job.name})
 
 
-_DT_FORMATS = ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%d"]
+# With or without fractions of a second, as `date -u +%FT%T.%3NZ` prints them.
+_DT_FORMATS = [
+    "%Y-%m-%dT%H:%M:%S",
+    "%Y-%m-%dT%H:%M:%S%z",
+    "%Y-%m-%dT%H:%M:%S.%f",
+    "%Y-%m-%dT%H:%M:%S.%f%z",
+    "%Y-%m-%d",
+]
 
 
 class _UtcDateTime(click.DateTime):
@@ -604,11 +748,12 @@ def _log_dir(path: str | None) -> str | None:
 
 @job_group.command("logs")
 @click.argument("name")
+@click.argument("execution", type=int, required=False)
 @click.option(
     "--execution",
     "execution_id",
     type=int,
-    help="Specific execution ID; defaults to the most recent.",
+    help="Specific execution ID, also given as the second argument; defaults to the most recent.",
 )
 @click.option(
     "--stdout",
@@ -627,13 +772,15 @@ def _log_dir(path: str | None) -> str | None:
 )
 @click.option(
     "--tail",
-    type=int,
-    help="With --stdout, print only the last N lines of each stream.",
+    type=click.IntRange(min=0),
+    help="With --stdout, print only the last N lines of each stream. A running "
+    "execution is read from its pod, which gives 1000 lines at most.",
 )
 @click.pass_context
 def job_logs(
     ctx: click.Context,
     name: str,
+    execution: int | None,
     execution_id: int | None,
     to_stdout: bool,
     log_dir: str | None,
@@ -644,17 +791,26 @@ def job_logs(
     By default this downloads ``stdout.log`` / ``stderr.log`` into a
     ``logs-job-<name>-exec-<id>_*`` directory in the working directory, or in
     ``--dir``, and prints the paths. Pass ``--stdout`` to print the content to the terminal
-    instead, leaving no files behind.
+    instead, leaving no files behind. The files are written when the execution
+    stops; for one that is still running, ``--stdout`` prints the log of its
+    pod, stdout and stderr interleaved, and fails when the pod cannot be read.
 
     Args:
         ctx: Click context.
         name: Job name.
-        execution_id: Specific execution; latest if omitted.
+        execution: Specific execution, as `hops job history` lists it; latest if omitted.
+        execution_id: The same, as an option.
         to_stdout: Print content to the terminal instead of downloading files.
         log_dir: Directory to download into instead of the working directory.
         tail: With ``--stdout``, keep only the last N lines of each stream.
     """
-    executions = _executions(_get_job(ctx, name))
+    if None not in (execution, execution_id) and execution != execution_id:
+        raise click.UsageError(
+            "Give the execution once, as an argument or --execution."
+        )
+    execution_id = execution_id if execution is None else execution
+    job = _get_job(ctx, name)
+    executions = _executions(job)
     if not executions:
         raise click.ClickException(f"No executions for job '{name}'.")
     target = executions[0]
@@ -665,14 +821,14 @@ def job_logs(
         target = matches[0]
 
     if to_stdout:
-        tmp = tempfile.mkdtemp(prefix="hops-joblogs-")
         try:
-            stdout_path, stderr_path = target.download_logs(path=tmp)
-            out, err = _read_log(stdout_path, tail), _read_log(stderr_path, tail)
+            out, err = _logs_to_print(
+                target, tail, lambda: _execution_again(job, target)
+            )
+        except click.ClickException:
+            raise
         except Exception as exc:  # noqa: BLE001
             raise click.ClickException(f"Could not read logs: {exc}") from exc
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
         if output.JSON_MODE:
             output.print_json({"stdout": out, "stderr": err})
             return
@@ -722,6 +878,11 @@ def job_history(ctx: click.Context, name: str) -> None:
     output.print_table(["ID", "STATE", "FINAL", "SUBMITTED", "DURATION_S"], rows)
 
 
+# Names agents guess for the history, as `hops trino sql` is for `hops trino query`.
+job_group.add_command(job_history, name="executions")
+job_group.add_command(job_history, name="status")
+
+
 def _duration_s(execution: Any) -> int | str:
     """Seconds the execution ran, from the millisecond duration the backend reports."""
     duration = getattr(execution, "duration", None)
@@ -753,7 +914,8 @@ def _expand_cron_alias(cron: str) -> str:
 @click.option(
     "--start-time",
     type=_UTC_DATETIME,
-    help="ISO timestamp for the first trigger (e.g. 2026-04-26T09:00:00).",
+    help="ISO timestamp in UTC. The first run is the first time the cron fires after it, "
+    "not at it: an hourly job started from 09:00:00 first runs at 10:00, for 09:00 to 10:00.",
 )
 @click.option(
     "--end-time",
@@ -832,7 +994,7 @@ def job_schedule(
         name: Job name.
         cron: Quartz cron expression, or a shorthand (@hourly, @daily,
             @midnight, @weekly, @monthly, @yearly).
-        start_time: ISO timestamp for the first trigger.
+        start_time: The first run is the first time the cron fires after it, not at it.
         end_time: ISO timestamp for the last trigger.
         start_offset_seconds: Per-fire offset for ``HOPS_START_TIME``.
         end_offset_seconds: Per-fire offset for ``HOPS_END_TIME``.
@@ -856,8 +1018,14 @@ def job_schedule(
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Schedule failed: {exc}") from exc
     output.success("✓ Scheduled %s (%s)", name, cron)
+    if schedule is not None and schedule.next_execution_date_time:
+        output.info("Next run: %s", _next_run(schedule))
     if output.JSON_MODE:
         output.print_json(_schedule_to_dict(schedule))
+
+
+def _utc(when: datetime | None) -> str:
+    return f"{when:%Y-%m-%d %H:%M:%S} UTC" if when else "-"
 
 
 @job_group.command("schedule-info")
@@ -880,6 +1048,7 @@ def job_schedule_info(ctx: click.Context, name: str) -> None:
         return
     rows = [
         ["Cron", getattr(schedule, "cron_expression", "-")],
+        ["Next run", _utc(schedule.next_execution_date_time)],
         ["Start", getattr(schedule, "start_date_time", "-")],
         ["End", getattr(schedule, "end_date_time", "-")],
         ["Enabled", getattr(schedule, "enabled", "-")],
@@ -989,16 +1158,25 @@ def job_remove_tag(ctx: click.Context, name: str, tag: str) -> None:
 
 @job_group.command("describe")
 @click.argument("name")
-@click.option("--description", required=True, help="New description of the job.")
+@click.argument("text", required=False)
+@click.option("--description", help="New description of the job.")
 @click.pass_context
-def job_describe(ctx: click.Context, name: str, description: str) -> None:
-    """Set the description of a job.
+def job_describe(
+    ctx: click.Context, name: str, text: str | None, description: str | None
+) -> None:
+    """Set the description of the job NAME to TEXT, or to --description.
 
     Args:
         ctx: Click context.
         name: Job name.
-        description: New description.
+        text: New description.
+        description: New description, as an option.
     """
+    if (text is None) == (description is None):
+        raise click.UsageError(
+            "Give the description once: hops job describe NAME 'TEXT', or --description 'TEXT'."
+        )
+    description = text if description is None else description
     job = _get_job(ctx, name)
     try:
         job.description = description
@@ -1008,14 +1186,96 @@ def job_describe(ctx: click.Context, name: str, description: str) -> None:
     output.success("✓ Updated description of %s", name)
 
 
+# The states an execution ends in (JobState.isFinalState()); its log files are written then.
+_FINAL_EXECUTION_STATES = frozenset(
+    {
+        "FINISHED",
+        "FAILED",
+        "KILLED",
+        "FRAMEWORK_FAILURE",
+        "APP_MASTER_START_FAILED",
+        "INITIALIZATION_FAILED",
+        "COMPLETED",
+        "SUBMISSION_FAILED",
+        "SUCCEEDED",
+    }
+)
+
+
+def _logs_to_print(
+    execution: Any, tail: int | None, refresh: Callable[[], Any]
+) -> tuple[str, str]:
+    """The stdout and stderr of an execution: its log files once it has ended, its pod's log until then.
+
+    A running execution's output is only in its pod: stdout and stderr
+    interleaved, the last 1000 lines at most, given as stdout. An execution
+    whose pod has not started has no output yet.
+
+    A pod that cannot be read is judged on the execution as `refresh` reads it
+    again: one that has ended meanwhile is read from its files, whose paths
+    only the fresh read carries; one still running is an error with the
+    backend's reason, never an empty log or the files of an earlier container.
+    """
+    if _has_ended(execution):
+        return _archived_logs(execution, tail)
+
+    # Zero lines are still asked of the pod, so a read that fails is reported; the backend takes 1 at least.
+    pod_log = execution.get_pod_logs(lines=max(tail, 1) if tail is not None else None)
+    if getattr(pod_log, "available", False):
+        log = getattr(pod_log, "log", None) or ""
+        return _last_lines(log.splitlines(keepends=True), tail), ""
+    status = getattr(pod_log, "status", None)
+    if status == "WAITING_FOR_POD":
+        return "", ""
+
+    current = refresh()
+    if _has_ended(current):
+        return _archived_logs(current, tail)
+    reason = getattr(pod_log, "message", None) or status
+    raise click.ClickException(
+        f"Could not read the logs of running execution "
+        f"#{getattr(execution, 'id', '?')} from its pod: {reason}"
+    )
+
+
+def _execution_again(job: Any, execution: Any) -> Any:
+    """`execution` as Hopsworks has it now: its state, and the log paths set when it ends."""
+    for current in _executions(job):
+        if getattr(current, "id", None) == getattr(execution, "id", None):
+            return current
+    raise click.ClickException(
+        f"Execution #{getattr(execution, 'id', '?')} does not exist anymore."
+    )
+
+
+def _has_ended(execution: Any) -> bool:
+    state = str(getattr(execution, "state", None) or "").upper()
+    return state in _FINAL_EXECUTION_STATES
+
+
+def _archived_logs(execution: Any, tail: int | None) -> tuple[str, str]:
+    """The content of an execution's log files; a file that is missing is empty."""
+    tmp = tempfile.mkdtemp(prefix="hops-joblogs-")
+    try:
+        stdout_path, stderr_path = execution.download_logs(path=tmp)
+        return _read_log(stdout_path, tail), _read_log(stderr_path, tail)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def _read_log(path: str | None, tail: int | None) -> str:
     """Read a downloaded log file, optionally keeping only the last ``tail`` lines."""
     if not path or not os.path.isfile(path):
         return ""
     with open(path, encoding="utf-8", errors="replace") as fd:
         lines = fd.readlines()
+    return _last_lines(lines, tail)
+
+
+def _last_lines(lines: list[str], tail: int | None) -> str:
+    """The last `tail` lines joined, all of them without a `tail`, and none for zero."""
     if tail is not None and tail >= 0:
-        lines = lines[-tail:]
+        lines = lines[-tail:] if tail else []
     return "".join(lines)
 
 
@@ -1035,8 +1295,24 @@ def _executions(job: Any) -> list[Any]:
         execs = list(job.get_executions() or [])
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Could not list executions: {exc}") from exc
-    execs.sort(key=lambda e: getattr(e, "id", 0), reverse=True)
-    return execs
+    return _newest_first(execs)
+
+
+def _newest_first(execs: list[Any]) -> list[Any]:
+    """Executions by submission time, latest first; by id where they carry no comparable time.
+
+    Not by id alone: ids are not monotonic across database nodes, so a newer
+    execution can have the lower one.
+    """
+    times = [getattr(e, "submission_time", None) for e in execs]
+    kinds = {type(t) for t in times}
+    if len(kinds) == 1 and kinds <= {datetime, str, int, float}:
+        return sorted(
+            execs,
+            key=lambda e: (e.submission_time, getattr(e, "id", 0)),
+            reverse=True,
+        )
+    return sorted(execs, key=lambda e: getattr(e, "id", 0), reverse=True)
 
 
 def _execution_to_dict(execution: Any) -> dict[str, Any]:

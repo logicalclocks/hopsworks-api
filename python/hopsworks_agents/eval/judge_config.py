@@ -131,7 +131,113 @@ PROVIDERS: dict[str, dict[str, str]] = {
         "base_url": "",
         "default_model": "",
     },
+    # The project's own LLM gateway: the deployments and providers a cluster
+    # admin or a Data Owner gave the project, behind one address. Nothing about
+    # it is configured on a judge. Hopsworks hands every job the address, the
+    # model to call and a key of the job's own, which is where they are read.
+    "hopsworks": {
+        "label": "Hopsworks LLM gateway",
+        "adapter": "openai",
+        "env_var": "SERVING_API_KEY",
+        "base_url": "",
+        "default_model": "",
+    },
 }
+
+#: The provider that is the project's LLM gateway.
+HOPSWORKS = "hopsworks"
+#: Where Hopsworks tells a workload its project's gateway is, and which model
+#: it should call: the one picked for the workload, or `default` for the
+#: project's default model.
+GATEWAY_BASE_URL_ENV = "HOPSWORKS_LLM_OPENAI_BASE_URL"
+GATEWAY_MODEL_ENV = "HOPSWORKS_LLM_MODEL"
+GATEWAY_KEY_ENV = "SERVING_API_KEY"
+#: Where each model the project's gateway routes for chat is called, as JSON:
+#: ``{"<source>:<id>": {"base_url": ..., "model": ...}}``. Hopsworks sets it on an
+#: evaluation job for the models the run's checks pick, so an evaluator that picks
+#: its own model reaches it at the endpoint that serves it -- a shared
+#: deployment's owner's, not the job's. A pick it leaves out is not routable now.
+GATEWAY_ROUTES_ENV = "HOPSWORKS_LLM_ROUTES"
+#: Set to "1" by Hopsworks on a job whose judge is the project's LLM gateway.
+GATEWAY_JUDGE_ENV = "HOPSWORKS_LLM_JUDGE"
+#: The sources a gateway model is picked from.
+GATEWAY_SOURCES = ("PROJECT", "SHARED", "EXTERNAL")
+
+
+def _gateway_ref(value: Any) -> str:
+    """A gateway pick as ``<source>:<id>``, from ``{source, id}`` or that string.
+
+    Raises JudgeConfigError for anything else: a bare name does not say whose
+    endpoint serves it.
+    """
+    if isinstance(value, dict):
+        source = str(value.get("source") or "").strip().upper()
+        model_id = str(value.get("id") or "").strip()
+    elif isinstance(value, str) and ":" in value:
+        source, _, model_id = value.partition(":")
+        source, model_id = source.strip().upper(), model_id.strip()
+    else:
+        source, model_id = "", ""
+    if source not in GATEWAY_SOURCES or not model_id:
+        raise JudgeConfigError(
+            "llm must be {source, id} or '<source>:<id>', with the source one of "
+            + ", ".join(GATEWAY_SOURCES)
+            + "; judge_models('hopsworks') lists them"
+        )
+    return f"{source}:{model_id}"
+
+
+def _gateway_route(ref: str) -> dict[str, str] | None:
+    """Where the gateway pick ``ref`` is called, or None when Hopsworks gave no route for it."""
+    try:
+        routes = json.loads(os.environ.get(GATEWAY_ROUTES_ENV) or "{}")
+    except ValueError:
+        return None
+    route = routes.get(ref) if isinstance(routes, dict) else None
+    if (
+        not isinstance(route, dict)
+        or not route.get("base_url")
+        or not route.get("model")
+    ):
+        return None
+    return {"base_url": str(route["base_url"]), "model": str(route["model"])}
+
+
+def _gateway_unusable(config: Any = None) -> str:
+    """Why the project's LLM gateway cannot be called from here, or "" when it can.
+
+    With a judge that picks its own model, also whether Hopsworks said where that
+    model is called: there is no falling back to the job's endpoint, which would
+    grade with another model, or send the name to a project that does not serve it.
+    """
+    ref = getattr(config, "llm", "") or ""
+    if ref and not _gateway_route(ref):
+        return (
+            f"the judge picks {ref}, which the project's LLM gateway does not route "
+            f"for chat now ({GATEWAY_ROUTES_ENV} has no entry for it): the model is "
+            "stopped, no longer shared or granted, or blocked by the project's policy"
+        )
+    # The job's own address is needed only by a judge that grades with the job's
+    # model: one with a route of its own is called there, and is not stopped by
+    # the job's model having gone (a shared deployment whose owner was deleted).
+    if not ref and not os.environ.get(GATEWAY_BASE_URL_ENV):
+        return (
+            f"{GATEWAY_BASE_URL_ENV} is not set: the LLM gateway is not published "
+            "on the cluster or is switched off for the project, or the job's model "
+            "cannot be resolved"
+        )
+    if not os.environ.get(GATEWAY_KEY_ENV):
+        return (
+            f"{GATEWAY_KEY_ENV} is not set, so the job cannot authenticate to the "
+            "LLM gateway"
+        )
+    return ""
+
+
+def _gateway_model(named: str = "") -> str:
+    """The model a gateway judge calls: the one named, else the workload's own."""
+    return named or os.environ.get(GATEWAY_MODEL_ENV) or "default"
+
 
 # Enumerated rather than free text. An open-ended "what went wrong" field gives
 # a different phrasing every trial, which cannot be counted or compared — the
@@ -216,6 +322,9 @@ class JudgeConfig:
     #: of the form "$NAME" is read from the environment at call time, so a secret
     #: header lives where the key does and never in a stored configuration.
     headers: dict[str, str] = field(default_factory=dict)
+    #: On the hopsworks provider, the model the judge picked, as ``<source>:<id>``.
+    #: Empty is the job's own model at the job's own endpoint.
+    llm: str = ""
     inputs: tuple[str, ...] = DEFAULT_INPUTS
     criteria: list[Criterion] = field(default_factory=list)
     score_min: float = 1.0
@@ -270,17 +379,34 @@ def _as_float(value: Any, where: str) -> float:
         raise JudgeConfigError(f"{where} must be a number") from None
 
 
+def _judge_provider_of(entry: dict[str, Any]) -> str:
+    """The provider a spec entry names, trimmed and in lower case; empty when it names none.
+
+    Absent, null and only whitespace all name none, which leaves the check on the job's judge.
+    Anything but a string is refused: read as text, ``["openai"]`` became the provider ``['openai']``.
+    The backend reads it the same way when the check is saved (AgentEvalController.judgeProviderOf).
+    """
+    raw = entry.get("provider")
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise JudgeConfigError(
+            f"provider must be a string, the name of a judge provider, not {raw!r}"
+        )
+    return raw.strip().lower()
+
+
 def _parse_judge_config(entry: dict[str, Any]) -> JudgeConfig:
     """Read a judge configuration out of a spec entry, or explain why not."""
     config = JudgeConfig()
 
-    provider = str(entry.get("provider") or config.provider).strip().lower()
+    provider = _judge_provider_of(entry) or config.provider
     if provider not in PROVIDERS:
         raise JudgeConfigError(
             f"provider must be one of {', '.join(PROVIDERS)}, got {provider!r}"
         )
     config.provider = provider
-    config.model = str(entry.get("model") or "")
+    config.model = str(entry.get("model") or "").strip()
     config.base_url = str(entry.get("base_url") or entry.get("baseUrl") or "")
     if provider == "custom" and not config.base_url:
         raise JudgeConfigError(
@@ -290,6 +416,29 @@ def _parse_judge_config(entry: dict[str, Any]) -> JudgeConfig:
     config.api_key_env = str(
         entry.get("api_key_env") or entry.get("apiKeyEnv") or config.api_key_env
     )
+    if provider == HOPSWORKS:
+        # One address and one key, both given to the job by Hopsworks. Whatever
+        # was typed for the provider this judge was on before does not apply. A
+        # model it picks is called where Hopsworks says it is served; without one
+        # it is the job's own.
+        config.base_url = ""
+        config.api_key_env = ""
+        raw_llm = entry.get("llm")
+        if raw_llm not in (None, "", {}):
+            config.llm = _gateway_ref(raw_llm)
+            route = _gateway_route(config.llm)
+            config.model = route["model"] if route else ""
+        else:
+            if config.model:
+                # A name alone does not say which project's endpoint serves it,
+                # and sent to the job's it can be another model or none: the
+                # check grades with the job's model, and says so.
+                log.warning(
+                    "a hopsworks judge names the model %r; a gateway model is "
+                    "picked as llm, so it grades with the job's model",
+                    config.model,
+                )
+            config.model = _gateway_model()
     raw_headers = entry.get("headers", entry.get("extra_headers"))
     if raw_headers not in (None, "", {}):
         if isinstance(raw_headers, str):
@@ -307,6 +456,10 @@ def _parse_judge_config(entry: dict[str, Any]) -> JudgeConfig:
                 "headers must be an object of header name to string value"
             )
         config.headers = {k.strip(): v for k, v in raw_headers.items()}
+    if provider == HOPSWORKS:
+        # Headers typed for another endpoint would be sent to the gateway, which
+        # takes its own key and nothing else.
+        config.headers = {}
 
     if "temperature" in entry:
         config.temperature = _as_float(entry["temperature"], "temperature")
@@ -654,6 +807,16 @@ def _completer_for(config: JudgeConfig, api_key: str) -> Callable[[str], str]:
     base_url = config.base_url or registry["base_url"]
     model = config.model or registry["default_model"]
     headers = _resolve_headers(config)
+    if config.provider == HOPSWORKS:
+        route = _gateway_route(config.llm) if config.llm else None
+        base_url = (
+            route["base_url"] if route else os.environ.get(GATEWAY_BASE_URL_ENV, "")
+        )
+        model = route["model"] if route else _gateway_model(config.model)
+        # The gateway's authenticator takes the key under the ApiKey scheme,
+        # which is not the bearer token the client sends on its own. Nothing
+        # else: headers are not the gateway's to be sent.
+        headers = {"Authorization": f"ApiKey {api_key}"}
     if registry["adapter"] == "openai":
         parameters = _ChatCompletionParameters(
             config.provider,
@@ -1204,7 +1367,7 @@ def _supports_chat_completion_reasoning_effort(
         return effort in {"low", "medium", "high"} and _has_model_prefix(
             model, "grok-4", "grok-4.5", "grok-4.3"
         )
-    if provider == "custom":
+    if provider in ("custom", HOPSWORKS):
         return _supports_inferred_chat_reasoning_effort(model, effort)
     return False
 
@@ -1809,7 +1972,11 @@ def _api_key_for(config: JudgeConfig) -> str | None:
     everything else. Otherwise the provider's conventional name, which is what its
     own SDK reads and what a project will already have set.
     """
-    import os
+    if config.provider == HOPSWORKS:
+        # The job's own key, and only where the gateway can be reached: a key
+        # with no address to send it to is not a judge. No other variable is
+        # read for it, named or not.
+        return None if _gateway_unusable(config) else os.environ.get(GATEWAY_KEY_ENV)
 
     named = getattr(config, "api_key_env", "") or ""
     if named:
@@ -1863,6 +2030,12 @@ def _runs_on_claude_code(config: JudgeConfig) -> bool:
 
 def _api_key_source(config: JudgeConfig) -> str:
     """Which variable would be read, for an error that can be acted on."""
+    if config.provider == HOPSWORKS:
+        return (
+            f"{GATEWAY_BASE_URL_ENV} and {GATEWAY_KEY_ENV}, which Hopsworks sets on "
+            "a job when the project's LLM gateway is available"
+            + (f" ({_gateway_unusable(config)})" if _gateway_unusable(config) else "")
+        )
     named = getattr(config, "api_key_env", "") or ""
     if named:
         return f"the environment variable {named}"

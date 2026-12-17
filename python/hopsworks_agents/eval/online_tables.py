@@ -1,6 +1,6 @@
 """Writing the analysis jobs' feature groups over SQL, as the user the job runs as.
 
-The failure analysis and the trace featurization write their rows to the online
+The failure analysis and the evaluation run write their rows to the online
 tables of feature groups the platform provisions. They used to do it with
 ``fg.insert(storage="online")``, which goes through the project's Kafka topic --
 and the broker lets only a data owner produce to it, so a job a data scientist
@@ -23,8 +23,8 @@ if TYPE_CHECKING:
     from sqlalchemy.engine import Engine
 
 
-#: Rows per statement: a review run writes tens of rows, a featurization run
-#: up to a few thousand, and one statement per row was the slow part.
+#: Rows per statement: a review run writes tens of rows, an evaluation run up
+#: to a few thousand, and one statement per row was the slow part.
 BATCH_SIZE = 500
 
 
@@ -85,8 +85,7 @@ def _upsert(engine: Engine, table_name: str, frame: Any) -> int:
     """Insert the frame's rows, replacing a row whose primary key is already there.
 
     Replacing is what the feature group insert did: the clusters are written
-    again each run under the same cluster_id, and a featurized trace is written
-    again when it is featurized again.
+    again each run under the same cluster_id.
     """
     from sqlalchemy import MetaData, Table  # noqa: PLC0415
 

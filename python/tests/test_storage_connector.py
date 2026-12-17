@@ -4049,8 +4049,9 @@ class TestHopsworksConnector:
         assert sc.host == "hopsworks.example.com"
         assert sc.port == 443
         assert sc.project == "Sales"
-        assert sc.api_key == "test_api_key"
+        assert sc.api_key is None
         assert sc.verify is True
+        assert sc.to_dict()["apiKey"] is None
 
     def test_from_response_json_basic_info(self, backend_fixtures):
         json = backend_fixtures["storage_connector"]["get_hopsworks_basic_info"][

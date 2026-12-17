@@ -297,12 +297,241 @@ def test_github_token_prints_the_token_for_the_cluster_host(tmp_path, monkeypatc
     (tmp_path / ".git-credentials").write_text(
         "https://me:public@github.com\nhttps://me:tenant@octo.ghe.com\n",
         encoding="utf-8",
+        newline="\n",
     )
     done = CliRunner().invoke(cli, ["factory", "github-token"])
     assert done.exit_code == 0, done.output
     assert done.output.strip() == "tenant"
     monkeypatch.setenv("GH_HOST", "other.ghe.com")
     assert CliRunner().invoke(cli, ["factory", "github-token"]).exit_code == 1
+
+
+def test_github_token_in_a_terminal_follows_the_account(tmp_path, monkeypatch):
+    from hopsworks.cli import github_host
+
+    home, mount = tmp_path / "home", tmp_path / "mount"
+    home.mkdir()
+    mount.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(home / ".gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("GH_HOST", raising=False)
+    monkeypatch.setattr(github_host, "MOUNT", mount)
+    monkeypatch.setattr(github_host, "gh_login", lambda name: False)
+    monkeypatch.chdir(home)
+    # The Terminal started with account A; the user has since switched the provider to B.
+    (home / ".git-credentials").write_text(
+        "https://a:token-a@github.com\n", encoding="utf-8", newline="\n"
+    )
+    (mount / "github").write_text("https://b:token-b@github.com", "utf-8")
+    done = CliRunner().invoke(cli, ["factory", "github-token"])
+    assert done.exit_code == 0, done.output
+    assert done.output.strip() == "token-b"
+    # git over HTTPS pushes as B too.
+    assert (home / ".git-credentials").read_text("utf-8") == (
+        "https://b:token-b@github.com\n"
+    )
+    # The provider is removed: neither gh nor git keeps A or B.
+    (mount / "github").write_text("", "utf-8")
+    done = CliRunner().invoke(cli, ["factory", "github-token"])
+    assert done.exit_code == 1
+    assert done.output == ""
+    assert github_host.credential_for("github.com") is None
+
+
+def _terminal(tmp_path, monkeypatch, mounted):
+    """A Terminal's home and git credentials mount, with `mounted` as the account's GitHub credential."""
+    from hopsworks.cli import github_host
+
+    home, mount = tmp_path / "home", tmp_path / "mount"
+    home.mkdir()
+    mount.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(home / ".gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("GH_HOST", raising=False)
+    monkeypatch.setattr(github_host, "MOUNT", mount)
+    monkeypatch.setattr(github_host, "gh_login", lambda name: False)
+    monkeypatch.chdir(home)
+    (mount / "github").write_text(mounted, "utf-8")
+    return home
+
+
+def test_github_token_holds_back_another_accounts_token(tmp_path, monkeypatch):
+    from hopsworks.cli import github_host
+
+    # GitHub says whose a token is; the user name it is saved under is only a label.
+    owners = {"token-a": "octo-a", "token-b": "Octo-B"}
+    monkeypatch.setattr(github_host, "token_login", lambda host, token: owners[token])
+    # The Factory showed B; the Terminal's mount still has A, as it does until the kubelet syncs.
+    home = _terminal(tmp_path, monkeypatch, "https://a:token-a@github.com")
+    done = CliRunner().invoke(cli, ["factory", "github-token", "--account", "octo-b"])
+    assert done.exit_code == 1
+    assert "token-a" not in done.output
+    assert "octo-a's, not octo-b's" in done.output
+    # Nothing was written for the account the build must not act as.
+    assert not (home / ".git-credentials").exists()
+    # A provider labeled B whose token is A's is A's all the same.
+    (tmp_path / "mount" / "github").write_text(
+        "https://octo-b:token-a@github.com", "utf-8"
+    )
+    done = CliRunner().invoke(cli, ["factory", "github-token", "--account", "octo-b"])
+    assert done.exit_code == 1
+    assert "octo-a's, not octo-b's" in done.output
+    # The mount follows: the same call now answers, whatever the label or the case of the login.
+    (tmp_path / "mount" / "github").write_text(
+        "https://me@corp.example:token-b@github.com", "utf-8"
+    )
+    done = CliRunner().invoke(cli, ["factory", "github-token", "--account", "octo-b"])
+    assert done.exit_code == 0, done.output
+    assert done.output.strip() == "token-b"
+    # A host that does not say whose the token is leaves the account unverified.
+    monkeypatch.setattr(github_host, "token_login", lambda host, token: None)
+    done = CliRunner().invoke(cli, ["factory", "github-token", "--account", "octo-b"])
+    assert done.exit_code == 1
+    assert "did not say which account" in done.output
+
+
+def test_github_token_checks_the_credential_git_sends_to_the_push_url(
+    tmp_path, monkeypatch
+):
+    from hopsworks.cli import github_host
+
+    home = _terminal(tmp_path, monkeypatch, "https://b:token-b@github.com")
+    # A helper for one owner's repositories alone answers as A there.
+    other = tmp_path / "other-credentials"
+    other.write_text("https://a:token-a@github.com\n", encoding="utf-8", newline="\n")
+    key = "credential.https://github.com/acme.helper"
+    for args in (
+        ["credential.helper", "store"],
+        [key, ""],
+        ["--add", key, f"store --file {other.as_posix()}"],
+    ):
+        subprocess.run(["git", "config", "--global", *args], check=True)
+    # For the host git answers as the account.
+    done = CliRunner().invoke(cli, ["factory", "github-token"])
+    assert done.exit_code == 0, done.output
+    assert github_host.git_credential("github.com") == ("b", "token-b")
+    mine, theirs = (
+        "https://github.com/octo-b/hops-x.git",
+        "https://github.com/acme/hops-x.git",
+    )
+    assert github_host.git_credential("github.com", theirs) == ("a", "token-a")
+    check = ["factory", "github-token", "--remote", "origin"]
+    # No repository here, so no remote to push to.
+    done = CliRunner().invoke(cli, check)
+    assert done.exit_code == 1
+    assert "no remote named origin" in done.output
+    subprocess.run(["git", "init", "-q"], check=True)
+    subprocess.run(["git", "remote", "add", "origin", mine], check=True)
+    done = CliRunner().invoke(cli, check)
+    assert done.exit_code == 0, done.output
+    assert done.output.strip() == "token-b"
+
+    def push_to(*urls):
+        subprocess.run(
+            ["git", "config", "--unset-all", "remote.origin.pushurl"], check=False
+        )
+        for url in urls:
+            subprocess.run(
+                ["git", "remote", "set-url", "--push", "--add", "origin", url],
+                check=True,
+            )
+        return CliRunner().invoke(cli, check)
+
+    # The fetch URL is the account's, and the push goes where another helper answers.
+    done = push_to(theirs)
+    assert done.exit_code == 1
+    assert "token-b" not in done.output
+    assert f"to {theirs} from this directory" in done.output
+    # Every push URL is checked, not the first alone.
+    assert push_to(mine, theirs).exit_code == 1
+    assert push_to(mine, mine.replace("hops-x", "hops-y")).exit_code == 0
+    # A user name in the URL selects the credential: the account's own is found, another's is not,
+    # and a password in the URL is what git sends. Neither is shown.
+    assert push_to("https://b@github.com/octo-b/hops-x.git").exit_code == 0
+    done = push_to("https://someone:s3cret@github.com/octo-b/hops-x.git")
+    assert done.exit_code == 1
+    assert "s3cret" not in done.output
+    assert "someone" not in done.output
+    assert "to https://github.com/octo-b/hops-x.git from this directory" in done.output
+    assert push_to("https://someone@github.com/octo-b/hops-x.git").exit_code == 1
+    # Over SSH, or on another host, the token is not what git sends: the push is not approved.
+    for url in (
+        "git@github.com:octo-b/hops-x.git",
+        "ssh://git:s3cret@github.com/octo-b/hops-x.git",
+        "https://someone:s3cret@gitlab.com/octo-b/hops-x.git",
+    ):
+        done = push_to(url)
+        assert done.exit_code == 1, url
+        assert "cannot be checked" in done.output
+        assert "s3cret" not in done.output
+        assert "token-b" not in done.output
+    # A header git adds itself authenticates the push, whatever the helper answers.
+    assert push_to(mine).exit_code == 0
+    subprocess.run(
+        [
+            "git",
+            "config",
+            "http.https://github.com/.extraheader",
+            "AUTHORIZATION: basic s3cret",
+        ],
+        check=True,
+    )
+    done = push_to(mine)
+    assert done.exit_code == 1
+    assert "Authorization header of its own" in done.output
+    assert "s3cret" not in done.output
+    assert "token-b" not in done.output
+    assert home.is_dir()
+
+
+def test_github_token_is_held_back_when_git_would_push_as_another(
+    tmp_path, monkeypatch
+):
+    from hopsworks.cli import github_host
+
+    _terminal(tmp_path, monkeypatch, "https://b:token-b@github.com")
+    # gh has a login of its own, whose helper git keeps: git answers as A.
+    other = tmp_path / "other-credentials"
+    other.write_text("https://a:token-a@github.com\n", encoding="utf-8", newline="\n")
+    subprocess.run(
+        [
+            "git",
+            "config",
+            "--global",
+            "credential.helper",
+            f"store --file {other.as_posix()}",
+        ],
+        check=True,
+    )
+    monkeypatch.setattr(github_host, "gh_login", lambda name: True)
+    done = CliRunner().invoke(cli, ["factory", "github-token"])
+    assert done.exit_code == 1
+    assert "token-b" not in done.output
+    assert "git does not use the account's credential for github.com (b)" in done.output
+    # Without that login the store answers for the host, and the token is given.
+    monkeypatch.setattr(github_host, "gh_login", lambda name: False)
+    done = CliRunner().invoke(cli, ["factory", "github-token"])
+    assert done.exit_code == 0, done.output
+    assert done.output.strip() == "token-b"
+    assert github_host.git_credential("github.com") == ("b", "token-b")
+
+
+def test_github_token_outside_a_terminal_writes_nothing(tmp_path, monkeypatch):
+    from hopsworks.cli import github_host
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.delenv("GH_HOST", raising=False)
+    monkeypatch.setattr(github_host, "MOUNT", tmp_path / "none")
+    monkeypatch.setattr(
+        github_host, "sync", lambda *a, **k: pytest.fail("wrote outside a Terminal")
+    )
+    assert CliRunner().invoke(cli, ["factory", "github-token"]).exit_code == 1
+    assert not (tmp_path / ".git-credentials").exists()
 
 
 @pytest.mark.usefixtures("quiet")
@@ -442,6 +671,7 @@ def test_another_agent_starts_a_new_draft_session(tmp_path, monkeypatch):
     "repo, confirmed",
     [
         ({"create": True}, True),
+        ({"create": True, "account": "octo-b"}, True),
         ({"create": False, "url": "https://gitlab.com/acme/churn.git"}, False),
         ({"create": False, "local": True}, False),
     ],
@@ -490,8 +720,44 @@ def test_a_new_repository_answer_is_the_go_ahead_to_create_it(
     monkeypatch.chdir(tmp_path)
     assert done.exit_code == 0, done.output
     [(argv, _, _)] = agents_started
-    go_ahead = agents.with_repo_go_ahead("/hops-build churn-example", "churn-example")
+    go_ahead = agents.with_repo_go_ahead(
+        "/hops-build churn-example", "churn-example", repo.get("account")
+    )
     assert argv == ["claude", go_ahead if confirmed else "/hops-build churn-example"]
+    recorded = yaml.safe_load(
+        (tmp_path / "churn-example" / "system.yaml").read_text(encoding="utf-8")
+    )["system"]["repo"]
+    assert recorded.get("account") == (repo.get("account") if confirmed else None)
+    if repo.get("account") and confirmed:
+        assert "under my GitHub account octo-b," in argv[1]
+
+
+@pytest.mark.parametrize(
+    ("answer", "account"),
+    [
+        ({"create": True, "account": "octo-b"}, "octo-b"),
+        ({"create": True, "account": "me@corp.example"}, "me@corp.example"),
+        ({"account": "octo-b"}, "octo-b"),
+        # Not a user name: nothing a build could compare, or safely quote.
+        ({"create": True, "account": "octo b; rm -rf ~"}, None),
+        ({"create": True, "account": 7}, None),
+        ({"create": True}, None),
+        # Only a repository the build creates has an account to create it under.
+        ({"create": False, "local": True, "account": "octo-b"}, None),
+        (
+            {
+                "create": False,
+                "url": "https://github.com/acme/churn.git",
+                "account": "octo-b",
+            },
+            None,
+        ),
+    ],
+)
+def test_a_new_repository_records_the_account_the_factory_showed(answer, account):
+    from hopsworks.cli import factory_spec
+
+    assert factory_spec.repo_record(answer).get("account") == account
 
 
 def test_a_create_that_finds_the_system_keeps_its_agent(tmp_path, monkeypatch, quiet):  # noqa: F811

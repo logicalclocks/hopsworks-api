@@ -35,17 +35,24 @@ to the American market.
 ## Build
 
 ```bash
-python -m pytest tests                    # in the dbt-pipeline environment, about 10 s
+# A Terminal has DuckDB but neither dbt nor pytest: this runs the tests in a throwaway
+# environment with the DuckDB the dbt-pipeline environment ships, in about 10 s once
+# the packages are fetched. Make no environment by hand for them.
+V=$(hops env libraries dbt-pipeline | sed -n 's/^duckdb  *\([0-9][^ ]*\).*/\1/p')
+uv run -q --no-project --with "duckdb==$V" --with dbt-core --with dbt-duckdb \
+  --with numpy --with pandas --with pyarrow --with pytest python -m pytest tests
 hops files upload tpch_duckdb <system dir>
 P=hdfs:///Projects/<project>/<system dir>/tpch_duckdb
 hops job deploy <slug>-pipeline $P/tpch_pipeline.py --env dbt-pipeline --args "--system <slug>"
 ```
 
-The requirements chat asked whether to save the TPC-H tables in Hopsworks, and
-`requirements.chat_notes` holds the answer. When the user declined, add
-`--no-tpch-tables` to the job's arguments (`--args "--system <slug> --no-tpch-tables"`):
-the job then writes only the query's two outputs, takes about a minute, and needs
-1024 MB instead of 1536 MB. Record the choice in `features.pipelines[].writes`.
+`requirements.outputs` says whether the TPC-H tables are saved in Hopsworks, and
+`requirements.chat_notes` when the requirements chat settled it: never ask again. The
+example's preset does not save them, so add `--no-tpch-tables` to the job's arguments
+(`--args "--system <slug> --no-tpch-tables"`): the job then writes only the query's two
+outputs, takes about a minute, and needs 1024 MB instead of 1536 MB. Leave the flag out
+only when the outputs or the notes ask for the tables. Record the choice in
+`features.pipelines[].writes`.
 
 The stock `dbt-pipeline` environment ships DuckDB, dbt-core, dbt-duckdb and
 `dbt_run_graph`; nothing is installed. Then give the job 1 core and its memory

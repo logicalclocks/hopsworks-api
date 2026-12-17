@@ -18,8 +18,8 @@ Start with a deterministic **LLM workflow** (a fixed sequence of steps) and only
 
 ```bash
 hops agent list                  # what agents exist (confirms auth + serving reachable)
-hops agent info my_agent         # status, URL, git source and commit
-hops agent logs my_agent         # startup and request errors land here
+hops agent info myagent         # status, URL, git source and commit
+hops agent logs myagent         # startup and request errors land here
 ```
 
 ## Ask the user (only when state is ambiguous)
@@ -60,7 +60,7 @@ A store built in code wins over all three, so `memory=False` would not stop it r
 
 **Name the summarizer when the agent's model is not the provider's public API.**
 The default folds with the provider the code uses (`openai_agents` and `claude_agents` their own, otherwise the single one of OpenAI and Anthropic the source imports), with none for a harness in a kept session (`ctx.claude_session()`), which carries the conversation itself, and with none when the code points its client at an endpoint of its own (`base_url`, Azure, Bedrock, Vertex) or comes from git: a summary carries the conversation, and must go where the agent's own calls go.
-Then pass it, for example `memory=DeploymentMemoryConfig(summarize={"provider": "openai", "base_url": "http://vllm:8000/v1", "model": "llama-3.1-8b"})` or `{"provider": "hopsworks", "deployment": "my-llm"}` for an LLM served in the project.
+Then pass it, for example `memory=DeploymentMemoryConfig(summarize={"provider": "openai", "base_url": "http://vllm:8000/v1", "model": "llama-3.1-8b"})` or `{"provider": "hopsworks", "deployment": "my-llm"}` for an LLM served in the project, or `{"provider": "gateway"}` for an agent that answers with its model of the project's LLM gateway (`deploy_agent(llm=...)`): the summary then goes to that same model on the pod's own key.
 
 **The handler still reads it.** Write the three reads in the table: the summary in the system prompt, the history in the messages, the memory tools in the tool list.
 Memory switched on records turns; only the handler can put them in a prompt, and a store that is never read remembers nothing.
@@ -183,18 +183,20 @@ Streaming, multimodal content, memory tiers, progress events and the structure g
 ## Deploy — CLI (preferred for local sources)
 
 ```bash
-hops agent create my_agent.py --name my_agent \
-  --requirements requirements.txt --environment my_agent \
+hops agent create my_agent.py --name myagent \
+  --requirements requirements.txt --environment myagent \
   --framework langgraph --chat-contract hopsworks [--memory 3072]
-hops agent start my_agent                       # waits for RUNNING
-hops agent info my_agent                        # status + URL
-hops agent logs my_agent                        # follow startup / errors
-hops agent stop my_agent
-hops agent delete my_agent --yes
+hops agent start myagent                       # waits for RUNNING
+hops agent info myagent                        # status + URL
+hops agent logs myagent                        # follow startup / errors
+hops agent stop myagent
+hops agent delete myagent --yes
 ```
 
+A deployment's name is lowercase letters and digits only, starting with a letter (it is part of the inference URL and names the Kubernetes resources), so an entry named `my_agent.py` or `MyAgent.py` needs `--name myagent`; the environment name may keep underscores and dashes.
+
 `create` re-run uploads the latest code and rewrites the predictor; a running agent is left untouched (`start`, or `restart` from Python, rolls it onto the new code).
-`hops agent query my_agent --data '{"prompt": "hello"}'` sends one chat turn through the agent's chat contract: the one set with `--chat-contract`, or else the one its manifest or OpenAPI document publishes.
+`hops agent query myagent --data '{"prompt": "hello"}'` sends one chat turn through the agent's chat contract: the one set with `--chat-contract`, or else the one its manifest or OpenAPI document publishes.
 A body with `instances` or `inputs` goes to KServe `predict` instead, which is what the legacy `Predict` class contract expects.
 From Python, a protocol agent is spoken to with `agent.chat()`; the UI chat panel works too.
 
@@ -208,7 +210,7 @@ Set them when you deploy, from the model the agent actually uses:
 
 ```python
 agents.deploy_agent(
-    "my_agent.py", name="my_agent",
+    "my_agent.py", name="myagent",
     tracing={
         "enabled": True,
         "input_token_price_per_million_tokens": 3.0,
@@ -254,11 +256,11 @@ It polls until the turn span carries its response id, which the agent SDK stamps
 **When a start takes too long, or says nothing.** A first start on a node that has not pulled the agent image can take ten minutes or more, and `start(await_running=...)` giving up does **not** stop the deployment — it usually comes up shortly after. When `hops agent info` shows an empty status and `hops agent logs` prints only `[failed to read pod logs]`, the container never started, so there are no logs to read: look at the pod instead.
 
 ```bash
-kubectl get pods -n <project> | grep <name>-predictor    # ImagePullBackOff, Pending, OOMKilled
-kubectl describe pod -n <project> <pod>                  # Events says which
+kubectl get pods | grep <name>-predictor    # ImagePullBackOff, Pending, OOMKilled
+kubectl describe pod <pod>                  # Events says which
 ```
 
-See **hops-kubectl-debug**. `Pending` with no events is usually resources; `ImagePullBackOff` on a first deploy is the image still being pulled or missing from the cluster's registry.
+A terminal's `kubectl` is pinned to the project's namespace, so pass no `-n`; see **hops-kubectl-debug**. `Pending` with no events is usually resources; `ImagePullBackOff` on a first deploy is the image still being pulled or missing from the cluster's registry.
 
 **Confirm before deleting.** `hops agent delete` tears down the served agent irreversibly; confirm the exact name with the user, and never tear down an agent you created as a side effect (temp or test ones included) unless they asked. From Python it is `agent.delete(force=True)`, or `agent.stop()` and then `agent.delete()` — a plain `delete()` on a running agent raises `ModelServingException: Deployment not stopped`.
 
@@ -272,9 +274,9 @@ agents = project.get_agent_serving()
 
 agent = agents.deploy_agent(
     entry="my_agent.py",                 # .py file or a dir with pyproject.toml
-    name="my_agent",
+    name="myagent",
     requirements="requirements.txt",
-    environment="my_agent",
+    environment="myagent",
     framework="langgraph",               # same value as AgentApp(framework=...)
     chat_config="hopsworks",             # AgentApp speaks the Hopsworks agent protocol
     tracing={"enabled": True},           # spans for evals, feedback and failure analysis
@@ -302,7 +304,7 @@ A new agent that builds an `AgentApp` gets the `"hopsworks"` contract.
 **A git-backed agent is not read, so pass both explicitly.**
 On a redeploy that omits them, the framework is the code's literal when it has one and the stored value otherwise, and the chat contract is kept.
 So a framework changed in the UI is replaced on the next bare redeploy when the code names a different one: change it in the code, or pass `framework=`.
-Check with `hops agent info my_agent` (the **Framework** and **Chat contract** rows) or `agent.deployment.predictor.agent_framework` / `.chat_config`.
+Check with `hops agent info myagent` (the **Framework** and **Chat contract** rows) or `agent.deployment.predictor.agent_framework` / `.chat_config`.
 
 ### A2A discovery: hostname, public card, gRPC
 
@@ -347,12 +349,12 @@ When the source lives in Git, give the repository instead of a local path. The r
 ```python
 agent = agents.deploy_agent(
     entry="agent.py",                    # repo-relative
-    name="my_agent",
+    name="myagent",
     git_url="https://github.com/acme/my-agent-repo.git",
     git_provider="GitHub",
     git_branch="main",
     git_auto_redeploy=True,              # roll to branch HEAD on every new commit
-    environment="my_agent",
+    environment="myagent",
     framework="langgraph",               # not read from a git source: always pass it
     chat_config="hopsworks",
 )
@@ -363,7 +365,7 @@ agent = agents.deploy_agent(
 ## Talk to the agent — SDK
 
 ```python
-agent = agents.get_agent("my_agent")           # by name or deployment id; None if missing
+agent = agents.get_agent("myagent")           # by name or deployment id; None if missing
 agents.get_agents()                            # every agent in the project, for scripts
 
 reply = agent.chat("hello")                    # ChatReply: .text, .conversation_id, .trace_id
@@ -417,6 +419,7 @@ address. See "End-user feedback" in `python/hopsworks_agents/protocol/README.md`
 - Scheduled/batch coding agent instead of a served one: **hops-agent-task**.
 - Model-backed online predictor: **hops-online-inference**.
 - Instances, scale metric, scale to zero when idle: [hops-autoscaling](../../scaling/hops-autoscaling/SKILL.md).
+- Answering questions about metrics: `semantic_tools(framework, "<semantic project>")` in the tool list, see [hops-semantic](../../data/hops-semantic/references/agent-tools.md).
 - Agent serving dependencies: [hops-environments](../../platform/hops-environments/SKILL.md) — clone `python-agent-pipeline` and install requirements.
 - Give the agent feature-store access for RAG: **hops-fv** (online feature vectors). Pass entity IDs (e.g. `user_id`) in the query so the agent can look up application state from the feature store.
 - Agent memory or app state in the project database (`MYSQL_*` variables, password secret, privileges, RonDB table rules): **hops-app-db**.

@@ -13,7 +13,7 @@ A 422 on create or save names the rule that was broken (see the list in [metrics
 - **The metric does not see the load.** Request metrics and scale to zero count at the gateway: load sent straight to the predictor Service inside the cluster is invisible. Send it through `deployment.predict()` or the inference URL.
 - **The target is never reached.** Utilization metrics are a percentage of the *request*, not the limit: a predictor requesting 2 cores that uses 1 sits at 50%. Lower the target or the request. With `CONCURRENCY`, a target of 100 needs 100 requests in flight per instance before a second one appears; for a slow predictor a target of a handful is what makes a few callers scale it.
 - **The maximum is already reached.** `max_instances`, or the administrator's `kube_serving_max_num_instances`, caps it; on a GPU cluster a second vLLM replica also needs a second free GPU, and stays `Pending` without one.
-- **KEDA cannot read the metric.** On the cluster, `kubectl get scaledobject -n <namespace>` shows `READY` and `ACTIVE`; `kubectl describe scaledobject <name>-predictor` lists the triggers and the last error (a Prometheus query that returns nothing, an unreachable metrics server). The Grafana Standard and vLLM dashboards have a "KEDA scaler errors" panel.
+- **KEDA cannot read the metric.** The Grafana Standard and vLLM dashboards have a "KEDA scaler errors" panel. A Hopsworks terminal's `kubectl` may not read autoscaler objects; a cluster administrator, with `kubectl` on the cluster, sees `READY` and `ACTIVE` with `kubectl get scaledobject -n <namespace>`, and the triggers and the last error (a Prometheus query that returns nothing, an unreachable metrics server) with `kubectl describe scaledobject <name>-predictor`.
 - **A new replica cannot start.** `hops deployment logs <name>` and **hops-kubectl-debug** (pod events: image pull, scheduling, OOM). The scale-out is decided; the pod is what is missing.
 
 ## It never scales in, or scales in too fast
@@ -25,7 +25,7 @@ A 422 on create or save names the rule that was broken (see the list in [metrics
 ## It scales to zero but does not wake
 
 - The first request must go through the endpoint (the interceptor); the cold start must finish within `cold_start_timeout_seconds`, which for an LLM means the full weight load. Raise the timeout.
-- `kubectl get interceptorroute,ingress -n <namespace>`: the deployment's hosts must route to the `<name>-keda-interceptor` Service, and no older Ingress may point straight at the predictor.
+- For a cluster administrator (a Hopsworks terminal's `kubectl` may not read these), `kubectl get interceptorroute,ingress -n <namespace>`: the deployment's hosts must route to the `<name>-keda-interceptor` Service, and no older Ingress may point straight at the predictor.
 - The status stays `Idle` with a pending pod: the usual pod problems (image pull, no GPU free); **hops-kubectl-debug**.
 
 ## Knative mode specifics

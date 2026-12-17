@@ -29,7 +29,8 @@ below and passes on that example.
    measured. "Good accuracy" is rejected at the requirements phase.
 4. **Nothing under `measured` or `created` that was not verified with the `hops` CLI in the
    same run.** A claim without a check is not recorded.
-5. **No secrets.** An LLM key is referenced by the name of the Hopsworks project secret that
+5. **No secrets.** An LLM is a model of the project's LLM gateway, which holds the provider's key;
+   any other credential is referenced by the name of the account variable or project secret that
    holds it.
 6. **Naming.** Three identifier flavours from one slug, because Hopsworks object types have
    different character rules: `ident` (snake_case) for feature groups, feature views and
@@ -255,8 +256,10 @@ inference:                            # owner: infer (the inference agent); budg
   realtime: {deployment: telcochurnpredictor, model_version: 1, replicas: 2, batched_lookups: false,
              latency_breakdown: {online_lookup_ms: 5, model_ms: 8, overhead_ms: 4}}
   agent:    {deployment: helpdeskagent, framework: langgraph, steps: [events, retrieve, answer],
-             llm: {endpoint_env: LLM_URL, api_key_env: LLM_API_KEY, model_env: LLM_MODEL},   # account env var names, never values
-             request: {user_id: int, query: string, k: 25}, trace_logging: every step}   # a rag system: rag-agent.md
+             llm: {source: EXTERNAL, id: openai/gpt-5.4},   # a model of the project's LLM gateway; {source: DEFAULT} for the project default
+             sdk: hopsworks_agents, chat_contract: hopsworks, environment_base: python-agent-pipeline,   # always: an agent is an AgentApp
+             request: {message: the question, context: {user_id: int, k: 25}}, tracing: true,   # a rag system: rag-agent.md
+             memory: {working: true, short_term: true, semantic: true, episodic: true}}   # every tier of the agent SDK's memory, as the running agent reports it; short_term is false only with no LLM to summarize with
   benchmark:                          # the program that produces `measured`
     file: benchmarks/benchmark_inference.py
     job: telco-churn-benchmark

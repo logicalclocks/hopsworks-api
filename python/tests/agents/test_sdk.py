@@ -492,6 +492,17 @@ class TestSuites:
         )
         assert evals.suites.find("x").version == 3
 
+    def test_find_can_skip_a_draft_standing_in_front_of_the_published_version(self):
+        rows = [
+            {"suiteId": "a", "name": "x", "version": 1, "status": "PUBLISHED"},
+            {"suiteId": "a", "name": "x", "version": 2, "status": "PUBLISHED"},
+            {"suiteId": "a", "name": "x", "version": 3, "status": "DRAFT"},
+        ]
+        evals, _ = client(Reply(rows), Reply(rows), Reply(rows[2:]))
+        assert evals.suites.find("x").version == 3
+        assert evals.suites.find("x", published=True).version == 2
+        assert evals.suites.find("x", published=True) is None
+
 
 class TestTasks:
     def test_the_promotion_queue_is_a_filter(self):
@@ -823,6 +834,52 @@ class TestRuns:
         # one model setting, used by the checks that name none and by the analysis
         assert sent["judgeModel"] == "claude-haiku-4-5"
         assert sent["analysisBudgetCalls"] == 100
+
+    def test_the_evaluation_job_can_name_its_judges_endpoint(self):
+        # custom is somebody's own endpoint: without an address the job had a
+        # provider and a model and no judge.
+        evals, session = client(Reply({"name": "nightly"}), Reply({"name": "nightly"}))
+        evals.jobs.ensure_eval_job(
+            7,
+            judge_provider="custom",
+            judge_model="qwen15b",
+            judge_base_url="http://qwen.svc/v1",
+            judge_api_key_env="QWEN_API_KEY",
+        )
+        sent = session.sent[0][3]
+        assert sent["judgeBaseUrl"] == "http://qwen.svc/v1"
+        assert sent["judgeApiKeyEnv"] == "QWEN_API_KEY"
+
+        # an empty string is sent, since it is how the setting is cleared
+        evals.jobs.update_eval_job("nightly", judge_base_url="", judge_api_key_env="")
+        assert session.sent[1][3] == {"judgeBaseUrl": "", "judgeApiKeyEnv": ""}
+
+    def test_the_evaluation_job_can_grade_with_the_projects_llm_gateway(self):
+        # hopsworks needs no key or address: the model is the job's llm pick
+        evals, session = client(
+            Reply({"name": "nightly", "llm": {"source": "EXTERNAL", "id": "gpt"}}),
+            Reply({"name": "nightly"}),
+            Reply({"name": "review"}),
+        )
+        job = evals.jobs.ensure_eval_job(
+            7, judge_provider="hopsworks", llm={"source": "EXTERNAL", "id": "gpt"}
+        )
+        sent = session.sent[0][3]
+        assert sent["judgeProvider"] == "hopsworks"
+        assert sent["llm"] == {"source": "EXTERNAL", "id": "gpt"}
+        assert job.llm == {"source": "EXTERNAL", "id": "gpt"}
+
+        # DEFAULT is how the job goes back to the project's default model
+        evals.jobs.update_eval_job("nightly", llm={"source": "DEFAULT"})
+        assert session.sent[1][3] == {"llm": {"source": "DEFAULT"}}
+
+        evals.jobs.update_review_job(
+            "review", provider="hopsworks", llm={"source": "PROJECT", "id": "qwen"}
+        )
+        assert session.sent[2][3] == {
+            "provider": "hopsworks",
+            "llm": {"source": "PROJECT", "id": "qwen"},
+        }
 
     def test_a_manual_job_run_can_name_the_window_it_samples(self):
         # A scheduled fire grades what arrived since the last one. Trying an
@@ -2259,6 +2316,36 @@ MANIFEST = Reply({"endpoints": {"chat": "/v1/chat", "run": "/v1/run"}})
 
 
 class TestChatStream:
+    def test_sse_is_the_run_as_the_agent_sent_it(self):
+        # For a server that relays the run: every line, the lifecycle events and
+        # the keep-alive comments included, whatever the transport handed over.
+        lines = [
+            'data: {"type": "RUN_STARTED", "threadId": "t1", "runId": "r1"}',
+            "",
+            b": keep-alive",
+            b"",
+            'data: {"type": "TEXT_MESSAGE_CONTENT", "messageId": "m1", "delta": "Hi"}\r\n',
+            "\r\n",
+            'data: {"type": "RUN_ERROR", "message": "the model refused"}\n',
+            "",
+        ]
+        stream = ChatStream(iter(lines))
+        assert not stream._exhausted
+        assert list(stream.sse()) == [
+            'data: {"type": "RUN_STARTED", "threadId": "t1", "runId": "r1"}\n',
+            "\n",
+            ": keep-alive\n",
+            "\n",
+            'data: {"type": "TEXT_MESSAGE_CONTENT", "messageId": "m1", "delta": "Hi"}\n',
+            "\n",
+            # An event like the others, not an exception.
+            'data: {"type": "RUN_ERROR", "message": "the model refused"}\n',
+            "\n",
+        ]
+        assert stream._exhausted
+        # Relayed, not read.
+        assert stream.text == ""
+
     def test_the_stream_yields_text_and_keeps_tools_and_the_completed_reply(self):
         _, agent7, session = agent(
             MANIFEST,

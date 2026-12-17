@@ -495,8 +495,7 @@ class TestOnlineIngestion:
         # Assert
         assert messages == [
             "Online ingestion 5 completed with 3 failed rows. "
-            "get_failures() lists each failed record that the online ingestion service logged, and why; "
-            "a batch that failed as a whole, such as one over a vector index quota, is only reported in the project's online ingestion service logs."
+            "get_failures() lists each failed record that the online ingestion service logged, and why."
         ]
         assert ended
 

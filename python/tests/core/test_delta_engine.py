@@ -382,53 +382,228 @@ class TestDeltaEngine:
         assert opts[engine.DELTA_QUERY_TIME_TRAVEL_AS_OF_INSTANT] == "t"
         assert opts["k"] == "v"
 
-    def test_setup_delta_read_opts_cdf_always_uses_timestamp(self, mocker):
-        # The CDF branch in _setup_delta_read_opts always emits startingTimestamp
-        # regardless of how the start compares to the Delta log's earliest commit.
-        # The timestamp-comparison guard has been removed because history() returns
-        # the in-commit timestamp while Delta's CDF lower-bound uses file mtime —
-        # the two can differ by tens of milliseconds on a fresh table, making a
-        # pre-flight comparison unreliable. The retry logic is now in
-        # _register_temporary_table instead.
-        # Arrange
-        _patch_client(mocker, is_external=False)
-        fg = _make_fg("hopsfs://nn:8020/p")
-        engine = DeltaEngine(1, "fs", fg, None, None)
+    @staticmethod
+    def _cdf_alias(start, end, end_version=None):
         alias = mock.Mock()
-        alias.left_feature_group_start_timestamp = 1000
-        alias.left_feature_group_end_timestamp = 5000
-        alias.left_feature_group_end_version = None
+        alias.left_feature_group_start_timestamp = start
+        alias.left_feature_group_end_timestamp = end
+        alias.left_feature_group_end_version = end_version
+        return alias
+
+    def test_setup_delta_read_opts_cdf_end_at_a_delta_rs_commit_time_includes_that_commit(
+        self, mocker
+    ):
+        # Delta resolves an endingTimestamp against the commit file time, which follows a delta-rs commit's recorded commitInfo time, so v1's recorded time resolved to v0.
+        _patch_client(mocker, is_external=False)
+        engine = DeltaEngine(1, "fs", _make_fg("hopsfs://nn:8020/p"), None, None)
+        mocker.patch.object(
+            engine,
+            "_get_delta_commits",
+            return_value=[(0, 1765836988000), (1, 1765838089000)],
+        )
+
+        result = engine._setup_delta_read_opts(
+            self._cdf_alias(1765800000000, 1765838089000), "hopsfs://nn:8020/p"
+        )
+
+        assert result == {
+            "readChangeFeed": "true",
+            "startingVersion": 0,
+            "endingVersion": 1,
+        }
+
+    def test_setup_delta_read_opts_cdf_end_uses_the_backend_table_version(self, mocker):
+        _patch_client(mocker, is_external=False)
+        engine = DeltaEngine(1, "fs", _make_fg("hopsfs://nn:8020/p"), None, None)
+        mocker.patch.object(engine, "_delta_starting_version", return_value=2)
+        resolve = mocker.patch.object(engine, "_delta_resolve_version")
+
+        result = engine._setup_delta_read_opts(
+            self._cdf_alias(1000, 5000, end_version=5), "hopsfs://nn:8020/p"
+        )
+
+        assert result == {
+            "readChangeFeed": "true",
+            "startingVersion": 2,
+            "endingVersion": 5,
+        }
+        resolve.assert_not_called()
+
+    def test_setup_delta_read_opts_cdf_start_is_exclusive(self, mocker):
+        # the backend counts the commits after the start, so a commit recorded at the start is out of the window
+        _patch_client(mocker, is_external=False)
+        engine = DeltaEngine(1, "fs", _make_fg("hopsfs://nn:8020/p"), None, None)
+        mocker.patch.object(
+            engine,
+            "_get_delta_commits",
+            return_value=[(0, 1000), (1, 2000), (2, 3000)],
+        )
+
+        at_commit = engine._setup_delta_read_opts(
+            self._cdf_alias(2000, 3000), "hopsfs://nn:8020/p"
+        )
+        between_commits = engine._setup_delta_read_opts(
+            self._cdf_alias(1500, 3000), "hopsfs://nn:8020/p"
+        )
+
+        assert at_commit["startingVersion"] == 2
+        assert between_commits["startingVersion"] == 1
+
+    def test_setup_delta_read_opts_cdf_start_past_the_end_reads_the_end_commit(
+        self, mocker
+    ):
+        _patch_client(mocker, is_external=False)
+        engine = DeltaEngine(1, "fs", _make_fg("hopsfs://nn:8020/p"), None, None)
+        mocker.patch.object(engine, "_delta_starting_version", return_value=3)
+
+        result = engine._setup_delta_read_opts(
+            self._cdf_alias(2050, 2100, end_version=2), "hopsfs://nn:8020/p"
+        )
+
+        assert result["startingVersion"] == 2
+        assert result["endingVersion"] == 2
+
+    def test_setup_delta_read_opts_cdf_without_an_end_starts_at_most_at_the_latest_version(
+        self, mocker
+    ):
+        _patch_client(mocker, is_external=False)
+        engine = DeltaEngine(1, "fs", _make_fg("hopsfs://nn:8020/p"), None, None)
+        mocker.patch.object(
+            engine, "_get_delta_commits", return_value=[(0, 1000), (1, 2000)]
+        )
+
+        result = engine._setup_delta_read_opts(
+            self._cdf_alias(2050, None), "hopsfs://nn:8020/p"
+        )
+
+        assert result == {"readChangeFeed": "true", "startingVersion": 1}
+
+    def test_setup_delta_read_opts_cdf_unreadable_log_uses_timestamps(self, mocker):
+        _patch_client(mocker, is_external=False)
+        engine = DeltaEngine(1, "fs", _make_fg("hopsfs://nn:8020/p"), None, None)
+        mocker.patch.object(engine, "_get_delta_commits", return_value=None)
         mocker.patch("hsfs.util._get_delta_datestr_from_timestamp", return_value="t")
 
-        # Act
-        result = engine._setup_delta_read_opts(alias, "hopsfs://nn:8020/p")
+        with_end = engine._setup_delta_read_opts(
+            self._cdf_alias(1000, 5000), "hopsfs://nn:8020/p"
+        )
+        without_end = engine._setup_delta_read_opts(
+            self._cdf_alias(1000, None), "hopsfs://nn:8020/p"
+        )
 
-        # Assert — always startingTimestamp; endingTimestamp present because end is set
-        assert result == {
+        assert with_end == {
             "readChangeFeed": "true",
             "startingTimestamp": "t",
             "endingTimestamp": "t",
         }
+        assert without_end == {"readChangeFeed": "true", "startingTimestamp": "t"}
 
-    def test_setup_delta_read_opts_cdf_start_after_earliest_uses_timestamp(
-        self, mocker
-    ):
-        # CDF branch always emits startingTimestamp; no end timestamp set here.
-        # Arrange
+    def test_setup_delta_read_opts_cdf_resolves_each_bound_on_its_own(self, mocker):
         _patch_client(mocker, is_external=False)
-        fg = _make_fg("hopsfs://nn:8020/p")
-        engine = DeltaEngine(1, "fs", fg, None, None)
-        alias = mock.Mock()
-        alias.left_feature_group_start_timestamp = 5000
-        alias.left_feature_group_end_timestamp = None
-        alias.left_feature_group_end_version = None
+        engine = DeltaEngine(1, "fs", _make_fg("hopsfs://nn:8020/p"), None, None)
         mocker.patch("hsfs.util._get_delta_datestr_from_timestamp", return_value="t")
+        mocker.patch.object(engine, "_delta_resolve_version", return_value=None)
+        starting = mocker.patch.object(
+            engine, "_delta_starting_version", return_value=None
+        )
 
-        # Act
-        result = engine._setup_delta_read_opts(alias, "hopsfs://nn:8020/p")
+        unresolved_start = engine._setup_delta_read_opts(
+            self._cdf_alias(1000, 5000, end_version=4), "hopsfs://nn:8020/p"
+        )
+        starting.return_value = 2
+        unresolved_end = engine._setup_delta_read_opts(
+            self._cdf_alias(1000, 5000), "hopsfs://nn:8020/p"
+        )
 
-        # Assert
-        assert result == {"readChangeFeed": "true", "startingTimestamp": "t"}
+        assert unresolved_start == {
+            "readChangeFeed": "true",
+            "startingTimestamp": "t",
+            "endingVersion": 4,
+        }
+        assert unresolved_end == {
+            "readChangeFeed": "true",
+            "startingVersion": 2,
+            "endingTimestamp": "t",
+        }
+
+    def test_setup_delta_read_opts_cdf_user_bounds_replace_both_of_ours(self, mocker):
+        _patch_client(mocker, is_external=False)
+        engine = DeltaEngine(1, "fs", _make_fg("hopsfs://nn:8020/p"), None, None)
+        mocker.patch.object(engine, "_delta_starting_version", return_value=1)
+
+        result = engine._setup_delta_read_opts(
+            self._cdf_alias(1000, 5000, end_version=4),
+            "hopsfs://nn:8020/p",
+            read_options={"startingVersion": 0, "delta.endingTimestamp": "y"},
+        )
+
+        assert result == {
+            "readChangeFeed": "true",
+            "startingVersion": 0,
+            "endingTimestamp": "y",
+        }
+
+    def test_setup_delta_read_opts_cdf_user_end_keeps_the_start(self, mocker):
+        # the start is clamped to our end only, so a user end must not pull it back
+        _patch_client(mocker, is_external=False)
+        engine = DeltaEngine(1, "fs", _make_fg("hopsfs://nn:8020/p"), None, None)
+        mocker.patch.object(engine, "_delta_starting_version", return_value=3)
+
+        result = engine._setup_delta_read_opts(
+            self._cdf_alias(2050, 2100, end_version=2),
+            "hopsfs://nn:8020/p",
+            read_options={"endingVersion": 4},
+        )
+
+        assert result == {
+            "readChangeFeed": "true",
+            "startingVersion": 3,
+            "endingVersion": 4,
+        }
+
+    def test_setup_delta_read_opts_cdf_user_prefix_in_any_case(self, mocker):
+        _patch_client(mocker, is_external=False)
+        engine = DeltaEngine(1, "fs", _make_fg("hopsfs://nn:8020/p"), None, None)
+        mocker.patch.object(engine, "_delta_starting_version", return_value=1)
+
+        result = engine._setup_delta_read_opts(
+            self._cdf_alias(1000, 5000, end_version=4),
+            "hopsfs://nn:8020/p",
+            read_options={"DELTA.ENDINGTIMESTAMP": "y"},
+        )
+
+        assert result == {
+            "readChangeFeed": "true",
+            "startingVersion": 1,
+            "ENDINGTIMESTAMP": "y",
+        }
+
+    def test_setup_delta_read_opts_cdf_user_bound_replaces_ours(self, mocker):
+        _patch_client(mocker, is_external=False)
+        engine = DeltaEngine(1, "fs", _make_fg("hopsfs://nn:8020/p"), None, None)
+        mocker.patch.object(engine, "_delta_starting_version", return_value=1)
+
+        prefixed = engine._setup_delta_read_opts(
+            self._cdf_alias(1000, 5000, end_version=4),
+            "hopsfs://nn:8020/p",
+            read_options={"delta.startingTimestamp": "x"},
+        )
+        other_case = engine._setup_delta_read_opts(
+            self._cdf_alias(1000, 5000, end_version=4),
+            "hopsfs://nn:8020/p",
+            read_options={"ENDINGTIMESTAMP": "y"},
+        )
+
+        assert prefixed == {
+            "readChangeFeed": "true",
+            "startingTimestamp": "x",
+            "endingVersion": 4,
+        }
+        assert other_case == {
+            "readChangeFeed": "true",
+            "startingVersion": 1,
+            "ENDINGTIMESTAMP": "y",
+        }
 
     def test_setup_delta_read_opts_end_before_earliest_uses_version(self, mocker):
         # Snapshot-with-end counterpart of the same skew: an end time before the
@@ -623,288 +798,28 @@ class TestDeltaEngine:
         mocker.patch.object(_psf, "col", fake_col)
         return fake_col
 
-    def test_register_temporary_table_cdf_retry_on_earliest_version_error(self, mocker):
-        # When the CDF .load() raises an exception whose message contains
-        # "before the earliest version", _register_temporary_table must retry
-        # with startingVersion (from _get_delta_earliest_commit) instead of
-        # startingTimestamp. The tempview must be created on the retry.
-        # Arrange
+    def test_register_temporary_table_cdf_reads_the_change_feed(self, mocker):
         _patch_client(mocker, is_external=False)
-        self._patch_pyspark_col(mocker)
+        fake_col = self._patch_pyspark_col(mocker)
         spark = mock.Mock()
         fg = _make_fg("hopsfs://nn:8020/p")
         fg.prepare_spark_location.return_value = "loc"
         engine = DeltaEngine(1, "fs", fg, spark, None)
-
-        # First load raises the Delta earliest-version error; second succeeds.
-        first_load_result = mock.Mock()
-        first_load_result.filter.return_value.createOrReplaceTempView.side_effect = (
-            Exception(
-                "The provided timestamp (2026-06-16 13:29:06.164) is before the "
-                "earliest version available to this table (2026-06-16 13:29:06.38)."
-            )
-        )
-        retry_load_result = mock.Mock()
-        retry_load_result.filter.return_value.createOrReplaceTempView.return_value = (
-            None
-        )
-
-        spark.read.format.return_value.options.return_value.load.side_effect = [
-            first_load_result,
-            retry_load_result,
-        ]
-
-        mocker.patch.object(
-            engine,
-            "_get_delta_earliest_commit",
-            return_value=(0, 1718540946380),
-        )
-        mocker.patch(
-            "hsfs.util._get_delta_datestr_from_timestamp", return_value="ts_str"
-        )
-
+        options = {"readChangeFeed": "true", "startingVersion": 1, "endingVersion": 2}
+        mocker.patch.object(engine, "_setup_delta_read_opts", return_value=options)
         alias = mock.Mock()
         alias.alias = "tmp"
-        alias.left_feature_group_start_timestamp = 1718540946164
-        alias.left_feature_group_end_timestamp = None
-        alias.left_feature_group_end_version = None
 
-        # Act
         engine._register_temporary_table(alias, read_options=None, is_cdc_query=True)
 
-        # Assert — two load calls made (first failed, second succeeded)
-        assert spark.read.format.return_value.options.return_value.load.call_count == 2
-
-        # Second call must use startingVersion, not startingTimestamp
-        second_opts_call = spark.read.format.return_value.options.call_args_list[1]
-        retry_opts = (
-            second_opts_call[1] if second_opts_call[1] else second_opts_call[0][0]
-        )
-        assert "startingVersion" in retry_opts
-        assert "startingTimestamp" not in retry_opts
-        assert retry_opts["startingVersion"] == 0
-
-        # Tempview created exactly once on the retry path
-        retry_load_result.filter.return_value.createOrReplaceTempView.assert_called_once_with(
+        reader = spark.read.format.return_value
+        reader.options.assert_called_once_with(**options)
+        reader.options.return_value.load.assert_called_once_with("loc")
+        fake_col.assert_called_once_with("_change_type")
+        fake_col.return_value.isin.assert_called_once_with("update_postimage", "insert")
+        reader.options.return_value.load.return_value.filter.return_value.createOrReplaceTempView.assert_called_once_with(
             "tmp"
         )
-
-    def test_register_temporary_table_cdf_retry_both_bounds_before_earliest(
-        self, mocker
-    ):
-        # When BOTH startingTimestamp and endingTimestamp fall before the Delta
-        # log's earliest commit (the fresh-FG skew scenario), the retry must
-        # remove both timestamp keys and set startingVersion=earliest AND
-        # endingVersion=earliest so CDF reads exactly the one commit that
-        # covers the monitoring window.
-        # Arrange
-        _patch_client(mocker, is_external=False)
-        self._patch_pyspark_col(mocker)
-        spark = mock.Mock()
-        fg = _make_fg("hopsfs://nn:8020/p")
-        fg.prepare_spark_location.return_value = "loc"
-        engine = DeltaEngine(1, "fs", fg, spark, None)
-
-        earliest_version = 0
-        earliest_ts_ms = 1718540946380  # 13:29:06.380
-
-        first_load_result = mock.Mock()
-        first_load_result.filter.return_value.createOrReplaceTempView.side_effect = (
-            Exception(
-                "The provided timestamp (2026-06-16 13:29:06.164) is before the "
-                "earliest version available to this table (2026-06-16 13:29:06.38)."
-            )
-        )
-        retry_load_result = mock.Mock()
-        retry_load_result.filter.return_value.createOrReplaceTempView.return_value = (
-            None
-        )
-        spark.read.format.return_value.options.return_value.load.side_effect = [
-            first_load_result,
-            retry_load_result,
-        ]
-
-        mocker.patch.object(
-            engine,
-            "_get_delta_earliest_commit",
-            return_value=(earliest_version, earliest_ts_ms),
-        )
-        mocker.patch(
-            "hsfs.util._get_delta_datestr_from_timestamp", return_value="ts_str"
-        )
-
-        alias = mock.Mock()
-        alias.alias = "tmp"
-        alias.left_feature_group_start_timestamp = 1718540946164  # 13:29:06.164
-        alias.left_feature_group_end_timestamp = 1718540946164  # same — also before
-        alias.left_feature_group_end_version = None
-
-        # Act
-        engine._register_temporary_table(alias, read_options=None, is_cdc_query=True)
-
-        # Assert — two load calls: first failed, second succeeded
-        assert spark.read.format.return_value.options.return_value.load.call_count == 2
-
-        second_opts_call = spark.read.format.return_value.options.call_args_list[1]
-        retry_opts = (
-            second_opts_call[1] if second_opts_call[1] else second_opts_call[0][0]
-        )
-        assert retry_opts["startingVersion"] == earliest_version
-        assert retry_opts["endingVersion"] == earliest_version
-        assert "startingTimestamp" not in retry_opts
-        assert "endingTimestamp" not in retry_opts
-
-        retry_load_result.filter.return_value.createOrReplaceTempView.assert_called_once_with(
-            "tmp"
-        )
-
-    def test_register_temporary_table_cdf_retry_start_before_earliest_end_later(
-        self, mocker
-    ):
-        # When startingTimestamp is before the earliest commit but endingTimestamp
-        # is a genuine later bound (end > earliest[1]), the retry must use
-        # startingVersion for the start and keep the original endingTimestamp
-        # for the end (NOT switch end to endingVersion).
-        # Arrange
-        _patch_client(mocker, is_external=False)
-        self._patch_pyspark_col(mocker)
-        spark = mock.Mock()
-        fg = _make_fg("hopsfs://nn:8020/p")
-        fg.prepare_spark_location.return_value = "loc"
-        engine = DeltaEngine(1, "fs", fg, spark, None)
-
-        earliest_version = 0
-        earliest_ts_ms = 1718540946380  # 13:29:06.380
-
-        first_load_result = mock.Mock()
-        first_load_result.filter.return_value.createOrReplaceTempView.side_effect = (
-            Exception(
-                "The provided timestamp (2026-06-16 13:29:06.164) is before the "
-                "earliest version available to this table (2026-06-16 13:29:06.38)."
-            )
-        )
-        retry_load_result = mock.Mock()
-        retry_load_result.filter.return_value.createOrReplaceTempView.return_value = (
-            None
-        )
-        spark.read.format.return_value.options.return_value.load.side_effect = [
-            first_load_result,
-            retry_load_result,
-        ]
-
-        mocker.patch.object(
-            engine,
-            "_get_delta_earliest_commit",
-            return_value=(earliest_version, earliest_ts_ms),
-        )
-        # _get_delta_datestr_from_timestamp is called once for the initial opts
-        # (startingTimestamp) and then once more in the retry for endingTimestamp.
-        mocker.patch(
-            "hsfs.util._get_delta_datestr_from_timestamp", return_value="ts_str"
-        )
-
-        alias = mock.Mock()
-        alias.alias = "tmp"
-        alias.left_feature_group_start_timestamp = 1718540946164  # before earliest
-        alias.left_feature_group_end_timestamp = 1718540950000  # well after earliest
-        alias.left_feature_group_end_version = None
-
-        # Act
-        engine._register_temporary_table(alias, read_options=None, is_cdc_query=True)
-
-        # Assert — two load calls: first failed, second succeeded
-        assert spark.read.format.return_value.options.return_value.load.call_count == 2
-
-        second_opts_call = spark.read.format.return_value.options.call_args_list[1]
-        retry_opts = (
-            second_opts_call[1] if second_opts_call[1] else second_opts_call[0][0]
-        )
-        assert retry_opts["startingVersion"] == earliest_version
-        assert retry_opts["endingTimestamp"] == "ts_str"
-        assert "startingTimestamp" not in retry_opts
-        assert "endingVersion" not in retry_opts
-
-        retry_load_result.filter.return_value.createOrReplaceTempView.assert_called_once_with(
-            "tmp"
-        )
-
-    def test_register_temporary_table_cdf_happy_path_no_retry(self, mocker):
-        # When the CDF .load() succeeds on the first attempt, no retry occurs and
-        # _get_delta_earliest_commit is never called.
-        # Arrange
-        _patch_client(mocker, is_external=False)
-        self._patch_pyspark_col(mocker)
-        spark = mock.Mock()
-        fg = _make_fg("hopsfs://nn:8020/p")
-        fg.prepare_spark_location.return_value = "loc"
-        engine = DeltaEngine(1, "fs", fg, spark, None)
-
-        load_result = mock.Mock()
-        load_result.filter.return_value.createOrReplaceTempView.return_value = None
-        spark.read.format.return_value.options.return_value.load.return_value = (
-            load_result
-        )
-
-        earliest_mock = mocker.patch.object(engine, "_get_delta_earliest_commit")
-        mocker.patch(
-            "hsfs.util._get_delta_datestr_from_timestamp", return_value="ts_str"
-        )
-
-        alias = mock.Mock()
-        alias.alias = "tmp"
-        alias.left_feature_group_start_timestamp = 5000
-        alias.left_feature_group_end_timestamp = None
-        alias.left_feature_group_end_version = None
-
-        # Act
-        engine._register_temporary_table(alias, read_options=None, is_cdc_query=True)
-
-        # Assert — only one load call, no retry, no history lookup
-        spark.read.format.return_value.options.return_value.load.assert_called_once()
-        earliest_mock.assert_not_called()
-        load_result.filter.return_value.createOrReplaceTempView.assert_called_once_with(
-            "tmp"
-        )
-
-    def test_register_temporary_table_cdf_other_exception_propagates(self, mocker):
-        # An AnalysisException (or any error) whose message does NOT contain
-        # "before the earliest version" must propagate unmodified — no retry.
-        # Arrange
-        _patch_client(mocker, is_external=False)
-        self._patch_pyspark_col(mocker)
-        spark = mock.Mock()
-        fg = _make_fg("hopsfs://nn:8020/p")
-        fg.prepare_spark_location.return_value = "loc"
-        engine = DeltaEngine(1, "fs", fg, spark, None)
-
-        unrelated_error = RuntimeError("Column 'x' does not exist")
-        load_result = mock.Mock()
-        load_result.filter.return_value.createOrReplaceTempView.side_effect = (
-            unrelated_error
-        )
-        spark.read.format.return_value.options.return_value.load.return_value = (
-            load_result
-        )
-
-        earliest_mock = mocker.patch.object(engine, "_get_delta_earliest_commit")
-        mocker.patch(
-            "hsfs.util._get_delta_datestr_from_timestamp", return_value="ts_str"
-        )
-
-        alias = mock.Mock()
-        alias.alias = "tmp"
-        alias.left_feature_group_start_timestamp = 5000
-        alias.left_feature_group_end_timestamp = None
-        alias.left_feature_group_end_version = None
-
-        # Act & Assert — original error propagates, no retry, no history lookup
-        with pytest.raises(RuntimeError, match="Column 'x' does not exist"):
-            engine._register_temporary_table(
-                alias, read_options=None, is_cdc_query=True
-            )
-
-        earliest_mock.assert_not_called()
-        spark.read.format.return_value.options.return_value.load.assert_called_once()
 
     def test_save_delta_fg_calls_write_and_commit_spark(self, mocker):
         # Arrange
@@ -3052,6 +2967,7 @@ class TestDeltaVersionAt:
             statuses.append(status)
         fs = mocker.Mock()
         fs.listStatus.return_value = statuses
+        fs.exists.side_effect = lambda path: path.name in files
         opened = []
 
         def open_file(path):
@@ -3183,6 +3099,65 @@ class TestDeltaVersionAt:
         assert len(opened) == 3
         # within the tail the version is found
         assert engine._delta_version_at("hdfs:///fg", 1007) == 7
+
+    def test_the_starting_version_leaves_out_the_commit_recorded_at_the_start(
+        self, mocker
+    ):
+        engine, _ = self._engine_with_log(mocker, {0: 1000, 1: 2000, 2: 3000})
+
+        assert engine._delta_starting_version("hdfs:///fg", 2000) == 2
+        assert engine._delta_starting_version("hdfs:///fg", 2500) == 2
+        assert engine._delta_starting_version("hdfs:///fg", 1500) == 1
+
+    def test_the_starting_version_leaves_out_a_commit_recorded_at_its_file_time(
+        self, mocker
+    ):
+        # a Spark writer records the commit file's time, after the commitInfo timestamp
+        engine, _ = self._engine_with_log(
+            mocker, {0: 1000, 1: 2000, 2: 3000}, file_times_by_version={1: 2100}
+        )
+
+        assert engine._delta_starting_version("hdfs:///fg", 2100) == 2
+
+    def test_a_start_past_the_latest_commit_info_starts_at_the_latest_version(
+        self, mocker
+    ):
+        # A Spark writer records the commit file's time, so the backend can place the latest commit after a start that its commitInfo timestamp precedes.
+        engine, _ = self._engine_with_log(
+            mocker, {0: 1000, 1: 2000}, file_times_by_version={1: 2100}
+        )
+
+        assert engine._delta_starting_version("hdfs:///fg", 2050) == 1
+
+    def test_a_bound_far_back_reads_only_the_commits_around_it(self, mocker):
+        hour = 3600 * 1000
+        engine, opened = self._engine_with_log(
+            mocker, {v: v * hour for v in range(1, 1001)}
+        )
+
+        assert engine._delta_version_at("hdfs:///fg", 2 * hour) == 2
+        assert engine._delta_starting_version("hdfs:///fg", 2 * hour + 1) == 3
+        assert set(opened) <= {f"{v:020d}.json" for v in (1, 2, 3)}
+
+    def test_a_start_before_every_commit_starts_at_the_earliest_version(self, mocker):
+        engine, _ = self._engine_with_log(mocker, {3: 1000, 4: 2000})
+
+        assert engine._delta_starting_version("hdfs:///fg", 10) == 3
+
+    def test_the_starting_version_falls_back_to_the_full_scan(self, mocker):
+        fg = mocker.Mock()
+        fg.name, fg.version = "fg", 1
+        engine = DeltaEngine(1, "fs", fg, None, None)
+        engine._spark_session = mocker.Mock(spec=[])  # Spark Connect: no _jvm
+        mocker.patch.object(
+            engine, "_get_delta_commits", return_value=[(0, 1000), (1, 2000)]
+        )
+
+        assert engine._delta_starting_version("hdfs:///fg", 500) == 0
+        assert engine._delta_starting_version("hdfs:///fg", 1000) == 1
+        assert engine._delta_starting_version("hdfs:///fg", 1500) == 1
+        # Delta rejects a starting version past the latest one
+        assert engine._delta_starting_version("hdfs:///fg", 2050) == 1
 
     def test_without_a_jvm_the_caller_falls_back(self, mocker):
         fg = mocker.Mock()
@@ -3424,6 +3399,112 @@ class TestReplaceWrite:
         assert self._rows(engine._get_delta_rs_location(), deltalake) == [
             ("SE", datetime(2026, 11, 1), 1.0)
         ]
+
+    @pytest.mark.parametrize(
+        "write_options",
+        [{"replace": True}, {"mode": "append"}],
+        ids=["replace", "append"],
+    )
+    def test_a_table_with_zoned_timestamps_takes_zone_less_rows(
+        self, engine, deltalake, write_options
+    ):
+        # Spark and Hopsworks create the table with zoned timestamps and no timestampNtz table feature, and delta-rs refuses zone-less ones on an overwrite or an append.
+        utc = pa.timestamp("us", tz="UTC")
+        self._seed(engine, deltalake, utc)
+        location = engine._get_delta_rs_location()
+        protocol = deltalake.DeltaTable(location).protocol()
+
+        engine._write_delta_rs_dataset(
+            self._table([("DK", datetime(2026, 11, 5), 5.0)]),
+            write_options=write_options,
+        )
+
+        rows = self._rows(location, deltalake)
+        assert ("DK", datetime(2026, 11, 5, tzinfo=timezone.utc), 5.0) in rows
+        assert len(rows) == (1 if "replace" in write_options else 4)
+        table = deltalake.DeltaTable(location)
+        assert table.protocol() == protocol
+        assert (
+            pa.schema(table.schema().to_arrow()).field("metric_time__day").type == utc
+        )
+
+    @staticmethod
+    def _nested(shape, tz):
+        ts = pa.timestamp("us", tz=tz)
+        return {
+            "struct": pa.struct(
+                [pa.field("created_at", ts), pa.field("source", pa.string())]
+            ),
+            "list": pa.list_(ts),
+            "map": pa.map_(pa.string(), ts),
+        }[shape]
+
+    @staticmethod
+    def _nested_value(shape, day):
+        return {
+            "struct": {"created_at": day, "source": "crm"},
+            "list": [day, day],
+            "map": [("created", day)],
+        }[shape]
+
+    @pytest.mark.parametrize("shape", ["struct", "list", "map"])
+    @pytest.mark.parametrize(
+        "write_options",
+        [{"replace": True}, {"mode": "append"}],
+        ids=["replace", "append"],
+    )
+    def test_a_nested_zoned_timestamp_takes_zone_less_rows(
+        self, engine, deltalake, shape, write_options
+    ):
+        # The timestampNtz table feature is needed for a zone-less timestamp at any depth.
+        location = engine._get_delta_rs_location()
+
+        def table(day, tz):
+            return pa.table(
+                {
+                    "country": pa.array(["SE"], pa.string()),
+                    "payload": pa.array(
+                        [self._nested_value(shape, day)], self._nested(shape, tz)
+                    ),
+                }
+            )
+
+        deltalake.write_deltalake(
+            location, table(datetime(2026, 11, 1, tzinfo=timezone.utc), "UTC")
+        )
+        protocol = deltalake.DeltaTable(location).protocol()
+
+        engine._write_delta_rs_dataset(
+            table(datetime(2026, 11, 5), None), write_options=write_options
+        )
+
+        written = deltalake.DeltaTable(location)
+        assert written.protocol() == protocol
+        assert pa.schema(written.schema().to_arrow()).field(
+            "payload"
+        ).type == self._nested(shape, "UTC")
+        payloads = written.to_pyarrow_table().column("payload").to_pylist()
+        expected = self._nested_value(shape, datetime(2026, 11, 5, tzinfo=timezone.utc))
+        if shape == "map":
+            expected = [tuple(entry) for entry in expected]
+            payloads = [[tuple(entry) for entry in p] for p in payloads]
+        assert expected in payloads
+        assert len(payloads) == (1 if "replace" in write_options else 2)
+
+    def test_a_dataset_without_zone_less_timestamps_does_not_read_the_schema(
+        self, mocker
+    ):
+        dataset = pa.table(
+            {
+                "id": pa.array([1]),
+                "ts": pa.array([0], pa.timestamp("us", tz="UTC")),
+                "payload": pa.array([[0]], pa.list_(pa.timestamp("us", tz="UTC"))),
+            }
+        )
+        delta_table = mocker.Mock()
+
+        assert DeltaEngine._match_table_timestamp_zones(dataset, delta_table) is dataset
+        delta_table.schema.assert_not_called()
 
     def test_save_records_the_feature_group_commit(self, engine, deltalake, mocker):
         self._seed(engine, deltalake)

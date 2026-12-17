@@ -76,7 +76,7 @@ python = [
     "confluent-kafka<=2.15.1",
     "fastavro>=1.4.11,<=1.12.1",
     "tqdm",
-    "hops-deltalake==1.4.0-post131; sys_platform == 'linux' or (sys_platform == 'darwin' and platform_machine == 'arm64')",
+    "hops-deltalake==1.7.0-post140; sys_platform == 'linux' or (sys_platform == 'darwin' and platform_machine == 'arm64')",
     "pyiceberg>=0.11.0,<0.13.0",
     "httpx<=0.28.1",
     # ModelServing.get_workload_llm_client in jobs, notebooks and apps, whose images install this extra.
@@ -108,6 +108,8 @@ dev-no-opt = [
     "httpx",
     "pytest==7.4.4",
     "pytest-mock==3.12.0",
+    # CI runs the suite with `-n logical --dist worksteal`, one worker per vCPU of the runner.
+    "pytest-xdist==3.8.0",
     "pytest-cov>=4.0",
     # the A2A task stores are tested on SQLite through SQLAlchemy's async engine.
     # <0.22: in 0.22 a second close of a connection never returns, which hangs
@@ -131,6 +133,8 @@ dev-pandas1 = [
     "hopsworks[python,trino,terminal]",
     "pytest==7.4.4",
     "pytest-mock==3.12.0",
+    # CI runs the suite with `-n logical --dist worksteal`, one worker per vCPU of the runner.
+    "pytest-xdist==3.8.0",
     "pytest-cov>=4.0",
     # the A2A task stores are tested on SQLite through SQLAlchemy's async engine.
     # <0.22: in 0.22 a second close of a connection never returns, which hangs
@@ -280,6 +284,8 @@ include = [
     "skills/**/*.txt",
     "skills/**/*.html",
     "skills/**/*.js",
+    "skills/**/*.jsx",
+    "skills/**/*.sh",
     "skills/**/*.json",
     "skills/**/*.css",
     "skills/**/*.template",

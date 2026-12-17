@@ -1078,7 +1078,6 @@
             "host": "hopsworks.example.com",
             "port": 443,
             "project": "Sales",
-            "apiKey": "test_api_key",
             "verify": true
         },
         "method": "GET",

@@ -112,6 +112,220 @@ class TestMultiTableIngestionJob:
         assert "batchSize" not in job.targets[0].to_dict()
         assert job.targets[1].to_dict()["batchSize"] == 999
 
+    def test_a_setting_a_table_names_is_its_own_even_when_it_is_the_library_default(
+        self,
+    ):
+        """An append-only table under a job that merges by default appends, and a table that names nothing inherits."""
+        sc = storage_connector.RedshiftConnector(9, "sc", 7)
+        job = data_source_mod.DataSource(storage_connector=sc).new_ingestion_job(
+            "crm_ingestion", write_mode="MERGE", source_read_workers=4
+        )
+        job._attach_feature_group(
+            _feature_group(1), SinkJobConfiguration(write_mode="APPEND")
+        )
+        job._attach_feature_group(
+            _feature_group(2), SinkJobConfiguration(source_read_workers=1)
+        )
+        job._attach_feature_group(_feature_group(3), SinkJobConfiguration())
+        job._attach_feature_group(
+            _feature_group(4), SinkJobConfiguration(write_mode=None)
+        )
+
+        appends, one_reader, bare, unset = (t.to_dict() for t in job.targets)
+        assert appends["writeMode"] == "APPEND" and "sourceReadWorkers" not in appends
+        assert one_reader["sourceReadWorkers"] == 1 and "writeMode" not in one_reader
+        assert bare == {"featuregroupId": 3, "enabled": True}
+        assert unset == {"featuregroupId": 4, "enabled": True}
+
+    def test_a_setting_assigned_later_counts_as_named_and_none_clears_it(self):
+        sc = storage_connector.RedshiftConnector(9, "sc", 7)
+        job = data_source_mod.DataSource(storage_connector=sc).new_ingestion_job(
+            "crm_ingestion", write_mode="MERGE", source_read_workers=4
+        )
+        assigned = SinkJobConfiguration()
+        assigned.write_mode = "APPEND"
+        assigned.source_read_workers = 1
+        cleared = SinkJobConfiguration(write_mode="MERGE", source_read_workers=8)
+        cleared.write_mode = None
+        cleared.source_read_workers = None
+        loading = SinkJobConfiguration()
+        # Filled in after it is assigned, as a single-table job allows: it is read when used.
+        loading.loading_config = given = {}
+        given["loadingStrategy"] = "INCREMENTAL_ID"
+        given["incrementalLoadingConfig"] = {"sourceCursorField": "id"}
+        # The library default, which only its being assigned tells from no choice.
+        full = SinkJobConfiguration()
+        full.loading_config = {"loadingStrategy": "FULL_LOAD"}
+        job._attach_feature_group(_feature_group(1), assigned)
+        job._attach_feature_group(_feature_group(2), cleared)
+        job._attach_feature_group(_feature_group(3), loading)
+        job._attach_feature_group(_feature_group(4), full)
+
+        named, inherits, loads, reloads = (t.to_dict() for t in job.targets)
+        assert reloads["loadingConfig"]["loadingStrategy"] == "FULL_LOAD"
+        assert (named["writeMode"], named["sourceReadWorkers"]) == ("APPEND", 1)
+        assert inherits == {"featuregroupId": 2, "enabled": True}
+        assert set(loads) == {"featuregroupId", "enabled", "loadingConfig"}
+        assert loads["loadingConfig"]["loadingStrategy"] == "INCREMENTAL_ID"
+        assert loads["loadingConfig"]["incrementalLoadingConfig"] == {
+            "sourceCursorField": "id",
+            "initialValue": None,
+        }
+        assert loading.to_dict()["loadingConfig"] is given
+
+    def test_add_target_takes_a_tables_settings_as_keywords(self):
+        job = _builder()
+        group = _feature_group(1)
+        group.sink_job_conf = SinkJobConfiguration(write_mode="APPEND")
+
+        job.add_target(group)
+        assert job.targets[0].to_dict() == {"featuregroupId": 1, "enabled": True}
+
+        job.add_target(group, write_mode="APPEND")
+        assert job.targets[0].to_dict()["writeMode"] == "APPEND"
+
+    def test_a_refused_write_mode_leaves_the_table_inheriting(self):
+        job = _builder()
+        conf = SinkJobConfiguration()
+        with pytest.raises(ValueError, match="Invalid write_mode"):
+            conf.write_mode = "UPSERT"
+        with pytest.raises(TypeError):
+            conf.write_mode = 7
+        job._attach_feature_group(_feature_group(1), conf)
+
+        assert job.targets[0].to_dict() == {"featuregroupId": 1, "enabled": True}
+
+    def test_a_cleared_loading_config_reads_back_and_a_whole_dict_names_all(self):
+        cleared = SinkJobConfiguration(
+            loading_config={
+                "loadingStrategy": "INCREMENTAL_ID",
+                "incrementalLoadingConfig": {
+                    "sourceCursorField": "id",
+                    "initialValue": "0",
+                },
+            }
+        )
+        job = _builder()
+        job._attach_feature_group(_feature_group(1), cleared)
+        loading = job.targets[0].to_dict()["loadingConfig"]
+        assert loading["incrementalLoadingConfig"] == {
+            "sourceCursorField": "id",
+            "initialValue": "0",
+        }
+
+        cleared.loading_config = None
+        read_back = SinkJobConfiguration.from_response_json(cleared.to_dict())
+        job._attach_feature_group(_feature_group(2), cleared)
+        assert job.targets[1].to_dict() == {"featuregroupId": 2, "enabled": True}
+        # It stays cleared however often it is written out and read again.
+        assert read_back.to_dict()["loadingConfig"] is None
+        twice = SinkJobConfiguration.from_response_json(read_back.to_dict())
+        assert twice.to_dict()["loadingConfig"] is None
+        assert "loading_config" not in twice._named
+
+        # A dict made by to_dict() states every setting, so each becomes the table's own.
+        job._attach_feature_group(_feature_group(3), read_back)
+        whole = job.targets[2].to_dict()
+        assert whole["writeMode"] == "APPEND" and whole["sourceReadWorkers"] == 1
+        assert "loadingConfig" not in whole
+
+        with pytest.raises(AttributeError):
+            SinkJobConfiguration.from_response_json({"loadingConfig": []})
+
+    def test_an_incremental_date_given_as_a_dict_keeps_its_start(self):
+        """A dict holds `initialValue` null beside the date a date strategy starts from; without the date the backend starts from 1970."""
+        incremental = {
+            "sourceCursorField": "updated_at",
+            "initialValue": None,
+            "initialIngestionDate": 1704067200000,
+        }
+        given = {
+            "loadingStrategy": "INCREMENTAL_DATE",
+            "incrementalLoadingConfig": incremental,
+        }
+        assigned = SinkJobConfiguration()
+        assigned.loading_config = dict(given)
+        created = SinkJobConfiguration(loading_config=dict(given))
+        by_id = SinkJobConfiguration(
+            loading_config={
+                "loadingStrategy": "INCREMENTAL_ID",
+                "incrementalLoadingConfig": {
+                    "sourceCursorField": "id",
+                    "initialValue": "100",
+                    "initialIngestionDate": None,
+                },
+            }
+        )
+        job = _builder()
+        for number, conf in enumerate((assigned, created, by_id), 1):
+            job._attach_feature_group(_feature_group(number), conf)
+
+        first, second, third = (t.to_dict()["loadingConfig"] for t in job.targets)
+        assert first == second
+        assert first["incrementalLoadingConfig"] == {
+            "sourceCursorField": "updated_at",
+            "initialIngestionDate": 1704067200000,
+        }
+        assert third["incrementalLoadingConfig"] == {
+            "sourceCursorField": "id",
+            "initialValue": "100",
+        }
+
+    def test_the_start_of_another_strategy_is_not_read(self):
+        """A dict changed from a date cursor to an id cursor still holds the date; read as the id's start, it would skip every row with a lower id."""
+        to_id = SinkJobConfiguration(
+            loading_config={
+                "loadingStrategy": "INCREMENTAL_ID",
+                "incrementalLoadingConfig": {
+                    "sourceCursorField": "id",
+                    "initialValue": None,
+                    "initialIngestionDate": 1704067200000,
+                },
+            }
+        )
+        to_date = SinkJobConfiguration(
+            loading_config={
+                "loadingStrategy": "INCREMENTAL_DATE",
+                "incrementalLoadingConfig": {
+                    "sourceCursorField": "updated_at",
+                    "initialValue": "100",
+                    "initialIngestionDate": None,
+                },
+            }
+        )
+        job = _builder()
+        for number, conf in enumerate((to_id, to_date), 1):
+            job._attach_feature_group(_feature_group(number), conf)
+
+        by_id, by_date = (
+            t.to_dict()["loadingConfig"]["incrementalLoadingConfig"]
+            for t in job.targets
+        )
+        assert by_id == {"sourceCursorField": "id", "initialValue": None}
+        assert by_date == {"sourceCursorField": "updated_at"}
+
+    def test_a_config_given_as_a_dict_names_only_its_keys(self):
+        job = _builder()
+        job._attach_feature_group(
+            _feature_group(1),
+            SinkJobConfiguration.from_response_json({"writeMode": "APPEND"}),
+        )
+        job._attach_feature_group(
+            _feature_group(2),
+            SinkJobConfiguration.from_response_json({"batchSize": 5}),
+        )
+
+        assert job.targets[0].to_dict() == {
+            "featuregroupId": 1,
+            "enabled": True,
+            "writeMode": "APPEND",
+        }
+        assert job.targets[1].to_dict() == {
+            "featuregroupId": 2,
+            "enabled": True,
+            "batchSize": 5,
+        }
+
     def test_attach_feature_group_keeps_file_columns(self):
         job = _builder()
         job._attach_feature_group(
@@ -160,6 +374,121 @@ class TestMultiTableIngestionJob:
             api.create.assert_not_called()
             assert current.config["targets"][0]["enabled"] is False
             assert job.job is updated
+
+    def test_set_resource_config_keeps_target_overrides(self):
+        job = _builder()
+        job.add_target(feature_group_id=1, write_mode="MERGE")
+        job.set_resource_config(
+            feature_group_id=1, resource_config={"memory": 4096, "cores": 2}
+        )
+        target = job.targets[0].to_dict()
+        assert target["resourceConfig"] == {"memory": 4096, "cores": 2}
+        assert target["writeMode"] == "MERGE"
+
+    def test_set_resource_config_unknown_target_raises(self):
+        with pytest.raises(ValueError, match="No target"):
+            _builder().set_resource_config(
+                feature_group_id=9, resource_config={"memory": 2048}
+            )
+
+    def test_set_resource_config_resaves_when_already_saved(self):
+        job = _builder()
+        job.add_target(feature_group_id=1)
+
+        with patch("hopsworks_common.core.job_api.JobApi") as MockJobApi:
+            api = MockJobApi.return_value
+            created = MagicMock()
+            created.config = {"targets": [{"featuregroupId": 1, "enabled": True}]}
+            current = MagicMock()
+            current.config = {"targets": [{"featuregroupId": 1, "enabled": True}]}
+            updated = MagicMock()
+            updated.config = {
+                "targets": [
+                    {
+                        "featuregroupId": 1,
+                        "enabled": True,
+                        "resourceConfig": {"memory": 4096, "cores": 2},
+                    }
+                ]
+            }
+            current.save.return_value = updated
+            api.create.return_value = created
+            api.get.return_value = current
+            job.save()
+
+            job.set_resource_config(
+                feature_group_id=1, resource_config={"memory": 4096, "cores": 2}
+            )
+
+            current.save.assert_called_once()
+            assert current.config["targets"][0]["resourceConfig"] == {
+                "memory": 4096,
+                "cores": 2,
+            }
+            assert job.job is updated
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            lambda job: job.set_table_enabled(feature_group_id=2, enabled=False),
+            lambda job: job.set_resource_config(
+                feature_group_id=2, resource_config={"memory": 4096}
+            ),
+        ],
+        ids=["set_table_enabled", "set_resource_config"],
+    )
+    def test_target_staged_after_save_is_refused_unchanged(self, change):
+        job = _builder()
+        job.add_target(feature_group_id=1)
+
+        with patch("hopsworks_common.core.job_api.JobApi") as MockJobApi:
+            api = MockJobApi.return_value
+            saved = MagicMock()
+            saved.config = {"targets": [{"featuregroupId": 1, "enabled": True}]}
+            api.create.return_value = saved
+            api.get.return_value = saved
+            job.save()
+            # staged locally, never saved: the server holds one target
+            job.add_target(feature_group_id=2)
+
+            with pytest.raises(ValueError, match="not on the server"):
+                change(job)
+
+            saved.save.assert_not_called()
+            staged = job.targets[1]
+            assert staged._enabled is not False
+            assert staged._resource_config is None
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            lambda job: job.set_table_enabled(feature_group_id=1, enabled=False),
+            lambda job: job.set_resource_config(
+                feature_group_id=1, resource_config={"memory": 4096}
+            ),
+        ],
+        ids=["set_table_enabled", "set_resource_config"],
+    )
+    def test_saved_job_without_server_targets_is_refused_unchanged(self, change):
+        job = _builder()
+        job.add_target(feature_group_id=1)
+
+        with patch("hopsworks_common.core.job_api.JobApi") as MockJobApi:
+            api = MockJobApi.return_value
+            created = MagicMock()
+            created.config = {"targets": [{"featuregroupId": 1, "enabled": True}]}
+            current = MagicMock()
+            current.config = {}
+            api.create.return_value = created
+            api.get.return_value = current
+            job.save()
+
+            with pytest.raises(ValueError, match="not on the server"):
+                change(job)
+
+            current.save.assert_not_called()
+            assert job.targets[0]._enabled is not False
+            assert job.targets[0]._resource_config is None
 
     def test_set_table_enabled_resolves_recreated_feature_group_ids(self):
         job = _builder()

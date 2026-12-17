@@ -972,3 +972,35 @@ class TestSymbolicLinks:
         commit = cluster.latest(session.session_id)
         stored = cluster.remote / session.session_id / commit.data / "side"
         assert sorted(p.name for p in stored.iterdir()) == ["tool-1.txt"]
+
+
+def test_latest_reads_the_commit_that_replaced_the_one_it_listed(tmp_path, monkeypatch):
+    # A save or an erase publishes a newer commit and removes the older one. A
+    # reader that listed the older one must find the newer, not "never saved".
+    folder = tmp_path / "session"
+    folder.mkdir()
+    assert hs._publish(folder, 1, {"data": "data-1"})
+    real = hs._read_commit
+    raced = []
+
+    def read(target, revision):
+        if not raced:
+            raced.append(revision)
+            assert hs._publish(target, revision + 1, {"deleted": True})
+            (target / hs._commit_name(revision)).unlink()
+        return real(target, revision)
+
+    monkeypatch.setattr(hs, "_read_commit", read)
+    commit = hs._latest(folder)
+    assert raced == [1]
+    assert (commit.revision, commit.deleted) == (2, True)
+
+
+def test_latest_gives_up_on_commits_that_keep_changing(tmp_path, monkeypatch):
+    folder = tmp_path / "session"
+    folder.mkdir()
+    assert hs._publish(folder, 1, {"data": "data-1"})
+    monkeypatch.setattr(hs, "_read_commit", lambda target, revision: None)
+    with pytest.raises(hs.SessionUnavailable):
+        hs._latest(folder)
+    assert hs._latest(tmp_path / "never-saved") is None

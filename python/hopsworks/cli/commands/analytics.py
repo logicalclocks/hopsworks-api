@@ -51,6 +51,8 @@ REFERENCES = (
     / "references"
 )
 TEMPLATE = REFERENCES / "silver_template"
+# The job runner, dbt project and test harness of a silver layer built with dbt, and of a gold layer's marts.
+DBT_LAYER = REFERENCES / "dbt_layer"
 GOLD_TEMPLATE = REFERENCES / "gold_template"
 BRONZE_TEMPLATE = REFERENCES / "bronze_template"
 SEMANTIC_TEMPLATE = REFERENCES / "semantic_template"
@@ -80,7 +82,9 @@ CADENCES = {
 HISTORY = ("latest", "full")
 DELETES = ("ignore", "propagate")
 SCHEMA_CHANGES = ("fail", "evolve")
-LOOKBACKS = ("0", "1d", "7d")
+# `interval`: one refresh of the job's own cadence. Bronze jobs fire on the same clock
+# as silver ones, so with "0" a run can read a window bronze is still writing.
+LOOKBACKS = ("interval", "0", "1d", "7d")
 # Stale after a missed run plus slack; replayed windows after an outage are
 # capped at about two weeks of runs.
 FRESHNESS_HOURS = {"hourly": 2, "daily": 26, "weekly": 170}
@@ -107,7 +111,15 @@ ANSWER_KEYS = {
 BRONZE_KEYS = {"slug", "name", "description", "lifecycle", "reference_code", "repo"}
 # A generator in the references: a directory holding its bronze.yaml.
 GENERATOR = re.compile(r"^[a-z][a-z0-9_]*_bronze$")
-SEMANTIC_KEYS = {"slug", "name", "description", "lifecycle", "reference_code", "repo"}
+SEMANTIC_KEYS = {
+    "slug",
+    "name",
+    "description",
+    "lifecycle",
+    "reference_code",
+    "repo",
+    "llm",
+}
 # A semantic layer blueprint in the references: a directory holding its semantic.yaml.
 BLUEPRINT = re.compile(r"^[a-z][a-z0-9_]*_semantic$")
 MODELINGS = ("star", "snowflake")
@@ -301,6 +313,10 @@ def _layer_repo(repo: Path, answers: dict) -> dict:
         "create", True
     ):
         record.update(repo_record(answers["repo"]))
+    elif isinstance(answers.get("repo"), dict) and (
+        account := repo_record(answers["repo"]).get("account")
+    ):
+        record["account"] = account
     elif answers.get("repo") is None:
         for sibling in sorted(repo.glob("*/system.yaml")):
             try:
@@ -316,8 +332,13 @@ def _layer_repo(repo: Path, answers: dict) -> dict:
     return record
 
 
-def _layer_files(template: Path, reference: Path | None) -> dict[Path, Path]:
-    """The files of a new layer by their path in it: the template's, and those of the reference layer if any."""
+def _layer_files(
+    template: Path, reference: Path | None, moved: dict[str, str] | None = None
+) -> dict[Path, Path]:
+    """The files of a new layer by their path in it: the template's, and those of the reference layer if any.
+
+    `moved` puts a top directory of the reference elsewhere in the layer, such as `dbt` in `marts/<mart>`.
+    """
     files = {}
     for item in template.iterdir():
         if item.name == "system.yaml":
@@ -334,6 +355,9 @@ def _layer_files(template: Path, reference: Path | None) -> dict[Path, Path]:
     for item in reference.rglob("*"):
         relative = item.relative_to(reference)
         if item.is_file() and ignored.isdisjoint(relative.parts):
+            top = relative.parts[0]
+            if moved and top in moved:
+                relative = Path(moved[top], *relative.parts[1:])
             files[relative] = item
     return files
 
@@ -378,6 +402,7 @@ def _copy_template(
     template: Path,
     reference: Path | None = None,
     rendered: dict[Path, bytes] | None = None,
+    moved: dict[str, str] | None = None,
 ) -> tuple[Path, dict]:
     """Install the generated files, reusing identical files left by an interrupted build."""
     import yaml
@@ -387,7 +412,7 @@ def _copy_template(
     if target.is_symlink() or spec.is_symlink() or spec.exists():
         raise click.ClickException(f"{target} already holds a system.yaml or is a link")
     prepared = {}
-    for relative, source in _layer_files(template, reference).items():
+    for relative, source in _layer_files(template, reference, moved).items():
         _check_parents(target, relative)
         dest = target / relative
         if rendered and relative in rendered:
@@ -448,7 +473,13 @@ def _create(cwd: Path, answers: dict) -> Path:
     """Copy the silver template into ``cwd/<slug>`` and write the answers into its system.yaml."""
     repo = _repo_dir(cwd, answers, "silver")
     fresh = not repo.exists()
-    target, doc = _copy_template(repo, answers["slug"], TEMPLATE)
+    engine = answers.get("engine", "dbt_trino")
+    target, doc = _copy_template(
+        repo,
+        answers["slug"],
+        TEMPLATE,
+        reference=DBT_LAYER if engine == "dbt_trino" else None,
+    )
     doc["layer"]["repo"] = _layer_repo(repo, answers)
     _trust_new(repo, answers, fresh)
     cadence = answers.get("cadence", "daily")
@@ -469,12 +500,12 @@ def _create(cwd: Path, answers: dict) -> Path:
     ]
     doc["tasks"] = list(answers.get("tasks") or [])
     doc["extra_tasks"] = answers.get("extra_tasks", "")
-    doc["engine"] = answers.get("engine", "dbt_trino")
+    doc["engine"] = engine
     doc["schedule"] = {"cadence": cadence, "catchup": True, "cadences": {}}
-    doc["history"] = answers.get("history", "latest")
+    doc["history"] = answers.get("history", "full")
     doc["deletes"] = answers.get("deletes", "ignore")
     doc["schema_changes"] = answers.get("schema_changes", "fail")
-    doc["late_data"] = {"lookback": answers.get("lookback", "0")}
+    doc["late_data"] = {"lookback": answers.get("lookback", "interval")}
     doc["quality"] = {
         "max_reject_pct": answers.get("max_reject_pct", 5),
         "alert_on_failure": bool(answers.get("alert_on_failure", True)),
@@ -559,7 +590,15 @@ def _create_gold(cwd: Path, answers: dict) -> Path:
     """Copy the gold template into ``cwd/<slug>`` and write the answers, with the first data mart, into its system.yaml."""
     repo = _repo_dir(cwd, answers, "gold")
     fresh = not repo.exists()
-    target, doc = _copy_template(repo, answers["slug"], GOLD_TEMPLATE)
+    mart = _mart(answers["mart"])
+    # The first mart's dbt project starts from the runner's; a mart added later copies it.
+    target, doc = _copy_template(
+        repo,
+        answers["slug"],
+        GOLD_TEMPLATE,
+        DBT_LAYER,
+        moved={"dbt": f"marts/{mart['slug']}"},
+    )
     doc["layer"]["repo"] = _layer_repo(repo, answers)
     _trust_new(repo, answers, fresh)
     doc["layer"].update(
@@ -575,7 +614,7 @@ def _create_gold(cwd: Path, answers: dict) -> Path:
     ]
     standards = answers.get("standards") or {}
     doc["standards"] = {k: standards.get(k) or v for k, v in DEFAULT_STANDARDS.items()}
-    doc["marts"] = [_mart(answers["mart"])]
+    doc["marts"] = [mart]
     _write(target, doc)
     return target
 
@@ -631,6 +670,24 @@ def _create_bronze(cwd: Path, answers: dict) -> Path:
     doc["freshness"] = {
         "max_age_hours": {c: FRESHNESS_HOURS[c] for c in generator["cadences"]}
     }
+    # A generator may come with metrics over the tables it writes and a dashboard of them,
+    # each built in a phase of its own once the backfill has written the tables.
+    added = {}
+    if generator.get("semantic"):
+        name = answers["slug"].replace("-", "_")
+        doc["semantic_project"] = {"name": name, **generator["semantic"]}
+        doc["reconcile"] = generator.get("reconcile") or {}
+        added["semantic"] = {"status": "pending"}
+    if generator.get("dashboard"):
+        doc["dashboard"] = generator["dashboard"]
+        added["dashboard"] = {"status": "pending"}
+    phases = doc["phases"]
+    doc["phases"] = {
+        "code": phases["code"],
+        "backfill": phases["backfill"],
+        **added,
+        **{k: v for k, v in phases.items() if k not in ("code", "backfill")},
+    }
     _write(target, doc)
     return target
 
@@ -655,7 +712,9 @@ def _launch(target: Path, launch: bool, request: str | None = None) -> None:
     agent = agents.of(target)
     request = request or f"/hops-silver {target.name}"
     if meta.get(agents.NEW_REPO):
-        request = agents.with_repo_go_ahead(request, target.name)
+        request = agents.with_repo_go_ahead(
+            request, target.name, meta.get(agents.REPO_ACCOUNT)
+        )
     command = agents.argv(agent, request)
     if not launch or not shutil.which(command[0]):
         click.echo(
@@ -798,6 +857,10 @@ def _semantic_problems(answers: dict) -> list[str]:
         )
     if answers.get("lifecycle", "dev") not in LIFECYCLES:
         problems.append(f"lifecycle must be one of {', '.join(LIFECYCLES)}")
+    if answers.get("llm") is not None:
+        from hopsworks.cli.factory_spec import llm_pick_problems
+
+        problems += llm_pick_problems(answers["llm"], "llm")
     blueprint = str(answers.get("reference_code") or "")
     if (
         not BLUEPRINT.match(blueprint)
@@ -854,6 +917,9 @@ def _create_semantic(cwd: Path, answers: dict) -> Path:
     doc["semantic_project"] = {"name": name, **blueprint["semantic"]}
     doc["reconcile"] = blueprint.get("reconcile") or {}
     doc["app"] = {"name": f"{slug}-chat", **blueprint["app"]}
+    # The chat app's model on the project's LLM gateway; without an answer it follows the project default.
+    if answers.get("llm") is not None:
+        doc["app"]["llm"] = answers["llm"]
     _write(target, doc)
     return target
 
@@ -1032,7 +1098,7 @@ def semantic_outputs(doc: dict) -> dict[tuple[str, str], dict]:
     if "layer" not in doc:
         return {}
     kind = _kind(doc)
-    if kind not in {"silver", "gold", "semantic"}:
+    if kind not in {"bronze", "silver", "gold", "semantic"}:
         return {}
     entries = (doc.get("marts") or []) if kind == "gold" else [doc.get("outputs") or {}]
     services = {}
@@ -1113,36 +1179,47 @@ def _created_services(services: dict) -> dict:
     return created
 
 
-def _delete_semantic_outputs(project: Any, services: dict) -> None:
+def _checked_services(
+    project: Any, services: dict
+) -> tuple[list[tuple[str, Any]], list[int]]:
+    """The apps and the ids of the semantic projects to delete, each still the one the layer recorded.
+
+    Raises before anything of the layer is deleted when a service of a recorded name now has another id.
+    One that is gone is left out.
+    """
     from hopsworks.cli.commands.app import _app_job_id
 
-    # Validate all recorded services before deleting any layer assets.
-    api = project.get_semantic_layer_api()
-    checked = []
+    semantic_ids = []
     for (kind, name), record in services.items():
         if kind != "semantic project":
             continue
-        semantic = api.get_project(name)
+        semantic = project.get_semantic_layer_api().get_project(name)
         if semantic is None:
             continue
         _check_semantic_project_id(record, semantic)
-        checked.append(semantic.id)
+        semantic_ids.append(semantic.id)
 
+    apps = []
     for (kind, name), record in services.items():
         if kind != "app":
             continue
         app = project.get_app_api().get_app(name)
         if app is not None:
             _check_service_id(kind, record, _app_job_id(app))
-            raise click.ClickException(
-                f"Kept app {name} (job ID {record['id']}). The server deletes apps by "
-                "name, so it could delete a replacement. Verify ownership and remove "
-                "the app separately before retrying layer cleanup."
-            )
+            apps.append((name, app))
+    return apps, semantic_ids
 
-    # By the checked id, so a project created under the same name since is kept.
-    for semantic_id in checked:
-        api._delete_by_id(semantic_id)
+
+def _delete_services(
+    project: Any, apps: list[tuple[str, Any]], semantic_ids: list[int]
+) -> None:
+    """Delete what `_checked_services` returned, each by its checked id, so one created under the same name since is kept."""
+    # The apps first: they query the semantic project.
+    for name, app in apps:
+        app.delete()
+        output.success(f"✓ Deleted app {name}")
+    for semantic_id in semantic_ids:
+        project.get_semantic_layer_api()._delete_by_id(semantic_id)
 
 
 def _source_tables(doc: dict, *, whole_layer: bool) -> set[tuple[str, int]]:
@@ -1254,8 +1331,11 @@ def delete_assets(
                 version=int(fg.version),
                 description=getattr(fg, "description", None),
             )
-    if services:
-        _delete_semantic_outputs(project, services)
+    # Before the dashboards go: a refusal here says that nothing was deleted.
+    apps, semantic_ids = _checked_services(project, services)
+    if whole_layer:
+        _delete_dashboards(project, doc)
+    _delete_services(project, apps, semantic_ids)
     for job_name in job_names:
         job = project.get_job_api().get_job(job_name)
         if job is None:
@@ -1266,6 +1346,38 @@ def delete_assets(
     for fg in found:
         fg.delete()
         output.success(f"✓ Deleted feature group {fg.name} v{fg.version}")
+
+
+def _delete_dashboards(project: Any, doc: dict) -> None:
+    """Delete the Superset dashboards a layer records, by id: a gold layer's marts', any other layer's in `outputs`.
+
+    One retitled since is kept, and said so.
+    A Superset that cannot be read stops the delete: the layer's directory, which goes later, holds the only record of the dashboard's id.
+    """
+    from hopsworks.cli import teardown
+
+    if _kind(doc) == "gold":
+        holders = doc.get("marts") or []
+    else:
+        holders = [doc.get("outputs") or {}]
+    for holder in holders:
+        for record in holder.get("dashboards") or []:
+            if not isinstance(record, dict) or not isinstance(record.get("id"), int):
+                continue
+            name = str(record.get("name"))
+            try:
+                outcome = teardown.Deleter(project).delete(
+                    teardown.Asset("dashboard", name, id=record["id"])
+                )
+            except Exception as exc:
+                raise click.ClickException(
+                    f"Could not delete dashboard {name} (id {record['id']}) in Superset: {exc}. "
+                    "system.yaml still records it, so run the same delete again once Superset answers."
+                ) from exc
+            if outcome == "deleted":
+                output.success(f"✓ Deleted dashboard {name}")
+            else:
+                output.info(outcome if outcome != "gone" else f"dashboard {name}: gone")
 
 
 def _check_app_jobs(project: Any, names: set[str]) -> None:

@@ -21,7 +21,7 @@ Three loops, cheapest first:
 
 ```python
 agents = project.get_agent_serving()
-agent = agents.get_agent("my_agent")
+agent = agents.get_agent("myagent")
 agent.tracing_ready()                 # the trace store answers
 agent.traces(limit=3)                 # traces are arriving
 agents.suites.list(); agents.runs.list(agent.id)
@@ -30,7 +30,7 @@ agents.suites.list(); agents.runs.list(agent.id)
 ## Ask the user (only when state is ambiguous)
 - **What "good" means.** Exact strings and tool calls (deterministic checks) or a rubric (LLM judge)? A judge needs a provider and a key; deterministic checks need expectations per task.
 - **Read-only or sandboxed.** A suite whose tasks make the agent write (refunds, tickets) must be `sandboxed`; the agent must skip real writes under evaluation.
-- **Provider for judges and analysis.** `anthropic`, `openai`, `google`, `mistral`, `fireworks`, `groq`, `deepseek`, `xai` or `custom` (any OpenAI-compatible endpoint with `base_url`, optional `headers`).
+- **Provider for judges and analysis.** `anthropic`, `openai`, `google`, `mistral`, `fireworks`, `groq`, `deepseek`, `xai` or `custom` (any OpenAI-compatible endpoint with `base_url`, optional `headers`). Or `hopsworks`, the project's LLM gateway, which needs no key: see below.
 - **Schedule.** Run suites on demand, on every deployment update (`run_on_update`, the canary), or from the per-agent evaluation job on a cron.
 
 ## 1. Suites: author, publish, run
@@ -38,7 +38,7 @@ agents.suites.list(); agents.runs.list(agent.id)
 ```python
 from hopsworks_agents.eval.sdk import check
 
-agent = agents.get_agent("refunds_agent")     # the deployment these are written for
+agent = agents.get_agent("refundsagent")     # the deployment these are written for
 
 suite = agents.suites.create(
     "Refunds",
@@ -124,6 +124,11 @@ pass. Gates are advisory — they report, they do not block a deploy.
 
 **Human review of a judge.** `run.review_trial(trial, passed=..., reason=..., evaluator="quality")` records a person's verdict per judge; the UI shows judge agreement per evaluator from these.
 
+**When a run's results cannot be stored.** A run that fails with "the online feature store (RonDB) is out of space" graded its trials and could not write them; nothing is wrong with the suite or the agent.
+The rows it could not write are kept as JSON lines in `Resources/agent_evals/runs/<run id>/unwritten/`, one file per table and batch (`agent_eval_trials-batch-0001.jsonl`, `agent_eval_evaluator_results-final.jsonl`, ...), and the run's error says when only part of them could be kept.
+They are for reading, not a second store: `pd.read_json("/hopsfs/Resources/agent_evals/runs/<run id>/unwritten/agent_eval_evaluator_results-final.jsonl", lines=True)` gives the verdicts and their reasons, and nothing reads the folder back into the run, so `run.results()`, the run's page and `agent.gates()` stay empty for it.
+Once an administrator has freed or added RonDB disk space, run it again; the folder is removed with the suite, and a deletion request for a trace removes that trace's rows from it.
+
 ## 2. Online sampling and the evaluation job
 
 ```python
@@ -173,6 +178,41 @@ assert (review.provider, review.model) == (job.judge_provider, job.judge_model)
 ```
 
 If they disagree, re-saving the evaluation's judge re-syncs the analysis job: `agents.jobs.update_eval_job(job.name, judge_provider=..., judge_model=...)`.
+
+**A judge on your own model needs its address on the job.** `custom` is any OpenAI-compatible endpoint (a model deployed on the cluster, a vLLM, a gateway) and has no address or model to guess, so the evaluation job is refused without `judge_base_url` and `judge_model`:
+
+```python
+agents.jobs.update_eval_job(
+    job.name,
+    judge_provider="custom",
+    judge_model="qwen15b",
+    judge_base_url="http://<endpoint>/v1",
+    judge_api_key_env="MY_MODEL_API_KEY",   # optional: left out, the endpoint is called without a key
+)
+```
+
+**A judge on the project's LLM gateway needs no key.** `hopsworks` is the gateway a cluster admin or a Data Owner put models on (deployments in the project or shared with it, and external providers). The job gets its address and authenticates with its own API key, so there is no `judge_base_url`, `judge_api_key_env` or `judge_model`. The model is the job's `llm`, one entry of `project.get_model_serving().get_llm_models()`; left out, it is the project's default model:
+
+```python
+llms = project.get_model_serving().get_llm_models()
+chat = [m for m in llms["models"] if m["apis"]["chat"] and m["status"] == "RUNNING"]
+agents.jobs.update_eval_job(
+    job.name,
+    judge_provider="hopsworks",
+    llm={"source": chat[0]["source"], "id": chat[0]["id"]},   # {"source": "DEFAULT"} goes back to the project default
+)
+```
+
+The save is refused when the gateway is not published on the cluster or is switched off for the project. An evaluator that names its own judge can use `provider: hopsworks` too. It picks its model as `llm`, either `{"source": "SHARED", "id": "platform/llama"}` or the string `"SHARED:platform/llama"`. `agents.evaluators.judge_models("hopsworks")` lists the strings: the project's own deployments, the deployments shared with it and its granted external models that the gateway can route now. A shared deployment is called at its owner's endpoint. An evaluator with no `llm` uses the job's model. It takes no `model`, `base_url`, `api_key_env` or `headers`, because the gateway is called with the job's own key; a spec with any of them is refused. A pick the gateway no longer routes (a stopped deployment, or a grant that was withdrawn) leaves that check skipped with the reason, instead of grading with another model. The job's environment needs a `hopsworks` package that knows the gateway provider: an older one fails the run at the start and says to upgrade.
+
+The analysis job follows with the same address (on `hopsworks`, with the same `llm`), and with the same key variable when the address is named: with none, each job calls wherever its own environment points the SDK (`OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`), so the variable is not shared.
+Changing `judge_provider` drops the old provider's `judge_model`, `judge_base_url` and `judge_api_key_env` unless the same call sets them; pass `""` to clear one on its own.
+Changing `judge_base_url` to another host drops `judge_api_key_env` too, unless the same call sets it: the variable names the old host's credential.
+The analysis job follows the same rule on its own updates, for its key variable and its headers.
+Changing the analysis job's provider drops its base URL as well, unless the same call sets one.
+`judge_base_url` needs `judge_provider` named with it, since the address says where and the provider says what protocol to speak.
+A key variable that is named and not set leaves the job with no judge, and its log names the variable; this holds for the analysis job too.
+A known provider may also name `judge_base_url`, to be reached through a proxy.
 
 **An agent gets its evaluation job with it**, empty — no suites, no monitors, nothing scheduled — so configuring evaluation starts from a form with the deployment's defaults rather than from a page asking you to create something first.
 

@@ -680,9 +680,9 @@ class TestExplainAndTest:
 
         assert result.exit_code == 0, result.output
         sales.compile.assert_called_once_with(wait=True)
+        # Both in one query, which reads their feature groups once.
         assert [c.args[0] for c in sales.query.call_args_list] == [
-            ["revenue"],
-            ["bookings"],
+            ["revenue", "bookings"]
         ]
         assert all(
             call.kwargs["read_cache"] is False for call in sales.query.call_args_list
@@ -703,10 +703,15 @@ class TestExplainAndTest:
             SemanticMetric(name="revenue", type="SIMPLE"),
             SemanticMetric(name="bookings", type="SIMPLE"),
         ]
-        sales.query.side_effect = [
-            [{"revenue": 1.0}],
-            SemanticLayerException("failed", error_msg="the query failed on Trino"),
-        ]
+
+        def answer(metrics, **_):
+            if "bookings" in metrics:
+                raise SemanticLayerException(
+                    "failed", error_msg="the query failed on Trino"
+                )
+            return [{"revenue": 1.0}]
+
+        sales.query.side_effect = answer
 
         result = _run("--json", "test", "sales", "--no-compile")
 
@@ -714,6 +719,12 @@ class TestExplainAndTest:
         sales.compile.assert_not_called()
         statuses = {r["metric"]: r["status"] for r in json.loads(result.output)}
         assert statuses == {"revenue": "PASS", "bookings": "FAIL"}
+        # The query for both failed, so each ran on its own to name the one that fails.
+        assert [c.args[0] for c in sales.query.call_args_list] == [
+            ["revenue", "bookings"],
+            ["revenue"],
+            ["bookings"],
+        ]
 
     def test_test_refuses_a_compiled_build_that_is_not_promoted(self, sales):
         sales.compile.return_value = SemanticBuild(id=13, status="VALID")
@@ -1035,9 +1046,10 @@ class TestTestGroupsByMetricTimeWhenRequired:
         result = _run("test", "sales", "--no-compile", "--metrics", "revenue_mtd,nope")
 
         assert result.exit_code == 0, result.output
+        # The metrics that need no time first, then those grouped by it.
         assert [
             (c.args[0], c.kwargs["group_by"]) for c in sales.query.call_args_list
-        ] == [(["revenue_mtd"], ["metric_time"]), (["nope"], None)]
+        ] == [(["nope"], None), (["revenue_mtd"], ["metric_time"])]
 
 
 class TestHistory:
@@ -1248,3 +1260,31 @@ class TestConnect:
         result = _run("--json", "connect", "sales")
 
         assert json.loads(result.output) == self.INFO
+
+
+class TestTestRunsTheMetricsTogether:
+    def test_the_metrics_of_each_kind_share_one_query(self, sales):
+        sales.list_metrics.return_value = [
+            SemanticMetric(name="revenue", type="SIMPLE"),
+            SemanticMetric(name="mtd", type="CUMULATIVE", requires_metric_time=True),
+            SemanticMetric(name="orders", type="SIMPLE"),
+            SemanticMetric(name="yoy", type="DERIVED", requires_metric_time=True),
+        ]
+        sales.query.return_value = [{"x": 1}]
+
+        result = _run("--json", "test", "sales", "--no-compile")
+
+        assert result.exit_code == 0, result.output
+        assert [
+            (c.args[0], c.kwargs["group_by"]) for c in sales.query.call_args_list
+        ] == [
+            (["revenue", "orders"], None),
+            (["mtd", "yoy"], ["metric_time"]),
+        ]
+        # Reported in the order the metrics are defined.
+        assert [(r["metric"], r["status"]) for r in json.loads(result.output)] == [
+            ("revenue", "PASS"),
+            ("mtd", "PASS"),
+            ("orders", "PASS"),
+            ("yoy", "PASS"),
+        ]

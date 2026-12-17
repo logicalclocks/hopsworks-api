@@ -53,10 +53,13 @@ from .evaluators import (
     UnnecessaryToolEvaluator,
 )
 from .judge_config import (
+    HOPSWORKS,
     JudgeConfigError,
     _api_key_for,
     _api_key_source,
     _completer_for,
+    _gateway_unusable,
+    _judge_provider_of,
     _parse_judge_config,
 )
 
@@ -106,6 +109,7 @@ def _one(
     judge_completer: Callable[[str], str] | None,
     query: Callable[[str], Any] | None,
     sources: Any = None,
+    judge_model: str = "",
 ) -> Evaluator | None:
     kind = str(entry.get("type") or "").strip()
     name = str(entry.get("name") or kind or "evaluator")
@@ -253,7 +257,9 @@ def _one(
             raise SpecError(str(err)) from err
 
         completer = judge_completer
-        if config.model or entry.get("provider"):
+        # A check of its own when it names a model or a provider; whitespace names
+        # neither, as the backend reads it too, and grades with the job's judge.
+        if config.model or _judge_provider_of(entry):
             api_key = _api_key_for(config)
             if api_key:
                 completer = _completer_for(config, api_key)
@@ -265,6 +271,14 @@ def _one(
                     config.provider,
                     _api_key_source(config),
                 )
+                if config.provider == HOPSWORKS and _gateway_unusable(config):
+                    # Said as it is: a model the gateway does not route is not a key problem.
+                    return SkippedEvaluator(
+                        name,
+                        kind,
+                        "the project's LLM gateway cannot grade this check: "
+                        + _gateway_unusable(config),
+                    )
                 return SkippedEvaluator(
                     name,
                     kind,
@@ -282,6 +296,11 @@ def _one(
                 name, kind, "no judge model is configured for this deployment"
             )
 
+        if completer is judge_completer and not config.model and judge_model:
+            # Graded by the deployment's judge, so that is the model to record.
+            # Left to the default, a result graded by the project's own model
+            # said it was graded by one that never saw it.
+            config.model = judge_model
         model = config.model or DEFAULT_MODEL
         if kind == "llm_judge":
             return LlmJudgeEvaluator(completer, config, name=name)
@@ -339,6 +358,7 @@ def _evaluators_from_spec(
     judge_completer: Callable[[str], str] | None = None,
     query: Callable[[str], Any] | None = None,
     sources: Any = None,
+    judge_model: str = "",
 ) -> list[Evaluator]:
     """Every evaluator a spec asks for.
 
@@ -350,6 +370,9 @@ def _evaluators_from_spec(
     which resolves where a ``python`` check's code is. Without one, only checks
     from an importable module can load, and nothing here touches a file or a
     repository -- which is what lets authoring validate a spec with no I/O.
+
+    ``judge_model`` is the model behind ``judge_completer``, recorded on the
+    results of a check that names none of its own.
     """
     if not spec:
         return []
@@ -368,7 +391,11 @@ def _evaluators_from_spec(
             raise SpecError(f"entry {index + 1} is not an object")
         try:
             evaluator = _one(
-                entry, judge_completer=judge_completer, query=query, sources=sources
+                entry,
+                judge_completer=judge_completer,
+                query=query,
+                sources=sources,
+                judge_model=judge_model,
             )
         except SpecError as err:
             raise SpecError(f"entry {index + 1}: {err}") from err
@@ -430,6 +457,7 @@ def _evaluators_for_suite(
     judge_completer: Callable[[str], str] | None = None,
     query: Callable[[str], Any] | None = None,
     sources: Any = None,
+    judge_model: str = "",
 ) -> list[Evaluator]:
     """The checks every task in this suite is graded by.
 
@@ -448,4 +476,5 @@ def _evaluators_for_suite(
         judge_completer=judge_completer,
         query=query,
         sources=sources,
+        judge_model=judge_model,
     )

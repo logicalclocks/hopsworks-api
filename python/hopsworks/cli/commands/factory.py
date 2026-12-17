@@ -17,6 +17,7 @@ systems built.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -482,11 +483,15 @@ def factory_run(
         )
     spec = definition["spec"]
     _check_requires(name, spec)
+    _check_llm_answer(name, spec)
     chosen = _preset(spec, preset)
+    llm_models = _llm_models_once(ctx)
     data = (
-        _read_answers(answers)
+        _llm_defaults(spec["form"], _read_answers(answers), llm_models)
         if answers
-        else _ask(spec["form"], (chosen or {}).get("answers") or {})
+        else _ask(
+            spec["form"], (chosen or {}).get("answers") or {}, llm_models=llm_models
+        )
     )
     if chosen:
         data = {**data, **(chosen.get("fixed") or {})}
@@ -498,13 +503,23 @@ def factory_run(
     )
     if reused is not None:
         agents.refuse_other(reused, agent)
+    else:
+        # The build reads the definition's own answers over the form's; a resumed system keeps its recorded picks.
+        build_answers = (spec.get("build") or {}).get("answers") or {}
+        _check_llm_picks(spec["form"], {**data, **build_answers}, llm_models)
     ctx.meta[agents.AGENT] = agent
     ctx.meta[agents.NEW_SYSTEM] = reused is None
     ctx.meta[agents.HERE] = here
-    ctx.meta[agents.NEW_REPO] = any(
-        f.get("type") == "repository"
-        and factory_spec.repo_record(data.get(f.get("id"))).get("url") == "new"
+    new_repos = [
+        record
         for f in factory_spec.fields(spec)
+        if f.get("type") == "repository"
+        and (record := factory_spec.repo_record(data.get(f.get("id")))).get("url")
+        == "new"
+    ]
+    ctx.meta[agents.NEW_REPO] = bool(new_repos)
+    ctx.meta[agents.REPO_ACCOUNT] = next(
+        (r["account"] for r in new_repos if r.get("account")), None
     )
     create_system(ctx, definition, data, not no_launch)
 
@@ -547,6 +562,75 @@ def _check_requires(name: str, spec: dict) -> None:
         raise click.ClickException(
             _needs_platform_intelligence(name, availability.get("reason"))
         )
+
+
+# The account variables an app read its LLM from before the project's LLM gateway.
+_ACCOUNT_LLM = frozenset({"LLM_URL", "LLM_MODEL", "LLM_API_KEY"})
+
+
+def _check_llm_answer(name: str, spec: dict) -> None:
+    """Refuse, before asking anything, a factory whose build keeps the agent's LLM in account variables.
+
+    It is a project's clone of the ml-agent factory from before the LLM gateway pick: its form
+    would save an LLM key in the user's account that agents no longer read.
+    So is a clone of the earlier analytics-semantic factory, whose form asks for the app's LLM address, model and key.
+    """
+    build_spec = spec.get("build") or {}
+    builtin = build_spec.get("builtin")
+    current = None
+    if (
+        builtin == "mlsystem"
+        and (build_spec.get("answers") or {}).get("llm") == "account"
+    ):
+        current = "ml-agent"
+    elif builtin == "analytics-semantic" and any(
+        field.get("type") == "account_env" and field.get("env") in _ACCOUNT_LLM
+        for section in (spec.get("form") or {}).get("sections") or []
+        for field in section.get("fields") or []
+    ):
+        current = "analytics-semantic"
+    if current:
+        raise click.ClickException(
+            f"the factory {name} keeps the agent's LLM key in your account variables, which "
+            f"agents no longer read: clone the current {current} factory, whose form picks a "
+            "model of the project's LLM gateway"
+        )
+
+
+def _llm_models_once(ctx: click.Context):
+    """A loader of the project's LLM gateway models that lists them on its first call only."""
+    listed: dict = {}
+
+    def load() -> dict:
+        if "models" not in listed:
+            listed["models"] = build.llm_models(ctx)
+        return listed["models"]
+
+    return load
+
+
+def _check_llm_picks(form: dict, answers: dict, llm_models) -> None:
+    """Refuse answers whose llm fields pick a model the project cannot call, saying who can change that.
+
+    A field required neither by `required` nor by its `required_when` and left at the project default is not checked:
+    it may be the model of a mode not chosen, and the system reports a default it cannot call when it calls it.
+    """
+    for field in factory_spec.form_fields(form):
+        if field["type"] != "llm":
+            continue
+        pick = factory_spec.value_at(answers, field.get("key") or field["id"])
+        # A missing or malformed answer is reported with the others by answer_problems.
+        if pick is None or factory_spec.llm_pick_problems(
+            pick, field["label"], field.get("sources") or factory_spec.LLM_SOURCES
+        ):
+            continue
+        if pick == {"source": "DEFAULT"} and not factory_spec.is_required(
+            field, form, answers
+        ):
+            continue
+        problem = factory_spec.llm_problem(pick, llm_models())
+        if problem:
+            raise click.ClickException(f"{field['label']}: {problem}")
 
 
 @factory_group.command("launch", context_settings={"ignore_unknown_options": True})
@@ -697,18 +781,107 @@ def _draft_session_exists(agent: str, session: str) -> bool:
 
 
 @factory_group.command("github-token")
-def factory_github_token() -> None:
+@click.option(
+    "--account",
+    default=None,
+    help="The GitHub login the token must authenticate as: the account the Factory showed. With another, nothing is printed.",
+)
+@click.option(
+    "--remote",
+    default=None,
+    help="The git remote a push from this directory goes to, such as origin. Unless git sends this token to every push URL of it, nothing is printed.",
+)
+def factory_github_token(account: str | None, remote: str | None) -> None:
     """Print the GitHub token the user saved in Hopsworks for the cluster's GitHub host, for `gh` (GH_TOKEN).
 
-    The token is the one the Terminal wrote to ~/.git-credentials for exactly that
-    host; nothing is printed, and the exit status is 1, when there is none.
+    In a Hopsworks Terminal it is the token the account holds now, which Hopsworks keeps mounted there.
+    Git over HTTPS is made to push with the same credential, so it acts as the account `gh` acts as;
+    when git would send another, the token is not printed.
+    Elsewhere it is the token ~/.git-credentials holds for exactly that host, and nothing is written.
+    Nothing is printed, and the exit status is 1, when there is none; what holds it back is said on stderr.
+
+    Args:
+        account: The login the token must authenticate as on the host, ignoring case; GitHub is asked. None accepts any.
+        remote: The remote a push from this directory goes to; every push URL of it must be an HTTPS URL on the host that git sends this token to. None checks the host alone.
     """
     from hopsworks.cli import github_host
 
-    token = github_host.credential_for(github_host.host())
-    if not token:
+    host = github_host.host()
+    mounted, credential = github_host.account_credential(host)
+    if not mounted:
+        credential = github_host.stored_credential(host)
+    if not credential:
+        if mounted:
+            # The account holds none now: git must not keep the one it held.
+            with contextlib.suppress(OSError):
+                github_host.sync(host, None)
         raise SystemExit(1)
-    click.echo(token)
+
+    def held(why: str) -> None:
+        click.echo(why, err=True)
+        raise SystemExit(1)
+
+    if account:
+        # The user name the token is saved under does not say whose it is.
+        login = github_host.token_login(host, credential[1])
+        if login is None:
+            held(
+                f"{host} did not say which account the token saved in Hopsworks is for: "
+                "it refused the token, or could not be reached."
+            )
+        if login.lower() != account.lower():
+            held(
+                f"The token here for {host} is {login}'s, not {account}'s. "
+                "A running Terminal follows the account's Git provider within a few minutes; "
+                f"a token saved in Account Settings under the name {account} that is {login}'s stays {login}'s."
+            )
+
+    def look(url: str) -> str:
+        return (
+            "See `git config --show-origin --get-all credential.helper` and "
+            f"`git config --show-origin --get-urlmatch credential.helper {url}`."
+        )
+
+    if mounted:
+        try:
+            follows = github_host.sync(host, credential)
+        except OSError:
+            follows = False
+        if not follows:
+            # gh would act as the account and git push as another user.
+            held(
+                f"git does not use the account's credential for {host} ({credential[0]}): "
+                "another credential helper answers for the host, or ~/.git-credentials could not be written. "
+                + look(f"https://{host}")
+            )
+    if remote:
+        urls = github_host.push_urls(remote)
+        if not urls:
+            held(f"git has no remote named {remote} to push to from this directory.")
+        for url in urls:
+            # A remote URL may carry a password: it is never shown.
+            shown = github_host.redacted(url)
+            if not github_host.on_host(url, host):
+                held(
+                    f"A push to {shown} cannot be checked: it is not an HTTPS URL on {host}, "
+                    "so git does not send it the token saved in Hopsworks, and which account it pushes as is not known."
+                )
+            if github_host.sends_authorization(url):
+                # The header authenticates the push, whatever a helper answers; its value is never shown.
+                held(
+                    f"git sends an Authorization header of its own to {shown} from this directory (http.extraHeader), "
+                    "so the push is not made with the token saved in Hopsworks, and which account it pushes as is not known. "
+                    "See `git config --show-origin --name-only --get-regexp 'http\\..*extraheader'`."
+                )
+            # The whole URL: a user name in it, or a helper for its owner, selects the credential.
+            sent = github_host.git_credential(host, url)
+            if sent is None or sent[1] != credential[1]:
+                held(
+                    f"git does not send the account's credential ({credential[0]}) to {shown} from this directory: "
+                    "the URL names another user, or another credential helper answers for that repository. "
+                    + look(shown)
+                )
+    click.echo(credential[1])
 
 
 def _recorded(slug: str | None) -> Path | None:
@@ -746,7 +919,28 @@ def _read_answers(path: Path) -> dict:
     return answers
 
 
-def _ask(form: dict, start: dict, system: dict | None = None) -> dict:
+def _llm_defaults(form: dict, answers: dict, llm_models) -> dict:
+    """The answers with each llm field they leave out at the pick the Factory page starts it at.
+
+    That is the project default when the project can call it, else the first model of the project's LLM gateway the field offers.
+    A failed listing stops the command for a required field, and leaves a field that is not required at the project default, which is not checked.
+    """
+    for field in factory_spec.form_fields(form):
+        key = field.get("key") or field["id"]
+        if field["type"] != "llm" or factory_spec.value_at(answers, key) is not None:
+            continue
+        sources = field.get("sources") or factory_spec.LLM_SOURCES
+        try:
+            start = factory_spec.llm_start(llm_models(), sources)
+        except click.ClickException:
+            if factory_spec.is_required(field, form, answers):
+                raise
+            start = {"source": "DEFAULT"}
+        _put(answers, key, start)
+    return answers
+
+
+def _ask(form: dict, start: dict, system: dict | None = None, llm_models=None) -> dict:
     """The answers to a form's questions, asked section by section; `start` holds a preset's answers by field id.
 
     The answers are nested at each field's key, as the Hopsworks UI sends them.
@@ -760,11 +954,24 @@ def _ask(form: dict, start: dict, system: dict | None = None) -> dict:
         click.echo(click.style(section["title"], bold=True))
         for field in section.get("fields") or []:
             key = field.get("key") or field["id"]
+            # A required_when is read from the answers so far, a question not yet asked at its default.
+            field = {
+                **field,
+                "required": factory_spec.is_required(field, form, answers),
+            }
             if field["type"] == "account_env":
                 _account_env(field)
                 continue
             if field["type"] == "secrets":
                 value = _secrets(field)
+            elif field["type"] == "llm":
+                value = build.ask_llm(
+                    llm_models(),
+                    start.get(field["id"]),
+                    field["required"],
+                    field["label"],
+                    field.get("sources") or factory_spec.LLM_SOURCES,
+                )
             elif field["type"] == "entry":
                 value, entry = _ask_entry(field, system or {}, start.get(field["id"]))
                 if field.get("fill"):
@@ -1185,12 +1392,16 @@ def _request_change(
         raise click.BadParameter(
             f"no change {change_id!r}; this factory has {known}", param_hint="--change"
         ) from None
+    llm_models = _llm_models_once(ctx)
     answers = (
-        _read_answers(answers_path) if answers_path else _ask(change["form"], {}, doc)
+        _llm_defaults(change["form"], _read_answers(answers_path), llm_models)
+        if answers_path
+        else _ask(change["form"], {}, doc, llm_models=llm_models)
     )
     found = factory_spec.answer_problems(spec, answers, change["form"], doc)
     if found:
         raise click.ClickException("\n  ".join(["invalid answers:", *found]))
+    _check_llm_picks(change["form"], answers, llm_models)
     request = {
         "id": change_id,
         "label": change["label"],

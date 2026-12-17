@@ -45,6 +45,11 @@ if TYPE_CHECKING:
     import pyarrow as pa
     from hsfs.constructor import hudi_feature_group_alias
 
+
+class _CommitFileGone(Exception):
+    """A commit file listed in a Delta log was removed before it was read, as log cleanup does."""
+
+
 # Note: Avoid importing optional Delta dependencies at module import time.
 # They are imported on-demand inside methods to provide friendly errors only
 # when the functionality is used.
@@ -230,12 +235,42 @@ class DeltaEngine:
             pinned_version = getattr(
                 delta_fg_alias, "left_feature_group_end_version", None
             )
+            read_version, later = pinned_version, None
+            # a snapshot read only: an incremental read keeps the bounds it was given
+            if (
+                pinned_version is not None
+                and not delta_fg_alias.left_feature_group_start_timestamp
+            ):
+                read_version, later = self._resolve_pinned_version(
+                    location, pinned_version
+                )
+                delta_options[self.DELTA_QUERY_TIME_TRAVEL_AS_OF_VERSION] = read_version
+                if read_version != pinned_version:
+                    _logger.debug(
+                        "Reading Delta version %s of feature group %s v%s for its recorded version %s: only maintenance was committed in between",
+                        read_version,
+                        self._feature_group.name,
+                        self._feature_group.version,
+                        pinned_version,
+                    )
             try:
                 df = (
                     self._spark_session.read.format(self.DELTA_SPARK_FORMAT)
                     .options(**delta_options)
                     .load(location)
                 )
+                if pinned_version is not None:
+                    self._check_pinned_files(
+                        location,
+                        read_version,
+                        delta_fg_alias.left_feature_group_end_timestamp,
+                        pinned_version=pinned_version,
+                        later=later,
+                    )
+                # inside the handler too: a Spark Connect session reports a version it cannot open only here
+                df.createOrReplaceTempView(delta_fg_alias.alias)
+            except training_snapshot.MissingSnapshotError:
+                raise
             except Exception as e:
                 if pinned_version is not None and self._is_missing_version_error(e):
                     raise training_snapshot._missing(
@@ -244,75 +279,18 @@ class DeltaEngine:
                         delta_fg_alias.left_feature_group_end_timestamp,
                     ) from e
                 raise
-            if pinned_version is not None:
-                self._check_pinned_files(
-                    location,
-                    pinned_version,
-                    delta_fg_alias.left_feature_group_end_timestamp,
-                )
-            df.createOrReplaceTempView(delta_fg_alias.alias)
         else:
             from pyspark.sql.functions import col
 
             # CDC query - remove duplicates for upserts and do not include deleted rows
             # to match behavior of other engines.
-            #
-            # Why retry: Delta's CDF lower-bound check and DeltaTable.history()
-            # both report the commit-file modification time (without in-commit
-            # timestamps enabled), while the startingTimestamp we pass derives
-            # from the backend-recorded commit_time, which is ~200 ms earlier.
-            # A pre-flight comparison against history() therefore cannot reliably
-            # predict whether Delta will accept the startingTimestamp. Instead we
-            # attempt the read with startingTimestamp and, if Delta rejects it
-            # with the "before the earliest version" error, retry from the
-            # earliest commit version (startingVersion).
-            def _do_cdf_read(opts):
-                return (
-                    self._spark_session.read.format(self.DELTA_SPARK_FORMAT)
-                    .options(**opts)
-                    .load(location)
-                    .filter(col("_change_type").isin("update_postimage", "insert"))
-                )
-
-            try:
-                _do_cdf_read(delta_options).createOrReplaceTempView(
-                    delta_fg_alias.alias
-                )
-            except Exception as e:  # noqa: BLE001
-                if "before the earliest version" not in str(e):
-                    raise
-                # Both startingTimestamp and endingTimestamp can carry the same
-                # clock skew: the backend-recorded commit_time is ~200 ms before
-                # Delta's commit-file mtime, so on a freshly-created table both
-                # bounds can fall before Delta's "earliest available version"
-                # threshold. Remove both timestamp bounds and replace them with
-                # version bounds determined from the Delta log.
-                _logger.debug(
-                    f"CDF timestamp bound(s) rejected by Delta ('before the earliest "
-                    f"version'). Retrying with version bounds. Error: {e}"
-                )
-                earliest = self._get_delta_earliest_commit(location)
-                retry_opts = {
-                    k: v
-                    for k, v in delta_options.items()
-                    if k not in ("startingTimestamp", "endingTimestamp")
-                }
-                retry_opts["startingVersion"] = (
-                    earliest[0] if earliest is not None else 0
-                )
-                end_ts = delta_fg_alias.left_feature_group_end_timestamp
-                if end_ts is not None:
-                    if earliest is not None and end_ts <= earliest[1]:
-                        # End bound is also at/before the earliest commit — pin
-                        # the read to exactly the earliest version so CDF returns
-                        # the single commit that covers the monitoring window.
-                        retry_opts["endingVersion"] = earliest[0]
-                    else:
-                        # End bound is a genuine later timestamp; keep it as-is.
-                        retry_opts["endingTimestamp"] = (
-                            util._get_delta_datestr_from_timestamp(end_ts)
-                        )
-                _do_cdf_read(retry_opts).createOrReplaceTempView(delta_fg_alias.alias)
+            (
+                self._spark_session.read.format(self.DELTA_SPARK_FORMAT)
+                .options(**delta_options)
+                .load(location)
+                .filter(col("_change_type").isin("update_postimage", "insert"))
+                .createOrReplaceTempView(delta_fg_alias.alias)
+            )
 
     def _setup_delta_read_opts(
         self,
@@ -321,6 +299,23 @@ class DeltaEngine:
         read_options: dict[str, Any] | None = None,
     ):
         delta_options = {}
+        # delta read options do not have the "delta." prefix
+        user_options = {
+            (
+                key[len(self.DELTA_DOT_PREFIX) :]
+                if isinstance(key, str)
+                and key.lower().startswith(self.DELTA_DOT_PREFIX)
+                else key
+            ): value
+            for key, value in (read_options or {}).items()
+        }
+        # Spark option names are case-insensitive
+        user_names = {str(name).lower() for name in user_options}
+        user_bounds = [
+            bound
+            for bound in self._DELTA_CDF_BOUND_OPTIONS
+            if user_names & {option.lower() for option in bound}
+        ]
         pinned_version = getattr(delta_fg_alias, "left_feature_group_end_version", None)
         if (
             pinned_version is not None
@@ -346,30 +341,10 @@ class DeltaEngine:
             # Snapshot query with end time: the version is resolved from the Delta log instead of passing timestampAsOf.
             # The clocks involved: _delta_version_at.
             end_ts = delta_fg_alias.left_feature_group_end_timestamp
-            version = self._delta_version_at(location, end_ts) if location else None
-            commits = None
-            if version is None and location:
-                commits = self._get_delta_commits(location)
+            version = (
+                self._delta_resolve_version(location, end_ts) if location else None
+            )
             if version is not None:
-                delta_options = {
-                    self.DELTA_QUERY_TIME_TRAVEL_AS_OF_VERSION: version,
-                }
-            elif commits:
-                # Highest version committed at or before end_ts.
-                # commitInfo timestamps are not guaranteed monotonic in version
-                # (concurrent writers / commit retries), so stop at the first
-                # commit past end_ts rather than letting a later out-of-order
-                # commit select too high a version.
-                # When end_ts predates every commit the earliest version is
-                # pinned; if the window genuinely ended before the first commit
-                # this reads post-window data instead of returning empty
-                # (indistinguishable here from clock skew, and mirrors the
-                # Iceberg earliest-snapshot fallback).
-                version = commits[0][0]
-                for commit_version, commit_ts in commits:
-                    if commit_ts > end_ts:
-                        break
-                    version = commit_version
                 delta_options = {
                     self.DELTA_QUERY_TIME_TRAVEL_AS_OF_VERSION: version,
                 }
@@ -379,27 +354,45 @@ class DeltaEngine:
                     self.DELTA_QUERY_TIME_TRAVEL_AS_OF_INSTANT: _delta_commit_end_time,
                 }
         elif delta_fg_alias.left_feature_group_start_timestamp is not None:
-            # change data feed query with start and optional end time
-            _delta_commit_start_time = util._get_delta_datestr_from_timestamp(
-                delta_fg_alias.left_feature_group_start_timestamp,
+            # Change data feed query with start and optional end time.
+            # The bounds are resolved to versions for the same clock reason as the snapshot query: a timestamp equal to a delta-rs commit's recorded time resolves to the version before it.
+            start_ts = delta_fg_alias.left_feature_group_start_timestamp
+            end_ts = delta_fg_alias.left_feature_group_end_timestamp
+            start_version = (
+                self._delta_starting_version(location, start_ts) if location else None
             )
-            delta_options = {
-                "readChangeFeed": "true",
-                "startingTimestamp": _delta_commit_start_time,
-            }
-            if delta_fg_alias.left_feature_group_end_timestamp is not None:
-                _delta_commit_end_time = util._get_delta_datestr_from_timestamp(
-                    delta_fg_alias.left_feature_group_end_timestamp,
+            # the backend sends the end commit's table version when it recorded one
+            end_version = pinned_version
+            if end_version is None and end_ts is not None and location:
+                end_version = self._delta_resolve_version(location, end_ts)
+            if (
+                start_version is not None
+                and end_version is not None
+                and start_version > end_version
+                and self._DELTA_CDF_BOUND_OPTIONS[1] not in user_bounds
+            ):
+                # The backend rejects a window without commits, so the start resolves past the end only when the two clocks disagree on where it falls: a Spark commit's commitInfo timestamp can precede the start while its file time, the time recorded for it, follows it.
+                # Delta rejects a start version past the end version; the end commit alone is the nearest range it accepts.
+                start_version = end_version
+            delta_options = {"readChangeFeed": "true"}
+            if start_version is not None:
+                delta_options["startingVersion"] = start_version
+            else:
+                delta_options["startingTimestamp"] = (
+                    util._get_delta_datestr_from_timestamp(start_ts)
                 )
-                delta_options["endingTimestamp"] = _delta_commit_end_time
+            if end_version is not None:
+                delta_options["endingVersion"] = end_version
+            elif end_ts is not None:
+                delta_options["endingTimestamp"] = (
+                    util._get_delta_datestr_from_timestamp(end_ts)
+                )
 
-        if read_options:
-            for key in read_options:
-                if isinstance(key, str) and key.startswith(self.DELTA_DOT_PREFIX):
-                    # delta read options do not have the "delta." prefix
-                    delta_options[key[len(self.DELTA_DOT_PREFIX) :]] = read_options[key]
-                else:
-                    delta_options[key] = read_options[key]
+        # A bound the user sets replaces ours in either form, since Delta rejects a version and a timestamp for the same bound.
+        for bound in user_bounds:
+            for option in bound:
+                delta_options.pop(option, None)
+        delta_options.update(user_options)
 
         _logger.debug(
             f"Delta read options for feature group {self._feature_group.name} v{self._feature_group.version}: {delta_options}"
@@ -418,6 +411,11 @@ class DeltaEngine:
         "endingTimestamp",
     }
 
+    _DELTA_CDF_BOUND_OPTIONS = (
+        ("startingVersion", "startingTimestamp"),
+        ("endingVersion", "endingTimestamp"),
+    )
+
     @staticmethod
     def _is_missing_version_error(error: Exception) -> bool:
         """Whether Delta refused a time travel because the version's log is gone."""
@@ -428,29 +426,34 @@ class DeltaEngine:
             or ("time travel" in text.lower() and "version" in text.lower())
         )
 
-    def _check_pinned_files(self, location: str, version: int, commit_time: int | None):
-        """Fail now, with the missing-snapshot error, when a vacuum removed files the pinned version reads.
+    def _check_pinned_files(
+        self,
+        location: str,
+        version: int,
+        commit_time: int | None,
+        pinned_version: int | None = None,
+        later: list[int] | None = None,
+    ):
+        """Fail now, with the missing-snapshot error, when a vacuum removed files of `version`, the version a read opens.
 
         A vacuum leaves the log alone and shows up only when its files are read, deep inside a later Spark job, and not every vacuum is recorded in the log either.
-        A vacuum deletes only files that the latest version no longer reads, so a file of the pinned version can be gone only if a later commit removed it.
-        The check therefore reads the commits after the pinned version and lists only the directories of the files they removed and did not add back.
-        A pinned version that is still the latest is not checked.
+        A vacuum deletes only files that the latest version no longer reads, so a file of `version` can be gone only if a later commit removed it.
+        The check therefore reads the commits after `version` and lists only the directories of the files they removed and did not add back.
+        A version that is still the latest is not checked.
+        The error names `pinned_version`, the version the training dataset recorded, when `version` is read in its place.
+        `later` is a listing `_versions_after` already made, of `version` or of one before it.
         """
         jvm = getattr(self._spark_session, "_jvm", None)
         jsc = getattr(self._spark_session, "_jsc", None)
         if jvm is None or jsc is None:
             return
-        conf = jsc.hadoopConfiguration()
-        log_dir = location.rstrip("/") + "/_delta_log"
-        log_path = jvm.org.apache.hadoop.fs.Path(log_dir)
-        later = sorted(
-            int(match.group(1))
-            for status in log_path.getFileSystem(conf).listStatus(log_path)
-            if (match := self._DELTA_COMMIT_FILE.match(status.getPath().getName()))
-            and int(match.group(1)) > version
-        )
+        if later is None:
+            later = self._versions_after(location, version)
+        later = [v for v in later if v > version]
         if not later:
             return
+        conf = jsc.hadoopConfiguration()
+        log_dir = location.rstrip("/") + "/_delta_log"
         by_directory = {}
         for file in self._files_removed_after(location, log_dir, later):
             path = jvm.org.apache.hadoop.fs.Path(file)
@@ -467,8 +470,194 @@ class DeltaEngine:
             )
             if not names <= present:
                 raise training_snapshot._missing(
-                    self._feature_group, version, commit_time
+                    self._feature_group,
+                    version if pinned_version is None else pinned_version,
+                    commit_time,
                 )
+
+    def _versions_after(self, location: str, version: int) -> list[int]:
+        """The versions after `version` that have a commit file in the log, ascending.
+
+        Empty for a table that is not there, which is the reader's error to report.
+        """
+        log_dir = location.rstrip("/") + "/_delta_log"
+        jvm = getattr(self._spark_session, "_jvm", None)
+        jsc = getattr(self._spark_session, "_jsc", None)
+        if jvm is None or jsc is None:
+            names = self._log_file_names(log_dir)
+        else:
+            log_path = jvm.org.apache.hadoop.fs.Path(log_dir)
+            fs = log_path.getFileSystem(jsc.hadoopConfiguration())
+            if not fs.exists(log_path):
+                return []
+            names = [status.getPath().getName() for status in fs.listStatus(log_path)]
+        return sorted(
+            int(match.group(1))
+            for name in names
+            if (match := self._DELTA_COMMIT_FILE.match(name))
+            and int(match.group(1)) > version
+        )
+
+    def _log_file_names(self, log_dir: str) -> list[str]:
+        """The names of the JSON files in `log_dir`, listed by Spark itself for a session without a JVM, as on Spark Connect.
+
+        Empty when the directory is not there; any other failure to list it is raised.
+        """
+        from pyspark.errors import AnalysisException  # noqa: PLC0415
+
+        try:
+            rows = (
+                self._spark_session.read.format("binaryFile")
+                .option("pathGlobFilter", "*.json")
+                .load(log_dir)
+                .select("path")
+                .collect()
+            )
+        except AnalysisException as e:
+            if not self._is_path_not_found(e):
+                raise
+            return []
+        return [row.path.rsplit("/", 1)[-1] for row in rows]
+
+    @staticmethod
+    def _is_path_not_found(error: Exception) -> bool:
+        """Whether Spark failed because a path it was given is not there, by the error's condition and not its text."""
+        # getCondition from Spark 4, getErrorClass before it
+        condition = getattr(error, "getCondition", None) or getattr(
+            error, "getErrorClass", None
+        )
+        return condition is not None and condition() == "PATH_NOT_FOUND"
+
+    def _resolve_pinned_version(
+        self, location: str, version: int
+    ) -> tuple[int, list[int]]:
+        """The version to read for a pinned `version`, and the listing of the log after `version` it was resolved against.
+
+        Log cleanup can remove a listed commit file before it is read: the log is then listed once more, and if that happens again the pinned version itself is read.
+        """
+        for _ in range(2):
+            later = self._versions_after(location, version)
+            try:
+                return self._equivalent_version(location, version, later), later
+            except _CommitFileGone:
+                continue
+        return version, self._versions_after(location, version)
+
+    # commit files read at a time while following the commits after a pinned version
+    _DELTA_EQUIVALENT_BATCH = 32
+    # The most commits followed after a pinned version, as in flyingduck's snapshot.MAX_FOLLOWED_COMMITS.
+    # A feature group that is not written to gets a commit from a compaction that rewrote files and from a vacuum that deleted some, a handful in all.
+    _DELTA_EQUIVALENT_MAX = 256
+
+    def _equivalent_version(
+        self, location: str, version: int, later: list[int] | None = None
+    ) -> int:
+        """The newest version that holds the same rows as `version`.
+
+        A compaction and a vacuum register no feature group commit, so the version a training dataset recorded can precede them, and the vacuum then deletes its files although the table still holds its rows.
+        The commits right after `version` are followed for as long as they change no rows, and the last one is returned: `version` itself when the next commit changes data or its file is gone.
+        The commit file of `version` is not read, so this also holds when log cleanup removed it.
+        `later` is the listing `_versions_after` made of `version`, read here when not given.
+
+        Raises:
+            _CommitFileGone: A commit file in `later` is not there any more.
+        """
+        if later is None:
+            later = self._versions_after(location, version)
+        following = [
+            candidate
+            for i, candidate in enumerate(later[: self._DELTA_EQUIVALENT_MAX])
+            if candidate == version + 1 + i
+        ]
+        log_dir = location.rstrip("/") + "/_delta_log"
+        for start in range(0, len(following), self._DELTA_EQUIVALENT_BATCH):
+            batch = following[start : start + self._DELTA_EQUIVALENT_BATCH]
+            preserving = self._data_preserving_versions(log_dir, batch)
+            for candidate in batch:
+                if candidate not in preserving:
+                    return version
+                version = candidate
+        return version
+
+    def _data_preserving_versions(self, log_dir: str, versions: list[int]) -> set[int]:
+        """The commits among `versions` that leave the table's rows as they were.
+
+        Every line of such a commit holds one action: a commitInfo, a transaction identifier, domain metadata, or a file action with `dataChange` false, which the Delta protocol reserves for files rewritten without changing data.
+        OPTIMIZE writes those, and a logged VACUUM writes only a commitInfo.
+        Any other action, a schema or protocol change and one this reader does not know included, makes the commit one that may change what a read returns.
+        So does a file action with a deletion vector, since not every writer applies the vector when it rewrites the file, and a line that is not one well-formed action.
+        Keep the rule in step with `snapshot._preserves_data` in flyingduck.
+
+        Raises:
+            _CommitFileGone: One of the commit files is not there any more.
+        """
+        from pyspark.errors import AnalysisException  # noqa: PLC0415
+        from pyspark.sql import functions as F  # noqa: PLC0415
+        from pyspark.sql import types as T  # noqa: PLC0415
+
+        # an object reads as a map and anything else as null, whatever the object holds
+        body = T.MapType(T.StringType(), T.StringType())
+        file_action = T.StructType(
+            [
+                T.StructField("dataChange", T.BooleanType()),
+                # as text: only whether it is there matters
+                T.StructField("deletionVector", T.StringType()),
+            ]
+        )
+        action = F.from_json(
+            "value",
+            T.StructType(
+                [
+                    T.StructField("commitInfo", body),
+                    T.StructField("txn", body),
+                    T.StructField("domainMetadata", body),
+                    T.StructField("add", file_action),
+                    T.StructField("remove", file_action),
+                ]
+            ),
+        )
+
+        def _rewrites(kind):
+            return (
+                action[kind].isNotNull()
+                & (action[kind]["dataChange"] == F.lit(False))
+                & action[kind]["deletionVector"].isNull()
+            )
+
+        # The typed read above ignores what it has no field for, so the line's own names say whether it holds one action and which.
+        names = F.map_keys(F.from_json("value", body))
+        # null for an empty object, where indexing would raise under ANSI SQL
+        kind = F.get(names, F.lit(0))
+        preserving = F.coalesce(
+            (F.size(names) == 1)
+            & F.when(kind == "commitInfo", action["commitInfo"].isNotNull())
+            .when(kind == "txn", action["txn"].isNotNull())
+            .when(kind == "domainMetadata", action["domainMetadata"].isNotNull())
+            .when(kind == "add", _rewrites("add"))
+            .when(kind == "remove", _rewrites("remove"))
+            .otherwise(F.lit(False)),
+            F.lit(False),
+        )
+        try:
+            rows = (
+                self._spark_session.read.text(
+                    [f"{log_dir}/{v:020d}.json" for v in versions]
+                )
+                .where(F.trim("value") != "")
+                .groupBy(F.input_file_name().alias("file"))
+                .agg(F.min(preserving.cast("int")).alias("preserving"))
+                .collect()
+            )
+        except AnalysisException as e:
+            if not self._is_path_not_found(e):
+                raise
+            raise _CommitFileGone from e
+        return {
+            int(match.group(1))
+            for row in rows
+            if row.preserving == 1
+            and (match := self._DELTA_COMMIT_FILE.match(row.file.rsplit("/", 1)[-1]))
+        }
 
     def _files_removed_after(
         self, location: str, log_dir: str, versions: list[int]
@@ -523,6 +712,7 @@ class DeltaEngine:
         A version whose commitInfo timestamp or commit file time equals `end_ts` is returned, so either recorded time of a version resolves to that version.
         Statistics runs resolve the latest commit, so the answer is almost always in the newest commit file.
         The log directory is listed once and the commit files are read one at a time from the newest, at most `_DELTA_LOG_TAIL_MAX_VERSIONS` of them.
+        A commit file written more than `_DELTA_CLOCK_SKEW_MS` after `end_ts` is stamped after it too and is not read, so a bound far back in the log reads only the commits around it.
         Reading every commit file with a Spark job, as `_get_delta_commits` does, grows with the age of the table.
         On a log whose commitInfo timestamps are not monotonic (writers with skewed clocks), a newer version can be stamped before an older one.
         The walk therefore goes on past the newest version stamped before `end_ts`, down to versions stamped `_DELTA_CLOCK_SKEW_MS` before it, looking for the one recorded at `end_ts`.
@@ -547,9 +737,16 @@ class DeltaEngine:
                 for status in fs.listStatus(log_path)
                 if (match := self._DELTA_COMMIT_FILE.match(status.getPath().getName()))
             }
-            versions = sorted(file_times, reverse=True)
-            if not versions:
+            if not file_times:
                 return None
+            versions = sorted(
+                (
+                    version
+                    for version, file_time in file_times.items()
+                    if file_time <= end_ts + self._DELTA_CLOCK_SKEW_MS
+                ),
+                reverse=True,
+            )
             before = None
             for version in versions[: self._DELTA_LOG_TAIL_MAX_VERSIONS]:
                 commit_ts = self._delta_commit_timestamp(jvm, fs, log_path, version)
@@ -565,7 +762,7 @@ class DeltaEngine:
                 return before
             if len(versions) > self._DELTA_LOG_TAIL_MAX_VERSIONS:
                 return None
-            return versions[-1]
+            return min(file_times)
         except Exception as e:
             _logger.debug("Could not read the Delta log tail at %s: %s", location, e)
             return None
@@ -675,14 +872,72 @@ class DeltaEngine:
             _logger.debug(f"Could not read Delta log at {location}: {e}")
             return None
 
-    def _get_delta_earliest_commit(self, location: str):
-        """Get earliest commit from the Delta log.
+    def _delta_scan_commit_at(
+        self, location: str, ts: int
+    ) -> tuple[int, int, bool] | None:
+        """The (version, commitInfo timestamp, whether it is the latest version) of the highest version committed at or before `ts`, from the full scan, or None when the log cannot be read.
 
-        Return (version, timestamp_ms) of the earliest commit in the Delta
-        log at `location`, or None if the history cannot be read.
+        commitInfo timestamps are not guaranteed monotonic in version (concurrent writers, commit retries), so the scan stops at the first commit past `ts` rather than letting a later out-of-order commit select too high a version.
+        When `ts` predates every commit the earliest commit is returned, as `_delta_version_at` does, so its timestamp is after `ts`.
+        If a window genuinely ended before the first commit this reads post-window data instead of returning empty, indistinguishable here from clock skew, like the Iceberg earliest-snapshot fallback.
         """
         commits = self._get_delta_commits(location)
-        return commits[0] if commits else None
+        if not commits:
+            return None
+        found = commits[0]
+        for commit in commits:
+            if commit[1] > ts:
+                break
+            found = commit
+        return (*found, found is commits[-1])
+
+    def _delta_resolve_version(self, location: str, ts: int) -> int | None:
+        """The Delta version `_delta_version_at` resolves for `ts`, from the full scan when the log tail cannot answer, or None when the log cannot be read."""
+        version = self._delta_version_at(location, ts)
+        if version is not None:
+            return version
+        commit = self._delta_scan_commit_at(location, ts)
+        return commit[0] if commit is not None else None
+
+    def _delta_starting_version(self, location: str, start_ts: int) -> int | None:
+        """The first Delta version committed after `start_ts`, or None when the log cannot be read.
+
+        The start of a change read is exclusive, as the backend counts the commits in a window (`committedOn > start`), so a version recorded at `start_ts` is left out.
+        A version is placed before or after `start_ts` by its commitInfo timestamp, the time the backend records for a delta-rs commit.
+        A start at or after the latest version's commitInfo timestamp returns the latest version, since Delta rejects a starting version past it.
+        """
+        commit = None
+        version = self._delta_version_at(location, start_ts)
+        if version is not None:
+            # _delta_version_at only answers when the session has a JVM
+            try:
+                jvm = self._spark_session._jvm
+                log_path = jvm.org.apache.hadoop.fs.Path(
+                    location.rstrip("/") + "/_delta_log"
+                )
+                fs = log_path.getFileSystem(
+                    self._spark_session._jsc.hadoopConfiguration()
+                )
+                timestamp = self._delta_commit_timestamp(jvm, fs, log_path, version)
+                if timestamp is not None:
+                    is_latest = not fs.exists(
+                        jvm.org.apache.hadoop.fs.Path(
+                            log_path, f"{version + 1:020d}.json"
+                        )
+                    )
+                    commit = (version, timestamp, is_latest)
+            except Exception as e:
+                _logger.debug(
+                    "Could not read Delta commit %s at %s: %s", version, location, e
+                )
+        if commit is None:
+            commit = self._delta_scan_commit_at(location, start_ts)
+        if commit is None:
+            return None
+        version, timestamp, is_latest = commit
+        # Only the earliest version, for a start before every commit, is stamped after the start.
+        # The backend rejects a start without a commit after it, so a start past the latest version's commitInfo timestamp means the clocks disagree, as for a start past the end.
+        return version if timestamp > start_ts or is_latest else version + 1
 
     def _delta_rs_table(self):
         """The table opened with delta-rs, or None when no commit has created it."""
@@ -1276,6 +1531,7 @@ class DeltaEngine:
             _logger.debug(
                 f"Delta table found at {location}. Proceeding with merge operation."
             )
+            dataset = self._match_table_timestamp_zones(dataset, fg_source_table)
         except TableNotFoundError:
             _logger.debug(
                 f"Delta table not found at {location}. A new Delta table will be created."
@@ -1386,6 +1642,116 @@ class DeltaEngine:
         return self._get_last_commit_metadata(
             self._spark_session, location, storage_options=storage_options
         )
+
+    @staticmethod
+    def _match_table_timestamp_zones(dataset, delta_table):
+        """Give the dataset's timestamps the time zone of the table's, at any depth.
+
+        `_prepare_df_for_delta` leaves every timestamp in UTC without a time zone.
+        A table whose timestamps carry a time zone, as Spark and Hopsworks create them, does not declare the `timestampNtz` table feature, and delta-rs then refuses an append or an overwrite of zone-less timestamps.
+        That holds for a timestamp inside a struct, a list or a map as well as for a top-level one.
+        A merge casts its source to the table schema itself, so it never hit this.
+        The values are already UTC, so only the type changes.
+        """
+        try:
+            import pyarrow as pa
+        except ImportError:
+            return dataset
+        if not isinstance(dataset, pa.Table) or not any(
+            DeltaEngine._has_zone_less_timestamp(pa, field.type)
+            for field in dataset.schema
+        ):
+            return dataset
+
+        delta_schema = delta_table.schema()
+        table_schema = pa.schema(
+            delta_schema.to_arrow()
+            if hasattr(delta_schema, "to_arrow")
+            else delta_schema.to_pyarrow()
+        )
+        columns = []
+        changed = False
+        for field, column in zip(dataset.schema, dataset.columns, strict=True):
+            index = table_schema.get_field_index(field.name)
+            if index >= 0:
+                zoned = DeltaEngine._zoned_like(
+                    pa, field.type, table_schema.field(index).type
+                )
+                if zoned != field.type:
+                    column = column.cast(zoned)
+                    changed = True
+            columns.append(column)
+        if not changed:
+            return dataset
+        return pa.Table.from_arrays(columns, names=dataset.column_names)
+
+    @staticmethod
+    def _has_zone_less_timestamp(pa, data_type) -> bool:
+        """Whether a zone-less timestamp sits anywhere in the type, nested ones included."""
+        if pa.types.is_timestamp(data_type):
+            return data_type.tz is None
+        if pa.types.is_struct(data_type):
+            return any(
+                DeltaEngine._has_zone_less_timestamp(pa, data_type.field(i).type)
+                for i in range(data_type.num_fields)
+            )
+        if pa.types.is_map(data_type):
+            return DeltaEngine._has_zone_less_timestamp(
+                pa, data_type.key_type
+            ) or DeltaEngine._has_zone_less_timestamp(pa, data_type.item_type)
+        if pa.types.is_list(data_type) or pa.types.is_large_list(data_type):
+            return DeltaEngine._has_zone_less_timestamp(pa, data_type.value_type)
+        return False
+
+    @staticmethod
+    def _zoned_like(pa, data_type, table_type):
+        """The data type with each zone-less timestamp given the zone of the table's timestamp at the same place.
+
+        Struct fields are matched by name; a field the table does not have keeps its type.
+        """
+        if pa.types.is_timestamp(data_type):
+            if (
+                data_type.tz is None
+                and pa.types.is_timestamp(table_type)
+                and table_type.tz is not None
+            ):
+                return pa.timestamp(data_type.unit, tz=table_type.tz)
+            return data_type
+        if pa.types.is_struct(data_type) and pa.types.is_struct(table_type):
+            fields = []
+            for i in range(data_type.num_fields):
+                field = data_type.field(i)
+                index = table_type.get_field_index(field.name)
+                if index >= 0:
+                    field = field.with_type(
+                        DeltaEngine._zoned_like(
+                            pa, field.type, table_type.field(index).type
+                        )
+                    )
+                fields.append(field)
+            return pa.struct(fields)
+        if pa.types.is_map(data_type) and pa.types.is_map(table_type):
+            return pa.map_(
+                data_type.key_field.with_type(
+                    DeltaEngine._zoned_like(pa, data_type.key_type, table_type.key_type)
+                ),
+                data_type.item_field.with_type(
+                    DeltaEngine._zoned_like(
+                        pa, data_type.item_type, table_type.item_type
+                    )
+                ),
+                keys_sorted=data_type.keys_sorted,
+            )
+        if (pa.types.is_list(data_type) or pa.types.is_large_list(data_type)) and (
+            pa.types.is_list(table_type) or pa.types.is_large_list(table_type)
+        ):
+            value_field = data_type.value_field.with_type(
+                DeltaEngine._zoned_like(pa, data_type.value_type, table_type.value_type)
+            )
+            if pa.types.is_large_list(data_type):
+                return pa.large_list(value_field)
+            return pa.list_(value_field)
+        return data_type
 
     @staticmethod
     def _prepare_df_for_delta(df, timestamp_precision="us"):

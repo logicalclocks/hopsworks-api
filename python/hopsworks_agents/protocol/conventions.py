@@ -125,6 +125,18 @@ MESSAGE_ID = "hopsworks.message_id"
 DEPLOYMENT_ID = "hopsworks.deployment_id"
 FRAMEWORK = "hopsworks.framework"
 
+# How a semantic layer query was answered, on a span of its own for each query a
+# tool runs: the SQL behind a number, the build of the definitions that produced
+# it, and whether the rows were computed, cached or read from an export.
+SEMANTIC_QUERY_SPAN = "semantic_layer.query"
+SEMANTIC_PROJECT = "hopsworks.semantic.project"
+SEMANTIC_SQL = "hopsworks.semantic.sql"
+SEMANTIC_BUILD_ID = "hopsworks.semantic.build_id"
+SEMANTIC_STALE = "hopsworks.semantic.stale"
+SEMANTIC_TRUNCATED = "hopsworks.semantic.truncated"
+SEMANTIC_CACHE = "hopsworks.semantic.cache"
+SEMANTIC_SERVED_FROM = "hopsworks.semantic.served_from"
+
 # Who the turn ran as and what the client sent with it, stamped when the turn
 # closes. A task promoted from this trace replays both: a turn that read one
 # person's memory, or depended on what the client said about them, is not the
@@ -143,7 +155,7 @@ MAX_REQUEST_CONTEXT_CHARS = 16_000
 #
 # Written on the turn's root AGENT span, which is not an LLM call. Under the
 # GenAI keys every reader that counts tokens -- the sidecar's windowed metrics,
-# the trace's own total, the eval featurizer -- counted the turn once as itself
+# the trace's own total, the evaluation runner -- counted the turn once as itself
 # and again as each model call inside it, so tokens and cost doubled for every
 # framework that emits real LLM spans, and the metrics grew a model called
 # "unknown" whose latency was the whole turn. These keys say "the agent's own

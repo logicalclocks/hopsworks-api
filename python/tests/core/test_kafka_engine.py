@@ -31,6 +31,15 @@ if constants.HAS_CONFLUENT_KAFKA:
     from confluent_kafka.admin import PartitionMetadata, TopicMetadata
 
 
+@pytest.fixture
+def _restore_avro_flags():
+    """Put back the avro flags a test changes and the kafka_engine it reloads with them."""
+    saved = constants.HAS_AVRO, constants.HAS_FAST_AVRO
+    yield
+    constants.HAS_AVRO, constants.HAS_FAST_AVRO = saved
+    importlib.reload(kafka_engine)
+
+
 class TestKafkaEngine:
     def test_kafka_produce(self, mocker):
         # Arrange
@@ -90,6 +99,7 @@ class TestKafkaEngine:
         assert len(result) == 2
         assert result == {"one": b"1", "two": b"2"}
 
+    @pytest.mark.usefixtures("_restore_avro_flags")
     def test_get_encoder_func(self, mocker):
         # Arrange
         mock_json_loads = mocker.patch("json.loads")
@@ -112,6 +122,7 @@ class TestKafkaEngine:
         assert mock_json_loads.call_count == 0
         assert mock_avro_schema_parse.call_count == 1
 
+    @pytest.mark.usefixtures("_restore_avro_flags")
     def test_get_encoder_func_fast(self, mocker):
         # Arrange
         mock_avro_schema_parse = mocker.patch("avro.schema.parse")

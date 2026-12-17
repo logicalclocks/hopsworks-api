@@ -21,27 +21,37 @@ LABELS = {"claude": "Claude Code", "copilot": "GitHub Copilot"}
 AGENT = "hops.agent"
 HERE = "hops.here"
 NEW_REPO = "hops.new_repo"
+# The GitHub account the Factory showed the user who asked for the new repository, when it said.
+REPO_ACCOUNT = "hops.repo_account"
 # Set on a create whose slug names no recorded system: only such a system takes the agent the create names.
 NEW_SYSTEM = "hops.new_system"
 # Set once a launch handed the build lease to an agent in another tmux window.
 HANDED = "hops.handed"
 
+# A Hopsworks Terminal sets this variable for its own proxy; only its presence is read.
+_TERMINAL = "TERMINAL_SHARED_SECRET"
+# The time a build's Terminal session has left when the build starts: above the longest factory's estimate.
+BUILD_HOURS = 4
 
-def with_repo_go_ahead(request: str, slug: str) -> str:
+
+def with_repo_go_ahead(request: str, slug: str, account: str | None = None) -> str:
     """`request` with the user's go-ahead for the new GitHub repository the create form asked for.
 
     Claude Code's auto mode holds `gh repo create` under the user's account
     until the user confirms it; the form's answer is that confirmation.
+    It names the account the form showed, so the build creates the repository under no other.
 
     Args:
         request: The build command.
         slug: The new system's slug.
+        account: The GitHub account the Factory showed the user, when it said.
 
     Returns:
         The request.
     """
+    mine = f"my GitHub account {account}" if account else "my GitHub account"
     return (
-        f"{request} I confirm: create this system's new private GitHub repository under my GitHub account, "
+        f"{request} I confirm: create this system's new private GitHub repository under {mine}, "
         f"hops-{slug}, or the next free name the repository contract gives when that is taken."
     )
 
@@ -272,6 +282,40 @@ def record(target: Path, agent: str) -> None:
     )
 
 
+def keep_terminal() -> None:
+    """Give the Terminal session this process runs in at least `BUILD_HOURS` before it ends.
+
+    Hopsworks stops a Terminal when its session expires, whatever runs in it, and
+    a build's agent with it.
+    Best effort: outside a Terminal, with no session, or when Hopsworks refuses
+    the extension, the session is left as it is and the build starts anyway.
+    """
+    if not os.environ.get(_TERMINAL):
+        return
+    from hopsworks.cli import session, terminal_api
+
+    try:
+        project = session.get_project(click.get_current_context())
+        left = (terminal_api.get_session(project.id) or {}).get(
+            "minutesUntilExpiration"
+        )
+        if left is None or left >= BUILD_HOURS * 60:
+            return
+        hours = -(-(BUILD_HOURS * 60 - left) // 60)
+        extended = terminal_api.extend_session(project.id, int(hours))
+    except Exception as failure:  # noqa: BLE001 - the build starts whatever the session's state
+        click.echo(
+            f"Could not give the Terminal session more time ({failure}); "
+            "`hops session extend` does it, before the session ends and the build with it.",
+            err=True,
+        )
+        return
+    now = (extended or {}).get("minutesUntilExpiration")
+    click.echo(
+        f"The Terminal session had {left} minutes left; extended to {now} so the build can finish."
+    )
+
+
 def start(
     directory: Path,
     agent: str,
@@ -285,7 +329,8 @@ def start(
     With `lease`, the system's build lease is taken first and handed to the
     agent; a lease another builder holds refuses before anything starts. The
     lease is given back when the agent exits, or at once when it cannot be
-    started. In this process the agent runs as a child and this process exits
+    started. A build in a Terminal also gets its session extended
+    (`keep_terminal`). In this process the agent runs as a child and this process exits
     with its status; a new tmux window runs `hops factory launch`, which does the
     same there.
 
@@ -306,6 +351,8 @@ def start(
     command = argv(agent, request)
     ready(agent, command[0])
     held = system_doc.acquire(directory) if lease else None
+    if lease:
+        keep_terminal()
     try:
         if not here and os.environ.get("TMUX") and shutil.which("tmux"):
             _open_window(directory, agent, command, request, held, window)

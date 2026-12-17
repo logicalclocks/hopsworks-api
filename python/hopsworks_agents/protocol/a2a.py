@@ -77,6 +77,7 @@ from starlette.routing import Mount
 
 from . import a2a_delegations as _delegations
 from . import a2a_store as _store
+from . import metrics as request_metrics
 from .a2a_artifacts import (
     ARTIFACTS_PATH,
     _read_spilled,
@@ -110,7 +111,7 @@ from .scope import _principal, _principal_of
 
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable
 
     from a2a.server.events import EventQueue
 
@@ -417,6 +418,48 @@ class _BoundedTaskStore(TaskStore):
                 await self._on_drop(dropped)
 
 
+class _TimedRequestHandler(DefaultRequestHandlerV2):
+    """The request handler, counting every message into the agent's request metrics.
+
+    Here rather than at the HTTP routes because this is the one place every binding passes: on the JSON-RPC route a message and a task read share a path, and gRPC is another server altogether.
+    A message that arrived over HTTP is marked for the request's own timer, which stops when the reply has been sent; one that arrived another way is timed here, to its reply or to the end of its stream.
+    Reading, cancelling or subscribing to a task is not a turn, and neither is running a lost task again: its caller sent one message, which the replica that lost it counted.
+    """
+
+    def __init__(self, model_name: str, **kwargs: Any):
+        super().__init__(**kwargs)
+        self._model_name = model_name
+
+    @staticmethod
+    def _timed_here(context: ServerCallContext) -> bool:
+        if RETRY_STATE_KEY in (context.state or {}):
+            return False
+        return not request_metrics._mark_turn()
+
+    async def on_message_send(self, params: Any, context: ServerCallContext) -> Any:
+        if not self._timed_here(context):
+            return await super().on_message_send(params, context)
+        started = time.perf_counter()
+        try:
+            return await super().on_message_send(params, context)
+        finally:
+            request_metrics._observe(self._model_name, time.perf_counter() - started)
+
+    async def on_message_send_stream(
+        self, params: Any, context: ServerCallContext
+    ) -> AsyncIterator[Any]:
+        timed = self._timed_here(context)
+        started = time.perf_counter()
+        try:
+            async for event in super().on_message_send_stream(params, context):
+                yield event
+        finally:
+            if timed:
+                request_metrics._observe(
+                    self._model_name, time.perf_counter() - started
+                )
+
+
 class A2AServer:
     """The A2A face of one ``AgentApp``: its card, handler and routes.
 
@@ -538,7 +581,8 @@ class A2AServer:
             if self.push
             else None
         )
-        self.handler = DefaultRequestHandlerV2(
+        self.handler = _TimedRequestHandler(
+            app._metrics_name,
             agent_executor=self.executor,
             task_store=handler_store,
             agent_card=self._card(self._public_url() or "http://localhost"),
@@ -1530,6 +1574,8 @@ class _Held:
     cancelled: bool = False
     #: The turn asked a person: the paused state it saves ends the lease.
     paused: bool = False
+    #: The execution was cancelled before it returned: by CancelTask, by the pod stopping, or by the SDK for a task that ended elsewhere.
+    interrupted: bool = False
 
 
 class HopsworksAgentExecutor(AgentExecutor):
@@ -1546,6 +1592,8 @@ class HopsworksAgentExecutor(AgentExecutor):
         self._executing: set[asyncio.Task] = set()
         # what each execution in flight holds, by task id
         self._held: dict[str, _Held] = {}
+        # leases of cancelled tasks being given up, which outlive a cancelled execution
+        self._leaving: set[asyncio.Task] = set()
 
     async def _settled(self, timeout: float) -> None:
         """Wait for the executions in flight to end, for the drain."""
@@ -1575,6 +1623,10 @@ class HopsworksAgentExecutor(AgentExecutor):
             self._held[task_id] = held
             beat = asyncio.create_task(self._heartbeat(context, held))
             await self._execute(context, event_queue, held)
+        except asyncio.CancelledError:
+            if held is not None:
+                held.interrupted = True
+            raise
         finally:
             if beat is not None:
                 beat.cancel()
@@ -1882,6 +1934,11 @@ class HopsworksAgentExecutor(AgentExecutor):
         is saved (``A2AServer._saved``), which happens after it returns.
         A task another replica cancelled is already ended in the store, so
         its lease is settled here.
+        The SDK may stop the execution of such a task at any point: before the
+        heartbeat or ``_protect`` has seen the cancel, or while the lease is
+        settled.
+        So an interrupted execution reads the stored state, and the settling
+        runs in a task of its own, which stopping the execution does not stop.
         A lost lease is someone else's.
         An execution that returned without its last state ever being saved
         leaves a lease nobody renews, which a reaper takes.
@@ -1892,11 +1949,27 @@ class HopsworksAgentExecutor(AgentExecutor):
         if held.lost:
             stores.fence.held.pop(task_id, None)
             return
-        if not held.cancelled:
+        if not held.cancelled and not held.interrupted:
             return
-        if stores.fence.held.pop(task_id, None) is None:
-            return
+        leaving = asyncio.create_task(self._leave_cancelled(task_id, held, stores))
+        self._leaving.add(leaving)
+        leaving.add_done_callback(self._leaving.discard)
+        await asyncio.shield(leaving)
+
+    async def _leave_cancelled(
+        self, task_id: str, held: _Held, stores: _DurableStores
+    ) -> None:
+        """Settle the lease of a task another replica cancelled, once the store says it was."""
         try:
+            if not held.cancelled:
+                # A cancel on this replica, or the pod stopping, has not saved
+                # CANCELED yet: the SDK saves it once the execution has returned.
+                state = await stores._state(task_id)
+                held.cancelled = state == TaskState.Name(TaskState.TASK_STATE_CANCELED)
+                if not held.cancelled:
+                    return
+            if stores.fence.held.pop(task_id, None) is None:
+                return
             await self._app._a2a._settle_lease(task_id, held.fence)
         except Exception:  # noqa: BLE001 -- a row left behind is reaped
             _logger.debug(

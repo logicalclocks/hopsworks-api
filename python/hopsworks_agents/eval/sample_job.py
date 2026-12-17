@@ -36,7 +36,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 from ._retry import _retrying
-from .evaluators import Evaluator, Trace, _verdict
+from .evaluators import Evaluator, Trace, _verdict, _was_skipped
 from .models import PassPolicy, Task, TraceStatus, Trial, TrialStatus
 from .run_fields import _run_trials
 from .runner import RunnerConfig, RunResult, _cost, _transcript
@@ -68,7 +68,10 @@ SESSION_PAGE = 100
 
 
 def _evaluators_for(
-    run: dict[str, Any], judge_completer: Any = None, sources: Any = None
+    run: dict[str, Any],
+    judge_completer: Any = None,
+    sources: Any = None,
+    judge_model: str = "",
 ) -> list[Evaluator]:
     """The checks this monitor grades with, from the spec on the run.
 
@@ -87,8 +90,36 @@ def _evaluators_for(
             run.get("sampleEvaluators") or "[]",
             judge_completer=judge_completer,
             sources=sources,
+            judge_model=judge_model,
         )
     )
+
+
+def _clamp_margin_s(retention_seconds: Any) -> float:
+    """How far inside the retention limit Hopsworks opens a monitor's window.
+
+    Mirrors `AgentEvalController.stillKept` in the backend.
+    """
+    try:
+        return min(300.0, float(retention_seconds) // 10)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _kept_from_ms(retention_seconds: Any) -> float | None:
+    """The time before which traces have expired online, in epoch milliseconds.
+
+    None when the listing did not say how long traces are kept: a backend from
+    before they expired, or tables that keep their rows.
+    """
+    if (
+        isinstance(retention_seconds, bool)
+        or not isinstance(retention_seconds, (int, float))
+        or retention_seconds <= 0
+    ):
+        return None
+    now_ms = datetime.now(tz=timezone.utc).timestamp() * 1000
+    return now_ms - retention_seconds * 1000
 
 
 def _summary_ms(summary: dict[str, Any]) -> float | None:
@@ -345,6 +376,20 @@ def _grade_trace(
     # not -- a judge whose provider refused the call (out of credits, a bad key). That
     # second case used to be TRACE_MISSING too, so a window graded by a judge with no
     # credits read as a broken tracing pipeline while every trace was there.
+    if _was_skipped(trial.evaluator_results):
+        # A check the sample asked for could not reach a verdict -- a judge with
+        # no key, or one that never returned a full scorecard. The checks that
+        # are left are not the answer, as in a suite run: `no_tool_error` passing
+        # says nothing about whether the reply was right, and counting the trace
+        # as passed would report a judged pass rate nobody judged.
+        trial.status = TrialStatus.EVALUATOR_ERROR
+        trial.error_type = "EVALUATOR_SKIPPED"
+        trial.error_message = "; ".join(
+            str(r.reason or "")
+            for r in trial.evaluator_results
+            if r.assertions.get("skipped")
+        )
+        return trial
     trial.status = (
         TrialStatus.PASSED
         if outcome
@@ -454,12 +499,61 @@ def _run_sample(
     available = body.get("count")
     if not isinstance(available, int) or available < len(recent):
         available = len(recent)
+    # An agent's traces expire in the online store, which is what this reads.
+    # Of a window that reaches back past the retention, the part before it is
+    # no longer there to grade.
+    retention = body.get("retentionSeconds")
+    kept_from_ms = _kept_from_ms(retention)
+    # A scheduled monitor's window is opened by Hopsworks no earlier than the
+    # oldest trace kept when the run was created, which by the time this job
+    # runs is a little before `kept_from_ms`. That is not a window reaching
+    # into expired traffic, and it is told apart by where it opens.
+    # It opens a margin inside the limit, as the rows of a trace at the limit
+    # expire one by one, its tool calls before its root.
+    opened_at_the_limit = kept_from_ms is not None and (
+        -1000
+        <= start_ms - (end_ms - float(retention) * 1000)
+        <= _clamp_margin_s(retention) * 1000 + 1000
+    )
+    partly_expired = (
+        kept_from_ms is not None
+        and bool(start_ms)
+        and start_ms < kept_from_ms
+        and not opened_at_the_limit
+    )
+    if partly_expired:
+        log.warning(
+            "the window opens at %s and traces written before %s have expired: "
+            "only what is left of it is graded",
+            start_ms,
+            kept_from_ms,
+        )
     if not recent:
-        log.info("no new traces between %s and %s", start_ms, end_ms)
+        # Nothing to grade in a window some or all of which has expired is not
+        # a quiet night: its traffic cannot be told from none. Said as a
+        # failure, since SUCCEEDED with no trials reads as "there was nothing
+        # to grade".
+        wholly = kept_from_ms is not None and end_ms <= kept_from_ms
+        expired = wholly or partly_expired
+        if not expired:
+            log.info("no new traces between %s and %s", start_ms, end_ms)
         return RunResult(
             run_id=run["runId"],
             suite_id="",
             deployment_id=deployment_id,
+            status="FAILED" if expired else "SUCCEEDED",
+            error_message=(
+                (
+                    "the window ended before the oldest trace still kept online"
+                    if wholly
+                    else "the window opens before the oldest trace still kept "
+                    "online, and nothing is left in the rest of it"
+                )
+                + f": traces expire after {retention} seconds, and whether "
+                "there was traffic in the expired part can no longer be told"
+                if expired
+                else ""
+            ),
             started_at=started,
             completed_at=datetime.now(tz=timezone.utc),
         )
