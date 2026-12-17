@@ -389,6 +389,8 @@ def test_crm_client_credentials_are_for_shopify_only():
 _SALESFORCE = ["crm", "n", "--crm-type", "SALESFORCE"]
 _ZENDESK = ["crm", "n", "--crm-type", "ZENDESK", "--subdomain", "acme"]
 _SERVICENOW = ["crm", "n", "--crm-type", "SERVICENOW", "--instance", "dev12345"]
+_JIRA = ["crm", "n", "--crm-type", "JIRA", "--subdomain", "acme"]
+_JIRA_ACCOUNT = ["--email", "bot@acme.example", "--api-key", "t"]
 
 
 @pytest.mark.parametrize(
@@ -488,6 +490,21 @@ _SERVICENOW = ["crm", "n", "--crm-type", "SERVICENOW", "--instance", "dev12345"]
             ],
             {"apiKey": "k", "channels": ["general", "C0123456789", "salesTeam"]},
         ),
+        (
+            [*_JIRA, *_JIRA_ACCOUNT],
+            {"subdomain": "acme", "email": "bot@acme.example", "apiKey": "t"},
+        ),
+        (
+            [*_JIRA, *_JIRA_ACCOUNT, "--jql", 'project = KAN OR labels = "a b"']
+            + ["--period", "LAST_90_DAYS"],
+            {
+                "subdomain": "acme",
+                "email": "bot@acme.example",
+                "apiKey": "t",
+                "jql": 'project = KAN OR labels = "a b"',
+                "period": "LAST_90_DAYS",
+            },
+        ),
     ],
 )
 def test_crm_auth_method_types_send_the_contract_fields(argv, sent):
@@ -509,6 +526,7 @@ def test_crm_auth_method_types_send_the_contract_fields(argv, sent):
         "owner",
         "repository",
         "period",
+        "jql",
     }
     assert body["crmType"] == argv[3]
     assert {k: v for k, v in body.items() if k in crm_fields} == sent
@@ -609,6 +627,17 @@ def test_crm_auth_method_types_send_the_contract_fields(argv, sent):
             + ["LAST_1_YEAR"],
             "--period",
         ),
+        (["crm", "n", "--crm-type", "JIRA", *_JIRA_ACCOUNT], "--subdomain"),
+        ([*_JIRA, "--api-key", "t"], "--email"),
+        ([*_JIRA, "--email", "bot@acme.example"], "--api-key"),
+        ([*_JIRA, *_JIRA_ACCOUNT, "--owner", "acme"], "--owner"),
+        ([*_JIRA, *_JIRA_ACCOUNT, "--auth-method", "API_TOKEN"], "--auth-method"),
+        (
+            ["crm", "n", "--crm-type", "GITHUB", "--owner", "acme"]
+            + ["--repository", "widgets", "--jql", "project = KAN"],
+            "--jql",
+        ),
+        ([*_ZENDESK, "--email", "a@acme.com", "--api-key", "t", "--jql", "x"], "--jql"),
     ],
 )
 def test_crm_auth_method_types_need_exactly_their_method_s_options(argv, named):

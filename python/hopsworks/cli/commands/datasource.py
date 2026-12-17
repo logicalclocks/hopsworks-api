@@ -773,7 +773,7 @@ def _check_rest(v: dict[str, Any]) -> str | None:
     )
 
 
-GITHUB_PERIODS = (
+_PERIODS = (
     "LAST_30_DAYS",
     "LAST_90_DAYS",
     "LAST_180_DAYS",
@@ -805,6 +805,7 @@ _CRM_NEEDS = {
     "SLACK": ("--api-key",),
     "NOTION": ("--api-key",),
     "GITHUB": ("--owner", "--repository"),
+    "JIRA": ("--subdomain", "--email", "--api-key"),
 }
 # Shopify takes a private app password, or an app's client ID and secret (a token is
 # minted at each run).
@@ -830,7 +831,11 @@ _CRM_AUTH_NEEDS = {
 }
 # What an --auth-method may also take; the type's other methods refuse it.
 _CRM_AUTH_OPTIONAL = {"ZENDESK": {"OAUTH_CLIENT_CREDENTIALS": ("--scopes",)}}
-_CRM_OPTIONAL = {"SLACK": ("--channels",), "GITHUB": ("--period",)}
+_CRM_OPTIONAL = {
+    "SLACK": ("--channels",),
+    "GITHUB": ("--period",),
+    "JIRA": ("--jql", "--period"),
+}
 
 
 def _crm_allowed(crm: str) -> set[str]:
@@ -1681,7 +1686,8 @@ _SPECS: dict[str, _Spec] = {
                 "API key or token: for SALESFORCE the security token, "
                 "for ZENDESK the API token or OAuth access token, "
                 "for STRIPE the secret key, for SLACK a bot or user token, "
-                "for NOTION the internal integration secret. "
+                "for NOTION the internal integration secret, "
+                "for JIRA the API token of the Atlassian account --email names. "
                 "Required except for GOOGLE_ADS, GOOGLE_ANALYTICS, SHOPIFY and GITHUB, "
                 "for SALESFORCE and ZENDESK except with --auth-method OAUTH_CLIENT_CREDENTIALS, "
                 "and for SERVICENOW only with --auth-method API_KEY.",
@@ -1758,12 +1764,14 @@ _SPECS: dict[str, _Spec] = {
             _Opt(
                 "--subdomain",
                 "subdomain",
-                "Account subdomain, the <subdomain> of <subdomain>.zendesk.com, for ZENDESK.",
+                "Account subdomain: the <subdomain> of <subdomain>.zendesk.com for ZENDESK, "
+                "of <subdomain>.atlassian.net for JIRA.",
             ),
             _Opt(
                 "--email",
                 "email",
-                "Email of the agent to authenticate as, for ZENDESK with --auth-method API_TOKEN.",
+                "Email of the agent to authenticate as, for ZENDESK with --auth-method API_TOKEN. "
+                "For JIRA, the email of the Atlassian account every run reads as.",
             ),
             _Opt(
                 "--instance",
@@ -1820,8 +1828,16 @@ _SPECS: dict[str, _Spec] = {
             _Opt(
                 "--period",
                 "period",
-                "Which rows a GITHUB run loads, by when they were created; LAST_1_YEAR if left out.",
-                choices=GITHUB_PERIODS,
+                "Which rows a GITHUB or JIRA run loads: GITHUB rows by when they were created, "
+                "JIRA issues and worklogs by when they were last updated; LAST_1_YEAR if left out.",
+                choices=_PERIODS,
+            ),
+            _Opt(
+                "--jql",
+                "jql",
+                "JQL that selects the issues, and with them their comments and changelogs, for JIRA, "
+                "such as 'project = KAN'. Left out, every issue the account can see. "
+                "It must not contain ORDER BY.",
             ),
         ),
         check=_check_crm,

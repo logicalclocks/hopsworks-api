@@ -5975,6 +5975,7 @@ class CRMSource(Enum):
     SLACK = "slack"
     NOTION = "notion"
     GITHUB = "github"
+    JIRA = "jira"
 
 
 class CRMAndAnalyticsConnector(StorageConnector):
@@ -6014,6 +6015,7 @@ class CRMAndAnalyticsConnector(StorageConnector):
         owner: str | None = None,
         repository: str | None = None,
         period: str | None = None,
+        jql: str | None = None,
         **kwargs,
     ) -> None:
         super().__init__(id, name, description, featurestore_id)
@@ -6044,6 +6046,7 @@ class CRMAndAnalyticsConnector(StorageConnector):
         self._owner = owner
         self._repository = repository
         self._period = period
+        self._jql = jql
 
     @property
     def api_key(self):
@@ -6135,12 +6138,15 @@ class CRMAndAnalyticsConnector(StorageConnector):
 
     @property
     def subdomain(self) -> str | None:
-        """Account subdomain, the `<subdomain>` of `<subdomain>.zendesk.com`, for Zendesk."""
+        """Account subdomain: the `<subdomain>` of `<subdomain>.zendesk.com` for Zendesk, of `<subdomain>.atlassian.net` for Jira."""
         return self._subdomain
 
     @property
     def email(self) -> str | None:
-        """Email of the agent to authenticate as, for Zendesk's `API_TOKEN` auth method."""
+        """Email of the agent to authenticate as, for Zendesk's `API_TOKEN` auth method.
+
+        For Jira, the email of the Atlassian account whose API token is the `api_key`; every run reads Jira as that account.
+        """
         return self._email
 
     @property
@@ -6178,13 +6184,23 @@ class CRMAndAnalyticsConnector(StorageConnector):
 
     @property
     def period(self) -> str | None:
-        """Which rows a GitHub run loads, by when they were created.
+        """Which rows a GitHub or Jira run loads: GitHub rows by when they were created, Jira issues and worklogs by when they were last updated.
 
         One of `LAST_30_DAYS`, `LAST_90_DAYS`, `LAST_180_DAYS`, `LAST_1_YEAR` (the default), `PREVIOUS_YEAR`, `THIS_AND_PREVIOUS_YEAR`, `LAST_2_YEARS`, `LAST_5_YEARS` and `LAST_10_YEARS`.
         Days count back from 00:00 UTC of the day the run starts; `PREVIOUS_YEAR` is the previous calendar year in UTC, and `THIS_AND_PREVIOUS_YEAR` runs from 1 January of the previous year.
         Each run loads the period anew, so rows that leave it leave the feature group.
         """
         return self._period
+
+    @property
+    def jql(self) -> str | None:
+        """JQL that selects the issues a Jira run loads, and with them their comments and changelogs, such as `project = KAN`.
+
+        Left out, every issue the account can see is selected.
+        It must not contain `ORDER BY`.
+        Worklogs are loaded for the whole site, whatever this selects.
+        """
+        return self._jql
 
     def _is_notion(self) -> bool:
         crm_type = getattr(self._crm_type, "value", self._crm_type)
@@ -6258,6 +6274,7 @@ class CRMAndAnalyticsConnector(StorageConnector):
                 "owner": self._owner,
                 "repository": self._repository,
                 "period": self._period,
+                "jql": self._jql,
             }
         )
         return payload

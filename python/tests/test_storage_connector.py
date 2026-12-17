@@ -4584,6 +4584,74 @@ class TestCRMGitHubConnector:
         )
 
 
+class TestCRMJiraConnector:
+    def test_site_account_query_and_period_are_sent(self):
+        sc = storage_connector.CRMAndAnalyticsConnector(
+            id=None,
+            name="tracker",
+            featurestore_id=67,
+            crm_type=storage_connector.CRMSource.JIRA,
+            subdomain="acme",
+            email="bot@acme.example",
+            api_key="jira-token",
+            jql='project = KAN OR labels = "a b"',
+            period="PREVIOUS_YEAR",
+        )
+
+        payload = sc.to_dict()
+
+        assert payload["crmType"] == "JIRA"
+        assert {
+            key: payload[key]
+            for key in ("subdomain", "email", "apiKey", "jql", "period")
+        } == {
+            "subdomain": "acme",
+            "email": "bot@acme.example",
+            "apiKey": "jira-token",
+            "jql": 'project = KAN OR labels = "a b"',
+            "period": "PREVIOUS_YEAR",
+        }
+
+    def test_site_account_query_and_period_are_read_back(self):
+        sc = storage_connector.StorageConnector.from_response_json(
+            {
+                "type": "featurestoreCRMConnectorDTO",
+                "storageConnectorType": "CRM",
+                "id": 1,
+                "name": "tracker",
+                "featurestoreId": 67,
+                "crmType": "JIRA",
+                "subdomain": "acme",
+                "email": "bot@acme.example",
+                "jql": "project = KAN",
+                "period": "LAST_90_DAYS",
+            }
+        )
+
+        assert (sc.subdomain, sc.email, sc.jql, sc.period) == (
+            "acme",
+            "bot@acme.example",
+            "project = KAN",
+            "LAST_90_DAYS",
+        )
+        # Redacted for a member who may not see it.
+        assert sc.api_key is None
+
+    def test_a_data_source_without_a_query_sends_none(self):
+        sc = storage_connector.CRMAndAnalyticsConnector(
+            id=None,
+            name="tracker",
+            featurestore_id=67,
+            crm_type=storage_connector.CRMSource.JIRA,
+            subdomain="acme",
+            email="bot@acme.example",
+            api_key="jira-token",
+        )
+
+        assert sc.jql is None
+        assert sc.to_dict()["jql"] is None
+
+
 class TestCRMShopifyConnector:
     @pytest.mark.parametrize("crm_type", ["shopify", "SHOPIFY"])
     def test_shopify_client_credentials_round_trip(self, crm_type):

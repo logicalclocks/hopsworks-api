@@ -75,7 +75,7 @@ index must be loaded, or the source is an API with no table to mount.
 | adls | Azure Data Lake Storage | `--account-name`, `--generation`, `--directory-id`, `--application-id` | `--service-credential` (`HOPSWORKS_DS_ADLS_SERVICE_CREDENTIAL`) |
 | bigquery | Google BigQuery | `--parent-project`, `--key-path` | none; the key file is uploaded to HopsFS first |
 | confluence | Confluence Cloud or Data Center spaces, mirrored into a Delta feature group by `hops datasource sync --space`; Cloud also needs `--username` | `--deployment`, `--url` | `--token` (`HOPSWORKS_DS_CONFLUENCE_TOKEN`) |
-| crm | CRM and analytics APIs: HubSpot, Salesforce (`--auth-method`, `--user` or `--domain` and `--client-id`), Pipedrive, Freshdesk, Facebook Ads, Google Ads, Google Analytics, Shopify, Zendesk (`--subdomain`, `--auth-method`, `--email`), ServiceNow (`--instance`, `--auth-method`, `--user`, `--client-id`), Stripe, Slack (`--channels`), Notion, GitHub (`--owner`, `--repository`, `--period`) | `--crm-type` | `--api-key`, `--password`, `--dev-token`, `--refresh-token`, `--private-app-password`, `--client-secret` (`HOPSWORKS_DS_CRM_<OPTION>`) |
+| crm | CRM and analytics APIs: HubSpot, Salesforce (`--auth-method`, `--user` or `--domain` and `--client-id`), Pipedrive, Freshdesk, Facebook Ads, Google Ads, Google Analytics, Shopify, Zendesk (`--subdomain`, `--auth-method`, `--email`), ServiceNow (`--instance`, `--auth-method`, `--user`, `--client-id`), Stripe, Slack (`--channels`), Notion, GitHub (`--owner`, `--repository`, `--period`), Jira (`--subdomain`, `--email`, `--jql`, `--period`) | `--crm-type` | `--api-key`, `--password`, `--dev-token`, `--refresh-token`, `--private-app-password`, `--client-secret` (`HOPSWORKS_DS_CRM_<OPTION>`) |
 | elasticsearch | Elasticsearch | `--host` | `--password`, `--api-key`, `--truststore-password` (`HOPSWORKS_DS_ELASTICSEARCH_<OPTION>`) |
 | gcs | Google Cloud Storage | `--bucket`, `--key-path` | `--encryption-key` (`HOPSWORKS_DS_GCS_ENCRYPTION_KEY`) |
 | glue | AWS Glue Data Catalog | `--database`, `--region` | `--secret-key`, `--session-token` (`HOPSWORKS_DS_GLUE_<OPTION>`) |
@@ -138,7 +138,13 @@ Its tables are `issues`, `pull_requests`, `stargazers` and `repo_events`; nested
 GitHub keeps at most 300 events of a repository, from the past 30 days.
 An ingestion job uses the GitHub login of the member who saved it, only in the runs that member starts; after another member saves it, its owner saves it again.
 
-Zendesk, ServiceNow, Stripe, Slack, Notion and GitHub load in full, like the other CRM sources: each run reads every selected resource from the start.
+Jira (`--crm-type JIRA --subdomain <subdomain>`, the `<subdomain>` of `<subdomain>.atlassian.net`) reads a Jira Cloud site with the `--email` of an Atlassian account and its API token as `--api-key`; every run reads Jira as that account.
+Its tables are `issues`, `issue_comments`, `issue_changelogs`, `worklogs`, `issue_fields`, `users`, `workflows`, `workflow_statuses` and `projects`.
+`--jql` selects the issues, and with them their comments and changelogs, such as `project = KAN`; it must not contain `ORDER BY`, and left out every issue the account can see is selected.
+`--period` picks the issues and worklogs by when they were last updated, with the same values as GitHub and the same default; worklogs are loaded for the whole site, whatever the JQL selects, and the other five tables are loaded whole.
+An issue has typed columns for Jira's single-valued system fields, JSON text for objects and lists such as `status`, `assignee` and `labels`, every custom field in one JSON column `custom_fields` keyed by field id (`customfield_10016`; the `issue_fields` table names them), and any other system field in `other_fields`.
+
+Zendesk, ServiceNow, Stripe, Slack, Notion, GitHub and Jira load in full, like the other CRM sources: each run reads every selected resource from the start.
 
 After creating the connector, find and inspect the table before deciding how it
 enters the feature store:
