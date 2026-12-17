@@ -155,7 +155,7 @@ MAX_REQUEST_CONTEXT_CHARS = 16_000
 #
 # Written on the turn's root AGENT span, which is not an LLM call. Under the
 # GenAI keys every reader that counts tokens -- the sidecar's windowed metrics,
-# the trace's own total, the eval featurizer -- counted the turn once as itself
+# the trace's own total, the evaluation runner -- counted the turn once as itself
 # and again as each model call inside it, so tokens and cost doubled for every
 # framework that emits real LLM spans, and the metrics grew a model called
 # "unknown" whose latency was the whole turn. These keys say "the agent's own
