@@ -139,8 +139,11 @@ GitHub keeps at most 300 events of a repository, from the past 30 days.
 An ingestion job uses the GitHub login of the member who saved it, only in the runs that member starts; after another member saves it, its owner saves it again.
 
 Jira (`--crm-type JIRA --subdomain <subdomain>`, the `<subdomain>` of `<subdomain>.atlassian.net`) reads a Jira Cloud site with the `--email` of an Atlassian account and its API token as `--api-key`; every run reads Jira as that account.
+The token is one made with **Create API token** in the account's Atlassian security settings; a token with scopes is not supported.
+`users` needs the account to have the Browse users and groups global permission, and `workflows` and `workflow_statuses` need Jira administration permission; without them only those tables fail.
 Its tables are `issues`, `issue_comments`, `issue_changelogs`, `worklogs`, `issue_fields`, `users`, `workflows`, `workflow_statuses` and `projects`.
 `--jql` selects the issues, and with them their comments and changelogs, such as `project = KAN`; it must not contain `ORDER BY`, and left out every issue the account can see is selected.
+It is at most 2,000 characters, and each run writes it to the job's log.
 `--period` picks the issues and worklogs by when they were last updated, with the same values as GitHub and the same default; worklogs are loaded for the whole site, whatever the JQL selects, and the other five tables are loaded whole.
 An issue has typed columns for Jira's single-valued system fields, JSON text for objects and lists such as `status`, `assignee` and `labels`, every custom field in one JSON column `custom_fields` keyed by field id (`customfield_10016`; the `issue_fields` table names them), and any other system field in `other_fields`.
 
