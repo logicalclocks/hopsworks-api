@@ -821,7 +821,7 @@ class TestRestore:
         assert args[1].endswith("/sales-ontology/api/graph/restore")
         assert kwargs["json"] == {"checkpoint_id": "a" * 32}
         assert kwargs["timeout"] == (30.0, ontology_api._RESTORE_TIMEOUT_S)
-        assert kwargs["cookies"] == {"proxy_session": "minted"}
+        assert kwargs["cookies"] == {"__Host-proxy_session": "minted"}
 
     @pytest.mark.parametrize(
         "given", ["../" + "a" * 29, "a" * 16 + "/" + "a" * 15, "A" * 32, "a" * 31, ""]
@@ -1143,7 +1143,7 @@ class TestRequests:
             "https://hopsworks.example:443/hopsworks-api/pythonapp/demo%20project/sales/api/terms",
         )
         assert kwargs["params"] == {"query": "cust"}
-        assert kwargs["cookies"] == {"proxy_session": "minted"}
+        assert kwargs["cookies"] == {"__Host-proxy_session": "minted"}
         assert kwargs["verify"] == "/tmp/ca.pem"
         assert "auth" not in kwargs
 
@@ -1186,7 +1186,7 @@ class TestRequests:
 
         other._send_request.assert_called_once()
         assert request.call_args_list[1].kwargs["cookies"] == {
-            "proxy_session": "another user's"
+            "__Host-proxy_session": "another user's"
         }
 
     def test_a_refusal_raises_with_the_response(self, hopsworks_client, mocker):

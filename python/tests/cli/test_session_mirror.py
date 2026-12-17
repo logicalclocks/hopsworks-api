@@ -264,7 +264,7 @@ def test_mirror_session_connects_with_a_fresh_proxy_token_cookie(connections):
     asyncio.run(session._mirror_session(7, write=False))
     ((url, kwargs),) = connections.attempts
     assert url == "wss://hops:8182/terminal/ws"
-    assert kwargs["additional_headers"] == {"Cookie": "proxy_session=tok1"}
+    assert kwargs["additional_headers"] == {"Cookie": "__Host-proxy_session=tok1"}
     assert kwargs["ssl"] is not None
 
 
