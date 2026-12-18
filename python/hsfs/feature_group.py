@@ -7421,6 +7421,12 @@ class SpineGroup(FeatureGroupBase):
 
     @public
     @property
+    def created(self) -> str | None:
+        """Timestamp when the spine group was created."""
+        return self._created
+
+    @public
+    @property
     def dataframe(
         self,
     ) -> pd.DataFrame | TypeVar("pyspark.sql.DataFrame") | None:
