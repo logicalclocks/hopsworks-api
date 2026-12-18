@@ -23,6 +23,7 @@ from contextlib import contextmanager
 from unittest import TestCase, mock, skip
 
 import hopsworks
+import pytest
 from hopsworks.client import exceptions
 from hopsworks.project import Project
 from hopsworks_common.client.exceptions import RestAPIError
@@ -480,3 +481,102 @@ class TestLoginUnit:
         mock_conn_instance._get_project.assert_called_once()
         mock_prompt_project.assert_not_called()
         assert result is mock_project
+
+    # ── Failures ──────────────────────────────────────────────────────────────
+
+    def _rest_api_error(self, mocker, status_code):
+        response = mocker.MagicMock()
+        response.status_code = status_code
+        response.json.return_value = {"errorCode": 320013, "usrMsg": "server reason"}
+        return RestAPIError("https://my.hopsworks.server", response)
+
+    def test_login_non_saas_without_api_key_names_the_ways_to_give_one(
+        self, mocker, monkeypatch
+    ):
+        monkeypatch.delenv("HOPSWORKS_API_KEY", raising=False)
+        mock_conn_factory, _ = self._mock_conn_factory(mocker, mocker.MagicMock())
+        self._patch_side_effects(mocker, mocker.MagicMock())
+
+        with pytest.raises(
+            ValueError, match="No API key given for my.hopsworks.server"
+        ):
+            hopsworks.login(host="my.hopsworks.server")
+
+        mock_conn_factory.assert_not_called()
+
+    def test_login_logs_out_when_the_project_is_not_found(self, mocker):
+        old_project = mocker.MagicMock()
+        hopsworks._connected_project = old_project
+        self._mock_conn_factory(mocker, mocker.MagicMock())
+        mocker.patch("hopsworks.client._stop", create=True)
+        mocker.patch(
+            "hopsworks._prompt_project",
+            side_effect=exceptions.ProjectException("Could not find project typo"),
+        )
+        mock_logout = mocker.spy(hopsworks, "logout")
+
+        with pytest.raises(exceptions.ProjectException):
+            hopsworks.login(
+                host="my.hopsworks.server", api_key_value="key", project="typo"
+            )
+
+        # Once before connecting, once after the failure.
+        assert mock_logout.call_count == 2
+        assert hopsworks._connected_project is None
+        with pytest.raises(exceptions.ProjectException, match="No project is set"):
+            hopsworks.get_current_project()
+
+    def test_login_saas_keeps_a_cached_key_the_server_accepted(self, mocker, tmp_path):
+        api_key_path = tmp_path / ".hw_api_key"
+        api_key_path.write_text("valid-key")
+        self._mock_conn_factory(mocker, mocker.MagicMock())
+        mocker.patch("hopsworks.client._stop", create=True)
+        mocker.patch(
+            "hopsworks._prompt_project",
+            side_effect=self._rest_api_error(mocker, 403),
+        )
+        mocker.patch(
+            "hopsworks._get_cached_api_key_path", return_value=str(api_key_path)
+        )
+
+        with pytest.raises(RestAPIError):
+            hopsworks.login(project="not_a_member")
+
+        assert api_key_path.read_text() == "valid-key"
+
+    # ── _prompt_project ───────────────────────────────────────────────────────
+
+    def test_prompt_project_keeps_a_refused_key_s_error(self, mocker):
+        connection = mocker.MagicMock()
+        refusal = self._rest_api_error(mocker, 401)
+        connection._project_api._get_project.side_effect = refusal
+
+        with pytest.raises(RestAPIError) as error:
+            hopsworks._prompt_project(connection, "my_project", is_saas=False)
+
+        assert error.value is refusal
+
+    def test_prompt_project_reports_a_missing_project(self, mocker):
+        connection = mocker.MagicMock()
+        connection._project_api._get_project.side_effect = self._rest_api_error(
+            mocker, 404
+        )
+
+        with pytest.raises(
+            exceptions.ProjectException, match="Could not find project typo"
+        ):
+            hopsworks._prompt_project(connection, "typo", is_saas=False)
+
+    def test_prompt_project_without_a_terminal_lists_the_projects(self, mocker):
+        connection = mocker.MagicMock()
+        first, second = mocker.MagicMock(), mocker.MagicMock()
+        first.name = "p_one"
+        second.name = "p_two"
+        connection._project_api._get_projects.return_value = [first, second]
+        mocker.patch("builtins.input", side_effect=EOFError)
+
+        with pytest.raises(
+            exceptions.ProjectException,
+            match=r"Several projects are available \(p_one, p_two\)",
+        ):
+            hopsworks._prompt_project(connection, None, is_saas=False)

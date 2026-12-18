@@ -46,3 +46,26 @@ def test_list_projects_accepts_projects_without_a_description():
         result = asyncio.run(tools.list_projects())
 
     assert [p.description for p in result.projects] == [None, "Churn"]
+
+
+def test_list_projects_before_login_says_it_is_not_connected():
+    tools = ProjectTools(mock.MagicMock())
+
+    with (
+        mock.patch(
+            "hopsworks.mcp.tools.project.client._get_connection", return_value=None
+        ),
+        pytest.raises(ConnectionError, match="Not connected to Hopsworks"),
+    ):
+        asyncio.run(tools.list_projects())
+
+
+def test_the_server_without_the_mcp_extra_says_how_to_install_it(monkeypatch):
+    import importlib
+    import sys
+
+    monkeypatch.delitem(sys.modules, "hopsworks.mcp")
+    monkeypatch.setitem(sys.modules, "uvicorn", None)
+
+    with pytest.raises(ModuleNotFoundError, match=r"hopsworks\[mcp\]"):
+        importlib.import_module("hopsworks.mcp")

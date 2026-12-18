@@ -31,7 +31,10 @@ import urllib3
 from furl import furl
 from hopsworks_apigen import also_available_as
 from hopsworks_common import client
-from hopsworks_common.client.exceptions import FeatureStoreException
+from hopsworks_common.client.exceptions import (
+    FeatureStoreException,
+    HopsworksSSLClientError,
+)
 from hopsworks_common.core import native, variable_api
 
 
@@ -767,7 +770,22 @@ class OnlineStoreRestClientSingleton:
             _logger.debug(
                 "Checking Online Store REST Client is connected. Pinging RonDB Rest Server."
             )
-        if not self._send_request("GET", ["ping"]):
+        try:
+            pinged = self._send_request("GET", ["ping"])
+        except requests.exceptions.SSLError as e:
+            raise HopsworksSSLClientError(
+                "The certificate of the online feature store REST server could not be verified. "
+                f"Pass config_rest_client={{'{self.CA_CERTS}': '<path to its CA bundle>'}} to init_serving to verify it, "
+                f"or config_rest_client={{'{self.VERIFY_CERTS}': False}} to skip the check."
+            ) from e
+        except requests.exceptions.ConnectTimeout:
+            raise
+        except requests.exceptions.ConnectionError as e:
+            raise requests.exceptions.ConnectionError(
+                "Could not connect to the online feature store REST server; it may be down. "
+                "Retry later, or read feature vectors through the SQL client: init_serving(init_sql_client=True) and force_sql_client=True."
+            ) from e
+        if not pinged:
             warn("Ping failed, RonDB Rest Server is not reachable.", stacklevel=2)
             return False
         return True

@@ -487,3 +487,95 @@ class TestDatasetApiList:
         DatasetApi().list("Resources/ontology/sales/graph")
 
         assert listed.call_args.args[0] == "Resources/ontology/sales/graph"
+
+
+class TestDatasetApiExists:
+    @pytest.mark.parametrize("status_code", [400, 404])
+    def test_a_missing_path_does_not_exist(self, mocker, status_code):
+        mocker.patch.object(
+            DatasetApi,
+            "_get",
+            side_effect=_make_rest_api_error(110011, status_code=status_code),
+        )
+
+        assert DatasetApi().exists("Models") is False
+
+    @pytest.mark.parametrize("status_code", [401, 403, 500])
+    def test_a_refused_or_failed_check_keeps_the_server_error(
+        self, mocker, status_code
+    ):
+        mocker.patch.object(
+            DatasetApi,
+            "_get",
+            side_effect=_make_rest_api_error(320004, status_code=status_code),
+        )
+
+        with pytest.raises(RestAPIError) as error:
+            DatasetApi().exists("Models")
+
+        assert error.value.response.status_code == status_code
+
+
+class TestDatasetApiChmod:
+    def test_chmod_sends_the_permission(self, mocker):
+        client_instance = MagicMock()
+        client_instance._project_id = 119
+        mocker.patch(
+            "hopsworks_common.core.dataset_api.client._get_instance",
+            return_value=client_instance,
+        )
+
+        DatasetApi().chmod("Resources/my_dir", "READ_ONLY")
+
+        call = client_instance._send_request.call_args
+        assert call.args[0] == "PUT"
+        assert call.kwargs["query_params"] == {
+            "action": "PERMISSION",
+            "permissions": "READ_ONLY",
+        }
+
+    def test_chmod_accepts_a_lowercase_permission(self, mocker):
+        client_instance = MagicMock()
+        client_instance._project_id = 119
+        mocker.patch(
+            "hopsworks_common.core.dataset_api.client._get_instance",
+            return_value=client_instance,
+        )
+
+        DatasetApi().chmod("Resources/my_dir", "editable")
+
+        assert (
+            client_instance._send_request.call_args.kwargs["query_params"][
+                "permissions"
+            ]
+            == "editable"
+        )
+
+    def test_chmod_refuses_a_posix_mode(self, mocker):
+        client_instance = MagicMock()
+        mocker.patch(
+            "hopsworks_common.core.dataset_api.client._get_instance",
+            return_value=client_instance,
+        )
+
+        with pytest.raises(ValueError, match="EDITABLE, READ_ONLY, EDITABLE_BY_OWNERS"):
+            DatasetApi().chmod("Resources/my_dir", "u+x")
+
+        client_instance._send_request.assert_not_called()
+
+
+class TestDatasetApiDownload:
+    def test_a_directory_cannot_be_downloaded(self, mocker, tmp_path):
+        client_instance = MagicMock()
+        mocker.patch(
+            "hopsworks_common.core.dataset_api.client._get_instance",
+            return_value=client_instance,
+        )
+        mocker.patch.object(
+            DatasetApi, "_get", return_value={"attributes": {"dir": True}}
+        )
+
+        with pytest.raises(DatasetException, match="Resources is a directory"):
+            DatasetApi().download("Resources", str(tmp_path))
+
+        client_instance._send_request.assert_not_called()

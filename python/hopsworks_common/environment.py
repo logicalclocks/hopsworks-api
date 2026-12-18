@@ -123,7 +123,9 @@ class Environment:
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
         """
         # Wait for any ongoing environment operations
-        self._environment_engine._await_environment_command(self.name, timeout)
+        self._environment_engine._await_environment_command(
+            self.name, timeout, raise_on_failure=False
+        )
 
         library_name = os.path.basename(path)
 
@@ -180,7 +182,9 @@ class Environment:
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
         """
         # Wait for any ongoing environment operations
-        self._environment_engine._await_environment_command(self.name, timeout)
+        self._environment_engine._await_environment_command(
+            self.name, timeout, raise_on_failure=False
+        )
 
         library_name = os.path.basename(path)
 
@@ -246,7 +250,9 @@ class Environment:
         request = environment_api._build_custom_commands_request(
             client._get_instance()._project_name, path, artifacts, env_vars
         )
-        self._environment_engine._await_environment_command(self.name, timeout)
+        self._environment_engine._await_environment_command(
+            self.name, timeout, raise_on_failure=False
+        )
         build_timeout = (
             self._environment_engine.AWAIT_COMMAND_TIMEOUT
             if timeout is None
@@ -331,7 +337,9 @@ class Environment:
             raise ValueError("No packages given.")
 
         # Wait for any ongoing environment operations
-        self._environment_engine._await_environment_command(self.name, timeout)
+        self._environment_engine._await_environment_command(
+            self.name, timeout, raise_on_failure=False
+        )
 
         tracked = self._library_api._install_npm(self.name, request)
 
@@ -720,7 +728,9 @@ class Environment:
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
         """
         # Wait for any ongoing environment operations
-        self._environment_engine._await_environment_command(self.name, timeout)
+        self._environment_engine._await_environment_command(
+            self.name, timeout, raise_on_failure=False
+        )
 
         if package_source is None and library_name.startswith("@"):
             package_source = "NPM"

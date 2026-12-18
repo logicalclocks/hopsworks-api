@@ -184,10 +184,11 @@ class TestProvideProject:
     def _stub_hsfs_engine(self, mocker):
         self.engine_get = mocker.patch("hsfs.engine._get_instance")
 
-    def _make_rest_error(self, status_error_code, error_code):
+    def _make_rest_error(self, status_code, error_code):
         err = RestAPIError.__new__(RestAPIError)
-        err.response = MagicMock()
-        err.response.error_code = status_error_code
+        # Like a requests.Response, the mock has a status code and no error code.
+        err.response = MagicMock(spec=["status_code"])
+        err.response.status_code = status_code
         err.error_code = error_code
         return err
 
@@ -296,7 +297,7 @@ class TestProvideProject:
         client_instance._project_name = "proj"
         conn._variable_api._get_data_science_profile_enabled.return_value = True
         conn._model_serving_api._load_default_configuration.side_effect = (
-            self._make_rest_error(status_error_code=403, error_code=320004)
+            self._make_rest_error(status_code=403, error_code=320004)
         )
         conn._provide_project()
         conn._load_serving_defaults()
@@ -306,7 +307,7 @@ class TestProvideProject:
         client_instance._project_name = "proj"
         conn._variable_api._get_data_science_profile_enabled.return_value = True
         conn._model_serving_api._load_default_configuration.side_effect = (
-            self._make_rest_error(status_error_code=500, error_code=999999)
+            self._make_rest_error(status_code=500, error_code=999999)
         )
         conn._provide_project()
         with pytest.raises(RestAPIError):
@@ -340,7 +341,7 @@ class TestProvideProject:
         client_instance._project_name = "proj"
         conn._variable_api._get_data_science_profile_enabled.return_value = True
         conn._model_serving_api._load_default_configuration.side_effect = (
-            self._make_rest_error(status_error_code=403, error_code=320004)
+            self._make_rest_error(status_code=403, error_code=320004)
         )
         conn._provide_project()
         conn._load_serving_defaults()

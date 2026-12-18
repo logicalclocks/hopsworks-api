@@ -38,6 +38,8 @@ class RestAPIError(Exception):
     STATUS_CODE_NOT_FOUND = 404
     STATUS_CODE_TOO_MANY_REQUESTS = 429
     STATUS_CODE_INTERNAL_SERVER_ERROR = 500
+    # A proxy answers these with its own HTML page when the service behind it is down or restarting.
+    _STATUS_CODES_UNAVAILABLE = (502, 503, 504)
 
     class FeatureStoreErrorCode(int, Enum):
         FEATURE_GROUP_COMMIT_NOT_FOUND = 270227
@@ -61,19 +63,29 @@ class RestAPIError(Exception):
         except Exception:
             error_object = {}
             self.error_code = None
-        message = (
-            "Metadata operation error: (url: {}). Server response: \n"
-            "HTTP code: {}, HTTP reason: {}, body: {}, error code: {}, error msg: {}, user "
-            "msg: {}".format(
-                url,
-                response.status_code,
-                response.reason,
-                response.content,
-                error_object.get("errorCode", ""),
-                error_object.get("errorMsg", ""),
-                error_object.get("usrMsg", ""),
+        if (
+            not error_object
+            and response.status_code in RestAPIError._STATUS_CODES_UNAVAILABLE
+        ):
+            message = (
+                f"The server is unavailable (url: {url}, HTTP code: {response.status_code}, "
+                f"HTTP reason: {response.reason}). "
+                "Retry in a few minutes, and contact your administrator if it persists."
             )
-        )
+        else:
+            message = (
+                "Metadata operation error: (url: {}). Server response: \n"
+                "HTTP code: {}, HTTP reason: {}, body: {}, error code: {}, error msg: {}, user "
+                "msg: {}".format(
+                    url,
+                    response.status_code,
+                    response.reason,
+                    response.content,
+                    error_object.get("errorCode", ""),
+                    error_object.get("errorMsg", ""),
+                    error_object.get("usrMsg", ""),
+                )
+            )
         if len(error_object) != 0:
             self.error_code = error_object.get("errorCode", "")
         self.user_message = error_object.get("usrMsg", "")

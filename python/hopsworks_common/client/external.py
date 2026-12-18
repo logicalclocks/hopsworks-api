@@ -63,6 +63,10 @@ class Client(base.Client):
         _logger.info("Initializing external client")
         if not host:
             raise exceptions.ExternalClientError("host")
+        if "://" in host:
+            raise ValueError(
+                f"host must be a host name without a scheme, such as 'my.hopsworks.server', got '{host}'."
+            )
 
         self._host = host
         self._port = port
