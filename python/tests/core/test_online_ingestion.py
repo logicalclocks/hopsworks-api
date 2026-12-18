@@ -873,4 +873,22 @@ class TestOnlineIngestion:
         assert len(messages) == 1
         assert messages[0].startswith("Timeout of 0:00:30 was exceeded")
         assert "get_failures()" in messages[0]
+        assert "may be down" not in messages[0]
+        assert ended
+
+    def test_wait_for_completion_timeout_without_processed_rows_says_the_service_may_be_down(
+        self, mocker
+    ):
+        # Arrange - nothing consumes the rows, so nothing is counted
+        self._patch_wait(mocker)
+        ingestion = online_ingestion.OnlineIngestion(id=5, num_entries=1, results=[])
+
+        # Act
+        messages, ended = self._wait(ingestion, {"timeout": 30})
+
+        # Assert
+        assert len(messages) == 1
+        assert messages[0].startswith("Timeout of 0:00:30 was exceeded")
+        assert "the online ingestion service may be down or behind" in messages[0]
+        assert "get_failures()" in messages[0]
         assert ended
