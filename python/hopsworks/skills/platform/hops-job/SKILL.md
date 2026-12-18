@@ -58,7 +58,7 @@ job = api.create_job(name="feature-pipeline", config=config)
 job.run(await_termination=True)
 ```
 
-A Python or Docker job gets 1 core and 2048 MB unless the deploy sizes it.
+A Python job gets 1 core and 2048 MB unless the deploy sizes it.
 Size a job that embeds, trains or reads a large table when you deploy it; a
 later deploy that names no size, such as one with a fixed script, keeps the
 job's cores, memory and GPUs, and its description and LLM model:
