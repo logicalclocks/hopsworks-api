@@ -280,12 +280,12 @@ class Job:
                 Optional resources for this execution alone, as a partial job configuration: only
                 the compute fields to change, under the names they have in the job configuration
                 (see `job.config`). A field that is not given keeps the job's value, and the job
-                is not modified. Python, Docker, ingestion and agent jobs take `resourceConfig`
-                (`cores`, `memory`, `gpus`, `shmSize`, `diskGb`). Python, ingestion and agent jobs
-                also take `hopsfsMountConfig` (`memory`, `cores`, `namenodeConnections`); a Docker
-                job does not mount HopsFS, and an ingestion job on a cluster without the HopsFS CSI
-                driver runs the mount inside its own container, so it takes `namenodeConnections`
-                only. Spark jobs take `spark.driver.cores`, `spark.driver.memory`,
+                is not modified. Python, ingestion and agent jobs take `resourceConfig`
+                (`cores`, `memory`, `gpus`, `shmSize`, `diskGb`) and `hopsfsMountConfig`
+                (`memory`, `cores`, `namenodeConnections`); an ingestion job on a cluster without
+                the HopsFS CSI driver runs the mount inside its own container, so it takes
+                `namenodeConnections` only.
+                Spark jobs take `spark.driver.cores`, `spark.driver.memory`,
                 `spark.executor.cores`, `spark.executor.memory`, `spark.executor.instances` and the
                 `spark.dynamicAllocation.*` settings. `spark.executor.instances` applies to a job
                 with static executors (`spark.dynamicAllocation.enabled` false, as every Spark job
