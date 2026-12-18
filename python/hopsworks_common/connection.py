@@ -212,7 +212,7 @@ class Connection:
     ) -> feature_store.FeatureStore:
         """Get a reference to a feature store to perform operations on.
 
-        Defaulting to the project name of default feature store.
+        Defaulting to the project's own feature store, as the backend names it.
         To get a shared feature stores, the project name of the feature store is required.
 
         Parameters:
@@ -222,7 +222,7 @@ class Connection:
             A feature store handle object to perform operations on.
         """
         if not name:
-            name = client._get_instance()._project_name
+            return self._feature_store_api._get_own()
         return self._feature_store_api._get(util._append_feature_store_suffix(name))
 
     @usage._method_logger
