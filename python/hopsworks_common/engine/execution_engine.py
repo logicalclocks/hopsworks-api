@@ -261,9 +261,10 @@ class ExecutionEngine:
             if status == "KILLED":
                 raise JobExecutionException("The Hopsworks Job was stopped")
             if status == "FAILED":
-                raise JobExecutionException(
-                    "The Hopsworks Job failed, use the Hopsworks UI to access the job logs"
-                )
+                message = "The Hopsworks Job failed, use the Hopsworks UI to access the job logs"
+                if updated_execution._reason:
+                    message += f". {updated_execution._reason}"
+                raise JobExecutionException(message)
             if status == "FRAMEWORK_FAILURE":
                 raise JobExecutionException(
                     "The Hopsworks Job monitoring failed, could not determine the final status"
