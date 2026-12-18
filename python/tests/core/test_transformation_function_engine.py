@@ -500,7 +500,9 @@ class TestTransformationFunctionEngine:
             mocker, chained, 403, 150068, is_read=True
         )
 
-        with pytest.warns(StatisticsWarning, match="version 3 were not saved"):
+        with pytest.warns(
+            StatisticsWarning, match="version 3 was transformed with statistics fitted"
+        ):
             result = fit()
 
         save.assert_called_once()
