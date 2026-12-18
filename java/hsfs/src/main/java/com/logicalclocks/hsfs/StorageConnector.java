@@ -340,12 +340,22 @@ public abstract class StorageConnector {
     @Getter @Setter
     protected List<Option> sfOptions;
 
+    // OAuth client credentials through Snowflake External OAuth: Hopsworks keeps the client secret and mints tokens.
+    @Getter @Setter
+    protected String tokenUrl;
+
+    @Getter @Setter
+    protected String clientId;
+
+    @Getter @Setter
+    protected String scope;
+
     public String account() {
       return this.url.replace("https://", "").replace(".snowflakecomputing.com", "");
     }
 
     @Override
-    public Map<String, String> sparkOptions(DataSource dataSource) {
+    public Map<String, String> sparkOptions(DataSource dataSource) throws IOException, FeatureStoreException {
       String databaseName = dataSource == null ? this.database : dataSource.getDatabase();
       String schemaName = dataSource == null ? schema : dataSource.getGroup();
 
@@ -354,12 +364,6 @@ public abstract class StorageConnector {
       options.put(Constants.SNOWFLAKE_SCHEMA, schemaName);
       options.put(Constants.SNOWFLAKE_DB, databaseName);
       options.put(Constants.SNOWFLAKE_USER, user);
-      if (!Strings.isNullOrEmpty(password)) {
-        options.put(Constants.SNOWFLAKE_PWD, password);
-      } else {
-        options.put(Constants.SNOWFLAKE_AUTH, "oauth");
-        options.put(Constants.SNOWFLAKE_TOKEN, token);
-      }
       if (!Strings.isNullOrEmpty(warehouse)) {
         options.put(Constants.SNOWFLAKE_WAREHOUSE, warehouse);
       }
@@ -377,6 +381,16 @@ public abstract class StorageConnector {
         Map<String, String> argOptions = sfOptions.stream()
             .collect(Collectors.toMap(Option::getName, Option::getValue));
         options.putAll(argOptions);
+      }
+      // After the stored options, as the Python client does, so none of them replaces the credential.
+      if (!Strings.isNullOrEmpty(password)) {
+        options.put(Constants.SNOWFLAKE_PWD, password);
+      } else if (!Strings.isNullOrEmpty(clientId)) {
+        options.put(Constants.SNOWFLAKE_AUTH, "oauth");
+        options.put(Constants.SNOWFLAKE_TOKEN, storageConnectorApi.getSnowflakeBearer(getFeaturestoreId(), getName()));
+      } else {
+        options.put(Constants.SNOWFLAKE_AUTH, "oauth");
+        options.put(Constants.SNOWFLAKE_TOKEN, token);
       }
       return options;
     }

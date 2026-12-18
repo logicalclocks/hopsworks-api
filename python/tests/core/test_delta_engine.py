@@ -3574,6 +3574,21 @@ class TestReplaceWrite:
         with pytest.raises(FeatureStoreException, match="online"):
             engine._replace_predicate(True)
 
+    def test_an_online_feature_group_replaces_its_offline_table_when_asked(
+        self, engine, deltalake
+    ):
+        # The rows the replace removes stay online until the feature group's TTL removes them.
+        engine._feature_group.online_enabled = True
+        self._seed(engine, deltalake)
+        location = engine._get_delta_rs_location()
+
+        engine._write_delta_rs_dataset(
+            self._table([("DK", datetime(2026, 11, 5), 5.0)]),
+            write_options={"replace": True, "replace_offline_only": True},
+        )
+
+        assert self._rows(location, deltalake) == [("DK", datetime(2026, 11, 5), 5.0)]
+
     def test_spark_refuses_rather_than_upserting(self, mocker):
         _patch_client(mocker, is_external=False)
         spark = mocker.MagicMock()
