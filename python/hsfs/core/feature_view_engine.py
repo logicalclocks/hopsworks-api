@@ -968,7 +968,9 @@ class FeatureViewEngine:
         When the caller's project role may not save statistics, warns and returns instead of raising, so the read still returns its data.
         Every other error is raised.
         """
-        with statistics_engine._warn_if_role_may_not_save(training_dataset_obj.version):
+        with statistics_engine._warn_if_role_may_not_save(
+            statistics_engine._statistics_not_saved(training_dataset_obj.version)
+        ):
             self._compute_training_dataset_statistics(
                 feature_view_obj, training_dataset_obj, td_df
             )
