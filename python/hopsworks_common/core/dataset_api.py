@@ -140,13 +140,14 @@ class DatasetApi:
                 f"{local_path} already exists, set overwrite=True to overwrite it"
             )
 
-        attributes = self._get(path)["attributes"]
-        if attributes.get("dir"):
+        metadata = self._get(path)
+        # A top-level dataset is a directory, and its metadata has no inode attributes.
+        if "datasetType" in metadata or metadata["attributes"].get("dir"):
             raise DatasetException(
                 f"{path} is a directory, and only files can be downloaded. "
                 "Zip it first with zip(), then download the zip file."
             )
-        file_size = int(attributes["size"])
+        file_size = int(metadata["attributes"]["size"])
         with (
             _client._send_request(
                 "GET", path_params, query_params=query_params, stream=True

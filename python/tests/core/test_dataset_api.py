@@ -565,17 +565,23 @@ class TestDatasetApiChmod:
 
 
 class TestDatasetApiDownload:
-    def test_a_directory_cannot_be_downloaded(self, mocker, tmp_path):
+    @pytest.mark.parametrize(
+        "path, metadata",
+        [
+            # A top-level dataset: its metadata has no inode attributes.
+            ("Resources", {"datasetType": "DATASET", "attributes": {}}),
+            ("Resources/my_dir", {"attributes": {"dir": True}}),
+        ],
+    )
+    def test_a_directory_cannot_be_downloaded(self, mocker, tmp_path, path, metadata):
         client_instance = MagicMock()
         mocker.patch(
             "hopsworks_common.core.dataset_api.client._get_instance",
             return_value=client_instance,
         )
-        mocker.patch.object(
-            DatasetApi, "_get", return_value={"attributes": {"dir": True}}
-        )
+        mocker.patch.object(DatasetApi, "_get", return_value=metadata)
 
-        with pytest.raises(DatasetException, match="Resources is a directory"):
-            DatasetApi().download("Resources", str(tmp_path))
+        with pytest.raises(DatasetException, match=f"{path} is a directory"):
+            DatasetApi().download(path, str(tmp_path))
 
         client_instance._send_request.assert_not_called()
