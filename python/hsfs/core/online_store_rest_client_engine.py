@@ -431,6 +431,7 @@ class OnlineStoreRestClientEngine:
 
         Raises:
             hopsworks.client.exceptions.RestAPIError: If the server response status code is not 200.
+            requests.exceptions.ConnectionError: The online store REST server could not be reached; the message says how to read through the SQL client instead.
             ValueError: If the length of the feature values and metadata in the reponse does not match.
         """
         if _logger.isEnabledFor(logging.DEBUG):
@@ -448,9 +449,11 @@ class OnlineStoreRestClientEngine:
         payload["entries"] = self._without_null_keys(entry)
         payload["passedFeatures"] = passed_features
 
-        response = self._online_store_rest_client_api._get_single_raw_feature_vector(
-            payload=payload, timeout=timeout
-        )
+        api = self._online_store_rest_client_api
+        with online_store_rest_client._reporting_an_unreachable_server():
+            response = api._get_single_raw_feature_vector(
+                payload=payload, timeout=timeout
+            )
         if return_type != self.RETURN_TYPE_RESPONSE_JSON:
             return self._convert_rdrs_response_to_feature_value_row(
                 row_feature_values=response["features"],
@@ -504,6 +507,7 @@ class OnlineStoreRestClientEngine:
 
         Raises:
             hsfs.client.exceptions.RestAPIError: If the server response status code is not 200.
+            requests.exceptions.ConnectionError: The online store REST server could not be reached; the message says how to read through the SQL client instead.
             ValueError: If the length of the passed features does not match the length of the entries.
         """
         if _logger.isEnabledFor(logging.DEBUG):
@@ -531,9 +535,11 @@ class OnlineStoreRestClientEngine:
                 "If some entries do not have passed features, pass an empty dict for those entries."
             )
 
-        response = self._online_store_rest_client_api._get_batch_raw_feature_vectors(
-            payload=payload, timeout=timeout
-        )
+        api = self._online_store_rest_client_api
+        with online_store_rest_client._reporting_an_unreachable_server():
+            response = api._get_batch_raw_feature_vectors(
+                payload=payload, timeout=timeout
+            )
 
         if return_type != self.RETURN_TYPE_RESPONSE_JSON:
             if _logger.isEnabledFor(logging.DEBUG):
@@ -620,12 +626,11 @@ class OnlineStoreRestClientEngine:
             except ConnectionError as e:
                 if whole_call:
                     # Sending again would run past the caller's deadline; urllib3 does not retry either.
-                    error = (
-                        requests.exceptions.SSLError
-                        if isinstance(e, hopsworks_native.TlsError)
-                        else requests.exceptions.ConnectionError
-                    )
-                    raise error(str(e)) from e
+                    if isinstance(e, hopsworks_native.TlsError):
+                        raise requests.exceptions.SSLError(str(e)) from e
+                    raise requests.exceptions.ConnectionError(
+                        online_store_rest_client._UNREACHABLE_SERVER_MESSAGE
+                    ) from e
                 _logger.debug("Reading through urllib3: %s", e)
                 return _NOT_NATIVE
             except hopsworks_native.UnsupportedByRust as e:
