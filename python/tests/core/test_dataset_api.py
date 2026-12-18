@@ -515,6 +515,39 @@ class TestDatasetApiExists:
 
         assert error.value.response.status_code == status_code
 
+    @pytest.mark.parametrize("operation", ["copy", "move"])
+    def test_a_write_goes_ahead_when_the_key_cannot_read_the_destination(
+        self, mocker, operation
+    ):
+        # A key with the DATASET_CREATE scope but not DATASET_VIEW is refused the check, not the write.
+        mocker.patch.object(
+            DatasetApi, "_get", side_effect=_make_rest_api_error(320004, 403)
+        )
+        client_instance = MagicMock()
+        mocker.patch(
+            "hopsworks_common.core.dataset_api.client._get_instance",
+            return_value=client_instance,
+        )
+
+        getattr(DatasetApi(), operation)("Resources/a.csv", "Resources/b.csv")
+
+        assert client_instance._send_request.call_args.args[0] == "POST"
+
+    def test_a_write_stops_when_the_destination_check_fails(self, mocker):
+        mocker.patch.object(
+            DatasetApi, "_get", side_effect=_make_rest_api_error(0, 500)
+        )
+        client_instance = MagicMock()
+        mocker.patch(
+            "hopsworks_common.core.dataset_api.client._get_instance",
+            return_value=client_instance,
+        )
+
+        with pytest.raises(RestAPIError):
+            DatasetApi().copy("Resources/a.csv", "Resources/b.csv")
+
+        client_instance._send_request.assert_not_called()
+
 
 class TestDatasetApiChmod:
     def test_chmod_sends_the_permission(self, mocker):

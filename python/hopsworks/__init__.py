@@ -348,8 +348,8 @@ def login(
             api_key = Path(api_key_file).read_text()
         else:
             raise OSError(f"Could not find api key file on path: {api_key_file}")
-    # If user connected to Hopsworks SaaS, and the cached .hw_api_key exists, then use it.
-    elif os.path.exists(api_key_path) and is_saas:
+    # If user connected to Hopsworks SaaS without HOPSWORKS_API_KEY, and the cached .hw_api_key exists, then use it.
+    elif api_key is None and os.path.exists(api_key_path) and is_saas:
         try:
             _hw_connection = _hw_connection(
                 host=host,

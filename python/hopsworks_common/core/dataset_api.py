@@ -236,7 +236,7 @@ class DatasetApi:
 
         destination_path = upload_path + "/" + file_name
 
-        if self.exists(destination_path):
+        if self._destination_exists(destination_path):
             if overwrite:
                 if "datasetType" in self._get(destination_path):
                     raise DatasetException(
@@ -561,6 +561,18 @@ class DatasetApi:
                 return False
             raise
 
+    def _destination_exists(self, path: str) -> bool:
+        """Whether a write to the path would replace something there.
+
+        A key or user that may write the path but not read it cannot tell, so the write goes ahead and the backend refuses it if it may not.
+        """
+        try:
+            return self.exists(path)
+        except RestAPIError as e:
+            if e.response.status_code == RestAPIError.STATUS_CODE_FORBIDDEN:
+                return False
+            raise
+
     @public
     def path_exists(self, remote_path: str) -> bool:
         """**Deprecated**, use `exists` instead.
@@ -786,7 +798,7 @@ class DatasetApi:
             hopsworks.client.exceptions.DatasetException: If the destination path already exists and overwrite is not set to `True`.
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
         """
-        if self.exists(destination_path):
+        if self._destination_exists(destination_path):
             if overwrite:
                 if "datasetType" in self._get(destination_path):
                     raise DatasetException(
@@ -830,7 +842,7 @@ class DatasetApi:
             hopsworks.client.exceptions.DatasetException: If the destination path already exists and overwrite is not set to `True`.
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
         """
-        if self.exists(destination_path):
+        if self._destination_exists(destination_path):
             if overwrite:
                 if "datasetType" in self._get(destination_path):
                     raise DatasetException(
