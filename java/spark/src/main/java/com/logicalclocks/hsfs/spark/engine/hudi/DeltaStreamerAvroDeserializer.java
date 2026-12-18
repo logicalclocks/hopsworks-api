@@ -60,7 +60,6 @@ public class DeltaStreamerAvroDeserializer implements Deserializer<GenericRecord
   private DatumReader<GenericRecord> encodedDatumReader;
   private final FeatureGroupUtils featureGroupUtils = new FeatureGroupUtils();
 
-  private final Map<String, Schema> complexFeatureSchemas = new HashMap<>();
   private final Map<String, DatumReader<GenericRecord>> complexFeaturesDatumReaders = new HashMap<>();
 
   public DeltaStreamerAvroDeserializer() {
@@ -97,7 +96,6 @@ public class DeltaStreamerAvroDeserializer implements Deserializer<GenericRecord
         throw new SerializationException("Can't deserialize complex feature schema: " + complexFeature, e);
       }
 
-      complexFeatureSchemas.put(complexFeature, featureSchema);
       complexFeaturesDatumReaders.put(complexFeature, new GenericDatumReader<>(featureSchema));
     }
   }
@@ -114,42 +112,39 @@ public class DeltaStreamerAvroDeserializer implements Deserializer<GenericRecord
     return null; // this job doesn't care about this entry, no point in deserializing
   }
 
+  /**
+   * Returns null, which the Kafka source drops, for a record without a value or whose value or any complex feature
+   * cannot be deserialized.
+   */
   @Override
   public GenericRecord deserialize(String topic, byte[] data) {
-    GenericRecord finalResult = new GenericData.Record(this.schema);
-    GenericRecord result = null;
-
+    if (data == null) {
+      return null;
+    }
+    GenericRecord result;
     try {
-      if (data != null) {
-        Decoder decoder = DecoderFactory.get().binaryDecoder(data, binaryDecoder);
-        result = new GenericData.Record(this.encodedSchema);
-        result = encodedDatumReader.read(result, decoder);
-      }
+      result = encodedDatumReader.read(null, DecoderFactory.get().binaryDecoder(data, binaryDecoder));
     } catch (Exception ex) {
-      LOGGER.info(
-          "Can't deserialize data '" + Arrays.toString(data) + "' from topic '" + topic + "'", ex);
+      LOGGER.warn("Skipping a record of topic '" + topic + "' that cannot be deserialized", ex);
+      return null;
     }
 
-    Schema featureSchema;
-    byte[] featureData;
-    Decoder decoder;
-
+    GenericRecord finalResult = new GenericData.Record(this.schema);
     for (String complexFeature : complexFeatures) {
       ByteBuffer byteBuffer = (ByteBuffer) result.get(complexFeature);
       if (byteBuffer == null) {
         // This is required since PySpark to_avro encodes 'null' values as null while fast avro encodes it as "\u0000"
         finalResult.put(complexFeature, null);
       } else {
-        featureData = new byte[byteBuffer.remaining()];
+        byte[] featureData = new byte[byteBuffer.remaining()];
         byteBuffer.get(featureData);
-        featureSchema = complexFeatureSchemas.get(complexFeature);
         try {
-          decoder = DecoderFactory.get().binaryDecoder(featureData, binaryDecoder);
+          Decoder decoder = DecoderFactory.get().binaryDecoder(featureData, binaryDecoder);
           finalResult.put(complexFeature, complexFeaturesDatumReaders.get(complexFeature).read(null, decoder));
         } catch (Exception ex) {
-          LOGGER.info(
-              "Can't deserialize complex feature data '" + Arrays.toString(featureData) + "' from topic '" + topic
-                  + "' with schema: " + featureSchema.toString(true), ex);
+          LOGGER.warn("Skipping a record of topic '" + topic + "' whose feature '" + complexFeature
+              + "' cannot be deserialized", ex);
+          return null;
         }
       }
     }
@@ -189,10 +184,10 @@ public class DeltaStreamerAvroDeserializer implements Deserializer<GenericRecord
 
   private static String getHeader(Headers headers, String headerKey) {
     Header header = headers.lastHeader(headerKey);
-    if (header != null) {
-      return new String(header.value(), StandardCharsets.UTF_8);
+    if (header == null || header.value() == null) {
+      return null;
     }
-    return null;
+    return new String(header.value(), StandardCharsets.UTF_8);
   }
 
   @Override
