@@ -315,6 +315,17 @@ hops search "transactions" --keyword fraud --keyword production
 hops search --tag "ownership:owner=jim" --tag "lifecycle:env=prod"
 ```
 
+## Free the project's compute
+
+Stop what runs; nothing is deleted and each starts again by its own command.
+
+```bash
+hops job stop <name> | hops app stop <name> | hops deployment stop <name>
+hops session stop                          # your own terminal
+hops workload list                         # owner: every member's Jupyter, terminals, Ray, DAGs
+hops workload stop jupyter|terminal|ray|dag <ref>   # a DAG pauses; `hops workload resume dag <id>`
+```
+
 ## Session (teleport)
 
 Move a coding agent session between this machine and a Hopsworks terminal pod (Claude Code is pre-installed in the pod image). `push` hands the session you are in to the pod, which lands it on its own; `pull` reclaims it; `new` starts a fresh one on the pod; `mirror` streams the live pod terminal to your laptop.
