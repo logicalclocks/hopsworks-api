@@ -48,6 +48,7 @@ DASHBOARD = (
     SKILLS / "dashboards" / "hops-superset" / "references" / "dashboard_program.py"
 )
 APP = SKILLS / "dashboards" / "hops-app" / "references" / "app_skeleton"
+APP_EXAMPLE = SKILLS / "dashboards" / "hops-app" / "references" / "app_example"
 TRINO_JS = SKILLS / "dashboards" / "hops-app" / "references" / "trino_js"
 ENTRYPOINTS = [
     TEMPLATE / "src" / "slug_pkg" / "evaluate.py",
@@ -1774,11 +1775,30 @@ def test_the_app_skeleton_serves_health_the_page_and_its_assets():
     assert client.get("/static/app.css").status_code == 200
 
 
-def test_the_app_skeleton_uses_only_relative_urls():
+def test_the_app_skeleton_shows_nothing_of_another_app():
+    # A copy of the skeleton is served in a preview before the app's own page is written:
+    # it names no app and calls no API route, so it shows no other app and no error.
+    pytest.importorskip("fastapi")
+    from starlette.testclient import TestClient
+
+    app = _load(APP / "app.py", "app_skeleton_blank")
+    routes = {r.path for r in app.app.routes}
+    assert not [r for r in routes if r.startswith("/api")], routes
     script = (APP / "static" / "app.js").read_text(encoding="utf-8")
-    page = (APP / "static" / "index.html").read_text(encoding="utf-8")
-    assert re.findall(r"getJSON\(\s*[`\"']([^`\"']+)", script)
-    for url in re.findall(r"getJSON\(\s*[`\"']([^`\"']+)", script):
+    page = TestClient(app.app).get("/").text
+    # getJSON's own fetch only: nothing calls it.
+    assert script.count("fetch(") == 1
+    assert not re.findall(r"getJSON\(\s*[`\"']", script)
+    assert "<h1" not in page and "aria-busy" in page
+
+
+@pytest.mark.parametrize("base", [APP, APP_EXAMPLE])
+def test_the_app_skeleton_and_example_use_only_relative_urls(base):
+    script = (base / "static" / "app.js").read_text(encoding="utf-8")
+    page = (base / "static" / "index.html").read_text(encoding="utf-8")
+    calls = re.findall(r"getJSON\(\s*[`\"']([^`\"']+)", script)
+    assert calls or base == APP
+    for url in calls:
         assert not url.startswith(("/", "http")), url
     for url in re.findall(r'(?:src|href)="([^"]+)"', page):
         assert not url.startswith(("/", "http")), url
@@ -1840,11 +1860,11 @@ def test_trino_env_writes_the_connection_to_a_private_file(tmp_path):
     }
 
 
-def test_the_app_skeleton_ranks_in_the_query_engine_with_bound_values(monkeypatch):
+def test_the_app_example_ranks_in_the_query_engine_with_bound_values(monkeypatch):
     pytest.importorskip("fastapi")
     from starlette.testclient import TestClient
 
-    app = _load(APP / "app.py", "app_skeleton_top")
+    app = _load(APP_EXAMPLE / "app.py", "app_example_top")
     app._cache.clear()
     executed = []
 
@@ -1890,6 +1910,9 @@ def test_the_trino_js_app_queries_on_the_server_and_uses_relative_urls():
         assert not url.startswith(("/", "http")), url
     for url in re.findall(r'(?:src|href)="([^"]+)"', page):
         assert not url.startswith(("/", "http")), url
+    # Copied as the start of a Node app and served in a preview before its own page.
+    assert not re.findall(r"(?:fetch|getJSON)\(\s*[`\"']", script)
+    assert "<h1" not in page and "aria-busy" in page
 
 
 # endregion
